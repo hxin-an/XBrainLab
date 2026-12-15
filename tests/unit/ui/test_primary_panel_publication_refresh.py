@@ -9,11 +9,15 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.publication_support import (
+    PublicationPort,
+    check_render_retry,
+    detached_publication,
+)
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-    ApplicationViewPublication,
+    ErrorType,
     QueryStateCommand,
-    get_application_service,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.results import ChangedState, CommandResult
@@ -29,85 +33,55 @@ from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 
-
-class _PublicationPort(Observable):
-    def __init__(self) -> None:
-        super().__init__()
-        baseline = get_application_service(Study()).get_view_publication()
-        self.publication = replace(
-            baseline,
-            generation=baseline.generation + 1,
-            revision=baseline.revision + 1,
-        )
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        return self.publication
-
-
 _PRIMARY_PANEL_KINDS = ("dataset", "preprocess", "training")
 
 
-def _make_primary_panel(panel_kind: str, port: _PublicationPort) -> Any:
-    if panel_kind == "dataset":
-        return DatasetPanel(
-            publication_port=port,
-        )
-    if panel_kind == "preprocess":
-        return PreprocessPanel(publication_port=port)
-    if panel_kind == "training":
-        return TrainingPanel(
-            query_port=port,
-            publication_port=port,
-            action_port=port,
-            transient_port=port,
-        )
-    raise AssertionError(f"Unknown primary panel kind: {panel_kind}")
+def _publication_port():
+    return PublicationPort(detached_publication(generation=2, revision=2))
 
 
-def _publish_revision(port: _PublicationPort, revision: int) -> None:
-    port.publication = replace(port.publication, revision=revision)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+def _publish_revision(port: PublicationPort, revision: int) -> None:
+    port.publish(replace(port.publication, revision=revision))
 
 
 def test_application_view_publication_validator_has_structural_contract() -> None:
     """Revision shape admission is shared; queue ordering remains panel-owned."""
-    baseline = _PublicationPort().publication
+    baseline = _publication_port().publication
     stale_revision = max(1, baseline.revision - 1)
 
     assert is_valid_application_view_publication(baseline) is True
-    assert (
-        is_valid_application_view_publication(
-            replace(baseline, revision=baseline.revision),
+    for revision in (baseline.revision, stale_revision):
+        assert (
+            is_valid_application_view_publication(replace(baseline, revision=revision))
+            is True
         )
-        is True
-    )
-    assert (
-        is_valid_application_view_publication(
-            replace(baseline, revision=stale_revision),
+    for invalid in (True, 0, -1, "1"):
+        assert (
+            is_valid_application_view_publication(replace(baseline, revision=invalid))
+            is False
         )
-        is True
-    )
-    assert (
-        is_valid_application_view_publication(replace(baseline, revision=True)) is False
-    )
-    assert is_valid_application_view_publication(replace(baseline, revision=0)) is False
-    assert (
-        is_valid_application_view_publication(replace(baseline, revision=-1)) is False
-    )
-    assert (
-        is_valid_application_view_publication(replace(baseline, revision="1")) is False
-    )
     assert is_valid_application_view_publication(object()) is False
 
 
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
+@pytest.fixture(params=_PRIMARY_PANEL_KINDS)
+def primary_panel(qtbot, request):
+    port = _publication_port()
+    if request.param == "training":
+        panel = TrainingPanel(publication_port=port, transient_port=port)
+    else:
+        panel_type = {"dataset": DatasetPanel, "preprocess": PreprocessPanel}[
+            request.param
+        ]
+        panel = panel_type(publication_port=port)
+    qtbot.addWidget(panel)
+    return panel, port
+
+
 def test_primary_panel_commits_revision_only_after_render_succeeds(
     qtbot,
-    panel_kind: str,
+    primary_panel,
 ) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
+    panel, port = primary_panel
     revision = port.publication.revision + 2
     rendered_ledger_during_render: list[int] = []
     panel.update_panel = lambda: rendered_ledger_during_render.append(
@@ -126,112 +100,26 @@ def test_primary_panel_commits_revision_only_after_render_succeeds(
     assert panel._last_application_revision == revision
 
 
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
-def test_primary_panel_render_exception_retries_internally_before_committing_revision(
-    qtbot,
-    panel_kind: str,
-) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
-    revision = port.publication.revision + 2
-    render_attempts: list[int] = []
-
-    def render() -> None:
-        render_attempts.append(revision)
-        if len(render_attempts) == 1:
-            raise RuntimeError("transient render failure")
-
-    panel.update_panel = render
-
-    _publish_revision(port, revision)
-    qtbot.waitUntil(lambda: render_attempts == [revision, revision])
-
-    assert panel._last_application_revision == revision
-    assert panel._application_render_ledger.pending_publication is None
-
-
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
-def test_primary_panel_retry_exhaustion_enters_low_frequency_recovery(
-    qtbot,
-    panel_kind: str,
-) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
-    failed_revision = port.publication.revision + 2
-    recovery_revision = failed_revision + 1
-    render_attempts: list[int] = []
-
-    def render() -> None:
-        publication = panel._application_view_publication
-        assert publication is not None
-        render_attempts.append(publication.revision)
-        if publication.revision == failed_revision:
-            raise RuntimeError("persistent render failure")
-
-    panel.update_panel = render
-
-    _publish_revision(port, failed_revision)
-    qtbot.waitUntil(
-        lambda: render_attempts == [failed_revision, failed_revision, failed_revision]
+@pytest.mark.parametrize("scenario", ["transient", "exhausted", "rearm", "cleanup"])
+def test_primary_panel_render_retry(qtbot, primary_panel, scenario):
+    panel, port = primary_panel
+    panel.update_panel = MagicMock(return_value=None)
+    assert panel._application_render_ledger.last_rendered_revision == 0
+    committed = check_render_retry(
+        qtbot,
+        panel,
+        lambda revision: _publish_revision(port, revision),
+        port.publication.revision + 2,
+        scenario,
     )
-    qtbot.wait(100)
-
-    assert render_attempts == [failed_revision, failed_revision, failed_revision]
-    assert panel._last_application_revision == 0
-    assert panel._application_render_ledger.pending_publication.revision == (
-        failed_revision
-    )
-    assert panel._application_refresh_timer.isActive()
-
-    _publish_revision(port, recovery_revision)
-    qtbot.waitUntil(lambda: render_attempts[-1] == recovery_revision)
-
-    assert panel._last_application_revision == recovery_revision
-    assert panel._application_render_ledger.pending_publication is None
+    assert panel._last_application_revision == committed
 
 
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
-def test_primary_panel_newer_revision_rearms_during_retry_backoff(
-    qtbot,
-    panel_kind: str,
-) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
-    first_revision = port.publication.revision + 2
-    newest_revision = first_revision + 1
-    render_attempts: list[int] = []
-
-    def render() -> None:
-        publication = panel._application_view_publication
-        assert publication is not None
-        render_attempts.append(publication.revision)
-        if publication.revision == first_revision:
-            raise RuntimeError("retryable render failure")
-
-    panel.update_panel = render
-
-    _publish_revision(port, first_revision)
-    qtbot.waitUntil(lambda: render_attempts == [first_revision])
-    assert panel._application_refresh_timer.isActive()
-
-    _publish_revision(port, newest_revision)
-    qtbot.waitUntil(lambda: render_attempts[-1] == newest_revision)
-
-    assert render_attempts == [first_revision, newest_revision]
-    assert panel._last_application_revision == newest_revision
-
-
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
 def test_primary_panel_coalesces_pending_revisions_to_newest(
     qtbot,
-    panel_kind: str,
+    primary_panel,
 ) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
+    panel, port = primary_panel
     first_revision = port.publication.revision + 2
     newest_revision = first_revision + 1
     renders: list[int] = []
@@ -242,6 +130,12 @@ def test_primary_panel_coalesces_pending_revisions_to_newest(
     _publish_revision(port, first_revision)
     _publish_revision(port, newest_revision)
     _publish_revision(port, newest_revision)
+    port.notify(
+        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+        replace(port.publication, revision=first_revision),
+    )
+    if isinstance(panel, TrainingPanel):
+        assert panel._application_view_publication == port.publication
 
     assert renders == []
     qtbot.waitUntil(lambda: renders == [newest_revision])
@@ -249,14 +143,11 @@ def test_primary_panel_coalesces_pending_revisions_to_newest(
     assert panel._application_render_ledger.pending_publication is None
 
 
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
 def test_primary_panel_cleanup_cancels_pending_revision_without_render(
     qtbot,
-    panel_kind: str,
+    primary_panel,
 ) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
+    panel, port = primary_panel
     revision = port.publication.revision + 2
     panel.update_panel = MagicMock()
 
@@ -269,14 +160,11 @@ def test_primary_panel_cleanup_cancels_pending_revision_without_render(
     assert panel._application_render_ledger.pending_publication is None
 
 
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
 def test_primary_panel_does_not_redraw_successful_duplicate_or_stale_revision(
     qtbot,
-    panel_kind: str,
+    primary_panel,
 ) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
+    panel, port = primary_panel
     revision = port.publication.revision + 3
     renders: list[int] = []
     panel.update_panel = lambda: renders.append(
@@ -294,74 +182,10 @@ def test_primary_panel_does_not_redraw_successful_duplicate_or_stale_revision(
     assert panel._last_application_revision == revision
 
 
-@pytest.mark.parametrize("panel_kind", _PRIMARY_PANEL_KINDS)
-def test_primary_panel_cleanup_cancels_scheduled_render_retry(
-    qtbot,
-    panel_kind: str,
-) -> None:
-    port = _PublicationPort()
-    panel = _make_primary_panel(panel_kind, port)
-    qtbot.addWidget(panel)
-    revision = port.publication.revision + 2
-    render_attempts: list[int] = []
-
-    def render() -> None:
-        render_attempts.append(revision)
-        raise RuntimeError("retryable render failure")
-
-    panel.update_panel = render
-
-    _publish_revision(port, revision)
-    qtbot.waitUntil(lambda: render_attempts == [revision])
-    assert panel._application_refresh_timer.isActive()
-
-    panel.cleanup()
-    qtbot.wait(100)
-
-    assert render_attempts == [revision]
-    assert not panel._application_refresh_timer.isActive()
-    assert panel._application_render_ledger.pending_publication is None
-
-
-def test_dataset_query_failure_stays_pending_until_rows_can_be_rendered(
-    qtbot,
-) -> None:
-    """A failed read-side query must not masquerade as an empty Dataset."""
-    port = _PublicationPort()
-    panel = DatasetPanel(publication_port=port)
-    qtbot.addWidget(panel)
-    panel.sidebar.update_sidebar = MagicMock()
-    revision = port.publication.revision + 2
-    query_result = MagicMock(failed=True, diagnostics={})
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        execute = MagicMock(return_value=query_result)
-        monkeypatch.setattr(
-            "XBrainLab.ui.panels.dataset.panel.execute_application_command",
-            execute,
-        )
-
-        _publish_revision(port, revision)
-        qtbot.waitUntil(lambda: execute.call_count >= 1)
-
-        assert panel._last_application_revision == 0
-        assert panel._application_render_ledger.pending_publication is not None
-        assert panel._application_render_ledger.pending_publication.revision == revision
-        assert panel.data_surface.currentWidget() is panel.empty_state
-        assert panel.empty_state_title.text() == "Dataset view unavailable"
-        assert panel.empty_state_title.text() != "No EEG data loaded"
-
-        query_result.failed = False
-        query_result.diagnostics = {"raw_rows": []}
-        qtbot.waitUntil(lambda: panel._last_application_revision == revision)
-
-    assert panel._application_render_ledger.pending_publication is None
-    assert panel.empty_state_title.text() == "No EEG data loaded"
-
-
 @pytest.mark.parametrize(
     ("diagnostics", "message"),
-    (
+    [
+        ({}, None),
         (
             {"application_busy": True},
             "Application state is changing. Retry this query shortly.",
@@ -370,51 +194,56 @@ def test_dataset_query_failure_stays_pending_until_rows_can_be_rendered(
             {"stale_publication": True},
             "Workflow state changed while this confirmed action was pending.",
         ),
-    ),
+    ],
+    ids=["unavailable", "busy", "stale"],
 )
-def test_dataset_retryable_query_failure_preserves_visible_rows_without_error_log(
-    qtbot,
-    caplog,
-    diagnostics,
-    message,
-) -> None:
-    """A busy application read is normal publication backpressure, not data loss."""
-    port = _PublicationPort()
+def test_dataset_query_failure_retries_without_reporting_empty_data(
+    qtbot, caplog, monkeypatch, diagnostics, message
+):
+    port = _publication_port()
     panel = DatasetPanel(publication_port=port)
     qtbot.addWidget(panel)
-    panel.sidebar.update_sidebar = MagicMock()
-    panel.table.setRowCount(1)
-    panel.data_surface.setCurrentWidget(panel.table)
     revision = port.publication.revision + 2
-    query_result = MagicMock(
-        failed=True,
-        recoverable=True,
-        message=message,
+    result = CommandResult.failure_result(
+        command_name="query_state",
+        message=message or "query unavailable",
+        state=None,
+        changed_state=ChangedState(),
+        error_type=ErrorType.RUNTIME,
+        recoverable=bool(message),
         diagnostics=diagnostics,
     )
-
+    if message:
+        panel.table.setRowCount(1)
+        panel.data_surface.setCurrentWidget(panel.table)
     caplog.set_level(logging.ERROR)
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        execute = MagicMock(return_value=query_result)
-        monkeypatch.setattr(
-            "XBrainLab.ui.panels.dataset.panel.execute_application_command",
-            execute,
-        )
-
-        _publish_revision(port, revision)
-        qtbot.waitUntil(lambda: execute.call_count >= 1)
-
-        assert panel._last_application_revision == 0
-        assert panel._application_render_ledger.pending_publication is not None
+    execute = MagicMock(return_value=result)
+    monkeypatch.setattr(
+        "XBrainLab.ui.panels.dataset.panel.execute_application_command", execute
+    )
+    _publish_revision(port, revision)
+    qtbot.waitUntil(lambda: execute.call_count >= 1)
+    assert panel._last_application_revision == 0
+    pending = panel._application_render_ledger.pending_publication
+    assert pending is not None
+    assert pending.revision == revision
+    if message:
         assert panel.data_surface.currentWidget() is panel.table
         assert panel.table.rowCount() == 1
         assert "Dataset data-list query failed" not in caplog.text
         assert "Dataset application publication render failed" not in caplog.text
+    else:
+        assert panel.data_surface.currentWidget() is panel.empty_state
+        assert panel.empty_state_title.text() == "Dataset view unavailable"
 
-        query_result.failed = False
-        query_result.diagnostics = {"raw_rows": []}
-        qtbot.waitUntil(lambda: panel._last_application_revision == revision)
-
+    execute.return_value = CommandResult.success_result(
+        command_name="query_state",
+        message="ok",
+        state=None,
+        changed_state=ChangedState(),
+        diagnostics={"raw_rows": []},
+    )
+    qtbot.waitUntil(lambda: panel._last_application_revision == revision)
     assert panel._application_render_ledger.pending_publication is None
     assert panel.empty_state_title.text() == "No EEG data loaded"
 
@@ -424,7 +253,7 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A transient live read cannot override the revision being rendered."""
-    port = _PublicationPort()
+    port = _publication_port()
     panel = PreprocessPanel(publication_port=port)
     qtbot.addWidget(panel)
     ready_state = replace(
@@ -452,10 +281,15 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
         "XBrainLab.ui.panels.preprocess.sidebar.get_application_view_publication",
         lambda _context: transient,
     )
-    monkeypatch.setattr(panel, "_query_render_publication", lambda: None)
 
-    port.publication = ready
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, ready)
+    def read_render():
+        if retry:
+            raise RuntimeError("forced render retry")
+
+    retry = False
+    monkeypatch.setattr(panel, "_query_render_publication", read_render)
+
+    port.publish(ready)
 
     qtbot.waitUntil(lambda: panel._last_application_revision == ready.revision)
     assert panel.sidebar.btn_filter.isEnabled() is True
@@ -467,13 +301,8 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
     assert panel.sidebar.btn_filter.isEnabled() is True
 
     pending_ready = replace(ready, revision=ready.revision + 1)
-    monkeypatch.setattr(
-        panel,
-        "_query_render_publication",
-        MagicMock(side_effect=RuntimeError("forced render retry")),
-    )
-    port.publication = pending_ready
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, pending_ready)
+    retry = True
+    port.publish(pending_ready)
     qtbot.waitUntil(
         lambda: (
             panel._application_render_ledger.pending_publication is not None
@@ -493,27 +322,23 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
 def test_training_state_render_uses_publication_while_progress_stays_transient(
     qtbot,
 ) -> None:
-    port = _PublicationPort()
+    port = _publication_port()
     transient_port = Observable()
     panel = TrainingPanel(
-        query_port=MagicMock(),
         publication_port=port,
-        action_port=MagicMock(),
         transient_port=transient_port,
     )
     qtbot.addWidget(panel)
     renders: list[int] = []
-    progress_ticks: list[bool] = []
+    port.publication = replace(port.publication, training_history=())
     cast(Any, panel).update_panel = lambda: renders.append(port.publication.revision)
-    cast(Any, panel).update_loop = lambda **kwargs: progress_ticks.append(
-        bool(kwargs.get("log_epochs"))
-    )
+    panel.history_table.setRowCount(1)
     initial_revision = panel._last_application_revision
     initial_start_enabled = panel.sidebar.btn_start.isEnabled()
     initial_stop_enabled = panel.sidebar.btn_stop.isEnabled()
 
     transient_port.notify("training_updated")
-    qtbot.waitUntil(lambda: progress_ticks == [True])
+    qtbot.waitUntil(lambda: panel.history_table.rowCount() == 0)
     assert renders == []
     assert panel._rendered_training_running is None
     assert panel._last_application_revision == initial_revision
@@ -550,7 +375,9 @@ def test_sync_product_command_result_does_not_refresh_workflow_panels(qtbot) -> 
         training_panel=_Panel("training"),
         evaluation_panel=None,
         visualization_panel=None,
-        update_info_panel=lambda: setattr(updates, "info", updates.info + 1),
+        info_service=SimpleNamespace(
+            render_publication=lambda _: setattr(updates, "info", updates.info + 1)
+        ),
     )
     cast(Any, context).main_window = main_window
     result = CommandResult.success_result(

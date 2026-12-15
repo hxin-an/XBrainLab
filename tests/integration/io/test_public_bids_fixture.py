@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import json
 import shutil
+from contextlib import closing
 from pathlib import Path
 
 import mne
 import numpy as np
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.integration.data_interpretation_support import (
+    MNE_BIDS_CHANNELS,
+    MNE_BIDS_EEG,
+    MNE_BIDS_EVENTS,
+    MNE_BIDS_ROOT,
+    PUBLIC_DATA_DIR,
+    apply_reviewed,
+    execute_ok,
+    interval_choices,
+    mne_bids_choices,
+    normalize_z_score,
+    preview_bids,
+)
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -27,12 +41,6 @@ from XBrainLab.backend.application import (
     build_capability_policy,
 )
 
-PUBLIC_DATA_DIR = resolve_public_fixture_dir()
-MNE_BIDS_ROOT = PUBLIC_DATA_DIR / "mne-bids-tiny-eeg"
-MNE_BIDS_EEG_DIR = MNE_BIDS_ROOT / "sub-01" / "ses-eeg" / "eeg"
-MNE_BIDS_EEG = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-MNE_BIDS_EVENTS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_events.tsv"
-MNE_BIDS_CHANNELS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_channels.tsv"
 OPENNEURO_P300_ROOT = PUBLIC_DATA_DIR / "openneuro-ds003061-p300"
 OPENNEURO_P300_EEG_DIR = OPENNEURO_P300_ROOT / "sub-001" / "eeg"
 
@@ -68,11 +76,9 @@ def test_bids_embedded_events_require_observed_complete_review(
     source_bytes = {
         path: path.read_bytes() for path in eeg.parent.iterdir() if path.is_file()
     }
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand())
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        execute_ok(service, ScanSourceCommand(str(root), source_hint="bids"))
+        preview = execute_ok(service, PreviewInterpretationCommand())
         internal = preview.diagnostics["preview"]["internal_event_preview"]
         observed = {
             row["event_code"]
@@ -100,16 +106,16 @@ def test_bids_embedded_events_require_observed_complete_review(
             )
         elif review == "unknown_class":
             selection["class_map"]["unknown"] = "phantom class"
-        reviewed = service.execute(
+        execute_ok(
+            service,
             PreviewInterpretationCommand(
                 choices={
                     "label_carrier": "embedded_events",
                     "internal_event_selection": selection,
                 }
-            )
+            ),
         )
-        assert reviewed.ok, reviewed.message
-        assert service.execute(ValidateInterpretationCommand()).ok
+        execute_ok(service, ValidateInterpretationCommand())
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         if review != "complete":
             assert not applied.ok
@@ -135,10 +141,8 @@ def test_bids_embedded_events_require_observed_complete_review(
             assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
             replay = ApplicationService()
             try:
-                assert replay.execute(ReloadInterpretationRecipeCommand(str(recipe))).ok
-                assert replay.execute(ValidateInterpretationCommand()).ok
-                reapplied = replay.execute(ApplyInterpretationCommand(confirmed=True))
-                assert reapplied.ok, reapplied.message
+                execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+                reapplied = apply_reviewed(replay)
                 assert (
                     reapplied.state.interpretation.class_map == selection["class_map"]
                 )
@@ -146,8 +150,6 @@ def test_bids_embedded_events_require_observed_complete_review(
             finally:
                 replay.close()
         assert all(path.read_bytes() == data for path, data in source_bytes.items())
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize("events_present", [True, False])
@@ -166,17 +168,9 @@ def test_explicit_no_label_bids_import_does_not_require_events(
     source_bytes = {
         path: path.read_bytes() for path in eeg_path.parent.iterdir() if path.is_file()
     }
-    service = ApplicationService()
-    try:
-        commands = (
-            ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
-            PreviewInterpretationCommand(choices={"skip_labels": True}),
-            ValidateInterpretationCommand(),
-            ApplyInterpretationCommand(confirmed=True),
-        )
-        for command in commands:
-            applied = service.execute(command)
-            assert applied.ok, applied.message
+    with closing(ApplicationService()) as service:
+        preview_bids(service, bids_root, {"skip_labels": True})
+        applied = apply_reviewed(service)
         assert applied.state.raw.count == 1
         assert applied.state.interpretation.class_map == {}
         assert not applied.state.interpretation.epoch_handoff["supervised_ready"]
@@ -193,10 +187,10 @@ def test_explicit_no_label_bids_import_does_not_require_events(
                 loaded.annotations.description, original.annotations.description
             )
         rate = loaded.info["sfreq"] / 2
-        preprocessed = service.execute(
-            PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=rate)
+        execute_ok(
+            service,
+            PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=rate),
         )
-        assert preprocessed.ok, preprocessed.message
         before_epoch = (
             service.study.preprocessed_data_list[0].get_mne().get_data().copy()
         )
@@ -212,32 +206,21 @@ def test_explicit_no_label_bids_import_does_not_require_events(
             service.study.preprocessed_data_list[0].get_mne().get_data(), before_epoch
         )
         recipe_path = tmp_path / "no-label-recipe.json"
-        saved = service.execute(SaveInterpretationRecipeCommand(str(recipe_path)))
-        assert saved.ok, saved.message
+        execute_ok(service, SaveInterpretationRecipeCommand(str(recipe_path)))
         assert (
             json.loads(recipe_path.read_text(encoding="utf-8"))["skip_labels"] is True
         )
-        reloaded_service = ApplicationService()
-        try:
-            reloaded = reloaded_service.execute(
-                ReloadInterpretationRecipeCommand(str(recipe_path))
+        with closing(ApplicationService()) as reloaded_service:
+            execute_ok(
+                reloaded_service, ReloadInterpretationRecipeCommand(str(recipe_path))
             )
-            assert reloaded.ok, reloaded.message
-            assert reloaded_service.execute(ValidateInterpretationCommand()).ok
-            reapplied = reloaded_service.execute(
-                ApplyInterpretationCommand(confirmed=True)
-            )
-            assert reapplied.ok, reapplied.message
+            reapplied = apply_reviewed(reloaded_service)
             assert reapplied.state.raw.count == 1
             assert reapplied.state.interpretation.class_map == {}
             assert not reapplied.state.interpretation.epoch_handoff["supervised_ready"]
-        finally:
-            reloaded_service.close()
         assert all(
             path.read_bytes() == content for path, content in source_bytes.items()
         )
-    finally:
-        service.close()
 
 
 def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
@@ -247,7 +230,7 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     bids_root = tmp_path / "numeric-label-bids"
@@ -273,46 +256,16 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
         ),
         encoding="utf-8",
     )
-    choices = {
-        "selected_eeg_files": [str(eeg_path.resolve())],
-        "label_carrier_choices": {
-            str(events_path.resolve()): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": {
-                    "0.0": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Rest",
-                    },
-                    "1.0": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Target",
-                    },
-                },
-            }
-        },
-    }
+    choices = interval_choices(
+        eeg_path.resolve(),
+        events_path.resolve(),
+        class_value_decisions({"0.0": "Rest", "1.0": "Target"}),
+    )
 
-    service = ApplicationService()
-    try:
-        scan = service.execute(
-            ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
-        )
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        validation = service.execute(ValidateInterpretationCommand())
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    with closing(ApplicationService()) as service:
+        preview_bids(service, bids_root, choices)
+        applied = apply_reviewed(service)
 
-        assert scan.ok, scan.message
-        assert preview.ok, preview.message
-        assert validation.ok, validation.message
-        assert applied.ok, applied.message
         assert applied.state.raw.count == 1
         assert applied.state.interpretation.class_map == {
             "0.0": "Rest",
@@ -322,8 +275,7 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
             "Rest",
             "Target",
         ]
-        summary = service.execute(QueryStateCommand(query="data_summary"))
-        assert summary.ok, summary.message
+        summary = execute_ok(service, QueryStateCommand(query="data_summary"))
         assert summary.diagnostics["count"] == 1
         assert summary.diagnostics["files"] == [eeg_path.name]
         assert applied.diagnostics["label_apply"]["status"] == "applied"
@@ -331,15 +283,7 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
             build_capability_policy(applied.state).get(CommandName.PREPROCESS).enabled
             is True
         )
-        preprocessed = service.execute(
-            PreprocessCommand(
-                operation=PreprocessOperation.NORMALIZE,
-                method="z-score",
-            )
-        )
-        assert preprocessed.ok, preprocessed.message
-    finally:
-        service.close()
+        normalize_z_score(service)
 
 
 def test_public_mne_bids_import_apply_recipe_and_epoch(
@@ -350,52 +294,25 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    scan_result = service.execute(
-        ScanSourceCommand(source_path=str(MNE_BIDS_ROOT), source_hint="bids")
+    scan_result = execute_ok(
+        service, ScanSourceCommand(source_path=str(MNE_BIDS_ROOT), source_hint="bids")
     )
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(MNE_BIDS_EEG)],
-                "label_carrier_choices": {
-                    str(MNE_BIDS_EVENTS): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": {
-                            "show_stimulus": {
-                                "role": "stimulus",
-                                "keep_event": True,
-                                "use_as_class": True,
-                                "class_name": "show_stimulus",
-                            },
-                            "start_experiment": {
-                                "role": "system",
-                                "keep_event": True,
-                                "use_as_class": True,
-                                "class_name": "start_experiment",
-                            },
-                        },
-                    }
-                },
-            }
-        )
+    preview_result = execute_ok(
+        service,
+        PreviewInterpretationCommand(choices=mne_bids_choices()),
     )
-    validation_result = service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
+    validation_result = execute_ok(service, ValidateInterpretationCommand())
+    apply_result = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
     recipe_path = tmp_path / "mne-bids-tiny-recipe.json"
-    recipe_result = service.execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
+    recipe_result = execute_ok(
+        service, SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
 
-    assert scan_result.ok is True
     assert scan_result.state.interpretation.bids["is_bids"] is True
     assert scan_result.state.interpretation.bids["metadata_materialized"] is False
     assert scan_result.state.interpretation.bids["dataset"] == {}
@@ -406,7 +323,6 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
     assert scan_result.state.interpretation.bids["channels_files"] == [
         str(MNE_BIDS_CHANNELS.resolve())
     ]
-    assert preview_result.ok is True
     preview = preview_result.diagnostics["preview"]
     assert preview["bids"]["metadata_materialized"] is True
     assert preview["bids"]["dataset"]["Name"] == "tiny_bids"
@@ -459,7 +375,6 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
         {"time": "0.0", "label": "start_experiment"},
         {"time": "0.2", "label": "show_stimulus"},
     ]
-    assert validation_result.ok is True
     validation_decision = validation_result.diagnostics["validation_decision"]
     assert validation_decision["decision"] == "safe"
     assert validation_decision["blocked_reasons"] == []
@@ -481,7 +396,6 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
             "severity": "warning",
         }
     ]
-    assert apply_result.ok is True
     assert apply_result.diagnostics["montage_preparation"]["state"] == "pending"
     assert service.bids_montage_preparation.wait_for_idle(timeout=5.0)
     montage_snapshot = service.bids_montage_preparation.snapshot()
@@ -520,31 +434,22 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
         "show_stimulus": "show_stimulus",
         "start_experiment": "start_experiment",
     }
-    assert recipe_result.ok is True
     assert recipe_result.diagnostics["recipe"]["bids"]["root"] == str(
         MNE_BIDS_ROOT.resolve()
     )
 
     reload_service = ApplicationService()
     request.addfinalizer(reload_service.close)
-    reload_result = reload_service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
+    reload_result = execute_ok(
+        reload_service, ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
-    assert reload_result.ok is True
     assert reload_result.diagnostics["candidate"]["bids"]["selected_scope"][
         "events_files"
     ] == [str(MNE_BIDS_EVENTS.resolve())]
 
-    preprocess_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        )
-    )
-    epoch_result = service.execute(CreateEpochCommand(t_min=0.0, t_max=0.3))
+    normalize_z_score(service)
+    epoch_result = execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.3))
 
-    assert preprocess_result.ok is True
-    assert epoch_result.ok is True
     assert epoch_result.state.epoch.available is True
     assert epoch_result.state.epoch.epoch_count == 2
     assert epoch_result.state.visualization.montage_source == "bids"
@@ -575,7 +480,7 @@ def test_openneuro_p300_trial_type_excludes_missing_rows_and_imports(
     if len(eeg_files) != 3 or len(events_files) != 3:
         pytest.skip(
             "OpenNeuro P300 fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     decisions = {
@@ -593,32 +498,27 @@ def test_openneuro_p300_trial_type_excludes_missing_rows_and_imports(
     }
     service = ApplicationService()
     request.addfinalizer(service.close)
-    scan = service.execute(
-        ScanSourceCommand(source_path=str(OPENNEURO_P300_ROOT), source_hint="bids")
-    )
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path.resolve()) for path in eeg_files],
-                "label_carrier_choices": {
-                    str(path.resolve()): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "time_field",
-                        "value_decisions": decisions,
-                    }
-                    for path in events_files
-                },
-            }
-        )
+    preview = preview_bids(
+        service,
+        OPENNEURO_P300_ROOT,
+        {
+            "selected_eeg_files": [str(path.resolve()) for path in eeg_files],
+            "label_carrier_choices": {
+                str(path.resolve()): {
+                    "label_field": "trial_type",
+                    "anchor": "onset",
+                    "duration_field": "duration",
+                    "time_model": "seconds",
+                    "placement_method": "time_field",
+                    "value_decisions": decisions,
+                }
+                for path in events_files
+            },
+        },
     )
     validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
 
-    assert scan.ok is True
-    assert preview.ok is True
     runs = preview.diagnostics["preview"]["bids"]["event_validation"]["runs"]
     assert [run["placement"]["status"] for run in runs] == [
         "ready_with_exclusions",
@@ -632,7 +532,6 @@ def test_openneuro_p300_trial_type_excludes_missing_rows_and_imports(
     ]
     assert [run["placement"]["excluded_event_count"] for run in runs] == [3, 0, 2]
     assert validation.diagnostics["validation_decision"]["blocked_reasons"] == []
-    assert applied.ok is True
     assert applied.state.raw.count == 3
     assert applied.state.interpretation.class_map == {"stimulus": "stimulus"}
     assert applied.state.interpretation.epoch_handoff["default_epoch_events"] == [
@@ -655,24 +554,19 @@ def test_openneuro_p300_preview_recommends_value_across_all_selected_runs(
     if len(eeg_files) != 3:
         pytest.skip(
             "OpenNeuro P300 fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    scan = service.execute(
-        ScanSourceCommand(source_path=str(OPENNEURO_P300_ROOT), source_hint="bids")
-    )
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path.resolve()) for path in eeg_files],
-            }
-        )
+    preview = preview_bids(
+        service,
+        OPENNEURO_P300_ROOT,
+        {
+            "selected_eeg_files": [str(path.resolve()) for path in eeg_files],
+        },
     )
 
-    assert scan.ok is True
-    assert preview.ok is True
     carriers = preview.diagnostics["preview"]["label_carrier_preview"]
     assert len(carriers) == 3
     assert {carrier["selected_label_field"] for carrier in carriers} == {"value"}

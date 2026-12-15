@@ -82,31 +82,19 @@ class _SplashStub:
         self.finished_with = window
 
 
-class _WindowLifetimeStub:
-    def __init__(self) -> None:
-        self.attributes: list[tuple[Qt.WidgetAttribute, bool]] = []
-
-    def setAttribute(
-        self,
-        attribute: Qt.WidgetAttribute,
-        enabled: bool,
-    ) -> None:
-        self.attributes.append((attribute, enabled))
+def _assert_splash_branding(image):
+    background = image.pixelColor(20, 20)
+    changed_pixels = sum(
+        image.pixelColor(x, y) != background
+        for x in range(image.width())
+        for y in range(image.height())
+    )
+    assert changed_pixels > 1000
+    assert image.pixelColor(image.width() // 2, 3) == QColor("#0e7ac4")
 
 
 def test_splash_pixmap_contains_branded_loading_text(qapp):
-    pixmap = _create_splash_pixmap()
-    image = pixmap.toImage()
-    background = image.pixelColor(20, 20)
-    changed_pixels = 0
-
-    for x in range(image.width()):
-        for y in range(image.height()):
-            if image.pixelColor(x, y) != background:
-                changed_pixels += 1
-
-    assert changed_pixels > 1000
-    assert image.pixelColor(image.width() // 2, 3) == QColor("#0e7ac4")
+    _assert_splash_branding(_create_splash_pixmap().toImage())
 
 
 def test_splash_is_centered_before_show(qapp, qtbot, monkeypatch):
@@ -146,16 +134,7 @@ def test_splash_window_grab_contains_branding(qapp, qtbot):
 
     _show_centered_splash(qapp, splash, paint_wait_ms=0)
 
-    image = splash.grab().toImage()
-    background = image.pixelColor(20, 20)
-    changed_pixels = 0
-    for x in range(image.width()):
-        for y in range(image.height()):
-            if image.pixelColor(x, y) != background:
-                changed_pixels += 1
-
-    assert changed_pixels > 1000
-    assert image.pixelColor(image.width() // 2, 3) == QColor("#0e7ac4")
+    _assert_splash_branding(splash.grab().toImage())
 
 
 def test_main_window_is_presented_after_splash_finishes(qapp, qtbot, monkeypatch):
@@ -186,12 +165,14 @@ def test_main_window_is_presented_after_splash_finishes(qapp, qtbot, monkeypatch
     assert calls[:2] == ["raise", "activate"]
 
 
-def test_product_entrypoint_configures_native_window_disposal() -> None:
-    window = _WindowLifetimeStub()
-
+def test_product_entrypoint_configures_native_window_disposal(qtbot) -> None:
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    assert not window.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     _configure_product_window_lifetime(window)
-
-    assert window.attributes == [(Qt.WidgetAttribute.WA_DeleteOnClose, True)]
+    assert window.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    with qtbot.waitSignal(window.destroyed):
+        window.close()
 
 
 def test_startup_smoke_close_delay_is_explicit_and_bounded() -> None:

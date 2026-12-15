@@ -359,23 +359,6 @@ class LUNA(EEGModuleMixin, nn.Module):
         locs_tensor = torch.stack([positions, zeros, zeros], dim=-1)
         return locs_tensor
 
-    def _get_default_channel_locations(
-        self,
-        batch_size: int,
-        num_channels: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        return self.get_default_channel_locations(
-            batch_size=batch_size,
-            num_channels=num_channels,
-            device=device,
-            dtype=dtype,
-        )
-
-    def _build_channel_location_template(self, num_channels: int) -> torch.Tensor:
-        return self.build_channel_location_template(num_channels)
-
 
 def trunc_normal_(tensor: torch.Tensor, mean: float = 0.0, std: float = 1.0) -> None:
     nn.init.trunc_normal_(tensor, mean=mean, std=std, a=-std, b=std)

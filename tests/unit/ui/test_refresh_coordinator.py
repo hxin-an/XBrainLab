@@ -2,52 +2,20 @@
 
 from types import SimpleNamespace
 
-import pytest
 from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.ui.refresh_coordinator import refresh_after_navigation, refresh_panel
 
 
-@pytest.mark.parametrize("index", range(5))
-def test_navigation_refreshes_only_selected_panel(index):
-    calls = []
-    panels = [
-        SimpleNamespace(update_panel=lambda i=i: calls.append(i)) for i in range(5)
-    ]
-    window = SimpleNamespace(
-        **dict(
-            zip(
-                (
-                    "dataset_panel",
-                    "preprocess_panel",
-                    "training_panel",
-                    "evaluation_panel",
-                    "visualization_panel",
-                ),
-                panels,
-                strict=True,
-            )
-        ),
-        update_info_panel=lambda: calls.append("unexpected status pull"),
-    )
-    assert refresh_after_navigation(window, index)
-    assert calls == [index]
-
-
 def test_navigation_is_not_reentrant():
     nested = []
-    window = SimpleNamespace()
-    window.training_panel = SimpleNamespace(
+    panel = SimpleNamespace(
         update_panel=lambda: nested.append(refresh_after_navigation(window, 2))
     )
+    window = SimpleNamespace(_materialized_panel=lambda index: panel)
     assert refresh_after_navigation(window, 2)
     assert nested == [False]
-
-
-@pytest.mark.parametrize("index", [-1, 5, 99])
-def test_navigation_ignores_unknown_panel(index):
-    assert not refresh_after_navigation(SimpleNamespace(), index)
 
 
 def test_failed_render_releases_navigation_guard():
@@ -55,15 +23,15 @@ def test_failed_render_releases_navigation_guard():
         raise RuntimeError("renderer failed")
 
     calls = []
-    window = SimpleNamespace(training_panel=SimpleNamespace(update_panel=fail))
+    panel = SimpleNamespace(update_panel=fail)
+    window = SimpleNamespace(_materialized_panel=lambda index: panel)
     assert not refresh_after_navigation(window, 2)
-    window.training_panel.update_panel = lambda: calls.append("retried")
+    panel.update_panel = lambda: calls.append("retried")
     assert refresh_after_navigation(window, 2)
     assert calls == ["retried"]
 
 
 def test_missing_panel_does_not_render():
-    assert not refresh_after_navigation(SimpleNamespace(), 0)
     assert not refresh_panel(None)
 
 

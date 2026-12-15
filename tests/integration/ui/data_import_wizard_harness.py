@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import os
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPoint, QRect, Qt, QTimer
-from PyQt6.QtTest import QTest
+import pytest
+from PyQt6.QtCore import QPoint, QRect, Qt, QThreadPool, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFrame,
     QLabel,
     QLineEdit,
@@ -22,9 +22,18 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
+from pytestqt.qtbot import QtBot
 
+from tests.integration.data_interpretation_support import execute_ok
+from tests.integration.ui.modal_helpers import visible_modal_dialog
+from XBrainLab.backend.application import (
+    PreviewInterpretationCommand,
+    ValidateInterpretationCommand,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
+from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (
     BidsSubjectSelectionDialog,
 )
@@ -35,6 +44,47 @@ from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
     EegSourceChooserDialog,
 )
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
+
+STEP_TITLES = (
+    "Choose EEG Data",
+    "Load Labels",
+    "Review Metadata",
+    "Match Labels",
+    "Review and Import",
+)
+
+
+def install_file_chooser(
+    monkeypatch: pytest.MonkeyPatch, eeg: Path, *, label: Path | None = None
+) -> list[str]:
+    calls: list[str] = []
+
+    def choose_files(
+        _parent: QWidget,
+        title: str,
+        _directory: str,
+        _filter_text: str,
+        **_kwargs: Any,
+    ) -> tuple[list[str], str]:
+        calls.append(title)
+        if title == "Choose EEG files":
+            return [str(eeg)], ""
+        if title == "Load label file" and label is not None:
+            return [str(label)], ""
+        raise AssertionError(f"Unexpected file chooser: {title}")
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(choose_files))
+    return calls
+
+
+def visible_step_text(dialog: DataInterpretationPreviewDialog) -> str:
+    current = dialog.step_stack.currentWidget()
+    assert current is not None
+    return "\n".join(
+        label.text()
+        for label in current.findChildren(QLabel)
+        if label.isVisibleTo(current) and label.text().strip()
+    )
 
 
 class RefreshProbe:
@@ -55,13 +105,9 @@ class DatasetHost(QWidget):
         self.training_panel = RefreshProbe()
         self.evaluation_panel = RefreshProbe()
         self.visualization_panel = RefreshProbe()
-        self.info_refresh_count = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.stack)
-
-    def update_info_panel(self) -> None:
-        self.info_refresh_count += 1
 
 
 def build_dataset_panel(qtbot: Any) -> tuple[DatasetHost, DatasetPanel, Any]:
@@ -79,41 +125,8 @@ def build_dataset_panel(qtbot: Any) -> tuple[DatasetHost, DatasetPanel, Any]:
     return host, panel, runtime
 
 
-def build_dataset_panel_for_runner() -> tuple[
-    QApplication, DatasetHost, DatasetPanel, Any
-]:
-    app = QApplication.instance() or QApplication([])
-    host = DatasetHost(Study())
-    panel = DatasetPanel(parent=host)
-    host.dataset_panel = panel
-    host.stack.addWidget(panel)
-    host.resize(1180, 760)
-    host.show()
-    panel.update_panel()
-    app.processEvents()
-    runtime = application_ui_runtime(panel)
-    assert runtime is not None
-    return app, host, panel, runtime
-
-
-@dataclass
-class Heartbeat:
-    timer: QTimer = field(default_factory=QTimer)
-    ticks: list[float] = field(default_factory=list)
-
-    def start(self, interval_ms: int = 50) -> None:
-        self.timer.setInterval(interval_ms)
-        self.timer.timeout.connect(self._record)
-        self._record()
-        self.timer.start()
-
-    def stop(self) -> list[float]:
-        if self.timer.isActive():
-            self.timer.stop()
-        return list(self.ticks)
-
-    def _record(self) -> None:
-        self.ticks.append(time.perf_counter())
+def left_click(widget: QWidget) -> None:
+    QtBot.mouseClick(widget, Qt.MouseButton.LeftButton)
 
 
 def select_combo_data(combo: QComboBox, value: str) -> None:
@@ -121,11 +134,11 @@ def select_combo_data(combo: QComboBox, value: str) -> None:
     if index < 0:
         raise AssertionError(f"{combo.objectName()} does not offer {value!r}.")
     combo.setFocus()
-    QTest.mouseClick(combo, Qt.MouseButton.LeftButton)
-    QTest.keyClick(combo, Qt.Key.Key_Home)
+    left_click(combo)
+    QtBot.keyClick(combo, Qt.Key.Key_Home)
     for _ in range(index):
-        QTest.keyClick(combo, Qt.Key.Key_Down)
-    QTest.keyClick(combo, Qt.Key.Key_Return)
+        QtBot.keyClick(combo, Qt.Key.Key_Down)
+    QtBot.keyClick(combo, Qt.Key.Key_Return)
     combo.hidePopup()
     QApplication.processEvents()
     if combo.currentData() != value:
@@ -135,9 +148,9 @@ def select_combo_data(combo: QComboBox, value: str) -> None:
 
 
 def replace_line_edit_text(editor: QLineEdit, value: str) -> None:
-    QTest.mouseClick(editor, Qt.MouseButton.LeftButton)
-    QTest.keyClick(editor, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(editor, value)
+    left_click(editor)
+    QtBot.keyClick(editor, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    QtBot.keyClicks(editor, value)
 
 
 def decision_value_text(label: QLabel) -> str:
@@ -180,14 +193,13 @@ def complete_required_metadata(dialog: DataInterpretationPreviewDialog) -> None:
             item.setText(1, f"subject-{index + 1:02d}")
         if not item.text(3).strip():
             item.setText(3, "rest")
-    missing = dialog._metadata_required_missing_fields(
-        dialog._metadata_completion_counts()[1]
-    )
+    missing = dialog.file_tree.has_missing_subject()
     if missing:
         raise AssertionError(f"Required metadata remains incomplete: {missing!r}")
 
 
 def complete_bbci_internal_event_choices(
+    qtbot: QtBot,
     dialog: DataInterpretationPreviewDialog,
 ) -> None:
     def move_event(code: str, action: str) -> None:
@@ -203,7 +215,7 @@ def complete_bbci_internal_event_choices(
         )
         if button is None:
             raise AssertionError(f"Missing {action!r} control for GDF {code}.")
-        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        left_click(button)
         QApplication.processEvents()
 
     for code in ("768", "781", "785"):
@@ -225,14 +237,17 @@ def complete_bbci_internal_event_choices(
         index = selector.findData(class_name)
         if index < 0:
             raise AssertionError(f"BBCI class selector does not offer {class_name!r}.")
-        selector.showPopup()
         view = selector.view()
-        if not QTest.qWaitForWindowExposed(view.window(), 1_000):
-            raise AssertionError("BBCI class dropdown did not become visible.")
-        model_index = selector.model().index(index, 0)
+        model = selector.model()
+        assert view is not None and model is not None
+        popup = view.window()
+        assert popup is not None
+        with qtbot.waitExposed(popup, timeout=1_000):
+            selector.showPopup()
+        model_index = model.index(index, 0)
         view.scrollTo(model_index)
         QApplication.processEvents()
-        QTest.mouseClick(
+        QtBot.mouseClick(
             view.viewport(),
             Qt.MouseButton.LeftButton,
             pos=view.visualRect(model_index).center(),
@@ -244,99 +259,53 @@ def complete_bbci_internal_event_choices(
         raise AssertionError("Complete BBCI Match Labels did not enable Next.")
 
 
-@dataclass
-class BbciWizardDriver:
-    modal_getter: Any
-    timer: QTimer = field(default_factory=QTimer)
-    phase: int = 0
-    errors: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
+def choose_eeg_source(modal: EegSourceChooserDialog, source: str) -> None:
+    assert source in {"folder", "files"}
+    picker = (
+        modal.choose_folder_button if source == "folder" else modal.choose_files_button
+    )
+    left_click(picker)
+    button = modal.button_box.button(QDialogButtonBox.StandardButton.Ok)
+    assert button is not None and button.isEnabled(), (
+        "Import Data lost the selected EEG source"
+    )
+    left_click(button)
 
-    def start(self) -> None:
-        self.timer.setInterval(20)
-        self.timer.timeout.connect(self._poll)
-        self.timer.start()
 
-    def stop(self) -> None:
-        self.timer.stop()
+def continue_bids_subjects(modal: BidsSubjectSelectionDialog, trace: list[str]) -> None:
+    selected = modal.get_result()
+    assert selected, "BIDS subject selection has no default subject"
+    button = modal.continue_button
+    assert button is not None and button.isEnabled(), (
+        "BIDS subject selection cannot continue"
+    )
+    trace.append("select BIDS subjects: " + ", ".join(selected))
+    left_click(button)
 
-    def _fail(self, message: str, modal: QWidget | None) -> None:
-        self.errors.append(message)
-        self.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
 
-    def _poll(self) -> None:
-        modal = self.modal_getter()
-        if isinstance(modal, EegSourceChooserDialog):
-            QTest.mouseClick(modal.choose_files_button, Qt.MouseButton.LeftButton)
-            button = modal.button_box.button(QDialogButtonBox.StandardButton.Ok)
-            if button is None or not button.isEnabled():
-                self._fail("Import Data did not retain the selected BBCI file.", modal)
-                return
-            self.chooser_accepted_at = time.perf_counter()
-            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-            return
-        if not isinstance(modal, DataInterpretationPreviewDialog):
-            return
-        try:
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
-            if modal.step_stack.currentIndex() != self.phase:
-                return
-            if self.phase == 0:
-                self.phase = 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 1:
-                self.phase = 2
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 2:
-                complete_required_metadata(modal)
-                self.phase = 3
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 3:
-                complete_bbci_internal_event_choices(modal)
-                self.phase = 4
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 4:
-                if not modal.apply_button.isEnabled():
-                    self._fail("Reviewed BBCI import did not enable Apply.", modal)
-                    return
-                self.apply_clicked_at = time.perf_counter()
-                self.phase = 5
-                QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
-        except Exception as exc:
-            self._fail(f"{type(exc).__name__}: {exc}", modal)
+def confirm_dataset_resources(modal: QMessageBox, trace: list[str]) -> None:
+    yes = modal.button(QMessageBox.StandardButton.Yes)
+    if modal.windowTitle() != "Dataset Resource Check" or yes is None:
+        raise AssertionError(
+            f"Unexpected message box: {modal.windowTitle()}: {modal.text()}"
+        )
+    trace.append("confirm resource check")
+    left_click(yes)
 
 
 @dataclass
 class SuggestedLabelWizardDriver:
-    """Drive the real suggested-label path for file or folder EEG sources.
-
-    This deliberately accepts the visible defaults instead of reconstructing
-    import choices.  It is shared by the external-label integration test and
-    the dev profiler so both exercise the same chooser, review, Apply, and
-    publication path.
-    """
+    """Accept visible file defaults. Unexpected prompts must fail the test."""
 
     modal_getter: Any
-    source_kind: str = "files"
     timer: QTimer = field(default_factory=QTimer)
     phase: int = 0
     errors: list[str] = field(default_factory=list)
     unexpected_messages: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
 
-    def start(self, interval_ms: int = 5) -> None:
-        if self.source_kind not in {"files", "folder"}:
-            raise ValueError(f"Unsupported EEG source kind: {self.source_kind!r}")
-        self.timer.setInterval(interval_ms)
+    def start(self) -> None:
         self.timer.timeout.connect(self._poll)
-        self.timer.start()
+        self.timer.start(5)
 
     def stop(self) -> None:
         self.timer.stop()
@@ -351,22 +320,7 @@ class SuggestedLabelWizardDriver:
         modal = self.modal_getter()
         try:
             if isinstance(modal, EegSourceChooserDialog):
-                button = (
-                    modal.choose_files_button
-                    if self.source_kind == "files"
-                    else modal.choose_folder_button
-                )
-                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-                continue_button = modal.button_box.button(
-                    QDialogButtonBox.StandardButton.Ok
-                )
-                if continue_button is None or not continue_button.isEnabled():
-                    self._fail(
-                        "Import Data did not retain the selected EEG source.", modal
-                    )
-                    return
-                self.chooser_accepted_at = time.perf_counter()
-                QTest.mouseClick(continue_button, Qt.MouseButton.LeftButton)
+                choose_eeg_source(modal, "files")
                 return
             if isinstance(modal, QMessageBox):
                 self.unexpected_messages.append(
@@ -376,8 +330,6 @@ class SuggestedLabelWizardDriver:
                 return
             if not isinstance(modal, DataInterpretationPreviewDialog):
                 return
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
             if self.phase < 4:
                 if modal.step_stack.currentIndex() != self.phase:
                     return
@@ -392,24 +344,58 @@ class SuggestedLabelWizardDriver:
                     )
                     return
                 self.phase += 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+                left_click(modal.next_button)
                 return
             if modal.step_stack.currentIndex() != 4:
                 return
             if not modal.apply_button.isEnabled():
                 self._fail(
                     "Confirm and Import is disabled for suggested defaults: "
-                    f"facts={modal._submission_facts()!r}; "
+                    f"submission={modal._review_render().submission!r}; "
                     f"choices={modal.get_result().get('choices')!r}; "
                     f"placement={modal._review_label_placement_text()!r}",
                     modal,
                 )
                 return
-            self.apply_clicked_at = time.perf_counter()
             self.phase = 5
-            QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
+            left_click(modal.apply_button)
         except Exception as exc:
             self._fail(f"{type(exc).__name__}: {exc}", modal)
+
+
+def complete_event_values(
+    dialog: DataInterpretationPreviewDialog,
+    decisions: dict[str, tuple[str, str, str]],
+    *,
+    ordered: bool = False,
+    scroll_to_use: bool = False,
+) -> None:
+    """Exercise one visible role, use and class editor for each expected raw value."""
+    editor = dialog.event_value_editor
+    assert editor is not None and editor.isVisibleTo(dialog)
+    values = [
+        decision_value_text(label)
+        for label in editor.findChildren(QLabel, "DataImportValueDecisionValue")
+    ]
+    if ordered:
+        assert values == list(decisions)
+    else:
+        assert sorted(values) == sorted(decisions)
+
+    roles = editor.findChildren(QComboBox, "EventValueRoleSelector")
+    uses = editor.findChildren(QComboBox, "EventValueUseSelector")
+    names = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
+    assert len(roles) == len(uses) == len(names) == len(values)
+    for code, role_box, use_box, name_edit in zip(
+        values, roles, uses, names, strict=True
+    ):
+        role, use, name = decisions[code]
+        dialog.scroll_area.ensureWidgetVisible(use_box if scroll_to_use else role_box)
+        select_combo_data(role_box, role)
+        select_combo_data(use_box, use)
+        if name:
+            replace_line_edit_text(name_edit, name)
+    assert editor.is_complete(), editor.unresolved_values()
 
 
 def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> None:
@@ -433,26 +419,6 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
             "OpenNeuro value preview did not refresh to the selected `value` "
             f"column: {editor.unresolved_values()!r}"
         )
-    values = [
-        decision_value_text(label)
-        for label in editor.findChildren(QLabel)
-        if label.objectName() == "DataImportValueDecisionValue"
-    ]
-    role_selectors = editor.findChildren(QComboBox, "EventValueRoleSelector")
-    use_selectors = editor.findChildren(QComboBox, "EventValueUseSelector")
-    class_editors = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
-    if not (
-        len(values)
-        == len(role_selectors)
-        == len(use_selectors)
-        == len(class_editors)
-        == len(expected)
-    ):
-        raise AssertionError(
-            "OpenNeuro value controls are incomplete: "
-            f"values={values!r}, roles={len(role_selectors)}, "
-            f"uses={len(use_selectors)}, classes={len(class_editors)}."
-        )
     decisions = {
         raw_value: (
             ("response", "ignore", "")
@@ -463,22 +429,7 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
         )
         for raw_value in expected
     }
-    for raw_value, role_selector, use_selector, class_editor in zip(
-        values, role_selectors, use_selectors, class_editors, strict=True
-    ):
-        if raw_value not in decisions:
-            raise AssertionError(f"Unexpected OpenNeuro event value: {raw_value}")
-        role, use, class_name = decisions[raw_value]
-        dialog.scroll_area.ensureWidgetVisible(role_selector)
-        select_combo_data(role_selector, role)
-        select_combo_data(use_selector, use)
-        if class_name:
-            replace_line_edit_text(class_editor, class_name)
-    if not editor.is_complete():
-        raise AssertionError(
-            "OpenNeuro event-value decisions remain incomplete: "
-            f"{editor.unresolved_values()!r}"
-        )
+    complete_event_values(dialog, decisions)
     capture_teacher_ui(dialog, "openneuro-match-labels-dialog.png")
     value_table = editor.findChild(QFrame, "DataImportValueDecisionTable")
     if value_table is None:
@@ -490,144 +441,84 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
     )
 
 
-@dataclass
-class P300BidsWizardDriver:
-    modal_getter: Any
-    timer: QTimer = field(default_factory=QTimer)
-    phase: int = 0
-    errors: list[str] = field(default_factory=list)
-    trace: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
-    dialog: DataInterpretationPreviewDialog | None = None
-    fresh_review_count: int = 0
-    max_heartbeat_gap_seconds: float = 0.0
-    max_heartbeat_gap_context: str = "P300 shared modal driver"
-    last_heartbeat_at: float = field(default_factory=time.monotonic)
+def fail_with_runtime_state(
+    driver: Any,
+    panel: DatasetPanel,
+    reason: str,
+) -> None:
+    modal = visible_modal_dialog()
+    modal_name = type(modal).__name__ if modal is not None else "None"
+    step_index = (
+        modal.step_stack.currentIndex()
+        if isinstance(modal, DataInterpretationPreviewDialog)
+        else None
+    )
+    thread_pool = QThreadPool.globalInstance()
+    active_threads = thread_pool.activeThreadCount() if thread_pool is not None else -1
+    pytest.fail(
+        f"{reason}: phase={driver.phase}, trace={getattr(driver, 'trace', [])!r}, "
+        f"errors={driver.errors!r}, active_modal={modal_name}, "
+        f"step_index={step_index}, dialogs={len(getattr(driver, 'dialogs', []))}, "
+        f"max_threads={thread_pool.maxThreadCount() if thread_pool else -1}, "
+        f"active_commands={application_command_registry().active_count(panel)}, "
+        f"active_threads={active_threads}."
+    )
 
-    def start(self, interval_ms: int = 20) -> None:
-        self.timer.setInterval(interval_ms)
-        self.timer.timeout.connect(self._poll)
-        self.timer.start()
 
-    def stop(self) -> None:
-        self.timer.stop()
+def wait_for_import_publication(
+    qtbot, driver, runtime, panel, *, timeout=45000, expected_rows=1
+):
+    try:
+        qtbot.waitUntil(
+            lambda: bool(driver.errors)
+            or runtime.get_view_publication().state.interpretation.has_applied_interpretation,
+            timeout=timeout,
+        )
+    except QtBotTimeoutError:
+        fail_with_runtime_state(driver, panel, "apply timed out")
+    finally:
+        driver.timer.stop()
+    assert driver.errors == []
+    qtbot.waitUntil(
+        lambda: application_command_registry().active_count(panel) == 0, timeout=10000
+    )
+    # Rendering is queued separately from command completion.
+    qtbot.waitUntil(lambda: panel.table.rowCount() == expected_rows, timeout=5000)
 
-    def _fail(self, message: str, modal: QWidget | None) -> None:
-        self.errors.append(message)
-        self.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
 
-    def _poll(self) -> None:
-        heartbeat_at = time.monotonic()
-        heartbeat_gap = heartbeat_at - self.last_heartbeat_at
-        if heartbeat_gap > self.max_heartbeat_gap_seconds:
-            self.max_heartbeat_gap_seconds = heartbeat_gap
-            self.max_heartbeat_gap_context = f"phase={self.phase}"
-        self.last_heartbeat_at = heartbeat_at
-        modal = self.modal_getter()
-        try:
-            if isinstance(modal, EegSourceChooserDialog):
-                QTest.mouseClick(modal.choose_folder_button, Qt.MouseButton.LeftButton)
-                continue_button = modal.button_box.button(
-                    QDialogButtonBox.StandardButton.Ok
-                )
-                if continue_button is None or not continue_button.isEnabled():
-                    self._fail(
-                        "Import Data did not retain the selected P300 BIDS root.", modal
-                    )
-                    return
-                self.chooser_accepted_at = time.perf_counter()
-                QTest.mouseClick(continue_button, Qt.MouseButton.LeftButton)
-                return
-            if isinstance(modal, BidsSubjectSelectionDialog):
-                selected = modal.get_result()
-                if (
-                    not selected
-                    or modal.continue_button is None
-                    or not modal.continue_button.isEnabled()
-                ):
-                    self._fail("P300 BIDS subject selection cannot continue.", modal)
-                    return
-                self.trace.append("select BIDS subjects: " + ", ".join(selected))
-                QTest.mouseClick(modal.continue_button, Qt.MouseButton.LeftButton)
-                return
-            if isinstance(modal, QMessageBox):
-                yes_button = modal.button(QMessageBox.StandardButton.Yes)
-                if (
-                    modal.windowTitle() != "Dataset Resource Check"
-                    or yes_button is None
-                ):
-                    self._fail(
-                        f"Unexpected message box: {modal.windowTitle()}: {modal.text()}",
-                        modal,
-                    )
-                    return
-                self.trace.append("confirm resource check")
-                QTest.mouseClick(yes_button, Qt.MouseButton.LeftButton)
-                return
-            if not isinstance(modal, DataInterpretationPreviewDialog):
-                return
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
-            if self.dialog is None:
-                self.dialog = modal
-            elif modal is not self.dialog:
-                if self.phase != 4 or self.fresh_review_count:
-                    self._fail(
-                        "P300 wizard unexpectedly opened another review dialog.", modal
-                    )
-                    return
-                self.dialog = modal
-                self.fresh_review_count = 1
-                self.trace.append("fresh BIDS review")
-            if self.phase == 0:
-                self.trace.append("Choose EEG Data")
-                self.phase = 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 1:
-                self.trace.append("Load Labels")
-                self.phase = 2
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 2:
-                self.trace.append("Review Metadata")
-                complete_required_metadata(modal)
-                self.phase = 3
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 3:
-                if modal.rule_label_field_combo.currentData() != "value":
-                    self._fail(
-                        "OpenNeuro value is not the recommended label field.", modal
-                    )
-                    return
-                self.trace.append("Match Labels")
-                self.trace.append("accept recommended label field value")
-                QTest.mouseClick(
-                    modal.placement_method_buttons["time_field"],
-                    Qt.MouseButton.LeftButton,
-                )
-                select_combo_data(modal.time_field_combo, "onset")
-                complete_openneuro_event_values(modal)
-                self.trace.append("review OpenNeuro event values")
-                self.phase = 4
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 4:
-                if not modal.apply_button.isEnabled():
-                    self._fail(
-                        "Reviewed OpenNeuro P300 import did not enable Apply.", modal
-                    )
-                    return
-                self.trace.append("Review and Import")
-                self.trace.append("confirm and import")
-                capture_teacher_ui(modal, "openneuro-review-and-import.png")
-                self.apply_clicked_at = time.perf_counter()
-                self.phase = 5
-                QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
-        except Exception as exc:
-            self._fail(f"{type(exc).__name__}: {exc}", modal)
+def open_review_dialog(
+    qtbot,
+    service,
+    scan,
+    *,
+    choices=None,
+    size=(1220, 920),
+    initial_step=None,
+    validate_candidate=False,
+    expected_decision=None,
+):
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices or {}))
+    validation = execute_ok(
+        service,
+        ValidateInterpretationCommand(
+            candidate_id=preview.diagnostics["candidate"]["candidate_id"]
+            if validate_candidate
+            else None
+        ),
+    )
+    decision = validation.diagnostics["validation_decision"]
+    if expected_decision is not None:
+        assert decision["decision"] == expected_decision
+    dialog = DataInterpretationPreviewDialog(
+        parent=None,
+        scan_result=scan,
+        preview=preview.diagnostics["preview"],
+        validation_decision=decision,
+        choices=choices,
+        initial_step=initial_step,
+    )
+    qtbot.addWidget(dialog)
+    if size:
+        dialog.resize(*size)
+    dialog.show()
+    return dialog

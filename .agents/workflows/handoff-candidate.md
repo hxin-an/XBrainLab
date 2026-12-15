@@ -1,12 +1,15 @@
 # Workflow: Handoff Candidate
 
-最後更新：`2026-09-07`
-
 For authorized delivery/merge, follow `docs/validation/README.md`; no duplicate local full manifest.
 
 ## 1. Scope and source
 
 Check Git/PR identity and dirty ownership; preserve unrelated edits. Record behavior, protection and evidence gaps.
+Before declaring deep cleanup complete, inviting acceptance, opening a candidate or sending final
+manual steps, reconcile the original scope per [refactor review](refactor-slice.md). For the active
+phased cleanup run `python scripts/dev/audit_agent_guidance.py check --cleanup`. Missing proof or
+review, unknowns and rejected findings block all four actions even on green CI. Continue the next
+open item. Ask only for a concrete missing decision once independent work is exhausted.
 
 ## 2. Focused local evidence
 
@@ -31,13 +34,10 @@ A pass from another SHA/platform does not fill the gap.
 
 Apply the validation contract's data/native/Assistant triggers; run specialized checks locally only if CI
 lacks applicable evidence. Neither run the full manifest for unrelated changes nor call a reduced one complete.
+For installer or distribution claims, check [installed-user evidence](../skills/release-packaging-reviewer/SKILL.md).
 When a full release dossier is explicitly needed, run the unmodified canonical manifest.
 
 ## 4. Delivery and continuation
-
-After compaction, check plan, Git/PR and running sessions; execute the next unfinished step, not a
-final recovery summary. Preserve endpoint, source/worktree, remaining work, evidence, session IDs
-and blockers. Use commentary for progress; no duplicate work, new memory layer or expanded authority.
 
 Report exact commit/PR, scoped changes, local/CI evidence and manual steps. Apply root completion labels;
 desktop readiness can retain accepted Assistant limits, without promoting the Assistant to Stable.

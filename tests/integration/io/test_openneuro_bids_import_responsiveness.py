@@ -8,15 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from XBrainLab.backend.application import (
     ApplicationService,
     PreviewInterpretationCommand,
     ReviewInterpretationCommand,
     ScanSourceCommand,
-    data_interpretation_content_identity,
-    resource_guard,
 )
+from XBrainLab.backend.load_data import (
+    content_identity as data_interpretation_content_identity,
+)
+from XBrainLab.backend.load_data import import_resource_estimation
 from XBrainLab.backend.study import Study
 
 OPENNEURO_P300_ROOT = resolve_public_fixture_dir() / "openneuro-ds003061-p300"
@@ -114,7 +116,7 @@ def test_openneuro_subject_review_never_materializes_unselected_subjects(
 
     inspected_headers: list[Path] = []
     fingerprinted_files: list[Path] = []
-    original_inspect = resource_guard.inspect_eeglab_set_header
+    original_inspect = import_resource_estimation.inspect_eeglab_set_header
     original_fingerprint = data_interpretation_content_identity._stable_stream_sha256
 
     def _assert_selected(path: str | Path) -> Path:
@@ -134,7 +136,9 @@ def test_openneuro_subject_review_never_materializes_unselected_subjects(
         fingerprinted_files.append(resolved)
         return original_fingerprint(path)
 
-    monkeypatch.setattr(resource_guard, "inspect_eeglab_set_header", _inspect_selected)
+    monkeypatch.setattr(
+        import_resource_estimation, "inspect_eeglab_set_header", _inspect_selected
+    )
     monkeypatch.setattr(
         data_interpretation_content_identity,
         "_stable_stream_sha256",

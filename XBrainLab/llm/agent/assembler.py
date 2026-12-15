@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.chat_contract import (
     LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE,
     MAX_CHAT_MODEL_REQUEST_UTF8_BYTES,
 )
+from XBrainLab.llm.tools.base import BaseTool
 
 from ..action_contracts import AGENT_ACTION_CONTRACTS
 from ..pipeline_state import STAGE_CONFIG, PipelineStage, compute_pipeline_stage
@@ -21,10 +23,8 @@ from ..tools.application_surface import (
     application_tool_runtime,
 )
 from ..tools.schema_contract import tool_contract_for_llm
-from ..tools.tool_registry import ToolRegistry
 from .confirmation import running_training_identity
 from .context_encoding import (
-    MAX_UNTRUSTED_CONTEXT_BYTES,
     MAX_UNTRUSTED_STRING_CHARS,
     UntrustedContextItem,
     UntrustedContextSource,
@@ -50,18 +50,13 @@ class PromptToolPublication:
     """Exact tool names exposed to one model generation."""
 
     tool_names: frozenset[str]
-    workflow_stage: str = "unavailable"
     backend_generation: int | None = None
     blocked_reasons: tuple[tuple[str, str], ...] = ()
     training_run: TrainingRunIdentity | None = None
 
     @classmethod
     def empty(cls) -> PromptToolPublication:
-        return cls(
-            tool_names=frozenset(),
-            workflow_stage="unavailable",
-            backend_generation=None,
-        )
+        return cls(tool_names=frozenset())
 
     def permits(self, tool_name: str) -> bool:
         return tool_name in self.tool_names
@@ -110,7 +105,7 @@ Each parameters schema describes the complete arguments needed to execute an act
 
     def __init__(
         self,
-        tool_registry: ToolRegistry,
+        tool_registry: Mapping[str, BaseTool],
         study_state: Any,
         *,
         application_runtime: ApplicationToolRuntime | None = None,
@@ -131,33 +126,11 @@ Each parameters schema describes the complete arguments needed to execute an act
             else application_tool_runtime(study_state)
         )
         self.context_notes: list[str] = []
-        self._latest_context_items: tuple[UntrustedContextItem, ...] = ()
         self._latest_tool_publication = PromptToolPublication.empty()
-
-    def _get_stage_config(
-        self,
-        publication: ApplicationViewPublication | None = None,
-        *,
-        publication_unavailable: bool = False,
-    ) -> tuple[PipelineStage, dict[str, Any]]:
-        """Return the current pipeline stage and its configuration.
-
-        Returns:
-            A ``(stage, config)`` tuple where *config* contains
-            the ``"tools"`` key.
-
-        """
-        if publication_unavailable:
-            return PipelineStage.EMPTY, {
-                "tools": ["switch_panel"],
-            }
-        stage = compute_pipeline_stage(publication)
-        config = STAGE_CONFIG.get(stage, STAGE_CONFIG[PipelineStage.EMPTY])
-        return stage, config
 
     def _format_tools(
         self,
-        allowed_names: list[str],
+        allowed_names: frozenset[str],
         *,
         unavailable_actions: dict[str, str] | None = None,
     ) -> str:
@@ -175,14 +148,10 @@ Each parameters schema describes the complete arguments needed to execute an act
             array because the model must emit exactly one top-level object.
 
         """
-        allowed_set = set(allowed_names)
-        active_tools = [
-            t for t in self.registry.get_all_tools() if t.name in allowed_set
-        ]
+        active_tools = [t for t in self.registry.values() if t.name in allowed_names]
 
-        reply_parameters = model_proposal_schema()["allOf"][0]["then"]["properties"][
-            "parameters"
-        ]
+        schema = model_proposal_schema()
+        reply_parameters = schema["allOf"][0]["then"]["properties"]["parameters"]
         sections: list[str] = [
             "Reply contract (no action):",
             json.dumps(
@@ -224,87 +193,52 @@ Each parameters schema describes the complete arguments needed to execute an act
                 )
             )
 
-        sections.extend(self._final_output_reminder())
+        sections.extend(
+            (
+                "Final output reminder:",
+                "Response JSON schema (exactly two root fields):",
+                json.dumps(schema, separators=(",", ":")),
+                "Examples never supply values. Use only parameters in the "
+                "current user request. "
+                "Choose respond_to_user for an answer or question; choose a callable "
+                "action only for a requested, complete, enabled operation.",
+            )
+        )
         return "\n".join(sections)
 
-    @staticmethod
-    def _final_output_reminder() -> tuple[str, ...]:
-        """Separate the output shape from action execution parameter schemas."""
-        return (
-            "Final output reminder:",
-            "Response JSON schema (exactly two root fields):",
-            json.dumps(model_proposal_schema(), separators=(",", ":")),
-            "Examples never supply values. Use only parameters in the "
-            "current user request. "
-            "Choose respond_to_user for an answer or question; choose a callable "
-            "action only for a requested, complete, enabled operation.",
-        )
-
-    def _application_allowed_tools(
-        self,
-        fallback: list[str],
-        policy_read: PromptPolicyReadResult,
-    ) -> list[str]:
-        """Return tool names allowed by ApplicationService capability policy."""
-        registered_names = {tool.name for tool in self.registry.get_all_tools()}
-        model_tool_names = AGENT_ACTION_CONTRACTS.model_tool_names()
-        if not policy_read.policy_applies:
-            return sorted(
-                name
-                for name in fallback
-                if name in registered_names and name in model_tool_names
-            )
-        if policy_read.publication_error is not None:
-            return sorted(
-                name
-                for name in fallback
-                if name == "switch_panel"
-                and name in registered_names
-                and name in model_tool_names
-            )
-        return sorted(
-            name
-            for name in fallback
-            if name in registered_names
-            and name in model_tool_names
-            and name in policy_read.published_tools
-        )
+    def _read_scope(self) -> tuple[PromptPolicyReadResult, str, frozenset[str]]:
+        """Resolve stage and permissions afresh for retrieval and for generation."""
+        policy = read_prompt_policy(self.study_state, runtime=self.application_runtime)
+        publication = policy.publication
+        allowed = AGENT_ACTION_CONTRACTS.tool_names().intersection(self.registry)
+        if policy.policy_applies and policy.publication_error is None:
+            allowed = allowed.intersection(policy.published_tools)
+        if policy.publication_error is not None or (
+            publication is not None and not publication.usable
+        ):
+            return policy, "unavailable", allowed.intersection({"switch_panel"})
+        stage = compute_pipeline_stage(publication)
+        config = STAGE_CONFIG.get(stage, STAGE_CONFIG[PipelineStage.EMPTY])
+        return policy, stage.value, allowed.intersection(config["tools"])
 
     def rag_allowed_tool_names(self) -> frozenset[str]:
         """Return backend-stage-published tools whose examples may enter RAG."""
-        policy_read = read_prompt_policy(
-            self.study_state,
-            runtime=self.application_runtime,
-        )
-        publication = policy_read.publication
-        publication_unavailable = policy_read.publication_error is not None or (
-            publication is not None and not publication.usable
-        )
-        _stage, config = self._get_stage_config(
-            publication,
-            publication_unavailable=publication_unavailable,
-        )
-        allowed_tools = self._application_allowed_tools(
-            config["tools"],
-            policy_read,
-        )
-        return frozenset(allowed_tools)
+        _, _, allowed = self._read_scope()
+        return allowed
 
     def _unavailable_action_reason_map(
         self,
         policy_read: PromptPolicyReadResult,
         *,
-        callable_tools: set[str],
+        callable_tools: frozenset[str],
         workflow_stage: str,
     ) -> dict[str, str]:
         """Project non-callable registered targets from the same publication."""
         if not policy_read.policy_applies or policy_read.publication_error is not None:
             return {}
-        registered_targets = {
-            tool.name
-            for tool in self.registry.get_all_tools()
-            if tool.name in AGENT_ACTION_CONTRACTS.model_tool_names()
-        }
+        registered_targets = AGENT_ACTION_CONTRACTS.tool_names().intersection(
+            tool.name for tool in self.registry.values()
+        )
         backend_reasons = policy_read.blocked_reason_map()
         unavailable: dict[str, str] = {}
         for tool_name in sorted(registered_targets - callable_tools):
@@ -322,41 +256,18 @@ Each parameters schema describes the complete arguments needed to execute an act
         return unavailable
 
     def build_system_prompt(self) -> str:
-        """Construct the host-controlled policy and action-contract message.
+        """Build policy and publish only the permissions in that prompt."""
+        prompt, _, _ = self._assemble_prompt()
+        return prompt
 
-        Backend-owned stage and action contracts come from one publication.
-        User, data and RAG content stays in the separate typed untrusted-data
-        message published by ``get_messages``.
-
-        Returns:
-            Policy prose plus the request-scoped backend stage and tool contracts.
-
-        """
-        # Never retain permission from an earlier generation if prompt assembly
-        # fails partway through this call.
+    def _assemble_prompt(self) -> tuple[str, UntrustedContextItem, frozenset[str]]:
+        """Keep state local to the same read that supplied the tool catalog."""
         self._latest_tool_publication = PromptToolPublication.empty()
-        self._latest_context_items = ()
-        policy_read = read_prompt_policy(
-            self.study_state,
-            runtime=self.application_runtime,
-        )
+        policy_read, workflow_stage, allowed_tools = self._read_scope()
         publication = policy_read.publication
-        publication_unverified = publication is not None and not publication.usable
-        workflow_status_unavailable = (
-            policy_read.publication_error is not None or publication_unverified
-        )
-        stage, config = self._get_stage_config(
-            publication,
-            publication_unavailable=workflow_status_unavailable,
-        )
-        workflow_stage = "unavailable" if workflow_status_unavailable else stage.value
-        allowed_tools = self._application_allowed_tools(
-            config["tools"],
-            policy_read,
-        )
         unavailable_actions = self._unavailable_action_reason_map(
             policy_read,
-            callable_tools=set(allowed_tools),
+            callable_tools=allowed_tools,
             workflow_stage=workflow_stage,
         )
         tools_str = self._format_tools(
@@ -364,8 +275,7 @@ Each parameters schema describes the complete arguments needed to execute an act
             unavailable_actions=unavailable_actions,
         )
         self._latest_tool_publication = PromptToolPublication(
-            tool_names=frozenset(allowed_tools),
-            workflow_stage=workflow_stage,
+            tool_names=allowed_tools,
             backend_generation=policy_read.backend_generation,
             blocked_reasons=tuple(unavailable_actions.items()),
             training_run=(
@@ -377,22 +287,15 @@ Each parameters schema describes the complete arguments needed to execute an act
             ),
         )
 
-        context_items = [
-            UntrustedContextItem(
-                item_type="state_card",
-                source=UntrustedContextSource(
-                    kind="application_service_publication",
-                ),
-                data=self._state_card_payload(
-                    publication,
-                    workflow_stage=workflow_stage,
-                    backend_generation=policy_read.backend_generation,
-                    state_reliable=not workflow_status_unavailable,
-                ),
-            )
-        ]
-        context_items.extend(self._context_note_items(frozenset(allowed_tools)))
-        self._latest_context_items = tuple(context_items)
+        state_item = UntrustedContextItem(
+            item_type="state_card",
+            source=UntrustedContextSource(kind="application_service_publication"),
+            data=self._state_card_payload(
+                publication,
+                workflow_stage=workflow_stage,
+                backend_generation=policy_read.backend_generation,
+            ),
+        )
 
         prompt = self._ACTION_SYSTEM_PROMPT
         prompt += f"\nCurrent backend workflow stage: {workflow_stage}\n"
@@ -406,7 +309,7 @@ Each parameters schema describes the complete arguments needed to execute an act
             ),
         )
 
-        return prompt
+        return prompt, state_item, allowed_tools
 
     @staticmethod
     def _state_card_payload(
@@ -414,11 +317,11 @@ Each parameters schema describes the complete arguments needed to execute an act
         *,
         workflow_stage: str,
         backend_generation: int | None,
-        state_reliable: bool,
     ) -> dict[str, Any]:
         """Project only stage-relevant truth from one backend publication."""
+        state_reliable = workflow_stage != "unavailable"
         payload: dict[str, Any] = {
-            "workflow_stage": workflow_stage if state_reliable else "unavailable",
+            "workflow_stage": workflow_stage,
             "backend_generation": backend_generation,
             "state_reliable": state_reliable,
         }
@@ -485,52 +388,49 @@ Each parameters schema describes the complete arguments needed to execute an act
 
     def _context_note_items(
         self, allowed_tools: frozenset[str]
-    ) -> tuple[UntrustedContextItem, ...]:
-        """Decode internal RAG envelopes and label all other runtime notes."""
+    ) -> list[UntrustedContextItem]:
+        """Revalidate retrieved examples against the final generation scope."""
+        from ..rag.example_policy import prompt_example_from_metadata  # noqa: PLC0415
+
+        allowed = allowed_tools | {MODEL_RESPONSE_TOOL_NAME}
         items: list[UntrustedContextItem] = []
         for note in self.context_notes:
             decoded = decode_untrusted_context(note)
-            if decoded is not None:
-                for item in decoded:
-                    if item.item_type == "rag_example":
-                        if not isinstance(item.data, dict):
-                            continue
-                        from ..rag.example_policy import (  # noqa: PLC0415
-                            example_decision_name,
-                            prompt_example_from_metadata,
-                        )
-
-                        metadata = {
-                            "proposal": item.data.get("expected_proposal"),
-                            "source_text": item.data.get("input"),
-                        }
-                        if "prior_turn" in item.data:
-                            metadata["prior_turn"] = item.data["prior_turn"]
-                        example = prompt_example_from_metadata(metadata)
-                        if example is None or example_decision_name(metadata) not in (
-                            allowed_tools | {MODEL_RESPONSE_TOOL_NAME}
-                        ):
-                            continue
-                        items.append(
-                            UntrustedContextItem(
-                                item_type=item.item_type,
-                                source=item.source,
-                                data=example,
-                            )
-                        )
-                        continue
-                    items.append(item)
-                continue
-            items.append(
-                UntrustedContextItem(
-                    item_type="runtime_context",
-                    source=UntrustedContextSource(
-                        kind="assistant_runtime_context",
-                    ),
-                    data={"text": note},
+            if decoded is None:
+                items.append(
+                    UntrustedContextItem(
+                        item_type="runtime_context",
+                        source=UntrustedContextSource(kind="assistant_runtime_context"),
+                        data={"text": note},
+                    )
                 )
-            )
-        return tuple(items)
+                continue
+            for item in decoded:
+                if item.item_type == "state_card":
+                    continue
+                if item.item_type != "rag_example":
+                    items.append(item)
+                    continue
+                if not isinstance(item.data, dict) or "prior_turn" in item.data:
+                    continue
+                example = prompt_example_from_metadata(
+                    {
+                        "proposal": item.data.get("expected_proposal"),
+                        "source_text": item.data.get("input"),
+                    }
+                )
+                if (
+                    example is not None
+                    and example["expected_proposal"]["tool_name"] in allowed
+                ):
+                    items.append(
+                        UntrustedContextItem(
+                            item_type=item.item_type,
+                            source=item.source,
+                            data=example,
+                        )
+                    )
+        return items
 
     def add_context(self, text: str):
         """Add temporary data for the bounded untrusted-context message.
@@ -586,64 +486,37 @@ Each parameters schema describes the complete arguments needed to execute an act
         if type(history) is not list:
             raise TypeError("Assistant history must be an exact list.")
         latest_user_content = self._latest_user_content(history)
-        # Publish policy and its state from one atomic backend read before packing.
-        system_message = {
-            "role": "system",
-            "content": self.build_system_prompt(),
-        }
-        state_item = next(
-            item
-            for item in self._latest_context_items
-            if item.item_type == "state_card"
-        )
-        application_state = json.loads(encode_untrusted_context([state_item]))["items"][
-            0
-        ]["data"]
-        # Required state and current text survive optional reference packing.
-        request_context: dict[str, Any] = {
-            "application_state": application_state,
-            "current_user": {"text": latest_user_content},
-        }
+        prompt, state_item, allowed = self._assemble_prompt()
         if format_recovery:
-            system_message["content"] += (
-                "\n" + STRICT_TOOL_RESPONSE_PROMPT_POLICY.recovery_instructions()
-            )
-        latest_user_message = (
-            {
-                "role": "user",
-                "content": json.dumps(
-                    request_context, ensure_ascii=False, separators=(",", ":")
-                ),
+            prompt += "\n" + STRICT_TOOL_RESPONSE_PROMPT_POLICY.recovery_instructions()
+        messages = [{"role": "system", "content": prompt}]
+        if latest_user_content is not None:
+            request_context = {
+                "application_state": json.loads(encode_untrusted_context([state_item]))[
+                    "items"
+                ][0]["data"],
+                "current_user": {"text": latest_user_content},
             }
-            if latest_user_content is not None
-            else None
-        )
-        base_messages = [system_message]
-        if latest_user_message is not None:
-            base_messages.append(latest_user_message)
-        if (
-            self._serialized_utf8_size(base_messages)
-            > MAX_CHAT_MODEL_REQUEST_UTF8_BYTES
-        ):
-            raise PreconditionError(LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE)
-        messages: list[dict[str, Any]] = [system_message]
-
-        context_items = [
-            item
-            for item in self._latest_context_items
-            if item.item_type != "state_card"
-        ]
-        if context_items:
-            encoded_context = self._fit_context_to_request(
-                context_items,
-                system_message=system_message,
-                latest_user_message=latest_user_message,
+            messages.append(
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        request_context, ensure_ascii=False, separators=(",", ":")
+                    ),
+                }
             )
-            if encoded_context is not None:
-                messages.append({"role": "user", "content": encoded_context})
-        if latest_user_message is not None:
-            messages.append(latest_user_message)
+        remaining = MAX_CHAT_MODEL_REQUEST_UTF8_BYTES - self._serialized_utf8_size(
+            messages
+        )
+        if remaining < 0:
+            raise PreconditionError(LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE)
 
+        if self.context_notes:
+            context = self._fit_context_to_request(
+                self._context_note_items(allowed), remaining
+            )
+            if context is not None:
+                messages.insert(1, {"role": "user", "content": context})
         return messages
 
     def get_generation_request(
@@ -672,39 +545,28 @@ Each parameters schema describes the complete arguments needed to execute an act
     def _fit_context_to_request(
         self,
         context_items: list[UntrustedContextItem],
-        *,
-        system_message: dict[str, str],
-        latest_user_message: dict[str, str] | None,
+        remaining: int,
     ) -> str | None:
         """Pack intact ranked examples before optional runtime notes."""
-
-        def request_size(encoded_context: str) -> int:
-            messages = [
-                system_message,
-                {"role": "user", "content": encoded_context},
-            ]
-            if latest_user_message is not None:
-                messages.append(latest_user_message)
-            return self._serialized_utf8_size(messages)
-
         best: str | None = None
         selected: list[UntrustedContextItem] = []
         # Stable ordering keeps retrieval rank; notes never displace an example.
         ranked = sorted(context_items, key=lambda item: item.item_type != "rag_example")
         for item in ranked:
             candidate_items = [*selected, item]
-            candidate = encode_untrusted_context(
-                candidate_items,
-                max_chars=MAX_UNTRUSTED_CONTEXT_BYTES,
-            )
-            decoded = decode_untrusted_context(candidate) or ()
-            if any(
-                example.item_type == "rag_example" and example not in decoded
-                for example in candidate_items
-            ):
+            candidate = encode_untrusted_context(candidate_items)
+            # Inserting a compact JSON message adds one separator. Measure
+            # the outer escaping too, without re-encoding the policy or request.
+            message = {"role": "user", "content": candidate}
+            if self._serialized_utf8_size(message) + 1 > remaining:
                 continue
-            if request_size(candidate) > MAX_CHAT_MODEL_REQUEST_UTF8_BYTES:
-                continue
+            examples = [
+                entry for entry in candidate_items if entry.item_type == "rag_example"
+            ]
+            if examples:
+                decoded = decode_untrusted_context(candidate) or ()
+                if any(example not in decoded for example in examples):
+                    continue
             selected.append(item)
             best = candidate
         return best

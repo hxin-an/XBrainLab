@@ -51,14 +51,23 @@ def _run_window(mode):
     previews = []
     actual_show = MainWindow.show
 
-    def close_after_show(window):
-        shown.append((window.study, sys.excepthook))
-        actual_show(window)
-        window.script_btn.click()
-        dialog = window.findChild(PythonScriptDialog)
-        previews.append((dialog.export_button.isEnabled(), dialog.status_label.text()))
-        dialog.close()
-        QTimer.singleShot(0, window.close)
+    def close_after_show(self):
+        shown.append((self.study, sys.excepthook))
+        actual_show(self)
+        self.script_btn.click()
+
+        def read_preview():
+            dialog = self.findChild(PythonScriptDialog)
+            if dialog is None:
+                QTimer.singleShot(10, read_preview)
+                return
+            previews.append(
+                (dialog.export_button.isEnabled(), dialog.status_label.text())
+            )
+            dialog.close()
+            self.close()
+
+        QTimer.singleShot(0, read_preview)
 
     MainWindow.show = close_after_show
     if mode == "embedded":

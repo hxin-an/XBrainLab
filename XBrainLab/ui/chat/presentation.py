@@ -58,12 +58,7 @@ class ChatTurnPresentation:
             if not isinstance(value, str):
                 raise TypeError(f"Chat turn {field_name} must be a string.")
             object.__setattr__(self, field_name, " ".join(value.split()))
-        active = self.phase in {
-            ChatTurnPresentationPhase.WORKING,
-            ChatTurnPresentationPhase.WAITING,
-            ChatTurnPresentationPhase.APPLICATION_COMMAND,
-            ChatTurnPresentationPhase.STOPPING,
-        }
+        active = self.is_busy
         if active and (not self.primary_status or not self.step):
             raise ValueError("Active chat turns require a primary status and step.")
         if active and self.cancelability is ChatTurnCancelability.NONE:
@@ -151,21 +146,21 @@ def present_assistant_activity(
             else "Run the current XBrainLab action"
         )
         return ChatTurnPresentation.application_command(step)
-    if phase is AssistantTurnActivityPhase.PREPARING:
+    if phase in {
+        AssistantTurnActivityPhase.PREPARING,
+        AssistantTurnActivityPhase.THINKING,
+    }:
+        preparing = phase is AssistantTurnActivityPhase.PREPARING
         return ChatTurnPresentation(
             phase=ChatTurnPresentationPhase.WORKING,
-            primary_status="Preparing your request",
-            step="Checking the current EEG workflow",
+            primary_status="Preparing your request"
+            if preparing
+            else "Working on your request",
+            step="Checking the current EEG workflow"
+            if preparing
+            else "Planning the next safe step",
             cancelability=ChatTurnCancelability.CANCELLABLE,
-            cancelability_text=("You can stop before an XBrainLab action starts."),
-        )
-    if phase is AssistantTurnActivityPhase.THINKING:
-        return ChatTurnPresentation(
-            phase=ChatTurnPresentationPhase.WORKING,
-            primary_status="Working on your request",
-            step="Planning the next safe step",
-            cancelability=ChatTurnCancelability.CANCELLABLE,
-            cancelability_text=("You can stop before an XBrainLab action starts."),
+            cancelability_text="You can stop before an XBrainLab action starts.",
         )
     if phase is AssistantTurnActivityPhase.WAITING_FOR_DECISION:
         owner = activity.decision_owner

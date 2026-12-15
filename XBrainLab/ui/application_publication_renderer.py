@@ -34,6 +34,25 @@ def is_valid_application_view_publication(publication: object) -> bool:
     )
 
 
+def _render_status(
+    result: object, *, none_status: ObserverDeliveryStatus
+) -> ObserverDeliveryStatus:
+    """Only the desktop requires explicit acknowledgement for legacy callbacks."""
+    if result is None:
+        return none_status
+    if result is True or result is ObserverDeliveryStatus.DELIVERED:
+        return ObserverDeliveryStatus.DELIVERED
+    if result is False or result is ObserverDeliveryStatus.DEFERRED:
+        return ObserverDeliveryStatus.DEFERRED
+    return ObserverDeliveryStatus.FAILED
+
+
+def _retry_interval(attempts: int, limit: int) -> int:
+    if attempts >= limit:
+        return PANEL_PUBLICATION_RENDER_RECOVERY_INTERVAL_MS
+    return PANEL_PUBLICATION_RENDER_RETRY_INTERVAL_MS
+
+
 class ApplicationPublicationRenderLedger(QObject):
     """Coalesce panel publications and commit revisions only after rendering."""
 
@@ -73,12 +92,21 @@ class ApplicationPublicationRenderLedger(QObject):
     def pending_publication(self) -> ApplicationViewPublication | None:
         return self._pending_publication
 
-    @property
-    def render_in_progress(self) -> bool:
-        return self._render_in_progress
+    def finish_direct_render(
+        self, publication: ApplicationViewPublication | None
+    ) -> bool:
+        """A queued render commits after its callback returns successfully."""
+        if publication is None or self._render_in_progress:
+            return True
+        return self.record_rendered(publication)
 
-    def queue(self, publication: ApplicationViewPublication) -> bool:
-        """Queue a newer publication and re-arm only within its retry budget."""
+    def queue(
+        self,
+        publication: ApplicationViewPublication,
+        *,
+        apply_inline: Callable[[ApplicationViewPublication], bool] | None = None,
+    ) -> bool:
+        """Reject late events before panels change selections or settings."""
         if self._disposed:
             return False
         revision = publication.revision
@@ -94,10 +122,18 @@ class ApplicationPublicationRenderLedger(QObject):
                 self._timer.start(interval)
             return True
 
+        # Claim the revision before touching widgets. A synchronous callback
+        # may queue something newer or dispose the panel during the update.
         self._pending_publication = publication
         self._attempts = 0
-        self._timer.start(0)
-        return True
+        try:
+            if apply_inline is not None and apply_inline(publication):
+                return self.record_rendered(publication)
+            return not self._disposed
+        finally:
+            # A failed inline update still needs the normal render/retry path.
+            if self._pending_publication is publication:
+                self._timer.start(0)
 
     def record_rendered(self, publication: ApplicationViewPublication) -> bool:
         """Commit one successful direct or queued panel render."""
@@ -138,8 +174,9 @@ class ApplicationPublicationRenderLedger(QObject):
 
         self._render_in_progress = True
         try:
-            render_status = self._panel_render_status(
-                self._render_publication(publication)
+            render_status = _render_status(
+                self._render_publication(publication),
+                none_status=ObserverDeliveryStatus.DELIVERED,
             )
         except Exception:
             self._record_failed_attempt(publication, render_exception=True)
@@ -184,11 +221,7 @@ class ApplicationPublicationRenderLedger(QObject):
             self._timer.start(0)
 
     def _retry_interval(self) -> int:
-        return (
-            PANEL_PUBLICATION_RENDER_RECOVERY_INTERVAL_MS
-            if self._attempts >= PANEL_PUBLICATION_RENDER_MAX_ATTEMPTS
-            else PANEL_PUBLICATION_RENDER_RETRY_INTERVAL_MS
-        )
+        return _retry_interval(self._attempts, PANEL_PUBLICATION_RENDER_MAX_ATTEMPTS)
 
     def _should_log_failed_attempt(self) -> bool:
         """Keep persistent render recovery observable without flooding logs."""
@@ -196,19 +229,6 @@ class ApplicationPublicationRenderLedger(QObject):
             self._attempts <= PANEL_PUBLICATION_RENDER_MAX_ATTEMPTS
             or self._attempts % 120 == 0
         )
-
-    @staticmethod
-    def _panel_render_status(result: object) -> ObserverDeliveryStatus:
-        """Normalize typed results while preserving legacy panel callbacks."""
-        if result is ObserverDeliveryStatus.DELIVERED:
-            return ObserverDeliveryStatus.DELIVERED
-        if result is ObserverDeliveryStatus.DEFERRED or result is False:
-            return ObserverDeliveryStatus.DEFERRED
-        if isinstance(result, ObserverDeliveryStatus):
-            return ObserverDeliveryStatus.FAILED
-        if result is None or result is True:
-            return ObserverDeliveryStatus.DELIVERED
-        return ObserverDeliveryStatus.FAILED
 
     def cleanup(self) -> None:
         """Cancel queued and retry work without rendering during teardown."""
@@ -240,6 +260,7 @@ class DesktopApplicationPublicationRenderer(QObject):
         self._paused_for_shutdown = False
         self._disposed = False
         self._delivery_owner = object()
+        self._last_acknowledged_revision = 0
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._attempt_pending_render)
@@ -275,10 +296,15 @@ class DesktopApplicationPublicationRenderer(QObject):
     ) -> bool | ObserverDeliveryStatus:
         if self._disposed:
             return False
-        if not isinstance(publication, ApplicationViewPublication):
+        if not is_valid_application_view_publication(publication):
             logger.error("Desktop received an invalid application publication.")
             return False
+        # A worker's queued signal can arrive after a newer direct GUI signal.
+        if publication.revision <= self._last_acknowledged_revision:
+            return True
         pending = self._pending_publication
+        if pending is not None and publication.revision < pending.revision:
+            return ObserverDeliveryStatus.DEFERRED
         if pending is None or publication.revision > pending.revision:
             self._pending_publication = publication
             self._render_attempts = 0
@@ -304,8 +330,9 @@ class DesktopApplicationPublicationRenderer(QObject):
         if publication is None:
             return True
         try:
-            render_status = self._desktop_render_status(
-                self._render_publication(publication)
+            render_status = _render_status(
+                self._render_publication(publication),
+                none_status=ObserverDeliveryStatus.DEFERRED,
             )
         except Exception:
             self._schedule_retry()
@@ -341,6 +368,9 @@ class DesktopApplicationPublicationRenderer(QObject):
         if acknowledged is not True:
             self._retain_publication_for_retry(publication)
             return False
+        self._last_acknowledged_revision = max(
+            self._last_acknowledged_revision, publication.revision
+        )
 
         pending = self._pending_publication
         if pending is not None and pending.revision > publication.revision:
@@ -352,19 +382,6 @@ class DesktopApplicationPublicationRenderer(QObject):
         self._render_failures = 0
         self._retry_timer.stop()
         return True
-
-    @staticmethod
-    def _desktop_render_status(result: object) -> ObserverDeliveryStatus:
-        """Treat legacy False/None render results as retryable deferral."""
-        if result is ObserverDeliveryStatus.DELIVERED or result is True:
-            return ObserverDeliveryStatus.DELIVERED
-        if (
-            result is ObserverDeliveryStatus.DEFERRED
-            or result is False
-            or result is None
-        ):
-            return ObserverDeliveryStatus.DEFERRED
-        return ObserverDeliveryStatus.FAILED
 
     def _record_render_failure(
         self,
@@ -390,7 +407,7 @@ class DesktopApplicationPublicationRenderer(QObject):
         publication: ApplicationViewPublication,
     ) -> None:
         """Retain a failed delivery without replacing a newer revision."""
-        if self._disposed:
+        if self._disposed or publication.revision <= self._last_acknowledged_revision:
             return
         pending = self._pending_publication
         if pending is not None and pending.revision > publication.revision:
@@ -403,12 +420,11 @@ class DesktopApplicationPublicationRenderer(QObject):
 
     def _schedule_retry(self) -> None:
         self._render_attempts += 1
-        interval = (
-            PANEL_PUBLICATION_RENDER_RECOVERY_INTERVAL_MS
-            if self._render_attempts >= DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS
-            else PANEL_PUBLICATION_RENDER_RETRY_INTERVAL_MS
+        self._retry_timer.start(
+            _retry_interval(
+                self._render_attempts, DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS
+            )
         )
-        self._retry_timer.start(interval)
 
     def pause_for_shutdown(self) -> None:
         """Retain the newest revision without rendering into quiescing widgets."""

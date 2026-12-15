@@ -21,7 +21,7 @@ def ensure_command_allowed(
     _validate_confirmation_fields(command, name.value)
     capability = build_capability_policy(state).get(name)
     if not capability.enabled:
-        reasons = list(capability.reasons)
+        reasons = capability.reasons
         if (
             isinstance(command, SaliencyCommand)
             and command.method is None
@@ -35,14 +35,17 @@ def ensure_command_allowed(
         if reasons:
             raise PreconditionError("; ".join(reasons))
     if (
-        capability.confirmation_required or capability.requires_confirmation
-    ) and getattr(command, "confirmed", False) is not True:
+        capability.requires_confirmation
+        and getattr(command, "confirmed", False) is not True
+    ):
         raise ConfirmationRequiredError(f"{name.value} requires confirmation.")
 
 
 def _validate_confirmation_fields(command: Command, command_name: str) -> None:
     for field_name, value in vars(command).items():
-        if not _is_confirmation_field(field_name) or type(value) is bool:
+        if type(value) is bool or (
+            field_name != "confirmed" and not field_name.endswith("_confirmed")
+        ):
             continue
         received_type = type(value).__name__
         raise ApplicationError(
@@ -58,7 +61,3 @@ def _validate_confirmation_fields(command: Command, command_name: str) -> None:
                 "received_type": received_type,
             },
         )
-
-
-def _is_confirmation_field(name: str) -> bool:
-    return name == "confirmed" or name.endswith("_confirmed")

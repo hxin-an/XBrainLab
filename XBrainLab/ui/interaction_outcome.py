@@ -8,7 +8,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
-from typing import Any
+from weakref import ref
+
+from PyQt6.QtCore import QObject, pyqtSlot
 
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.utils.logger import logger
@@ -49,10 +51,6 @@ class InteractionOutcome:
                 layout=DiagnosticTextLayout.SINGLE_LINE,
             ),
         )
-
-    @property
-    def is_completed(self) -> bool:
-        return self.status is InteractionStatus.COMPLETED
 
     @classmethod
     def completed(cls, message: str = "") -> InteractionOutcome:
@@ -273,6 +271,25 @@ class InteractionCommandCallbacks:
             self._session._command_handed_off()
 
 
+class _ContextDestructionWatcher(QObject):
+    """Qt disconnects this receiver when its pending session releases it."""
+
+    def __init__(self, session: InteractionCompletionSession) -> None:
+        super().__init__()
+        self._session = ref(session)
+        self.context_ids: set[int] = set()
+
+    @pyqtSlot()
+    def context_destroyed(self) -> None:
+        # A zero-argument Qt slot never wraps a partially destroyed QWidget.
+        session = self._session()
+        if session is not None:
+            session._finish(
+                InteractionCompletionStatus.FAILED,
+                "The settings surface closed before its command callback completed.",
+            )
+
+
 class InteractionCompletionSession:
     """Own callback correlation across one possibly chained async UI action."""
 
@@ -297,7 +314,7 @@ class InteractionCompletionSession:
         self._pending_continuations = 0
         self._deferred_completion_message = ""
         self._terminal_event: InteractionCompletionEvent | None = None
-        self._watched_context_ids: set[int] = set()
+        self._context_watcher: _ContextDestructionWatcher | None = None
         self._lock = RLock()
 
     @property
@@ -309,11 +326,6 @@ class InteractionCompletionSession:
     def is_terminal(self) -> bool:
         with self._lock:
             return self._terminal_event is not None
-
-    @property
-    def terminal_event(self) -> InteractionCompletionEvent | None:
-        with self._lock:
-            return self._terminal_event
 
     def prepare_command(
         self,
@@ -344,7 +356,13 @@ class InteractionCompletionSession:
     def reserve_continuation(self) -> InteractionContinuationLease | None:
         """Reserve ownership for a follow-up dispatched after this callback returns."""
         with self._lock:
-            if self._terminal_event is not None or self._active_commands == 0:
+            if self._terminal_event is not None:
+                return None
+            # A bound retry may reopen a dialog whose destruction must precede
+            # dispatch. The originating command has already handed off by then.
+            if self._active_commands == 0 and not (
+                self._pending_continuations and current_interaction_completion() is self
+            ):
                 return None
             self._pending_continuations += 1
         return InteractionContinuationLease(self)
@@ -363,7 +381,8 @@ class InteractionCompletionSession:
                 return
             self._active_commands += 1
             self._scheduled_commands += 1
-        self._watch_context(context)
+        if isinstance(context, QObject):
+            self._watch_context(context)
 
     def _command_finished(
         self,
@@ -401,21 +420,25 @@ class InteractionCompletionSession:
                 "The UI command did not start its reported follow-up action.",
             )
 
-    def _can_start_continuation(self) -> bool:
+    def _continuation_baseline(self) -> tuple[int, int] | None:
         with self._lock:
-            return self._terminal_event is None and self._pending_continuations > 0
+            if self._terminal_event is not None or not self._pending_continuations:
+                return None
+            return self._scheduled_commands, self._pending_continuations
 
     def _continuation_start_finished(
         self,
         outcome: object,
         *,
-        scheduled_before: int,
+        baseline: tuple[int, int],
     ) -> bool:
         finish: tuple[InteractionCompletionStatus, str] | None = None
         accepted = False
         with self._lock:
             if self._terminal_event is not None:
                 return False
+            scheduled_before, pending_before = baseline
+            handed_off = self._pending_continuations > pending_before
             self._pending_continuations = max(0, self._pending_continuations - 1)
             if not isinstance(outcome, InteractionOutcome):
                 finish = (
@@ -423,7 +446,7 @@ class InteractionCompletionSession:
                     "The confirmed UI retry returned an invalid outcome.",
                 )
             elif outcome.status is InteractionStatus.ACCEPTED:
-                accepted = self._scheduled_commands > scheduled_before
+                accepted = handed_off or self._scheduled_commands > scheduled_before
                 if not accepted:
                     finish = (
                         InteractionCompletionStatus.FAILED,
@@ -465,29 +488,18 @@ class InteractionCompletionSession:
         )
         return True
 
-    def _scheduled_command_count(self) -> int:
-        with self._lock:
-            return self._scheduled_commands
-
-    def _watch_context(self, context: object) -> None:
-        context_id = id(context)
-        with self._lock:
-            if context_id in self._watched_context_ids:
-                return
-            self._watched_context_ids.add(context_id)
-        destroyed = getattr(context, "destroyed", None)
-        connect = getattr(destroyed, "connect", None)
-        if not callable(connect):
-            return
-
-        def _context_destroyed(*_args: Any) -> None:
-            self._finish(
-                InteractionCompletionStatus.FAILED,
-                "The settings surface closed before its command callback completed.",
-            )
-
+    def _watch_context(self, context: QObject) -> None:
         try:
-            connect(_context_destroyed)
+            with self._lock:
+                if self._terminal_event is not None:
+                    return
+                if self._context_watcher is None:
+                    self._context_watcher = _ContextDestructionWatcher(self)
+                watcher = self._context_watcher
+                context_id = id(context)
+                if context_id not in watcher.context_ids:
+                    context.destroyed.connect(watcher.context_destroyed)
+                    watcher.context_ids.add(context_id)
         except (RuntimeError, TypeError):
             self._finish(
                 InteractionCompletionStatus.FAILED,
@@ -511,6 +523,7 @@ class InteractionCompletionSession:
             if self._terminal_event is not None:
                 return
             self._terminal_event = event
+            self._context_watcher = None
             self._active_commands = 0
             self._pending_continuations = 0
         if not notify:
@@ -536,9 +549,11 @@ class InteractionContinuationLease:
         """Bind the session explicitly while starting exactly one continuation."""
         if not callable(callback):
             raise TypeError("Interaction continuation callback must be callable.")
-        if not self._claim() or not self._session._can_start_continuation():
+        if not self._claim():
             return False
-        scheduled_before = self._session._scheduled_command_count()
+        baseline = self._session._continuation_baseline()
+        if baseline is None:
+            return False
         try:
             with bind_interaction_completion(self._session):
                 outcome = callback()
@@ -550,7 +565,7 @@ class InteractionContinuationLease:
             return False
         return self._session._continuation_start_finished(
             outcome,
-            scheduled_before=scheduled_before,
+            baseline=baseline,
         )
 
     def fail(self, message: str) -> bool:

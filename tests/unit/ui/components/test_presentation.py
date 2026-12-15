@@ -1,4 +1,3 @@
-from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QLabel
 
 from XBrainLab.ui.components.presentation import ElidingComboBox, ResponsiveControlsBar
@@ -10,12 +9,13 @@ def test_eliding_combo_box_elides_display_without_losing_selection(qtbot):
     selection = "Fold 1: EEGNet with a deliberately long model label"
     payload = object()
     combo.addItem(selection, payload)
-    combo.resize(150, combo.sizeHint().height())
+    width = combo.fontMetrics().horizontalAdvance("Fold 1: EEGNet with a deliberately")
+    combo.resize(width, combo.sizeHint().height())
     combo.show()
     qtbot.wait(0)
 
-    assert combo.elideMode() == Qt.TextElideMode.ElideRight
-    assert combo.elided_current_text() != selection
+    visible = combo.elided_current_text()
+    assert visible.startswith("Fold") and visible.endswith(("…", "..."))
     assert combo.currentText() == selection
     assert combo.currentData() is payload
     assert combo.toolTip() == selection
@@ -114,7 +114,15 @@ def test_greedy_controls_reflow_for_width_membership_and_explicit_refresh(qtbot)
         > model.mapTo(bar, model.rect().topRight()).x()
     )
 
-    replacement.setText("A deliberately longer optional action requiring its own row")
+    # Choose a label that fits on its own but cannot share the current row,
+    # even with the narrower Windows offscreen font.
+    glyph_width = replacement.fontMetrics().horizontalAdvance("W")
+    replacement.setText("W" * ((bar.width() - 50) // glyph_width))
+    assert (
+        bar.width() - model.minimumWidth()
+        < replacement.sizeHint().width()
+        <= bar.width()
+    )
     bar.refresh_layout()
     qtbot.waitUntil(bar.is_wrapped)
     assert (

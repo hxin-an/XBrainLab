@@ -8,6 +8,7 @@ import unicodedata
 from typing import Any
 
 from XBrainLab.llm.tools.result_contract import (
+    PublicSafeResultProjection,
     ToolCommandResult,
     UiRequest,
     UiRequestKind,
@@ -46,6 +47,18 @@ def _require_exact_optional_feedback_text(
     return _require_exact_feedback_text(value, field_name=field_name)
 
 
+def _project_tool_feedback(result: ToolCommandResult) -> PublicSafeResultProjection:
+    """Apply the same redaction and size budget to chat and the internal trace."""
+    return public_safe_result_projection(
+        message=result.message,
+        blocked_reason=result.blocked_reason,
+        raw_result=result.raw_result,
+        state=result.state,
+        capability=result.capability,
+        diagnostics=result.diagnostics,
+    )
+
+
 def summarize_tool_result(
     command_name: str,
     success: bool,
@@ -61,22 +74,24 @@ def summarize_tool_result(
             return "I opened the requested workspace panel."
         return "The app needs input before this action can continue."
 
-    projection = public_safe_result_projection(
-        message=result.message,
-        blocked_reason=result.blocked_reason,
-        raw_result=result.raw_result,
-        state=result.state,
-        capability=result.capability,
-        diagnostics=result.diagnostics,
+    return _command_summary(
+        command_name, success, result, _project_tool_feedback(result)
     )
-    message = projection.message
+
+
+def _command_summary(
+    command_name: str,
+    success: bool,
+    result: ToolCommandResult,
+    projection: PublicSafeResultProjection,
+) -> str:
     result_tool_name = _require_exact_feedback_text(
         result.tool_name,
         field_name="Tool result name",
     )
     tool_name = result_tool_name or command_name
     label = tool_action_label(tool_name)
-    text = message.strip()
+    text = projection.message.strip()
 
     if not success:
         reason = (projection.blocked_reason or projection.message or "").strip()
@@ -188,6 +203,27 @@ def clean_reason(reason: str) -> str:
     return cleaned or "the workflow is missing required input."
 
 
+def execution_feedback(
+    command_name: str,
+    success: bool,
+    result: ToolCommandResult | UiRequest,
+) -> tuple[str, str]:
+    """Render chat and trace from a single bounded, redacted command result."""
+    if isinstance(result, UiRequest):
+        return (
+            summarize_tool_result(command_name, success, result),
+            format_tool_output(command_name, success, result),
+        )
+    name = _require_exact_feedback_text(
+        command_name, field_name="Tool summary command name"
+    )
+    projection = _project_tool_feedback(result)
+    return (
+        _command_summary(name, success, result, projection),
+        _command_output(result, projection),
+    )
+
+
 def format_tool_output(
     command_name: str,
     success: bool,
@@ -199,8 +235,8 @@ def format_tool_output(
         field_name="Tool output command name",
     )
     if isinstance(result, ToolCommandResult):
-        payload = compact_tool_payload(result)
-    elif isinstance(result, UiRequest):
+        return _command_output(result, _project_tool_feedback(result))
+    if isinstance(result, UiRequest):
         projection = public_safe_result_projection(
             message="UI request",
             raw_result=result.params,
@@ -216,7 +252,9 @@ def format_tool_output(
     return json.dumps(payload, ensure_ascii=False, default=str)
 
 
-def compact_tool_payload(result: ToolCommandResult) -> dict[str, Any]:
+def _command_output(
+    result: ToolCommandResult, projection: PublicSafeResultProjection
+) -> str:
     """Return bounded tool feedback for the internal conversation trace."""
     tool_name = _require_exact_feedback_text(
         result.tool_name,
@@ -225,14 +263,6 @@ def compact_tool_payload(result: ToolCommandResult) -> dict[str, Any]:
     command_name = _require_exact_optional_feedback_text(
         result.command_name,
         field_name="Tool result command name",
-    )
-    projection = public_safe_result_projection(
-        message=result.message,
-        blocked_reason=result.blocked_reason,
-        raw_result=result.raw_result,
-        state=result.state,
-        capability=result.capability,
-        diagnostics=result.diagnostics,
     )
     payload: dict[str, Any] = {
         "ok": result.ok,
@@ -262,7 +292,7 @@ def compact_tool_payload(result: ToolCommandResult) -> dict[str, Any]:
     diagnostics = compact_tool_diagnostics(projection.diagnostics)
     if diagnostics:
         payload["diagnostics"] = diagnostics
-    return payload
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def compact_state_summary(state: dict[str, Any] | None) -> dict[str, Any]:

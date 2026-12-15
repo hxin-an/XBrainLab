@@ -68,11 +68,7 @@ class TrainingRecommendationValues:
     def to_mapping(self) -> dict[TrainingRecommendationField, int | float | str]:
         """Return values keyed by the public recommendation fields."""
         return {
-            TrainingRecommendationField.EPOCHS: self.epochs,
-            TrainingRecommendationField.BATCH_SIZE: self.batch_size,
-            TrainingRecommendationField.LEARNING_RATE: self.learning_rate,
-            TrainingRecommendationField.OPTIMIZER: self.optimizer,
-            TrainingRecommendationField.EVALUATION_STRATEGY: (self.evaluation_strategy),
+            field: getattr(self, field.value) for field in TrainingRecommendationField
         }
 
     @classmethod
@@ -128,24 +124,8 @@ class TrainingRecommendation:
         values: Mapping[Any, int | float | str],
     ) -> TrainingRecommendation:
         """Apply explicitly edited values and retain their manual provenance."""
-        effective = self.values.to_mapping()
-        provenance = dict(self.provenance)
-        for raw_field, value in values.items():
-            try:
-                field = (
-                    raw_field
-                    if isinstance(raw_field, TrainingRecommendationField)
-                    else TrainingRecommendationField(str(raw_field))
-                )
-            except ValueError:
-                continue
-            effective[field] = value
-            provenance[field.value] = TrainingSettingProvenance.MANUAL
-
-        return replace(
-            self,
-            values=TrainingRecommendationValues.from_mapping(effective),
-            provenance=provenance,
+        return self.with_submitted_values(
+            values, edited_fields=frozenset(TrainingRecommendationField)
         )
 
     def with_submitted_values(
@@ -200,10 +180,10 @@ class TrainingRecommendation:
         recommendation: TrainingRecommendation,
     ) -> TrainingRecommendation:
         """Carry only current manual values into a new context recommendation."""
-        preserved = {
-            field: self.values.to_mapping()[field] for field in self.manual_fields
-        }
-        return recommendation.with_user_values(preserved)
+        values = self.values.to_mapping()
+        return recommendation.with_user_values(
+            {field: values[field] for field in self.manual_fields}
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,12 +233,13 @@ class TrainingRecommendationService:
         self._lock = RLock()
         self._current: TrainingRecommendation | None = None
         self._context_key: str | None = None
-        self._configuration_submission_pending: (
-            frozenset[TrainingRecommendationField] | None
+        self._pending: (
+            tuple[
+                frozenset[TrainingRecommendationField],
+                tuple[TrainingResourceRefinement, ...],
+            ]
+            | None
         ) = None
-        self._configuration_submission_refinements: tuple[
-            TrainingResourceRefinement, ...
-        ] = ()
 
     def note_configuration_submitted(
         self,
@@ -269,8 +250,7 @@ class TrainingRecommendationService:
     ) -> None:
         """Record exactly which recommendation fields the submitter edited."""
         with self._lock:
-            self._configuration_submission_pending = frozenset(edited_fields)
-            self._configuration_submission_refinements = tuple(refinements)
+            self._pending = frozenset(edited_fields), tuple(refinements)
 
     def for_state_snapshot(
         self,
@@ -279,13 +259,14 @@ class TrainingRecommendationService:
         current_option: Any | None,
     ) -> TrainingRecommendation | None:
         """Consume a pending submission or return matching cached state only."""
-        context_key = _detached_context_key(context)
         with self._lock:
-            if self._configuration_submission_pending is not None:
+            if self._pending is not None:
                 return self.recommend(context, current_option=current_option)
-            if self._context_key != context_key:
-                return None
-            return self._current
+            return (
+                self._current
+                if self._context_key == _context_fingerprint(context)
+                else None
+            )
 
     @contextmanager
     def adopt_for_new_session(
@@ -293,24 +274,13 @@ class TrainingRecommendationService:
     ) -> Iterator[None]:
         """Preserve submitted settings provenance across a study transfer."""
         with self._lock, source._lock:
-            previous = (
-                self._current,
-                self._context_key,
-                self._configuration_submission_pending,
-                self._configuration_submission_refinements,
-            )
-            self.clear()
-            self._current = source._current
-            self._context_key = source._context_key
+            previous = self._current, self._context_key, self._pending
+            self._current, self._context_key = source._current, source._context_key
+            self._pending = None
             try:
                 yield
             except BaseException:
-                (
-                    self._current,
-                    self._context_key,
-                    self._configuration_submission_pending,
-                    self._configuration_submission_refinements,
-                ) = previous
+                self._current, self._context_key, self._pending = previous
                 raise
             source.clear()
 
@@ -319,21 +289,24 @@ class TrainingRecommendationService:
         with self._lock:
             self._current = None
             self._context_key = None
-            self._configuration_submission_pending = None
-            self._configuration_submission_refinements = ()
+            self._pending = None
 
     def preview(
         self,
         context: TrainingRecommendationContext,
     ) -> TrainingRecommendation:
         """Calculate advisory values without changing submitted state or provenance."""
-        context_key = _detached_context_key(context)
         with self._lock:
-            current = self._current
-            if current is not None and self._context_key == context_key:
-                return current
-            baseline = self._build_recommendation(context)
-            return current.refresh_from(baseline) if current is not None else baseline
+            return self._preview(context, _context_fingerprint(context))
+
+    def _preview(
+        self, context: TrainingRecommendationContext, context_key: str
+    ) -> TrainingRecommendation:
+        current = self._current
+        if current is not None and self._context_key == context_key:
+            return current
+        baseline = self._build_recommendation(context)
+        return current.refresh_from(baseline) if current is not None else baseline
 
     def recommend(
         self,
@@ -342,21 +315,19 @@ class TrainingRecommendationService:
         current_option: Any | None = None,
     ) -> TrainingRecommendation:
         """Return a cached recommendation derived only from detached metadata."""
-        context_key = _detached_context_key(context)
-        option_values = _values_from_training_option(current_option)
+        context_key = _context_fingerprint(context)
         with self._lock:
-            recommendation = self.preview(context)
-
-            pending_fields = self._configuration_submission_pending
-            if pending_fields is not None:
+            recommendation = self._preview(context, context_key)
+            if self._pending is not None:
+                edited_fields, refinements = self._pending
+                option_values = _values_from_training_option(current_option)
                 if option_values is not None:
                     recommendation = recommendation.with_submitted_values(
                         option_values,
-                        edited_fields=pending_fields,
-                        refinements=self._configuration_submission_refinements,
+                        edited_fields=edited_fields,
+                        refinements=refinements,
                     )
-                self._configuration_submission_pending = None
-                self._configuration_submission_refinements = ()
+                self._pending = None
             self._current = recommendation
             self._context_key = context_key
             return recommendation
@@ -394,65 +365,10 @@ class TrainingRecommendationService:
             optimizer=profile.optimizer,
             evaluation_strategy=evaluation_strategy,
         )
-        batch_reason = (
-            f"Dataset cap {sample_cap}, epoch shape cap {shape_cap}, and "
-            f"metadata-only device cap {device_cap} produced batch size "
-            f"{batch_size}."
-        )
-        reasons = (
-            TrainingRecommendationReason(
-                TrainingRecommendationField.EPOCHS,
-                "model_family_and_sample_count",
-                (
-                    f"{profile.name} profile with {sample_count or 'unknown'} "
-                    "training samples sets a conservative epoch count."
-                ),
-            ),
-            TrainingRecommendationReason(
-                TrainingRecommendationField.BATCH_SIZE,
-                "dataset_shape_and_metadata_caps",
-                batch_reason,
-            ),
-            TrainingRecommendationReason(
-                TrainingRecommendationField.LEARNING_RATE,
-                "model_family_profile",
-                f"{profile.name} uses learning rate {profile.learning_rate:g}.",
-            ),
-            TrainingRecommendationReason(
-                TrainingRecommendationField.OPTIMIZER,
-                "model_family_profile",
-                f"{profile.name} uses {profile.optimizer} as its starting optimizer.",
-            ),
-            TrainingRecommendationReason(
-                TrainingRecommendationField.EVALUATION_STRATEGY,
-                "validation_availability",
-                (
-                    "Validation loss is available for checkpoint selection."
-                    if evaluation_strategy == VALIDATION_LOSS_STRATEGY
-                    else "No validation split is available, so the last epoch is used."
-                ),
-            ),
-        )
-        warnings = [_STARTING_POINT_WARNING, _FINAL_PREFLIGHT_WARNING]
-        if sample_count is None:
-            warnings.append(
-                "Training sample count is unavailable; a conservative data cap "
-                "was used."
-            )
-        elif sample_count < SMALL_DATASET_SAMPLE_LIMIT:
-            warnings.append(
-                "The training dataset is small; monitor overfitting and "
-                "validation stability."
-            )
-        if evaluation_strategy == LAST_EPOCH_STRATEGY:
-            warnings.append(
-                "No validation split is available; validation-based checkpoint "
-                "selection cannot be recommended."
-            )
         fingerprint = _context_fingerprint(
             context,
-            profile=profile,
-            recommended=recommended,
+            model_family=profile.name,
+            recommended_values=recommended.to_mapping(),
         )
         return TrainingRecommendation(
             context_fingerprint=fingerprint,
@@ -462,9 +378,81 @@ class TrainingRecommendationService:
                 field.value: TrainingSettingProvenance.RECOMMENDED
                 for field in TrainingRecommendationField
             },
-            reasons=reasons,
-            warnings=tuple(warnings),
+            reasons=_recommendation_reasons(
+                profile, recommended, sample_count, sample_cap, shape_cap, device_cap
+            ),
+            warnings=_recommendation_warnings(sample_count, evaluation_strategy),
         )
+
+
+def _recommendation_reasons(
+    profile: _ModelFamilyProfile,
+    recommended: TrainingRecommendationValues,
+    sample_count: int | None,
+    sample_cap: int,
+    shape_cap: int,
+    device_cap: int,
+) -> tuple[TrainingRecommendationReason, ...]:
+    batch_reason = (
+        f"Dataset cap {sample_cap}, epoch shape cap {shape_cap}, and "
+        f"metadata-only device cap {device_cap} produced batch size "
+        f"{recommended.batch_size}."
+    )
+    return (
+        TrainingRecommendationReason(
+            TrainingRecommendationField.EPOCHS,
+            "model_family_and_sample_count",
+            (
+                f"{profile.name} profile with {sample_count or 'unknown'} "
+                "training samples sets a conservative epoch count."
+            ),
+        ),
+        TrainingRecommendationReason(
+            TrainingRecommendationField.BATCH_SIZE,
+            "dataset_shape_and_metadata_caps",
+            batch_reason,
+        ),
+        TrainingRecommendationReason(
+            TrainingRecommendationField.LEARNING_RATE,
+            "model_family_profile",
+            f"{profile.name} uses learning rate {profile.learning_rate:g}.",
+        ),
+        TrainingRecommendationReason(
+            TrainingRecommendationField.OPTIMIZER,
+            "model_family_profile",
+            f"{profile.name} uses {profile.optimizer} as its starting optimizer.",
+        ),
+        TrainingRecommendationReason(
+            TrainingRecommendationField.EVALUATION_STRATEGY,
+            "validation_availability",
+            (
+                "Validation loss is available for checkpoint selection."
+                if recommended.evaluation_strategy == VALIDATION_LOSS_STRATEGY
+                else "No validation split is available, so the last epoch is used."
+            ),
+        ),
+    )
+
+
+def _recommendation_warnings(
+    sample_count: int | None, evaluation_strategy: str
+) -> tuple[str, ...]:
+    warnings = [_STARTING_POINT_WARNING, _FINAL_PREFLIGHT_WARNING]
+    if sample_count is None:
+        warnings.append(
+            "Training sample count is unavailable; a conservative data cap was used."
+        )
+    elif sample_count < SMALL_DATASET_SAMPLE_LIMIT:
+        warnings.append(
+            "The training dataset is small; monitor overfitting and "
+            "validation stability."
+        )
+    if evaluation_strategy == LAST_EPOCH_STRATEGY:
+        warnings.append(
+            "No validation split is available; validation-based checkpoint "
+            "selection cannot be recommended."
+        )
+    return tuple(warnings)
 
 
 def _profile_for_model(model_name: str | None) -> _ModelFamilyProfile:
@@ -555,36 +543,9 @@ def _values_from_training_option(
 
 def _context_fingerprint(
     context: TrainingRecommendationContext,
-    *,
-    profile: _ModelFamilyProfile,
-    recommended: TrainingRecommendationValues,
+    **details: Any,
 ) -> str:
-    payload = {
-        "profile_version": RECOMMENDATION_PROFILE_VERSION,
-        "model_name": context.model_name,
-        "model_params": context.model_params,
-        "model_family": profile.name,
-        "epoch_count": context.epoch_count,
-        "n_channels": context.n_channels,
-        "n_times": context.n_times,
-        "dataset_count": context.dataset_count,
-        "training_sample_count": context.training_sample_count,
-        "validation_sample_count": context.validation_sample_count,
-        "device": context.device,
-        "recommended_values": {
-            field.value: value for field, value in recommended.to_mapping().items()
-        },
-    }
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _detached_context_key(context: TrainingRecommendationContext) -> str:
+    """Hash the same inputs for the cache and the public recommendation."""
     payload = {
         "profile_version": RECOMMENDATION_PROFILE_VERSION,
         "model_name": context.model_name,
@@ -596,6 +557,7 @@ def _detached_context_key(context: TrainingRecommendationContext) -> str:
         "training_sample_count": context.training_sample_count,
         "validation_sample_count": context.validation_sample_count,
         "device": context.device,
+        **details,
     }
     encoded = json.dumps(
         payload,

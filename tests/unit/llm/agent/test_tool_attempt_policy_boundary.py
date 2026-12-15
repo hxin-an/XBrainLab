@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -10,11 +11,12 @@ import pytest
 from XBrainLab.backend.application.resource_preflight import (
     ResourceConfirmationChallenge,
 )
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.agent.assembler import PromptToolPublication
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
     ToolAttemptCoordinator,
+    ToolAttemptDecision,
     ToolAttemptRequest,
 )
 from XBrainLab.llm.agent.verifier import VerificationResult
@@ -22,49 +24,50 @@ from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
     ToolAvailabilityContext,
 )
+from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
 
-@dataclass(frozen=True)
-class _Tool:
-    requires_confirmation: bool = False
-    description: str = "Test tool"
-    parameters: dict[str, Any] | None = None
+class _Probe(Mapping[str, BaseTool]):
+    """Record admission order, including reads that must never happen."""
 
-
-class _Registry:
-    def __init__(self, tool: _Tool | None = None) -> None:
-        self.tool = tool or _Tool()
-
-    def get_tool(self, name: str) -> Any:
-        del name
-        return self.tool
-
-
-class _Verifier:
-    def __init__(self, *, valid: bool = True) -> None:
-        self.valid = valid
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def verify_tool_call(
-        self,
-        tool_call: tuple[str, dict[str, Any]],
-    ) -> VerificationResult:
-        self.calls.append(tool_call)
-        return VerificationResult(
-            self.valid,
-            None if self.valid else "schema mismatch",
+    def __init__(self, context, *, error=None, confirmation=False):
+        self.context = context
+        self.error = error
+        self.confirmation = confirmation
+        self.calls = []
+        self.coordinator = ToolAttemptCoordinator(
+            registry=self, verifier=self, context_source=self
         )
 
-
-class _ContextSource:
-    def __init__(self, context: ToolAvailabilityContext | None) -> None:
-        self.context = context
-        self.reads: list[str] = []
-
-    def get_context(self, tool_name: str) -> ToolAvailabilityContext | None:
-        self.reads.append(tool_name)
+    def get_context(self, tool_name):
+        self.calls.append(("context", tool_name))
         return self.context
+
+    def verify_tool_call(self, tool_call):
+        self.calls.append(("verify", tool_call))
+        return VerificationResult(self.error is None, self.error)
+
+    def __iter__(self):
+        if self.context is not None:
+            yield self.context.availability.tool_name
+
+    def __len__(self):
+        return int(self.context is not None)
+
+    def __getitem__(self, name: str) -> BaseTool:
+        self.calls.append(("registry", name))
+        if self.context is None or name != self.context.availability.tool_name:
+            raise KeyError(name)
+        return BaseTool(name, "Test tool", requires_confirmation=self.confirmation)
+
+
+def _blocked_result(
+    decision: ToolAttemptDecision, action: ToolAttemptAction
+) -> ToolCommandResult:
+    assert decision.action is action
+    assert decision.result is not None
+    return decision.result
 
 
 def _context(
@@ -105,110 +108,50 @@ def _request(
     )
 
 
-def _coordinator(
-    context: ToolAvailabilityContext | None,
-    *,
-    verifier: _Verifier | None = None,
-    tool: _Tool | None = None,
-) -> tuple[ToolAttemptCoordinator, _ContextSource, _Verifier]:
-    source = _ContextSource(context)
-    actual_verifier = verifier or _Verifier()
-    return (
-        ToolAttemptCoordinator(
-            registry=_Registry(tool),
-            verifier=actual_verifier,
-            context_source=source,
-        ),
-        source,
-        actual_verifier,
-    )
-
-
-def test_unpublished_tool_is_blocked_with_prompt_generation_before_context_read() -> (
-    None
-):
-    coordinator, source, verifier = _coordinator(_context("start_training"))
-    publication = PromptToolPublication(
-        tool_names=frozenset({"query_state"}),
-        backend_generation=47,
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "start_training",
-            text="Start training",
-            publication=publication,
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.PUBLICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.error_type == "tool_not_published"
-    assert decision.result.diagnostics == {
-        "publication_generation": 47,
-        "published_tool_count": 1,
-    }
-    assert source.reads == []
-    assert verifier.calls == []
-
-
-def test_unavailable_reference_reason_blocks_before_any_execution_boundary() -> None:
-    coordinator, source, verifier = _coordinator(_context("create_epochs"))
-    publication = PromptToolPublication(
-        tool_names=frozenset({"import_eeg_data", "switch_panel"}),
-        backend_generation=48,
-        blocked_reasons=(
-            ("create_epochs", "Load raw data before creating EEG epochs."),
-        ),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
+@pytest.mark.parametrize(
+    ("name", "text", "published", "generation", "reason"),
+    [
+        ("start_training", "Start training", ("query_state",), 47, None),
+        (
             "create_epochs",
-            text="Create epochs now.",
-            publication=publication,
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.PUBLICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.error_type == "precondition"
-    assert decision.result.blocked_reason == (
-        "Load raw data before creating EEG epochs."
-    )
-    assert decision.result.diagnostics == {
-        "publication_generation": 48,
-        "published_tool_count": 2,
-    }
-    assert source.reads == []
-    assert verifier.calls == []
-
-
-def test_unpublished_unregistered_tool_is_rejected_before_verification() -> None:
-    coordinator, source, verifier = _coordinator(_context("unregistered_tool"))
-    publication = PromptToolPublication(
-        tool_names=frozenset({"scan_source", "preview_interpretation"}),
-        backend_generation=47,
-    )
-
-    decision = coordinator.evaluate(
-        _request(
+            "Create epochs now.",
+            ("import_eeg_data", "switch_panel"),
+            48,
+            "Load raw data before creating EEG epochs.",
+        ),
+        (
             "unregistered_tool",
-            params={},
-            text="Run this command",
-            publication=publication,
-        )
+            "Run this command",
+            ("scan_source", "preview_interpretation"),
+            47,
+            None,
+        ),
+    ],
+)
+def test_unpublished_actions_block_before_context_or_verifier(
+    name, text, published, generation, reason
+):
+    probe = _Probe(_context(name))
+    publication = PromptToolPublication(
+        tool_names=frozenset(published),
+        backend_generation=generation,
+        blocked_reasons=((name, reason),) if reason else (),
     )
-
-    assert decision.action is ToolAttemptAction.PUBLICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.error_type == "tool_not_published"
-    assert source.reads == []
-    assert verifier.calls == []
+    decision = probe.coordinator.evaluate(
+        _request(name, text=text, publication=publication)
+    )
+    assert probe.calls == []
+    result = _blocked_result(decision, ToolAttemptAction.PUBLICATION_BLOCKED)
+    assert result.error_type == ("precondition" if reason else "tool_not_published")
+    assert result.blocked_reason == reason
+    assert result.diagnostics == {
+        "publication_generation": generation,
+        "published_tool_count": len(published),
+    }
 
 
 @pytest.mark.parametrize(
-    "tool_name",
+    "name",
     [
         "validate_interpretation",
         "apply_bandpass_filter",
@@ -216,381 +159,174 @@ def test_unpublished_unregistered_tool_is_rejected_before_verification() -> None
         "reset_preprocessing",
     ],
 )
-def test_stale_prompt_generation_blocks_immediate_execution(tool_name) -> None:
-    coordinator, source, verifier = _coordinator(_context(tool_name, generation=22))
-    publication = PromptToolPublication(
-        tool_names=frozenset({tool_name}),
-        backend_generation=21,
+def test_stale_prompt_generation_blocks_immediate_execution(name):
+    probe = _Probe(_context(name, generation=22))
+    decision = probe.coordinator.evaluate(
+        _request(name, text="Run the requested action.")
     )
-
-    decision = coordinator.evaluate(
-        _request(
-            tool_name,
-            text="Run the requested action.",
-            publication=publication,
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.PUBLICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.error_type == "stale_publication"
-    assert decision.result.diagnostics == {
+    assert probe.calls == [("context", name)]
+    result = _blocked_result(decision, ToolAttemptAction.PUBLICATION_BLOCKED)
+    assert result.error_type == "stale_publication"
+    assert result.diagnostics == {
         "prompt_generation": 21,
         "current_generation": 22,
     }
-    assert source.reads == [tool_name]
-    assert verifier.calls == []
 
 
-def test_published_tool_is_not_reclassified_from_host_text() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context("select_model", command_name="configure_training")
+def _evaluate(context, text, params, *, error=None, confirmation=False, other_tools=()):
+    """Verify the exact inputs and short circuit order, not just the final action."""
+    probe = _Probe(context, error=error, confirmation=confirmation)
+    name = context.availability.tool_name
+    proposal = _request(
+        name,
+        text=text,
+        params=dict(params),
+        publication=PromptToolPublication(
+            tool_names=frozenset((name, *other_tools)),
+            backend_generation=context.generation,
+        ),
     )
-
-    decision = coordinator.evaluate(_request("select_model", text="Start training"))
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == ["select_model"]
-    assert verifier.calls == [("select_model", {})]
-
-
-def test_explicit_continue_request_authorizes_current_backend_candidate() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context(
-            "preview_interpretation",
-            command_name="preview_interpretation",
-            generation=48,
-        )
-    )
-    publication = PromptToolPublication(
-        tool_names=frozenset({"preview_interpretation"}),
-        backend_generation=48,
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "preview_interpretation",
-            text=("Load /data/S04.edf and continue until a decision is needed."),
-            publication=publication,
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == ["preview_interpretation"]
-    assert verifier.calls == [("preview_interpretation", {})]
-
-
-def test_explicit_direct_parameter_value_reaches_execution_boundary() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context("resample_data", command_name="preprocess")
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "resample_data",
-            params={"rate": 128},
-            text="Resample the EEG data to 128 Hz.",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == ["resample_data"]
-    assert verifier.calls == [("resample_data", {"rate": 128})]
+    expected = [("context", name), ("verify", (name, dict(params)))]
+    decision = probe.coordinator.evaluate(proposal)
+    if decision.action in {
+        ToolAttemptAction.CONFIRMATION_REQUIRED,
+        ToolAttemptAction.EXECUTE,
+    }:
+        expected.append(("registry", name))
+    assert probe.calls == expected
+    assert decision.context is context
+    assert decision.params == params
+    return decision
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "params", "text"),
-    (
-        ("set_reference", {"method": "average"}, "Set the EEG reference."),
-        ("normalize_data", {"method": "z-score"}, "Normalize the EEG data."),
-    ),
+    ("name", "command", "text", "params"),
+    [
+        ("select_model", "configure_training", "Start training", {}),
+        (
+            "resample_data",
+            "preprocess",
+            "Resample the EEG data to 128 Hz.",
+            {"rate": 128},
+        ),
+        ("import_eeg_data", "scan_source", "I want to import data.", {}),
+        ("set_reference", "preprocess", "average", {"method": "average"}),
+        ("normalize_data", "preprocess", "z-score", {"method": "z-score"}),
+        (
+            "apply_bandpass_filter",
+            "preprocess",
+            "low 1 Hz, high 38 Hz",
+            {"low_freq": 1, "high_freq": 40},
+        ),
+    ],
 )
-def test_unprovided_direct_method_is_rejected_without_execution(
-    tool_name: str,
-    params: dict[str, Any],
-    text: str,
-) -> None:
-    coordinator, source, verifier = _coordinator(
-        _context(tool_name, command_name="preprocess"),
-        tool=_Tool(parameters={"type": "object", "required": list(params)}),
+def test_published_action_keeps_verifier_inputs(name, command, text, params):
+    decision = _evaluate(_context(name, command_name=command), text, params)
+    assert decision.action is ToolAttemptAction.EXECUTE
+
+
+@pytest.mark.parametrize(
+    ("name", "generation", "text", "others"),
+    [
+        (
+            "preview_interpretation",
+            48,
+            "Load /data/S04.edf and continue until a decision is needed.",
+            (),
+        ),
+        (
+            "apply_interpretation",
+            49,
+            "Continue with the reviewed recording.",
+            ("scan_source",),
+        ),
+    ],
+)
+def test_continue_wording_cannot_reclassify_a_published_action(
+    name, generation, text, others
+):
+    context = _context(name, command_name=name, generation=generation)
+    assert (
+        _evaluate(context, text, {}, other_tools=others).action
+        is ToolAttemptAction.EXECUTE
     )
 
-    decision = coordinator.evaluate(
-        _request(
-            tool_name,
-            params=params,
-            text=text,
-        )
-    )
 
+def test_explicit_dataset_info_request_authorizes_normalized_query_state():
+    context = _context(
+        "query_state", command_name="query_state", read_only=True, can_auto_execute=True
+    )
+    decision = _evaluate(context, "Show dataset info.", {"query": "state"})
+    assert decision.action is ToolAttemptAction.EXECUTE
+
+
+@pytest.mark.parametrize(
+    ("name", "method", "text"),
+    [
+        ("set_reference", "average", "Set the EEG reference."),
+        ("normalize_data", "z-score", "Normalize the EEG data."),
+    ],
+)
+def test_unprovided_direct_method_is_rejected_without_execution(name, method, text):
+    decision = _evaluate(
+        _context(name, command_name="preprocess"), text, {"method": method}
+    )
     assert decision.action is ToolAttemptAction.RESPOND
     assert decision.message
-    assert decision.params == params
     assert decision.result is None
-    assert decision.context == _context(tool_name, command_name="preprocess")
-    assert source.reads == [tool_name]
-    assert verifier.calls == [(tool_name, params)]
-
-
-def test_host_admission_does_not_grade_numeric_proposal_against_user_text() -> None:
-    coordinator, _source, _verifier = _coordinator(
-        _context("apply_bandpass_filter", command_name="preprocess"),
-        tool=_Tool(
-            parameters={"type": "object", "required": ["low_freq", "high_freq"]}
-        ),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "apply_bandpass_filter",
-            params={"low_freq": 1, "high_freq": 40},
-            text="low 1 Hz, high 38 Hz",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert decision.params == {"low_freq": 1, "high_freq": 40}
-
-
-def test_incomplete_direct_proposal_cannot_bypass_full_schema_validation() -> None:
-    verifier = _Verifier(valid=False)
-    coordinator, _source, observed_verifier = _coordinator(
-        _context("apply_bandpass_filter", command_name="preprocess"),
-        verifier=verifier,
-        tool=_Tool(
-            parameters={"type": "object", "required": ["low_freq", "high_freq"]}
-        ),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "apply_bandpass_filter",
-            params={"high_freq": 20},
-            text="20 Hz",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.message == "schema mismatch"
-    assert observed_verifier.calls == [("apply_bandpass_filter", {"high_freq": 20})]
-
-
-def test_inadmissible_partial_bandpass_keeps_schema_rejection() -> None:
-    verifier = _Verifier(valid=False)
-    coordinator, _source, observed_verifier = _coordinator(
-        _context("apply_bandpass_filter", command_name="preprocess"),
-        verifier=verifier,
-        tool=_Tool(
-            parameters={"type": "object", "required": ["low_freq", "high_freq"]}
-        ),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "apply_bandpass_filter",
-            params={"high_freq": 20, "unexpected": 1},
-            text="20 Hz",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert observed_verifier.calls == [
-        ("apply_bandpass_filter", {"high_freq": 20, "unexpected": 1})
-    ]
-
-
-def test_model_mapped_reversed_bandpass_reaches_schema_validation() -> None:
-    verifier = _Verifier(valid=False)
-    coordinator, _source, observed_verifier = _coordinator(
-        _context("apply_bandpass_filter", command_name="preprocess"),
-        verifier=verifier,
-        tool=_Tool(
-            parameters={"type": "object", "required": ["low_freq", "high_freq"]}
-        ),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "apply_bandpass_filter",
-            params={"low_freq": 40, "high_freq": 10},
-            text="10 Hz 40 Hz",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert observed_verifier.calls == [
-        ("apply_bandpass_filter", {"low_freq": 40, "high_freq": 10})
-    ]
-
-
-def test_numeric_proposal_still_requires_backend_capability() -> None:
-    coordinator, _source, _verifier = _coordinator(
-        _context("resample_data", enabled=False, command_name="preprocess"),
-        tool=_Tool(parameters={"type": "object", "required": ["rate"]}),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "resample_data",
-            params={"rate": 128},
-            text="Resample the EEG data.",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.result is not None
-    assert decision.result.blocked_reason == "Dataset is not ready."
-
-
-def test_import_eeg_data_proposal_is_not_blocked_by_host_english_intent_gate() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context("import_eeg_data", command_name="scan_source")
-    )
-
-    decision = coordinator.evaluate(
-        _request("import_eeg_data", text="I want to import data.")
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == ["import_eeg_data"]
-    assert verifier.calls == [("import_eeg_data", {})]
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "params", "reply"),
-    (
-        ("set_reference", {"method": "average"}, "average"),
-        ("normalize_data", {"method": "z-score"}, "z-score"),
-    ),
+    ("name", "params", "text"),
+    [
+        ("apply_bandpass_filter", {"high_freq": 20}, "20 Hz"),
+        ("apply_bandpass_filter", {"high_freq": 20, "unexpected": 1}, "20 Hz"),
+        ("apply_bandpass_filter", {"low_freq": 40, "high_freq": 10}, "10 Hz 40 Hz"),
+        ("resample_data", {"rate": 128}, "Resample to 128 Hz."),
+    ],
 )
-def test_current_turn_direct_methods_reach_execution_boundary(
-    tool_name: str,
-    params: dict[str, Any],
-    reply: str,
-) -> None:
-    coordinator, source, verifier = _coordinator(
-        _context(tool_name, command_name="preprocess")
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            tool_name,
-            params=params,
-            text=reply,
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == [tool_name]
-    assert verifier.calls == [(tool_name, params)]
+def test_current_turn_values_cannot_bypass_verification(name, params, text):
+    context = _context(name, command_name="preprocess")
+    decision = _evaluate(context, text, params, error="schema mismatch")
+    result = _blocked_result(decision, ToolAttemptAction.VERIFICATION_BLOCKED)
+    assert result.message == "schema mismatch"
 
 
-def test_current_turn_values_still_require_full_schema_verification() -> None:
-    coordinator, _source, verifier = _coordinator(
-        _context("resample_data", command_name="preprocess"),
-        verifier=_Verifier(valid=False),
-    )
-
-    decision = coordinator.evaluate(
-        _request("resample_data", params={"rate": 128}, text="Resample to 128 Hz.")
-    )
-
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert verifier.calls == [("resample_data", {"rate": 128})]
-
-
-def test_published_command_is_admitted_for_continue_wording() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context(
-            "apply_interpretation",
-            command_name="apply_interpretation",
-            generation=49,
-        )
-    )
-    publication = PromptToolPublication(
-        tool_names=frozenset({"scan_source", "apply_interpretation"}),
-        backend_generation=49,
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "apply_interpretation",
-            text="Continue with the reviewed recording.",
-            publication=publication,
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == ["apply_interpretation"]
-    assert verifier.calls == [("apply_interpretation", {})]
+@pytest.mark.parametrize(
+    ("name", "command", "params", "text"),
+    [
+        ("resample_data", "preprocess", {"rate": 128}, "Resample the EEG data."),
+        ("start_training", "train", {}, "Start training"),
+    ],
+)
+def test_disabled_capability_returns_generation_bound_block_result(
+    name, command, params, text
+):
+    context = _context(name, enabled=False, command_name=command)
+    decision = _evaluate(context, text, params)
+    result = _blocked_result(decision, ToolAttemptAction.CAPABILITY_BLOCKED)
+    assert result.blocked_reason == "Dataset is not ready."
+    assert result.diagnostics == {"publication_generation": 21}
 
 
-def test_explicit_dataset_info_request_authorizes_normalized_query_state() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context(
-            "query_state",
-            command_name="query_state",
-            read_only=True,
-            can_auto_execute=True,
-        )
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            "query_state",
-            params={"query": "state"},
-            text="Show dataset info.",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert source.reads == ["query_state"]
-    assert len(verifier.calls) == 1
-
-
-def test_long_running_capability_requires_confirmation_from_single_context() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context(
-            "start_training",
-            command_name="train",
-            long_running=True,
-        )
-    )
-
-    decision = coordinator.evaluate(_request("start_training", text="Start training"))
-
+def test_long_running_capability_requires_confirmation_from_single_context():
+    context = _context("start_training", command_name="train", long_running=True)
+    decision = _evaluate(context, "Start training", {})
     assert decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED
     assert decision.context is not None
     assert decision.context.generation == 21
-    assert source.reads == ["start_training"]
-    assert len(verifier.calls) == 1
-
-
-def test_disabled_capability_returns_generation_bound_block_result() -> None:
-    coordinator, source, _verifier = _coordinator(
-        _context(
-            "start_training",
-            enabled=False,
-            command_name="train",
-        )
-    )
-
-    decision = coordinator.evaluate(_request("start_training", text="Start training"))
-
-    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.result is not None
-    assert decision.result.blocked_reason == "Dataset is not ready."
-    assert decision.result.diagnostics == {"publication_generation": 21}
-    assert source.reads == ["start_training"]
 
 
 def test_confirmation_fields_are_owned_by_coordinator() -> None:
-    coordinator, _source, _verifier = _coordinator(_context("start_training"))
+    coordinator = _Probe(
+        _context("start_training", requires_confirmation=True)
+    ).coordinator
     params = {"append": True}
-    assert coordinator.confirmed_params(
-        "start_training",
-        params,
+    decision = coordinator.evaluate(
+        _request("start_training", params=params, text="Start training")
+    )
+    pending = replace(
+        decision,
         confirmation_kind="resource_preflight",
         resource_preflight_receipt=ResourceConfirmationChallenge(
             challenge_id="receipt-1",
@@ -600,7 +336,8 @@ def test_confirmation_fields_are_owned_by_coordinator() -> None:
             scope_fingerprint="scope-1",
             ttl_seconds=120.0,
         ),
-    ) == {
+    )
+    assert coordinator.approved_params(pending) == {
         "append": True,
         "confirmed": True,
         "resource_preflight_confirmed": True,
@@ -610,16 +347,8 @@ def test_confirmation_fields_are_owned_by_coordinator() -> None:
 
 
 def test_resource_warning_becomes_training_bound_typed_confirmation() -> None:
-    coordinator, source, verifier = _coordinator(
-        _context("start_training", command_name="train", long_running=True)
-    )
-    initial = coordinator.evaluate(
-        _request(
-            "start_training",
-            params={"append": True},
-            text="Start training",
-        )
-    )
+    context = _context("start_training", command_name="train", long_running=True)
+    initial = _evaluate(context, "Start training", {"append": True})
     assert initial.action is ToolAttemptAction.CONFIRMATION_REQUIRED
     warning = ToolCommandResult.failure(
         "start_training",
@@ -639,7 +368,7 @@ def test_resource_warning_becomes_training_bound_typed_confirmation() -> None:
         },
     )
 
-    confirmation = coordinator.resource_confirmation(initial, warning)
+    confirmation = ToolAttemptCoordinator.resource_confirmation(initial, warning)
 
     assert confirmation is not None
     assert confirmation.action is ToolAttemptAction.CONFIRMATION_REQUIRED
@@ -658,12 +387,10 @@ def test_resource_warning_becomes_training_bound_typed_confirmation() -> None:
     assert confirmation.context is not None
     assert confirmation.context.generation == 21
     assert confirmation.message == warning.message
-    assert source.reads == ["start_training"]
-    assert verifier.calls == [("start_training", {"append": True})]
 
 
 def test_resource_warning_without_backend_receipt_fails_closed() -> None:
-    coordinator, _source, _verifier = _coordinator(_context("start_training"))
+    coordinator = _Probe(_context("start_training")).coordinator
     initial = coordinator.evaluate(_request("start_training", text="Start training"))
     warning = ToolCommandResult.failure(
         "start_training",
@@ -723,7 +450,7 @@ def test_stop_proposal_requires_the_verified_prompt_run(generation, condition):
         },
         policy_error="publication unavailable" if condition == "policy_error" else None,
     )
-    coordinator, _source, _verifier = _coordinator(context)
+    coordinator = _Probe(context).coordinator
     publication = PromptToolPublication(
         tool_names=frozenset({"stop_training"}),
         backend_generation=21,
@@ -743,3 +470,103 @@ def test_stop_proposal_requires_the_verified_prompt_run(generation, condition):
         }
         assert decision.result is not None
         assert not decision.result.ok
+
+
+def _query_context(**policy):
+    return _context("query_state", command_name="query_state", generation=17, **policy)
+
+
+def test_schema_rejection_prevents_registry_and_confirmation_checks():
+    context = _query_context()
+    decision = _evaluate(
+        context, "Show current workflow state", {}, error="schema mismatch"
+    )
+    result = _blocked_result(decision, ToolAttemptAction.VERIFICATION_BLOCKED)
+    assert result.message == "schema mismatch"
+    assert result.error_type == "input"
+    assert result.state == {"state_reliable": True}
+    assert result.capability == context.availability.to_dict()
+    assert result.diagnostics == {"publication_generation": 17}
+
+
+def test_capability_block_prevents_registry_lookup():
+    decision = _evaluate(
+        _query_context(enabled=False), "Show current workflow state", {}
+    )
+    result = _blocked_result(decision, ToolAttemptAction.CAPABILITY_BLOCKED)
+    assert result.diagnostics["publication_generation"] == 17
+
+
+def test_tool_and_backend_confirmation_metadata_share_one_boundary():
+    decision = _evaluate(
+        _query_context(requires_confirmation=True),
+        "Show current workflow state",
+        {},
+        confirmation=True,
+    )
+    assert decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED
+    assert decision.context is not None
+    assert decision.context.generation == 17
+
+
+def test_missing_context_fails_closed_without_controller_fallback():
+    probe = _Probe(None)
+    publication = PromptToolPublication(
+        tool_names=frozenset({"query_state"}), backend_generation=17
+    )
+    decision = probe.coordinator.evaluate(
+        _request(
+            "query_state", text="Show current workflow state", publication=publication
+        )
+    )
+    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
+    assert decision.context is not None and decision.context.policy_error is not None
+    assert decision.result is not None and decision.result.error_type == "runtime"
+    assert probe.calls == [("context", "query_state"), ("verify", ("query_state", {}))]
+
+
+def test_schema_rejection_does_not_rewrite_verifier_message_from_prompt(tmp_path):
+    eeg_path = tmp_path / "A01T.gdf"
+    eeg_path.touch()
+    context = _context("scan_source", generation=17, command_name="scan_source")
+    decision = _evaluate(
+        context,
+        f"Load {eeg_path}",
+        {"source_path": str(eeg_path)},
+        error="Missing required parameter(s): source_path",
+    )
+    result = _blocked_result(decision, ToolAttemptAction.VERIFICATION_BLOCKED)
+    assert result.message == "Required input: source_path"
+
+
+def test_admission_preserves_the_exact_proposal_and_detaches_parameters():
+    params = {"rate": 128}
+    command = _Probe(_query_context()).coordinator.admit_proposal(
+        ("resample_data", params), execution_count=0, cancelled=False
+    )
+    assert command is not None
+    assert command == ("resample_data", {"rate": 128})
+    assert command[1] is not params
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "text"),
+    [
+        (
+            "apply_bandpass_filter",
+            {"low_freq": 4.0, "high_freq": 38.0},
+            "Apply a 4 to 38 Hz bandpass filter.",
+        ),
+        (
+            "apply_bandpass_filter",
+            {"low_freq": 4, "high_freq": 18},
+            "Band-pass filter the recording between four hertz and eighteen hertz.",
+        ),
+        ("apply_notch_filter", {"freq": 50}, "Notch filter at fifty hertz."),
+        ("resample_data", {"rate": 128}, "Resample to one hundred twenty-eight Hz."),
+        ("apply_notch_filter", {"freq": 50}, "Apply the requested notch filter."),
+    ],
+)
+def test_numeric_admission_does_not_reparse_user_numbers(name, params, text):
+    decision = _evaluate(_context(name, command_name=name, generation=17), text, params)
+    assert decision.action is ToolAttemptAction.EXECUTE

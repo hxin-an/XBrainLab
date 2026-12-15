@@ -3,31 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import NotRequired, TypedDict
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.report_data_interpretation_format_matrix import (
     capture_public_fixture_facts,
 )
-from scripts.dev.run_public_cross_source_training_smoke import (
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_TRAINING_FIXTURES,
-    _apply_reviewed_internal_event_import,
+    PublicTrainingFixture,
+    apply_reviewed_internal_event_import,
+    preprocess_public_epoch,
+    train_public_epoch,
+    verify_public_training,
 )
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
-from XBrainLab.backend.application import (
-    ApplicationService,
-    CommandName,
-    ConfigureTrainingCommand,
-    CreateEpochCommand,
-    PreprocessCommand,
-    PreprocessOperation,
-    QueryStateCommand,
-    SaveDatasetSplitCommand,
-    TrainCommand,
-)
+from XBrainLab.backend.application import ApplicationService, CommandResult
 from XBrainLab.backend.training.record import RecordKey
 
 pytestmark = pytest.mark.optional_public_fixture
@@ -36,25 +28,10 @@ ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_DATA_DIR = resolve_public_fixture_dir()
 
 
-class PublicTrainingFixture(TypedDict):
-    name: str
-    filename: str
-    source_family: str
-    label_event_ids: list[str]
-    epoch_event_ids: list[str]
-    not_label_event_ids: list[str]
-    class_map: dict[str, str]
-    run_event_mappings: dict[str, dict[str, str]]
-    tmin: float
-    tmax: float
-    expected_epoch_block: NotRequired[str]
-    split_ratio: NotRequired[float]
-
-
-def _build_public_training_service(
+def _prepare_public_epoch(
     fixture: PublicTrainingFixture,
     request: pytest.FixtureRequest,
-) -> ApplicationService:
+) -> tuple[ApplicationService, CommandResult, CommandResult]:
     filepath = PUBLIC_DATA_DIR / str(fixture["filename"])
     if not filepath.exists():
         pytest.skip(f"Public fixture not downloaded at {filepath}")
@@ -71,8 +48,14 @@ def _build_public_training_service(
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    _apply_reviewed_internal_event_import(service, filepath, fixture)
-    return service
+    apply_reviewed_internal_event_import(service, filepath, fixture)
+    normalize_result, epoch_result = preprocess_public_epoch(service, fixture)
+    assert normalize_result.ok is True
+    assert (
+        normalize_result.diagnostics["normalization_scope"] == "per_epoch_per_channel"
+    )
+    assert normalize_result.diagnostics["raw_requests_deferred"] == 1
+    return service, normalize_result, epoch_result
 
 
 @pytest.mark.parametrize("fixture", PUBLIC_TRAINING_FIXTURES, ids=lambda f: f["name"])
@@ -82,44 +65,9 @@ def test_public_cross_source_training_smoke(
     request: pytest.FixtureRequest,
 ) -> None:
     """Event-rich public fixtures should support a one-epoch training smoke."""
-    service = _build_public_training_service(fixture, request)
-
-    filter_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        ),
-    )
-    normalize_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z score",
-        ),
-    )
-    epoch_result = service.execute(
-        CreateEpochCommand(
-            t_min=float(fixture["tmin"]),
-            t_max=float(fixture["tmax"]),
-            event_ids=list(fixture["epoch_event_ids"]),
-        ),
-    )
-    split_ratio = float(fixture["split_ratio"])
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=split_ratio,
-            val_ratio=split_ratio,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
-
-    assert filter_result.ok is True
-    assert normalize_result.ok is True
-    assert normalize_result.diagnostics["normalization_scope"] == (
-        "per_epoch_per_channel"
-    )
-    assert normalize_result.diagnostics["raw_requests_deferred"] == 1
+    service, normalize_result, epoch_result = _prepare_public_epoch(fixture, request)
+    assert "split_ratio" in fixture
+    output_root = tmp_path / "test-public-output"
     assert normalize_result.diagnostics["recording_statistics_used"] is False
     assert epoch_result.ok is True
     assert epoch_result.diagnostics["deferred_normalization_applied_count"] == 1
@@ -133,31 +81,12 @@ def test_public_cross_source_training_smoke(
     }
     assert epoch_result.state.epoch.epoch_count is not None
     assert epoch_result.state.epoch.epoch_count > 0
+    dataset_result, train_result = train_public_epoch(
+        service, epoch_result, fixture["split_ratio"], output_root
+    )
     assert dataset_result.ok is True
     assert dataset_result.state.dataset.split_spec_saved is True
     assert dataset_result.state.dataset.available is False
-
-    assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok is True
-    output_root = tmp_path / "test-public-output"
-    assert (
-        service.execute(
-            ConfigureTrainingCommand(
-                output_dir=str(output_root),
-                device="cpu",
-                epoch=1,
-                batch_size=8,
-                learning_rate=0.001,
-                save_checkpoints_every=1,
-                evaluation_option="val_acc",
-            ),
-        ).ok
-        is True
-    )
-    assert service.get_capabilities().get(CommandName.TRAIN).available is True
-
-    train_result = service.execute(
-        TrainCommand(confirmed=True, interactive=False),
-    )
 
     assert train_result.ok is True
     assert train_result.diagnostics["split_preparation"]["split_audit"] == {
@@ -181,15 +110,12 @@ def test_public_cross_source_training_smoke(
     assert train_result.state.training.plan_count == 1
     assert train_result.state.training.run_count == 1
     assert train_result.state.training.finished_run_count == 1
-    history = service.execute(
-        QueryStateCommand(query="training_history"),
-    )
+    history = verify_public_training(service, train_result, output_root)
     assert history.ok is True
     assert history.diagnostics["row_count"] == 1
     train_metrics = history.diagnostics["rows"][0]["metrics"]["train"]
     assert RecordKey.LOSS in train_metrics
     assert RecordKey.ACC in train_metrics
-    verify_real_training_artifacts(output_root)
 
 
 @pytest.mark.parametrize("fixture", PUBLIC_EPOCH_ONLY_FIXTURES, ids=lambda f: f["name"])
@@ -198,35 +124,8 @@ def test_public_cross_source_import_preprocess_boundary(
     request: pytest.FixtureRequest,
 ) -> None:
     """Boundary fixtures must not be relabeled to manufacture training evidence."""
-    service = _build_public_training_service(fixture, request)
-
-    filter_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        ),
-    )
-    normalize_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z score",
-        ),
-    )
-    epoch_result = service.execute(
-        CreateEpochCommand(
-            t_min=float(fixture["tmin"]),
-            t_max=float(fixture["tmax"]),
-            event_ids=list(fixture["epoch_event_ids"]),
-        ),
-    )
-
-    assert filter_result.ok is True
-    assert normalize_result.ok is True
-    assert normalize_result.diagnostics["normalization_scope"] == (
-        "per_epoch_per_channel"
-    )
-    assert normalize_result.diagnostics["raw_requests_deferred"] == 1
+    _, _, epoch_result = _prepare_public_epoch(fixture, request)
+    assert "expected_epoch_block" in fixture
     assert epoch_result.failed is True
     assert fixture["expected_epoch_block"] in epoch_result.message
     assert epoch_result.state.epoch.available is False

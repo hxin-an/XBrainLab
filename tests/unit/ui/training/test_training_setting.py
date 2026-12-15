@@ -1,6 +1,6 @@
+from contextlib import contextmanager
 from copy import deepcopy
-from typing import cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -15,6 +15,8 @@ from PyQt6.QtWidgets import (
     QScrollArea,
 )
 
+from tests.unit.ui.button_pixels import assert_iconless_dialog_buttons
+from tests.unit.ui.training.recommendations import recommendation as _recommendation
 from XBrainLab.backend.application.commands import ConfigureTrainingCommand
 from XBrainLab.backend.application.resource_guard import (
     RISK_UNKNOWN,
@@ -25,13 +27,12 @@ from XBrainLab.backend.application.resource_guard import (
 )
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.training_recommendation import (
-    TrainingRecommendation,
     TrainingRecommendationField,
-    TrainingRecommendationValues,
     TrainingSettingProvenance,
 )
+from XBrainLab.backend.application.training_submission import training_configuration
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import TrainingEvaluation
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.utils import (
     get_optimizer_classes,
     instantiate_optimizer,
@@ -40,39 +41,183 @@ from XBrainLab.ui.dialogs.training import (
     OptimizerSettingDialog,
     TrainingSettingDialog,
 )
-from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 
 
-def _recommendation(
-    fingerprint: str,
-    *,
-    epochs: int,
-    batch_size: int,
-    learning_rate: float,
-    optimizer: str = "Adam",
-    evaluation_strategy: str = "Best validation loss",
-) -> TrainingRecommendation:
-    values = TrainingRecommendationValues(
-        epochs=epochs,
+def _preview_request(
+    publication: int, *, batch_size: int
+) -> TrainingResourcePreviewRequest:
+    return TrainingResourcePreviewRequest(
+        request_generation=0,
+        publication_generation=publication,
+        model_name="EEGNet",
+        model_params={},
+        device="cuda:0",
         batch_size=batch_size,
-        learning_rate=learning_rate,
-        optimizer=optimizer,
-        evaluation_strategy=evaluation_strategy,
+        optimizer="Adam",
     )
-    return TrainingRecommendation(
-        context_fingerprint=fingerprint,
-        recommended_values=values,
-        values=values,
-        provenance={
-            field.value: TrainingSettingProvenance.RECOMMENDED
-            for field in TrainingRecommendationField
-        },
-        reasons=(),
-        warnings=(
-            "These values are a conservative starting point, not a claim of best "
-            "parameters.",
+
+
+def _preview_result(
+    request,
+    *,
+    publication,
+    requested,
+    suggested,
+    warning=None,
+    receipt=None,
+    known=True,
+):
+    return TrainingResourcePreviewResult(
+        request_generation=request.request_generation,
+        publication_generation=publication,
+        requested_batch_size=requested,
+        suggested_batch_size=suggested,
+        estimated_vram_bytes=128 * 1024**2,
+        available_vram_bytes=512 * 1024**2 if known else None,
+        risk_level=RISK_WARNING if known else RISK_UNKNOWN,
+        vram_known=known,
+        warning=warning,
+        receipt=receipt,
+    )
+
+
+def _settings_dialog(qtbot, **options):
+    dialog = TrainingSettingDialog(None, **options)
+    qtbot.addWidget(dialog)
+    return dialog
+
+
+def _batch_preview_dialog(qtbot, publication):
+    request = _preview_request(publication, batch_size=32)
+    return _settings_dialog(
+        qtbot,
+        recommendation=_recommendation(
+            "preview-context",
+            epochs=40,
+            batch_size=32,
+            learning_rate=0.001,
         ),
+        resource_preview_request=request,
     )
+
+
+def _device_dialog(qtbot, **options):
+    initial = _recommendation(
+        "auto-device-context",
+        epochs=50,
+        batch_size=8,
+        learning_rate=0.001,
+    )
+    cpu = _recommendation(
+        "cpu-device-context",
+        epochs=50,
+        batch_size=32,
+        learning_rate=0.001,
+    )
+    devices = []
+
+    def recommendation_provider(device):
+        devices.append(device)
+        return cpu
+
+    dialog = _settings_dialog(
+        qtbot,
+        recommendation=initial,
+        device_recommendation_provider=recommendation_provider,
+        **options,
+    )
+    return dialog, devices
+
+
+@contextmanager
+def _scaled_font(scale):
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    original_font = QFont(app.font())
+    scaled_font = QFont(original_font)
+    scaled_font.setPointSizeF(original_font.pointSizeF() * scale)
+    app.setFont(scaled_font)
+    try:
+        yield
+    finally:
+        app.setFont(original_font)
+
+
+def _assert_cpu_recommendation(dialog):
+    assert dialog.bs_entry.text() == "32"
+    recommendation = dialog.get_recommendation()
+    assert recommendation is not None
+    assert recommendation.context_fingerprint == "cpu-device-context"
+    assert recommendation.provenance["batch_size"] is (
+        TrainingSettingProvenance.RECOMMENDED
+    )
+
+
+def _accept_settings(dialog):
+    with patch(
+        "XBrainLab.ui.dialogs.training.training_setting_dialog.show_warning"
+    ) as warning:
+        dialog.accept()
+    warning.assert_not_called()
+    result = dialog.get_result()
+    assert result is not None
+    return result
+
+
+def _viewport_contains(scroll: QScrollArea, widget):
+    viewport = scroll.viewport()
+    assert viewport is not None
+    return viewport.rect().contains(
+        QRect(widget.mapTo(viewport, QPoint()), widget.size())
+    )
+
+
+def _scrollbar(scroll: QScrollArea):
+    bar = scroll.verticalScrollBar()
+    assert bar is not None
+    return bar
+
+
+def _section_label(layout, row):
+    item = layout.itemAtPosition(row, 0)
+    assert item is not None
+    label = item.widget()
+    assert isinstance(label, QLabel)
+    return label
+
+
+def _optimizer_values(dialog: OptimizerSettingDialog):
+    table = dialog.params_table
+    values = {}
+    for row in range(table.rowCount()):
+        name = table.item(row, 0)
+        value = table.item(row, 1)
+        assert name is not None and value is not None
+        values[name.text()] = value
+    return values
+
+
+def _visible_checkpoint_label(window, qtbot):
+    checkpoint_label = next(
+        label
+        for label in window.findChildren(QLabel)
+        if label.text() == "Checkpoint interval (training epochs)"
+    )
+
+    if (
+        checkpoint_label.fontMetrics().horizontalAdvance(checkpoint_label.text())
+        > checkpoint_label.width()
+    ):
+        assert checkpoint_label.wordWrap()
+        assert checkpoint_label.height() >= (
+            checkpoint_label.fontMetrics().lineSpacing() * 2
+        )
+    assert window.content_scroll is not None
+    window.content_scroll.ensureWidgetVisible(checkpoint_label)
+    qtbot.wait(0)
+    assert _viewport_contains(window.content_scroll, checkpoint_label)
+    assert checkpoint_label.visibleRegion().contains(checkpoint_label.rect())
+    return checkpoint_label
 
 
 class TestTrainingSetting:
@@ -97,8 +242,7 @@ class TestTrainingSetting:
                 )
                 assert configured.ok, configured.message
                 snapshot = service.get_state().training.training_option
-            dialog = TrainingSettingDialog(None, initial_option=snapshot)
-            qtbot.addWidget(dialog)
+            dialog = _settings_dialog(qtbot, initial_option=snapshot)
             dialog.output_dir = str(tmp_path)
             dialog.accept()
             option = dialog.get_result()
@@ -108,9 +252,7 @@ class TestTrainingSetting:
             else:
                 assert type(option.seed) is int
                 assert 0 <= option.seed <= 4294967295
-            command = TrainingSidebar._configure_training_command(
-                training_option=option, device="cpu"
-            )
+            command = training_configuration(option, device="cpu")
             assert command.seed == option.seed
             saved = service.execute(command)
             assert saved.ok, saved.message
@@ -123,8 +265,7 @@ class TestTrainingSetting:
     @pytest.mark.parametrize("gpu_count", [0, 1, 10])
     def test_device_dropdown_discovers_choices_only_when_opened(self, qtbot, gpu_count):
         snapshot = {"device": "cpu"}
-        dialog = TrainingSettingDialog(None, initial_option=snapshot)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot, initial_option=snapshot)
         dialog.show()
         combo = dialog.device_combo
         dialog.content_scroll.ensureWidgetVisible(combo)
@@ -141,16 +282,21 @@ class TestTrainingSetting:
             *[f"cuda:{i}" for i in range(gpu_count)],
         ]
         QApplication.processEvents()
-        popup = combo.view().window().grab().toImage()
+        view = combo.view()
+        assert view is not None
+        popup_window = view.window()
+        assert popup_window is not None
+        popup = popup_window.grab().toImage()
         for y in (2, popup.height() - 3):
             near_white = sum(
-                min(popup.pixelColor(x, y).getRgb()[:3]) >= 220
+                min(color.red(), color.green(), color.blue()) >= 220
                 for x in range(3, popup.width() - 3)
+                for color in (popup.pixelColor(x, y),)
             )
             assert near_white / (popup.width() - 6) < 0.1
         target = f"cuda:{gpu_count - 1}" if gpu_count else "auto"
-        qtbot.keyClick(combo.view(), Qt.Key.Key_End if gpu_count else Qt.Key.Key_Home)
-        qtbot.keyClick(combo.view(), Qt.Key.Key_Return)
+        qtbot.keyClick(view, Qt.Key.Key_End if gpu_count else Qt.Key.Key_Home)
+        qtbot.keyClick(view, Qt.Key.Key_Return)
         assert dialog.get_device_value() == target
         assert combo.toolTip() == combo.currentText()
         assert snapshot == {"device": "cpu"}
@@ -160,8 +306,7 @@ class TestTrainingSetting:
     def test_device_dropdown_preserves_saved_device_and_refreshes_without_duplicates(
         self, qtbot
     ):
-        dialog = TrainingSettingDialog(None, initial_option={"device": "cuda:3"})
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot, initial_option={"device": "cuda:3"})
         dialog.show()
         combo = dialog.device_combo
         dialog.content_scroll.ensureWidgetVisible(combo)
@@ -174,11 +319,12 @@ class TestTrainingSetting:
         assert dialog.get_device_value() == "cuda:3"
         combo.setCurrentIndex(combo.findData("cpu"))
         dialog.accept()
-        assert dialog.get_result().use_cpu is True
+        option = dialog.get_result()
+        assert option is not None
+        assert option.use_cpu is True
 
     def test_selection_actions_are_inline_and_keyboard_accessible(self, qtbot):
-        dialog = TrainingSettingDialog(None)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot)
         dialog.show()
         for field, button, action in (
             (dialog.opt_label, dialog.opt_btn, "Configure optimizer"),
@@ -197,7 +343,9 @@ class TestTrainingSetting:
         dialog.output_dir_label.setText(path)
         dialog.output_dir_label.selectAll()
         dialog.output_dir_label.copy()
-        assert QApplication.clipboard().text() == path
+        clipboard = QApplication.clipboard()
+        assert clipboard is not None
+        assert clipboard.text() == path
         with patch(
             "PyQt6.QtWidgets.QFileDialog.getExistingDirectory", return_value=""
         ) as choose_directory:
@@ -207,8 +355,7 @@ class TestTrainingSetting:
         assert dialog.isVisible()
 
     def test_selection_fields_are_readonly_and_keep_full_path_tooltip(self, qtbot):
-        dialog = TrainingSettingDialog(None)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot)
         dialog.show()
         for field in (dialog.opt_label, dialog.output_dir_label):
             assert isinstance(field, QLineEdit)
@@ -230,34 +377,24 @@ class TestTrainingSetting:
         scroll = dialog.content_scroll
         scroll.ensureWidgetVisible(dialog.out_btn)
         qtbot.wait(20)
-        assert (
-            scroll.viewport()
-            .rect()
-            .contains(
-                QRect(
-                    dialog.out_btn.mapTo(scroll.viewport(), QPoint()),
-                    dialog.out_btn.size(),
-                )
-            )
-        )
+        assert _viewport_contains(scroll, dialog.out_btn)
 
     def test_section_cards_leave_only_a_small_gap_before_scrollbar(self, qtbot):
-        dialog = TrainingSettingDialog(None)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot)
         dialog.show()
         qtbot.wait(20)
         viewport = dialog.content_scroll.viewport()
-        assert dialog.content_scroll.verticalScrollBar().isVisible()
+        assert viewport is not None
+        assert _scrollbar(dialog.content_scroll).isVisible()
         for card in dialog.findChildren(QFrame, "TrainingSettingSectionCard"):
             right = card.mapTo(viewport, QPoint(card.width(), 0)).x()
             assert 0 <= viewport.width() - right <= 12
 
     def test_uses_five_category_sections_and_inline_validation_state(self, qtbot):
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             initial_option={"validation_samples_available": False},
         )
-        qtbot.addWidget(dialog)
 
         section_titles = {
             label.text()
@@ -283,8 +420,7 @@ class TestTrainingSetting:
 
         validation_layout = dialog.section_layouts["Validation & Checkpoints"]
         validation_labels = [
-            cast(QLabel, validation_layout.itemAtPosition(row, 0).widget()).text()
-            for row in (0, 1)
+            _section_label(validation_layout, row).text() for row in (0, 1)
         ]
         assert validation_labels == [
             "Evaluation",
@@ -293,14 +429,11 @@ class TestTrainingSetting:
 
         runtime_layout = dialog.section_layouts["Runtime & Output"]
         runtime_labels = [
-            cast(QLabel, runtime_layout.itemAtPosition(row, 0).widget()).text()
-            for row in range(3)
+            _section_label(runtime_layout, row).text() for row in range(3)
         ]
         assert runtime_labels == ["Batch size", "Device", "Output directory"]
         assert dialog.resource_preview_note is not None
-        assert (
-            runtime_layout.itemAtPosition(3, 0).widget() is dialog.resource_preview_note
-        )
+        assert _section_label(runtime_layout, 3) is dialog.resource_preview_note
         section_cards = dialog.findChildren(QFrame, "TrainingSettingSectionCard")
         assert len(section_cards) == 5
         assert all(
@@ -310,11 +443,10 @@ class TestTrainingSetting:
         )
 
     def test_early_stopping_is_disabled_without_validation_samples(self, qtbot):
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             initial_option={"validation_samples_available": False},
         )
-        qtbot.addWidget(dialog)
 
         assert dialog.early_stopping_check is not None
         assert dialog.early_stopping_check.isEnabled() is False
@@ -324,10 +456,9 @@ class TestTrainingSetting:
     def test_early_stopping_group_preserves_values_and_reflects_availability(
         self, qtbot
     ):
-        dialog = TrainingSettingDialog(
-            None, initial_option={"validation_samples_available": True}
+        dialog = _settings_dialog(
+            qtbot, initial_option={"validation_samples_available": True}
         )
-        qtbot.addWidget(dialog)
         dialog.show()
         qtbot.wait(20)
         toggle = dialog.early_stopping_check
@@ -371,8 +502,7 @@ class TestTrainingSetting:
 
     @pytest.fixture
     def window(self, qtbot):
-        window = TrainingSettingDialog(None)
-        qtbot.addWidget(window)
+        window = _settings_dialog(qtbot)
         yield window
 
     def test_init(self, window):
@@ -397,15 +527,7 @@ class TestTrainingSetting:
         )
 
     def test_ok_cancel_buttons_have_no_icons(self, window):
-        buttons = window.findChild(QDialogButtonBox)
-        assert buttons is not None
-        for standard in (
-            QDialogButtonBox.StandardButton.Ok,
-            QDialogButtonBox.StandardButton.Cancel,
-        ):
-            button = buttons.button(standard)
-            assert button is not None
-            assert button.icon().isNull()
+        assert_iconless_dialog_buttons(window)
 
     def test_footer_renders_cancel_left_and_ok_rightmost(self, window, qtbot):
         window.show()
@@ -435,120 +557,47 @@ class TestTrainingSetting:
         qtbot,
         font_scale,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * font_scale)
-        app.setFont(scaled_font)
-        try:
+        with _scaled_font(font_scale):
             window.adjustSize()
             window.show()
             qtbot.wait(0)
-            checkpoint_label = next(
-                label
-                for label in window.findChildren(QLabel)
-                if label.text() == "Checkpoint interval (training epochs)"
-            )
-
-            if (
-                checkpoint_label.fontMetrics().horizontalAdvance(
-                    checkpoint_label.text()
-                )
-                > checkpoint_label.width()
-            ):
-                assert checkpoint_label.wordWrap()
-                assert checkpoint_label.height() >= (
-                    checkpoint_label.fontMetrics().lineSpacing() * 2
-                )
-            assert window.content_scroll is not None
-            window.content_scroll.ensureWidgetVisible(checkpoint_label)
-            qtbot.wait(0)
-            viewport = window.content_scroll.viewport()
-            bounds = QRect(
-                checkpoint_label.mapTo(viewport, QPoint()), checkpoint_label.size()
-            )
-            assert viewport.rect().contains(bounds)
-            assert checkpoint_label.visibleRegion().contains(checkpoint_label.rect())
-        finally:
-            app.setFont(original_font)
+            _visible_checkpoint_label(window, qtbot)
 
     def test_training_setting_constructed_at_150_percent_keeps_labels_visible(
         self,
         qtbot,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * 1.5)
-        app.setFont(scaled_font)
-        try:
-            dialog = TrainingSettingDialog(None)
-            qtbot.addWidget(dialog)
+        with _scaled_font(1.5):
+            dialog = _settings_dialog(qtbot)
             dialog.show()
             qtbot.wait(0)
 
-            checkpoint_label = next(
-                label
-                for label in dialog.findChildren(QLabel)
-                if label.text() == "Checkpoint interval (training epochs)"
-            )
-            if (
-                checkpoint_label.fontMetrics().horizontalAdvance(
-                    checkpoint_label.text()
-                )
-                > checkpoint_label.width()
-            ):
-                assert checkpoint_label.wordWrap()
-                assert checkpoint_label.height() >= (
-                    checkpoint_label.fontMetrics().lineSpacing() * 2
-                )
-            assert dialog.content_scroll is not None
-            dialog.content_scroll.ensureWidgetVisible(checkpoint_label)
-            qtbot.wait(0)
-            viewport = dialog.content_scroll.viewport()
-            bounds = QRect(
-                checkpoint_label.mapTo(viewport, QPoint()), checkpoint_label.size()
-            )
-            assert viewport.rect().contains(bounds)
-            assert checkpoint_label.visibleRegion().contains(checkpoint_label.rect())
+            checkpoint_label = _visible_checkpoint_label(dialog, qtbot)
             assert checkpoint_label.geometry().right() < (
                 dialog.checkpoint_entry.geometry().left()
             )
             assert dialog.content_scroll is not None
-            viewport = dialog.content_scroll.viewport()
             for button in (dialog.opt_btn, dialog.device_combo, dialog.out_btn):
                 dialog.content_scroll.ensureWidgetVisible(button)
                 qtbot.wait(0)
-                bounds = QRect(button.mapTo(viewport, QPoint(0, 0)), button.size())
-                assert viewport.rect().contains(bounds)
+                assert _viewport_contains(dialog.content_scroll, button)
                 assert button.visibleRegion().contains(button.rect())
-        finally:
-            app.setFont(original_font)
 
     def test_training_setting_footer_stays_reachable_on_720p_at_150_percent(
         self,
         qtbot,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * 1.5)
-        app.setFont(scaled_font)
         recommendation = _recommendation(
             "compact-training-dialog",
             epochs=20,
             batch_size=16,
             learning_rate=0.0005,
         )
-        try:
-            dialog = TrainingSettingDialog(
-                None,
+        with _scaled_font(1.5):
+            dialog = _settings_dialog(
+                qtbot,
                 recommendation=recommendation,
             )
-            qtbot.addWidget(dialog)
 
             # 720 physical pixels at 150% scaling leaves about 480 logical pixels.
             dialog.resize(QSize(640, 480))
@@ -562,18 +611,15 @@ class TestTrainingSetting:
             buttons = dialog.findChild(QDialogButtonBox)
             assert content_scroll is not None
             assert buttons is not None
-            assert content_scroll.verticalScrollBar().maximum() > 0
+            bar = _scrollbar(content_scroll)
+            assert bar.maximum() > 0
             button_bounds = QRect(buttons.mapTo(dialog, QPoint(0, 0)), buttons.size())
             assert dialog.rect().contains(button_bounds)
             assert buttons.visibleRegion().contains(buttons.rect())
 
-            content_scroll.verticalScrollBar().setValue(
-                content_scroll.verticalScrollBar().maximum()
-            )
+            bar.setValue(bar.maximum())
             assert dialog.repeat_entry is not None
             assert dialog.repeat_entry.isVisibleTo(content_scroll.viewport())
-        finally:
-            app.setFont(original_font)
 
     def test_set_values_and_confirm(self, window):
         # Set simple values
@@ -583,20 +629,17 @@ class TestTrainingSetting:
         window.checkpoint_entry.setText("5")
         window.repeat_entry.setText("1")
 
-        # Mock Optimizer and Device setting (since they open dialogs)
         window.optim = torch.optim.Adam
         window.optim_params = {}  # lr is separate parameter
-        window.use_cpu = True
-        window.gpu_idx = None
+        window.device_combo.setCurrentIndex(window.device_combo.findData("cpu"))
+        assert window.get_device_value() == "cpu"
         window.output_dir = "/mock/output"
 
         # Select Evaluation
         window.evaluation_combo.setCurrentIndex(0)
 
-        # Confirm
-        with patch("PyQt6.QtWidgets.QDialog.accept") as mock_accept:
-            window.accept()
-            mock_accept.assert_called_once()
+        window.accept()
+        assert window.result() == window.DialogCode.Accepted
 
         # Verify result
         option = window.get_result()
@@ -619,8 +662,7 @@ class TestTrainingSetting:
             "output_dir": "./output",
             "evaluation_option": "Best validation performance",
         }
-        dialog = TrainingSettingDialog(None, initial_option=snapshot)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot, initial_option=snapshot)
 
         assert dialog.evaluation_combo.currentText() == "Validation accuracy"
         assert dialog.evaluation_combo.currentData() is TrainingEvaluation.VAL_ACC
@@ -635,8 +677,7 @@ class TestTrainingSetting:
             "class_map": {0: "left", 1: "right"},
             "class_map_fingerprint": "a" * 64,
         }
-        dialog = TrainingSettingDialog(None, initial_option=snapshot)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot, initial_option=snapshot)
         dialog.resize(QSize(520, 390))
         dialog.show()
         qtbot.wait(0)
@@ -665,14 +706,7 @@ class TestTrainingSetting:
         assert dialog.class_weight_combo.visibleRegion().contains(
             dialog.class_weight_combo.rect()
         )
-        with patch(
-            "XBrainLab.ui.dialogs.training.training_setting_dialog.show_warning"
-        ) as warning:
-            dialog.accept()
-
-        warning.assert_not_called()
-        result = dialog.get_result()
-        assert result is not None
+        result = _accept_settings(dialog)
         assert result.custom_class_weights == {"left": 2.5, "right": 0.5}
 
     @pytest.mark.parametrize("mode", ("off", "balanced"))
@@ -685,22 +719,14 @@ class TestTrainingSetting:
             "class_map": {0: "left", 1: "right"},
             "class_map_fingerprint": "a" * 64,
         }
-        dialog = TrainingSettingDialog(None, initial_option=snapshot)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot, initial_option=snapshot)
 
         dialog.class_weight_combo.setCurrentIndex(
             dialog.class_weight_combo.findData(mode)
         )
         dialog.class_weight_entries["left"].setText("not-a-number")
 
-        with patch(
-            "XBrainLab.ui.dialogs.training.training_setting_dialog.show_warning"
-        ) as warning:
-            dialog.accept()
-
-        warning.assert_not_called()
-        result = dialog.get_result()
-        assert result is not None
+        result = _accept_settings(dialog)
         assert result.custom_class_weights == {}
 
     def test_custom_weight_invalid_value_is_blocked_before_accept(self, qtbot):
@@ -709,8 +735,7 @@ class TestTrainingSetting:
             "class_map": {0: "left", 1: "right"},
             "class_map_fingerprint": "a" * 64,
         }
-        dialog = TrainingSettingDialog(None, initial_option=snapshot)
-        qtbot.addWidget(dialog)
+        dialog = _settings_dialog(qtbot, initial_option=snapshot)
         dialog.class_weight_entries["left"].setText("0")
 
         with patch(
@@ -736,12 +761,11 @@ class TestTrainingSetting:
             optimizer="AdamW",
             evaluation_strategy="Best validation performance",
         )
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             initial_option=snapshot,
             recommendation=recommendation,
         )
-        qtbot.addWidget(dialog)
 
         assert dialog.epoch_entry.text() == "50"
         assert dialog.bs_entry.text() == "64"
@@ -769,19 +793,18 @@ class TestTrainingSetting:
             "optimizer_params": {"momentum": 0.9},
         }
 
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             initial_option=snapshot,
             recommendation=recommendation,
         )
-        qtbot.addWidget(dialog)
 
         assert dialog.optim is torch.optim.AdamW
         assert dialog.optim_params == {}
         assert dialog.opt_label.text() == "AdamW"
 
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
 
         option = dialog.get_result()
         assert option is not None
@@ -804,45 +827,22 @@ class TestTrainingSetting:
         self,
         qtbot,
     ):
-        initial = _recommendation(
-            "auto-device-context",
-            epochs=50,
-            batch_size=8,
-            learning_rate=0.001,
-        )
-        cpu = _recommendation(
-            "cpu-device-context",
-            epochs=50,
-            batch_size=32,
-            learning_rate=0.001,
-        )
-        recommendation_provider = MagicMock(return_value=cpu)
-
-        dialog = TrainingSettingDialog(
-            None,
-            recommendation=initial,
-            device_recommendation_provider=recommendation_provider,
-        )
-        qtbot.addWidget(dialog)
+        dialog, devices = _device_dialog(qtbot)
 
         dialog.epoch_entry.setText("61")
         dialog.epoch_entry.textEdited.emit("61")
         dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
 
-        recommendation_provider.assert_called_once_with("cpu")
+        assert devices == ["cpu"]
         assert dialog.get_device_value() == "cpu"
         assert dialog.epoch_entry.text() == "61"
-        assert dialog.bs_entry.text() == "32"
-        assert dialog.get_recommendation().context_fingerprint == "cpu-device-context"
-        assert dialog.get_recommendation().provenance["batch_size"] is (
-            TrainingSettingProvenance.RECOMMENDED
-        )
+        _assert_cpu_recommendation(dialog)
         assert dialog.get_edited_recommendation_fields() == frozenset(
             {TrainingRecommendationField.EPOCHS}
         )
 
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
 
         option = dialog.get_result()
         assert option is not None
@@ -854,34 +854,12 @@ class TestTrainingSetting:
         self,
         qtbot,
     ):
-        initial = _recommendation(
-            "auto-device-context",
-            epochs=50,
-            batch_size=8,
-            learning_rate=0.001,
+        dialog, devices = _device_dialog(
+            qtbot, initial_option={"device": "cpu"}, proposed_values={"device": "cpu"}
         )
-        cpu = _recommendation(
-            "cpu-device-context",
-            epochs=50,
-            batch_size=32,
-            learning_rate=0.001,
-        )
-        recommendation_provider = MagicMock(return_value=cpu)
 
-        dialog = TrainingSettingDialog(
-            None,
-            initial_option={"device": "cpu"},
-            recommendation=initial,
-            proposed_values={"device": "cpu"},
-            device_recommendation_provider=recommendation_provider,
-        )
-        qtbot.addWidget(dialog)
-
-        recommendation_provider.assert_called_once_with("cpu")
-        assert dialog.bs_entry.text() == "32"
-        assert dialog.get_recommendation().provenance["batch_size"] is (
-            TrainingSettingProvenance.RECOMMENDED
-        )
+        assert devices == ["cpu"]
+        _assert_cpu_recommendation(dialog)
 
     @pytest.mark.parametrize("proposal_timing", ["construction", "draft"])
     def test_partial_proposal_preserves_unmentioned_training_settings(
@@ -901,24 +879,17 @@ class TestTrainingSetting:
         }
         original_snapshot = deepcopy(snapshot)
         proposal = {"learning_rate": 0.002}
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             initial_option=snapshot,
             proposed_values=proposal if proposal_timing == "construction" else None,
         )
-        qtbot.addWidget(dialog)
         if proposal_timing == "draft":
             dialog.early_stopping_patience_entry.setText("9")
             dialog.apply_proposed_values(proposal)
         assert dialog.early_stopping_check.isEnabled()
         assert dialog.early_stopping_check.isChecked()
-        with patch(
-            "XBrainLab.ui.dialogs.training.training_setting_dialog.show_warning"
-        ) as warning:
-            dialog.accept()
-        warning.assert_not_called()
-        result = dialog.get_result()
-        assert result is not None
+        result = _accept_settings(dialog)
         assert result.lr == 0.002
         assert result.early_stopping_enabled
         assert result.early_stopping_patience == (
@@ -935,12 +906,11 @@ class TestTrainingSetting:
             batch_size=32,
             learning_rate=0.001,
         )
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             recommendation=recommendation,
             proposed_values={"learning_rate": "0.002"},
         )
-        qtbot.addWidget(dialog)
 
         dialog.epoch_entry.setText("61")
         assert dialog.get_edited_recommendation_fields() == frozenset(
@@ -965,11 +935,10 @@ class TestTrainingSetting:
             batch_size=64,
             learning_rate=0.001,
         )
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             recommendation=initial,
         )
-        qtbot.addWidget(dialog)
 
         dialog.bs_entry.setText("12")
         dialog.bs_entry.textEdited.emit("12")
@@ -987,9 +956,9 @@ class TestTrainingSetting:
         assert dialog.bs_entry.text() == "12"
         assert dialog.lr_entry.text() == "0.0003"
         assert dialog.optim is torch.optim.AdamW
-        assert dialog.get_recommendation().manual_fields == (
-            TrainingRecommendationField.BATCH_SIZE,
-        )
+        applied = dialog.get_recommendation()
+        assert applied is not None
+        assert applied.manual_fields == (TrainingRecommendationField.BATCH_SIZE,)
 
         dialog.bs_entry.setText("16")
         dialog.bs_entry.textEdited.emit("16")
@@ -1003,9 +972,9 @@ class TestTrainingSetting:
         dialog.apply_recommendation(high_dimensional)
 
         assert dialog.bs_entry.text() == "16"
-        assert dialog.get_recommendation().manual_fields == (
-            TrainingRecommendationField.BATCH_SIZE,
-        )
+        applied = dialog.get_recommendation()
+        assert applied is not None
+        assert applied.manual_fields == (TrainingRecommendationField.BATCH_SIZE,)
         assert dialog.get_edited_recommendation_fields() == frozenset(
             {TrainingRecommendationField.BATCH_SIZE}
         )
@@ -1017,41 +986,21 @@ class TestTrainingSetting:
             batch_size=32,
             learning_rate=0.001,
         )
-        dialog = TrainingSettingDialog(
-            None,
+        dialog = _settings_dialog(
+            qtbot,
             recommendation=recommendation,
         )
-        qtbot.addWidget(dialog)
 
         assert dialog.findChild(QLabel, "TrainingRecommendationNote") is None
 
         dialog.epoch_entry.textEdited.emit("50")
 
-        assert dialog.get_recommendation().provenance["epochs"] is (
-            TrainingSettingProvenance.MANUAL
-        )
+        updated = dialog.get_recommendation()
+        assert updated is not None
+        assert updated.provenance["epochs"] is (TrainingSettingProvenance.MANUAL)
 
     def test_resource_preview_reduces_only_an_untouched_batch(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=22,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
-        dialog = TrainingSettingDialog(
-            None,
-            recommendation=_recommendation(
-                "preview-context",
-                epochs=40,
-                batch_size=32,
-                learning_rate=0.001,
-            ),
-            resource_preview_request=request,
-        )
-        qtbot.addWidget(dialog)
+        dialog = _batch_preview_dialog(qtbot, 22)
 
         current = dialog.build_training_resource_preview_request()
         assert current is not None
@@ -1063,17 +1012,8 @@ class TestTrainingSetting:
             suggested_batch_size=8,
         )
         applied = dialog.apply_training_resource_preview(
-            TrainingResourcePreviewResult(
-                request_generation=current.request_generation,
-                publication_generation=22,
-                requested_batch_size=32,
-                suggested_batch_size=8,
-                estimated_vram_bytes=128 * 1024**2,
-                available_vram_bytes=512 * 1024**2,
-                risk_level=RISK_WARNING,
-                vram_known=True,
-                warning=None,
-                receipt=receipt,
+            _preview_result(
+                current, publication=22, requested=32, suggested=8, receipt=receipt
             )
         )
 
@@ -1084,10 +1024,9 @@ class TestTrainingSetting:
         assert dialog.resource_preview_note.isHidden() is False
         dialog.show()
         QApplication.processEvents()
-        viewport = dialog.content_scroll.viewport()
-        note_top_left = dialog.resource_preview_note.mapTo(viewport, QPoint(0, 0))
-        note_rect = QRect(note_top_left, dialog.resource_preview_note.size())
-        assert viewport.rect().contains(note_rect) is False
+        assert not _viewport_contains(
+            dialog.content_scroll, dialog.resource_preview_note
+        )
         assert TrainingRecommendationField.BATCH_SIZE not in (
             dialog.get_edited_recommendation_fields()
         )
@@ -1103,32 +1042,17 @@ class TestTrainingSetting:
         qtbot,
         font_scale,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * font_scale)
-        app.setFont(scaled_font)
         dispatched = []
-        request_template = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=27,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
-        try:
-            dialog = TrainingSettingDialog(
-                None,
+        request_template = _preview_request(27, batch_size=32)
+        with _scaled_font(font_scale):
+            dialog = _settings_dialog(
+                qtbot,
                 initial_option={"device": "cuda:0", "batch_size": 32},
                 resource_preview_request=request_template,
                 resource_preview_dispatcher=(
                     lambda request, callback: dispatched.append((request, callback))
                 ),
             )
-            qtbot.addWidget(dialog)
 
             dialog.setMaximumHeight(480)
             dialog.resize(QSize(640, 480))
@@ -1141,162 +1065,66 @@ class TestTrainingSetting:
             assert dialog.bs_entry.text() == "32"
             assert dialog.resource_preview_note.isHidden()
 
-            scroll_bar = dialog.content_scroll.verticalScrollBar()
+            scroll_bar = _scrollbar(dialog.content_scroll)
             assert scroll_bar.maximum() > 0
             scroll_bar.setValue(0)
             request, callback = dispatched[0]
-            result = TrainingResourcePreviewResult(
-                request_generation=request.request_generation,
-                publication_generation=request.publication_generation,
-                requested_batch_size=32,
-                suggested_batch_size=8,
-                estimated_vram_bytes=128 * 1024**2,
-                available_vram_bytes=512 * 1024**2,
-                risk_level=RISK_WARNING,
-                vram_known=True,
-                warning=("Batch size was adjusted to 8 for the available GPU memory."),
+            result = _preview_result(
+                request,
+                publication=request.publication_generation,
+                requested=32,
+                suggested=8,
+                warning="Batch size was adjusted to 8 for the available GPU memory.",
             )
             assert callback(result) is True
 
             viewport = dialog.content_scroll.viewport()
-            note_rect = QRect(
-                dialog.resource_preview_note.mapTo(viewport, QPoint(0, 0)),
-                dialog.resource_preview_note.size(),
-            )
+            assert viewport is not None
             assert dialog.bs_entry.text() == "8"
             assert "adjusted to 8" in dialog.resource_preview_note.text()
             assert scroll_bar.value() == 0
-            assert viewport.rect().contains(
-                dialog.findChild(QLabel, "TrainingSettingPageHeader").mapTo(
-                    viewport,
-                    QPoint(0, 0),
-                )
+            header = dialog.findChild(QLabel, "TrainingSettingPageHeader")
+            assert header is not None
+            assert viewport.rect().contains(header.mapTo(viewport, QPoint()))
+            assert not _viewport_contains(
+                dialog.content_scroll, dialog.resource_preview_note
             )
-            assert viewport.rect().contains(note_rect) is False
-        finally:
-            app.setFont(original_font)
 
     def test_resource_preview_never_overwrites_manual_batch_or_stale_generation(
         self,
         qtbot,
     ):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=23,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
-        dialog = TrainingSettingDialog(
-            None,
-            recommendation=_recommendation(
-                "preview-context",
-                epochs=40,
-                batch_size=32,
-                learning_rate=0.001,
-            ),
-            resource_preview_request=request,
-        )
-        qtbot.addWidget(dialog)
+        dialog = _batch_preview_dialog(qtbot, 23)
 
         stale = dialog.build_training_resource_preview_request()
         current = dialog.build_training_resource_preview_request()
         assert stale is not None and current is not None
-        stale_result = TrainingResourcePreviewResult(
-            request_generation=stale.request_generation,
-            publication_generation=23,
-            requested_batch_size=32,
-            suggested_batch_size=4,
-            estimated_vram_bytes=128 * 1024**2,
-            available_vram_bytes=512 * 1024**2,
-            risk_level=RISK_WARNING,
-            vram_known=True,
-            warning=None,
-        )
+        stale_result = _preview_result(stale, publication=23, requested=32, suggested=4)
         assert dialog.apply_training_resource_preview(stale_result) is False
         assert dialog.bs_entry.text() == "32"
 
         dialog.bs_entry.setText("12")
         dialog.bs_entry.textEdited.emit("12")
-        current_result = TrainingResourcePreviewResult(
-            request_generation=current.request_generation,
-            publication_generation=23,
-            requested_batch_size=32,
-            suggested_batch_size=8,
-            estimated_vram_bytes=128 * 1024**2,
-            available_vram_bytes=512 * 1024**2,
-            risk_level=RISK_WARNING,
-            vram_known=True,
-            warning=None,
+        current_result = _preview_result(
+            current, publication=23, requested=32, suggested=8
         )
         assert dialog.apply_training_resource_preview(current_result) is False
         assert dialog.bs_entry.text() == "12"
 
-    def test_optimizer_change_invalidates_in_flight_resource_preview(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=25,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
+        # A new, matching estimate is still advisory after a manual edit.
+        manual = dialog.build_training_resource_preview_request()
+        assert manual is not None and manual.batch_size == 12
+        assert not dialog.apply_training_resource_preview(
+            _preview_result(manual, publication=23, requested=12, suggested=8)
         )
-        dialog = TrainingSettingDialog(
-            None,
-            initial_option={"optimizer": "Adam", "batch_size": 32},
-            resource_preview_request=request,
-        )
-        qtbot.addWidget(dialog)
+        assert dialog.bs_entry.text() == "12"
 
-        in_flight = dialog.build_training_resource_preview_request()
-        assert in_flight is not None
-        with patch(
-            "XBrainLab.ui.dialogs.training.training_setting_dialog."
-            "OptimizerSettingDialog"
-        ) as optimizer_dialog:
-            optimizer_dialog.return_value.exec.return_value = True
-            optimizer_dialog.return_value.get_result.return_value = (
-                torch.optim.SGD,
-                {"momentum": 0.9},
-            )
-            dialog.set_optimizer()
-
-        assert optimizer_dialog.call_args.kwargs["optimizer"] is torch.optim.Adam
-        assert optimizer_dialog.call_args.kwargs["optimizer_params"] == {}
-        assert (
-            dialog.apply_training_resource_preview(
-                TrainingResourcePreviewResult(
-                    request_generation=in_flight.request_generation,
-                    publication_generation=25,
-                    requested_batch_size=32,
-                    suggested_batch_size=8,
-                    estimated_vram_bytes=128 * 1024**2,
-                    available_vram_bytes=512 * 1024**2,
-                    risk_level=RISK_WARNING,
-                    vram_known=True,
-                    warning="Batch size was reduced for available GPU memory.",
-                )
-            )
-            is False
-        )
-        assert dialog.bs_entry.text() == "32"
-
-    def test_device_change_invalidates_in_flight_resource_preview(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=26,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
-        dialog = TrainingSettingDialog(
-            None,
-            initial_option={"device": "cuda:0", "batch_size": 32},
+    @pytest.mark.parametrize("change", ["device", "optimizer"])
+    def test_edit_invalidates_in_flight_resource_preview(self, qtbot, change):
+        request = _preview_request(26, batch_size=32)
+        dialog = _settings_dialog(
+            qtbot,
+            initial_option={"device": "cuda:0", "batch_size": 32, "optimizer": "Adam"},
             resource_preview_request=request,
             device_recommendation_provider=lambda _device: _recommendation(
                 "cpu-preview",
@@ -1305,23 +1133,39 @@ class TestTrainingSetting:
                 learning_rate=0.001,
             ),
         )
-        qtbot.addWidget(dialog)
 
         in_flight = dialog.build_training_resource_preview_request()
         assert in_flight is not None
-        dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+        if change == "device":
+            dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+        else:
 
+            def select_sgd(editor):
+                assert editor.algo_combo.currentText() == "Adam"
+                editor.algo_combo.setCurrentText("SGD")
+                _optimizer_values(editor)["momentum"].setText("0.9")
+                editor.accept()
+                assert editor.result() == editor.DialogCode.Accepted
+                return editor.result()
+
+            with (
+                patch.object(OptimizerSettingDialog, "exec", select_sgd),
+                patch(
+                    "XBrainLab.ui.dialogs.training.training_setting_dialog.OptimizerSettingDialog",
+                    wraps=OptimizerSettingDialog,
+                ) as optimizer_dialog,
+            ):
+                dialog.set_optimizer()
+
+            assert optimizer_dialog.call_args.kwargs["optimizer"] is torch.optim.Adam
+            assert optimizer_dialog.call_args.kwargs["optimizer_params"] == {}
         assert (
             dialog.apply_training_resource_preview(
-                TrainingResourcePreviewResult(
-                    request_generation=in_flight.request_generation,
-                    publication_generation=26,
-                    requested_batch_size=32,
-                    suggested_batch_size=8,
-                    estimated_vram_bytes=128 * 1024**2,
-                    available_vram_bytes=512 * 1024**2,
-                    risk_level=RISK_WARNING,
-                    vram_known=True,
+                _preview_result(
+                    in_flight,
+                    publication=26,
+                    requested=32,
+                    suggested=8,
                     warning="Batch size was reduced for available GPU memory.",
                 )
             )
@@ -1330,37 +1174,20 @@ class TestTrainingSetting:
         assert dialog.bs_entry.text() == "32"
 
     def test_unknown_vram_preview_adds_no_persistent_warning(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=24,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=8,
-            optimizer="Adam",
-        )
-        dialog = TrainingSettingDialog(
-            None,
+        request = _preview_request(24, batch_size=8)
+        dialog = _settings_dialog(
+            qtbot,
             initial_option={"batch_size": 8},
             resource_preview_request=request,
         )
-        qtbot.addWidget(dialog)
         dialog.show()
         qtbot.waitUntil(dialog.isVisible)
         current = dialog.build_training_resource_preview_request()
         assert current is not None
 
         applied = dialog.apply_training_resource_preview(
-            TrainingResourcePreviewResult(
-                request_generation=current.request_generation,
-                publication_generation=24,
-                requested_batch_size=8,
-                suggested_batch_size=8,
-                estimated_vram_bytes=128 * 1024**2,
-                available_vram_bytes=None,
-                risk_level=RISK_UNKNOWN,
-                vram_known=False,
-                warning=None,
+            _preview_result(
+                current, publication=24, requested=8, suggested=8, known=False
             )
         )
 
@@ -1400,8 +1227,7 @@ class TestTrainingSetting:
             "torch.cuda.get_device_name",
             side_effect=AssertionError("dialog display queried GPU name"),
         ):
-            window = TrainingSettingDialog(None, initial_option=snapshot)
-            qtbot.addWidget(window)
+            window = _settings_dialog(qtbot, initial_option=snapshot)
 
             # Verify fields are populated
             assert window.epoch_entry is not None
@@ -1439,8 +1265,7 @@ class TestTrainingSetting:
                 side_effect=AssertionError("dialog constructor queried GPU name"),
             ),
         ):
-            window = TrainingSettingDialog(None)
-            qtbot.addWidget(window)
+            window = _settings_dialog(qtbot)
 
         assert window.use_cpu is True
         assert window.gpu_idx is None
@@ -1473,14 +1298,9 @@ class TestSetOptimizer:
         qtbot.addWidget(dialog)
 
         assert dialog.algo_combo.currentText() == "AdamW"
-        values = {
-            dialog.params_table.item(row, 0).text(): dialog.params_table.item(
-                row, 1
-            ).text()
-            for row in range(dialog.params_table.rowCount())
-        }
-        assert values["weight_decay"] == "0.125"
-        assert values["amsgrad"] == "True"
+        values = _optimizer_values(dialog)
+        assert values["weight_decay"].text() == "0.125"
+        assert values["amsgrad"].text() == "True"
 
     def test_every_visible_optimizer_accepts_its_native_defaults(self):
         from XBrainLab.backend.training.utils import (
@@ -1532,12 +1352,12 @@ class TestSetOptimizer:
             dialog = OptimizerSettingDialog(None)
             qtbot.addWidget(dialog)
             dialog.algo_combo.setCurrentText(optimizer_name)
-            with patch("PyQt6.QtWidgets.QDialog.accept") as accepted:
-                dialog.accept()
+            dialog.accept()
 
-        accepted.assert_called_once()
+        assert dialog.result() == dialog.DialogCode.Accepted
         warning.assert_not_called()
         optimizer, params = dialog.get_result()
+        assert optimizer is not None and params is not None
         assert optimizer is getattr(torch.optim, optimizer_name)
         for name, value in expected_params.items():
             assert params[name] == value
@@ -1547,12 +1367,7 @@ class TestSetOptimizer:
         dialog = OptimizerSettingDialog(None)
         qtbot.addWidget(dialog)
         dialog.algo_combo.setCurrentText("Adam")
-        betas_row = next(
-            row
-            for row in range(dialog.params_table.rowCount())
-            if dialog.params_table.item(row, 0).text() == "betas"
-        )
-        dialog.params_table.item(betas_row, 1).setText("not-a-tuple")
+        _optimizer_values(dialog)["betas"].setText("not-a-tuple")
 
         with patch(
             "XBrainLab.ui.dialogs.training.optimizer_setting_dialog.show_warning"

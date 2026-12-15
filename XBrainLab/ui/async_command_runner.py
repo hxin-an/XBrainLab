@@ -13,7 +13,7 @@ from PyQt6.QtCore import QObject, QThreadPool, pyqtSlot
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.ui.core.worker import PythonThreadWorker, Worker
+from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, worker_error_details
 
 
 class AsyncCommandDelivery(QObject):
@@ -36,12 +36,15 @@ class AsyncCommandDelivery(QObject):
         self._on_error = on_error
         self._allow_during_shutdown = allow_during_shutdown
 
+    def _can_deliver(self) -> bool:
+        return not qt_object_deleted(self._context) and (
+            self._allow_during_shutdown or not context_is_closing(self._context)
+        )
+
     @pyqtSlot(object)
     def handle_result(self, result: CommandResult) -> None:
         """Deliver one result on the receiver's GUI thread."""
-        if qt_object_deleted(self._context) or (
-            not self._allow_during_shutdown and context_is_closing(self._context)
-        ):
+        if not self._can_deliver():
             return
         try:
             self._on_result(result)
@@ -51,8 +54,7 @@ class AsyncCommandDelivery(QObject):
     @pyqtSlot(tuple)
     def handle_error(self, error: tuple) -> None:
         """Log and deliver one worker error while the receiver is alive."""
-        message = error[1] if len(error) > 1 else error
-        formatted_traceback = error[2] if len(error) > 2 else ""
+        message, formatted_traceback = worker_error_details(error)
         logger.error(
             "Async application command failed: %s: %s",
             self._command.name,
@@ -63,11 +65,7 @@ class AsyncCommandDelivery(QObject):
                 "Async application command traceback:\n%s",
                 formatted_traceback,
             )
-        if (
-            self._on_error is not None
-            and not qt_object_deleted(self._context)
-            and (self._allow_during_shutdown or not context_is_closing(self._context))
-        ):
+        if self._on_error is not None and self._can_deliver():
             try:
                 self._on_error(error)
             except Exception:
@@ -279,9 +277,6 @@ class QtApplicationCommandRunner:
         | None = None,
         thread_pool_factory: Callable[[], QThreadPool | None] | None = None,
         worker_factory: Callable[[Callable[[], CommandResult]], Worker] | None = None,
-        python_worker_factory: (
-            Callable[[Callable[[], CommandResult], str], PythonThreadWorker] | None
-        ) = None,
         python_thread_name: str | None = None,
         registry: AsyncCommandRegistry | None = None,
     ) -> None:
@@ -297,9 +292,6 @@ class QtApplicationCommandRunner:
         self.cleanup_factory = cleanup_factory or AsyncCommandCleanup
         self.thread_pool_factory = thread_pool_factory or QThreadPool.globalInstance
         self.worker_factory = worker_factory or Worker
-        self.python_worker_factory = python_worker_factory or (
-            lambda execute, name: PythonThreadWorker(execute, name=name)
-        )
         self.python_thread_name = python_thread_name
         self.registry = registry or application_command_registry()
 
@@ -340,7 +332,7 @@ class QtApplicationCommandRunner:
             busy_acquired = _ASYNC_BUSY_STATE.acquire(target)
 
             worker = (
-                self.python_worker_factory(self.execute, self.python_thread_name)
+                PythonThreadWorker(self.execute, name=self.python_thread_name)
                 if self.python_thread_name is not None
                 else self.worker_factory(self.execute)
             )

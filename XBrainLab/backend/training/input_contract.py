@@ -7,12 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from XBrainLab.backend.training_contract import (
-    DEFAULT_TRAINING_OUTPUT_DIR as _DEFAULT_TRAINING_OUTPUT_DIR,
-)
-
 REQUIRED_TRAINING_FIELDS = ("epoch", "batch_size", "learning_rate")
-DEFAULT_TRAINING_OUTPUT_DIR = _DEFAULT_TRAINING_OUTPUT_DIR
+DEFAULT_TRAINING_OUTPUT_DIR = "./output/runs"
 
 
 class TrainingInputContractError(ValueError):
@@ -64,69 +60,6 @@ def normalize_training_input(params: Mapping[str, Any]) -> NormalizedTrainingInp
             params["learning_rate"],
         ),
     )
-
-
-def has_training_option_arguments(params: Mapping[str, Any]) -> bool:
-    """Return whether a proposal contains any explicit core training option."""
-    return any(
-        field in params and params[field] is not None
-        for field in REQUIRED_TRAINING_FIELDS
-    )
-
-
-def training_option_value_is_valid(field: str, value: Any) -> bool:
-    """Validate one extracted value using the canonical numeric contract."""
-    try:
-        if field in {"epoch", "batch_size"}:
-            normalize_positive_integer(field, value)
-            return True
-        if field == "learning_rate":
-            normalize_positive_finite_float(field, value)
-            return True
-    except TrainingInputContractError:
-        return False
-    return False
-
-
-def training_parameter_schema() -> dict[str, dict[str, Any]]:
-    """Return strict JSON-schema fragments for prompt-facing tool calls.
-
-    Internal command boundaries may normalize compatible numeric strings, but
-    the published JSON contract must describe native JSON number types so a
-    standards-compliant schema consumer enforces the same numeric constraints.
-    """
-    return {
-        "epoch": {
-            "type": "integer",
-            "minimum": 1,
-        },
-        "batch_size": {
-            "type": "integer",
-            "minimum": 1,
-        },
-        "learning_rate": {
-            "type": "number",
-            "exclusiveMinimum": 0,
-        },
-    }
-
-
-def positive_integer_parameter_schema(*, default: int) -> dict[str, Any]:
-    """Return a strict schema fragment for a positive JSON integer."""
-    return {
-        "type": "integer",
-        "minimum": 1,
-        "default": default,
-    }
-
-
-def non_negative_integer_parameter_schema(*, default: int) -> dict[str, Any]:
-    """Return a strict schema fragment for a non-negative JSON integer."""
-    return {
-        "type": "integer",
-        "minimum": 0,
-        "default": default,
-    }
 
 
 def normalize_positive_integer(field: str, value: Any) -> int:

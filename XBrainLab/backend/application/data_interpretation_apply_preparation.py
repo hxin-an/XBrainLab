@@ -2,46 +2,44 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import PreparedDatasetImport
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.dataset.state import PreparedDatasetImport
+from XBrainLab.backend.load_data.brainvision_preflight import (
+    brainvision_dependency_links,
+)
+from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.eeglab_set_preflight import eeglab_dependency_links
+from XBrainLab.backend.load_data.review import ValidationDecision
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
+from XBrainLab.backend.utils.filesystem_identity import (
+    FilesystemIdentityError,
+    entry_version,
+    filesystem_change_time_ns,
+    guard_source_directories,
+)
 
 from .commands import ApplyInterpretationCommand
-from .data_interpretation import InterpretationCandidate, ValidationDecision
 from .data_interpretation_state import (
     InterpretationSessionCheckpoint,
     InterpretationSessionIdentity,
     StagedInterpretationSessionState,
 )
 from .errors import PreconditionError
-from .label_resource_admission import AdmittedLabelResourceSession
+from .owned_work import owned_work_checkpoint
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateSnapshot
 from .resource_guard import ResourcePreflightResult
-from .state import ApplicationStateSnapshot
-
-
-@dataclass(frozen=True, slots=True)
-class ApplicationApplyBoundary:
-    """Last verified application generation consumed by one prepare phase."""
-
-    publication_generation: int
-    publication_revision: int
-    state: ApplicationStateSnapshot
-
-    def __post_init__(self) -> None:
-        for field_name in ("publication_generation", "publication_revision"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer")
+from .state import PreparedCommandBoundary
 
 
 @dataclass(frozen=True, slots=True)
 class SourceFileBoundary:
-    """Exact digest plus cheap final token for one verified source file."""
+    """Reviewed digest and the file identity that must survive through commit."""
 
     path: str
     role: str
@@ -80,7 +78,9 @@ class SourceFileBoundary:
             inode=int(stat.st_ino),
             file_bytes=file_bytes,
             modified_ns=int(stat.st_mtime_ns),
-            changed_ns=int(stat.st_ctime_ns),
+            changed_ns=filesystem_change_time_ns(
+                path, stat, require_native_change_time=True
+            ),
         )
 
 
@@ -91,7 +91,7 @@ class InterpretationApplyPlan:
     command: ApplyInterpretationCommand
     candidate_id: str
     content_scope_sha256: str
-    application: ApplicationApplyBoundary
+    application: PreparedCommandBoundary
     training: TrainingPipelineMutationBoundary
     training_startup_snapshot: Any
     pipeline_snapshot: PipelineStateSnapshot
@@ -111,26 +111,44 @@ class PreparedInterpretationApply:
     staged_state: StagedInterpretationSessionState
     resource_preflight: ResourcePreflightResult
     resource_preflight_receipt_reused: bool
-    label_resources: AdmittedLabelResourceSession | None
     source_files: tuple[SourceFileBoundary, ...]
     source_identity_apply: tuple[dict[str, Any], ...]
     channels_apply: tuple[dict[str, Any], ...]
     metadata_apply: tuple[dict[str, str], ...]
     label_apply: dict[str, Any]
     internal_epoch_hints: tuple[dict[str, Any], ...]
+    verified_scope_sha256: str | None = None
 
     def take_staged_state(self) -> InterpretationSessionCheckpoint:
         """Transfer prepared interpretation dictionaries to the live session."""
         return self.staged_state.take()
 
 
+def _source_folders(rows: list[Mapping[str, object]]) -> Iterator[str]:
+    # Include parser dependencies and label files outside the recording folder.
+    folders = dict.fromkeys(str(Path(str(row["path"])).parent) for row in rows)
+    for folder in folders:
+        owned_work_checkpoint("Preparing EEG import")
+        yield folder
+
+
+def _parser_links(header: Path, reviewed: list[str]) -> dict[str, tuple[int, int, int]]:
+    suffix = header.suffix.casefold()
+    if suffix == ".vhdr":
+        return brainvision_dependency_links(header, reviewed)
+    if suffix != ".set":
+        return {}
+
+    return eeglab_dependency_links(header, reviewed)
+
+
 def capture_source_file_boundaries(
-    content_identity: Mapping[str, Any],
-) -> tuple[SourceFileBoundary, ...]:
-    """Capture exact verified digests and a cheap post-hash stat token."""
+    content_identity: Mapping[str, Any], parents: ExitStack
+) -> tuple[tuple[SourceFileBoundary, ...], Callable[[], None]]:
+    """Bind reviewed digests to file identities before loading any recordings."""
     files = content_identity.get("files")
     if not isinstance(files, list):
-        return ()
+        return (), lambda: None
     rows = sorted(
         (
             item
@@ -140,8 +158,21 @@ def capture_source_file_boundaries(
         key=lambda item: str(item.get("path") or ""),
     )
     try:
-        return tuple(_capture_source_identity_row(item) for item in rows)
-    except (OSError, TypeError, ValueError) as exc:
+        # A restored parent leaves file timestamps and digests intact.
+        # String keys preserve distinct names on case-sensitive Windows shares.
+        links: dict[str, tuple[int, int, int]] = {}
+        for binding in content_identity.get("parser_dependencies", ()):
+            owned_work_checkpoint("Preparing EEG import")
+            aliases = _parser_links(Path(binding["path"]), binding["dependencies"])
+            for link, version in aliases.items():
+                links.setdefault(link, version)
+
+        folders = chain(
+            _source_folders(rows), (str(Path(link).parent) for link in links)
+        )
+        moved = guard_source_directories(folders, parents, links=map(Path, links))
+        boundaries = tuple(_capture_source_identity_row(item) for item in rows)
+    except (OSError, FilesystemIdentityError, TypeError, ValueError) as exc:
         raise PreconditionError(
             "A reviewed import resource became unavailable before apply commit.",
             diagnostics={
@@ -149,6 +180,15 @@ def capture_source_file_boundaries(
                 "state_preserved": True,
             },
         ) from exc
+
+    def ensure_current() -> None:
+        try:
+            if moved() or any(entry_version(Path(p)) != v for p, v in links.items()):
+                raise _source_resource_changed()
+        except OSError as exc:
+            raise _source_resource_changed() from exc
+
+    return boundaries, ensure_current
 
 
 def _capture_source_identity_row(
@@ -165,10 +205,20 @@ def _capture_source_identity_row(
     )
 
 
+def _source_resource_changed() -> PreconditionError:
+    return PreconditionError(
+        "A reviewed import resource changed before apply commit. Review again.",
+        diagnostics={
+            "code": "interpretation_apply_resource_changed",
+            "state_preserved": True,
+        },
+    )
+
+
 def assert_source_file_boundaries_current(
     expected: tuple[SourceFileBoundary, ...],
 ) -> None:
-    """Reject any ordinary post-hash change before the short commit section."""
+    """Reject file changes during loading or hashing and up to commit."""
     try:
         observed = tuple(
             SourceFileBoundary.capture(
@@ -180,21 +230,9 @@ def assert_source_file_boundaries_current(
             for item in expected
         )
     except (OSError, TypeError, ValueError) as exc:
-        raise PreconditionError(
-            "A reviewed import resource changed before apply commit. Review again.",
-            diagnostics={
-                "code": "interpretation_apply_resource_changed",
-                "state_preserved": True,
-            },
-        ) from exc
+        raise _source_resource_changed() from exc
     if observed != expected:
-        raise PreconditionError(
-            "A reviewed import resource changed before apply commit. Review again.",
-            diagnostics={
-                "code": "interpretation_apply_resource_changed",
-                "state_preserved": True,
-            },
-        )
+        raise _source_resource_changed()
 
 
 def assert_source_content_boundaries_match(

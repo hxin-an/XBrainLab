@@ -1,4 +1,5 @@
 import io
+from contextlib import nullcontext
 
 import numpy as np
 import pytest
@@ -180,110 +181,99 @@ def test_mat_without_data_variables_is_rejected(tmp_path):
         load_label_file(str(path))
 
 
-def test_csv_onset_label_and_duration_return_timestamp_events(tmp_path):
-    path = tmp_path / "events.csv"
-    path.write_text(
-        "onset,label,duration\n1.0,EventA,0.5\n2.0,EventB,0.8\n",
-        encoding="utf-8",
-    )
+@pytest.mark.parametrize(
+    ("filename", "content", "options", "expected"),
+    [
+        (
+            "events.csv",
+            "onset,label,duration\n1.0,EventA,0.5\n2.0,EventB,0.8\n",
+            {},
+            [
+                {"onset": 1.0, "label": "EventA", "duration": 0.5},
+                {"onset": 2.0, "label": "EventB", "duration": 0.8},
+            ],
+        ),
+        (
+            "events.csv",
+            "time,trial_type\n0.5,Left\n1.5,Right\n",
+            {},
+            [
+                {"onset": 0.5, "label": "Left", "duration": 0.0},
+                {"onset": 1.5, "label": "Right", "duration": 0.0},
+            ],
+        ),
+        (
+            "events.tsv",
+            "latency\ttype\n0.1\tA\n0.2\tB\n",
+            {},
+            [
+                {"onset": 0.1, "label": "A", "duration": 0.0},
+                {"onset": 0.2, "label": "B", "duration": 0.0},
+            ],
+        ),
+        (
+            "events.tsv",
+            "sample\ttrial_type\tignored\n128\tleft\tnoise\n256\tright\tnoise\n",
+            {"label_field": "trial_type", "anchor": "sample"},
+            [
+                {"onset": 128, "label": "left", "duration": 0.0},
+                {"onset": 256, "label": "right", "duration": 0.0},
+            ],
+        ),
+        (
+            "events.tsv",
+            "onset\tduration\tTrial_Type\n0.5\t0.3\t0.0\n1.0\t0.4\t1.0\n1.5\t0.5\t001\n",
+            {
+                "label_field": "trial_type",
+                "anchor": "onset",
+                "duration_field": "duration",
+            },
+            [
+                {"onset": 0.5, "label": "0.0", "duration": 0.3},
+                {"onset": 1.0, "label": "1.0", "duration": 0.4},
+                {"onset": 1.5, "label": "001", "duration": 0.5},
+            ],
+        ),
+    ],
+    ids=(
+        "csv-onset-duration",
+        "csv-time-default-duration",
+        "tsv-latency-type",
+        "tsv-reviewed-columns",
+        "tsv-reviewed-category-lexemes",
+    ),
+)
+def test_timestamp_events(tmp_path, filename, content, options, expected):
+    path = tmp_path / filename
+    path.write_text(content, encoding="utf-8")
 
-    events = load_label_file(str(path))
-
-    assert events == [
-        {"onset": 1.0, "label": "EventA", "duration": 0.5},
-        {"onset": 2.0, "label": "EventB", "duration": 0.8},
-    ]
-
-
-def test_csv_time_and_trial_type_use_default_zero_duration(tmp_path):
-    path = tmp_path / "events.csv"
-    path.write_text("time,trial_type\n0.5,Left\n1.5,Right\n", encoding="utf-8")
-
-    events = load_label_file(str(path))
-
-    assert events == [
-        {"onset": 0.5, "label": "Left", "duration": 0.0},
-        {"onset": 1.5, "label": "Right", "duration": 0.0},
-    ]
+    assert load_label_file(str(path), **options) == expected
 
 
 @pytest.mark.parametrize(
-    ("content", "expected"),
+    ("filename", "content", "expected"),
     [
-        ("label\n1\n2\n3\n", np.array([1, 2, 3])),
-        ("values\n10\n20\n30\n", np.array([10, 20, 30])),
-        ("col_a,col_b\n1,100\n2,200\n3,300\n", np.array([1, 2, 3])),
+        ("labels.csv", "label\n1\n2\n3\n", np.array([1, 2, 3])),
+        ("labels.csv", "values\n10\n20\n30\n", np.array([10, 20, 30])),
+        ("labels.csv", "col_a,col_b\n1,100\n2,200\n3,300\n", np.array([1, 2, 3])),
+        ("labels.tsv", "label\n5\n6\n7\n", np.array([5, 6, 7])),
     ],
-    ids=("label-column", "single-column", "first-of-multiple-columns"),
+    ids=(
+        "label-column",
+        "single-column",
+        "first-of-multiple-columns",
+        "tsv-label-column",
+    ),
 )
-def test_csv_without_timing_returns_one_label_sequence(tmp_path, content, expected):
-    path = tmp_path / "labels.csv"
+def test_without_timing_returns_one_label_sequence(
+    tmp_path, filename, content, expected
+):
+    path = tmp_path / filename
     path.write_text(content, encoding="utf-8")
 
     labels = load_label_file(str(path))
 
     np.testing.assert_array_equal(labels, expected)
-
-
-def test_tsv_label_column_returns_sequence(tmp_path):
-    path = tmp_path / "labels.tsv"
-    path.write_text("label\n5\n6\n7\n", encoding="utf-8")
-
-    labels = load_label_file(str(path))
-
-    np.testing.assert_array_equal(labels, np.array([5, 6, 7]))
-
-
-def test_tsv_latency_and_type_return_timestamp_events(tmp_path):
-    path = tmp_path / "events.tsv"
-    path.write_text("latency\ttype\n0.1\tA\n0.2\tB\n", encoding="utf-8")
-
-    events = load_label_file(str(path))
-
-    assert events == [
-        {"onset": 0.1, "label": "A", "duration": 0.0},
-        {"onset": 0.2, "label": "B", "duration": 0.0},
-    ]
-
-
-def test_tsv_reviewed_columns_override_automatic_selection(tmp_path):
-    path = tmp_path / "events.tsv"
-    path.write_text(
-        "sample\ttrial_type\tignored\n128\tleft\tnoise\n256\tright\tnoise\n",
-        encoding="utf-8",
-    )
-
-    events = load_label_file(
-        str(path),
-        label_field="trial_type",
-        anchor="sample",
-    )
-
-    assert events == [
-        {"onset": 128, "label": "left", "duration": 0.0},
-        {"onset": 256, "label": "right", "duration": 0.0},
-    ]
-
-
-def test_tsv_reviewed_label_preserves_numeric_category_lexemes(tmp_path):
-    path = tmp_path / "events.tsv"
-    path.write_text(
-        "onset\tduration\tTrial_Type\n0.5\t0.3\t0.0\n1.0\t0.4\t1.0\n1.5\t0.5\t001\n",
-        encoding="utf-8",
-    )
-
-    events = load_label_file(
-        str(path),
-        label_field="trial_type",
-        anchor="onset",
-        duration_field="duration",
-    )
-
-    assert events == [
-        {"onset": 0.5, "label": "0.0", "duration": 0.3},
-        {"onset": 1.0, "label": "1.0", "duration": 0.4},
-        {"onset": 1.5, "label": "001", "duration": 0.5},
-    ]
 
 
 def test_non_seekable_csv_preserves_reviewed_category_lexemes() -> None:
@@ -323,15 +313,4 @@ class _StreamResourceReader:
 
     def open_binary(self, _path: str, *, purpose: str):
         del purpose
-        return _StreamContext(self.source)
-
-
-class _StreamContext:
-    def __init__(self, source: io.BytesIO) -> None:
-        self.source = source
-
-    def __enter__(self) -> io.BytesIO:
-        return self.source
-
-    def __exit__(self, *_args) -> None:
-        return None
+        return nullcontext(self.source)

@@ -1,0 +1,1615 @@
+#!/usr/bin/env python3
+"""Capture focused UI surfaces that are not covered by the wizard screenshots."""
+
+from __future__ import annotations
+
+import os
+import platform
+import sys
+import time
+from collections.abc import Callable, Iterator, Mapping
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, TypeVar, cast
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from PIL import Image, ImageStat
+from PIL.ImageFile import ImageFile
+from PyQt6.QtCore import (
+    QModelIndex,
+    QPoint,
+    QRect,
+    QSize,
+    Qt,
+)
+from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QGroupBox,
+    QLabel,
+    QScrollArea,
+    QStyleOptionViewItem,
+    QTableWidget,
+    QWidget,
+)
+
+from scripts.validation.app_polish_capture_contract import (
+    APP_POLISH_SURFACES,
+    ASSISTANT_SCENARIOS,
+    BIDS_EPOCH_SCREENSHOT,
+    EPOCH_BASELINE_STATE,
+    EPOCH_REQUIRED_CONTROLS,
+    EPOCH_SCENARIOS,
+    FILTERING_SURFACES,
+    INTERNAL_EPOCH_SCREENSHOT,
+    MANIFEST_NAME,
+    build_app_polish_evidence,
+    data_split_state_error,
+    training_history_state_error,
+    validate_app_polish_evidence,
+)
+from scripts.validation.capture_artifacts import (
+    capture_parser,
+    capture_staging_directory,
+    collect_source_identity,
+    dispose_capture_widget,
+    publish_capture_files,
+    qt_control_bounds,
+    qt_control_text,
+    qt_reference_image,
+    save_capture_png,
+    write_capture_manifest,
+)
+from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.human_like_walkthrough.readiness import (
+    assert_region_has_no_unpainted_block,
+    assert_region_matches_reference,
+    capture_stable_pair,
+    frame_readiness_payload,
+)
+from scripts.validation.training_evidence_fixture import (
+    data_split_capture_context as _data_split_capture_context,
+)
+from scripts.validation.training_evidence_fixture import (
+    data_split_capture_dialog,
+    saliency_setting_dialog,
+)
+from scripts.validation.training_evidence_fixture import (
+    data_split_capture_provider as _data_split_capture_provider,
+)
+from XBrainLab.backend.application.epoch_context import (
+    EpochContextAvailability,
+    EpochWindowMode,
+)
+from XBrainLab.backend.application.training_recommendation import (
+    TrainingRecommendation,
+    TrainingRecommendationField,
+    TrainingRecommendationValues,
+    TrainingSettingProvenance,
+)
+from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
+from XBrainLab.backend.study import Study
+from XBrainLab.llm.agent.assistant_activity import (
+    AssistantTurnActivity,
+    AssistantTurnActivityPhase,
+)
+from XBrainLab.ui.application_capabilities import (
+    application_ui_runtime,
+    training_transient_ui_port,
+)
+from XBrainLab.ui.chat.message_bubble import MessageBubble
+from XBrainLab.ui.chat.panel import ChatPanel
+from XBrainLab.ui.chat.presentation import present_assistant_activity
+from XBrainLab.ui.components.info_panel_service import summary_values
+from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
+from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
+    DataSplittingPreviewDialog,
+)
+from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
+from XBrainLab.ui.dialogs.preprocess.filtering_dialog import FilteringDialog
+from XBrainLab.ui.dialogs.preprocess.rereference_dialog import RereferenceDialog
+from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
+from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettingDialog
+from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import PickMontageDialog
+from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
+from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
+from XBrainLab.ui.panels.training.panel import TrainingPanel
+from XBrainLab.ui.styles.stylesheets import Stylesheets
+
+DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "app-polish"
+_T = TypeVar("_T")
+
+
+def _require_qt_value(value: _T | None, description: str) -> _T:
+    if value is None:
+        raise RuntimeError(f"{description} was not initialized.")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    captures = _capture_factories()
+    capture_names = tuple(filename for filename, _factory in captures)
+    if capture_names != APP_POLISH_SURFACES:
+        raise RuntimeError(
+            "App-polish capture factories do not match the canonical surface inventory."
+        )
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--only",
+        action="append",
+        choices=capture_names,
+        help="Capture only this filename; repeat for multiple surfaces.",
+    )
+    args = parser.parse_args(argv)
+    output_dir = args.output_dir.expanduser().resolve()
+    selected = set(args.only or APP_POLISH_SURFACES)
+    if args.only and output_dir == DEFAULT_OUTPUT_DIR:
+        parser.error("--only requires a non-canonical --output-dir")
+    capture_started_at = datetime.now(UTC)
+    source_identity_at_start = collect_source_identity(ROOT, refresh=True)
+
+    with isolated_capture_config():
+        instance = QApplication.instance()
+        app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+        if not source_identity_at_start.get("source_digest"):
+            raise RuntimeError("App-polish capture requires an initial source digest.")
+        _apply_capture_application_theme(app)
+        with capture_staging_directory(output_dir) as staging_dir:
+            surface_contracts = {
+                filename: capture_surface(app, staging_dir / filename, factory)
+                for filename, factory in captures
+                if filename in selected
+            }
+            selected_surfaces = list(surface_contracts)
+            source_identity_at_end = collect_source_identity(ROOT, refresh=True)
+            screen = app.primaryScreen()
+            evidence = build_app_polish_evidence(
+                staging_dir,
+                expected_surfaces=APP_POLISH_SURFACES,
+                selected_surfaces=selected_surfaces,
+                surface_contracts=surface_contracts,
+                capture_started_at=capture_started_at,
+                source_identity=source_identity_at_end,
+                source_identity_at_start=source_identity_at_start,
+                qt_platform=QApplication.platformName(),
+                platform_system=platform.system(),
+                requested_scale_factor=float(os.environ.get("QT_SCALE_FACTOR", "1.0")),
+                observed_device_pixel_ratio=(
+                    screen.devicePixelRatio() if screen is not None else 0.0
+                ),
+            )
+            ok, reason = validate_app_polish_evidence(
+                evidence,
+                output_dir=staging_dir,
+                require_complete=not bool(args.only),
+            )
+            if not ok:
+                raise RuntimeError(f"App-polish evidence contract failed: {reason}")
+            write_capture_manifest(staging_dir / MANIFEST_NAME, evidence)
+            publish_capture_files(
+                staging_dir,
+                output_dir,
+                selected_surfaces,
+                manifest=MANIFEST_NAME,
+            )
+        return 0
+
+
+def _apply_capture_application_theme(app: QApplication) -> None:
+    """Mirror run.py's Fusion style and MainWindow descendant stylesheet."""
+    app.setStyle("Fusion")
+    app.setProperty("xbrainlab_capture_qt_style", "Fusion")
+    app.setStyleSheet(Stylesheets.MAIN_WINDOW)
+
+
+def _settle_chat_panel_capture(app: QApplication, panel: ChatPanel) -> None:
+    """Flush deferred ChatPanel layout and child painting before capture."""
+    containers = (panel, panel.transcript_view.content_widget, panel.control_panel)
+    for _ in range(4):
+        for container in containers:
+            layout = container.layout()
+            if layout is not None:
+                layout.activate()
+        panel.repaint()
+        app.processEvents()
+        for child in panel.findChildren(QWidget):
+            child.updateGeometry()
+            child.repaint()
+        app.processEvents()
+        time.sleep(0.01)
+
+
+def _model_selection_dialog() -> QWidget:
+    return ModelSelectionDialog(
+        None,
+        provider_status=BraindecodeProviderStatus(True, "1.6.1", "", True),
+    )
+
+
+def _rereference_dialog() -> QWidget:
+    dialog = RereferenceDialog(None, ["Fz", "C3", "Cz", "C4", "Pz"])
+    dialog.adjustSize()
+    return dialog
+
+
+def _filtering_default_dialog() -> FilteringDialog:
+    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
+    # Follow normal use: show/polish before any optional-mode interaction.
+    dialog.show()
+    _settle_capture_widget(cast(QApplication, QApplication.instance()), dialog)
+    return dialog
+
+
+def _filtering_notch_only_dialog() -> FilteringDialog:
+    dialog = _filtering_default_dialog()
+    dialog.notch_check.click()
+    dialog.notch_mode_combo.setCurrentText("Custom")
+    dialog.notch_spin.setValue(55.0)
+    dialog.bandpass_check.click()
+    return dialog
+
+
+def _training_setting_dialog() -> QWidget:
+    values = TrainingRecommendationValues(
+        epochs=50,
+        batch_size=32,
+        learning_rate=0.001,
+        optimizer="Adam",
+        evaluation_strategy="Best validation loss",
+    )
+    recommendation = TrainingRecommendation(
+        context_fingerprint="ui-polish-training-setting",
+        recommended_values=values,
+        values=values,
+        provenance={
+            field.value: TrainingSettingProvenance.RECOMMENDED
+            for field in TrainingRecommendationField
+        },
+        reasons=(),
+        warnings=(),
+    )
+    dialog = TrainingSettingDialog(
+        None,
+        recommendation=recommendation,
+    )
+    # Keep the production content-aware size. A fixed 560x420 viewport can clip
+    # the final form rows once Qt renders at 125/150% DPR, which would make the
+    # evidence runner test an artificial capture layout instead of the dialog.
+    _fit_dialog_to_native_layout(dialog, QSize(560, 420))
+    if dialog.content_scroll is not None:
+        scrollbar = dialog.content_scroll.verticalScrollBar()
+        if scrollbar is None:
+            raise RuntimeError("Cannot measure a dialog without its scrollbar.")
+        screen = dialog.screen()
+        available_height = (
+            screen.availableGeometry().height() - 48
+            if screen is not None
+            else dialog.height() + scrollbar.maximum() + 24
+        )
+        if scrollbar.maximum() > 0 and dialog.height() < available_height:
+            dialog.resize(
+                dialog.width(),
+                min(
+                    dialog.height() + scrollbar.maximum() + 24,
+                    available_height,
+                ),
+            )
+    return dialog
+
+
+def _epoching_dialog(*, bids: bool) -> EpochingDialog:
+    events = ["left", "right"] if bids else ["769", "770", "771", "772"]
+    placement = "interval" if bids else "internal_events"
+    window_mode = EpochWindowMode.DURATION if bids else EpochWindowMode.EVENT_LOCKED
+    context = {
+        "available_events": [
+            {"name": name, "count": 36 if bids else 72} for name in events
+        ],
+        "recommended_events": events,
+        "suggested_t_min": 0.0 if bids else -0.2,
+        "suggested_t_max": 1.5 if bids else 1.0,
+        "suggested_baseline": None if bids else (-0.2, 0.0),
+        "has_import_hint": True,
+        "source": "BIDS events" if bids else "labels inside EEG files",
+        "placement_method": placement,
+        "placement_label": "Label interval" if bids else "Events inside EEG files",
+        "window_mode": window_mode.value,
+        "window_evidence": (
+            "Uses the largest reviewed BIDS duration from Match Labels."
+            if bids
+            else "Suggested from the import label matching step."
+        ),
+        "context_availability": EpochContextAvailability.ready(
+            window_mode=window_mode,
+            window_explanation=(
+                "Use one fixed window. Its end follows the largest reviewed BIDS duration."
+                if bids
+                else "Use one fixed event-locked window."
+            ),
+        ).to_payload(),
+        "epoch_handoff": {
+            "ready": True,
+            "supervised_ready": True,
+            "label_source": "bids_events" if bids else "internal_events",
+            "placement_modes": [placement],
+            "default_epoch_events": events.copy(),
+            "selected_event_names": events.copy(),
+            "supervised_blockers": [],
+        },
+    }
+    if bids:
+        context.update(
+            label_field="trial_type", time_field="onset", duration_field="duration"
+        )
+    dialog = EpochingDialog(None, epoch_context=context)
+    dialog.show()
+    _settle_capture_widget(cast(QApplication, QApplication.instance()), dialog)
+    return dialog
+
+
+_epoching_internal_events_dialog = partial(_epoching_dialog, bids=False)
+_epoching_bids_interval_duration_dialog = partial(_epoching_dialog, bids=True)
+
+
+def _fit_dialog_to_native_layout(dialog: QWidget, minimum: QSize) -> None:
+    """Size capture fixtures after native font and style metrics are polished."""
+    dialog.ensurePolished()
+    dialog.show()
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        for _ in range(3):
+            layout = dialog.layout()
+            if layout is not None:
+                layout.activate()
+            app.processEvents()
+    target = dialog.sizeHint().expandedTo(dialog.minimumSizeHint()).expandedTo(minimum)
+    dialog.resize(target)
+    if isinstance(app, QApplication):
+        app.processEvents()
+
+
+def _data_splitting_dialog() -> DataSplittingDialog:
+    dialog = DataSplittingDialog(
+        None,
+        split_context=_data_split_capture_context(),
+        publication_generation=1,
+        preview_provider=_data_split_capture_provider,
+        preview_canceller=lambda _request_id: True,
+    )
+    return dialog
+
+
+def _data_splitting_dialog_narrow() -> QWidget:
+    dialog = _data_splitting_dialog()
+    dialog.resize(QSize(752, 700))
+    return dialog
+
+
+def _assistant_panel(filename: str) -> ChatPanel:
+    from XBrainLab.ui.chat.controller import ChatController
+
+    width, _ = ASSISTANT_SCENARIOS[filename]
+    panel = ChatPanel()
+    if filename == "assistant-active-turn-narrow.png":
+        controller = ChatController()
+        panel.connect_controller(controller)
+        panel.set_runtime_state("ready")
+        panel.resize(width, 650)
+        panel.show()
+        QApplication.processEvents()
+        controller.add_user_message("Prepare the data for training.")
+        controller.add_agent_message(
+            "I checked the workflow and need one decision before continuing."
+        )
+        panel.set_turn_activity(
+            present_assistant_activity(
+                AssistantTurnActivity(
+                    AssistantTurnActivityPhase.PREPARING,
+                    turn_id=1,
+                    generation=1,
+                )
+            )
+        )
+    elif filename in ("assistant-setup-required-narrow.png", "assistant-loading.png"):
+        panel.set_runtime_state(
+            "idle" if filename == "assistant-setup-required-narrow.png" else "loading"
+        )
+        panel.resize(width, 650)
+        return panel
+    else:
+        panel.resize(width, 650)
+        panel.show()
+        QApplication.processEvents()
+        panel.set_runtime_state("failed", "The selected local model could not start.")
+        if filename == "assistant-failed.png":
+            panel.show_runtime_notice(
+                "**Assistant unavailable**: The selected local model could not start. "
+                "Open Assistant Settings to review the installed model and runtime."
+            )
+        else:
+            QApplication.processEvents()
+            panel.set_runtime_state("loading")
+    QApplication.processEvents()
+    return panel
+
+
+def _montage_dialog(*, bids_summary: bool = False, expanded: bool = False) -> QWidget:
+    positions = {
+        "Fz": (0.0, 0.8, 0.0),
+        "C3": (-0.4, 0.0, 0.0),
+        "Cz": (0.0, 0.0, 0.0),
+        "C4": (0.4, 0.0, 0.0),
+        "Pz": (0.0, -0.7, 0.0),
+    }
+    with (
+        patch(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
+            return_value=["standard_1020", "biosemi64"],
+        ),
+        patch(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
+            return_value={"ch_pos": positions},
+        ),
+    ):
+        dialog = PickMontageDialog(
+            None,
+            ["Fz", "C3", "Cz", "C4", "Pz"],
+            current_layout=(
+                {
+                    "source": "manual",
+                    "name": "standard_1020",
+                    "status": "ready",
+                    "positioned_channel_count": 5,
+                    "channel_count": 5,
+                    "coordinate_summary": "head",
+                    "bids_restore_available": True,
+                    "channel_names": ["Fz", "C3", "Cz", "C4", "Pz"],
+                    "electrode_names": ["Fz", "C3", "Cz", "C4", "Pz"],
+                }
+                if bids_summary
+                else None
+            ),
+            is_bids_source=bids_summary,
+        )
+    if expanded:
+        dialog.show_mapping_page()
+    dialog.resize(QSize(760, dialog.height()))
+    return dialog
+
+
+def _evaluation_controls_panel() -> EvaluationPanel:
+    panel = EvaluationPanel(parent=None)
+    for combo, label, value in (
+        (panel.model_combo, "All Folds", object()),
+        (panel.run_combo, "Run 1", object()),
+        (panel.split_combo, "Test", "test"),
+    ):
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(label, value)
+        combo.blockSignals(False)
+    panel.chk_percentage.blockSignals(True)
+    panel.chk_percentage.setChecked(True)
+    panel.chk_percentage.blockSignals(False)
+    panel.plot_stack.setCurrentIndex(0)
+    panel.resize(QSize(900, 520))
+    return panel
+
+
+def _metrics_table() -> QWidget:
+    table = MetricsTableWidget()
+    table.resize(QSize(780, 210))
+    table.update_data(
+        {
+            label: {
+                "precision": precision,
+                "recall": recall,
+                "f1-score": f1,
+                "support": support,
+            }
+            for label, precision, recall, f1, support in (
+                (0, 0.4762, 0.2326, 0.3125, 43),
+                (1, 0.3788, 0.5814, 0.4587, 43),
+                (2, 0.5429, 0.4419, 0.4872, 43),
+                (3, 0.6600, 0.7674, 0.7097, 43),
+                ("macro_avg", 0.5145, 0.5058, 0.4920, 172),
+            )
+        }
+    )
+    return table
+
+
+def _fit_training_history_capture(panel: TrainingPanel) -> None:
+    """Give the evidence viewport enough width to expose every table column."""
+    panel.ensurePolished()
+    layout = panel.layout()
+    if layout is not None:
+        layout.activate()
+    header = panel.history_table.horizontalHeader()
+    viewport = panel.history_table.viewport()
+    if header is None or viewport is None:
+        return
+    missing_width = max(header.length() - viewport.width(), 0)
+    if missing_width:
+        panel.resize(QSize(panel.width() + missing_width + 24, panel.height()))
+
+
+def _training_history_panel(count: int, *, running: bool) -> TrainingPanel:
+    context = SimpleNamespace(study=Study())
+    runtime = application_ui_runtime(context)
+    transient_port = training_transient_ui_port(context)
+    if runtime is None or transient_port is None:
+        raise RuntimeError("Training polish capture requires explicit Study ports.")
+    panel = TrainingPanel(
+        parent=None,
+        query_port=runtime,
+        publication_port=runtime,
+        action_port=runtime,
+        transient_port=transient_port,
+    )
+    panel.destroyed.connect(lambda *_args: runtime.close())
+    dataset_row = {
+        "filename": "sub-01_task-mi_run-01_eeg.fif",
+        "subject": "01",
+        "session": "01",
+        "n_channels": 22,
+        "sampling_frequency": 250.0,
+        "epochs_length": 288,
+        "is_raw": False,
+        "tmin": -0.2,
+        "epoch_duration_samples": 301,
+        "highpass": 1.0,
+        "lowpass": 40.0,
+        "event": {
+            "available": True,
+            "count": 288,
+            "labels": ["left", "right", "feet", "tongue"],
+        },
+    }
+    panel.sidebar.info_panel.render_summary(summary_values([dataset_row]))
+    panel.resize(QSize(1280, 760))
+    panel.history_table.update_history(_training_history_rows(count, running=running))
+    panel.sidebar.btn_start.setEnabled(not running)
+    panel.sidebar.btn_stop.setEnabled(running)
+    _fit_training_history_capture(panel)
+    return panel
+
+
+_training_history_few_rows = partial(_training_history_panel, 2, running=False)
+_training_history_many_rows = partial(_training_history_panel, 9, running=True)
+
+
+def _training_history_rows(
+    count: int,
+    *,
+    running: bool,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for index in range(count):
+        is_running = running and index == 0
+        rows.append(
+            {
+                "identity": {
+                    "plan_index": index // 3,
+                    "run_index": index,
+                },
+                "group_name": f"Group {index // 3 + 1:02d}",
+                "run_name": f"Run {index + 1:02d}",
+                "model_name": "EEGNet" if index % 2 == 0 else "ShallowConvNet",
+                "status": "Running" if is_running else "Completed",
+                "epoch": 4 if is_running else 12,
+                "max_epochs": 12,
+                "is_active": is_running,
+                "is_current_run": is_running,
+                "start_timestamp": time.time() - 37.0 if is_running else 1_000.0,
+                "end_timestamp": None if is_running else 1_062.0 + index,
+                "metrics": {
+                    "train": {
+                        "loss": [0.42 - index * 0.01],
+                        "accuracy": [82.1 + index * 0.2],
+                        "auc": [],
+                        "lr": [0.001],
+                        "time": [],
+                    },
+                    "validation": {
+                        "loss": [0.51 - index * 0.01],
+                        "accuracy": [78.4 + index * 0.3],
+                        "auc": [],
+                    },
+                    "test": {
+                        "accuracy": [] if is_running else [77.8 + index * 0.4],
+                    },
+                },
+            }
+        )
+    return rows
+
+
+def _capture_factories() -> tuple[tuple[str, Callable[[], QWidget]], ...]:
+    return (
+        ("model-selection-dialog.png", _model_selection_dialog),
+        ("training-setting-dialog.png", _training_setting_dialog),
+        ("preprocess-rereference-dialog.png", _rereference_dialog),
+        (FILTERING_SURFACES[0], _filtering_default_dialog),
+        (FILTERING_SURFACES[1], _filtering_notch_only_dialog),
+        (INTERNAL_EPOCH_SCREENSHOT, _epoching_internal_events_dialog),
+        (BIDS_EPOCH_SCREENSHOT, _epoching_bids_interval_duration_dialog),
+        ("data-splitting-dialog.png", _data_splitting_dialog),
+        ("data-splitting-dialog-narrow.png", _data_splitting_dialog_narrow),
+        ("data-splitting-preview-dialog.png", data_split_capture_dialog),
+        *((name, partial(_assistant_panel, name)) for name in ASSISTANT_SCENARIOS),
+        ("saliency-setting-dialog.png", saliency_setting_dialog),
+        (
+            "saliency-setting-single-method.png",
+            partial(saliency_setting_dialog, ("SmoothGrad",)),
+        ),
+        ("saliency-setting-empty-state.png", partial(saliency_setting_dialog, ())),
+        ("set-montage-dialog.png", _montage_dialog),
+        (
+            "electrode-layout-bids-summary.png",
+            partial(_montage_dialog, bids_summary=True),
+        ),
+        (
+            "electrode-layout-bids-picker.png",
+            partial(_montage_dialog, bids_summary=True, expanded=True),
+        ),
+        ("evaluation-controls-panel.png", _evaluation_controls_panel),
+        ("evaluation-metrics-table.png", _metrics_table),
+        ("training-history-few-rows.png", _training_history_few_rows),
+        ("training-history-many-rows.png", _training_history_many_rows),
+    )
+
+
+def capture_surface(
+    app: QApplication, output: Path, factory: Callable[[], QWidget]
+) -> dict[str, Any]:
+    """Capture the same settled geometry and pixels for focused and baseline runs."""
+    widget = factory()
+    try:
+        widget.show()
+        _settle_capture_widget(app, widget)
+        _assert_capture_geometry(output.name, widget)
+        frame = _capture(widget, output)
+        return _surface_contract(output.name, widget, frame_readiness=frame)
+    finally:
+        dispose_capture_widget(app, widget)
+
+
+def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:
+    """Publish only after two consecutive complete widget frames settle."""
+    instance = QApplication.instance()
+    if instance is None:
+        raise RuntimeError("App-polish capture requires a QApplication instance.")
+    app = cast(QApplication, instance)
+
+    def capture(
+        frame: Path, _attempt: int
+    ) -> tuple[list[str], list[dict[str, object]]]:
+        _settle_capture_widget(app, widget)
+        if isinstance(widget, FilteringDialog):
+            _assert_capture_geometry(output_path.name, widget)
+        save_capture_png(widget.grab(), frame, optimize=False)
+        return _assert_surface_pixels(widget, frame)
+
+    ratio, (regions, matches) = capture_stable_pair(output_path, capture)
+    payload = frame_readiness_payload(
+        changed_pixel_ratio=ratio,
+        required_regions=regions,
+        reference_matches=matches,
+    )
+    payload["capture_method"] = "QWidget.grab"
+    return payload
+
+
+def _settle_capture_widget(app: QApplication, widget: QWidget) -> None:
+    if isinstance(widget, ChatPanel):
+        _settle_chat_panel_capture(app, widget)
+    else:
+        widget.ensurePolished()
+        widget.updateGeometry()
+        widget.repaint()
+        app.processEvents()
+        if isinstance(widget, TrainingPanel):
+            widget.sidebar.scroll_area.ensureWidgetVisible(
+                widget.sidebar.btn_stop,
+                0,
+                8,
+            )
+            app.processEvents()
+            widget.repaint()
+        time.sleep(0.04)
+        app.processEvents()
+
+
+def _assert_surface_pixels(
+    widget: QWidget,
+    screenshot: Path,
+) -> tuple[list[str], list[dict[str, object]]]:
+    required = _required_reference_controls(widget)
+    with Image.open(screenshot) as captured:
+        matches = match_control_references(widget, captured, required)
+        if isinstance(widget, TrainingPanel):
+            matches.extend(_training_history_matches(widget, captured))
+    return [str(match["surface_name"]) for match in matches], matches
+
+
+def match_control_references(
+    widget: QWidget,
+    captured: ImageFile,
+    required: Mapping[str, QWidget],
+    *,
+    focused_review: bool = False,
+) -> list[dict[str, object]]:
+    """Compare each live control against the same decoded screenshot."""
+    scale_x = captured.width / max(widget.width(), 1)
+    scale_y = captured.height / max(widget.height(), 1)
+    matches = []
+    for surface_name, control in required.items():
+        if not focused_review and not control.isVisibleTo(widget):
+            raise RuntimeError(
+                f"{surface_name} is hidden in {Path(os.fsdecode(captured.filename)).name}."
+            )
+        top_left = control.mapTo(widget, QPoint(0, 0))
+        if focused_review and not widget.rect().contains(
+            QRect(top_left, control.size())
+        ):
+            raise RuntimeError(
+                f"{surface_name} is clipped outside the captured widget."
+            )
+        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+        assert_region_has_no_unpainted_block(
+            captured,
+            bounds,
+            surface_name=surface_name,
+            max_black_ratio=0.20 if focused_review else 0.14,
+        )
+        is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
+        is_input = isinstance(widget, ChatPanel) and control is widget.input_field
+        inset = 1 if not focused_review and (is_text or is_input) else 3
+        reference = control.grab()
+        if is_input or (
+            isinstance(widget, ChatPanel) and control is widget.turn_activity_widget
+        ):
+            # The isolated render omits inherited fill, but its edges must
+            # survive even when a sibling covers the control in both panel grabs.
+            assert_region_matches_reference(
+                captured,
+                bounds,
+                qt_reference_image(reference),
+                surface_name=surface_name,
+                maximum_changed_pixel_ratio=1.0,
+                content_inset=inset,
+            )
+            reference = widget.grab(QRect(top_left, control.size()))
+        matches.append(
+            assert_region_matches_reference(
+                captured,
+                bounds,
+                qt_reference_image(reference),
+                surface_name=surface_name,
+                minimum_edge_recall=0.70 if is_text else 0.42,
+                maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
+                content_inset=inset,
+            )
+        )
+    return matches
+
+
+def _required_reference_controls(widget: QWidget) -> dict[str, QWidget]:
+    required: dict[str, QWidget] = {
+        f"{type(widget).__name__} complete surface": widget,
+    }
+    if isinstance(widget, FilteringDialog):
+        # Compare the complete cards so the one-character range separator is
+        # covered without treating its tiny glyph as an independent image region.
+        required.update(
+            {
+                "Band-pass card": widget.bandpass_section,
+                "Notch card": widget.notch_section,
+                "Band-pass toggle": widget.bandpass_check,
+                "Notch toggle": widget.notch_check,
+                "Lower frequency": widget.l_freq_spin,
+                "Upper frequency": widget.h_freq_spin,
+                "Notch mode": widget.notch_mode_combo,
+            }
+        )
+        if widget.notch_spin.isVisible():
+            required["Custom notch frequency"] = widget.notch_spin
+        for button in widget.findChildren(QAbstractButton):
+            required[f"Filter action {button.text()}"] = button
+        return required
+    if isinstance(widget, ChatPanel):
+        return {**required, **_assistant_reference_controls(widget)}
+
+    if isinstance(widget, TrainingPanel):
+        required.update(
+            {
+                "Training History table": widget.history_table,
+                "Start Training action": widget.sidebar.btn_start,
+                "Stop Training action": widget.sidebar.btn_stop,
+            }
+        )
+
+    # An isolated child grab cannot be compared with its visible slice below
+    # a scroll fold. The complete surface above still covers its viewport.
+    def visible(controls: list[QWidget]):
+        for index, control in enumerate(controls):
+            if control.isVisibleTo(widget) and _control_is_fully_visible_in_capture(
+                widget, control
+            ):
+                yield index, control.objectName() or type(control).__name__, control
+
+    for index, name, view in visible(list(widget.findChildren(QAbstractItemView))):
+        required.setdefault(f"{name} content {index}", view)
+    for index, name, control in visible(_text_controls(widget)):
+        if text := qt_control_text(control):
+            required.setdefault(f"{name} text {index}: {text[:48]}", control)
+    return required
+
+
+def _assistant_reference_controls(widget: ChatPanel) -> dict[str, QWidget]:
+    controls: dict[str, QWidget] = {
+        "Assistant composer": widget.control_panel,
+        "Assistant input": widget.input_field,
+        "Assistant Send/Stop action": widget.send_btn,
+    }
+    phase = widget._runtime_phase.value
+    if phase in {"idle", "loading", "failed"}:
+        # The transparent runtime container inherits its fill. Check its
+        # children separately and its background in the full panel.
+        controls["Assistant runtime title"] = widget.runtime_state_title
+        controls["Assistant runtime detail"] = widget.runtime_state_detail
+        if widget.runtime_progress.isVisibleTo(widget):
+            controls["Assistant runtime progress"] = widget.runtime_progress
+        for index, action in enumerate(
+            widget.runtime_actions.findChildren(QAbstractButton)
+        ):
+            if action.isVisibleTo(widget):
+                label = _semantic_control_text(action) or type(action).__name__
+                controls[f"Assistant runtime action {index}: {label}"] = action
+    if widget.is_processing:
+        controls["Assistant activity feedback"] = widget.turn_activity_widget
+    if phase == "failed":
+        controls["Assistant error feedback"] = widget.runtime_state_detail
+    return controls
+
+
+def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> bool:
+    top_left = control.mapTo(widget, QPoint(0, 0))
+    if not widget.rect().contains(QRect(top_left, control.size())):
+        return False
+    if not control.visibleRegion().contains(control.rect()):
+        return False
+    # Only ancestor scroll areas can clip this control. Sibling viewports
+    # must not affect visibility or require a scan of the whole dialog.
+    parent = control.parentWidget()
+    while parent is not None and parent is not widget:
+        if isinstance(parent, QScrollArea):
+            content = parent.widget()
+            if content is not None and (
+                control is content or content.isAncestorOf(control)
+            ):
+                viewport = parent.viewport()
+                if viewport is None or not viewport.rect().contains(
+                    QRect(control.mapTo(viewport, QPoint()), control.size())
+                ):
+                    return False
+        parent = parent.parentWidget()
+    return True
+
+
+def _semantic_control_text(control: QWidget) -> str:
+    if isinstance(control, QAbstractButton):
+        accessible_name = " ".join(control.accessibleName().split())
+        if accessible_name:
+            return accessible_name
+        full_label = control.property("assistantFullLabel")
+        if isinstance(full_label, str) and full_label.strip():
+            return " ".join(full_label.split())
+    return qt_control_text(control)
+
+
+def _pixel_bounds(
+    image: Image.Image, owner: QWidget, rect: QRect
+) -> tuple[int, int, int, int]:
+    return qt_control_bounds(
+        rect.topLeft(),
+        rect,
+        image.width / max(owner.width(), 1),
+        image.height / max(owner.height(), 1),
+    )
+
+
+def _training_history_matches(
+    panel: TrainingPanel,
+    captured: ImageFile,
+) -> Iterator[dict[str, object]]:
+    """Compare chrome and visible cells against independent Qt renders."""
+    scales = (
+        captured.width / max(panel.width(), 1),
+        captured.height / max(panel.height(), 1),
+    )
+    fractional_scale = any(abs(scale - round(scale)) > 0.01 for scale in scales)
+
+    def check(name: str, owner: QWidget, rect: QRect, reference: Image.Image):
+        origin = owner.mapTo(panel, rect.topLeft())
+        bounds = qt_control_bounds(origin, rect, *scales)
+        assert_region_has_no_unpainted_block(captured, bounds, surface_name=name)
+        return assert_region_matches_reference(
+            captured,
+            bounds,
+            reference,
+            surface_name=name,
+            minimum_edge_recall=0.50 if fractional_scale else 0.55,
+            maximum_changed_pixel_ratio=0.70,
+            content_inset=1,
+        )
+
+    def chrome(name: str, owner: QWidget, rendered: Image.Image, rect: QRect):
+        reference = rendered.crop(_pixel_bounds(rendered, owner, rect))
+        return check(f"Training History chrome {name}", owner, rect, reference)
+
+    plots = panel.plots_group
+    plots_size = QSize(
+        min(plots.width(), plots.fontMetrics().horizontalAdvance(plots.title()) + 24),
+        min(plots.height(), plots.fontMetrics().height() + 8),
+    )
+    yield chrome(
+        f"title: {plots.title()}",
+        plots,
+        qt_reference_image(plots.grab()),
+        QRect(QPoint(), plots_size),
+    )
+
+    title = panel.history_title
+    section = panel.history_group
+    title_size = QSize(
+        min(title.width(), title.fontMetrics().horizontalAdvance(title.text()) + 8),
+        title.height(),
+    )
+    yield chrome(
+        f"title: {title.text()}",
+        section,
+        qt_reference_image(section.grab()),
+        QRect(title.mapTo(section, QPoint()), title_size),
+    )
+
+    tab_bar = _require_qt_value(panel.tabs.tabBar(), "Training History tab bar")
+    rendered_tabs = qt_reference_image(tab_bar.grab())
+    for index in range(tab_bar.count()):
+        yield chrome(
+            f"tab: {tab_bar.tabText(index)}",
+            tab_bar,
+            rendered_tabs,
+            tab_bar.tabRect(index),
+        )
+
+    table = panel.history_table
+    viewport = _require_qt_value(table.viewport(), "Training History viewport")
+    model = _require_qt_value(table.model(), "Training History table model")
+    viewport_rect = viewport.rect()
+    for row in range(table.rowCount()):
+        for column in range(table.columnCount()):
+            item = table.item(row, column)
+            if item is None or not item.text().strip():
+                continue
+            cell_index = model.index(row, column)
+            rect = table.visualRect(cell_index)
+            if rect.isEmpty() or not viewport_rect.contains(rect):
+                continue
+            header = table.horizontalHeaderItem(column)
+            column_name = header.text() if header is not None else str(column + 1)
+            yield check(
+                f"Training History cell row {row + 1}: {column_name}",
+                viewport,
+                rect,
+                _render_item_reference(table, cell_index, rect),
+            )
+
+
+def _render_item_reference(
+    table: QTableWidget,
+    index: QModelIndex,
+    rect: QRect,
+) -> Image.Image:
+    viewport = _require_qt_value(table.viewport(), "Training History viewport")
+    delegate = _require_qt_value(
+        table.itemDelegate(),
+        "Training History item delegate",
+    )
+    image = QImage(
+        QSize(rect.width(), rect.height()),
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    image.fill(viewport.palette().base().color())
+    option = QStyleOptionViewItem()
+    option.initFrom(viewport)
+    option.rect = QRect(0, 0, rect.width(), rect.height())
+    painter = QPainter(image)
+    try:
+        delegate.paint(painter, option, index)
+    finally:
+        painter.end()
+    return qt_reference_image(image)
+
+
+def _extends_past_bottom_right(child: QWidget, parent: QWidget) -> bool:
+    corner = child.mapTo(parent, child.rect().bottomRight())
+    return corner.x() >= parent.width() or corner.y() >= parent.height()
+
+
+def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
+    if isinstance(widget, FilteringDialog):
+        _assert_filter_geometry(filename, widget)
+    if isinstance(widget, DataSplittingDialog):
+        _assert_split_settings_geometry(filename, widget)
+    if isinstance(widget, EpochingDialog):
+        _assert_epoching_dialog_contract(filename, widget)
+
+    if isinstance(widget, TrainingPanel):
+        semantics = _training_history_semantics(widget)
+        reason = training_history_state_error(filename, semantics)
+        if reason:
+            raise RuntimeError(reason)
+
+    if isinstance(widget, DataSplittingPreviewDialog) and widget.tree is not None:
+        _data_splitting_preview_semantics(widget)
+        tree = widget.tree
+        last_row = tree.topLevelItem(tree.topLevelItemCount() - 1)
+        if last_row is not None:
+            row_rect = tree.visualItemRect(last_row)
+            tree_viewport = tree.viewport()
+            if tree_viewport is None:
+                raise RuntimeError(f"{filename} has no results viewport.")
+            # QRect.bottom() includes the last occupied pixel.
+            unused_height = tree_viewport.height() - (row_rect.bottom() + 1)
+            if unused_height > 12:
+                raise RuntimeError(f"{filename} leaves an empty results viewport.")
+
+    if isinstance(widget, ChatPanel):
+        _assert_assistant_runtime_state(filename, widget)
+        _assert_assistant_layout(filename, widget)
+    if isinstance(widget, MetricsTableWidget) and widget.rowCount():
+        _assert_metrics_geometry(filename, widget)
+
+
+def _assert_metrics_geometry(filename: str, widget: MetricsTableWidget) -> None:
+    last_item = widget.item(widget.rowCount() - 1, 0)
+    table_viewport = widget.viewport()
+    scroll_bar = widget.verticalScrollBar()
+    if last_item is None or table_viewport is None or scroll_bar is None:
+        raise RuntimeError(f"{filename} has incomplete metrics geometry.")
+    last_rect = widget.visualItemRect(last_item)
+    if not last_rect.isValid() or not table_viewport.rect().contains(last_rect):
+        raise RuntimeError(f"{filename} clips its final metrics row.")
+    if widget.rowCount() <= widget.MAX_VISIBLE_ROWS and scroll_bar.isVisible():
+        raise RuntimeError(f"{filename} scrolls a small metrics result.")
+    unused_height = table_viewport.height() - last_rect.bottom()
+    if unused_height > 4:
+        raise RuntimeError(f"{filename} leaves an empty metrics viewport.")
+
+
+def _assert_filter_geometry(filename: str, widget: FilteringDialog) -> None:
+    notch_only = filename == FILTERING_SURFACES[1]
+    for toggle, title, content, card, enabled in (
+        (
+            widget.bandpass_check,
+            widget.bandpass_title,
+            widget.bandpass_content,
+            widget.bandpass_section,
+            not notch_only,
+        ),
+        (
+            widget.notch_check,
+            widget.notch_title,
+            widget.notch_content,
+            widget.notch_section,
+            notch_only,
+        ),
+    ):
+        if (
+            not toggle.isVisible()
+            or not toggle.isEnabled()
+            or toggle.isChecked() is not enabled
+            or content.isEnabled() is not enabled
+            or not title.isEnabled()
+            or not card.rect().contains(toggle.mapTo(card, toggle.rect().topLeft()))
+            or not card.rect().contains(toggle.mapTo(card, toggle.rect().bottomRight()))
+        ):
+            raise RuntimeError(f"{filename} has inconsistent Filter card state.")
+    controls = [
+        widget.l_freq_spin,
+        widget.h_freq_spin,
+        widget.notch_mode_combo,
+        *widget.findChildren(QAbstractButton),
+    ]
+    if notch_only:
+        controls.append(widget.notch_spin)
+    for control in controls:
+        if not control.isVisible() or not _control_is_fully_visible_in_capture(
+            widget, control
+        ):
+            raise RuntimeError(f"{filename} clips or hides a Filter input.")
+
+
+def _assert_split_settings_geometry(filename: str, widget: DataSplittingDialog) -> None:
+    if widget.minimumSizeHint().width() > widget.width():
+        raise RuntimeError(f"{filename} minimum width exceeds its captured width.")
+    content_scroll = widget.content_scroll
+    viewport = content_scroll.viewport() if content_scroll is not None else None
+    if viewport is None:
+        raise RuntimeError(f"{filename} has no split-settings viewport.")
+    button = widget.btn_confirm
+    if button is None or not button.isVisible():
+        raise RuntimeError(f"{filename} does not show its Confirm button.")
+    if _extends_past_bottom_right(button, widget):
+        raise RuntimeError(f"{filename} clips its Confirm button.")
+    for setting in (
+        widget.options_group,
+        widget.train_type_combo,
+        widget.test_combo,
+        widget.val_combo,
+        widget.cv_check,
+    ):
+        if setting is None or not setting.isVisibleTo(widget):
+            raise RuntimeError(f"{filename} hides a core split setting.")
+        control_left = setting.mapTo(viewport, QPoint(0, 0)).x()
+        if control_left < 0 or control_left + setting.width() > viewport.width():
+            raise RuntimeError(
+                f"{filename} cannot reach a core split setting horizontally."
+            )
+
+
+def _assert_assistant_runtime_state(filename: str, widget: ChatPanel) -> None:
+    phase = widget._runtime_phase.value
+    setup_required = phase in {"idle", "failed"}
+    if setup_required and widget.send_btn.text() == "Stop":
+        raise RuntimeError(f"{filename} shows setup-required state with Stop.")
+    if widget.is_processing and phase != "ready":
+        raise RuntimeError(f"{filename} shows processing while runtime is {phase}.")
+    if setup_required:
+        if not widget.setup_btn.isVisible() or not widget.setup_btn.isEnabled():
+            raise RuntimeError(f"{filename} does not expose Open Assistant Settings.")
+        if (
+            widget.input_widget.isHidden()
+            or widget.input_field.isEnabled()
+            or widget.send_btn.isEnabled()
+        ):
+            raise RuntimeError(
+                f"{filename} does not keep the setup-required composer disabled."
+            )
+        failed = phase == "failed"
+        if widget.retry_runtime_btn.isVisible() is not failed:
+            raise RuntimeError(
+                f"{filename} exposes the runtime retry action in the wrong phase."
+            )
+        if widget.retry_runtime_btn.isEnabled() is not failed:
+            raise RuntimeError(
+                f"{filename} enables the runtime retry action in the wrong phase."
+            )
+    elif widget.setup_btn.isVisible():
+        raise RuntimeError(
+            f"{filename} exposes Open Assistant Settings outside recovery."
+        )
+    if phase == "loading" and (
+        widget.runtime_state_widget.isHidden()
+        or widget.workflow_run_status_label.isVisible()
+        or widget.runtime_progress.isHidden()
+    ):
+        raise RuntimeError(f"{filename} does not use one inline loading runtime state.")
+    if phase == "ready" and widget.runtime_state_widget.isVisible():
+        raise RuntimeError(f"{filename} leaves stale runtime copy visible when ready.")
+    if phase != "loading" and widget.runtime_progress.isVisible():
+        raise RuntimeError(
+            f"{filename} leaves startup progress visible while runtime is {phase}."
+        )
+    if widget.is_processing and widget.send_btn.text() != "Stop":
+        raise RuntimeError(f"{filename} processing state does not expose Stop.")
+    if not widget.is_processing and widget.send_btn.text() == "Stop":
+        raise RuntimeError(f"{filename} exposes Stop while not processing.")
+
+
+def _assert_assistant_layout(filename: str, widget: ChatPanel) -> None:
+    for control_name in (
+        "input_field",
+        "send_btn",
+    ):
+        control = getattr(widget, control_name)
+        if not control.isVisibleTo(widget) or _extends_past_bottom_right(
+            control, widget.control_panel
+        ):
+            raise RuntimeError(
+                f"{filename} clips the assistant control {control_name}."
+            )
+
+    expected_width, expected_title = ASSISTANT_SCENARIOS.get(filename, (None, None))
+    if expected_width is not None and widget.width() != expected_width:
+        raise RuntimeError(
+            f"{filename} is {widget.width()}px, expected {expected_width}px."
+        )
+    if (
+        expected_title is not None
+        and widget.runtime_state_title.text() != expected_title
+    ):
+        raise RuntimeError(
+            f"{filename} shows stale runtime copy instead of {expected_title}."
+        )
+
+    runtime_state = widget.runtime_state_widget
+    if runtime_state.isVisible() and _extends_past_bottom_right(
+        runtime_state, widget.transcript_view.content_widget
+    ):
+        raise RuntimeError(f"{filename} clips its inline runtime state.")
+    if widget.setup_btn.isVisible():
+        required_width = (
+            widget.setup_btn.fontMetrics().horizontalAdvance(widget.setup_btn.text())
+            + 24
+        )
+        if (
+            _extends_past_bottom_right(widget.setup_btn, runtime_state)
+            or required_width > widget.setup_btn.contentsRect().width()
+        ):
+            raise RuntimeError(
+                f"{filename} clips Open Assistant Settings at its target width."
+            )
+    if widget.retry_runtime_btn.isVisible() and _extends_past_bottom_right(
+        widget.retry_runtime_btn, runtime_state
+    ):
+        raise RuntimeError(f"{filename} clips Retry local assistant.")
+
+    viewport = widget.transcript_view.viewport()
+    if viewport is None:
+        raise RuntimeError(f"{filename} has no conversation viewport.")
+    for bubble in widget.findChildren(MessageBubble):
+        if not bubble.isVisible():
+            continue
+        left = bubble.mapTo(viewport, bubble.rect().topLeft()).x()
+        right = bubble.mapTo(viewport, bubble.rect().bottomRight()).x()
+        if left < 0 or right >= viewport.width():
+            raise RuntimeError(f"{filename} clips a conversation bubble.")
+
+
+def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
+    table = panel.history_table
+    viewport = _require_qt_value(table.viewport(), "Training History viewport")
+    viewport_rect = viewport.rect()
+    visible_rows: list[int] = []
+    partially_visible_rows: list[int] = []
+    for row in range(table.rowCount()):
+        item = table.item(row, 0)
+        if item is None:
+            continue
+        row_rect = table.visualItemRect(item)
+        if viewport_rect.contains(row_rect):
+            visible_rows.append(row)
+        elif row_rect.intersects(viewport_rect):
+            partially_visible_rows.append(row)
+    statuses = [
+        item.text()
+        for row in range(table.rowCount())
+        if (item := table.item(row, 3)) is not None
+    ]
+    key_columns_fit = True
+    all_visible_text_fits = True
+    padding = table.KEY_COLUMN_PADDING
+    header = _require_qt_value(
+        table.horizontalHeader(),
+        "Training History horizontal header",
+    )
+    horizontal_scroll = _require_qt_value(
+        table.horizontalScrollBar(),
+        "Training History horizontal scroll bar",
+    )
+    vertical_scroll = _require_qt_value(
+        table.verticalScrollBar(),
+        "Training History vertical scroll bar",
+    )
+    header_metrics = header.fontMetrics()
+    for column in range(table.columnCount()):
+        header_item = table.horizontalHeaderItem(column)
+        if header_item is None or table.columnWidth(column) < (
+            header_metrics.horizontalAdvance(header_item.text()) + table.HEADER_PADDING
+        ):
+            all_visible_text_fits = False
+    for row in range(table.rowCount()):
+        for column in range(table.columnCount()):
+            item = table.item(row, column)
+            if item is None:
+                all_visible_text_fits = False
+                if column in (0, 1, 2, 3):
+                    key_columns_fit = False
+                continue
+            required_width = (
+                table.fontMetrics().horizontalAdvance(item.text()) + padding
+            )
+            if table.columnWidth(column) < required_width:
+                all_visible_text_fits = False
+                if column in (0, 1, 2, 3):
+                    key_columns_fit = False
+    return {
+        "row_count": table.rowCount(),
+        "visible_row_capacity": table.MAX_VISIBLE_ROWS,
+        "statuses": statuses,
+        "running": "Running" in statuses,
+        "start_enabled": panel.sidebar.btn_start.isEnabled(),
+        "stop_enabled": panel.sidebar.btn_stop.isEnabled(),
+        "summary_has_data": panel.sidebar.info_panel.has_data,
+        "start_visual": _control_visual_signature(panel.sidebar.btn_start),
+        "stop_visual": _control_visual_signature(panel.sidebar.btn_stop),
+        "key_columns_fit": key_columns_fit,
+        "all_visible_text_fits": all_visible_text_fits,
+        "horizontal_scroll_maximum": horizontal_scroll.maximum(),
+        "horizontal_scroll_visible": horizontal_scroll.isVisible(),
+        "all_columns_visible_without_scroll": (
+            horizontal_scroll.maximum() == 0 and header.length() <= viewport.width()
+        ),
+        "vertical_scroll_maximum": vertical_scroll.maximum(),
+        "fully_visible_rows": visible_rows,
+        "partially_visible_rows": partially_visible_rows,
+    }
+
+
+def _control_visual_signature(control: QWidget) -> dict[str, object]:
+    """Summarize rendered button color so disabled state must look different."""
+    image = qt_reference_image(control.grab()).convert("RGB")
+    inset = min(5, max((image.width - 1) // 4, 0), max((image.height - 1) // 4, 0))
+    if inset:
+        image = image.crop((inset, inset, image.width - inset, image.height - inset))
+    mean_rgb = [round(value, 3) for value in ImageStat.Stat(image).mean[:3]]
+    luminance = mean_rgb[0] * 0.2126 + mean_rgb[1] * 0.7152 + mean_rgb[2] * 0.0722
+    return {
+        "mean_rgb": mean_rgb,
+        "luminance": round(luminance, 3),
+        "color_span": round(max(mean_rgb) - min(mean_rgb), 3),
+    }
+
+
+def _assert_epoching_dialog_contract(
+    filename: str,
+    dialog: EpochingDialog,
+) -> None:
+    required = EPOCH_REQUIRED_CONTROLS.get(filename)
+    if required is None:
+        raise RuntimeError(f"{filename} has no Epoch capture contract.")
+    visible_text = "\n".join(_visible_control_text(dialog))
+    missing = [text for text in required if text not in visible_text]
+    if missing:
+        raise RuntimeError(f"{filename} is missing visible Epoch controls: {missing}.")
+    expected_baseline_state = EPOCH_BASELINE_STATE[filename]
+    if dialog.baseline_check is None or dialog.baseline_check.isChecked() != (
+        expected_baseline_state == "On"
+    ):
+        raise RuntimeError(
+            f"{filename} does not show baseline correction as "
+            f"{expected_baseline_state}."
+        )
+
+    controls = (
+        dialog.event_list,
+        dialog.tmin_spin,
+        dialog.tmax_spin,
+        dialog.baseline_check,
+        dialog.b_min_spin,
+        dialog.b_max_spin,
+    )
+    for control in controls:
+        if control is None or not control.isVisibleTo(dialog):
+            raise RuntimeError(f"{filename} hides an Epoch configuration control.")
+        if not _epoch_control_is_visible_or_scroll_reachable(dialog, control):
+            name = control.objectName() or type(control).__name__
+            raise RuntimeError(
+                f"{filename} cannot reveal an Epoch configuration control through "
+                f"its owned content scroll: {name}."
+            )
+
+    buttons = {
+        button.objectName(): button
+        for button in dialog.findChildren(QAbstractButton)
+        if button.isVisibleTo(dialog)
+    }
+    primary = buttons.get("EpochPrimaryButton")
+    cancel = buttons.get("EpochSecondaryButton")
+    if primary is None or primary.text() != "Confirm":
+        raise RuntimeError(f"{filename} does not expose Confirm.")
+    if not primary.isEnabled() or dialog.window_mode is None:
+        raise RuntimeError(f"{filename} does not expose a valid Epoch window mode.")
+    if cancel is None or cancel.text() != "Cancel":
+        raise RuntimeError(f"{filename} does not expose Cancel.")
+
+    event_list = dialog.event_list
+    if event_list is None or event_list.rowCount() <= 0:
+        raise RuntimeError(f"{filename} has no selectable Epoch events.")
+    selected = _selected_epoch_event_count(event_list)
+    if selected <= 0:
+        raise RuntimeError(f"{filename} has no selected Epoch events.")
+
+
+def _epoch_control_is_visible_or_scroll_reachable(
+    dialog: EpochingDialog,
+    control: QWidget,
+) -> bool:
+    """Accept a visible control or prove the dialog's one scroll owner can reveal it."""
+
+    def _fully_visible() -> bool:
+        return _control_is_fully_visible_in_capture(dialog, control)
+
+    if _fully_visible():
+        return True
+    scroll = dialog.content_scroll
+    if scroll is None:
+        return False
+    scrollbar = scroll.verticalScrollBar()
+    if scrollbar is None or scrollbar.maximum() <= 0:
+        return False
+    original_value = scrollbar.value()
+    scroll.ensureWidgetVisible(control, 0, 4)
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        app.processEvents()
+    if not _fully_visible():
+        viewport = scroll.viewport()
+        if viewport is None:
+            scrollbar.setValue(original_value)
+            return False
+        control_top = control.mapTo(viewport, QPoint(0, 0)).y()
+        overflow = control_top + control.height() - viewport.rect().bottom()
+        if overflow > 0:
+            scrollbar.setValue(
+                min(scrollbar.value() + overflow + 4, scrollbar.maximum())
+            )
+            if isinstance(app, QApplication):
+                app.processEvents()
+    reachable = _fully_visible()
+    scrollbar.setValue(original_value)
+    if isinstance(app, QApplication):
+        app.processEvents()
+    return reachable
+
+
+def _selected_epoch_event_count(event_list: QTableWidget | None) -> int:
+    selected = 0
+    if event_list is None:
+        return selected
+    for row in range(event_list.rowCount()):
+        item = event_list.item(row, 0)
+        if item is not None and item.checkState() == Qt.CheckState.Checked:
+            selected += 1
+    return selected
+
+
+def _data_splitting_preview_semantics(
+    dialog: DataSplittingPreviewDialog,
+) -> dict[str, Any]:
+    if dialog.tree is None or len(dialog.test_widgets) != 1:
+        raise RuntimeError("Data splitting preview has no single K-fold control.")
+    split_unit, split_value = dialog.test_widgets[0]
+    try:
+        fold_count = int(split_value.text())
+    except ValueError as exc:
+        raise RuntimeError("Data splitting K-fold count is not an integer.") from exc
+    rows: list[dict[str, int | str]] = []
+    for index in range(dialog.tree.topLevelItemCount()):
+        item = dialog.tree.topLevelItem(index)
+        if item is None:
+            continue
+        train = int(item.text(1))
+        validation = int(item.text(2))
+        test = int(item.text(3))
+        rows.append(
+            {
+                "name": item.text(0),
+                "train": train,
+                "validation": validation,
+                "test": test,
+                "total": train + validation + test,
+            }
+        )
+    state = {
+        "split_unit": split_unit.currentText(),
+        "k_fold_count": fold_count,
+        "trial_count": dialog.split_context.trial_count,
+        "dataset_rows": rows,
+    }
+    reason = data_split_state_error(state)
+    if reason:
+        raise RuntimeError(reason)
+    return state
+
+
+def _surface_contract(
+    filename: str,
+    widget: QWidget,
+    *,
+    frame_readiness: dict[str, object] | None = None,
+) -> dict[str, Any]:
+    contract: dict[str, Any] = {
+        "contract_version": 1,
+        "kind": type(widget).__name__,
+        "passed": frame_readiness is not None,
+        "verified_controls": _visible_control_text(widget)[:80],
+        "frame_readiness": dict(frame_readiness or {}),
+    }
+    if isinstance(widget, DataSplittingPreviewDialog):
+        contract.update(
+            kind="data_splitting_preview", **_data_splitting_preview_semantics(widget)
+        )
+    elif isinstance(widget, EpochingDialog):
+        context = widget.epoch_context
+        baseline = widget.baseline_check
+        contract.update(
+            kind="epoching_dialog",
+            scenario=EPOCH_SCENARIOS.get(filename, "internal_events"),
+            source=context.get("source"),
+            placement_method=context.get("placement_method"),
+            placement_label=context.get("placement_label"),
+            label_field=context.get("label_field"),
+            window_mode=context.get("window_mode"),
+            window_mode_valid=widget.window_mode is not None,
+            time_field=context.get("time_field"),
+            duration_field=context.get("duration_field"),
+            window_evidence=context.get("window_evidence"),
+            selected_event_count=_selected_epoch_event_count(widget.event_list),
+            primary_action="Confirm",
+            primary_action_enabled=widget.create_button is not None
+            and widget.create_button.isEnabled(),
+            baseline_toggle_state=None
+            if baseline is None
+            else ("On" if baseline.isChecked() else "Off"),
+            cancel_action="Cancel",
+        )
+    elif isinstance(widget, TrainingPanel):
+        contract.update(
+            kind="training_history",
+            scenario="many_rows_running"
+            if filename == "training-history-many-rows.png"
+            else "few_rows_completed",
+            **_training_history_semantics(widget),
+        )
+    return contract
+
+
+def _text_controls(widget: QWidget) -> list[QWidget]:
+    return [
+        *widget.findChildren(QLabel),
+        *widget.findChildren(QAbstractButton),
+        *widget.findChildren(QComboBox),
+    ]
+
+
+def _visible_control_text(widget: QWidget) -> list[str]:
+    texts = [
+        text
+        for control in _text_controls(widget)
+        if control.isVisibleTo(widget) and (text := qt_control_text(control))
+    ]
+    texts.extend(
+        " ".join(group.title().split())
+        for group in widget.findChildren(QGroupBox)
+        if group.isVisibleTo(widget) and group.title().strip()
+    )
+    tables = [*widget.findChildren(QTableWidget)]
+    if isinstance(widget, QTableWidget):
+        tables.append(widget)
+    for table in tables:
+        if not table.isVisibleTo(widget):
+            continue
+        texts.extend(
+            item.text()
+            for column in range(table.columnCount())
+            if (item := table.horizontalHeaderItem(column)) is not None
+            and item.text().strip()
+        )
+    return list(dict.fromkeys(texts))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

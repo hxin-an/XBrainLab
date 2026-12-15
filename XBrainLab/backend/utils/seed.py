@@ -50,17 +50,19 @@ def set_seed(seed: int | None = None, deterministic: bool = False) -> int:
     return seed
 
 
-def get_random_state() -> tuple:
+def get_random_state(*, include_cuda: bool = True) -> tuple:
     """Capture the current random state of PyTorch, Python, and NumPy.
 
     Returns:
         A tuple of ``(torch_rng_state, random_state, numpy_state,
-        cuda_rng_states)``. ``cuda_rng_states`` is ``None`` when CUDA is not
-        available.
+        cuda_rng_states)``. CUDA state is omitted when unavailable or when
+        the caller requests a CPU-only snapshot.
 
     """
     cuda_rng_states = (
-        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        torch.cuda.get_rng_state_all()
+        if include_cuda and torch.cuda.is_available()
+        else None
     )
     return (
         torch.get_rng_state(),

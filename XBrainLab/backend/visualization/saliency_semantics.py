@@ -17,6 +17,22 @@ ATTRIBUTION_COLORBAR_TICK_SIZE = 7
 ATTRIBUTION_COLORBAR_LABEL_SIZE = 8
 
 
+def select_display_classes(
+    values: list[tuple[object, str, np.ndarray]],
+    display_mode: str,
+    selected_label_key: object,
+) -> list[tuple[object, str, np.ndarray]]:
+    """Select classes for display while preserving the full collection for scaling."""
+    if display_mode == "all":
+        return values
+    if display_mode != "single":
+        raise ValueError("display_mode must be 'all' or 'single'")
+    selected = [item for item in values if item[0] == selected_label_key]
+    if not selected:
+        raise ValueError("Selected saliency class is not available.")
+    return selected
+
+
 def mean_saliency_over_trials(
     values: np.ndarray,
     *,

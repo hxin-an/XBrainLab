@@ -8,14 +8,17 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import Event
 from time import monotonic
-from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtWidgets import QApplication, QMainWindow
+from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSlot
+from PyQt6.QtWidgets import QApplication
 
+from tests.unit.ui.chat.support import AssistantWindow, ControllerSignals, admit_turn
+from XBrainLab.backend.application import ChangedState, CommandName, CommandResult
+from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
     AssistantTurnActivityPhase,
@@ -25,6 +28,7 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolution,
     AgentConfirmationResolutionStatus,
 )
+from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
     AssistantPanelTarget,
@@ -45,87 +49,52 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
 )
+from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.ui.components.assistant_command_dispatcher import (
+    AssistantCommandDispatcher,
+    AssistantCommandDispatcherState,
+)
 
 
-class _ThreadedAgentController(QObject):
-    response_presentation_ready = pyqtSignal(object)
-    generation_started = pyqtSignal()
-    processing_finished = pyqtSignal()
-    turn_finished = pyqtSignal(object)
-    status_update = pyqtSignal(str)
-    error_occurred = pyqtSignal(str)
-    panel_navigation_requested = pyqtSignal(object)
-    runtime_state_changed = pyqtSignal(object)
-    confirmation_requested = pyqtSignal(object)
-    workflow_ui_handoff_requested = pyqtSignal(object)
-    application_command_completed = pyqtSignal(object)
-    application_command_started = pyqtSignal()
-    activity_changed = pyqtSignal(object)
-
+class _ThreadedAgentController(ControllerSignals):
     def __init__(self):
         super().__init__()
         self.worker_thread = QThread()
-        self.worker_thread.start()
         self.input_thread: QThread | None = None
         self.handoff_resolution_thread: QThread | None = None
         self.handoff_resolution: WorkflowUiHandoffResolution | None = None
         self.confirmation_resolution_thread: QThread | None = None
         self.confirmation_resolution: AgentConfirmationResolution | None = None
-        self.is_processing = False
-        self._runtime_phase = "idle"
-        self._launch_spec = None
-        self._active_correlation: AssistantTurnCorrelation | None = None
+
+    def bind_dispatcher(self):
+        """Direct dispatcher tests bypass model initialization."""
+        dispatcher = AssistantCommandDispatcher()
+        dispatcher.bind(self)
+        self.worker_thread.start()
+        return dispatcher
 
     def initialize(self, launch_spec):
-        self._launch_spec = launch_spec
-        self._runtime_phase = "ready"
-        self.runtime_state_changed.emit(self.runtime_snapshot())
+        self.worker_thread.start()
+        self.runtime_state_changed.emit(
+            AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.READY,
+                initialized=True,
+                backend_mode=launch_spec.backend_mode,
+                model_id=launch_spec.model_id,
+                activation_id=launch_spec.activation_id,
+            )
+        )
         self.status_update.emit("Ready")
 
-    def runtime_snapshot(self):
-        launch_spec = self._launch_spec
-        phase = AssistantRuntimePhase(self._runtime_phase)
-        return AssistantRuntimeSnapshot(
-            phase=phase,
-            initialized=phase is AssistantRuntimePhase.READY,
-            backend_mode=(
-                launch_spec.backend_mode
-                if phase is AssistantRuntimePhase.READY and launch_spec is not None
-                else ""
-            ),
-            model_id=(
-                launch_spec.model_id
-                if phase is AssistantRuntimePhase.READY and launch_spec is not None
-                else ""
-            ),
-            activation_id=(launch_spec.activation_id if launch_spec is not None else 0),
-        )
-
-    def handle_user_input(self, text: str):
-        correlation = self._active_correlation
-        if correlation is None:
-            raise RuntimeError("Threaded controller requires an admitted host turn.")
+    def handle_user_turn(self, request: AssistantTurnRequest):
         self.input_thread = QThread.currentThread()
-        self.is_processing = True
-        self.generation_started.emit()
         self.response_presentation_ready.emit(
             AssistantResponsePresentation(
-                correlation=correlation,
-                text=f"Checked: {text}",
+                correlation=request.correlation, text=f"Checked: {request.text}"
             )
         )
-        self.is_processing = False
         self.processing_finished.emit()
-
-    def handle_user_turn(self, request: AssistantTurnRequest):
-        self._active_correlation = request.correlation
-        try:
-            self.handle_user_input(request.text)
-            self.turn_finished.emit(
-                AssistantTurnTerminal(correlation=request.correlation)
-            )
-        finally:
-            self._active_correlation = None
+        self.turn_finished.emit(AssistantTurnTerminal(correlation=request.correlation))
 
     def execute_debug_tool(self, _request: object):
         return None
@@ -134,7 +103,6 @@ class _ThreadedAgentController(QObject):
         return None
 
     def stop_generation(self):
-        self.is_processing = False
         self.processing_finished.emit()
 
     def reset_conversation(self):
@@ -218,8 +186,8 @@ class _TerminalCloseController(_ThreadedAgentController):
         self.received_inputs: list[str] = []
         self.terminal_closed = False
 
-    def handle_user_input(self, text: str):
-        self.received_inputs.append(text)
+    def handle_user_turn(self, request: AssistantTurnRequest):
+        self.received_inputs.append(request.text)
 
     def close(self):
         self.terminal_closed = True
@@ -253,12 +221,17 @@ class _BlockingApplicationCommandController(_ThreadedAgentController):
 
     def handle_user_turn(self, request: AssistantTurnRequest):
         self.input_thread = QThread.currentThread()
-        self.is_processing = True
         self.application_command_started.emit()
         self.command_started.set()
         self.command_release.wait(timeout=2.0)
-        self.application_command_completed.emit(MagicMock(changed_state=None))
-        self.is_processing = False
+        self.application_command_completed.emit(
+            CommandResult.success_result(
+                command_name=CommandName.QUERY_STATE.value,
+                message="State read.",
+                changed_state=ChangedState(),
+                state=None,
+            )
+        )
         self.turn_finished.emit(AssistantTurnTerminal(correlation=request.correlation))
 
     def stop_generation(self):
@@ -266,59 +239,58 @@ class _BlockingApplicationCommandController(_ThreadedAgentController):
         super().stop_generation()
 
 
-def _ready_local_config():
-    """Return deterministic local-runtime readiness without reading user settings."""
-    from XBrainLab.llm.core.config import LLMConfig
+class _CachedConfig(LLMConfig):
+    """Run launch resolution without reading the real cache or installed packages."""
 
-    model_id = LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=model_id)
-    config.local_model_enabled = True
-    config.local_runtime_notice_acknowledged = True
-    config.local_backend_ready = (  # type: ignore[method-assign]
-        lambda candidate=None: (candidate or model_id) == model_id
-    )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: (
-            "Local runtime ready."
-            if (candidate or model_id) == model_id
-            else f"Model cache not found for {candidate}."
-        )
-    )
-    return config
+    def has_local_model_cache(self, model_name: str | None = None) -> bool:
+        return (model_name or self.model_name) == self.model_name
+
+    def missing_local_runtime_packages(self) -> list[str]:
+        return []
 
 
 @contextmanager
-def _ready_manager_runtime(controller: QObject) -> Iterator[None]:
-    """Isolate manager threading tests from the machine's model-cache state."""
+def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
+    """Mount the real dock with a controlled controller and local cache."""
+    from XBrainLab.ui.components.agent_manager import AgentManager
+
+    main_window = AssistantWindow()
+    config = _CachedConfig(
+        model_name=LLMConfig.default_local_model_id(),
+        device="cpu",
+        local_model_enabled=True,
+        local_runtime_notice_acknowledged=True,
+    )
+    qtbot.addWidget(main_window)
     with (
         patch(
             "XBrainLab.ui.components.agent_manager.LLMController",
             return_value=controller,
         ),
-        patch(
-            "XBrainLab.ui.components.assistant_runtime_lifecycle."
-            "LLMConfig.load_from_file",
-            return_value=_ready_local_config(),
-        ),
+        patch.object(LLMConfig, "load_from_file", return_value=config),
     ):
-        yield
+        manager = AgentManager(main_window, Study())
+        try:
+            manager.init_ui()
+            manager.toggle()
+            yield manager
+        finally:
+            _finish_manager_close(qtbot, manager)
+            manager.application_service.close()
 
 
-def _finish_dispatcher_close(qtbot, dispatcher, *, timeout: int = 5_000) -> None:
+def _finish_dispatcher_close(qtbot, dispatcher) -> None:
     """Drive one asynchronous dispatcher cleanup to its terminal contract."""
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcherState,
-    )
 
     dispatcher.close()
     qtbot.waitUntil(
         lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED,
-        timeout=timeout,
+        timeout=5_000,
     )
     assert dispatcher.close() is True
 
 
-def _finish_manager_close(qtbot, manager, *, timeout: int = 5_000) -> None:
+def _finish_manager_close(qtbot, manager) -> None:
     """Finish lifecycle cleanup after its dispatcher reaches terminal state."""
     from XBrainLab.ui.components.assistant_runtime_lifecycle import (
         AssistantRuntimeLifecycleState,
@@ -326,28 +298,20 @@ def _finish_manager_close(qtbot, manager, *, timeout: int = 5_000) -> None:
 
     manager.close()
     qtbot.waitUntil(
-        lambda: manager.assistant_runtime.dispatcher.state.value == "closed",
-        timeout=timeout,
+        lambda: manager.assistant_runtime.dispatcher.state
+        is AssistantCommandDispatcherState.CLOSED,
+        timeout=5_000,
     )
     assert manager.close() is True
     assert manager.assistant_runtime.state is AssistantRuntimeLifecycleState.CLOSED
 
 
 def test_controller_commands_run_off_gui_thread(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
     app = QApplication.instance()
     assert isinstance(app, QApplication)
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         command_thread = manager.assistant_runtime.dispatcher.command_thread
         assert isinstance(command_thread, QThread)
         qtbot.waitUntil(
@@ -357,11 +321,10 @@ def test_controller_commands_run_off_gui_thread(qtbot):
         )
         manager.handle_user_input("inspect the dataset")
 
-    qtbot.waitUntil(lambda: controller.input_thread is not None, timeout=2000)
-    assert controller.input_thread is command_thread
-    assert controller.input_thread is not controller.worker_thread
-    assert controller.input_thread is not app.thread()
-    _finish_manager_close(qtbot, manager)
+        qtbot.waitUntil(lambda: controller.input_thread is not None, timeout=2000)
+        assert controller.input_thread is command_thread
+        assert controller.input_thread is not controller.worker_thread
+        assert controller.input_thread is not app.thread()
     assert command_thread.isRunning() is False
     assert controller.worker_thread.isRunning() is False
     assert controller.thread() is app.thread()
@@ -369,12 +332,6 @@ def test_controller_commands_run_off_gui_thread(qtbot):
 
 @pytest.mark.parametrize("command", ["submit", "debug"])
 def test_real_admission_returns_before_queued_outcome_delivery(qtbot, command):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ImmediateOutcomeController()
     observed = _GuiAdmissionEvents()
     for signal in (
@@ -384,10 +341,7 @@ def test_real_admission_returns_before_queued_outcome_delivery(qtbot, command):
     ):
         signal.connect(observed.receive)
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         qtbot.waitUntil(lambda: manager.assistant_runtime.accepts_commands)
         dispatcher = manager.assistant_runtime.dispatcher
         dispatch = getattr(dispatcher, command)
@@ -400,47 +354,35 @@ def test_real_admission_returns_before_queued_outcome_delivery(qtbot, command):
             assert observed.events == []
             return accepted
 
-        try:
-            with patch.object(dispatcher, command, side_effect=dispatch_until_outcome):
-                if command == "submit":
-                    assert manager.handle_user_input("check data").accepted
-                else:
-                    manager._handle_debug_tool_requested("get_pipeline_state", {})
-            assert observed.events == []
-            expected = [("user", "check data")] if command == "submit" else []
-            assert [
-                (message["role"], message["content"])
-                for message in manager.chat_controller.messages
-            ] == expected
-            assert manager.assistant_runtime.turn_in_flight
+        with patch.object(dispatcher, command, side_effect=dispatch_until_outcome):
+            if command == "submit":
+                assert manager.handle_user_input("check data").accepted
+            else:
+                manager._handle_debug_tool_requested("get_pipeline_state", {})
+        assert observed.events == []
+        expected = [("user", "check data")] if command == "submit" else []
+        assert [
+            (message["role"], message["content"])
+            for message in manager.chat_controller.messages
+        ] == expected
+        assert manager.assistant_runtime.turn_in_flight
 
-            qtbot.waitUntil(lambda: not manager.assistant_runtime.turn_in_flight)
-            qtbot.waitUntil(lambda: len(observed.events) == 3)
-            assert controller.input_thread is dispatcher.command_thread
-            assert [
-                (message["role"], message["content"])
-                for message in manager.chat_controller.messages
-            ] == [*expected, ("assistant", "Checked.")]
-            assert isinstance(observed.events[0], AssistantTurnActivity)
-            assert isinstance(observed.events[1], AssistantResponsePresentation)
-            assert isinstance(observed.events[2], AssistantTurnTerminal)
-        finally:
-            _finish_manager_close(qtbot, manager)
+        qtbot.waitUntil(lambda: not manager.assistant_runtime.turn_in_flight)
+        qtbot.waitUntil(lambda: len(observed.events) == 3)
+        assert controller.input_thread is dispatcher.command_thread
+        assert [
+            (message["role"], message["content"])
+            for message in manager.chat_controller.messages
+        ] == [*expected, ("assistant", "Checked.")]
+        assert isinstance(observed.events[0], AssistantTurnActivity)
+        assert isinstance(observed.events[1], AssistantResponsePresentation)
+        assert isinstance(observed.events[2], AssistantTurnTerminal)
 
 
 @pytest.mark.parametrize("command", ["submit", "debug"])
 def test_rejected_real_transport_does_not_admit_transcript(qtbot, command):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ImmediateOutcomeController()
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         qtbot.waitUntil(lambda: manager.assistant_runtime.accepts_commands)
         dispatcher = manager.assistant_runtime.dispatcher
         signal = (
@@ -449,56 +391,45 @@ def test_rejected_real_transport_does_not_admit_transcript(qtbot, command):
             else dispatcher.debug_requested
         )
         signal.disconnect()
-        try:
-            if command == "submit":
-                assert not manager.handle_user_input("check data").accepted
-            else:
-                manager._handle_debug_tool_requested("get_pipeline_state", {})
-            assert not manager.assistant_runtime.turn_in_flight
-            assert not controller.outcome_emitted.is_set()
-            assert manager.chat_controller.messages == []
-            assert manager._assistant_turn_state.lease is None
-        finally:
-            _finish_manager_close(qtbot, manager)
+        if command == "submit":
+            assert not manager.handle_user_input("check data").accepted
+        else:
+            manager._handle_debug_tool_requested("get_pipeline_state", {})
+        assert not manager.assistant_runtime.turn_in_flight
+        assert not controller.outcome_emitted.is_set()
+        assert manager.chat_controller.messages == []
+        assert manager._assistant_turn_state.lease is None
 
 
 def test_stop_is_not_queued_behind_an_uncancellable_application_command(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _BlockingApplicationCommandController()
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         qtbot.waitUntil(
             lambda: manager.assistant_runtime.current.phase
             is AssistantRuntimePhase.READY,
             timeout=2000,
         )
         manager.handle_user_input("run a blocking application action")
-        qtbot.waitUntil(controller.command_started.is_set, timeout=2000)
-        qtbot.waitUntil(
-            lambda: manager._application_command_in_flight,
-            timeout=2000,
-        )
+        try:
+            qtbot.waitUntil(controller.command_started.is_set, timeout=2000)
+            qtbot.waitUntil(
+                lambda: manager._application_command_in_flight,
+                timeout=2000,
+            )
 
-        assert manager.chat_panel.send_btn.text() == "Working"
-        assert manager.chat_panel.send_btn.isEnabled() is False
-        assert manager.chat_panel.turn_activity_title.text() == (
-            "XBrainLab action in progress"
-        )
-        manager.chat_panel.send_btn.click()
-        assert controller.stop_calls == 0
+            assert manager.chat_panel.send_btn.text() == "Working"
+            assert manager.chat_panel.send_btn.isEnabled() is False
+            assert manager.chat_panel.turn_activity_title.text() == (
+                "XBrainLab action in progress"
+            )
+            manager.chat_panel.send_btn.click()
+            assert controller.stop_calls == 0
 
-        manager.stop_generation()
-        assert controller.stop_calls == 0
-
-        controller.command_release.set()
+            manager.stop_generation()
+            assert controller.stop_calls == 0
+        finally:
+            controller.command_release.set()
         qtbot.waitUntil(
             lambda: not manager._application_command_in_flight,
             timeout=2000,
@@ -506,16 +437,8 @@ def test_stop_is_not_queued_behind_an_uncancellable_application_command(qtbot):
         qtbot.wait(50)
         assert controller.stop_calls == 0
 
-    _finish_manager_close(qtbot, manager)
-
 
 def test_typed_response_signal_reaches_chat_without_raw_text_classification(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
     correlation = AssistantTurnCorrelation(generation=1, turn_id=1)
     presentation = AssistantResponsePresentation(
@@ -523,153 +446,92 @@ def test_typed_response_signal_reaches_chat_without_raw_text_classification(qtbo
         text='Request: {"status": "ready"}',
     )
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
-        submission = manager._assistant_turn_state.begin_submission()
-        assert (
-            manager._assistant_turn_state.complete_admission(
-                submission,
-                correlation,
-            )
-            is True
-        )
+    with _ready_manager_runtime(qtbot, controller) as manager:
+        assert admit_turn(manager._assistant_turn_state) == correlation
         manager.assistant_runtime._active_turn = correlation
         controller.response_presentation_ready.emit(presentation)
 
-    qtbot.waitUntil(
-        lambda: any(
-            message["content"] == presentation.text
+        qtbot.waitUntil(
+            lambda: any(
+                message["content"] == presentation.text
+                for message in manager.chat_controller.messages
+            ),
+            timeout=2000,
+        )
+        assert [
+            message["content"]
             for message in manager.chat_controller.messages
-        ),
-        timeout=2000,
-    )
-    assert [
-        message["content"]
-        for message in manager.chat_controller.messages
-        if message["role"] == "assistant"
-    ] == [presentation.text]
-    _finish_manager_close(qtbot, manager)
+            if message["role"] == "assistant"
+        ] == [presentation.text]
 
 
 def test_typed_panel_navigation_signal_reaches_existing_main_window(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    main_window.switch_page = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
+        main_window = manager.main_window
+        pages = []
+        main_window.switch_page = pages.append
         controller.panel_navigation_requested.emit(
             AssistantPanelNavigationRequest(AssistantPanelTarget.TRAINING)
         )
 
-    qtbot.waitUntil(lambda: main_window.switch_page.call_count == 1, timeout=2000)
-    main_window.switch_page.assert_called_once_with(2)
-    _finish_manager_close(qtbot, manager)
+        qtbot.waitUntil(lambda: bool(pages), timeout=2000)
+        assert pages == [2]
 
 
-def test_typed_ui_handoff_resolution_runs_on_controller_command_thread(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
+@pytest.mark.parametrize("kind", ["handoff", "confirmation"])
+def test_typed_resolution_runs_on_controller_command_thread(qtbot, kind):
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     controller = _ThreadedAgentController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    dispatcher = controller.bind_dispatcher()
     command_thread = dispatcher.command_thread
     assert isinstance(command_thread, QThread)
+    try:
+        if kind == "handoff":
+            resolution = WorkflowUiHandoffResolution.for_request(
+                WorkflowUiHandoffRequest.for_decision("create_epoch"),
+                status=WorkflowUiHandoffResolutionStatus.COMPLETED,
+            )
+            dispatcher.resolve_ui_handoff(resolution)
+        else:
+            request = AgentConfirmationRequest.for_action(
+                command_name="reset_preprocess",
+                params={},
+                action_label="Clear dataset",
+                description="Clear the current dataset",
+                destructive=True,
+                publication_generation=7,
+            )
+            resolution = AgentConfirmationResolution.for_request(
+                request,
+                status=AgentConfirmationResolutionStatus.APPROVED,
+            )
+            dispatcher.confirm(resolution)
 
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    resolution = WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.COMPLETED,
-    )
-    dispatcher.resolve_ui_handoff(resolution)
-
-    qtbot.waitUntil(
-        lambda: controller.handoff_resolution_thread is not None,
-        timeout=2000,
-    )
-    assert controller.handoff_resolution_thread is command_thread
-    assert controller.handoff_resolution_thread is not app.thread()
-    assert controller.handoff_resolution is resolution
-    _finish_dispatcher_close(qtbot, dispatcher)
-
-
-def test_typed_confirmation_resolution_runs_on_controller_command_thread(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    controller = _ThreadedAgentController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-    command_thread = dispatcher.command_thread
-    assert isinstance(command_thread, QThread)
-    request = AgentConfirmationRequest.for_action(
-        command_name="reset_preprocess",
-        params={},
-        action_label="Clear dataset",
-        description="Clear the current dataset",
-        destructive=True,
-        publication_generation=7,
-    )
-    resolution = AgentConfirmationResolution.for_request(
-        request,
-        status=AgentConfirmationResolutionStatus.APPROVED,
-    )
-
-    dispatcher.confirm(resolution)
-
-    qtbot.waitUntil(
-        lambda: controller.confirmation_resolution_thread is not None,
-        timeout=2000,
-    )
-    assert controller.confirmation_resolution_thread is command_thread
-    assert controller.confirmation_resolution_thread is not app.thread()
-    assert controller.confirmation_resolution is resolution
-    _finish_dispatcher_close(qtbot, dispatcher)
+        field = f"{kind}_resolution"
+        qtbot.waitUntil(
+            lambda: getattr(controller, field + "_thread") is not None, timeout=2000
+        )
+        assert getattr(controller, field + "_thread") is command_thread
+        assert command_thread is not app.thread()
+        assert getattr(controller, field) is resolution
+    finally:
+        _finish_dispatcher_close(qtbot, dispatcher)
 
 
 def test_close_is_idempotent_after_queued_shutdown(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
-
-    _finish_manager_close(qtbot, manager)
+    with _ready_manager_runtime(qtbot, controller) as manager:
+        assert manager.chat_dock is not None
     assert manager.close() is True
     assert controller.worker_thread.isRunning() is False
 
 
 def test_dispatcher_close_does_not_block_the_gui_event_loop(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-        AssistantCommandDispatcherState,
-    )
-
     controller = _BlockingCloseController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    dispatcher = controller.bind_dispatcher()
     timer_fired: list[bool] = []
     QTimer.singleShot(0, lambda: timer_fired.append(True))
 
@@ -677,24 +539,22 @@ def test_dispatcher_close_does_not_block_the_gui_event_loop(qtbot):
     closed_immediately = dispatcher.close()
     elapsed = monotonic() - started
 
-    assert closed_immediately is False
-    assert elapsed < 0.1
-    qtbot.waitUntil(controller.close_started.is_set, timeout=1_000)
-    qtbot.waitUntil(lambda: timer_fired == [True], timeout=1_000)
-
-    controller.close_release.set()
-    qtbot.waitUntil(
-        lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED,
-        timeout=2_000,
-    )
-    assert dispatcher.close() is True
+    try:
+        assert closed_immediately is False
+        assert elapsed < 0.1
+        qtbot.waitUntil(controller.close_started.is_set, timeout=1_000)
+        qtbot.waitUntil(lambda: timer_fired == [True], timeout=1_000)
+    finally:
+        controller.close_release.set()
+        qtbot.waitUntil(
+            lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED,
+            timeout=2_000,
+        )
+        assert dispatcher.close() is True
 
 
 def test_dispatcher_rejects_invalid_contract_before_starting_command_thread(qtbot):
     del qtbot
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
 
     class InvalidController(QObject):
         def __init__(self) -> None:
@@ -724,10 +584,6 @@ def test_dispatcher_rejects_invalid_contract_before_starting_command_thread(qtbo
 
 
 def test_dispatcher_source_forbids_nested_event_loops_and_thread_waits():
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     tree = ast.parse(inspect.getsource(AssistantCommandDispatcher))
     forbidden = []
     for node in ast.walk(tree):
@@ -743,58 +599,28 @@ def test_dispatcher_source_forbids_nested_event_loops_and_thread_waits():
     assert forbidden == []
 
 
-def test_real_controller_worker_shutdown_runs_through_qt_owner_thread(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
-    controller = LLMController(Study())
-    worker = controller.worker
-    assert worker is not None
-    worker_thread = controller.worker_thread
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-    command_thread = dispatcher.command_thread
-
-    assert isinstance(command_thread, QThread)
-    controller.shutdown_finished.connect(dispatcher.close)
-    _finish_dispatcher_close(qtbot, dispatcher)
-    qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2000)
-    assert controller.worker is None
-    assert worker_thread.isRunning() is False
-    assert command_thread.isRunning() is False
-
-
-def test_real_controller_can_be_created_and_disposed_repeatedly(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
-    for _index in range(2):
+def test_real_controller_repeated_shutdown_releases_workers_on_owner_thread(qtbot):
+    for _ in range(2):
         controller = LLMController(Study())
         worker = controller.worker
         assert worker is not None
+        worker_thread = controller.worker_thread
         dispatcher = AssistantCommandDispatcher()
         dispatcher.bind(controller)
-        controller.shutdown_finished.connect(dispatcher.close)
+        command_thread = dispatcher.command_thread
 
+        assert isinstance(command_thread, QThread)
+        controller.shutdown_finished.connect(dispatcher.close)
         _finish_dispatcher_close(qtbot, dispatcher)
         qtbot.waitUntil(lambda target=worker: sip.isdeleted(target), timeout=2000)
+        assert controller.worker is None
+        assert worker_thread.isRunning() is False
+        assert command_thread.isRunning() is False
 
 
 def test_failed_shutdown_retains_thread_ownership_for_retry(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-        AssistantCommandDispatcherState,
-    )
-
     controller = _RetryShutdownController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    dispatcher = controller.bind_dispatcher()
     command_thread = dispatcher.command_thread
 
     assert isinstance(command_thread, QThread)
@@ -829,14 +655,8 @@ def test_terminal_controller_close_rejects_commands_while_thread_cleanup_retries
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-        AssistantCommandDispatcherState,
-    )
-
     controller = _TerminalCloseController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    dispatcher = controller.bind_dispatcher()
     command_thread = dispatcher.command_thread
     assert isinstance(command_thread, QThread)
 
@@ -874,13 +694,8 @@ def test_terminal_controller_close_rejects_commands_while_thread_cleanup_retries
 
 
 def test_close_treats_an_already_deleted_command_thread_as_released(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     controller = _ThreadedAgentController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    dispatcher = controller.bind_dispatcher()
     command_thread = dispatcher.command_thread
     assert isinstance(command_thread, QThread)
 

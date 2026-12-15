@@ -1,6 +1,6 @@
 import pytest
 
-from XBrainLab.backend.application.data_interpretation_review import ValidationDecision
+from XBrainLab.backend.load_data.review import ValidationDecision
 from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     SubmissionFacts,
     SubmissionProjection,
@@ -8,29 +8,27 @@ from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     eeg_data_summary,
     internal_label_placement_summary,
     label_source_summary,
-    metadata_summary,
     project_submission,
     recipe_note,
 )
 from XBrainLab.ui.dialogs.dataset.review_presenter import (
-    is_optional_metadata_review_row,
+    compact_review_rows,
 )
 
 
 def _submission_facts(
     *,
     decision: str = "safe",
-    action_items: list[dict[str, str]] | None = None,
     include_action_items: bool = True,
     resource_blocked: bool = False,
     has_unresolved_required_decisions: bool = False,
-    has_remap_options: bool = False,
     has_complete_remap_choices: bool = False,
     event_values_ready_for_recheck: bool = False,
     interpretation_choices_ready_for_recheck: bool = False,
 ) -> SubmissionFacts:
-    if action_items is None:
-        action_items = {
+    payload: dict[str, object] = {"decision": decision}
+    if include_action_items:
+        payload["action_items"] = {
             "safe": [],
             "needs_confirmation": [
                 {
@@ -51,14 +49,10 @@ def _submission_facts(
                 }
             ],
         }.get(decision, [])
-    payload: dict[str, object] = {"decision": decision}
-    if include_action_items:
-        payload["action_items"] = action_items
     return SubmissionFacts(
         validation=adapt_serialized_validation_decision(payload),
         resource_blocked=resource_blocked,
         has_unresolved_required_decisions=has_unresolved_required_decisions,
-        has_remap_options=has_remap_options,
         has_complete_remap_choices=has_complete_remap_choices,
         event_values_ready_for_recheck=event_values_ready_for_recheck,
         interpretation_choices_ready_for_recheck=(
@@ -104,7 +98,6 @@ def test_actionable_decision_without_typed_action_items_fails_closed(decision: s
     assert facts.validation.contract_errors
     assert project_submission(facts) == SubmissionProjection(
         can_submit_for_backend_review=False,
-        confirmed_on_accept=False,
         recheck_kind=None,
     )
 
@@ -138,6 +131,11 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
     )
 
 
+_BLOCKED_SUBMISSION = SubmissionProjection(
+    can_submit_for_backend_review=False, recheck_kind=None
+)
+
+
 @pytest.mark.parametrize(
     ("facts", "expected"),
     [
@@ -145,42 +143,30 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             _submission_facts(),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind=None,
             ),
         ),
         (
             _submission_facts(has_unresolved_required_decisions=True),
-            SubmissionProjection(
-                can_submit_for_backend_review=False,
-                confirmed_on_accept=False,
-                recheck_kind=None,
-            ),
+            _BLOCKED_SUBMISSION,
         ),
         (
             _submission_facts(
                 decision="blocked",
                 has_unresolved_required_decisions=True,
-                has_remap_options=True,
                 has_complete_remap_choices=True,
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind="remap",
             ),
         ),
         (
             _submission_facts(
                 decision="blocked",
-                has_remap_options=True,
                 has_complete_remap_choices=False,
             ),
-            SubmissionProjection(
-                can_submit_for_backend_review=False,
-                confirmed_on_accept=False,
-                recheck_kind=None,
-            ),
+            _BLOCKED_SUBMISSION,
         ),
         (
             _submission_facts(
@@ -189,7 +175,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind="event_values",
             ),
         ),
@@ -199,11 +184,7 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
                 event_values_ready_for_recheck=True,
                 has_unresolved_required_decisions=True,
             ),
-            SubmissionProjection(
-                can_submit_for_backend_review=False,
-                confirmed_on_accept=False,
-                recheck_kind=None,
-            ),
+            _BLOCKED_SUBMISSION,
         ),
         (
             _submission_facts(
@@ -212,7 +193,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind="interpretation_choices",
             ),
         ),
@@ -232,7 +212,6 @@ def test_project_submission_owns_submission_and_confirmation_truth(
         _submission_facts(
             decision="blocked",
             resource_blocked=True,
-            has_remap_options=True,
             has_complete_remap_choices=True,
         ),
         _submission_facts(
@@ -247,7 +226,6 @@ def test_project_submission_never_submits_a_resource_blocker(
 ):
     assert project_submission(facts) == SubmissionProjection(
         can_submit_for_backend_review=False,
-        confirmed_on_accept=False,
         recheck_kind=None,
     )
 
@@ -263,38 +241,25 @@ def test_eeg_data_summary_keeps_scope_and_preview_separate():
     )
 
 
-def test_metadata_summary_hides_optional_session_run_noise():
-    assert (
-        metadata_summary(
-            row_count=3,
-            complete_count=3,
-            missing_fields=set(),
-            is_bids_source=True,
-            fallback_summary="3/3 rows reviewed",
-        )
-        == "BIDS entities reviewed · 3 files"
-    )
-    assert (
-        metadata_summary(
-            row_count=0,
-            complete_count=0,
-            missing_fields={"subject"},
-            is_bids_source=False,
-            fallback_summary="unused",
-        )
-        == "No metadata rows detected."
-    )
-
-
 def test_optional_metadata_review_row_is_suppressed():
-    assert is_optional_metadata_review_row(
+    optional = (
+        "Review Metadata",
+        "Task metadata is missing",
+        "Optional task metadata is unavailable.",
+        "Review metadata if needed.",
+    )
+    required = ("Review Metadata", "Subject missing", "a.gdf", "Edit metadata")
+    label = ("Match Labels", "Class missing", "a.gdf", "Check labels")
+    assert compact_review_rows([optional]) == []
+    assert compact_review_rows([optional, label, required, required]) == [
+        label,
         (
             "Review Metadata",
-            "Task metadata is missing",
-            "Optional task metadata is unavailable.",
-            "Review metadata if needed.",
-        )
-    )
+            "Review metadata",
+            "Required fields need review: subject.\n1 files affected: a.gdf",
+            "Review the metadata table.",
+        ),
+    ]
 
 
 def test_label_source_summary_distinguishes_internal_and_loaded_sources():

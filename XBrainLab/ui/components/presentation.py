@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer
-from PyQt6.QtGui import QPaintEvent, QResizeEvent
+from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, QSize, Qt, QTimer
+from PyQt6.QtGui import QColor, QPaintEvent, QPalette, QResizeEvent
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
     QComboBox,
@@ -21,6 +21,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.ui.styles.theme import Theme
+
 
 class _LabelElideFilter(QObject):
     """Keep eliding inside Qt's object lifetime instead of queued Python events."""
@@ -29,11 +31,14 @@ class _LabelElideFilter(QObject):
         super().__init__(label)
         self._label = label
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if watched is self._label and event.type() in {
-            QEvent.Type.Resize,
-            QEvent.Type.Show,
-        }:
+    def eventFilter(  # noqa: N802
+        self, watched: QObject | None, event: QEvent | None
+    ) -> bool:
+        if (
+            watched is self._label
+            and event is not None
+            and event.type() in {QEvent.Type.Resize, QEvent.Type.Show}
+        ):
             self._label._fit_text()
         return False
 
@@ -66,17 +71,42 @@ class ElidingLabel(QLabel):
             self.setText(rendered)
 
 
+def set_combo_options(combo: QComboBox, options: Sequence[tuple[object, str]]) -> None:
+    """Leave the Qt model intact when labels and their identities are unchanged."""
+    if combo.count() == len(options) and all(
+        combo.itemText(i) == label and combo.itemData(i) == identity
+        for i, (identity, label) in enumerate(options)
+    ):
+        return
+    combo.clear()
+    for identity, label in options:
+        combo.addItem(label, identity)
+
+
+def select_combo_option(
+    combo: QComboBox,
+    options: Sequence[tuple[object, str]],
+    preferred: object,
+    fallback_text: str = "",
+) -> None:
+    """Resolve identity across the full catalog before falling back to a label."""
+    with QSignalBlocker(combo):
+        set_combo_options(combo, options)
+        selected = -1
+        for index, (identity, _) in enumerate(options):
+            if identity == preferred:
+                selected = index
+        if selected < 0 and fallback_text:
+            selected = combo.findText(fallback_text)
+        combo.setCurrentIndex(max(0, selected))
+
+
 class ElidingComboBox(QComboBox):
     """Combo box that elides its closed selection and exposes the full tooltip."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._elide_mode = Qt.TextElideMode.ElideRight
         self.currentTextChanged.connect(self._sync_selection_tooltip)
-
-    def elideMode(self) -> Qt.TextElideMode:  # noqa: N802
-        """Return the elision mode used for the closed combo selection."""
-        return self._elide_mode
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         """Honor an explicit compact width because the closed text is elided."""
@@ -101,7 +131,7 @@ class ElidingComboBox(QComboBox):
         )
         return self.fontMetrics().elidedText(
             self.currentText(),
-            self._elide_mode,
+            Qt.TextElideMode.ElideRight,
             max(text_rect.width() - 4, 0),
         )
 
@@ -377,14 +407,26 @@ class ResponsiveControlsBar(QWidget):
         self.updateGeometry()
 
 
-def fit_table_to_all_rows(table: QTableWidget, *, minimum_height: int = 116) -> int:
+def apply_dark_table_palette(table: QTableWidget) -> None:
+    """Keep readable row and selection colours in all three Qt colour groups."""
+    palette = table.palette()
+    role = QPalette.ColorRole
+    palette.setColor(role.Base, QColor(Theme.METRICS_TABLE_BG))
+    palette.setColor(role.AlternateBase, QColor(Theme.METRICS_TABLE_ALT_BG))
+    palette.setColor(role.Text, QColor(Theme.TEXT_PRIMARY))
+    palette.setColor(role.Highlight, QColor(Theme.TABLE_SELECTION))
+    palette.setColor(role.HighlightedText, QColor(Theme.TEXT_PRIMARY))
+    table.setPalette(palette)
+
+
+def fit_table_to_all_rows(table: QTableWidget) -> int:
     """Fit a table to every row so its containing surface owns vertical scrolling."""
     table.resizeRowsToContents()
     header = table.horizontalHeader()
     header_height = header.sizeHint().height() if header is not None else 28
     row_height = sum(table.rowHeight(row) for row in range(table.rowCount()))
     target_height = max(
-        minimum_height,
+        116,
         header_height + row_height + (table.frameWidth() * 2) + 4,
     )
     table.setFixedHeight(target_height)

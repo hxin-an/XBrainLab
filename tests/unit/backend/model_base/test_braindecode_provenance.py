@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+from importlib import import_module
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -111,7 +112,7 @@ def test_legacy_support_provenance_matches_exact_installed_sources() -> None:
     manifested_symbols = [
         symbol for row in rows for symbol in row["symbols"].split(",")
     ]
-    assert len(manifested_symbols) == len(set(manifested_symbols)) == 65
+    assert len(manifested_symbols) == len(set(manifested_symbols)) == 64
     for row in rows:
         source_path = package_root / row["upstream_path"]
         local_path = _SUPPORT_MANIFEST_PATH.parent / row["local_path"]
@@ -121,7 +122,12 @@ def test_legacy_support_provenance_matches_exact_installed_sources() -> None:
         assert actual_hash == row["sha256"], row["upstream_path"]
         assert set(row["license"].split(" AND ")) <= _APPROVED_LEGACY_LICENSES
         assert row["copy_mode"] in {"adapted-minimal", "symbol-subset"}
-        assert row["symbols"]
+        module_path = ".".join(Path(row["local_path"]).with_suffix("").parts)
+        local_module = import_module(
+            f"XBrainLab.backend.model_base.legacy_braindecode.{module_path}"
+        )
+        for symbol in row["symbols"].split(","):
+            assert hasattr(local_module, symbol), (row["local_path"], symbol)
 
 
 def test_legacy_notice_excludes_restricted_source_and_retains_license_texts() -> None:

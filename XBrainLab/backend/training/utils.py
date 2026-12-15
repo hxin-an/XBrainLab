@@ -5,6 +5,7 @@ import inspect
 import math
 from typing import Any, get_args
 
+import numpy as np
 import torch
 
 
@@ -81,45 +82,35 @@ def parse_optimizer_param(
             raise OptimizerParameterError(parameter_name, "a value is required.")
         return _supported_optimizer_default(parameter_name, default)
 
-    if text.casefold() == "none":
+    lowered = text.casefold()
+    if lowered == "none":
         if default is None:
             return None
         raise OptimizerParameterError(parameter_name, "None is not allowed.")
 
+    # bool is a subclass of int. Resolve boolean literals before numeric parsing.
+    if (default is None or isinstance(default, bool)) and lowered in {"true", "false"}:
+        return lowered == "true"
     if isinstance(default, bool):
-        if text.casefold() == "true":
-            return True
-        if text.casefold() == "false":
-            return False
         raise OptimizerParameterError(parameter_name, "enter True or False.")
 
     if isinstance(default, tuple):
         return _parse_numeric_tuple(parameter_name, text)
-
-    if isinstance(default, int) and not isinstance(default, bool):
-        if _optimizer_parameter_accepts_float(parameter.annotation):
-            return _parse_finite_float(parameter_name, text)
-        try:
-            return int(text)
-        except ValueError as exc:
-            raise OptimizerParameterError(
-                parameter_name,
-                "enter a whole number.",
-            ) from exc
-
-    if isinstance(default, float):
+    if isinstance(default, float) or (
+        isinstance(default, int)
+        and _optimizer_parameter_accepts_float(parameter.annotation)
+    ):
         return _parse_finite_float(parameter_name, text)
-
-    if default is None:
-        lowered = text.casefold()
-        if lowered in {"true", "false"}:
-            return lowered == "true"
-        if text.startswith("("):
-            return _parse_numeric_tuple(parameter_name, text)
+    if default is None and text.startswith("("):
+        return _parse_numeric_tuple(parameter_name, text)
 
     try:
         return int(text)
-    except ValueError:
+    except ValueError as exc:
+        if isinstance(default, int):
+            raise OptimizerParameterError(
+                parameter_name, "enter a whole number."
+            ) from exc
         return _parse_finite_float(parameter_name, text)
 
 
@@ -234,3 +225,34 @@ def get_device_name(index):
 
     """
     return torch.cuda.get_device_name(index)
+
+
+def model_device(model: torch.nn.Module) -> Any | None:
+    try:
+        return next(model.parameters()).device
+    except (AttributeError, StopIteration, TypeError):
+        return None
+
+
+def move_batch_to_model_device(
+    model: torch.nn.Module,
+    inputs: torch.Tensor,
+    labels: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    device = model_device(model)
+    if device is None:
+        return inputs, labels
+    return (
+        inputs.to(device, non_blocking=True),
+        labels.to(device, non_blocking=True),
+    )
+
+
+def require_finite_tensor(value: torch.Tensor, *, context: str) -> None:
+    if not bool(value.isfinite().all().item()):
+        raise ValueError(f"{context} contains NaN or infinite values.")
+
+
+def require_finite_array(value: np.ndarray, *, context: str) -> None:
+    if not np.isfinite(value).all():
+        raise ValueError(f"{context} contains NaN or infinite values.")

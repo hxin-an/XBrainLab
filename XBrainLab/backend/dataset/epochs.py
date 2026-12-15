@@ -13,8 +13,8 @@ import mne
 import numpy as np
 import pandas as pd
 
-from ..load_data import Raw
 from ..utils import validate_list_type
+from .recording import Raw
 
 
 @dataclass(frozen=True)
@@ -115,8 +115,8 @@ def _build_atomic_trial_groups(
     # Unverified source coordinates cannot safely imply relationships. Keeping
     # each such epoch independent avoids fabricating overlap groups; the
     # trial-wise split audit blocks this provenance state.
-    for index in np.flatnonzero(group_ids < 0):
-        group_ids[index] = next_group_id
+    for unverified in np.flatnonzero(group_ids < 0):
+        group_ids[unverified] = next_group_id
         next_group_id += 1
     return group_ids
 
@@ -186,6 +186,15 @@ def _source_sampling_frequency(data: mne.BaseEpochs, epoch_sfreq: float) -> floa
     return source_sfreq
 
 
+def _source_window(
+    tmin: float, sample_count: int, source_sfreq: float, epoch_sfreq: float
+) -> tuple[int, int]:
+    """Return start offset and width on the original event grid after resampling."""
+    return int(np.rint(tmin * source_sfreq)), int(
+        np.rint(sample_count * source_sfreq / epoch_sfreq)
+    )
+
+
 def _computed_epoch_window_provenance(
     preprocessed_data: Raw,
     data: mne.BaseEpochs,
@@ -211,9 +220,8 @@ def _computed_epoch_window_provenance(
 
     tmin_seconds = float(times[0])
     tmax_seconds = float(times[-1])
-    start_offset = int(np.rint(tmin_seconds * source_sfreq))
-    source_window_samples = int(
-        np.rint(len(times) * source_sfreq / epoch_sfreq),
+    start_offset, source_window_samples = _source_window(
+        tmin_seconds, len(times), source_sfreq, epoch_sfreq
     )
     if source_window_samples <= 0:
         raise ValueError("MNE epoch window must contain at least one source sample")
@@ -376,14 +384,10 @@ def read_verified_epoch_window_provenance(
             fif_bounds = (first / fif_sfreq, (first + len(times) - 1) / fif_sfreq)
             if bounds != fif_bounds:
                 return None
-        expected_start = item.event_sample + int(
-            np.rint(item.tmin_seconds * item.source_sfreq),
+        offset, expected_samples = _source_window(
+            item.tmin_seconds, len(times), item.source_sfreq, item.epoch_sfreq
         )
-        expected_samples = int(
-            np.rint(
-                len(times) * item.source_sfreq / item.epoch_sfreq,
-            ),
-        )
+        expected_start = item.event_sample + offset
         if (
             expected_samples <= 0
             or item.window_start_sample != expected_start
@@ -442,8 +446,10 @@ def resampled_epoch_source_metadata(
     tmin, tmax = float(data.times[0]), float(data.times[-1])
     updated: list[str] = []
     for item in provenance:
-        start = item.event_sample + int(np.rint(tmin * item.source_sfreq))
-        samples = int(np.rint(len(data.times) * item.source_sfreq / epoch_sfreq))
+        offset, samples = _source_window(
+            tmin, len(data.times), item.source_sfreq, epoch_sfreq
+        )
+        start = item.event_sample + offset
         updated.append(
             _serialize_epoch_window_provenance(
                 replace(
@@ -559,46 +565,9 @@ class Epochs:
 
         self.data: np.ndarray = np.array([])
 
-        # event_id
-        for preprocessed_data in preprocessed_data_list:
-            _, event_id = preprocessed_data.get_event_list()
-            self.event_id.update(event_id)
-        ## fix
-        fixed_event_id: dict[str, int] = {}
-        for event_name in self.event_id:
-            fixed_event_id[event_name] = len(fixed_event_id)
-        ## update
-        self.event_id = fixed_event_id
-        for preprocessed_data in preprocessed_data_list:
-            old_events, old_event_id = preprocessed_data.get_event_list()
-
-            old_event_id = old_event_id.copy()
-
-            events = old_events.copy()
-            event_id = old_event_id.copy()
-            old_labels = old_events[:, 2].copy()
-
-            if len(set(old_event_id.values())) != len(old_event_id):
-                raise ValueError(
-                    "Epoch event names must map to unique source event codes.",
-                )
-            unknown_codes = set(np.unique(old_labels)) - set(old_event_id.values())
-            if unknown_codes:
-                raise ValueError(
-                    "Epoch events contain code(s) missing from event_id: "
-                    + ", ".join(str(code) for code in sorted(unknown_codes)),
-                )
-            for old_event_name, old_event_label in old_event_id.items():
-                events[:, 2][old_labels == old_event_label] = fixed_event_id[
-                    old_event_name
-                ]
-                event_id[old_event_name] = fixed_event_id[old_event_name]
-            preprocessed_data.set_event(events, event_id)
-
-        # label map
-        self.label_map = {}
-        for event_name, event_label in self.event_id.items():
-            self.label_map[event_label] = event_name
+        # Do not rewrite any recording until every source and the aggregate
+        # have been validated. IDs follow first appearance across recordings.
+        remapped: list[tuple[np.ndarray, dict[str, int]]] = []
 
         # info
         map_subject: dict[str, int] = {}
@@ -617,20 +586,19 @@ class Epochs:
         ):
             data = epoch_sources[source_wrapper_index]
             epoch_len = preprocessed_data.get_epochs_length()
+            events, event_id = self._remap_events(preprocessed_data)
+            remapped.append((events, event_id))
             subject_name = preprocessed_data.get_subject_name()
             session_name = preprocessed_data.get_session_name()
-            if subject_name not in map_subject:
-                map_subject[subject_name] = len(map_subject)
-            if session_name not in map_session:
-                map_session[session_name] = len(map_session)
-            subject_idx = map_subject[subject_name]
-            session_idx = map_session[session_name]
+            subject_idx = map_subject.setdefault(subject_name, len(map_subject))
+            session_idx = map_session.setdefault(session_name, len(map_session))
 
             subject_parts.append(np.full(epoch_len, subject_idx))
             session_parts.append(np.full(epoch_len, session_idx))
-            label_parts.append(data.events[:, 2])
+            label_parts.append(events[:, 2])
             idx_parts.append(np.arange(epoch_len))
-            data_parts.append(data.get_data())
+            # Concatenation below owns the aggregate, even for one recording.
+            data_parts.append(data.get_data(copy=False))
             provenance_parts.extend(
                 _epoch_window_provenance(
                     preprocessed_data,
@@ -652,8 +620,33 @@ class Epochs:
                 self.epoch_window_provenance,
             )
 
-        self.session_map = {map_session[i]: i for i in map_session}
-        self.subject_map = {map_subject[i]: i for i in map_subject}
+        self.session_map = {code: name for name, code in map_session.items()}
+        self.subject_map = {code: name for name, code in map_subject.items()}
+        self.label_map = {code: name for name, code in self.event_id.items()}
+        for source, (events, event_id) in zip(
+            preprocessed_data_list, remapped, strict=True
+        ):
+            source.set_event(events, event_id)
+
+    def _remap_events(self, source: Raw) -> tuple[np.ndarray, dict[str, int]]:
+        original, codes = source.get_event_list()
+        source.validate_events(original, codes)
+        labels = original[:, 2]
+        known = set(codes.values())
+        if len(known) != len(codes):
+            raise ValueError("Epoch event names must map to unique source event codes.")
+        unknown = set(np.unique(labels)) - known
+        if unknown:
+            raise ValueError(
+                "Epoch events contain code(s) missing from event_id: "
+                + ", ".join(str(code) for code in sorted(unknown)),
+            )
+        events = original.copy()
+        mapped: dict[str, int] = {}
+        for name, code in codes.items():
+            mapped[name] = self.event_id.setdefault(name, len(self.event_id))
+            events[labels == code, 2] = mapped[name]
+        return events, mapped
 
     @staticmethod
     def _validate_signal_axes(epoch_sources: list[mne.BaseEpochs]) -> None:
@@ -742,15 +735,6 @@ class Epochs:
         """
         return self.label[mask]
 
-    def get_idx_list_by_mask(self, mask: np.ndarray) -> np.ndarray:
-        """Return list of epoch index of each epoch by mask.
-
-        Args:
-            mask: Mask to filter out remaining epochs. 1D np.ndarray of bool.
-
-        """
-        return self.idx[mask]
-
     def get_epoch_window_provenance(
         self,
     ) -> tuple[EpochWindowProvenance, ...]:
@@ -789,15 +773,6 @@ class Epochs:
 
         """
         return self.session_map[idx]
-
-    def get_label_name(self, idx: int) -> str:
-        """Return label name by label index.
-
-        Args:
-            idx: Label index.
-
-        """
-        return self.label_map[idx]
 
     ## get map
     def get_subject_map(self) -> dict:
@@ -1000,10 +975,7 @@ class Epochs:
         events[:, 0] = np.arange(n_epochs) * 1000  # distinct onset
         events[:, 2] = self.label.astype(int)
 
-        # event_id might need to be inverted or checked if values match label indices
-        # self.event_id is {name: int}. self.label is int.
-
-        epochs = mne.EpochsArray(
+        return mne.EpochsArray(
             data=self.data,
             info=info,
             events=events,
@@ -1011,5 +983,3 @@ class Epochs:
             tmin=self.tmin,
             verbose=False,
         )
-
-        return epochs

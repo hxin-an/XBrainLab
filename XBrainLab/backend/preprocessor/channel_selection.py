@@ -1,6 +1,7 @@
 """Preprocessor for EEG channel selection."""
 
-from ..load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
+
 from .base import PreprocessBase
 
 

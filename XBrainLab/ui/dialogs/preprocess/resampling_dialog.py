@@ -6,7 +6,6 @@ useful for reducing data size and computation time.
 
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
-    QDialogButtonBox,
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
@@ -14,8 +13,8 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 from XBrainLab.ui.dialogs.preprocess.common import (
+    add_preprocess_buttons,
     configure_preprocess_dialog_layout,
     create_preprocess_section,
 )
@@ -34,8 +33,6 @@ class ResampleDialog(BaseDialog):
 
     def __init__(self, parent):
         self.sfreq: float | None = None
-        self.sfreq_spin = None
-        self.section_title = None
         super().__init__(parent, title="Resample", width=400, height=220)
         self.fit_to_content(minimum_width=400)
 
@@ -64,28 +61,12 @@ class ResampleDialog(BaseDialog):
         section_layout.addLayout(field_row)
         layout.addWidget(section)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-        )
-        normalize_dialog_button_box(buttons)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        add_preprocess_buttons(self, layout)
 
     def accept(self):
         """Store the selected sampling rate and accept the dialog."""
-        if self.sfreq_spin:
-            self.sfreq = self.sfreq_spin.value()
+        self.sfreq = self.sfreq_spin.value()
         super().accept()
-
-    def get_params(self):
-        """Return the selected sampling frequency.
-
-        Returns:
-            Target sampling frequency in Hz as a float, or None.
-
-        """
-        return self.sfreq
 
     def get_result(self):
         """Return the selected sampling frequency.
@@ -94,4 +75,4 @@ class ResampleDialog(BaseDialog):
             Target sampling frequency in Hz as a float, or None.
 
         """
-        return self.get_params()
+        return self.sfreq

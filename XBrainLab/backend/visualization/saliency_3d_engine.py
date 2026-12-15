@@ -11,10 +11,11 @@ import numpy as np
 import pyvista as pv
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
+from XBrainLab.backend.saliency.methods import has_saliency_data
 from XBrainLab.backend.utils.logger import logger
 
 from .base import SaliencyClassIdentity, resolve_saliency_class_identities
-from .saliency_semantics import saliency_color_scale
+from .saliency_semantics import mean_saliency_over_trials, saliency_color_scale
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,7 @@ class Saliency3DEngine:
     _MAX_INTERPOLATION_CACHE_ENTRIES: ClassVar[int] = 4
     _interpolation_cache_lock: ClassVar[threading.RLock] = threading.RLock()
     _interpolation_cache: ClassVar[
-        OrderedDict[tuple[object, ...], _InterpolationWeights]
+        OrderedDict[tuple[bytes, bytes], _InterpolationWeights]
     ] = OrderedDict()
 
     def __init__(self, mesh_scale_scalar=0.8):
@@ -97,9 +98,7 @@ class Saliency3DEngine:
         self.saliency = None
         self.time_axis_seconds = np.array([], dtype=float)
         self.model_error = ""
-        self._prepared_interpolation_key: tuple[object, ...] | None = None
         self._prepared_interpolation: _InterpolationWeights | None = None
-        self._prepared_interpolation_neighbor_count: int | None = None
 
         self._load_models()
 
@@ -194,11 +193,13 @@ class Saliency3DEngine:
             scaling = np.ones(3) * self.mesh_scale_scalar
             head_scaled = cast(
                 pv.PolyData,
-                head_mesh.copy().scale(scaling, inplace=False),
+                head_mesh.scale(scaling, inplace=False),
             )
             brain_scaled = cast(
                 pv.PolyData,
-                brain_mesh.copy().scale(scaling * 0.001, inplace=False).triangulate(),
+                brain_mesh.scale(scaling * 0.001, inplace=False).triangulate(
+                    inplace=True
+                ),
             )
             assets = _StaticMeshAssets(
                 head_mesh=head_mesh,
@@ -211,18 +212,6 @@ class Saliency3DEngine:
                 self._mesh_cache.popitem(last=False)
             logger.info("3D Models loaded successfully.")
             return assets
-
-    @classmethod
-    def _clear_mesh_cache(cls) -> None:
-        """Release process-local static mesh references (used by lifecycle tests)."""
-        with cls._mesh_cache_lock:
-            cls._mesh_cache.clear()
-
-    @classmethod
-    def _clear_interpolation_cache(cls) -> None:
-        """Release process-local interpolation arrays (used by lifecycle tests)."""
-        with cls._interpolation_cache_lock:
-            cls._interpolation_cache.clear()
 
     def process_data(
         self,
@@ -268,17 +257,13 @@ class Saliency3DEngine:
             class_items=render_data.class_map,
         )
         saliency_raw = np.asarray(saliency_store[label_key])
-        if not self._has_saliency_data(saliency_raw):
+        if not has_saliency_data(saliency_raw):
             raise KeyError(
                 "No saliency samples are available for EEG event "
                 f"{selected_event_name!r}. Select another trained class or "
                 "regenerate saliency after training.",
             )
-        if absolute:
-            saliency_raw = np.abs(saliency_raw)
-        # Preserve the previous float64 accumulator without first duplicating
-        # the complete epoch tensor as float64.
-        saliency = saliency_raw.mean(axis=0, dtype=np.float64)
+        saliency = mean_saliency_over_trials(saliency_raw, absolute=absolute)
 
         ch_pos = render_data.get_montage_position()
         electrode = render_data.get_channel_names()
@@ -309,15 +294,12 @@ class Saliency3DEngine:
             sample_count=int(saliency.shape[1]),
         )
 
-        self.saliency = saliency
-        self.time_axis_seconds = time_axis_seconds
-        self.cmap_name, color_min, color_max = saliency_color_scale(
+        cmap_name, color_min, color_max = saliency_color_scale(
             method,
-            self.saliency,
+            saliency,
             absolute=absolute,
             normalized=render_data.normalized,
         )
-        self.scalar_bar_range = [color_min, color_max]
 
         # get electrode pos in 3d
         pos_on_3d = []
@@ -346,41 +328,28 @@ class Saliency3DEngine:
         if not pos_on_3d:
             raise ValueError("Failed to map any channels to 3D positions.")
 
-        self.pos_on_3d = np.asarray(pos_on_3d)
+        channels = np.asarray(pos_on_3d)
 
         if self.head_mesh is None or self.brain_mesh is None:
             raise RuntimeError("Meshes not loaded")
-        self._ensure_scaled_meshes()
-        self.saliency_cap = cast(
+        cap = cast(
             pv.PolyData,
-            channel_convex_hull(self.pos_on_3d).scale(
+            channel_convex_hull(channels).scale(
                 np.ones(3) * self.mesh_scale_scalar,
                 inplace=False,
             ),
         )
 
-        self._prepared_interpolation_key = None
-        self._prepared_interpolation = None
-        self._prepared_interpolation_neighbor_count = None
-        self._prepare_interpolation_weights(neighbor=3)
-
-        return self.saliency.shape[0]  # Number of channels
-
-    def _ensure_scaled_meshes(self) -> None:
-        """Prepare static meshes when tests or callers inject uncached assets."""
-        scaling = np.ones(3) * self.mesh_scale_scalar
-        if self.head_scaled is None:
-            if self.head_mesh is None:
-                raise RuntimeError("Head mesh not loaded")
-            self.head_scaled = self.head_mesh.copy().scale(scaling, inplace=False)
-        if self.brain_scaled is None:
-            if self.brain_mesh is None:
-                raise RuntimeError("Brain mesh not loaded")
-            self.brain_scaled = (
-                self.brain_mesh.copy()
-                .scale(scaling * 0.001, inplace=False)
-                .triangulate()
-            )
+        interpolation = self._prepare_interpolation_weights(cap.points, channels)
+        # Publish only after the geometry and its weights have both succeeded.
+        self.saliency = saliency
+        self.time_axis_seconds = time_axis_seconds
+        self.cmap_name = cmap_name
+        self.scalar_bar_range = [color_min, color_max]
+        self.pos_on_3d = channels
+        self.saliency_cap = cap
+        self._prepared_interpolation = interpolation
+        return saliency.shape[0]
 
     @staticmethod
     def _build_time_axis_seconds(epoch_data, *, sample_count: int) -> np.ndarray:
@@ -474,7 +443,7 @@ class Saliency3DEngine:
             )
         if matches:
             resolved_key = matches[0].saliency_key
-            if Saliency3DEngine._has_saliency_data(saliency_store[resolved_key]):
+            if has_saliency_data(saliency_store[resolved_key]):
                 return resolved_key
             raise KeyError(
                 f"No saliency for selected class {selected_event_name!r}. "
@@ -511,56 +480,22 @@ class Saliency3DEngine:
         except TypeError:
             return []
 
-    @staticmethod
-    def _has_saliency_data(value) -> bool:
-        try:
-            return len(value) > 0
-        except TypeError:
-            return False
-
-    def update_scalars(self, sample_index, neighbor=3):
-        """Update scalar values on the saliency cap for a given time point.
-
-        Reuses the prepared *neighbor* nearest channels and inverse-distance
-        weights for each cap vertex, then applies the selected time sample.
-
-        Args:
-            sample_index: Zero-based sample index into the saliency matrix.
-            neighbor: Number of nearest channels to use for interpolation.
-
-        Returns:
-            np.ndarray | None: Interpolated scalar array with one value per
-                cap-mesh vertex, or ``None`` if data is not yet available.
-
-        """
-        if self.saliency is None or self.saliency_cap is None or self.pos_on_3d is None:
-            return None
-
-        t_idx = min(max(int(sample_index), 0), self.saliency.shape[1] - 1)
-
-        current_saliency = self.saliency[:, t_idx]
-
-        neighbor_count = min(
-            max(int(neighbor), 1),
-            int(self.pos_on_3d.shape[0]),
-        )
+    def update_scalars(self, sample_index):
+        """Interpolate a clamped time sample using the current cap geometry."""
         interpolation = self._prepared_interpolation
-        if (
-            interpolation is None
-            or self._prepared_interpolation_neighbor_count != neighbor_count
-        ):
-            interpolation = self._prepare_interpolation_weights(neighbor=neighbor)
-        nearest_values = current_saliency[interpolation.nearest_indices]
+        if self.saliency is None or interpolation is None:
+            return None
+        index = min(max(int(sample_index), 0), self.saliency.shape[1] - 1)
+        nearest_values = self.saliency[interpolation.nearest_indices, index]
         return (interpolation.weights * nearest_values).sum(axis=1)
 
-    def _prepare_interpolation_weights(self, *, neighbor: int) -> _InterpolationWeights:
-        """Prepare immutable geometry weights before the engine reaches the UI."""
-        if self.saliency_cap is None or self.pos_on_3d is None:
-            raise RuntimeError("3D saliency geometry is not initialized.")
-
-        points = np.ascontiguousarray(np.asarray(self.saliency_cap.points, dtype=float))
+    def _prepare_interpolation_weights(
+        self, cap_points: np.ndarray, channels: np.ndarray
+    ) -> _InterpolationWeights:
+        """Prepare immutable weights for up to three nearest electrodes per vertex."""
+        points = np.ascontiguousarray(cap_points, dtype=float)
         scaled_channels = np.ascontiguousarray(
-            np.asarray(self.pos_on_3d, dtype=float) * self.mesh_scale_scalar
+            np.asarray(channels, dtype=float) * self.mesh_scale_scalar
         )
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError("3D saliency cap points must have shape (N, 3).")
@@ -569,18 +504,9 @@ class Saliency3DEngine:
         if points.shape[0] == 0 or scaled_channels.shape[0] == 0:
             raise ValueError("3D interpolation requires cap and channel positions.")
 
-        neighbor_count = min(max(int(neighbor), 1), scaled_channels.shape[0])
-        cache_key = self._interpolation_cache_key(
-            points,
-            scaled_channels,
-            neighbor_count=neighbor_count,
-        )
-        if (
-            self._prepared_interpolation_key == cache_key
-            and self._prepared_interpolation is not None
-        ):
-            return self._prepared_interpolation
-
+        # Both inputs are contiguous float triples, so the bytes also encode the count.
+        cache_key = (points.tobytes(), scaled_channels.tobytes())
+        neighbor_count = min(3, scaled_channels.shape[0])
         with self._interpolation_cache_lock:
             prepared = self._interpolation_cache.get(cache_key)
             if prepared is None:
@@ -615,25 +541,4 @@ class Saliency3DEngine:
             else:
                 self._interpolation_cache.move_to_end(cache_key)
 
-        self._prepared_interpolation_key = cache_key
-        self._prepared_interpolation = prepared
-        self._prepared_interpolation_neighbor_count = neighbor_count
         return prepared
-
-    @staticmethod
-    def _interpolation_cache_key(
-        points: np.ndarray,
-        scaled_channels: np.ndarray,
-        *,
-        neighbor_count: int,
-    ) -> tuple[object, ...]:
-        """Return an exact geometry key without retaining mutable array aliases."""
-        return (
-            points.shape,
-            points.dtype.str,
-            points.tobytes(order="C"),
-            scaled_channels.shape,
-            scaled_channels.dtype.str,
-            scaled_channels.tobytes(order="C"),
-            neighbor_count,
-        )

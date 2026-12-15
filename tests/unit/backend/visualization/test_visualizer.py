@@ -9,67 +9,38 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.ticker import FuncFormatter
 from scipy import signal
 
+from tests.unit.backend.recording_fixtures import subject_session_recordings
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
-from XBrainLab.backend.dataset import Epochs
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
-from XBrainLab.backend.training.record import EvalRecord
-from XBrainLab.backend.training.record.eval import SaliencyProducerIdentity
-from XBrainLab.backend.training.saliency_artifact_integrity import (
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
     SaliencyIntegrityReason,
 )
-from XBrainLab.backend.visualization import VisualizerType
+from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.training.record import EvalRecord
+from XBrainLab.backend.training.record.eval import SaliencyProducerIdentity
+from XBrainLab.backend.visualization.saliency_map import SaliencyMapViz
+from XBrainLab.backend.visualization.saliency_spectrogram_map import (
+    SaliencySpectrogramMapViz,
+)
+from XBrainLab.backend.visualization.saliency_topomap import SaliencyTopoMapViz
 
-epoch_duration = 3
-n_trial = 3
-fs = 5
-subject_list = ["1", "2", "3"]
-session_list = ["1", "2"]
+MAGNITUDE_VISUALIZERS = (SaliencyMapViz, SaliencyTopoMapViz)
+
 ch_names = ["O1", "O2"]
 
 
 def get_preprocessed_data_list(n_class):
-    event_id = {"c" + str(i): i for i in range(n_class)}
-    events = np.zeros((n_class * n_trial, 3), dtype=int)
-    events[:, 0] = np.arange(events.shape[0])
-    events[:, 2] = np.arange(n_class).repeat(n_trial)
-
-    ch_types = "eeg"
-
-    result = []
-    for subject in subject_list:
-        for session in session_list:
-            base = int(subject) * 100000 + int(session) * 1000
-            info = mne.create_info(ch_names=ch_names, sfreq=fs, ch_types=ch_types)
-            data = np.zeros((len(events), len(ch_names), epoch_duration * fs))
-            for i in range(len(events)):
-                data[i, :, :] = base + events[i, 0]
-            epochs = mne.EpochsArray(
-                data, info, events=events, tmin=0, event_id=event_id
-            )
-            raw = Raw(f"test/sub-{subject}_ses-{session}.fif", epochs)
-            raw.set_subject_name(subject)
-            raw.set_session_name(session)
-            result.append(raw)
-    return result
+    return subject_session_recordings({f"c{i}": i for i in range(n_class)})
 
 
-def get_abs_visualizer():
-    return [
-        VisualizerType.SaliencyMap,
-        VisualizerType.SaliencyTopoMap,
-    ]
-
-
-def get_remaining_visualizer():
-    abs_visualizer = get_abs_visualizer()
-    all_visualizer = [i for i in VisualizerType if i not in abs_visualizer]
-    return all_visualizer
-
-
-def _bound_eval_record(epochs, *args) -> EvalRecord:
+def _bound_eval_record(epochs, labels, outputs, gradient, *other_stores) -> EvalRecord:
     """Build saliency test data through the producer identity boundary."""
+    stores = (
+        (gradient, *other_stores)
+        if other_stores
+        else (gradient, *(gradient.copy() for _ in range(4)))
+    )
     method_stores = dict(
         zip(
             (
@@ -79,13 +50,15 @@ def _bound_eval_record(epochs, *args) -> EvalRecord:
                 "SmoothGrad_Squared",
                 "VarGrad",
             ),
-            args[2:],
+            stores,
             strict=True,
         )
     )
     active_methods = {method for method, store in method_stores.items() if store}
     record = EvalRecord(
-        *args,
+        labels,
+        outputs,
+        *stores,
         saliency_method_parameters={method: {} for method in active_methods},
         saliency_noise_seeds={
             method: 1
@@ -106,7 +79,8 @@ def _bound_eval_record(epochs, *args) -> EvalRecord:
 
 
 def _render_data(record, epochs, method="Gradient") -> SaliencyRenderData:
-    context = record.validate_saliency_context(epochs)
+    context = record.saliency_context
+    assert context is not None
     return SaliencyRenderData(
         method=method,
         saliency_by_class=getattr(record, SALIENCY_METHOD_STORE_NAMES[method]),
@@ -120,144 +94,114 @@ def _render_data(record, epochs, method="Gradient") -> SaliencyRenderData:
     )
 
 
-@pytest.mark.parametrize("absolute", [True, False])
-@pytest.mark.parametrize(
-    "epochs, n_class",
-    [
-        (Epochs(get_preprocessed_data_list(2)), 2),
-        (Epochs(get_preprocessed_data_list(3)), 3),
-        (Epochs(get_preprocessed_data_list(4)), 4),
-    ],
-)
-@pytest.mark.parametrize("visualizer", get_abs_visualizer())
-@pytest.mark.parametrize("mask_out", [True, False])
-def test_map(absolute, epochs, n_class, visualizer, mask_out):
-    label = np.ones(10)
-    output = np.ones((10, n_class))
-    gradient = {i: np.zeros((10, 2, 4)) for i in range(n_class)}
-    if mask_out:
-        gradient[0] = np.array([])
-    epochs.set_channels(ch_names, np.random.rand(len(ch_names), 3))
+@pytest.fixture(scope="module", params=(2, 3, 4))
+def render_epochs(request):
+    epochs = Epochs(get_preprocessed_data_list(request.param))
+    positions = np.random.default_rng(42).random((len(ch_names), 3))
+    epochs.set_channels(ch_names, positions.tolist())
+    return epochs, request.param
 
-    # Create dummy data for new EvalRecord arguments
-    gradient_input = gradient.copy()
-    smoothgrad = gradient.copy()
-    smoothgrad_sq = gradient.copy()
-    vargrad = gradient.copy()
 
-    if mask_out:
-        with pytest.raises(SaliencyArtifactIntegrityError) as error:
-            _bound_eval_record(
-                epochs,
-                label,
-                output,
-                gradient,
-                gradient_input,
-                smoothgrad,
-                smoothgrad_sq,
-                vargrad,
-            )
-        assert error.value.reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
-        return
-    eval_record = _bound_eval_record(
-        epochs,
-        label,
-        output,
-        gradient,
-        gradient_input,
-        smoothgrad,
-        smoothgrad_sq,
-        vargrad,
+@pytest.fixture(scope="module")
+def _epoch_template():
+    return Epochs(get_preprocessed_data_list(2))
+
+
+@pytest.fixture
+def epochs(_epoch_template):
+    return _epoch_template.copy()
+
+
+def _label_epochs(epochs, *names, first=0):
+    epochs.label_map = dict(enumerate(names, first))
+    epochs.event_id = {name: key for key, name in epochs.label_map.items()}
+
+
+def _sparse_channels(epochs):
+    channels = ["C3", "C4", "Cz", "Pz"]
+    positions = mne.channels.make_standard_montage("standard_1020").get_positions()[
+        "ch_pos"
+    ]
+    epochs.ch_names = channels
+    epochs.channel_position = [positions[name] for name in channels]
+    return channels
+
+
+def _class_data(epochs, gradient, method="Gradient", *, trials=2):
+    labels = np.array(list(epochs.label_map) * trials)
+    record = _bound_eval_record(
+        epochs, labels, np.ones((len(labels), len(epochs.label_map))), gradient
     )
-    visualizer = visualizer.value(_render_data(eval_record, epochs))
-    assert visualizer.get_plt("Gradient", absolute) is not None
-    assert sum([len(i.images) for i in visualizer.fig.axes]) == n_class
-    assert len([axis for axis in visualizer.fig.axes if axis.get_title()]) == n_class
-    plt.close(visualizer.fig)
+    return _render_data(record, epochs, method)
 
 
-@pytest.mark.parametrize(
-    "epochs, n_class",
-    [
-        (Epochs(get_preprocessed_data_list(2)), 2),
-        (Epochs(get_preprocessed_data_list(3)), 3),
-        (Epochs(get_preprocessed_data_list(4)), 4),
-    ],
-)
-@pytest.mark.parametrize("mask_out", [True, False])
-@pytest.mark.parametrize("visualizer", get_remaining_visualizer())
-def test_eval_plot(epochs, n_class, mask_out, visualizer):
-    label = np.ones(10)
-    output = np.ones((10, n_class))
-    gradient = {i: np.zeros((10, 2, 100)) for i in range(n_class)}
-    if mask_out:
-        gradient[0] = np.array([])
-    epochs.set_channels(ch_names, np.random.rand(len(ch_names), 3))
-
-    # Create dummy data for new EvalRecord arguments
-    gradient_input = gradient.copy()
-    smoothgrad = gradient.copy()
-    smoothgrad_sq = gradient.copy()
-    vargrad = gradient.copy()
-
-    if mask_out:
-        with pytest.raises(SaliencyArtifactIntegrityError) as error:
-            _bound_eval_record(
-                epochs,
-                label,
-                output,
-                gradient,
-                gradient_input,
-                smoothgrad,
-                smoothgrad_sq,
-                vargrad,
-            )
-        assert error.value.reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
-        return
-    eval_record = _bound_eval_record(
-        epochs,
-        label,
-        output,
-        gradient,
-        gradient_input,
-        smoothgrad,
-        smoothgrad_sq,
-        vargrad,
-    )
-    visualizer = visualizer.value(_render_data(eval_record, epochs))
-    assert visualizer.get_plt("Gradient") is not None
-    assert sum([len(i.images) for i in visualizer.fig.axes]) == n_class
-    assert len([axis for axis in visualizer.fig.axes if axis.get_title()]) == n_class
-    plt.close(visualizer.fig)
-
-
-@pytest.mark.parametrize("visualizer", list(VisualizerType))
-def test_saliency_visualizers_use_available_label_keys(visualizer):
-    """Saliency plots should not assume class keys start at zero."""
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {1: "left", 2: "right"}
-    epochs.event_id = {"left": 1, "right": 2}
-    epochs.set_channels(ch_names, np.random.rand(len(ch_names), 3).tolist())
-
-    label = np.array([1, 2, 1, 2])
-    output = np.ones((4, 2))
-    gradient = {
-        0: np.ones((2, len(ch_names), 100)),
-        1: np.ones((2, len(ch_names), 100)) * 2,
+def _two_levels(epochs, samples, high=2):
+    return {
+        i: np.full((2, len(epochs.ch_names), samples), level, dtype=float)
+        for i, level in enumerate((1, high))
     }
-    eval_record = _bound_eval_record(
-        epochs,
-        label,
-        output,
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
+
+
+def _sine_gradients(
+    epochs, samples, *, trials=2, gain=2, dtype: np.typing.DTypeLike = float
+):
+    signal = np.sin(2 * np.pi * 10 * (np.arange(samples) / epochs.sfreq))
+    shape = (trials, len(ch_names), samples)
+    return {
+        i: np.broadcast_to(scale * signal, shape).astype(dtype)
+        for i, scale in enumerate((1, gain))
+    }
+
+
+@pytest.mark.parametrize("samples", (4, 100))
+def test_partial_class_store_rejected_before_render(render_epochs, samples):
+    template, count = render_epochs
+    epochs = template.copy()
+    gradient = {i: np.zeros((10, 2, samples)) for i in range(count)}
+    gradient[0] = np.array([])
+    with pytest.raises(SaliencyArtifactIntegrityError) as error:
+        _bound_eval_record(epochs, np.ones(10), np.ones((10, count)), gradient)
+    assert error.value.reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
+
+
+@pytest.mark.parametrize(
+    "visualizer, absolute",
+    [(viz, absolute) for viz in MAGNITUDE_VISUALIZERS for absolute in (True, False)]
+    + [(SaliencySpectrogramMapViz, None)],
+)
+def test_map(render_epochs, visualizer, absolute):
+    template, count = render_epochs
+    epochs = template.copy()
+    samples = 100 if absolute is None else 4
+    gradient = {i: np.zeros((10, 2, samples)) for i in range(count)}
+    record = _bound_eval_record(epochs, np.ones(10), np.ones((10, count)), gradient)
+    renderer = visualizer(_render_data(record, epochs))
+    figure = (
+        renderer.get_plt("Gradient")
+        if absolute is None
+        else renderer.get_plt("Gradient", absolute)
+    )
+    assert sum(len(axis.images) for axis in figure.axes) == count
+    assert [axis.get_title() for axis in figure.axes if axis.get_title()] == [
+        f"c{i}" for i in range(count)
+    ]
+    plt.close(figure)
+
+
+@pytest.mark.parametrize(
+    "visualizer", [*MAGNITUDE_VISUALIZERS, SaliencySpectrogramMapViz]
+)
+def test_saliency_visualizers_use_available_label_keys(epochs, visualizer):
+    """Saliency plots should not assume class keys start at zero."""
+    _label_epochs(epochs, "left", "right", first=1)
+    epochs.set_channels(
+        ch_names, np.random.default_rng(42).random((len(ch_names), 3)).tolist()
     )
 
-    saliency_viz = visualizer.value(_render_data(eval_record, epochs))
-    if visualizer in get_abs_visualizer():
+    gradient = _two_levels(epochs, 100)
+
+    saliency_viz = visualizer(_class_data(epochs, gradient))
+    if visualizer in MAGNITUDE_VISUALIZERS:
         fig = saliency_viz.get_plt("Gradient", False)
     else:
         fig = saliency_viz.get_plt("Gradient")
@@ -268,32 +212,15 @@ def test_saliency_visualizers_use_available_label_keys(visualizer):
     plt.close(saliency_viz.fig)
 
 
-def test_saliency_spectrogram_places_low_frequencies_at_the_bottom():
+def test_saliency_spectrogram_places_low_frequencies_at_the_bottom(
+    epochs,
+):
     """Frequency plots must follow the conventional low-to-high y-axis."""
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+    _label_epochs(epochs, "left", "right")
 
-    label = np.array([0, 1, 0, 1])
-    output = np.ones((4, 2))
-    gradient = {
-        0: np.ones((2, len(ch_names), 100)),
-        1: np.ones((2, len(ch_names), 100)) * 2,
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        label,
-        output,
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _two_levels(epochs, 100)
 
-    visualizer = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs)
-    )
+    visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient")
     plot_axes = [axis for axis in fig.axes if axis.get_title()]
 
@@ -306,29 +233,16 @@ def test_saliency_spectrogram_places_low_frequencies_at_the_bottom():
     plt.close(fig)
 
 
-def test_saliency_map_uses_real_epoch_time_bounds_and_compact_ticks():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_map_uses_real_epoch_time_bounds_and_compact_ticks(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     epochs.sfreq = 128.0
     epochs.tmin = -0.5
     sample_count = 193
-    gradient = {
-        0: np.ones((2, len(ch_names), sample_count)),
-        1: np.ones((2, len(ch_names), sample_count)) * 2,
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _two_levels(epochs, sample_count)
 
-    visualizer = VisualizerType.SaliencyMap.value(_render_data(eval_record, epochs))
+    visualizer = SaliencyMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient", False)
     plot_axes = [axis for axis in fig.axes if axis.images]
 
@@ -343,31 +257,16 @@ def test_saliency_map_uses_real_epoch_time_bounds_and_compact_ticks():
     plt.close(fig)
 
 
-def test_saliency_spectrogram_uses_stft_bin_support_without_boundary_padding():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_spectrogram_uses_stft_bin_support_without_boundary_padding(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     epochs.sfreq = 128.0
     epochs.tmin = -0.5
     sample_count = 193
-    gradient = {
-        0: np.ones((2, len(ch_names), sample_count)),
-        1: np.ones((2, len(ch_names), sample_count)) * 2,
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _two_levels(epochs, sample_count)
 
-    visualizer = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs)
-    )
+    visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient")
     plot_axes = [axis for axis in fig.axes if axis.get_title()]
 
@@ -386,42 +285,21 @@ def test_saliency_spectrogram_uses_stft_bin_support_without_boundary_padding():
     plt.close(fig)
 
 
-def test_saliency_spectrogram_positions_bins_at_scipy_stft_time_centers():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left"}
-    epochs.event_id = {"left": 0}
+def test_saliency_spectrogram_positions_bins_at_scipy_stft_time_centers(
+    epochs,
+):
+    _label_epochs(epochs, "left")
     epochs.sfreq = 128.0
     epochs.tmin = -0.5
     sample_count = 193
     raw_saliency = np.zeros((2, len(ch_names), sample_count))
     raw_saliency[:, :, 64] = 1.0
     gradient = {0: raw_saliency}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 0]),
-        np.ones((2, 1)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
-    segment_samples = 128
-    overlap_samples = 64
-    _, stft_centers, _ = signal.stft(
-        raw_saliency,
-        fs=epochs.sfreq,
-        axis=-1,
-        nperseg=segment_samples,
-        noverlap=overlap_samples,
-        boundary=None,
-        padded=False,
-    )
-    expected_centers = epochs.tmin + stft_centers
+    # Only windows starting at samples 0 and 64 fit. The unpadded
+    # window beginning at 128 would overrun the 193-sample input.
+    expected_centers = epochs.tmin + np.array([64, 128]) / epochs.sfreq
 
-    visualizer = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs)
-    )
+    visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient")
     image = fig.axes[0].images[0]
     rendered = np.asarray(image.get_array())
@@ -437,27 +315,15 @@ def test_saliency_spectrogram_positions_bins_at_scipy_stft_time_centers():
     plt.close(fig)
 
 
-def test_saliency_spectrogram_handles_epoch_shorter_than_one_second():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left"}
-    epochs.event_id = {"left": 0}
+def test_saliency_spectrogram_handles_epoch_shorter_than_one_second(
+    epochs,
+):
+    _label_epochs(epochs, "left")
     epochs.sfreq = 128.0
     sample_count = 32
     gradient = {0: np.ones((2, len(ch_names), sample_count))}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 0]),
-        np.ones((2, 1)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
 
-    visualizer = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs)
-    )
+    visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient")
 
     assert fig is not None
@@ -471,27 +337,12 @@ def test_saliency_spectrogram_handles_epoch_shorter_than_one_second():
     plt.close(fig)
 
 
-def test_topomap_preserves_constant_saliency_and_marks_sparse_interpolation():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left"}
-    epochs.event_id = {"left": 0}
-    sparse_channels = ["C3", "C4", "Cz", "Pz"]
-    montage = mne.channels.make_standard_montage("standard_1020")
-    montage_positions = montage.get_positions()["ch_pos"]
-    positions = [montage_positions[name] for name in sparse_channels]
-    epochs.ch_names = sparse_channels
-    epochs.channel_position = positions
+def test_topomap_preserves_constant_saliency_and_marks_sparse_interpolation(
+    epochs,
+):
+    _label_epochs(epochs, "left")
+    sparse_channels = _sparse_channels(epochs)
     gradient = {0: np.zeros((2, len(sparse_channels), 64))}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 0]),
-        np.ones((2, 1)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
     captured_data: list[np.ndarray] = []
 
     def capture_topomap(*, data, **kwargs):
@@ -500,7 +351,7 @@ def test_topomap_preserves_constant_saliency_and_marks_sparse_interpolation():
         image = axes.imshow(np.zeros((2, 2)))
         return image, None
 
-    visualizer = VisualizerType.SaliencyTopoMap.value(_render_data(eval_record, epochs))
+    visualizer = SaliencyTopoMapViz(_class_data(epochs, gradient))
     with patch("mne.viz.plot_topomap", side_effect=capture_topomap):
         fig = visualizer.get_plt("Gradient", False)
 
@@ -511,52 +362,30 @@ def test_topomap_preserves_constant_saliency_and_marks_sparse_interpolation():
     plt.close(fig)
 
 
-def test_topomap_rejects_channel_position_count_mismatch():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left"}
-    epochs.event_id = {"left": 0}
+def test_topomap_rejects_channel_position_count_mismatch(
+    epochs,
+):
+    _label_epochs(epochs, "left")
     epochs.ch_names = ["C3", "C4", "Cz", "Pz"]
     epochs.channel_position = np.zeros((4, 3)).tolist()
     gradient = {0: np.zeros((2, 4, 64))}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 0]),
-        np.ones((2, 1)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
     data = replace(
-        _render_data(eval_record, epochs),
+        _class_data(epochs, gradient),
         channel_positions=tuple((0.0, 0.0, 0.0) for _ in range(3)),
     )
-    visualizer = VisualizerType.SaliencyTopoMap.value(data)
+    visualizer = SaliencyTopoMapViz(data)
 
     with pytest.raises(ValueError, match=r"channel names.*montage positions"):
         visualizer.get_plt("Gradient", False)
 
 
-def test_saliency_map_uses_sequential_scale_for_nonnegative_methods():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left"}
-    epochs.event_id = {"left": 0}
+def test_saliency_map_uses_sequential_scale_for_nonnegative_methods(
+    epochs,
+):
+    _label_epochs(epochs, "left")
     gradient = {0: np.full((2, len(ch_names), 64), 2.0)}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 0]),
-        np.ones((2, 1)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
 
-    visualizer = VisualizerType.SaliencyMap.value(
-        _render_data(eval_record, epochs, "SmoothGrad_Squared")
-    )
+    visualizer = SaliencyMapViz(_class_data(epochs, gradient, "SmoothGrad_Squared"))
     fig = visualizer.get_plt("SmoothGrad_Squared", False)
     image = fig.axes[0].images[0]
 
@@ -565,26 +394,16 @@ def test_saliency_map_uses_sequential_scale_for_nonnegative_methods():
     plt.close(fig)
 
 
-def test_saliency_map_centers_signed_scale_on_zero():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left"}
-    epochs.event_id = {"left": 0}
+def test_saliency_map_centers_signed_scale_on_zero(
+    epochs,
+):
+    _label_epochs(epochs, "left")
     signed = np.empty((2, len(ch_names), 64))
     signed[:, 0, :] = -2.0
     signed[:, 1, :] = 1.0
     gradient = {0: signed}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 0]),
-        np.ones((2, 1)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
 
-    visualizer = VisualizerType.SaliencyMap.value(_render_data(eval_record, epochs))
+    visualizer = SaliencyMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient", False)
     image = fig.axes[0].images[0]
 
@@ -593,25 +412,15 @@ def test_saliency_map_centers_signed_scale_on_zero():
     plt.close(fig)
 
 
-def test_saliency_map_shares_signed_scale_across_classes():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_map_shares_signed_scale_across_classes(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     left = np.full((2, len(ch_names), 64), -1.0)
     right = np.full((2, len(ch_names), 64), 4.0)
     gradient = {0: left, 1: right}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
 
-    visualizer = VisualizerType.SaliencyMap.value(_render_data(eval_record, epochs))
+    visualizer = SaliencyMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient", False)
     images = [axis.images[0] for axis in fig.axes if axis.images]
 
@@ -625,28 +434,14 @@ def test_saliency_map_shares_signed_scale_across_classes():
     ("method", "absolute"),
     [("SmoothGrad_Squared", False), ("Gradient", True)],
 )
-def test_saliency_map_shares_nonnegative_scale_across_classes(method, absolute):
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_map_shares_nonnegative_scale_across_classes(epochs, method, absolute):
+    _label_epochs(epochs, "left", "right")
     gradient = {
         0: np.full((2, len(ch_names), 64), 2.0),
         1: np.full((2, len(ch_names), 64), 7.0),
     }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
 
-    visualizer = VisualizerType.SaliencyMap.value(
-        _render_data(eval_record, epochs, method)
-    )
+    visualizer = SaliencyMapViz(_class_data(epochs, gradient, method))
     fig = visualizer.get_plt(method, absolute)
     images = [axis.images[0] for axis in fig.axes if axis.images]
 
@@ -680,19 +475,14 @@ def test_saliency_map_shares_nonnegative_scale_across_classes(method, absolute):
     ],
 )
 def test_topomap_shares_scale_across_classes(
+    epochs,
     method,
     absolute,
     class_values,
     expected_limits,
 ):
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
-    channels = ["C3", "C4", "Cz", "Pz"]
-    montage = mne.channels.make_standard_montage("standard_1020")
-    montage_positions = montage.get_positions()["ch_pos"]
-    epochs.ch_names = channels
-    epochs.channel_position = [montage_positions[name] for name in channels]
+    _label_epochs(epochs, "left", "right")
+    channels = _sparse_channels(epochs)
     gradient = {
         class_index: np.broadcast_to(
             np.asarray(values)[None, :, None],
@@ -700,16 +490,6 @@ def test_topomap_shares_scale_across_classes(
         ).copy()
         for class_index, values in enumerate(class_values)
     }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
     captured_limits: list[tuple[float, float]] = []
 
     def capture_topomap(*, data, **kwargs):
@@ -723,9 +503,7 @@ def test_topomap_shares_scale_across_classes(
         )
         return image, None
 
-    visualizer = VisualizerType.SaliencyTopoMap.value(
-        _render_data(eval_record, epochs, method)
-    )
+    visualizer = SaliencyTopoMapViz(_class_data(epochs, gradient, method))
     with patch("mne.viz.plot_topomap", side_effect=capture_topomap):
         fig = visualizer.get_plt(method, absolute)
 
@@ -735,38 +513,12 @@ def test_topomap_shares_scale_across_classes(
     plt.close(fig)
 
 
-def test_saliency_spectrogram_shares_robust_scale_across_classes():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_spectrogram_shares_robust_scale_across_classes(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     epochs.sfreq = 128.0
-    sample_count = 193
-    time = np.arange(sample_count) / epochs.sfreq
-    base_signal = np.sin(2 * np.pi * 10 * time)
-    gradient = {
-        0: np.broadcast_to(
-            base_signal[None, None, :],
-            (2, len(ch_names), sample_count),
-        )
-        .copy()
-        .astype(np.float32),
-        1: np.broadcast_to(
-            (5 * base_signal)[None, None, :],
-            (2, len(ch_names), sample_count),
-        )
-        .copy()
-        .astype(np.float32),
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _sine_gradients(epochs, 193, gain=5, dtype=np.float32)
 
     observed_stft_dtypes = []
     original_stft = signal.stft
@@ -775,9 +527,7 @@ def test_saliency_spectrogram_shares_robust_scale_across_classes():
         observed_stft_dtypes.append(np.asarray(values).dtype)
         return original_stft(values, *args, **kwargs)
 
-    visualizer = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs)
-    )
+    visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient))
     with patch(
         "XBrainLab.backend.visualization.saliency_spectrogram_map.signal.stft",
         side_effect=recording_stft,
@@ -800,54 +550,32 @@ def test_saliency_spectrogram_shares_robust_scale_across_classes():
     assert visualizer.spectrogram_display_scale["data_max"] >= shared_limits[1]
     assert len(visualizer.spectrogram_diagnostics) == 2
     for diagnostic in visualizer.spectrogram_diagnostics:
-        assert diagnostic["finite_count"] > 0
+        finite_count = diagnostic["finite_count"]
+        assert isinstance(finite_count, int) and finite_count > 0
         assert diagnostic["nan_count"] == 0
         assert diagnostic["inf_count"] == 0
-        assert len(diagnostic["frequency_bins"]) > 0
+        bins = diagnostic["frequency_bins"]
+        assert isinstance(bins, list) and len(bins) > 0
         assert all(
-            "p1" in frequency_bin and "p99" in frequency_bin
-            for frequency_bin in diagnostic["frequency_bins"]
+            "p1" in frequency_bin and "p99" in frequency_bin for frequency_bin in bins
         )
     plt.close(fig)
 
 
-def test_map_and_spectrogram_share_attribution_palette_and_colorbar_style():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_map_and_spectrogram_share_attribution_palette_and_colorbar_style(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     epochs.sfreq = 128.0
-    sample_count = 193
-    time = np.arange(sample_count) / epochs.sfreq
-    base_signal = np.sin(2 * np.pi * 10 * time)
-    gradient = {
-        0: np.broadcast_to(
-            base_signal[None, None, :],
-            (2, len(ch_names), sample_count),
-        ).copy(),
-        1: np.broadcast_to(
-            (2 * base_signal)[None, None, :],
-            (2, len(ch_names), sample_count),
-        ).copy(),
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _sine_gradients(epochs, 193)
+    data = _class_data(epochs, gradient)
 
-    map_figure = VisualizerType.SaliencyMap.value(
-        _render_data(eval_record, epochs)
-    ).get_plt(
+    map_figure = SaliencyMapViz(data).get_plt(
         "Gradient",
         False,
     )
-    spectrogram_figure = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs),
+    spectrogram_figure = SaliencySpectrogramMapViz(
+        data,
     ).get_plt("Gradient")
     map_image = next(axis.images[0] for axis in map_figure.axes if axis.images)
     spectrogram_image = next(
@@ -876,38 +604,15 @@ def test_map_and_spectrogram_share_attribution_palette_and_colorbar_style():
     plt.close(spectrogram_figure)
 
 
-def test_saliency_spectrogram_robust_scale_is_not_owned_by_one_outlier():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_spectrogram_robust_scale_is_not_owned_by_one_outlier(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     epochs.sfreq = 128.0
-    sample_count = 256
-    time = np.arange(sample_count) / epochs.sfreq
-    base_signal = np.sin(2 * np.pi * 10 * time)
-    left = np.broadcast_to(
-        base_signal[None, None, :],
-        (8, len(ch_names), sample_count),
-    ).copy()
-    right = np.broadcast_to(
-        (2 * base_signal)[None, None, :],
-        (8, len(ch_names), sample_count),
-    ).copy()
-    left[0, 0, 0] = 1e9
-    gradient = {0: left, 1: right}
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1] * 8),
-        np.ones((16, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _sine_gradients(epochs, 256, trials=8)
+    gradient[0][0, 0, 0] = 1e9
 
-    visualizer = VisualizerType.SaliencySpectrogramMap.value(
-        _render_data(eval_record, epochs)
-    )
+    visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient, trials=8))
     fig = visualizer.get_plt("Gradient")
     images = [axis.images[0] for axis in fig.axes if axis.images]
     display_max = images[0].get_clim()[1]
@@ -917,8 +622,9 @@ def test_saliency_spectrogram_robust_scale_is_not_owned_by_one_outlier():
     assert display_max < data_max
     assert all(image.norm is images[0].norm for image in images)
     assert images[0].norm.clip is False
-    assert visualizer.spectrogram_display_scale["over_range_count"] > 0
-    assert visualizer.spectrogram_display_scale["over_range_ratio"] > 0
+    for key in ("over_range_count", "over_range_ratio"):
+        measure = visualizer.spectrogram_display_scale[key]
+        assert isinstance(measure, (int, float)) and measure > 0
     assert visualizer.spectrogram_display_scale["data_max"] == pytest.approx(data_max)
     assert "shared p99 scale" in fig.axes[-1].get_ylabel()
     plt.close(fig)
@@ -926,35 +632,14 @@ def test_saliency_spectrogram_robust_scale_is_not_owned_by_one_outlier():
 
 @pytest.mark.parametrize(
     "visualizer_type",
-    [VisualizerType.SaliencyMap, VisualizerType.SaliencyTopoMap],
+    [SaliencyMapViz, SaliencyTopoMapViz],
 )
-def test_saliency_class_panels_share_one_colorbar(visualizer_type):
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
-    channels = ["C3", "C4", "Cz", "Pz"]
-    montage = mne.channels.make_standard_montage("standard_1020")
-    montage_positions = montage.get_positions()["ch_pos"]
-    epochs.ch_names = channels
-    epochs.channel_position = [montage_positions[name] for name in channels]
-    gradient = {
-        0: np.ones((2, len(channels), 64)),
-        1: np.ones((2, len(channels), 64)) * 2,
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+def test_saliency_class_panels_share_one_colorbar(epochs, visualizer_type):
+    _label_epochs(epochs, "left", "right")
+    _sparse_channels(epochs)
+    gradient = _two_levels(epochs, 64)
 
-    fig = visualizer_type.value(_render_data(eval_record, epochs)).get_plt(
-        "Gradient", False
-    )
+    fig = visualizer_type(_class_data(epochs, gradient)).get_plt("Gradient", False)
     titled_axes = [axis for axis in fig.axes if axis.get_title()]
 
     assert len(titled_axes) == 2
@@ -963,27 +648,14 @@ def test_saliency_class_panels_share_one_colorbar(visualizer_type):
     plt.close(fig)
 
 
-def test_saliency_map_detail_keeps_shared_scale_and_reserves_colorbar_column():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
+def test_saliency_map_detail_keeps_shared_scale_and_reserves_colorbar_column(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
     epochs.ch_names = [f"EEG {index:02d}" for index in range(32)]
-    gradient = {
-        0: np.ones((2, 32, 64)),
-        1: np.ones((2, 32, 64)) * 3,
-    }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
+    gradient = _two_levels(epochs, 64, high=3)
 
-    fig = VisualizerType.SaliencyMap.value(_render_data(eval_record, epochs)).get_plt(
+    fig = SaliencyMapViz(_class_data(epochs, gradient)).get_plt(
         "Gradient",
         False,
         selected_label_key=1,
@@ -1000,8 +672,9 @@ def test_saliency_map_detail_keeps_shared_scale_and_reserves_colorbar_column():
     plt.close(fig)
 
 
-def test_saliency_map_overview_declares_minimum_scrollable_tile_height():
-    epochs = Epochs(get_preprocessed_data_list(2))
+def test_saliency_map_overview_declares_minimum_scrollable_tile_height(
+    epochs,
+):
     epochs.label_map = {index: f"class {index}" for index in range(8)}
     epochs.event_id = {f"class {index}": index for index in range(8)}
     gradient = {index: np.ones((1, len(ch_names), 32)) for index in range(8)}
@@ -1010,29 +683,19 @@ def test_saliency_map_overview_declares_minimum_scrollable_tile_height():
         np.arange(8),
         np.ones((8, 8)),
         gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
     )
 
-    fig = VisualizerType.SaliencyMap.value(_render_data(eval_record, epochs)).get_plt(
-        "Gradient", False
-    )
+    fig = SaliencyMapViz(_render_data(eval_record, epochs)).get_plt("Gradient", False)
 
     assert fig._xbrainlab_min_canvas_height >= 720
     plt.close(fig)
 
 
-def test_topomap_colorbar_tight_bounds_leave_readable_right_margin():
-    epochs = Epochs(get_preprocessed_data_list(2))
-    epochs.label_map = {0: "left", 1: "right"}
-    epochs.event_id = {"left": 0, "right": 1}
-    channels = ["C3", "C4", "Cz", "Pz"]
-    montage = mne.channels.make_standard_montage("standard_1020")
-    montage_positions = montage.get_positions()["ch_pos"]
-    epochs.ch_names = channels
-    epochs.channel_position = [montage_positions[name] for name in channels]
+def test_topomap_colorbar_tight_bounds_leave_readable_right_margin(
+    epochs,
+):
+    _label_epochs(epochs, "left", "right")
+    channels = _sparse_channels(epochs)
     class_values = (
         np.array([-8.0, -4.0, 2.0, 6.0]) * 1e-4,
         np.array([-6.0, -2.0, 4.0, 8.0]) * 1e-4,
@@ -1044,20 +707,8 @@ def test_topomap_colorbar_tight_bounds_leave_readable_right_margin():
         ).copy()
         for class_index, values in enumerate(class_values)
     }
-    eval_record = _bound_eval_record(
-        epochs,
-        np.array([0, 1, 0, 1]),
-        np.ones((4, 2)),
-        gradient,
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-        gradient.copy(),
-    )
 
-    fig = VisualizerType.SaliencyTopoMap.value(
-        _render_data(eval_record, epochs)
-    ).get_plt(
+    fig = SaliencyTopoMapViz(_class_data(epochs, gradient)).get_plt(
         "Gradient",
         False,
     )

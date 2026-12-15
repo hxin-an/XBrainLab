@@ -4,14 +4,13 @@ Provides a choice between Z-Score (standardization) and Min-Max scaling.
 """
 
 from PyQt6.QtWidgets import (
-    QDialogButtonBox,
     QRadioButton,
     QVBoxLayout,
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 from XBrainLab.ui.dialogs.preprocess.common import (
+    add_preprocess_buttons,
     configure_preprocess_dialog_layout,
     create_preprocess_section,
 )
@@ -33,10 +32,6 @@ class NormalizeDialog(BaseDialog):
 
     def __init__(self, parent):
         self.params: str | None = None
-        self.section_container = None
-        self.section_title = None
-        self.zscore_radio = None
-        self.minmax_radio = None
         super().__init__(parent, title="Normalize", width=380, height=220)
         self.fit_to_content(minimum_width=380)
 
@@ -57,30 +52,12 @@ class NormalizeDialog(BaseDialog):
         method_layout.addWidget(self.minmax_radio)
         layout.addWidget(self.section_container)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-        )
-        normalize_dialog_button_box(buttons)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        add_preprocess_buttons(self, layout)
 
     def accept(self):
         """Store the selected normalization method and accept the dialog."""
-        if not self.zscore_radio:
-            return
-        method = "z score" if self.zscore_radio.isChecked() else "minmax"
-        self.params = method
+        self.params = "z score" if self.zscore_radio.isChecked() else "minmax"
         super().accept()
-
-    def get_params(self):
-        """Return the selected normalization method.
-
-        Returns:
-            String ``'z score'`` or ``'minmax'``, or None if not set.
-
-        """
-        return self.params
 
     def get_result(self):
         """Return the selected normalization method.
@@ -89,4 +66,4 @@ class NormalizeDialog(BaseDialog):
             String ``'z score'`` or ``'minmax'``, or None if not set.
 
         """
-        return self.get_params()
+        return self.params

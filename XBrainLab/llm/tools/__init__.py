@@ -1,18 +1,12 @@
-"""Approved Assistant tools, lazily built from the single product registry.
-
-Package import stays lightweight; tool definitions are imported on first use.
-"""
+"""Approved Assistant tool definitions in prompt publication order."""
 
 from __future__ import annotations
+
+from typing import Any
 
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 
 from .base import BaseTool
-from .definitions.ui_control_def import (
-    ApplicationCommandTool,
-    BaseSwitchPanelTool,
-    WorkflowHandoffTool,
-)
 
 _TARGET_GUI_HANDOFF_DESCRIPTIONS = {
     "import_eeg_data": "Open Import EEG Data for the user to review and apply.",
@@ -27,8 +21,6 @@ _TARGET_GUI_HANDOFF_DESCRIPTIONS = {
     ),
 }
 
-_CONFIRMED_GUI_HANDOFF_TOOLS = frozenset({"compute_saliency"})
-
 _TARGET_LIFECYCLE_DESCRIPTIONS = {
     "reset_preprocessing": (
         "Reset preprocessing and downstream derived state after confirmation."
@@ -39,72 +31,97 @@ _TARGET_LIFECYCLE_DESCRIPTIONS = {
 }
 
 
-class _ConfirmedWorkflowHandoffTool(WorkflowHandoffTool):
-    """Reuse the standard GUI handoff while requiring the existing card."""
-
-    @property
-    def requires_confirmation(self) -> bool:
-        return True
-
-
-def _target_gui_handoff_tools() -> list[BaseTool]:
-    """Build the approved parameter-free product GUI handoff surface."""
-    return [
-        (
-            _ConfirmedWorkflowHandoffTool(tool_name, description)
-            if tool_name in _CONFIRMED_GUI_HANDOFF_TOOLS
-            else WorkflowHandoffTool(tool_name, description)
-        )
-        for tool_name, description in _TARGET_GUI_HANDOFF_DESCRIPTIONS.items()
-    ]
-
-
-def _target_lifecycle_tools() -> list[BaseTool]:
-    return [
-        ApplicationCommandTool(tool_name, description)
-        for tool_name, description in _TARGET_LIFECYCLE_DESCRIPTIONS.items()
-    ]
-
-
-def get_all_tools() -> list[BaseTool]:
-    """Lazily instantiate and validate the approved product tool definitions."""
-    from .definitions.preprocess_def import (
-        BaseBandPassFilterTool,
-        BaseNormalizeTool,
-        BaseNotchFilterTool,
-        BaseRereferenceTool,
-        BaseResampleTool,
-    )
-    from .definitions.training_def import (
-        BaseStartTrainingTool,
-        BaseStopTrainingTool,
+def _preprocess_tool(
+    name: str, description: str, properties: dict[str, Any]
+) -> BaseTool:
+    return BaseTool(
+        name,
+        description,
+        {"type": "object", "properties": properties, "required": list(properties)},
     )
 
+
+def tool_catalog() -> dict[str, BaseTool]:
+    """Build the approved tool set with independent schemas."""
     tools = [
-        *_target_gui_handoff_tools(),
-        BaseBandPassFilterTool(),
-        BaseNotchFilterTool(),
-        BaseResampleTool(),
-        BaseRereferenceTool(),
-        BaseNormalizeTool(),
-        BaseStartTrainingTool(),
-        BaseStopTrainingTool(),
-        *_target_lifecycle_tools(),
-        BaseSwitchPanelTool(),
+        *(
+            BaseTool(
+                name, description, requires_confirmation=name == "compute_saliency"
+            )
+            for name, description in _TARGET_GUI_HANDOFF_DESCRIPTIONS.items()
+        ),
+        _preprocess_tool(
+            "apply_bandpass_filter",
+            "Apply only a single bandpass filter to the data.",
+            {"low_freq": {"type": "number"}, "high_freq": {"type": "number"}},
+        ),
+        _preprocess_tool(
+            "apply_notch_filter",
+            "Apply notch filter to remove power line noise.",
+            {"freq": {"type": "number"}},
+        ),
+        _preprocess_tool(
+            "resample_data",
+            "Resample data to a new sampling rate.",
+            {"rate": {"type": "integer"}},
+        ),
+        _preprocess_tool(
+            "set_reference",
+            "Set EEG reference (e.g., average or specific channels).",
+            {"method": {"type": "string"}},
+        ),
+        _preprocess_tool(
+            "normalize_data",
+            "Normalize data using Z-Score or Min-Max scaling.",
+            {"method": {"type": "string", "enum": ["z-score", "min-max"]}},
+        ),
+        BaseTool(
+            "start_training", "Start the training process.", requires_confirmation=True
+        ),
+        BaseTool(
+            "stop_training", "Stop the active training run without starting a new run."
+        ),
+        *(
+            BaseTool(name, description)
+            for name, description in _TARGET_LIFECYCLE_DESCRIPTIONS.items()
+        ),
+        BaseTool(
+            "switch_panel",
+            "Switch the main window view to a specific panel (e.g., to show results or "
+            "training status).",
+            {
+                "type": "object",
+                "properties": {
+                    "panel_name": {
+                        "type": "string",
+                        "enum": [
+                            "dataset",
+                            "preprocess",
+                            "training",
+                            "visualization",
+                            "evaluation",
+                        ],
+                        "description": "The name of the panel to switch to.",
+                    },
+                    "view_mode": {
+                        "type": "string",
+                        "enum": [
+                            "saliency_map",
+                            "spectrogram",
+                            "topographic_map",
+                            "3d_plot",
+                        ],
+                        "description": (
+                            "Optional sub-view to display. "
+                            "For 'visualization': ['saliency_map', 'spectrogram', "
+                            "'topographic_map', '3d_plot']."
+                        ),
+                    },
+                },
+                "required": ["panel_name"],
+                "additionalProperties": False,
+            },
+        ),
     ]
     AGENT_ACTION_CONTRACTS.validate_registered_tool_names([tool.name for tool in tools])
-    return tools
-
-
-# Lazy module-level attribute — real tools are only imported on first access.
-_AVAILABLE_TOOLS: list[BaseTool] | None = None
-
-
-def __getattr__(name: str):
-    """Module-level __getattr__ for lazy AVAILABLE_TOOLS."""
-    if name == "AVAILABLE_TOOLS":
-        global _AVAILABLE_TOOLS
-        if _AVAILABLE_TOOLS is None:
-            _AVAILABLE_TOOLS = get_all_tools()
-        return _AVAILABLE_TOOLS
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return {tool.name: tool for tool in tools}

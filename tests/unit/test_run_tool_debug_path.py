@@ -19,7 +19,7 @@ def test_repo_relative_walkthrough_path_survives_later_working_directory_change(
     monkeypatch.chdir(launch_directory)
 
     resolved = app_entrypoint._resolve_tool_debug_script(
-        "scripts/dev/agent_tool_walkthrough/response-presentation.json"
+        "scripts/validation/agent_tool_walkthrough/response-presentation.json"
     )
 
     assert Path(resolved).is_absolute()

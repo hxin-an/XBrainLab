@@ -1,9 +1,7 @@
-from unittest.mock import MagicMock, patch
-
+import numpy as np
+import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QAbstractButton,
     QAbstractSpinBox,
     QCheckBox,
     QDialogButtonBox,
@@ -13,8 +11,13 @@ from PyQt6.QtWidgets import (
     QRadioButton,
 )
 
-from XBrainLab.backend.application.epoch_context import build_epoching_context
-from XBrainLab.backend.load_data import Raw
+from tests.unit.backend.recording_fixtures import _generate_mne
+from tests.unit.ui.button_pixels import button_contains_color
+from XBrainLab.backend.application.epoch_context import (
+    EPOCH_HINT_KEY,
+    build_epoching_context,
+)
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.ui.dialogs.dataset import ChannelSelectionDialog
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
 from XBrainLab.ui.dialogs.preprocess import (
@@ -27,46 +30,19 @@ from XBrainLab.ui.dialogs.preprocess import (
 from XBrainLab.ui.styles.theme import Theme
 
 
-def _button_contains_color(button: QAbstractButton, color: str) -> bool:
-    image = button.grab().toImage()
-    expected = QColor(color)
-    matching = 0
-    sampled = 0
-    for x in range(4, max(image.width() - 4, 4)):
-        for y in range(4, max(image.height() - 4, 4)):
-            sampled += 1
-            pixel = image.pixelColor(x, y)
-            if (
-                abs(pixel.red() - expected.red()) <= 3
-                and abs(pixel.green() - expected.green()) <= 3
-                and abs(pixel.blue() - expected.blue()) <= 3
-            ):
-                matching += 1
-    return sampled > 0 and matching / sampled >= 0.2
-
-
 def test_channel_selection_dialog(qtbot):
     """Test ChannelSelectionDialog initialization and selection."""
     channels = ["C3", "C4", "Cz"]
 
-    # Mock Preprocessor
-    with patch("XBrainLab.backend.preprocessor.ChannelSelection"):
-        dialog = ChannelSelectionDialog(None, channels)
-        qtbot.addWidget(dialog)
-
-        # Check list items
-        assert dialog.list_widget.count() == 3
-        items = [dialog.list_widget.item(i).text() for i in range(3)]
-        assert items == ["C3", "C4", "Cz"]
-
-        # Test Accept
-        # Select all first
-        for i in range(3):
-            dialog.list_widget.item(i).setCheckState(Qt.CheckState.Checked)
-
-        dialog.accept()
-        # Should populate selected_channels
-        assert dialog.selected_channels == ["C3", "C4", "Cz"]
+    dialog = ChannelSelectionDialog(None, channels)
+    qtbot.addWidget(dialog)
+    assert dialog.list_widget.count() == len(channels)
+    for row, channel in enumerate(channels):
+        item = dialog.list_widget.item(row)
+        assert item is not None and item.text() == channel
+        item.setCheckState(Qt.CheckState.Checked)
+    dialog.accept()
+    assert dialog.selected_channels == channels
 
 
 def test_smart_parser_dialog(qtbot):
@@ -75,97 +51,84 @@ def test_smart_parser_dialog(qtbot):
     dialog = SmartParserDialog(filepaths, None)
     qtbot.addWidget(dialog)
 
-    # Set regex pattern manually to ensure test stability
     dialog.radio_regex.setChecked(True)
     dialog.regex_preset_combo.setCurrentIndex(0)
-    # Pattern: sub-(\d+)_ses-(\d+)
     dialog.regex_input.setText(r"sub-(\d+)_ses-(\d+)")
     dialog.regex_sub_idx.setValue(1)
     dialog.regex_sess_idx.setValue(2)
 
-    # Trigger preview (usually connected to textChanged)
     dialog.update_preview()
 
     assert dialog.table.rowCount() == 2
 
-    # Row 0
-    item_sub = dialog.table.item(0, 1)  # Subject
-    item_ses = dialog.table.item(0, 2)  # Session
-    assert item_sub.text() == "01"
-    assert item_ses.text() == "01"
+    for row, subject in enumerate(("01", "02")):
+        item_sub = dialog.table.item(row, 1)
+        item_ses = dialog.table.item(row, 2)
+        assert item_sub is not None and item_sub.text() == subject
+        assert item_ses is not None and item_ses.text() == "01"
 
 
-def test_epoching_dialog_init(qtbot):
-    """
-    Test EpochingDialog initialization and basic flow.
-    """
-    # Mock Raw object with spec to pass validation
-    mock_data = MagicMock(spec=Raw)
-    mock_data.get_raw_event_list.return_value = (MagicMock(), {"Event1": 1})
-    mock_data.get_event_list.return_value = (MagicMock(), {"Event1": 1})
-    mock_data.get_runtime_detail.return_value = {
-        "source": "Labels inside EEG files",
-        "placement_method": "internal_events",
-        "class_map": {"Event1": "Event1", "Event2": "Event2"},
-    }
-    mock_data.is_raw.return_value = True
-
-    # Patch validate_list_type to bypass strict type checking if spec
-    # doesn't work perfectly
-    with patch("XBrainLab.backend.preprocessor.base.validate_list_type"):
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context(
-                [mock_data],
-                epoch_handoff={
-                    "ready": True,
-                    "supervised_ready": True,
-                    "label_source": "internal_events",
-                    "placement_modes": ["internal_events"],
-                    "default_epoch_events": ["Event1", "Event2"],
-                    "selected_event_names": ["Event1", "Event2"],
-                },
-            ),
-        )
-        qtbot.addWidget(dialog)
-
-        # Check if event table is populated
-        assert dialog.event_list.rowCount() > 0
-        assert dialog.event_list.horizontalHeaderItem(0).text() == "Use"
-        assert dialog.event_list.item(0, 1).text() == "Event1"
-
-        # Verify new UI elements exist (added for epoch duration validation)
-        assert isinstance(dialog.duration_label, QLabel)
-        assert isinstance(dialog.warning_label, QLabel)
-        assert callable(dialog.update_duration_info)
-
-        # Select event
-        dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Checked)
-
-        # Accept
-        dialog.accept()
-
-        # Verify get_params
-        params = dialog.get_params()
-        # (baseline, selected_events, tmin, tmax)
-        # Default baseline check is False ? Let's Assume default config or
-        # check UI state
-        # But we just verified get_params returns what accepts sets.
-
-        assert params is not None
-        assert params[1] == ["Event1"]
-        assert isinstance(params[2], float)  # tmin
-        assert isinstance(params[3], float)  # tmax
+@pytest.fixture
+def recording():
+    raw = Raw("events.fif", _generate_mne(128, ["Cz"], ["eeg"], length=3))
+    raw.set_event(np.array([[128, 0, 1]]), {"Event1": 1})
+    return raw
 
 
-def test_epoching_dialog_baseline_and_primary_button_are_product_styled(qtbot):
-    mock_data = MagicMock(spec=Raw)
-    mock_data.get_event_list.return_value = (MagicMock(), {"Event1": 1})
-    mock_data.is_raw.return_value = True
-
+def test_epoching_dialog_init(qtbot, recording):
+    recording.set_runtime_detail(
+        EPOCH_HINT_KEY,
+        {
+            "source": "Labels inside EEG files",
+            "placement_method": "internal_events",
+            "class_map": {"Event1": "Event1", "Event2": "Event2"},
+        },
+    )
     dialog = EpochingDialog(
         None,
-        epoch_context=build_epoching_context([mock_data]),
+        epoch_context=build_epoching_context(
+            [recording],
+            epoch_handoff={
+                "ready": True,
+                "supervised_ready": True,
+                "label_source": "internal_events",
+                "placement_modes": ["internal_events"],
+                "default_epoch_events": ["Event1", "Event2"],
+                "selected_event_names": ["Event1", "Event2"],
+            },
+        ),
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.event_list.rowCount() > 0
+    header = dialog.event_list.horizontalHeaderItem(0)
+    event = dialog.event_list.item(0, 1)
+    use = dialog.event_list.item(0, 0)
+    assert header is not None and header.text() == "Use"
+    assert event is not None and event.text() == "Event1"
+    assert use is not None
+
+    assert isinstance(dialog.duration_label, QLabel)
+    assert isinstance(dialog.warning_label, QLabel)
+    assert callable(dialog.update_duration_info)
+
+    use.setCheckState(Qt.CheckState.Checked)
+
+    dialog.accept()
+
+    params = dialog.get_result()
+    assert params is not None
+    assert params[1] == ["Event1"]
+    assert isinstance(params[2], float)  # tmin
+    assert isinstance(params[3], float)  # tmax
+
+
+def test_epoching_dialog_baseline_and_primary_button_are_product_styled(
+    qtbot, recording
+):
+    dialog = EpochingDialog(
+        None,
+        epoch_context=build_epoching_context([recording]),
     )
     qtbot.addWidget(dialog)
 
@@ -186,57 +149,36 @@ def test_epoching_dialog_baseline_and_primary_button_are_product_styled(qtbot):
     assert dialog.findChild(QFrame, "EpochFooterRule") is None
 
 
-def test_resample_dialog_init(qtbot):
-    """Test ResampleDialog."""
+def test_resample_dialog_accepts_typed_frequency(qtbot):
     dialog = ResampleDialog(None)
     qtbot.addWidget(dialog)
-
-    # Set value
-    # Set value
-    dialog.sfreq_spin.setValue(250)
-    dialog.accept()
-
-    assert dialog.get_params() == 250
-
-
-def test_resample_dialog_hides_empty_native_stepper_strip(qtbot):
-    dialog = ResampleDialog(None)
-    qtbot.addWidget(dialog)
-
     assert dialog.sfreq_spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
     assert not dialog.sfreq_spin.isReadOnly()
+    dialog.sfreq_spin.setValue(250)
+    dialog.accept()
+    assert dialog.get_result() == 250
 
 
-def test_filtering_dialog_init(qtbot):
-    """Test FilteringDialog."""
+def test_filtering_dialog_accepts_typed_cutoffs_and_custom_notch(qtbot):
     dialog = FilteringDialog(None)
     qtbot.addWidget(dialog)
-
-    # Set values
+    for spin in (dialog.l_freq_spin, dialog.h_freq_spin, dialog.notch_spin):
+        assert spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+        assert not spin.isReadOnly()
     dialog.l_freq_spin.setValue(1.0)
     dialog.h_freq_spin.setValue(40.0)
-    # Check notch
     dialog.notch_check.setChecked(True)
     dialog.notch_mode_combo.setCurrentText("Custom")
     dialog.notch_spin.setValue(60.0)
-
     dialog.accept()
-    # (l_freq, h_freq, notch_freqs)
-    params = dialog.get_params()
-    assert params == (1.0, 40.0, 60.0)
+    assert dialog.get_result() == (1.0, 40.0, 60.0)
 
 
-def test_filtering_dialog_hides_empty_native_stepper_strips(qtbot):
-    dialog = FilteringDialog(None)
+@pytest.fixture
+def filter_dialog(qtbot):
+    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
     qtbot.addWidget(dialog)
-
-    for spinbox in (
-        dialog.l_freq_spin,
-        dialog.h_freq_spin,
-        dialog.notch_spin,
-    ):
-        assert spinbox.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
-        assert not spinbox.isReadOnly()
+    return dialog
 
 
 def test_filtering_dialog_uses_section_toggles_and_inline_validation(qtbot):
@@ -258,50 +200,48 @@ def test_filtering_dialog_uses_section_toggles_and_inline_validation(qtbot):
     assert not dialog.validation_label.isVisibleTo(dialog)
 
 
-def test_filtering_switches_show_checked_state_and_preserve_validation(qtbot):
-    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitUntil(lambda: dialog.bandpass_check.isVisible())
+def test_filtering_switches_show_checked_state_and_preserve_validation(
+    qtbot, filter_dialog
+):
+    filter_dialog.show()
+    qtbot.waitUntil(lambda: filter_dialog.bandpass_check.isVisible())
 
-    bandpass = dialog.bandpass_check
-    notch = dialog.notch_check
+    bandpass = filter_dialog.bandpass_check
+    notch = filter_dialog.notch_check
     assert bandpass.isChecked()
     assert not notch.isChecked()
     assert abs(bandpass.width() - notch.width()) <= 1
     assert bandpass.height() == notch.height()
     assert bandpass.height() <= 30
-    assert _button_contains_color(bandpass, Theme.BLUE_PRIMARY)
-    assert not _button_contains_color(notch, Theme.BLUE_PRIMARY)
+    assert button_contains_color(bandpass, Theme.BLUE_PRIMARY)
+    assert not button_contains_color(notch, Theme.BLUE_PRIMARY)
 
     bandpass.click()
-    qtbot.waitUntil(lambda: not dialog.ok_button.isEnabled())
+    qtbot.waitUntil(lambda: not filter_dialog.ok_button.isEnabled())
     assert not bandpass.isChecked()
-    assert not dialog.l_freq_spin.isEnabled()
-    assert not dialog.h_freq_spin.isEnabled()
-    assert not _button_contains_color(bandpass, Theme.BLUE_PRIMARY)
-    assert dialog.validation_label.text() == "Enable at least one filter."
+    assert not filter_dialog.l_freq_spin.isEnabled()
+    assert not filter_dialog.h_freq_spin.isEnabled()
+    assert not button_contains_color(bandpass, Theme.BLUE_PRIMARY)
+    assert filter_dialog.validation_label.text() == "Enable at least one filter."
 
     notch.click()
-    qtbot.waitUntil(lambda: dialog.ok_button.isEnabled())
+    qtbot.waitUntil(lambda: filter_dialog.ok_button.isEnabled())
     assert notch.isChecked()
-    assert dialog.notch_mode_combo.isEnabled()
-    assert _button_contains_color(notch, Theme.BLUE_PRIMARY)
+    assert filter_dialog.notch_mode_combo.isEnabled()
+    assert button_contains_color(notch, Theme.BLUE_PRIMARY)
 
 
-def test_filtering_dialog_preserves_values_when_sections_are_disabled(qtbot):
-    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
-    qtbot.addWidget(dialog)
-    dialog.l_freq_spin.setValue(2.5)
-    dialog.h_freq_spin.setValue(45.0)
-    dialog.bandpass_check.setChecked(False)
+def test_filtering_dialog_preserves_values_when_sections_are_disabled(filter_dialog):
+    filter_dialog.l_freq_spin.setValue(2.5)
+    filter_dialog.h_freq_spin.setValue(45.0)
+    filter_dialog.bandpass_check.setChecked(False)
 
-    assert not dialog.l_freq_spin.isEnabled()
-    assert not dialog.h_freq_spin.isEnabled()
+    assert not filter_dialog.l_freq_spin.isEnabled()
+    assert not filter_dialog.h_freq_spin.isEnabled()
 
-    dialog.bandpass_check.setChecked(True)
-    assert dialog.l_freq_spin.value() == 2.5
-    assert dialog.h_freq_spin.value() == 45.0
+    filter_dialog.bandpass_check.setChecked(True)
+    assert filter_dialog.l_freq_spin.value() == 2.5
+    assert filter_dialog.h_freq_spin.value() == 45.0
 
 
 def test_filtering_dialog_validates_and_preserves_notch_mode(qtbot):
@@ -322,19 +262,22 @@ def test_filtering_dialog_validates_and_preserves_notch_mode(qtbot):
     assert dialog.notch_spin.value() == 50.0
 
 
-def test_rereference_dialog_default(qtbot):
-    """Test RereferenceDialog default state (Average)."""
+@pytest.mark.parametrize("custom", [True, False])
+def test_rereference_dialog_returns_selected_mode(qtbot, custom):
     dialog = RereferenceDialog(None, ["C3", "C4", "Cz"])
     qtbot.addWidget(dialog)
 
     assert dialog.average_radio.isChecked()
-    assert [dialog.chan_list.item(index).text() for index in range(3)] == [
-        "C3",
-        "C4",
-        "Cz",
-    ]
+    for row, name in enumerate(("C3", "C4", "Cz")):
+        item = dialog.chan_list.item(row)
+        assert item is not None and item.text() == name
+    if custom:
+        dialog.selected_channels_radio.setChecked(True)
+        first = dialog.chan_list.item(0)
+        assert first is not None
+        first.setSelected(True)
     dialog.accept()
-    assert dialog.get_params() == "average"
+    assert dialog.get_result() == (["C3"] if custom else "average")
 
 
 def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
@@ -350,26 +293,17 @@ def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
     dialog.selected_channels_radio.setChecked(True)
     assert dialog.chan_list.isEnabled()
     assert not dialog.ok_button.isEnabled()
-    dialog.chan_list.item(0).setSelected(True)
+    first = dialog.chan_list.item(0)
+    assert first is not None
+    first.setSelected(True)
     assert dialog.ok_button.isEnabled()
 
     buttons = dialog.findChild(QDialogButtonBox)
     assert buttons is not None
-    assert all(not button.autoDefault() for button in buttons.buttons())
-    assert all(not button.isDefault() for button in buttons.buttons())
-
-
-def test_rereference_dialog_custom(qtbot):
-    """Test RereferenceDialog custom selection."""
-    dialog = RereferenceDialog(None, ["C3", "C4", "Cz"])
-    qtbot.addWidget(dialog)
-
-    dialog.selected_channels_radio.setChecked(True)
-    item = dialog.chan_list.item(0)
-    item.setSelected(True)
-
-    dialog.accept()
-    assert dialog.get_params() == ["C3"]
+    for button in buttons.buttons():
+        assert isinstance(button, QPushButton)
+        assert not button.autoDefault()
+        assert not button.isDefault()
 
 
 def test_normalize_dialog_init(qtbot):
@@ -377,11 +311,10 @@ def test_normalize_dialog_init(qtbot):
     dialog = NormalizeDialog(None)
     qtbot.addWidget(dialog)
 
-    # Select Z-Score
     dialog.zscore_radio.setChecked(True)
     dialog.accept()
 
-    assert dialog.get_params() == "z score"
+    assert dialog.get_result() == "z score"
     assert dialog.section_title.text() == "Normalization method"
     assert dialog.zscore_radio.isEnabled()
     assert dialog.minmax_radio.isEnabled()
@@ -399,20 +332,20 @@ def test_preprocess_setting_dialogs_fit_their_visible_content(qtbot):
 
     for dialog in dialogs:
         qtbot.addWidget(dialog)
-        dialog.layout().activate()
+        layout = dialog.layout()
+        assert layout is not None
+        layout.activate()
         assert dialog.height() <= dialog.sizeHint().height() + 2
 
 
-def test_filtering_validation_resize_keeps_dialog_center_stable(qtbot):
-    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
-    qtbot.addWidget(dialog)
-    dialog.show()
+def test_filtering_validation_resize_keeps_dialog_center_stable(qtbot, filter_dialog):
+    filter_dialog.show()
     qtbot.wait(0)
-    original_center = dialog.geometry().center()
+    original_center = filter_dialog.geometry().center()
 
-    dialog.h_freq_spin.setValue(0.0)
+    filter_dialog.h_freq_spin.setValue(0.0)
     qtbot.wait(0)
 
-    updated_center = dialog.geometry().center()
+    updated_center = filter_dialog.geometry().center()
     assert abs(updated_center.x() - original_center.x()) <= 1
     assert abs(updated_center.y() - original_center.y()) <= 1

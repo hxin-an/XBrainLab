@@ -20,6 +20,29 @@ from .styles import (
 )
 
 
+def fit_wrapped_label(label: QLabel, width: int | None = None) -> int:
+    """Reserve wrapped text height using polished Qt metrics at the target width."""
+    label.ensurePolished()
+    if width is None:
+        width = max(label.contentsRect().width(), 1)
+    required = (
+        label.fontMetrics()
+        .boundingRect(
+            QRect(0, 0, width, 10_000),
+            int(
+                Qt.AlignmentFlag.AlignLeft
+                | Qt.AlignmentFlag.AlignTop
+                | Qt.TextFlag.TextWordWrap
+            ),
+            label.text(),
+        )
+        .height()
+    )
+    required = max(required, label.fontMetrics().height())
+    label.setMinimumHeight(required)
+    return required
+
+
 class AssistantSuggestionCard(QPushButton):
     """Native button presenting one prompt suggestion with supporting context."""
 
@@ -96,27 +119,10 @@ class AssistantSuggestionCard(QPushButton):
             40,
         )
 
-        def wrapped_height(label: QLabel) -> int:
-            label.ensurePolished()
-            required = (
-                label.fontMetrics()
-                .boundingRect(
-                    QRect(0, 0, copy_width, 10_000),
-                    int(
-                        Qt.AlignmentFlag.AlignLeft
-                        | Qt.AlignmentFlag.AlignTop
-                        | Qt.TextFlag.TextWordWrap
-                    ),
-                    label.text(),
-                )
-                .height()
-            )
-            required = max(required, label.fontMetrics().height())
-            label.setMinimumHeight(required)
-            return required
-
         copy_height = (
-            wrapped_height(self.title_label) + wrapped_height(self.subtitle_label) + 2
+            fit_wrapped_label(self.title_label, copy_width)
+            + fit_wrapped_label(self.subtitle_label, copy_width)
+            + 2
         )
         target_height = max(
             52,

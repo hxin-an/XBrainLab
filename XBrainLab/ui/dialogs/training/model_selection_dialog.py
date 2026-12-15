@@ -1,9 +1,8 @@
 """Searchable model selection with catalog defaults and pretrained weights."""
 
 import os
-from typing import Any
 
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
+from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -24,14 +23,14 @@ from PyQt6.QtWidgets import (
 
 from XBrainLab.backend import model_base
 from XBrainLab.backend.model_base.model_catalog import (
+    DEFAULT_MODEL_ID,
     BraindecodeProviderStatus,
     ModelSpec,
     braindecode_provider_status,
-    default_model_id,
     discover_model_specs,
     get_model_spec,
 )
-from XBrainLab.backend.training import ModelHolder
+from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.ui.application_capabilities import (
     TrainingQueryPort,
     get_training_model_signal_context,
@@ -51,7 +50,6 @@ class ModelSelectionDialog(BaseDialog):
     Uses reviewed catalog defaults and supports loading pretrained weights.
 
     Attributes:
-        controller: Application controller for data access.
         pretrained_weight_path: Path to pretrained weight file, or None.
         model_holder: Configured ModelHolder after acceptance.
         search_input: Search field for narrowing the model catalog.
@@ -66,27 +64,12 @@ class ModelSelectionDialog(BaseDialog):
         provider_status: BraindecodeProviderStatus | None = None,
         query_port: TrainingQueryPort | None = None,
     ):
-        self._context = parent
-        self._query_port = query_port
-
         self.pretrained_weight_path: str | None = None
         self.model_holder: ModelHolder | None = None
-
-        # UI Elements
-        self.search_input: QLineEdit | None = None
-        self.model_results: QListWidget | None = None
-        self.provider_banner: QLabel | None = None
-        self.provider_check_hint: QLabel | None = None
-        self.no_match_label: QLabel | None = None
-        self.confirm_btn: QPushButton | None = None
-        self.weight_label: QLabel | None = None
-        self.weight_btn: QPushButton | None = None
-        self.content_scroll: QScrollArea | None = None
         self._provider_worker: PythonThreadWorker | None = None
-        self._provider_status = provider_status
-        self._signal_context = self._read_signal_context()
-        self._selected_model_id: str | None = None
-        self._applying_catalog = False
+        self._signal_context = get_training_model_signal_context(
+            parent, runtime=query_port
+        )
         self._selection_changed_while_pending = False
         self._provider_check_pending = provider_status is None
 
@@ -96,7 +79,6 @@ class ModelSelectionDialog(BaseDialog):
             model_base,
             signal_context=self._signal_context,
         )
-        self._spec_by_id = {spec.model_id: spec for spec in self.model_specs}
         self.initial_model_id = self._canonical_model_id(initial_model_name)
 
         super().__init__(parent, title="Model Selection")
@@ -107,25 +89,24 @@ class ModelSelectionDialog(BaseDialog):
         self._provider_hint_timer.timeout.connect(self._show_provider_check_hint)
         self.finished.connect(self._clear_provider_check_hint)
 
-        self._apply_catalog(self.model_specs, preserve_id=self.initial_model_id)
         if provider_status is None:
+            self._apply_catalog(self.model_specs, preserve_id=self.initial_model_id)
             QTimer.singleShot(0, self._start_provider_preflight)
         else:
             self._apply_provider_status(provider_status)
-        self.fit_to_content(
-            minimum_width=640,
-            maximum_height=620,
-        )
+        self._resize_dialog_to_content()
         QTimer.singleShot(0, self._focus_search_input)
 
     def _canonical_model_id(self, model_name: str | None) -> str | None:
-        if not isinstance(model_name, str):
-            default_id = default_model_id()
-            return default_id if default_id in self._spec_by_id else None
-        requested_name = model_name.strip().casefold()
+        requested_name = (
+            model_name.strip().casefold() if isinstance(model_name, str) else ""
+        )
         if requested_name.startswith(("braindecode.", "legacy.braindecode.")):
             return requested_name
+        default = None
         for spec in self.model_specs:
+            if spec.model_id == DEFAULT_MODEL_ID:
+                default = spec.model_id
             factory_name = getattr(spec.factory, "__name__", "").casefold()
             if requested_name in {
                 spec.model_id.casefold(),
@@ -133,8 +114,7 @@ class ModelSelectionDialog(BaseDialog):
                 factory_name,
             }:
                 return spec.model_id
-        default_id = default_model_id()
-        return default_id if default_id in self._spec_by_id else None
+        return default
 
     def init_ui(self):
         """Initialize the searchable model catalog."""
@@ -180,6 +160,24 @@ class ModelSelectionDialog(BaseDialog):
         setup_title.setObjectName("SectionTitle")
         setup_layout.addWidget(setup_title, 0, 0)
 
+        self._add_provider_labels(setup_layout)
+        self._add_model_search(setup_layout)
+        self._add_pretrained_weight(setup_layout)
+        content_layout.addWidget(setup_frame)
+
+        layout.addWidget(content_scroll, stretch=0)
+
+        # Buttons
+        action_layout = QHBoxLayout()
+        action_layout.addStretch(1)
+        confirm_btn = QPushButton("Confirm")
+        self.confirm_btn = confirm_btn
+        confirm_btn.setObjectName("PrimaryConfirmButton")
+        confirm_btn.clicked.connect(self.accept)
+        action_layout.addWidget(confirm_btn)
+        layout.addLayout(action_layout)
+
+    def _add_provider_labels(self, setup_layout: QGridLayout) -> None:
         # A delayed hint shares the existing heading row: showing or clearing
         # it must not move the search field, model list, or action buttons.
         hint = QLabel("Checking models…")
@@ -201,6 +199,7 @@ class ModelSelectionDialog(BaseDialog):
         provider_banner.hide()
         setup_layout.addWidget(provider_banner, 1, 0, 1, 3)
 
+    def _add_model_search(self, setup_layout: QGridLayout) -> None:
         setup_layout.addWidget(QLabel("Search models"), 2, 0)
         search_input = QLineEdit()
         self.search_input = search_input
@@ -233,6 +232,7 @@ class ModelSelectionDialog(BaseDialog):
         no_match_label.setVisible(False)
         setup_layout.addWidget(no_match_label, 4, 0, 1, 3)
 
+    def _add_pretrained_weight(self, setup_layout: QGridLayout) -> None:
         setup_layout.addWidget(QLabel("Pretrained weight"), 5, 0)
         weight_label = QLabel("None")
         self.weight_label = weight_label
@@ -246,19 +246,6 @@ class ModelSelectionDialog(BaseDialog):
         weight_btn.clicked.connect(self.load_pretrained_weight)
         setup_layout.addWidget(weight_btn, 5, 2)
         setup_layout.setColumnStretch(1, 1)
-        content_layout.addWidget(setup_frame)
-
-        layout.addWidget(content_scroll, stretch=0)
-
-        # Buttons
-        action_layout = QHBoxLayout()
-        action_layout.addStretch(1)
-        confirm_btn = QPushButton("Confirm")
-        self.confirm_btn = confirm_btn
-        confirm_btn.setObjectName("PrimaryConfirmButton")
-        confirm_btn.clicked.connect(self.accept)
-        action_layout.addWidget(confirm_btn)
-        layout.addLayout(action_layout)
 
     @staticmethod
     def _dialog_style() -> str:
@@ -407,17 +394,12 @@ class ModelSelectionDialog(BaseDialog):
         self._provider_hint_timer.start()
 
     def _show_provider_check_hint(self) -> None:
-        if (
-            self._provider_check_pending
-            and self.isVisible()
-            and self.provider_check_hint is not None
-        ):
+        if self._provider_check_pending and self.isVisible():
             self.provider_check_hint.show()
 
     def _clear_provider_check_hint(self) -> None:
         self._provider_hint_timer.stop()
-        if self.provider_check_hint is not None:
-            self.provider_check_hint.hide()
+        self.provider_check_hint.hide()
 
     def _provider_preflight_failed(self, _error: object) -> None:
         self._apply_provider_status(
@@ -433,12 +415,11 @@ class ModelSelectionDialog(BaseDialog):
         if not isinstance(status, BraindecodeProviderStatus) or not status.checked:
             self._provider_preflight_failed(status)
             return
-        self._provider_status = status
-        preserve_id = (
-            self._selected_model_id
-            if self._selection_changed_while_pending
-            else self.initial_model_id
-        )
+        preserve_id = self.initial_model_id
+        if self._selection_changed_while_pending:
+            item = self.model_results.currentItem()
+            if item is not None:
+                preserve_id = item.data(Qt.ItemDataRole.UserRole)
         specs = list(
             discover_model_specs(
                 model_base,
@@ -468,29 +449,22 @@ class ModelSelectionDialog(BaseDialog):
             preserve_id=preserve_id,
             fallback_to_first=preserve_id is None,
         )
-        if self.provider_banner is not None:
-            recovery = status.checked and not status.available
-            self.provider_banner.setProperty("recovery", recovery)
-            if status.available:
-                self.provider_banner.clear()
-                self.provider_banner.setVisible(False)
-            else:
-                self.provider_banner.setText(
-                    "Braindecode 1.6.1 is unavailable. Showing reviewed local "
-                    "recovery models; no model identity was changed automatically."
-                )
-                self.provider_banner.setVisible(True)
-            style = self.provider_banner.style()
-            if style is not None:
-                style.unpolish(self.provider_banner)
-                style.polish(self.provider_banner)
-            if recovery:
-                self._resize_dialog_to_content()
-
-    def _read_signal_context(self) -> dict[str, Any] | None:
-        return get_training_model_signal_context(
-            self._context, runtime=self._query_port
-        )
+        banner = self.provider_banner
+        banner.setProperty("recovery", not status.available)
+        if status.available:
+            banner.clear()
+        else:
+            banner.setText(
+                "Braindecode 1.6.1 is unavailable. Showing reviewed local "
+                "recovery models; no model identity was changed automatically."
+            )
+        banner.setVisible(not status.available)
+        style = banner.style()
+        if style is not None:
+            style.unpolish(banner)
+            style.polish(banner)
+        if not status.available:
+            self._resize_dialog_to_content()
 
     def _apply_catalog(
         self,
@@ -501,88 +475,72 @@ class ModelSelectionDialog(BaseDialog):
     ) -> None:
         self.model_specs = specs
         self._spec_by_id = {spec.model_id: spec for spec in specs}
-        if self.model_results is None:
-            return
-        self.model_results.blockSignals(True)
-        self.model_results.clear()
-        selected_item: QListWidgetItem | None = None
-        first_available: QListWidgetItem | None = None
-        for spec in specs:
-            detail = f"{spec.family} · {spec.task} · {spec.model_id}"
-            if not spec.available:
-                detail = f"Unavailable — {spec.unavailable_reason}"
-            item = QListWidgetItem(f"{spec.display_name}\n{detail}")
-            item.setData(Qt.ItemDataRole.UserRole, spec.model_id)
-            item.setData(
-                Qt.ItemDataRole.UserRole + 1,
-                " ".join(
-                    (
-                        spec.display_name,
-                        spec.model_id,
-                        *spec.aliases,
-                        spec.family,
-                        spec.task,
-                    )
-                ).casefold(),
+        selected = first_available = None
+        # Only user changes while preflight runs may replace the requested ID.
+        with QSignalBlocker(self.model_results):
+            self.model_results.clear()
+            for spec in specs:
+                item = self._catalog_item(spec)
+                self.model_results.addItem(item)
+                if spec.available:
+                    if first_available is None:
+                        first_available = item
+                    if spec.model_id == preserve_id:
+                        selected = item
+            self.model_results.setCurrentItem(
+                selected or (first_available if fallback_to_first else None)
             )
-            item.setToolTip(spec.unavailable_reason or detail)
-            if not spec.available:
-                item.setFlags(
-                    item.flags()
-                    & ~Qt.ItemFlag.ItemIsEnabled
-                    & ~Qt.ItemFlag.ItemIsSelectable
+        self.filter_models(self.search_input.text())
+
+    @staticmethod
+    def _catalog_item(spec: ModelSpec) -> QListWidgetItem:
+        detail = f"{spec.family} · {spec.task} · {spec.model_id}"
+        if not spec.available:
+            detail = f"Unavailable — {spec.unavailable_reason}"
+        item = QListWidgetItem(f"{spec.display_name}\n{detail}")
+        item.setData(Qt.ItemDataRole.UserRole, spec.model_id)
+        item.setData(
+            Qt.ItemDataRole.UserRole + 1,
+            " ".join(
+                (
+                    spec.display_name,
+                    spec.model_id,
+                    *spec.aliases,
+                    spec.family,
+                    spec.task,
                 )
-            elif first_available is None:
-                first_available = item
-            if spec.model_id == preserve_id and spec.available:
-                selected_item = item
-            self.model_results.addItem(item)
-        self.model_results.blockSignals(False)
-        chosen = selected_item or (first_available if fallback_to_first else None)
-        if chosen is not None:
-            self._applying_catalog = True
-            try:
-                self.model_results.setCurrentItem(chosen)
-                self._select_spec(self._spec_for_item(chosen))
-            finally:
-                self._applying_catalog = False
-        else:
-            self.model_results.setCurrentItem(None)
-            self._selected_model_id = None
-            if self.confirm_btn is not None:
-                self.confirm_btn.setEnabled(False)
-        self.filter_models(self.search_input.text() if self.search_input else "")
+            ).casefold(),
+        )
+        item.setToolTip(spec.unavailable_reason or detail)
+        if not spec.available:
+            item.setFlags(
+                item.flags()
+                & ~Qt.ItemFlag.ItemIsEnabled
+                & ~Qt.ItemFlag.ItemIsSelectable
+            )
+        return item
 
     def filter_models(self, text: str) -> None:
-        if self.model_results is None:
-            return
-        query = " ".join(str(text).casefold().split())
+        tokens = str(text).casefold().split()
         visible_count = 0
-        current_visible = False
         for index in range(self.model_results.count()):
             item = self.model_results.item(index)
             if item is None:
                 continue
             search_text = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
-            visible = not query or all(token in search_text for token in query.split())
+            visible = all(token in search_text for token in tokens)
             item.setHidden(not visible)
-            if visible:
-                visible_count += 1
-                if item.data(Qt.ItemDataRole.UserRole) == self._selected_model_id:
-                    current_visible = True
-        if self.no_match_label is not None:
-            self.no_match_label.setVisible(visible_count == 0)
-        if self.confirm_btn is not None:
-            selected = self._selected_spec()
-            self.confirm_btn.setEnabled(
-                bool(selected is not None and selected.available and current_visible)
-            )
+            visible_count += int(visible)
+        self.no_match_label.setVisible(visible_count == 0)
+        self.confirm_btn.setEnabled(self._actionable_spec() is not None)
 
     def eventFilter(  # noqa: N802
         self,
         watched: QObject | None,
-        event: QEvent,
+        event: QEvent | None,
     ) -> bool:
+        if event is None:
+            return False
         if (
             watched is self.search_input
             and isinstance(event, QKeyEvent)
@@ -593,7 +551,7 @@ class ModelSelectionDialog(BaseDialog):
                 self._move_result_selection(1 if key == Qt.Key.Key_Down else -1)
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if self._current_result_is_actionable():
+                if self.confirm_btn.isEnabled() and self._actionable_spec() is not None:
                     self.accept()
                 else:
                     self._move_result_selection(1)
@@ -601,72 +559,47 @@ class ModelSelectionDialog(BaseDialog):
         return super().eventFilter(watched, event)
 
     def _move_result_selection(self, direction: int) -> None:
-        if self.model_results is None:
-            return
-        candidates: list[int] = []
-        for index in range(self.model_results.count()):
-            item = self.model_results.item(index)
-            if item is None:
-                continue
-            if not item.isHidden() and bool(item.flags() & Qt.ItemFlag.ItemIsEnabled):
-                candidates.append(index)
-        if not candidates:
-            return
-        current = self.model_results.currentRow()
-        if current not in candidates:
-            target = candidates[0 if direction > 0 else -1]
+        results = self.model_results
+        current = results.currentItem()
+        # Start at the relevant end if a filter made the old selection unavailable.
+        if (
+            current is None
+            or current.isHidden()
+            or not current.flags() & Qt.ItemFlag.ItemIsEnabled
+        ):
+            row = 0 if direction > 0 else results.count() - 1
         else:
-            offset = candidates.index(current) + direction
-            target = candidates[max(0, min(offset, len(candidates) - 1))]
-        self.model_results.setCurrentRow(target)
+            row = results.currentRow() + direction
+        end = results.count() if direction > 0 else -1
+        for index in range(row, end, direction):
+            item = results.item(index)
+            if (
+                item is not None
+                and not item.isHidden()
+                and item.flags() & Qt.ItemFlag.ItemIsEnabled
+            ):
+                results.setCurrentRow(index)
+                return
 
-    def _on_result_changed(
-        self,
-        current: QListWidgetItem | None,
-        _previous: QListWidgetItem | None,
-    ) -> None:
-        if self._provider_check_pending and not self._applying_catalog:
+    def _on_result_changed(self) -> None:
+        if self._provider_check_pending:
             self._selection_changed_while_pending = True
-        self._select_spec(self._spec_for_item(current))
+        self.confirm_btn.setEnabled(self._actionable_spec() is not None)
 
     def _focus_search_input(self) -> None:
-        if self.search_input is not None:
-            self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
 
-    def _spec_for_item(self, item: QListWidgetItem | None) -> ModelSpec | None:
-        if item is None:
-            return None
-        return self._spec_by_id.get(str(item.data(Qt.ItemDataRole.UserRole)))
-
-    def _selected_spec(self) -> ModelSpec | None:
-        if self._selected_model_id is None:
-            return None
-        return self._spec_by_id.get(self._selected_model_id)
-
-    def _current_result_is_actionable(self) -> bool:
-        if self.model_results is None:
-            return False
+    def _actionable_spec(self) -> ModelSpec | None:
         item = self.model_results.currentItem()
-        spec = self._spec_for_item(item)
-        return bool(
-            item is not None
-            and not item.isHidden()
-            and item.flags() & Qt.ItemFlag.ItemIsEnabled
-            and item.flags() & Qt.ItemFlag.ItemIsSelectable
-            and spec is not None
-            and spec.available
-            and spec.model_id == self._selected_model_id
-            and self.confirm_btn is not None
-            and self.confirm_btn.isEnabled()
-        )
-
-    def _select_spec(self, spec: ModelSpec | None) -> None:
-        if spec is None or not spec.available:
-            if self.confirm_btn is not None:
-                self.confirm_btn.setEnabled(False)
-            return
-        self._selected_model_id = spec.model_id
-        self.filter_models(self.search_input.text() if self.search_input else "")
+        if (
+            item is None
+            or item.isHidden()
+            or not item.flags() & Qt.ItemFlag.ItemIsEnabled
+            or not item.flags() & Qt.ItemFlag.ItemIsSelectable
+        ):
+            return None
+        spec = self._spec_by_id.get(item.data(Qt.ItemDataRole.UserRole))
+        return spec if spec is not None and spec.available else None
 
     def _resize_dialog_to_content(self) -> None:
         """Resize normal content high enough so the scroll area is not a gutter."""
@@ -677,9 +610,6 @@ class ModelSelectionDialog(BaseDialog):
 
     def load_pretrained_weight(self):
         """Open a file dialog to load or clear pretrained model weights."""
-        if not self.weight_label or not self.weight_btn:
-            return
-
         if self.pretrained_weight_path:
             self.pretrained_weight_path = None
             self.weight_label.setText("None")
@@ -698,29 +628,17 @@ class ModelSelectionDialog(BaseDialog):
 
     def accept(self):
         """Build the ModelHolder from current selections and accept."""
-        if not self._current_result_is_actionable():
-            return
-
-        spec = self._selected_spec()
-        if spec is None or not spec.available:
-            if self.confirm_btn is not None:
-                self.confirm_btn.setEnabled(False)
+        spec = self._actionable_spec()
+        if spec is None or not self.confirm_btn.isEnabled():
             return
         model_params_map = {
-            parameter.key: parameter.default
-            for parameter in spec.parameters
-            if parameter.default is not None
+            key: value
+            for key, value in spec.default_parameters().items()
+            if value is not None
         }
-
         try:
-            self.model_holder = ModelHolder(
-                spec.factory,
-                model_params_map,
-                self.pretrained_weight_path,
-                model_id=spec.model_id,
-                display_name=spec.display_name,
-                provider=spec.provider,
-                source_revision=spec.source_revision,
+            self.model_holder = ModelHolder.from_spec(
+                spec, model_params_map, self.pretrained_weight_path
             )
             super().accept()
 

@@ -5,11 +5,9 @@ import pytest
 from XBrainLab.backend.training.input_contract import (
     REQUIRED_TRAINING_FIELDS,
     TrainingInputContractError,
-    has_training_option_arguments,
     normalize_non_negative_finite_float,
     normalize_strict_boolean,
     normalize_training_input,
-    training_option_value_is_valid,
 )
 
 
@@ -37,12 +35,8 @@ def test_missing_training_fields_are_reported_together():
 
 @pytest.mark.parametrize("value", (0, -0.1, math.inf, -math.inf, math.nan, True))
 def test_learning_rate_must_be_positive_and_finite(value: object):
-    assert not training_option_value_is_valid("learning_rate", value)
-
-
-def test_training_option_presence_does_not_require_completeness():
-    assert has_training_option_arguments({"epoch": 10})
-    assert not has_training_option_arguments({"model_name": "EEGNet"})
+    with pytest.raises(TrainingInputContractError):
+        normalize_training_input({"epoch": 1, "batch_size": 1, "learning_rate": value})
 
 
 def test_non_negative_finite_float_accepts_exact_zero():

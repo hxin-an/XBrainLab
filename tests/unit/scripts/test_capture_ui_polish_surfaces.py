@@ -1,68 +1,78 @@
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from datetime import datetime, timedelta
+from typing import Any, TypeVar, cast
 
 import pytest
 from PIL import Image, ImageDraw
 from PyQt6.QtCore import QPoint
 from PyQt6.QtGui import QColor, QPixmap
-from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QTableWidget
+from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QTableWidget, QWidget
 
-from scripts.dev.app_polish_capture_contract import (
+from scripts.validation import capture_artifacts, capture_ui_polish_surfaces
+from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
-    _validate_training_history_visual_pair,
-    build_app_polish_evidence,
+    MANIFEST_NAME,
+    POLISH_MANIFEST,
     validate_app_polish_evidence,
 )
-from scripts.dev.capture_ui_polish_surfaces import (
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
+    qt_reference_image,
+)
+from scripts.validation.capture_ui_polish_surfaces import (
     BIDS_EPOCH_SCREENSHOT,
-    DEFAULT_OUTPUT_DIR,
     INTERNAL_EPOCH_SCREENSHOT,
     _apply_capture_application_theme,
     _assert_capture_geometry,
     _assert_surface_pixels,
-    _assert_training_history_reference_pixels,
-    _assistant_active_turn_narrow,
-    _assistant_failed_standard,
-    _assistant_loading_standard,
-    _assistant_recovery_standard,
-    _assistant_setup_required_narrow,
+    _assistant_panel,
     _capture,
     _capture_factories,
     _control_is_fully_visible_in_capture,
-    _crop_logical_reference,
     _data_splitting_dialog,
     _data_splitting_preview_semantics,
     _epoching_bids_interval_duration_dialog,
     _epoching_internal_events_dialog,
     _evaluation_controls_panel,
     _model_selection_dialog,
-    _pixmap_image,
-    _publish_capture,
+    _pixel_bounds,
     _settle_capture_widget,
     _surface_contract,
     _training_history_few_rows,
     _training_history_many_rows,
+    _training_history_matches,
     _training_history_semantics,
-    _write_readme,
 )
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
-)
-from scripts.dev.human_like_walkthrough.evidence import (
+from scripts.validation.human_like_walkthrough.evidence import (
     assistant_composer_placeholder_evidence,
 )
-from scripts.dev.human_like_walkthrough.readiness import (
+from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_matches_reference,
+    frame_readiness_payload,
 )
-from scripts.dev.training_evidence_fixture import (
+from scripts.validation.training_evidence_fixture import (
     data_split_capture_dialog,
     data_split_capture_provider,
 )
 from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
+from XBrainLab.llm.agent.assistant_activity import (
+    AssistantTurnActivity,
+    AssistantTurnActivityPhase,
+)
+from XBrainLab.ui.chat.presentation import present_assistant_activity
 from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
 from XBrainLab.ui.styles.stylesheets import Stylesheets
+
+_Widget = TypeVar("_Widget", bound=QWidget)
+
+
+def _show(qtbot, widget: _Widget, *, height: int | None = None) -> _Widget:
+    qtbot.addWidget(widget)
+    if height is not None:
+        widget.resize(widget.width(), height)
+    widget.show()
+    return widget
 
 
 @pytest.fixture
@@ -88,6 +98,8 @@ def test_split_capture_examples_match_visible_configuration(
 ):
     from XBrainLab.backend.application.dataset_split_preview import (
         DatasetSplitPreviewRequest,
+    )
+    from XBrainLab.backend.splitting.specification import (
         DatasetSplitRule,
         DatasetSplitSpecification,
     )
@@ -114,7 +126,7 @@ def test_pixmap_image_preserves_rgb_pixels_and_dimensions(qapp):
     pixmap = QPixmap(7, 5)
     pixmap.fill(QColor(12, 34, 56))
 
-    image = _pixmap_image(pixmap)
+    image = qt_reference_image(pixmap)
 
     assert image.mode == "RGB"
     assert image.size == (7, 5)
@@ -122,8 +134,8 @@ def test_pixmap_image_preserves_rgb_pixels_and_dimensions(qapp):
 
 
 def test_pixmap_image_rejects_null_reference(qapp):
-    with pytest.raises(RuntimeError, match="settled live widget reference"):
-        _pixmap_image(QPixmap())
+    with pytest.raises(RuntimeError, match="live Qt capture reference"):
+        qt_reference_image(QPixmap())
 
 
 @pytest.mark.parametrize(
@@ -139,12 +151,13 @@ def test_filter_capture_inventory_and_visible_states(
 ):
     assert filename in APP_POLISH_SURFACES
     dialog = dict(_capture_factories())[filename]()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    assert isinstance(dialog, capture_ui_polish_surfaces.FilteringDialog)
+    _show(qtbot, dialog)
     _assert_capture_geometry(filename, dialog)
     assert dialog.bandpass_check.isChecked() is bandpass
     assert dialog.notch_check.isChecked() is notch
     frame = _capture(dialog, tmp_path / filename)
+    assert isinstance(frame["required_regions"], list)
     assert "Filter action OK" in frame["required_regions"]
     assert "Filter action Cancel" in frame["required_regions"]
     getattr(dialog, hidden_control).hide()
@@ -173,9 +186,7 @@ def test_model_selection_capture_uses_compact_product_geometry(qtbot) -> None:
 def test_data_splitting_capture_rejects_core_control_beyond_horizontal_viewport(
     qtbot,
 ) -> None:
-    dialog = _data_splitting_dialog()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, _data_splitting_dialog())
     qtbot.wait(20)
 
     scroll = dialog.content_scroll
@@ -184,10 +195,12 @@ def test_data_splitting_capture_rejects_core_control_beyond_horizontal_viewport(
     assert control is not None
     assert control.isVisibleTo(dialog)
     _assert_capture_geometry("data-splitting-dialog.png", dialog)
-    control.move(scroll.viewport().width() + 8, control.y())
+    viewport = scroll.viewport()
+    assert viewport is not None
+    control.move(viewport.width() + 8, control.y())
     assert control.isVisibleTo(dialog)
-    control_left = control.mapTo(scroll.viewport(), QPoint(0, 0)).x()
-    assert control_left + control.width() > scroll.viewport().width()
+    control_left = control.mapTo(viewport, QPoint(0, 0)).x()
+    assert control_left + control.width() > viewport.width()
 
     with pytest.raises(RuntimeError, match="horizontally"):
         _assert_capture_geometry("data-splitting-dialog.png", dialog)
@@ -198,9 +211,7 @@ def test_split_preview_capture_counts_pixels_after_inclusive_last_row(
     qtbot,
     unused_height,
 ) -> None:
-    dialog = data_split_capture_dialog()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, data_split_capture_dialog())
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     _settle_capture_widget(app, dialog)
@@ -225,6 +236,7 @@ def test_split_preview_capture_counts_pixels_after_inclusive_last_row(
 
 def test_data_splitting_preview_capture_uses_current_worker_lifecycle(qtbot) -> None:
     dialog = dict(_capture_factories())["data-splitting-preview-dialog.png"]()
+    assert isinstance(dialog, capture_ui_polish_surfaces.DataSplittingPreviewDialog)
     qtbot.addWidget(dialog)
 
     assert dialog.preview_worker is not None
@@ -255,7 +267,7 @@ def test_data_splitting_preview_rejects_k_fold_row_mismatch(qtbot) -> None:
     entry.blockSignals(True)
     entry.setText("2")
 
-    with pytest.raises(RuntimeError, match="row count are inconsistent"):
+    with pytest.raises(RuntimeError, match="count and result rows disagree"):
         _data_splitting_preview_semantics(dialog)
 
 
@@ -280,9 +292,7 @@ def test_epoch_capture_contract_requires_complete_visible_controls(
     filename,
     scenario,
 ) -> None:
-    dialog = factory()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, factory())
     qtbot.wait(20)
 
     _assert_capture_geometry(filename, dialog)
@@ -313,19 +323,18 @@ def test_epoch_capture_accepts_controls_reachable_through_the_owned_outer_scroll
     qtbot,
     tmp_path,
 ) -> None:
-    dialog = _epoching_internal_events_dialog()
-    qtbot.addWidget(dialog)
-    dialog.resize(dialog.width(), 560)
-    dialog.show()
+    dialog = _show(qtbot, _epoching_internal_events_dialog(), height=560)
     qtbot.wait(20)
 
     assert dialog.content_scroll is not None
-    assert dialog.content_scroll.verticalScrollBar().maximum() > 0
+    scroll_bar = dialog.content_scroll.verticalScrollBar()
+    assert scroll_bar is not None and scroll_bar.maximum() > 0
     assert dialog.b_min_spin is not None
     assert not dialog.b_min_spin.visibleRegion().contains(dialog.b_min_spin.rect())
 
     _assert_capture_geometry(INTERNAL_EPOCH_SCREENSHOT, dialog)
     frame = _capture(dialog, tmp_path / INTERNAL_EPOCH_SCREENSHOT)
+    assert isinstance(frame["required_regions"], list)
 
     assert not any(
         "When enabled, the average signal" in name for name in frame["required_regions"]
@@ -333,9 +342,7 @@ def test_epoch_capture_accepts_controls_reachable_through_the_owned_outer_scroll
 
 
 def test_bids_epoch_capture_rejects_missing_primary_action(qtbot) -> None:
-    dialog = _epoching_bids_interval_duration_dialog()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, _epoching_bids_interval_duration_dialog())
     primary = dialog.findChild(QAbstractButton, "EpochPrimaryButton")
     assert primary is not None
     primary.hide()
@@ -344,11 +351,9 @@ def test_bids_epoch_capture_rejects_missing_primary_action(qtbot) -> None:
         _assert_capture_geometry(BIDS_EPOCH_SCREENSHOT, dialog)
 
 
-def test_assistant_setup_capture_is_a_valid_320px_state(qtbot) -> None:
-    panel = _assistant_setup_required_narrow()
-    qtbot.addWidget(panel)
-    panel.show()
-    _settle_capture_widget(QApplication.instance(), panel)
+def test_assistant_setup_capture_is_a_valid_320px_state(qapp, qtbot) -> None:
+    panel = _show(qtbot, _assistant_panel("assistant-setup-required-narrow.png"))
+    _settle_capture_widget(qapp, panel)
 
     _assert_capture_geometry("assistant-setup-required-narrow.png", panel)
 
@@ -365,14 +370,13 @@ def test_assistant_setup_pixel_gate_accepts_transparent_composer_input(
     qtbot,
     tmp_path,
 ) -> None:
-    panel = _assistant_setup_required_narrow()
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-setup-required-narrow.png"))
 
     evidence = _capture(panel, tmp_path / "assistant-setup.png")
 
     assert evidence["capture_method"] == "QWidget.grab"
     assert evidence["reference_validated"] is True
+    assert isinstance(evidence["required_regions"], list)
     assert "Assistant input" in evidence["required_regions"]
     assert "Assistant runtime title" in evidence["required_regions"]
     assert "Assistant runtime detail" in evidence["required_regions"]
@@ -384,9 +388,7 @@ def test_assistant_setup_pixel_gate_accepts_transparent_composer_input(
 
 
 def test_assistant_active_turn_capture_is_ready_before_processing(qtbot) -> None:
-    panel = _assistant_active_turn_narrow()
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-active-turn-narrow.png"))
 
     assert panel.width() == 420
     assert panel._runtime_phase.value == "ready"
@@ -412,96 +414,93 @@ def test_assistant_active_turn_capture_is_ready_before_processing(qtbot) -> None
 
 
 @pytest.mark.parametrize(
-    ("factory", "filename", "expected_title"),
+    ("filename", "title"),
     [
-        (
-            _assistant_loading_standard,
-            "assistant-loading.png",
-            "Loading local assistant",
-        ),
-        (_assistant_failed_standard, "assistant-failed.png", "Assistant unavailable"),
-        (
-            _assistant_recovery_standard,
-            "assistant-recovery-loading.png",
-            "Retrying local assistant",
-        ),
+        ("assistant-loading.png", "Loading local assistant"),
+        ("assistant-failed.png", "Assistant unavailable"),
+        ("assistant-recovery-loading.png", "Retrying local assistant"),
     ],
 )
 def test_assistant_standard_runtime_captures_are_semantically_valid(
-    qtbot,
-    factory,
-    filename,
-    expected_title,
-) -> None:
-    panel = factory()
-    qtbot.addWidget(panel)
-    panel.show()
-    _settle_capture_widget(QApplication.instance(), panel)
+    qapp, qtbot, filename, title
+):
+    panel = _show(qtbot, _assistant_panel(filename))
+    _settle_capture_widget(qapp, panel)
 
     _assert_capture_geometry(filename, panel)
 
     assert panel.width() == 420
-    assert panel.runtime_state_title.text() == expected_title
+    assert panel.runtime_state_title.text() == title
 
 
 def test_assistant_capture_rejects_setup_required_with_stop(qtbot) -> None:
-    panel = _assistant_setup_required_narrow()
+    panel = _assistant_panel("assistant-setup-required-narrow.png")
     qtbot.addWidget(panel)
-    panel.is_processing = True
-    panel.send_btn.setText("Stop")
+    panel.set_turn_activity(
+        present_assistant_activity(
+            AssistantTurnActivity(
+                AssistantTurnActivityPhase.PREPARING, turn_id=1, generation=1
+            )
+        )
+    )
+    assert panel.is_processing and panel.send_btn.text() == "Stop"
 
     with pytest.raises(RuntimeError, match=r"setup-required.*Stop"):
         _assert_capture_geometry("assistant-impossible.png", panel)
 
 
 def test_assistant_capture_rejects_missing_setup_action(qtbot) -> None:
-    panel = _assistant_setup_required_narrow()
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-setup-required-narrow.png"))
     panel.setup_btn.hide()
 
     with pytest.raises(RuntimeError, match="Open Assistant Settings"):
         _assert_capture_geometry("assistant-missing-action.png", panel)
 
 
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("erased", ["turn_activity_widget", "send_btn"])
 def test_assistant_pixel_gate_rejects_same_theme_erased_activity_and_stop(
-    qtbot,
-    tmp_path,
+    qtbot, tmp_path, erased
 ) -> None:
-    panel = _assistant_active_turn_narrow()
-    qtbot.addWidget(panel)
-    panel.show()
-    qtbot.wait(20)
+    panel = _show(qtbot, _assistant_panel("assistant-active-turn-narrow.png"))
     screenshot = tmp_path / "assistant-erased.png"
-    assert panel.grab().save(str(screenshot))
+    evidence = _capture(panel, screenshot)
+    assert isinstance(evidence["required_regions"], list)
+    assert "Assistant activity feedback" in evidence["required_regions"]
     with Image.open(screenshot) as captured:
         damaged = captured.convert("RGB")
-    draw = ImageDraw.Draw(damaged)
-    for control in (
-        panel.turn_activity_widget,
-        panel.send_btn,
-    ):
-        top_left = control.mapTo(panel, QPoint(0, 0))
-        draw.rectangle(
-            (
-                top_left.x(),
-                top_left.y(),
-                top_left.x() + control.width() - 1,
-                top_left.y() + control.height() - 1,
-            ),
-            fill="#1e1e1e",
-        )
+    control = getattr(panel, erased)
+    bounds = control.rect().translated(control.mapTo(panel, QPoint(0, 0)))
+    ImageDraw.Draw(damaged).rectangle(bounds.getCoords(), fill="#1e1e1e")
     damaged.save(screenshot)
 
     with pytest.raises(RuntimeError, match="reference render"):
         _assert_surface_pixels(panel, screenshot)
 
 
-def test_evaluation_controls_capture_can_render_its_model_summary(qtbot) -> None:
-    panel = _evaluation_controls_panel()
-    qtbot.addWidget(panel)
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("covered", ["turn_activity_widget", "input_field"])
+def test_assistant_rejects_sibling_covering_transparent_control(
+    qapp, qtbot, tmp_path, covered
+):
+    panel = _show(qtbot, _assistant_panel("assistant-active-turn-narrow.png"))
+    screenshot = tmp_path / "assistant-overlay.png"
+    _capture(panel, screenshot)
+    control = getattr(panel, covered)
+    overlay = QLabel("OVERLAP ERROR   " * 20, panel)
+    overlay.setGeometry(control.rect().translated(control.mapTo(panel, QPoint())))
+    overlay.setStyleSheet("background:#143aa0; color:white; font-size:14px;")
+    overlay.show()
+    overlay.raise_()
+    _settle_capture_widget(qapp, panel)
+    assert panel.grab().save(str(screenshot))
+    _assert_capture_geometry(screenshot.name, panel)
+    with pytest.raises(RuntimeError, match="reference render"):
+        _assert_surface_pixels(panel, screenshot)
 
-    panel.show()
+
+def test_evaluation_controls_capture_can_render_its_model_summary(qtbot) -> None:
+    panel = _show(qtbot, _evaluation_controls_panel())
     qtbot.waitUntil(panel.isVisible)
 
     assert isinstance(cast(Any, panel).summary_text.toPlainText(), str)
@@ -547,9 +546,7 @@ def test_training_history_capture_contract_is_coherent_and_readable(
     running,
 ) -> None:
     assert filename in APP_POLISH_SURFACES
-    panel = factory()
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, factory())
     qtbot.wait(20)
 
     _assert_capture_geometry(filename, panel)
@@ -570,10 +567,7 @@ def test_training_history_capture_contract_is_coherent_and_readable(
 def test_training_history_settle_reveals_execution_actions_in_short_viewport(
     qtbot,
 ) -> None:
-    panel = _training_history_few_rows()
-    qtbot.addWidget(panel)
-    panel.resize(panel.width(), 520)
-    panel.show()
+    panel = _show(qtbot, _training_history_few_rows(), height=520)
     app = QApplication.instance()
     assert isinstance(app, QApplication)
 
@@ -581,14 +575,15 @@ def test_training_history_settle_reveals_execution_actions_in_short_viewport(
 
     assert _control_is_fully_visible_in_capture(panel, panel.sidebar.btn_start)
     assert _control_is_fully_visible_in_capture(panel, panel.sidebar.btn_stop)
-    assert panel.sidebar.scroll_area.verticalScrollBar().value() > 0
+    scroll_bar = panel.sidebar.scroll_area.verticalScrollBar()
+    assert scroll_bar is not None and scroll_bar.value() > 0
 
 
 def test_training_history_capture_releases_its_study_runtime_on_destroy(
     qtbot,
     monkeypatch,
 ) -> None:
-    import scripts.dev.capture_ui_polish_surfaces as polish_capture
+    import scripts.validation.capture_ui_polish_surfaces as polish_capture
 
     real_runtime = polish_capture.application_ui_runtime
     closed: list[bool] = []
@@ -616,604 +611,341 @@ def test_training_history_capture_releases_its_study_runtime_on_destroy(
 
 
 def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) -> None:
-    owner = QApplication.instance().activeWindow()
-    if owner is None:
-        from PyQt6.QtWidgets import QWidget
-
-        owner = QWidget()
-        qtbot.addWidget(owner)
+    owner = QWidget()
+    qtbot.addWidget(owner)
     owner.resize(100, 50)
     rendered = Image.new("RGB", (200, 100), "#202020")
 
-    cropped = _crop_logical_reference(rendered, owner, (10, 5, 30, 15))
+    from PyQt6.QtCore import QRect
+
+    cropped = rendered.crop(_pixel_bounds(rendered, owner, QRect(10, 5, 20, 10)))
 
     assert cropped.size == (40, 20)
 
 
-def test_training_history_pixel_gate_rejects_erased_chrome_and_row_cells(
-    qtbot,
-    tmp_path,
-) -> None:
-    panel = _training_history_many_rows()
-    qtbot.addWidget(panel)
-    panel.show()
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("surface", ["plots", "history", "tab", "cell"])
+def test_training_history_pixel_gate_rejects_each_erased_surface(
+    qtbot, tmp_path, surface
+):
+    panel = _show(qtbot, _training_history_many_rows())
     qtbot.wait(20)
     screenshot = tmp_path / "training-history-many-rows-erased.png"
-    canonical = DEFAULT_OUTPUT_DIR / "training-history-many-rows.png"
-    assert screenshot.resolve().is_relative_to(tmp_path.resolve())
-    assert screenshot.resolve() != canonical.resolve()
     assert panel.grab().save(str(screenshot))
-
     with Image.open(screenshot) as captured:
+        assert list(_training_history_matches(panel, captured))
         damaged = captured.convert("RGB")
-    draw = ImageDraw.Draw(damaged)
-    for title_surface in (panel.plots_group, panel.history_title):
-        top_left = title_surface.mapTo(panel, QPoint(0, 0))
-        draw.rectangle(
-            (
-                top_left.x(),
-                top_left.y(),
-                top_left.x() + title_surface.width() - 1,
-                top_left.y() + title_surface.height() - 1,
-            ),
-            fill="#f0f0f0",
-        )
-    assert panel.tabs is not None
-    tab_bar = panel.tabs.tabBar()
-    assert tab_bar is not None
-    top_left = tab_bar.mapTo(panel, QPoint(0, 0))
-    draw.rectangle(
+
+    if surface == "cell":
+        table = panel.history_table
+        owner = table.viewport()
+        model = table.model()
+        assert model is not None
+        rect = table.visualRect(model.index(0, 0))
+        expected = "cell row 1:"
+    elif surface == "tab":
+        owner = panel.tabs.tabBar()
+        assert owner is not None
+        rect = owner.tabRect(0)
+        expected = "chrome tab:"
+    else:
+        owner = panel.plots_group if surface == "plots" else panel.history_title
+        rect = owner.rect()
+        expected = "chrome title:"
+    assert owner is not None
+    top_left = owner.mapTo(panel, rect.topLeft())
+    scale_x = damaged.width / panel.width()
+    scale_y = damaged.height / panel.height()
+    damaged.paste(
+        "#1e1e1e",
         (
-            top_left.x(),
-            top_left.y(),
-            top_left.x() + tab_bar.width() - 1,
-            top_left.y() + tab_bar.height() - 1,
+            round(top_left.x() * scale_x),
+            round(top_left.y() * scale_y),
+            round((top_left.x() + rect.width()) * scale_x),
+            round((top_left.y() + rect.height()) * scale_y),
         ),
-        fill="#f0f0f0",
     )
-    assert panel.history_table is not None
-    viewport = panel.history_table.viewport()
-    assert viewport is not None
-    model = panel.history_table.model()
-    assert model is not None
-    for row in (4, 5):
-        for column in range(7):
-            index = model.index(row, column)
-            rect = panel.history_table.visualRect(index)
-            top_left = viewport.mapTo(panel, rect.topLeft())
-            draw.rectangle(
-                (
-                    top_left.x(),
-                    top_left.y(),
-                    top_left.x() + rect.width() - 1,
-                    top_left.y() + rect.height() - 1,
-                ),
-                fill="#1e1e1e",
-            )
     damaged.save(screenshot)
     second_screenshot = tmp_path / "training-history-many-rows-erased-2.png"
     damaged.save(second_screenshot)
 
     assert assert_consecutive_complete_frames(screenshot, second_screenshot) == 0.0
-    with pytest.raises(RuntimeError, match=r"Training History (chrome|cell)"):
-        _assert_training_history_reference_pixels(panel, screenshot)
+    with (
+        Image.open(screenshot) as captured,
+        pytest.raises(RuntimeError, match=f"Training History {expected}"),
+    ):
+        list(_training_history_matches(panel, captured))
 
 
-@pytest.mark.usefixtures("capture_application_theme")
-def test_app_polish_validator_requires_many_row_cell_pixel_evidence(
-    qtbot,
-    tmp_path,
-) -> None:
-    filename = "training-history-many-rows.png"
-    panel = _training_history_many_rows()
-    qtbot.addWidget(panel)
-    panel.show()
-    qtbot.wait(20)
-    frame_readiness = _capture(panel, tmp_path / filename)
-    with Image.open(tmp_path / filename) as captured:
-        assert captured.mode == "RGB"
-        assert "dpi" not in captured.info
-    identity = collect_source_identity()
-    generated_at = datetime.now(UTC)
-    payload = build_app_polish_evidence(
-        tmp_path,
-        expected_surfaces=[filename],
-        selected_surfaces=[filename],
-        surface_contracts={
-            filename: _surface_contract(
-                filename,
-                panel,
-                frame_readiness=frame_readiness,
-            )
-        },
-        generated_at=generated_at,
-        source_identity=identity,
-        qt_platform="offscreen",
-    )
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated_at,
-        expected_surfaces=(filename,),
-    )
-    assert ok is True, reason
+@pytest.fixture(scope="module")
+def polish_capture(offscreen_capture):
+    directory = offscreen_capture(capture_ui_polish_surfaces)
+    for name in ("training-history-few-rows.png", "training-history-many-rows.png"):
+        with Image.open(directory / name) as captured:
+            assert captured.mode == "RGB"
+            assert "dpi" not in captured.info
+    return directory
 
-    frame = payload["surface_contracts"][filename]["frame_readiness"]
-    removed_prefixes = (
-        "Training History cell row 1:",
-        "Training History cell row 2:",
-    )
-    frame["required_regions"] = [
-        name
-        for name in frame["required_regions"]
-        if not name.startswith(removed_prefixes)
-    ]
-    frame["reference_regions"] = [
-        region
-        for region in frame["reference_regions"]
-        if not region["surface_name"].startswith(removed_prefixes)
-    ]
-    frame["reference_comparison_count"] = len(frame["reference_regions"])
-    frame["minimum_reference_edge_recall"] = round(
-        min(region["edge_recall"] for region in frame["reference_regions"]),
-        6,
-    )
-    frame["maximum_reference_changed_pixel_ratio"] = round(
-        max(region["changed_pixel_ratio"] for region in frame["reference_regions"]),
-        6,
+
+@pytest.fixture
+def polish_evidence(polish_capture):
+    # Each test may corrupt its own deserialized manifest. PNGs remain read-only.
+    payload = POLISH_MANIFEST.load(polish_capture)
+    identity = deepcopy(payload["source_identity"])
+    completed = datetime.fromisoformat(payload["generated_at_utc"])
+
+    def validate(*, current=identity, now=completed, output=polish_capture):
+        return validate_app_polish_evidence(
+            payload,
+            output_dir=output,
+            now=now,
+            refresh_source_identity=False,
+            current_source_identity=current,
+        )
+
+    return payload, identity, validate
+
+
+def _remove_matching_regions(contract, remove):
+    frame = contract["frame_readiness"]
+    frame.update(
+        frame_readiness_payload(
+            changed_pixel_ratio=frame["max_changed_pixel_ratio"],
+            required_regions=[
+                name for name in frame["required_regions"] if not remove(name)
+            ],
+            reference_matches=[
+                item
+                for item in frame["reference_regions"]
+                if not remove(item["surface_name"])
+            ],
+        )
     )
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated_at,
-        expected_surfaces=(filename,),
+
+def test_app_polish_validator_requires_many_row_cell_pixel_evidence(polish_evidence):
+    payload, _, validate = polish_evidence
+    contract = payload["surface_contracts"]["training-history-many-rows.png"]
+    for field, invalid, expected in (
+        ("row_count", 9.9, "row count"),
+        ("visible_row_capacity", 1.5, "capacity"),
+        ("statuses", ["Running", *["unknown"] * 8], "state contract"),
+        (
+            "fully_visible_rows",
+            [False, *contract["fully_visible_rows"][1:]],
+            "visible rows",
+        ),
+        ("summary_has_data", False, "empty Data Summary"),
+        ("vertical_scroll_maximum", 0, "row scrolling"),
+    ):
+        original = contract[field]
+        contract[field] = invalid
+        ok, reason = validate()
+        assert not ok and expected in reason
+        contract[field] = original
+
+    _remove_matching_regions(
+        contract,
+        lambda name: name.startswith(
+            ("Training History cell row 1:", "Training History cell row 2:")
+        ),
     )
-    assert ok is False
+    ok, reason = validate()
+    assert not ok
     assert "cell evidence is incomplete" in reason
 
 
-@pytest.mark.usefixtures("capture_application_theme")
 def test_app_polish_validator_accepts_cells_hidden_by_horizontal_scroll(
-    qtbot,
-    tmp_path,
-) -> None:
-    filename = "training-history-few-rows.png"
-    panel = _training_history_few_rows()
-    qtbot.addWidget(panel)
-    panel.show()
-    qtbot.wait(20)
-    frame_readiness = _capture(panel, tmp_path / filename)
-    identity = collect_source_identity()
-    generated_at = datetime.now(UTC)
-    payload = build_app_polish_evidence(
-        tmp_path,
-        expected_surfaces=[filename],
-        selected_surfaces=[filename],
-        surface_contracts={
-            filename: _surface_contract(
-                filename,
-                panel,
-                frame_readiness=frame_readiness,
-            )
-        },
-        generated_at=generated_at,
-        source_identity=identity,
-        qt_platform="offscreen",
-    )
-    contract = payload["surface_contracts"][filename]
+    polish_evidence,
+):
+    payload, _, validate = polish_evidence
+    contract = payload["surface_contracts"]["training-history-few-rows.png"]
     contract["horizontal_scroll_maximum"] = 120
     contract["horizontal_scroll_visible"] = True
     contract["all_columns_visible_without_scroll"] = False
-    frame = contract["frame_readiness"]
-    hidden_suffix = ": Test Acc"
-    frame["required_regions"] = [
-        name for name in frame["required_regions"] if not name.endswith(hidden_suffix)
+    _remove_matching_regions(contract, lambda name: name.endswith(": Test Acc"))
+    ok, reason = validate()
+    assert ok, reason
+
+
+@pytest.mark.usefixtures("capture_application_theme")
+def test_partial_capture_publishes_selected_pngs_before_manifest(monkeypatch, tmp_path):
+    selected = [
+        "preprocess-filtering-default.png",
+        "preprocess-filtering-notch-only.png",
     ]
-    frame["reference_regions"] = [
-        region
-        for region in frame["reference_regions"]
-        if not region["surface_name"].endswith(hidden_suffix)
-    ]
-    frame["reference_comparison_count"] = len(frame["reference_regions"])
-    frame["minimum_reference_edge_recall"] = round(
-        min(region["edge_recall"] for region in frame["reference_regions"]),
-        6,
-    )
-    frame["maximum_reference_changed_pixel_ratio"] = round(
-        max(region["changed_pixel_ratio"] for region in frame["reference_regions"]),
-        6,
-    )
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated_at,
-        expected_surfaces=(filename,),
-    )
-
-    assert ok is True, reason
-
-
-def test_capture_readme_can_be_written_outside_tracked_artifacts(tmp_path) -> None:
-    _write_readme(tmp_path)
-
-    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    assert "App Polish Screenshots" in readme
-    assert "human desktop acceptance" in readme
-    assert all(f"`{filename}`" in readme for filename in APP_POLISH_SURFACES)
-    assert "(product default size; scroll fallback)" in readme
-    assert "environment: PyQt offscreen capture" not in readme
-    assert "platform and requested scale: see `app-polish-evidence.json`" in readme
-
-
-def test_capture_publish_replaces_manifest_only_after_screenshot_and_readme(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    staging_dir = tmp_path / "staging"
-    output_dir = tmp_path / "canonical"
-    staging_dir.mkdir()
-    Image.new("RGB", (20, 12), (40, 80, 120)).save(staging_dir / "surface-a.png")
-    (staging_dir / "README.md").write_text("review", encoding="utf-8")
-    (staging_dir / "app-polish-evidence.json").write_text(
-        '{"complete": true}\n',
-        encoding="utf-8",
-    )
-    replaced: list[str] = []
-    original_replace = type(staging_dir).replace
-
-    def tracking_replace(source, target):
-        if source.name == "app-polish-evidence.json":
-            assert (output_dir / "surface-a.png").is_file()
-            assert (output_dir / "README.md").read_text(encoding="utf-8") == "review"
-        replaced.append(source.name)
-        return original_replace(source, target)
-
-    monkeypatch.setattr(type(staging_dir), "replace", tracking_replace)
-
-    _publish_capture(
-        staging_dir,
-        output_dir,
-        selected_surfaces=["surface-a.png"],
-    )
-
-    assert replaced == [
-        "surface-a.png",
-        "README.md",
-        "app-polish-evidence.json",
-    ]
-    assert (output_dir / "surface-a.png").is_file()
-    assert (output_dir / "app-polish-evidence.json").is_file()
-
-
-def test_capture_application_theme_matches_formal_main_window_theme(qapp) -> None:
-    app = qapp
-    previous_style = app.style().objectName()
-    previous_stylesheet = app.styleSheet()
-    previous_capture_style = app.property("xbrainlab_capture_qt_style")
-    try:
-        _apply_capture_application_theme(app)
-
-        assert app.property("xbrainlab_capture_qt_style") == "Fusion"
-        assert app.styleSheet() == Stylesheets.MAIN_WINDOW
-    finally:
-        app.setStyleSheet(previous_stylesheet)
-        assert app.setStyle(previous_style) is not None
-        assert app.style().objectName() == previous_style
-        app.setProperty("xbrainlab_capture_qt_style", previous_capture_style)
-
-
-def test_training_history_visual_pair_rejects_blue_disabled_start() -> None:
-    blue = {
-        "mean_rgb": [75.0, 115.0, 175.0],
-        "luminance": 110.0,
-        "color_span": 100.0,
-    }
-    gray = {
-        "mean_rgb": [55.0, 55.0, 55.0],
-        "luminance": 55.0,
-        "color_span": 0.0,
-    }
-    orange = {
-        "mean_rgb": [185.0, 70.0, 25.0],
-        "luminance": 91.0,
-        "color_span": 160.0,
-    }
-
-    ok, reason = _validate_training_history_visual_pair(
-        {
-            "training-history-few-rows.png": {
-                "start_visual": blue,
-                "stop_visual": gray,
-            },
-            "training-history-many-rows.png": {
-                "start_visual": blue,
-                "stop_visual": orange,
-            },
-        }
-    )
-
-    assert ok is False
-    assert "disabled Start is not visually distinct" in reason
-
-
-def test_training_history_real_button_pixels_distinguish_disabled_start(
-    qtbot,
-) -> None:
-    few = _training_history_few_rows()
-    many = _training_history_many_rows()
-    qtbot.addWidget(few)
-    qtbot.addWidget(many)
-    few.show()
-    many.show()
-    qtbot.wait(20)
-
-    few_semantics = _training_history_semantics(few)
-    many_semantics = _training_history_semantics(many)
-    ok, reason = _validate_training_history_visual_pair(
-        {
-            "training-history-few-rows.png": few_semantics,
-            "training-history-many-rows.png": many_semantics,
-        }
-    )
-
-    assert ok is True, reason
-    assert few_semantics["start_visual"] != many_semantics["start_visual"]
-
-
-def _evidence_payload(tmp_path, *, generated_at: datetime) -> tuple[dict, dict]:
-    filenames = ["surface-a.png", "surface-b.png"]
-    for index, filename in enumerate(filenames):
-        Image.new("RGB", (20 + index, 12), (40, 80 + index, 120)).save(
-            tmp_path / filename
+    sentinel = tmp_path / "another-batch.png"
+    sentinel.write_bytes(b"unrelated")
+    identity = collect_source_identity()
+    for module in (capture_artifacts, capture_ui_polish_surfaces):
+        monkeypatch.setattr(
+            module, "collect_source_identity", lambda *a, **kw: identity
         )
+
+    rename = type(tmp_path).replace
+    published = []
+
+    def track_publish(source, target):
+        if target.parent == tmp_path:
+            published.append(target)
+        return rename(source, target)
+
+    monkeypatch.setattr(type(tmp_path), "replace", track_publish)
+    args = ["--output-dir", str(tmp_path), "--only", selected[0], "--only", selected[1]]
+    assert capture_ui_polish_surfaces.main(args) == 0
+
+    assert published == [tmp_path / name for name in (*selected, MANIFEST_NAME)]
+    assert list(POLISH_MANIFEST.load(tmp_path)["screenshots"]) == selected
+    assert sentinel.read_bytes() == b"unrelated"
+
+
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("missing_start", [True, False])
+def test_app_polish_needs_a_stable_source_before_publication(
+    monkeypatch, tmp_path, missing_start
+):
     identity = collect_source_identity()
-    payload = build_app_polish_evidence(
-        tmp_path,
-        expected_surfaces=filenames,
-        selected_surfaces=filenames,
-        surface_contracts={
-            filename: {
-                "contract_version": 1,
-                "kind": "test_surface",
-                "passed": True,
-                "verified_controls": ["Primary action"],
-                "frame_readiness": {
-                    "consecutive_complete_frames": 2,
-                    "stable": True,
-                    "max_changed_pixel_ratio": 0.0,
-                    "required_regions": ["Primary action"],
-                    "reference_validated": True,
-                    "reference_comparison_count": 1,
-                    "minimum_reference_edge_recall": 1.0,
-                    "maximum_reference_changed_pixel_ratio": 0.0,
-                    "reference_regions": [
-                        {
-                            "surface_name": "Primary action",
-                            "bounds": [0, 0, 12, 10],
-                            "minimum_required_edge_recall": 0.42,
-                            "maximum_allowed_changed_pixel_ratio": 0.55,
-                            "maximum_allowed_missing_detail_tile_ratio": 0.35,
-                            "minimum_reference_edge_pixels": 4,
-                            "edge_recall": 1.0,
-                            "changed_pixel_ratio": 0.0,
-                            "reference_edge_pixels": 12,
-                            "detail_tile_count": 1,
-                            "missing_detail_tile_ratio": 0.0,
-                        }
-                    ],
-                    "capture_method": "QWidget.grab",
-                },
-            }
-            for filename in filenames
-        },
-        generated_at=generated_at,
-        source_identity=identity,
-        qt_platform="offscreen",
+    initial = {} if missing_start else {**identity, "source_digest": "0" * 64}
+    observations = iter([initial, identity])
+    monkeypatch.setattr(
+        capture_ui_polish_surfaces,
+        "collect_source_identity",
+        lambda *a, **kw: next(observations),
     )
-    return payload, identity
+    with pytest.raises(RuntimeError, match="source"):
+        capture_ui_polish_surfaces.main(
+            [
+                "--output-dir",
+                str(tmp_path),
+                "--only",
+                "preprocess-filtering-default.png",
+            ]
+        )
+    assert not (tmp_path / MANIFEST_NAME).exists()
 
 
-def _validate_test_evidence(
-    payload: dict,
-    tmp_path,
-    identity: dict,
-    *,
-    now: datetime,
-    expected_surfaces: tuple[str, ...] = ("surface-a.png", "surface-b.png"),
-) -> tuple[bool, str]:
-    return validate_app_polish_evidence(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=expected_surfaces,
-        now=now,
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
+def test_capture_application_theme_matches_formal_main_window_theme(
+    qapp, capture_application_theme
+) -> None:
+    assert qapp.property("xbrainlab_capture_qt_style") == "Fusion"
+    assert qapp.styleSheet() == Stylesheets.MAIN_WINDOW
 
 
-def _single_surface_payload(
-    tmp_path,
-    *,
-    filename: str,
-    widget,
-    generated_at: datetime,
-) -> tuple[dict, dict]:
-    widget.show()
-    assert widget.grab().save(str(tmp_path / filename))
-    identity = collect_source_identity()
-    payload = build_app_polish_evidence(
-        tmp_path,
-        expected_surfaces=[filename],
-        selected_surfaces=[filename],
-        surface_contracts={
-            filename: _surface_contract(
-                filename,
-                widget,
-                frame_readiness={
-                    "consecutive_complete_frames": 2,
-                    "stable": True,
-                    "max_changed_pixel_ratio": 0.0,
-                    "required_regions": ["test surface"],
-                    "reference_validated": True,
-                    "reference_comparison_count": 1,
-                    "minimum_reference_edge_recall": 1.0,
-                    "maximum_reference_changed_pixel_ratio": 0.0,
-                    "reference_regions": [
-                        {
-                            "surface_name": "test surface",
-                            "bounds": [0, 0, 12, 10],
-                            "minimum_required_edge_recall": 0.42,
-                            "maximum_allowed_changed_pixel_ratio": 0.55,
-                            "maximum_allowed_missing_detail_tile_ratio": 0.35,
-                            "minimum_reference_edge_pixels": 4,
-                            "edge_recall": 1.0,
-                            "changed_pixel_ratio": 0.0,
-                            "reference_edge_pixels": 12,
-                            "detail_tile_count": 1,
-                            "missing_detail_tile_ratio": 0.0,
-                        }
-                    ],
-                    "capture_method": "QWidget.grab",
-                },
-            )
-        },
-        generated_at=generated_at,
-        source_identity=identity,
-        qt_platform="offscreen",
-    )
-    return payload, identity
+def test_training_history_disabled_start_must_differ_from_active(polish_evidence):
+    payload, _, validate = polish_evidence
+    contracts = payload["surface_contracts"]
+    few = contracts["training-history-few-rows.png"]
+    many = contracts["training-history-many-rows.png"]
+    ok, reason = validate()
+    assert ok, reason
+    assert few["start_visual"] != many["start_visual"]
+    many["start_visual"] = few["start_visual"]
+    ok, reason = validate()
+    assert not ok and "disabled Start is not visually distinct" in reason
+
+
+def test_extreme_pixel_counts_reject_evidence_without_aborting(polish_evidence):
+    payload, _, validate = polish_evidence
+    frame = payload["surface_contracts"][APP_POLISH_SURFACES[0]]["frame_readiness"]
+    frame["reference_regions"][0]["edge_recall"] = 10**400
+    ok, reason = validate()
+    assert not ok and "region metrics" in reason
 
 
 def test_app_polish_validator_rejects_machine_pass_without_stable_frames(
-    tmp_path,
+    polish_evidence,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["surface_contracts"]["surface-a.png"]["frame_readiness"] = {
+    payload, _, validate = polish_evidence
+    payload["surface_contracts"][APP_POLISH_SURFACES[0]]["frame_readiness"] = {
         "consecutive_complete_frames": 1,
         "stable": False,
         "max_changed_pixel_ratio": 0.6,
         "required_regions": [],
     }
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is False
     assert "frame readiness" in reason.lower()
 
 
-def test_app_polish_validator_rejects_incomplete_epoch_control_contract(
-    qtbot,
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    dialog = _epoching_internal_events_dialog()
-    qtbot.addWidget(dialog)
-    payload, identity = _single_surface_payload(
-        tmp_path,
-        filename=INTERNAL_EPOCH_SCREENSHOT,
-        widget=dialog,
-        generated_at=now,
-    )
-    payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]["verified_controls"].remove(
-        "Cancel"
-    )
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-        expected_surfaces=(INTERNAL_EPOCH_SCREENSHOT,),
-    )
-
+@pytest.mark.parametrize(
+    ("invalid", "expected"),
+    [
+        ("missing cancel", "visible-control contract is incomplete"),
+        ("toggle", "baseline toggle"),
+    ],
+)
+def test_app_polish_validator_rejects_incorrect_epoch_controls(
+    polish_evidence, invalid, expected
+):
+    payload, _, validate = polish_evidence
+    contract = payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]
+    if invalid == "toggle":
+        contract["baseline_toggle_state"] = "Off"
+    else:
+        contract["verified_controls"].remove("Cancel")
+    ok, reason = validate()
     assert ok is False
-    assert "visible-control contract is incomplete" in reason
+    assert expected in reason.lower()
 
 
-def test_app_polish_validator_rejects_wrong_epoch_baseline_toggle_state(
-    qtbot,
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    dialog = _epoching_internal_events_dialog()
-    qtbot.addWidget(dialog)
-    payload, identity = _single_surface_payload(
-        tmp_path,
-        filename=INTERNAL_EPOCH_SCREENSHOT,
-        widget=dialog,
-        generated_at=now,
-    )
-    payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]["baseline_toggle_state"] = (
-        "Off"
-    )
+def test_app_polish_validator_checks_allocations_against_recorded_total(
+    polish_evidence,
+):
+    payload, _, check = polish_evidence
+    filename = "data-splitting-preview-dialog.png"
+    original = payload["surface_contracts"][filename]
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-        expected_surfaces=(INTERNAL_EPOCH_SCREENSHOT,),
-    )
+    def validate(contract):
+        payload["surface_contracts"][filename] = contract
+        return check()
 
-    assert ok is False
-    assert "baseline toggle" in reason.lower()
+    assert validate(original) == (True, "")
+    for changes in (
+        {"train": -1000, "validation": 999, "test": 888},
+        {"train": -1, "validation": 97, "test": 24},
+        {"train": 1},
+        {"train": 96, "validation": 24, "test": 0},
+        {"train": 0, "validation": 96, "test": 24},
+        {"train": 73, "validation": 24, "test": 23},
+        {"train": "72"},
+        {"test": True},
+        {"validation": 24.5},
+        {"total": original["trial_count"] + 0.5},
+    ):
+        corrupted = deepcopy(original)
+        corrupted["dataset_rows"][0].update(changes)
+        ok, reason = validate(corrupted)
+        assert not ok and "trial" in reason, changes
 
+    no_counts = deepcopy(original)
+    del no_counts["trial_count"]
+    for row in no_counts["dataset_rows"]:
+        for field in ("train", "validation", "test", "total"):
+            del row[field]
+    assert not validate(no_counts)[0]
+    assert not validate({**original, "k_fold_count": 2})[0]
 
-def test_app_polish_validator_rejects_k_fold_manifest_row_mismatch(
-    qtbot,
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    dialog = data_split_capture_dialog()
-    qtbot.addWidget(dialog)
-    payload, identity = _single_surface_payload(
-        tmp_path,
-        filename="data-splitting-preview-dialog.png",
-        widget=dialog,
-        generated_at=now,
-    )
-    payload["surface_contracts"]["data-splitting-preview-dialog.png"][
-        "k_fold_count"
-    ] = 2
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-        expected_surfaces=("data-splitting-preview-dialog.png",),
-    )
-
-    assert ok is False
-    assert "count and result rows disagree" in reason
+    without_validation = deepcopy(original)
+    for row in without_validation["dataset_rows"]:
+        row["train"] += row["validation"]
+        row["validation"] = 0
+    assert validate(without_validation) == (True, "")
 
 
 def test_app_polish_manifest_records_current_source_and_screenshot_integrity(
-    tmp_path,
+    polish_evidence,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    payload, _, validate = polish_evidence
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is True, reason
-    assert payload["generated_at_utc"] == "2026-07-16T08:00:00+00:00"
+    assert datetime.fromisoformat(payload["generated_at_utc"]).utcoffset() == timedelta(
+        0
+    )
+    assert len(payload["screenshots"]) == 25
     assert payload["source_identity"]["commit_sha"]
     assert payload["source_identity"]["head_tree_sha"]
     assert payload["capture_session"]["source_identity_stable"] is True
@@ -1227,63 +959,25 @@ def test_app_polish_manifest_records_current_source_and_screenshot_integrity(
         assert len(metadata["sha256"]) == 64
 
 
-def test_app_polish_validator_rejects_partial_capture_as_complete(tmp_path) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["capture_scope"]["selected_surfaces"] = ["surface-a.png"]
-    payload["capture_scope"]["complete"] = False
-    payload["screenshots"].pop("surface-b.png")
-    payload["surface_contracts"].pop("surface-b.png")
+@pytest.mark.parametrize(
+    ("narrow_inventory", "expected"),
+    [(False, "partial capture"), (True, "canonical surface inventory")],
+)
+def test_app_polish_validator_rejects_missing_surface(
+    polish_evidence, narrow_inventory, expected
+):
+    payload, _, validate = polish_evidence
+    scope = payload["capture_scope"]
+    scope["selected_surfaces"].pop()
+    scope["complete"] = narrow_inventory
+    if narrow_inventory:
+        scope["expected_surfaces"].pop()
+    payload["screenshots"].pop(APP_POLISH_SURFACES[-1])
+    payload["surface_contracts"].pop(APP_POLISH_SURFACES[-1])
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
-
+    ok, reason = validate()
     assert ok is False
-    assert "partial capture" in reason.lower()
-
-
-def test_app_polish_validator_rejects_narrowed_expected_surface_denominator(
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["capture_scope"]["expected_surfaces"] = ["surface-a.png"]
-    payload["capture_scope"]["selected_surfaces"] = ["surface-a.png"]
-    payload["capture_scope"]["complete"] = True
-    payload["screenshots"].pop("surface-b.png")
-    payload["surface_contracts"].pop("surface-b.png")
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
-
-    assert ok is False
-    assert "canonical surface inventory" in reason.lower()
-
-
-def test_app_polish_validator_rejects_completion_source_digest_mutation(
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["capture_session"]["source_digest_at_completion"] = "0" * 64
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
-
-    assert ok is False
-    assert "capture completion" in reason.lower()
+    assert expected in reason.lower()
 
 
 @pytest.mark.parametrize(
@@ -1291,7 +985,26 @@ def test_app_polish_validator_rejects_completion_source_digest_mutation(
     [
         (lambda payload: payload.pop("schema_version"), "schema version"),
         (
-            lambda payload: payload["screenshots"]["surface-a.png"].pop("sha256"),
+            lambda payload: payload["screenshots"][APP_POLISH_SURFACES[0]].update(
+                dimensions=list(
+                    map(
+                        float,
+                        payload["screenshots"][APP_POLISH_SURFACES[0]]["dimensions"],
+                    )
+                )
+            ),
+            "dimensions",
+        ),
+        (
+            lambda payload: payload["capture_session"].update(
+                source_digest_at_completion="0" * 64
+            ),
+            "capture completion",
+        ),
+        (
+            lambda payload: payload["screenshots"][APP_POLISH_SURFACES[0]].pop(
+                "sha256"
+            ),
             "incomplete",
         ),
         (
@@ -1300,21 +1013,15 @@ def test_app_polish_validator_rejects_completion_source_digest_mutation(
         ),
     ],
 )
-def test_app_polish_validator_rejects_missing_contract_fields(
-    tmp_path,
+def test_app_polish_validator_rejects_inconsistent_contract(
+    polish_evidence,
     mutation,
     expected_reason,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    payload, _, validate = polish_evidence
     mutation(payload)
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is False
     assert expected_reason in reason.lower()
@@ -1331,6 +1038,8 @@ def test_sparse_glyph_reference_has_detail_and_rejects_erasure(
     result = assert_region_matches_reference(
         screenshot, (0, 0, 75, 29), reference, surface_name="Sparse glyph"
     )
+    assert isinstance(result["reference_edge_pixels"], int)
+    assert isinstance(result["detail_tile_count"], int)
     assert 4 <= result["reference_edge_pixels"] < 8
     assert result["detail_tile_count"] >= 1
     assert result["missing_detail_tile_ratio"] == 0
@@ -1342,26 +1051,19 @@ def test_sparse_glyph_reference_has_detail_and_rejects_erasure(
         )
 
 
-def test_app_polish_validator_rejects_stale_timestamp(tmp_path) -> None:
-    generated = datetime(2026, 7, 14, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=generated)
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated + timedelta(days=2),
-    )
+def test_app_polish_validator_rejects_stale_timestamp(polish_evidence) -> None:
+    payload, _, validate = polish_evidence
+    completed = datetime.fromisoformat(payload["generated_at_utc"])
+    ok, reason = validate(now=completed + timedelta(days=2))
 
     assert ok is False
     assert "timestamp is stale" in reason.lower()
 
 
 def test_app_polish_validator_accepts_new_commit_with_identical_source_content(
-    tmp_path,
+    polish_evidence,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    _, identity, validate = polish_evidence
     current = deepcopy(identity)
     current["branch"] = f"{identity['branch']}-different"
     current["commit_sha"] = "a" * 40
@@ -1370,44 +1072,44 @@ def test_app_polish_validator_accepts_new_commit_with_identical_source_content(
     current["dirty_digest"] = "c" * 64
     current["source_digest"] = "d" * 64
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        current,
-        now=now,
-    )
+    ok, reason = validate(current=current)
 
     assert ok is True, reason
 
 
-def test_app_polish_validator_rejects_stale_source_content(tmp_path) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+def test_app_polish_validator_rejects_stale_source_content(polish_evidence) -> None:
+    _, identity, validate = polish_evidence
     current = deepcopy(identity)
     current["source_content_digest"] = "0" * 64
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        current,
-        now=now,
-    )
+    ok, reason = validate(current=current)
 
     assert ok is False
     assert "stale (source_content_digest)" in reason.lower()
 
 
-def test_app_polish_validator_rejects_tampered_screenshot_bytes(tmp_path) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    Image.new("RGB", (20, 12), (255, 0, 0)).save(tmp_path / "surface-a.png")
+def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path, polish_evidence):
+    payload, _, validate = polish_evidence
+    filename = APP_POLISH_SURFACES[0]
+    path = tmp_path / filename
+    Image.new("RGB", (20, 12), (40, 80, 120)).save(path, format="JPEG")
+    payload["screenshots"][filename] = {
+        **capture_artifacts.inspect_screenshot_artifact(path),
+        "path": filename,
+    }
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate(output=tmp_path)
+
+    assert not ok and "PNG" in reason
+
+
+def test_app_polish_validator_rejects_tampered_screenshot_bytes(
+    tmp_path, polish_evidence
+) -> None:
+    _, _, validate = polish_evidence
+    Image.new("RGB", (20, 12), (255, 0, 0)).save(tmp_path / APP_POLISH_SURFACES[0])
+
+    ok, reason = validate(output=tmp_path)
 
     assert ok is False
     assert "metadata/hash mismatch" in reason.lower()

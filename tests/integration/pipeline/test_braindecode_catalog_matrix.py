@@ -10,6 +10,7 @@ import mne
 import pytest
 import torch
 
+from tests.integration.backend.training_inputs import STANDARD_CHANNEL_NAMES
 from XBrainLab.backend.model_base.model_catalog import (
     BraindecodeProviderStatus,
     discover_braindecode_model_specs,
@@ -22,30 +23,7 @@ _HEALTHY_PROVIDER = BraindecodeProviderStatus(
     reason="",
     checked=True,
 )
-_STANDARD_CHANNEL_NAMES = (
-    "Fp1",
-    "Fp2",
-    "F7",
-    "F3",
-    "Fz",
-    "F4",
-    "F8",
-    "T7",
-    "C3",
-    "Cz",
-    "C4",
-    "T8",
-    "P7",
-    "P3",
-    "Pz",
-    "P4",
-    "P8",
-    "O1",
-    "Oz",
-    "O2",
-    "FC1",
-    "FC2",
-)
+
 _STATIC_SELECTABLE_MODEL_IDS = tuple(
     spec.model_id
     for spec in discover_braindecode_model_specs(
@@ -79,7 +57,7 @@ _PLATFORM_MODEL_IDS = _model_ids_for_platform(sys.platform)
 
 
 def _standard_chs_info(channels: int, sfreq: float) -> list[dict[str, Any]]:
-    names = list(_STANDARD_CHANNEL_NAMES[:channels])
+    names = list(STANDARD_CHANNEL_NAMES[:channels])
     info = mne.create_info(names, sfreq=sfreq, ch_types="eeg")
     info.set_montage(mne.channels.make_standard_montage("standard_1020"))
     return [dict(channel) for channel in info["chs"]]
@@ -165,7 +143,7 @@ def test_selectable_upstream_model_builds_and_supports_finite_gradient(
 
     assert isinstance(output, torch.Tensor)
     assert tuple(output.shape) == (1, 4)
-    assert torch.isfinite(output).all()
+    assert output.isfinite().all()
 
     output.float().square().mean().backward()
     gradients = [
@@ -174,7 +152,7 @@ def test_selectable_upstream_model_builds_and_supports_finite_gradient(
         if parameter.requires_grad and parameter.grad is not None
     ]
     assert gradients
-    assert all(torch.isfinite(gradient).all() for gradient in gradients)
+    assert all(gradient.isfinite().all() for gradient in gradients)
 
     del output, inputs, model
     gc.collect()

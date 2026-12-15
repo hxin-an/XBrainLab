@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from operator import attrgetter
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.llm.tools.real.dispatch import dispatch_ui_tool
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.llm.agent.ui_handoff import (
@@ -17,11 +19,11 @@ from XBrainLab.llm.agent.ui_handoff import (
     build_tool_workflow_handoff,
     workflow_ui_handoff_routes,
 )
-from XBrainLab.llm.tools import get_all_tools
 from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
 from XBrainLab.ui.components.workflow_surface_router import WorkflowPanel
 from XBrainLab.ui.components.workflow_ui_handoff_host import WorkflowUiHandoffHost
 from XBrainLab.ui.interaction_outcome import (
+    InteractionCommandCallbacks,
     InteractionCompletionEvent,
     InteractionCompletionStatus,
     InteractionOutcome,
@@ -30,63 +32,41 @@ from XBrainLab.ui.interaction_outcome import (
 
 
 def _main_window() -> Any:
-    status_bar = MagicMock()
+    def completed(message):
+        return MagicMock(return_value=InteractionOutcome.completed(message))
+
     window = SimpleNamespace(
-        statusBar=MagicMock(return_value=status_bar),
+        statusBar=MagicMock(),
         dataset_panel=SimpleNamespace(
             action_handler=SimpleNamespace(
-                import_data=MagicMock(
-                    return_value=InteractionOutcome.completed("Data imported.")
-                ),
-                review_current_import=MagicMock(
-                    return_value=InteractionOutcome.completed("Data imported.")
-                ),
+                import_data=completed("Data imported."),
+                review_current_import=completed("Data imported."),
             ),
             sidebar=SimpleNamespace(
-                open_channel_selection=MagicMock(
-                    return_value=InteractionOutcome.completed("Channels selected.")
-                ),
-                open_electrode_layout=MagicMock(
-                    return_value=InteractionOutcome.completed(
-                        "Electrode layout applied."
-                    )
-                ),
+                open_channel_selection=completed("Channels selected."),
+                open_electrode_layout=completed("Electrode layout applied."),
             ),
         ),
         preprocess_panel=SimpleNamespace(
             sidebar=SimpleNamespace(
-                open_epoching=MagicMock(
-                    return_value=InteractionOutcome.completed(
-                        "Epoch settings were saved."
-                    )
-                )
+                open_epoching=completed("Epoch settings were saved.")
             )
         ),
         training_panel=SimpleNamespace(
             sidebar=SimpleNamespace(
-                split_data=MagicMock(
-                    return_value=InteractionOutcome.completed("Dataset created.")
-                ),
-                training_setting=MagicMock(
-                    return_value=InteractionOutcome.completed(
-                        "Training settings were saved."
-                    )
-                ),
-                select_model=MagicMock(
-                    return_value=InteractionOutcome.completed("Model selected.")
-                ),
+                split_data=completed("Dataset created."),
+                training_setting=completed("Training settings were saved."),
+                select_model=completed("Model selected."),
             )
         ),
         visualization_panel=SimpleNamespace(
-            compute_saliency=MagicMock(
-                return_value=InteractionOutcome.completed("Saliency ready.")
-            ),
+            compute_saliency=completed("Saliency ready."),
             sidebar=SimpleNamespace(
                 set_saliency=MagicMock(
                     return_value=InteractionOutcome.cancelled(
                         "Saliency settings were cancelled."
                     )
-                ),
+                )
             ),
         ),
     )
@@ -104,6 +84,16 @@ def _main_window() -> Any:
 
     window.switch_page = switch_page
     return window
+
+
+def _registered_tool_handoff(tool_name: str) -> WorkflowUiHandoffRequest:
+    outcome = dispatch_ui_tool(tool_name, {})
+    assert outcome.success
+    assert isinstance(outcome.result, UiRequest)
+    assert outcome.result.kind is UiRequestKind.WORKFLOW_HANDOFF
+    request = build_tool_workflow_handoff(outcome.result.params)
+    assert request is not None
+    return request
 
 
 @pytest.mark.parametrize(
@@ -166,12 +156,7 @@ def test_registered_gui_tools_reach_their_existing_surface(
     expected_method,
 ) -> None:
     """Use real tool producers, not hand-authored legacy handoff payloads."""
-    tool = next(tool for tool in get_all_tools() if tool.name == tool_name)
-    effect = tool.execute(None)
-    assert isinstance(effect, UiRequest)
-    assert effect.kind is UiRequestKind.WORKFLOW_HANDOFF
-    request = build_tool_workflow_handoff(effect.params)
-    assert request is not None
+    request = _registered_tool_handoff(tool_name)
     assert request.command is command
     assert request.tool_name == tool_name
     window = _main_window()
@@ -183,10 +168,7 @@ def test_registered_gui_tools_reach_their_existing_surface(
     assert result.matches(request)
     assert host.active_request is None
     assert window.navigation_calls == [panel_index]
-    method = window
-    for attribute in expected_method.split("."):
-        method = getattr(method, attribute)
-    method.assert_called_once_with()
+    attrgetter(expected_method)(window).assert_called_once_with()
 
 
 def test_host_route_table_is_derived_from_typed_handoff_descriptors() -> None:
@@ -206,7 +188,9 @@ def test_host_route_table_is_derived_from_typed_handoff_descriptors() -> None:
         )
 
 
-def _scheduled_acceptance() -> InteractionOutcome:
+def _scheduled_acceptance(
+    scheduled_callbacks: list[InteractionCommandCallbacks] | None = None,
+) -> InteractionOutcome:
     completion = current_interaction_completion()
     assert completion is not None
     callbacks = completion.prepare_command(
@@ -215,28 +199,79 @@ def _scheduled_acceptance() -> InteractionOutcome:
         on_error=None,
     )
     callbacks.mark_started(True)
+    if scheduled_callbacks is not None:
+        scheduled_callbacks.append(callbacks)
     return InteractionOutcome.accepted("Epoch creation was scheduled.")
 
 
-def test_completed_modal_routes_through_concrete_epoch_adapter() -> None:
+@pytest.mark.parametrize(
+    ("command", "fields", "index", "panel", "method"),
+    [
+        (
+            "create_epoch",
+            ("epoch_window",),
+            1,
+            "Preprocess",
+            "preprocess_panel.sidebar.open_epoching",
+        ),
+        (
+            "apply_montage",
+            ("channel_mapping",),
+            0,
+            "Dataset",
+            "dataset_panel.sidebar.open_electrode_layout",
+        ),
+        (
+            "configure_dataset_split",
+            ("split_strategy",),
+            2,
+            "Training",
+            "training_panel.sidebar.split_data",
+        ),
+        (
+            "configure_dataset_split",
+            (),
+            2,
+            "Training",
+            "training_panel.sidebar.split_data",
+        ),
+        (
+            "configure_training",
+            ("training_options",),
+            2,
+            "Training",
+            "training_panel.sidebar.training_setting",
+        ),
+        ("scan_source", (), 0, "Dataset", "dataset_panel.action_handler.import_data"),
+        ("saliency", (), 4, "Visualization", "visualization_panel.compute_saliency"),
+    ],
+)
+def test_modal_decisions_route_without_supplying_choices(
+    command, fields, index, panel, method
+):
     window = _main_window()
     host = WorkflowUiHandoffHost(window)
-
-    request = WorkflowUiHandoffRequest.for_decision(
-        "create_epoch",
-        decision_fields=("epoch_window",),
+    request = (
+        WorkflowUiHandoffRequest.for_action(command)
+        if command == "saliency"
+        else WorkflowUiHandoffRequest.for_decision(command, decision_fields=fields)
     )
     outcome = host.open(request)
-
     assert outcome.status is WorkflowUiHandoffResolutionStatus.COMPLETED
-    assert outcome.request_id == request.request_id
-    assert outcome.command_name == "create_epoch"
-    assert outcome.decision_fields == ("epoch_window",)
-    assert window.navigation_calls == [1]
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
-    window.statusBar.return_value.showMessage.assert_called_with(
-        "Opened Preprocess panel."
-    )
+    assert outcome.matches(request)
+    assert outcome.command_name == command
+    assert outcome.decision_fields == fields
+    assert window.navigation_calls == [index]
+    attrgetter(method)(window).assert_called_once_with()
+    if command == "saliency":
+        window.visualization_panel.sidebar.set_saliency.assert_not_called()
+    if command == "apply_montage":
+        route = host._router.route_for(command)
+        assert route is not None and route.panel is WorkflowPanel.DATASET
+    if command in {"create_epoch", "apply_montage"}:
+        window.statusBar.return_value.showMessage.assert_called_with(
+            f"Opened {panel} panel."
+        )
 
 
 def test_unmaterialized_modal_handoff_defers_without_touching_placeholder() -> None:
@@ -269,230 +304,72 @@ def test_unmaterialized_modal_handoff_defers_without_touching_placeholder() -> N
     )
 
 
-def test_epoch_handoff_leaves_choices_to_existing_dialog() -> None:
+@pytest.mark.parametrize(
+    ("tool", "selected", "other"),
+    [
+        ("select_model", "select_model", "training_setting"),
+        ("configure_training", "training_setting", "select_model"),
+    ],
+)
+def test_cancelled_training_handoff_stops_at_requested_dialog(tool, selected, other):
     window = _main_window()
+    sidebar = window.training_panel.sidebar
+    method = getattr(sidebar, selected)
+    method.return_value = InteractionOutcome.cancelled("Training setup cancelled.")
     host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision(
-        "create_epoch",
-        decision_fields=("epoch_window",),
-    )
-
+    request = _registered_tool_handoff(tool)
     outcome = host.open(request)
-
-    assert outcome.status is WorkflowUiHandoffResolutionStatus.COMPLETED
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
-
-
-def test_dataset_handoff_leaves_choices_to_existing_dialog() -> None:
-    window = _main_window()
-    host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision(
-        "configure_dataset_split",
-        decision_fields=("split_strategy",),
-    )
-
-    outcome = host.open(request)
-
-    assert outcome.status is WorkflowUiHandoffResolutionStatus.COMPLETED
-    window.training_panel.sidebar.split_data.assert_called_once_with()
-
-
-def test_training_handoff_stops_when_model_selection_is_cancelled() -> None:
-    window = _main_window()
-    window.training_panel.sidebar.select_model.return_value = (
-        InteractionOutcome.cancelled("Model selection was cancelled.")
-    )
-    host = WorkflowUiHandoffHost(window)
-    tool = next(tool for tool in get_all_tools() if tool.name == "select_model")
-    effect = tool.execute(None)
-    assert isinstance(effect, UiRequest)
-    request = build_tool_workflow_handoff(effect.params)
-    assert request is not None
-
-    outcome = host.open(request)
-
     assert outcome.status is WorkflowUiHandoffResolutionStatus.CANCELLED
     assert outcome.matches(request)
     assert host.active_request is None
-    window.training_panel.sidebar.select_model.assert_called_once_with()
-    window.training_panel.sidebar.training_setting.assert_not_called()
-
-
-def test_training_options_handoff_preserves_cancelled_outcome() -> None:
-    window = _main_window()
-    window.training_panel.sidebar.training_setting.return_value = (
-        InteractionOutcome.cancelled("Training settings were cancelled.")
-    )
-    host = WorkflowUiHandoffHost(window)
-    tool = next(tool for tool in get_all_tools() if tool.name == "configure_training")
-    effect = tool.execute(None)
-    assert isinstance(effect, UiRequest)
-    request = build_tool_workflow_handoff(effect.params)
-    assert request is not None
-
-    outcome = host.open(request)
-
-    assert outcome.status is WorkflowUiHandoffResolutionStatus.CANCELLED
-    assert outcome.matches(request)
-    assert host.active_request is None
-    window.training_panel.sidebar.training_setting.assert_called_once_with()
-    window.training_panel.sidebar.select_model.assert_not_called()
+    method.assert_called_once_with()
+    getattr(sidebar, other).assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("command_name", "panel_index", "expected_status"),
+    ("command", "abandon", "status"),
     [
-        ("scan_source", 0, WorkflowUiHandoffResolutionStatus.COMPLETED),
-        ("configure_dataset_split", 2, WorkflowUiHandoffResolutionStatus.COMPLETED),
-        (
-            "configure_training",
-            2,
-            WorkflowUiHandoffResolutionStatus.COMPLETED,
-        ),
-        ("saliency", 4, WorkflowUiHandoffResolutionStatus.COMPLETED),
+        ("create_epoch", False, WorkflowUiHandoffResolutionStatus.COMPLETED),
+        ("configure_dataset_split", False, WorkflowUiHandoffResolutionStatus.FAILED),
+        ("create_epoch", True, None),
     ],
 )
-def test_host_owns_modal_route_table_and_outcome_conversion(
-    command_name: str,
-    panel_index: int,
-    expected_status: WorkflowUiHandoffResolutionStatus,
-) -> None:
+def test_pending_epoch_command_resolves_only_the_active_handoff(
+    command, abandon, status
+):
     window = _main_window()
-    host = WorkflowUiHandoffHost(window)
-
-    request = (
-        WorkflowUiHandoffRequest.for_action(command_name)
-        if command_name == "saliency"
-        else WorkflowUiHandoffRequest.for_decision(
-            command_name,
-            decision_fields=("training_options",)
-            if command_name == "configure_training"
-            else (),
-        )
+    scheduled = []
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled)
     )
-    outcome = host.open(request)
-
-    assert outcome.status is expected_status
-    assert window.navigation_calls == [panel_index]
-    if command_name == "saliency":
-        window.visualization_panel.compute_saliency.assert_called_once_with()
-        window.visualization_panel.sidebar.set_saliency.assert_not_called()
-
-
-def test_epoch_handoff_retains_request_until_correlated_terminal_completion() -> None:
-    window = _main_window()
-    scheduled_callbacks = []
-
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
     host = WorkflowUiHandoffHost(window)
     request = WorkflowUiHandoffRequest.for_decision("create_epoch")
     terminal = []
-
     initial = host.open(request, on_terminal=terminal.append)
-
     assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
     assert host.active_request is request
-
-    scheduled_callbacks[0].on_result(
+    if abandon:
+        host.abandon_active()
+    changed = (
+        ChangedState(epoch_changed=True)
+        if command == "create_epoch"
+        else ChangedState(datasets_changed=True)
+    )
+    scheduled[0].on_result(
         CommandResult.success_result(
-            command_name="create_epoch",
-            message="Epoch creation completed.",
+            command_name=command,
+            message="Command completed.",
             state={},
-            changed_state=ChangedState(epoch_changed=True),
+            changed_state=changed,
         )
     )
-
-    assert len(terminal) == 1
-    assert terminal[0].status is WorkflowUiHandoffResolutionStatus.COMPLETED
-    assert terminal[0].request_id == request.request_id
     assert host.active_request is None
-
-
-def test_epoch_handoff_command_mismatch_fails_instead_of_waiting_forever() -> None:
-    window = _main_window()
-    scheduled_callbacks = []
-
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
-    host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    terminal = []
-    initial = host.open(request, on_terminal=terminal.append)
-
-    scheduled_callbacks[0].on_result(
-        CommandResult.success_result(
-            command_name="configure_dataset_split",
-            message="Unexpected dataset completion.",
-            state={},
-            changed_state=ChangedState(datasets_changed=True),
-        )
-    )
-
-    assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-    assert len(terminal) == 1
-    assert terminal[0].status is WorkflowUiHandoffResolutionStatus.FAILED
-    assert host.active_request is None
-
-
-def test_stop_abandons_pending_host_and_late_command_callback_is_harmless() -> None:
-    window = _main_window()
-    scheduled_callbacks = []
-
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
-    host = WorkflowUiHandoffHost(window)
-    terminal = []
-    host.open(
-        WorkflowUiHandoffRequest.for_decision("create_epoch"),
-        on_terminal=terminal.append,
-    )
-
-    host.abandon_active()
-    scheduled_callbacks[0].on_result(
-        CommandResult.success_result(
-            command_name="create_epoch",
-            message="Late epoch completion.",
-            state={},
-            changed_state=ChangedState(epoch_changed=True),
-        )
-    )
-
-    assert terminal == []
-    assert host.active_request is None
+    if abandon:
+        assert terminal == []
+    else:
+        [outcome] = terminal
+        assert outcome.status is status
+        assert outcome.matches(request)
 
 
 def test_mismatched_async_callback_is_rejected_without_resolving_current_request() -> (
@@ -505,29 +382,20 @@ def test_mismatched_async_callback_is_rejected_without_resolving_current_request
     terminal = []
     host.open(request, on_terminal=terminal.append)
 
-    accepted = host.resolve_terminal(
-        InteractionCompletionEvent(
-            request_id="stale-request",
-            command_name=request.command_name,
-            status=InteractionCompletionStatus.COMPLETED,
+    for request_id, command in (
+        ("stale-request", request.command_name),
+        (request.request_id, "configure_dataset_split"),
+    ):
+        accepted = host.resolve_terminal(
+            InteractionCompletionEvent(
+                request_id=request_id,
+                command_name=command,
+                status=InteractionCompletionStatus.COMPLETED,
+            )
         )
-    )
-
-    assert accepted is False
-    assert terminal == []
-    assert host.active_request is request
-
-    mismatched_command = host.resolve_terminal(
-        InteractionCompletionEvent(
-            request_id=request.request_id,
-            command_name="configure_dataset_split",
-            status=InteractionCompletionStatus.COMPLETED,
-        )
-    )
-
-    assert mismatched_command is False
-    assert terminal == []
-    assert host.active_request is request
+        assert accepted is False
+        assert terminal == []
+        assert host.active_request is request
 
 
 def test_malformed_async_callback_fails_current_request_instead_of_sticking() -> None:
@@ -586,27 +454,6 @@ def test_epoch_handoff_without_registered_command_returns_failed_resolution() ->
 
     assert outcome.status is WorkflowUiHandoffResolutionStatus.FAILED
     assert host.active_request is None
-
-
-def test_montage_handoff_uses_existing_dialog_without_supplied_choices() -> None:
-    window = _main_window()
-    host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision(
-        "apply_montage",
-        decision_fields=("channel_mapping",),
-    )
-
-    outcome = host.open(request)
-
-    assert outcome.status is WorkflowUiHandoffResolutionStatus.COMPLETED
-    assert window.navigation_calls == [0]
-    window.dataset_panel.sidebar.open_electrode_layout.assert_called_once_with()
-    window.statusBar.return_value.showMessage.assert_called_with(
-        "Opened Dataset panel."
-    )
-    route = host._router.route_for("apply_montage")
-    assert route is not None
-    assert route.panel is WorkflowPanel.DATASET
 
 
 def test_montage_navigation_failure_returns_correlated_failed_resolution() -> None:

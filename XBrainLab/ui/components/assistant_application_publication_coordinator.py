@@ -12,7 +12,7 @@ from XBrainLab.backend.application import (
     ApplicationService,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,

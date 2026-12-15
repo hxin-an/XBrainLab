@@ -15,16 +15,14 @@ from typing import Any, cast
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 
-from XBrainLab.backend.application import CommandName
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.chat_contract import LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
 )
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
-from XBrainLab.llm.tools import AVAILABLE_TOOLS
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
-    APPLICATION_COMMAND_TOOLS,
     ToolAvailabilityContext,
 )
 from XBrainLab.llm.tools.result_contract import (
@@ -34,7 +32,6 @@ from XBrainLab.llm.tools.result_contract import (
     redact_public_text,
     safe_unexpected_failure,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 from XBrainLab.product_language import ASSISTANT_CANCELLED_MESSAGE
 
 from .assembler import ContextAssembler, PromptToolPublication
@@ -45,6 +42,7 @@ from .assistant_activity import (
     AssistantTurnActivityPhase,
 )
 from .confirmation import (
+    AgentConfirmationRequest,
     AgentConfirmationResolution,
     AgentConfirmationResolutionStatus,
     running_training_identity,
@@ -62,7 +60,6 @@ from .parser import (
 from .pending_interaction import (
     PendingConfirmationDecision,
     PendingInteractionCoordinator,
-    PendingWorkflowHandoffDecision,
 )
 from .rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from .response_presentation import (
@@ -96,7 +93,7 @@ from .tool_execution_coordinator import (
     ToolExecutionCoordinator,
     ToolExecutionOutcome,
 )
-from .tool_feedback import format_tool_output, summarize_tool_result
+from .tool_feedback import execution_feedback, format_tool_output, summarize_tool_result
 from .turn import (
     AssistantDebugToolRequest,
     AssistantGenerationDispatchAcknowledgement,
@@ -119,6 +116,7 @@ from .ui_handoff import (
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
     WorkflowUiHandoffSurfaceKind,
+    WorkflowUiHandoffTransitionStatus,
     build_tool_workflow_handoff,
     workflow_ui_handoff_route_for,
 )
@@ -198,31 +196,18 @@ class _BestEffortGenerationObservers:
 
 
 class LLMController(QObject):
-    """Central controller for the LLM agent.
+    """Verify one model proposal per turn and finish at its tool or UI result.
 
-    Builds a strict decision request, verifies one model proposal, and finishes
-    after its tool result or UI handoff. Format recovery happens before a valid
-    proposal; tool failures do not trigger another model generation.
-
-    Attributes:
-        study: The application Study object providing experiment state.
-        registry: Tool registry holding all registered tools.
-        assembler: Context assembler for building system prompts.
-        verifier: Verification layer for validating tool calls.
-        worker_thread: Background QThread running the AgentWorker.
-        worker: AgentWorker performing LLM inference.
-        history: List of message dicts representing conversation history.
-        current_response: Accumulated text of the current LLM response.
-        is_processing: Flag indicating whether a generation is in progress.
-
+    Only invalid model format can trigger another generation. Host admission
+    and worker callbacks stay on the controller's Qt thread.
     """
 
     # Signals to UI
     response_presentation_ready = pyqtSignal(object)
     generation_event = pyqtSignal(object)
-    processing_finished = pyqtSignal()  # ROBUST: New signal for UI to stop spinner
+    processing_finished = pyqtSignal()
     turn_finished = pyqtSignal(object)
-    status_update = pyqtSignal(str)  # status message
+    status_update = pyqtSignal(str)
     error_occurred = pyqtSignal(str)  # error message
     panel_navigation_requested = pyqtSignal(object)
     application_command_completed = pyqtSignal(object)
@@ -253,16 +238,6 @@ class LLMController(QObject):
         worker_factory: Callable[[], AgentWorker] | None = None,
         rag_enabled: bool = True,
     ) -> None:
-        """Initializes the LLMController.
-
-        Sets up the tool registry, context assembler, verification layer,
-        RAG retriever, and background worker thread.
-
-        Args:
-            study: The application Study object providing experiment context.
-            rag_lifecycle: Optional lifecycle owner injected by tests or hosts.
-
-        """
         if type(rag_enabled) is not bool:
             raise TypeError("rag_enabled must be a frozen boolean")
         super().__init__()
@@ -273,26 +248,20 @@ class LLMController(QObject):
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._tool_attempt_session = AssistantToolAttemptSession()
 
-        # Initialize Tool Registry & Assembler
-        self.registry = ToolRegistry()
-        for tool in AVAILABLE_TOOLS:
-            self.registry.register(tool)
-
+        self.registry = tool_catalog()
         self.assembler = ContextAssembler(self.registry, self.study)
         self.verifier = VerificationLayer(
             tool_schemas={
-                tool.name: tool.parameters for tool in self.registry.get_all_tools()
+                tool.name: tool.parameters for tool in self.registry.values()
             },
         )
 
-        # The lifecycle is the sole owner of retriever work and cleanup.
         self._rag_lifecycle = (
             rag_lifecycle
             if rag_lifecycle is not None
             else ProcessRAGRetrieverLifecycle()
         )
 
-        # Setup Worker in separate thread to avoid blocking UI during load/inference
         self.worker_thread = QThread()
         worker = (worker_factory or AgentWorker)()
         self.worker: AgentWorker | None = worker
@@ -305,30 +274,19 @@ class LLMController(QObject):
         # These receivers must be Qt slots: the dispatcher moves this controller
         # after construction. Undecorated Python proxies can retain the creating
         # GUI thread and run tool commands there despite the controller's affinity.
-        worker.generation_chunk_received.connect(self._on_chunk_received)
-        worker.generation_finished.connect(self._on_generation_finished)
-        worker.generation_error.connect(self._on_generation_error)
-        worker.generation_dispatch_acknowledged.connect(
-            self._on_generation_dispatch_acknowledged
-        )
-        worker.error.connect(self._on_runtime_error)
-        worker.log.connect(self.status_update)
+        for signal, slot in self._worker_callbacks(worker):
+            signal.connect(slot)
+        # Shutdown acknowledgement must survive the late-callback fence on timeout.
+        worker.shutdown_finished.connect(self._on_worker_shutdown_finished)
 
-        # Connect control signals
         self.sig_initialize.connect(worker.initialize_agent)
         self._sig_dispatch_generation.connect(worker.generate_from_messages)
-        self.sig_reinit.connect(worker.reinitialize_agent)  # M3.4
+        self.sig_reinit.connect(worker.reinitialize_agent)
         self.sig_cancel_generation.connect(worker.cancel_generation)
         # Worker affinity is the dedicated thread, so AutoConnection queues cleanup.
         self.sig_shutdown_worker.connect(worker.shutdown)
-        worker.generation_stop_finished.connect(
-            self._on_generation_stop_finished,
-        )
-        worker.runtime_snapshot_changed.connect(self._on_runtime_snapshot_changed)
-        worker.shutdown_finished.connect(self._on_worker_shutdown_finished)
         self.sig_rag_context_ready.connect(self._on_rag_context_ready)
 
-        # Start thread
         self.worker_thread.start()
 
         self.current_response = ""
@@ -338,10 +296,8 @@ class LLMController(QObject):
         )
         self.is_processing = False
 
-        # Metrics tracker
         self.metrics = AgentMetricsTracker()
 
-        # Robustness State
         self._strict_envelope_recovery_policy = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY
 
         # The model proposes commands; this deterministic policy boundary owns
@@ -355,7 +311,6 @@ class LLMController(QObject):
             self.study,
             self.registry,
             self.metrics,
-            block_policy=self._tool_attempt_coordinator,
             emit_status=self.status_update.emit,
             emit_application_command_started=self.application_command_started.emit,
             emit_application_command_completed=self.application_command_completed.emit,
@@ -367,9 +322,7 @@ class LLMController(QObject):
     def _initialize_shutdown_lifecycle(self) -> None:
         """Initialize the controller-owned, signal-driven shutdown state."""
         self._closing = False
-        self._closed = False
         self._shutdown_phase = _ControllerShutdownPhase.OPEN
-        self._shutdown_preamble_complete = False
         self._rag_shutdown_clean = True
         self._shutdown_timeout_timer = QTimer(self)
         self._shutdown_timeout_timer.setSingleShot(True)
@@ -381,12 +334,15 @@ class LLMController(QObject):
     @property
     def accepts_commands(self) -> bool:
         """Return whether this controller may accept new product commands."""
-        return not self._closing and not self._closed
+        return not self._closing
 
     @property
     def shutdown_in_progress(self) -> bool:
         """Return whether asynchronous worker ownership is still being released."""
-        return self._closing and not self._closed
+        return (
+            self._closing
+            and self._shutdown_phase is not _ControllerShutdownPhase.CLOSED
+        )
 
     @property
     def pending_interactions(self) -> PendingInteractionCoordinator:
@@ -404,14 +360,15 @@ class LLMController(QObject):
         decision_owner: AssistantDecisionOwner | None = None,
     ) -> None:
         """Publish transient assistant activity without duplicating workflow truth."""
+        correlation = self._turn_orchestrator.correlation
         self.activity_changed.emit(
             AssistantTurnActivity(
                 phase=phase,
                 command_name=command_name,
                 request_id=request_id,
                 message=message,
-                turn_id=self._turn_orchestrator.host_turn_id,
-                generation=self._turn_orchestrator.host_turn_generation,
+                turn_id=correlation.turn_id if correlation else None,
+                generation=correlation.generation if correlation else None,
                 attention_kind=attention_kind,
                 decision_owner=decision_owner,
             )
@@ -422,7 +379,6 @@ class LLMController(QObject):
         text: str,
         *,
         kind: AssistantResponseKind = AssistantResponseKind.MESSAGE,
-        marks_current_turn: bool = True,
     ) -> None:
         """Publish one opaque, typed response to the product transcript.
 
@@ -436,23 +392,10 @@ class LLMController(QObject):
             kind=kind,
         )
         self.response_presentation_ready.emit(presentation)
-        if marks_current_turn:
-            self._tool_attempt_session.mark_response_visible()
-
-    @staticmethod
-    def _workflow_handoff_decision_owner(
-        command_name: CommandName | str,
-    ) -> AssistantDecisionOwner | None:
-        """Identify the existing product surface that owns one UI handoff."""
-        route = workflow_ui_handoff_route_for(command_name)
-        return route.decision_owner if route is not None else None
+        self._tool_attempt_session.visible_response_sent = True
 
     def initialize(self, launch_spec: AssistantRuntimeLaunchSpec):
-        """Initializes the underlying worker engine and RAG retriever.
-
-        Emits the initialization signal to the worker thread and starts
-        RAG initialization through the owned lifecycle helper.
-        """
+        """Launch the worker and optional retriever without blocking the UI."""
         if self._reject_command_while_closing("initialize"):
             return
         if not isinstance(launch_spec, AssistantRuntimeLaunchSpec):
@@ -472,13 +415,6 @@ class LLMController(QObject):
         self._conversation.messages = value
 
     def _append_history(self, role: str, content: str):
-        """Appends a message to history and prunes to the sliding window.
-
-        Args:
-            role: Source role (``'user'``, ``'assistant'``, or ``'internal'``).
-            content: The message text.
-
-        """
         self._conversation.append(role, content)
 
     @pyqtSlot(object)
@@ -489,18 +425,32 @@ class LLMController(QObject):
         """Start one host-correlated request without replacing an active turn."""
         if not isinstance(payload, AssistantTurnRequest):
             raise TypeError("Assistant user turn must use AssistantTurnRequest.")
+        return self._deliver_host_turn(payload)
+
+    def _deliver_host_turn(
+        self,
+        payload: AssistantTurnRequest | AssistantDebugToolRequest,
+    ) -> AssistantTurnDeliveryAcknowledgement:
         try:
             rejection = self._reject_unavailable_host_turn(payload)
             if rejection is not None:
                 return rejection
-            self._turn_orchestrator.bind_host_turn(payload)
-            self._handle_admitted_user_input(payload.text)
+            self._turn_orchestrator.bind_correlation(payload.correlation)
+            if isinstance(payload, AssistantTurnRequest):
+                self._handle_admitted_user_input(payload.text)
+            else:
+                self._execute_admitted_debug_tool(payload)
         except Exception as exc:
+            debug = isinstance(payload, AssistantDebugToolRequest)
             failure = safe_unexpected_failure(
                 logger,
                 exc,
-                boundary="assistant_turn_controller",
-                operation="deliver_host_turn",
+                boundary="assistant_debug_controller"
+                if debug
+                else "assistant_turn_controller",
+                operation=payload.tool_name
+                if isinstance(payload, AssistantDebugToolRequest)
+                else "deliver_host_turn",
             )
             self._finish_turn_delivery_error(payload)
             return AssistantTurnDeliveryAcknowledgement(
@@ -521,7 +471,7 @@ class LLMController(QObject):
         if not self.accepts_commands:
             reason = "closing"
         elif (
-            self._turn_orchestrator.has_active_host_turn
+            self._turn_orchestrator.correlation is not None
             or self.is_processing
             or self.pending_interactions.has_pending
         ):
@@ -550,7 +500,7 @@ class LLMController(QObject):
         request: AssistantTurnRequest | AssistantDebugToolRequest,
     ) -> None:
         """Release controller state before reporting a host setup failure."""
-        if self._active_turn_correlation() != request.correlation:
+        if self._turn_orchestrator.correlation != request.correlation:
             return
         self._rollback_failed_turn_setup()
         self._emit_processing_finished("delivery_error")
@@ -601,64 +551,27 @@ class LLMController(QObject):
                 AssistantTurnTerminal(correlation=correlation, outcome=outcome)
             )
 
-    def _active_turn_correlation(self) -> AssistantTurnCorrelation | None:
-        return self._turn_orchestrator.correlation
-
     def _require_active_turn_correlation(self) -> AssistantTurnCorrelation:
-        correlation = self._active_turn_correlation()
+        correlation = self._turn_orchestrator.correlation
         if correlation is None:
             raise RuntimeError("Assistant response has no active turn correlation.")
         return correlation
 
     def _handle_admitted_user_input(self, text: str) -> None:
-        """Start input previously admitted through ``handle_user_turn``.
-
-        Appends the user message to history, schedules RAG retrieval through
-        the owned lifecycle, and returns without waiting for embeddings.  LLM
-        generation starts only when the current-turn RAG result is delivered
-        back to this controller through the Qt queued signal.
-
-        Args:
-            text: The user's input text.
-
-        """
-        if self._reject_command_while_closing("handle user input"):
-            return
-        if not text.strip():
-            return
-        self._require_active_turn_correlation()
-
-        # RACE CONDITION FIX: Prevent re-entry if already generating or loading
-        if self.is_processing or self.pending_interactions.has_pending:
-            logger.warning("User input ignored - Agent is busy.")
-            self._publish_response(
-                "The assistant is still processing the previous request. "
-                "Stop it or wait for the current response before sending again.",
-                kind=AssistantResponseKind.BLOCKED,
-                marks_current_turn=False,
-            )
-            return
-
+        """Start a nonempty request after host admission."""
         self.is_processing = True
         self.status_update.emit("Thinking...")
         self._publish_activity(AssistantTurnActivityPhase.PREPARING)
 
-        # Start metrics for this turn
         turn = self.metrics.start_turn()
         turn.input_chars += len(text)
 
         try:
-            # 1. Update History
             self._append_history("user", text)
-
             self._reset_user_turn_state()
             turn_id = self._begin_rag_turn()
             self.assembler.clear_context()
-
-            # 2. Retrieve RAG Context (Examples) off the GUI thread.
-            if not self._rag_enabled:
-                self._on_rag_context_ready(turn_id, text, "", "")
-            else:
+            if self._rag_enabled:
                 requested = self._rag_lifecycle.retrieve(
                     turn_id,
                     self.assembler.retrieval_query(text),
@@ -666,8 +579,9 @@ class LLMController(QObject):
                     allowed_tool_names=self.assembler.rag_allowed_tool_names(),
                 )
                 self._observe_decision("rag_request", enabled=True, accepted=requested)
-                if not requested:
-                    self._on_rag_context_ready(turn_id, text, "", "")
+                if requested:
+                    return
+            self._on_rag_context_ready(turn_id, text, "", "")
         except Exception as exc:
             failure = safe_unexpected_failure(
                 logger,
@@ -727,7 +641,7 @@ class LLMController(QObject):
         error: str,
     ) -> None:
         """Start generation only for the still-current user turn."""
-        if not self.is_processing or self._closing or self._closed:
+        if not self.is_processing or not self.accepts_commands:
             return
 
         if not self._turn_orchestrator.accept_rag_result(turn_id):
@@ -750,11 +664,7 @@ class LLMController(QObject):
             self._finish_generation_request_failure(generation_error)
 
     def _generate_response(self) -> bool:
-        """Triggers LLM generation based on the current history.
-
-        Builds the full message list via the assembler, resets the
-        response accumulator, and emits signals to the worker thread.
-        """
+        """Dispatch one correlated request with its exact tool publication."""
         if not self._turn_orchestrator.begin_generation_dispatch():
             logger.warning(
                 "Ignored reentrant assistant generation dispatch for the active turn."
@@ -767,11 +677,7 @@ class LLMController(QObject):
             )
             request = request.correlated(self._turn_orchestrator.begin_generation())
             messages = request.to_model_messages()
-            publication = getattr(
-                self.assembler,
-                "latest_tool_publication",
-                None,
-            )
+            publication = getattr(self.assembler, "latest_tool_publication", None)
             self._turn_orchestrator.set_active_publication(
                 publication
                 if isinstance(publication, PromptToolPublication)
@@ -812,7 +718,7 @@ class LLMController(QObject):
             return
         if self._turn_orchestrator.cancelled:
             return
-        if self._closing or self._closed:
+        if not self.accepts_commands:
             return
         if not self._turn_orchestrator.acknowledge_generation_dispatch(
             payload.generation_id,
@@ -823,8 +729,6 @@ class LLMController(QObject):
                     "Ignored assistant generation start without acceptance for %s.",
                     redact_public_text(payload.generation_id),
                 )
-            return
-        if payload.phase is AssistantGenerationDispatchPhase.ACCEPTED:
             return
         if payload.phase is not AssistantGenerationDispatchPhase.STARTED:
             return
@@ -870,22 +774,13 @@ class LLMController(QObject):
         generation_id: int,
         chunk: str,
     ):
-        """Accumulate a worker chunk until the response is classified.
-
-        The full generation is buffered until completion so a model cannot leak
-        a late or prose-prefixed tool JSON object into the product transcript.
-
-        Args:
-            chunk: A text fragment received from the LLM generation stream.
-
-        """
+        """Keep even prose-prefixed tool JSON private until classification."""
         if generation_id != self._turn_orchestrator.active_generation_id:
             return
         if (
             not self.is_processing
             or self._turn_orchestrator.cancelled
-            or self._closing
-            or self._closed
+            or not self.accepts_commands
         ):
             return
         if chunk == "":
@@ -900,7 +795,6 @@ class LLMController(QObject):
         )
         self.current_response += chunk
 
-        # Track output chars
         if self.metrics.current_turn:
             self.metrics.current_turn.output_chars += len(chunk)
 
@@ -910,11 +804,7 @@ class LLMController(QObject):
         generation_id: int,
         _messages: list[Any],
     ):
-        """Handles completion of one LLM generation turn.
-
-        Parses the accumulated response for tool commands, retries on
-        broken JSON, or finalizes the turn if no commands are found.
-        """
+        """Classify the complete response before publishing any user-facing text."""
         if not self._arbitrate_generation_terminal(
             generation_id,
             AssistantGenerationEventPhase.FINISHED,
@@ -958,33 +848,15 @@ class LLMController(QObject):
             message,
             kind=AssistantResponseKind.ERROR,
         )
-        self.status_update.emit("Empty response")
-        self._publish_activity(
-            AssistantTurnActivityPhase.NEEDS_ATTENTION,
-            message=message,
-            attention_kind=AssistantAttentionKind.ERROR,
+        self._finish_error_activity(
+            message, status="Empty response", outcome="empty_response"
         )
-        self.is_processing = False
-        self._emit_processing_finished("empty_response")
 
     def _handle_tool_envelope_failure(
         self,
         envelope: ToolEnvelopeParseResult,
     ) -> bool:
-        """Retry a model response that violates the product tool envelope.
-
-        Only a ``FORMAT_ERROR`` result enters this path. A normal user-facing
-        answer remains ``NO_TOOL`` and a valid envelope proceeds to policy
-        verification. The malformed response is never executed or shown.
-
-        Args:
-            envelope: Typed strict-parser classification for the response.
-
-        Returns:
-            ``True`` if a retry was triggered (caller should return early),
-            ``False`` otherwise.
-
-        """
+        """Consume choose-one, format retry or exhaustion before proposal admission."""
         decision = self._strict_envelope_recovery_policy.decide(
             StrictEnvelopeRecoveryRequest(
                 envelope=envelope,
@@ -1026,14 +898,9 @@ class LLMController(QObject):
         message = STRICT_ENVELOPE_EXHAUSTED_MESSAGE
         self._publish_response(message, kind=AssistantResponseKind.ERROR)
         self.metrics.finish_turn()
-        self.status_update.emit("Invalid assistant action")
-        self._publish_activity(
-            AssistantTurnActivityPhase.NEEDS_ATTENTION,
-            message=message,
-            attention_kind=AssistantAttentionKind.ERROR,
+        self._finish_error_activity(
+            message, status="Invalid assistant action", outcome="invalid_action"
         )
-        self.is_processing = False
-        self._emit_processing_finished("invalid_action")
         return True
 
     def _process_tool_call(self, command: ToolCommand, response_text: str) -> None:
@@ -1083,7 +950,7 @@ class LLMController(QObject):
 
     def _observe_decision(self, kind: str, **details: Any) -> None:
         """Publish copied diagnostics without granting observers execution ownership."""
-        correlation = self._active_turn_correlation()
+        correlation = self._turn_orchestrator.correlation
         try:
             self.decision_observed.emit(
                 deepcopy(
@@ -1138,13 +1005,10 @@ class LLMController(QObject):
     def _request_tool_confirmation(
         self,
         decision: ToolAttemptDecision,
-        context: ToolAvailabilityContext | None = None,
     ) -> None:
         """Pause one proposal at its backend or tool confirmation boundary."""
         cmd = decision.command_name
-        request = self._tool_attempt_coordinator.build_confirmation_request(
-            decision, context
-        )
+        request = self._tool_attempt_coordinator.build_confirmation_request(decision)
         self.pending_interactions.begin_confirmation(decision, request)
         self.status_update.emit(f"Waiting for confirmation: {cmd}")
         self._publish_activity(
@@ -1159,11 +1023,9 @@ class LLMController(QObject):
         self,
         decision: ToolAttemptDecision,
         *,
-        after_confirmation: bool = False,
-        request_id: str = "",
+        confirmation: AgentConfirmationRequest | None = None,
         execution_params: dict[str, Any] | None = None,
         execution_context: ToolAvailabilityContext | None = None,
-        expected_publication_generation: int | None = None,
     ) -> None:
         """Execute one verified decision, then finish or wait for its UI result."""
         cmd = decision.command_name
@@ -1172,12 +1034,12 @@ class LLMController(QObject):
             ToolAvailabilityContext,
             decision.context,
         )
-        status_prefix = "Executing confirmed" if after_confirmation else "Executing"
+        status_prefix = "Executing confirmed" if confirmation else "Executing"
         self.status_update.emit(f"{status_prefix}: {cmd}...")
         self._publish_activity(
             AssistantTurnActivityPhase.RUNNING_COMMAND,
             command_name=cmd,
-            request_id=request_id,
+            request_id=confirmation.request_id if confirmation else "",
         )
         companion_target = _DIRECT_ACTION_PANEL_TARGETS.get(cmd)
         if companion_target is not None:
@@ -1185,77 +1047,50 @@ class LLMController(QObject):
                 AssistantPanelNavigationRequest(target=companion_target)
             )
         self._tool_attempt_session.begin_execution()
-        if expected_publication_generation is None:
-            outcome = self._execute_tool_no_loop(
-                cmd,
-                params,
-                context=tool_context,
-            )
-        else:
-            outcome = self._execute_tool_no_loop(
-                cmd,
-                params,
-                context=tool_context,
-                expected_publication_generation=expected_publication_generation,
-            )
-        presented = self._present_tool_execution_outcome(decision, outcome)
-        if presented is None:
-            return
-        success, result, requested_ui = presented
-        if requested_ui:
-            is_panel_navigation = (
-                isinstance(result, UiRequest)
-                and result.kind is UiRequestKind.SWITCH_PANEL
-            )
-            if (
-                not is_panel_navigation
-                and self.pending_interactions.workflow_handoff is None
-            ):
-                self._finalize_turn_after_tool("failed")
-            return
-        if not success:
-            self._handle_tool_failure(result)
-            return
-        self._handle_tool_success(command_name=cmd)
+        outcome = self._tool_execution_coordinator.execute(
+            cmd,
+            params,
+            context=tool_context,
+            expected_publication_generation=confirmation.publication_generation
+            if confirmation
+            else None,
+        )
+        self._present_tool_execution_outcome(decision, outcome)
 
     def _present_tool_execution_outcome(
         self,
         decision: ToolAttemptDecision,
         outcome: ToolExecutionOutcome,
-    ) -> tuple[bool, ToolCommandResult | UiRequest, bool] | None:
-        """Publish one result or pause it at the resource confirmation boundary."""
+    ) -> None:
+        """Publish once, before any UI signal that can synchronously finish the turn."""
         cmd = decision.command_name
         success, result = outcome.success, outcome.result
-        self._tool_attempt_session.record_summary(
-            summarize_tool_result(cmd, success, result),
-            tool_result_response_kind(success, result),
-        )
         resource_boundary = self._tool_attempt_coordinator.resource_confirmation(
             decision,
             result,
         )
-        if resource_boundary is not None:
-            if resource_boundary.action is ToolAttemptAction.CONFIRMATION_REQUIRED:
-                context = cast(ToolAvailabilityContext, resource_boundary.context)
-                self._request_tool_confirmation(resource_boundary, context)
-                self._append_history(
-                    "internal",
-                    f"Tool Output: {format_tool_output(cmd, success, result)}",
-                )
-            else:
-                blocked_result = cast(ToolCommandResult, resource_boundary.result)
-                self._handle_tool_attempt_blocked(
-                    cmd,
-                    blocked_result,
-                    feedback=resource_boundary.feedback,
-                )
-            return None
-        requested_ui = self._handle_tool_result_logic(result)
-        self._append_history(
-            "internal",
-            f"Tool Output: {format_tool_output(cmd, success, result)}",
+        if resource_boundary is not None and (
+            resource_boundary.action is not ToolAttemptAction.CONFIRMATION_REQUIRED
+        ):
+            self._tool_attempt_session.record_summary(
+                summarize_tool_result(cmd, success, result),
+                tool_result_response_kind(success, result),
+            )
+            self._present_tool_attempt_boundary(resource_boundary)
+            return
+        summary, trace = execution_feedback(cmd, success, result)
+        self._tool_attempt_session.record_summary(
+            summary, tool_result_response_kind(success, result)
         )
-        return success, result, requested_ui
+        self._append_history("internal", f"Tool Output: {trace}")
+        if resource_boundary is not None:
+            self._request_tool_confirmation(resource_boundary)
+            return
+        if self._handle_tool_result_logic(result):
+            # Completion belongs to the correlated UI callback even if it has
+            # already consumed the pending request by the time emit returns.
+            return
+        self._finalize_turn_after_tool(terminal_outcome_for_result(success, result))
 
     def _handle_tool_attempt_blocked(
         self,
@@ -1300,25 +1135,6 @@ class LLMController(QObject):
         )
         self._finalize_turn_after_tool("blocked" if blocked else "failed")
 
-    def _handle_tool_failure(
-        self,
-        result: ToolCommandResult | UiRequest,
-    ) -> None:
-        """Finish after one executed command failure without model continuation."""
-        self._finalize_turn_after_tool(terminal_outcome_for_result(False, result))
-
-    def _handle_tool_success(
-        self,
-        *,
-        command_name: str,
-    ) -> None:
-        """Finish after one trusted tool result; each user turn owns one action."""
-        logger.info(
-            "Assistant completed one action for this turn: %s",
-            redact_public_text(command_name),
-        )
-        self._finalize_turn_after_tool()
-
     def _finalize_turn_after_tool(self, outcome: str = "completed"):
         """Finalizes the turn after tool execution.
 
@@ -1328,16 +1144,16 @@ class LLMController(QObject):
             logger.error("Refused to finalize while a workflow UI handoff is pending")
             self.status_update.emit("Waiting for XBrainLab settings to finish.")
             return
-        terminal = self._tool_attempt_session.arbitrate_terminal_response(
-            "Tool execution finished, but no assistant message was produced."
-        )
-        if terminal.text is not None:
+        session = self._tool_attempt_session
+        if not session.visible_response_sent:
             self._publish_response(
-                terminal.text,
-                kind=terminal.kind,
-                marks_current_turn=False,
+                session.last_tool_summary
+                or "Tool execution finished, but no assistant message was produced.",
+                kind=session.last_tool_summary_kind,
             )
-        self._tool_attempt_session.commit_terminal_response(terminal)
+        self._finish_ready_turn(outcome)
+
+    def _finish_ready_turn(self, outcome: str = "completed") -> None:
         self.metrics.finish_turn()
         self.status_update.emit("Ready")
         self._publish_activity(AssistantTurnActivityPhase.IDLE)
@@ -1362,16 +1178,13 @@ class LLMController(QObject):
         if resolution.decision is PendingConfirmationDecision.NO_PENDING:
             logger.warning("Ignored confirmation resolution with no pending action")
             return
-        if resolution.decision is PendingConfirmationDecision.DUPLICATE:
+        if resolution.decision in {
+            PendingConfirmationDecision.DUPLICATE,
+            PendingConfirmationDecision.STALE,
+        }:
             logger.warning(
-                "Ignored duplicate assistant confirmation for %s (%s)",
-                typed_payload.command_name,
-                typed_payload.request_id,
-            )
-            return
-        if resolution.decision is PendingConfirmationDecision.STALE:
-            logger.warning(
-                "Ignored stale assistant confirmation for %s (%s)",
+                "Ignored %s assistant confirmation for %s (%s)",
+                resolution.decision.value,
                 typed_payload.command_name,
                 typed_payload.request_id,
             )
@@ -1395,32 +1208,14 @@ class LLMController(QObject):
             )
             self.status_update.emit("Action cancelled by user.")
             self.interaction_resolved.emit(interaction_outcome)
-            self._publish_response(
-                interaction_outcome_message(interaction_outcome),
-                kind=interaction_outcome_kind(interaction_outcome),
-            )
-            self._finalize_turn_after_tool("cancelled")
+            self._finish_interaction(interaction_outcome)
             return
 
         current_context = self._tool_attempt_coordinator.context_for(cmd)
-        stale = current_context.generation != request.publication_generation
-        if cmd == "stop_training":
-            original_context = pending.context
-            original_run = (
-                running_training_identity(original_context.state)
-                if isinstance(original_context, ToolAvailabilityContext)
-                and original_context.availability.enabled
-                and original_context.policy_error is None
-                else None
-            )
-            stale = (
-                original_run is None
-                or request.expected_training_run != original_run
-                or running_training_identity(current_context.state) != original_run
-                or not current_context.availability.enabled
-                or current_context.policy_error is not None
-            )
-        if stale:
+        execution_context = self._tool_attempt_coordinator.confirmation_context(
+            pending, request, current_context
+        )
+        if execution_context is None:
             message = (
                 "Workflow state changed while this confirmation was open. "
                 "Review the action again before continuing."
@@ -1466,13 +1261,9 @@ class LLMController(QObject):
             return
         self._execute_tool_attempt(
             pending,
-            after_confirmation=True,
-            request_id=request.request_id,
+            confirmation=request,
             execution_params=confirmed_params,
-            execution_context=(
-                pending.context if cmd == "stop_training" else current_context
-            ),
-            expected_publication_generation=request.publication_generation,
+            execution_context=execution_context,
         )
 
     def on_workflow_ui_handoff_resolved(self, payload: object) -> None:
@@ -1486,25 +1277,22 @@ class LLMController(QObject):
             )
         resolution = self.pending_interactions.resolve_workflow_handoff(payload)
         typed_payload = resolution.resolution
-        if resolution.decision is PendingWorkflowHandoffDecision.INVALID:
+        if resolution.decision is WorkflowUiHandoffTransitionStatus.INVALID:
             logger.warning("Ignored invalid workflow UI handoff transition")
             return
-        if resolution.decision is PendingWorkflowHandoffDecision.NO_PENDING:
+        if resolution.decision is WorkflowUiHandoffTransitionStatus.NO_PENDING:
             logger.warning("Ignored workflow UI resolution with no pending request")
             return
         if typed_payload is None:
             logger.error("Workflow handoff coordinator returned no typed resolution")
             return
-        if resolution.decision is PendingWorkflowHandoffDecision.DUPLICATE:
+        if resolution.decision in {
+            WorkflowUiHandoffTransitionStatus.DUPLICATE,
+            WorkflowUiHandoffTransitionStatus.STALE,
+        }:
             logger.warning(
-                "Ignored duplicate workflow UI resolution for %s (%s)",
-                typed_payload.command_name,
-                typed_payload.request_id,
-            )
-            return
-        if resolution.decision is PendingWorkflowHandoffDecision.STALE:
-            logger.warning(
-                "Ignored stale workflow UI resolution for %s (%s)",
+                "Ignored %s workflow UI resolution for %s (%s)",
+                resolution.decision.value,
                 typed_payload.command_name,
                 typed_payload.request_id,
             )
@@ -1514,9 +1302,10 @@ class LLMController(QObject):
         if request is None or outcome is None:
             logger.error("Workflow handoff resolution retained no interaction value")
             return
-        if resolution.decision is PendingWorkflowHandoffDecision.PROGRESS:
-            self._record_ui_handoff_outcome(outcome, progress=True)
-            self.interaction_resolved.emit(outcome)
+        progress = resolution.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
+        self._record_ui_handoff_outcome(outcome, progress=progress)
+        self.interaction_resolved.emit(outcome)
+        if progress:
             self._publish_activity(
                 AssistantTurnActivityPhase.RUNNING_COMMAND,
                 command_name=request.tool_name,
@@ -1524,8 +1313,9 @@ class LLMController(QObject):
                 message=typed_payload.message,
             )
             return
-        self._record_ui_handoff_outcome(outcome, progress=False)
-        self.interaction_resolved.emit(outcome)
+        self._finish_interaction(outcome)
+
+    def _finish_interaction(self, outcome: AgentInteractionOutcome) -> None:
         self._publish_response(
             interaction_outcome_message(outcome),
             kind=interaction_outcome_kind(outcome),
@@ -1579,10 +1369,10 @@ class LLMController(QObject):
             self.status_update.emit("Existing settings cancelled.")
             return
 
-        outcome_label = {
-            AgentInteractionStatus.BLOCKED: "blocked by workflow state",
-            AgentInteractionStatus.UNAVAILABLE: "unavailable",
-            AgentInteractionStatus.FAILED: "unable to open",
+        outcome_label, status_text = {
+            AgentInteractionStatus.BLOCKED: ("blocked by workflow state", "blocked"),
+            AgentInteractionStatus.UNAVAILABLE: ("unavailable", "unavailable"),
+            AgentInteractionStatus.FAILED: ("unable to open", "could not be opened"),
         }[status]
         self._append_history(
             "internal",
@@ -1593,152 +1383,59 @@ class LLMController(QObject):
             "action was executed.",
             AssistantResponseKind.MESSAGE,
         )
-        self.status_update.emit(
-            {
-                AgentInteractionStatus.BLOCKED: "Existing settings blocked.",
-                AgentInteractionStatus.UNAVAILABLE: ("Existing settings unavailable."),
-                AgentInteractionStatus.FAILED: (
-                    "Existing settings could not be opened."
-                ),
-            }[status]
-        )
+        self.status_update.emit(f"Existing settings {status_text}.")
 
     def _finalize_turn(self, response_text: str):
-        """Finalizes the turn when no tool commands are present.
-
-        Appends the assistant response to history and emits the
-        ``processing_finished`` signal.
-
-        Args:
-            response_text: The assistant's final response text.
-
-        """
         self._append_history("assistant", response_text)
         self._publish_response(response_text)
-        self.metrics.finish_turn()
-        self.status_update.emit("Ready")
-        self._publish_activity(AssistantTurnActivityPhase.IDLE)
-        self.is_processing = False
-        self._emit_processing_finished()
-
-    def _execute_tool_no_loop(
-        self,
-        command_name,
-        params,
-        *,
-        context: ToolAvailabilityContext | None = None,
-        expected_publication_generation: int | None = None,
-    ) -> ToolExecutionOutcome:
-        """Executes a single tool call without triggering generation.
-
-        Performs an ApplicationService capability-policy check before
-        execution to reject tool calls that are not allowed in the
-        current backend state.
-
-        Args:
-            command_name: Name of the tool to execute.
-            params: Dictionary of parameters to pass to the tool.
-
-        Returns:
-            A typed outcome containing success and the structured tool result.
-
-        """
-        tool_context = context or self._tool_attempt_coordinator.context_for(
-            command_name
-        )
-        bound_generation = expected_publication_generation
-        generation_required = (
-            command_name in APPLICATION_COMMAND_TOOLS
-            and tool_context.availability.enabled
-        )
-        if bound_generation is None and generation_required:
-            bound_generation = tool_context.generation
-        if generation_required and bound_generation is None:
-            tool_context = self._tool_attempt_coordinator.unavailable_context(
-                command_name,
-                "Backend publication generation is unavailable; execution is "
-                "blocked until workflow state can be verified.",
-            )
-        return self._tool_execution_coordinator.execute(
-            command_name,
-            params,
-            context=tool_context,
-            expected_publication_generation=bound_generation,
-        )
+        self._finish_ready_turn()
 
     def _handle_tool_result_logic(
         self,
         result: ToolCommandResult | UiRequest,
     ) -> bool:
-        """Process a typed tool result and emit requested GUI interactions.
-
-        Args:
-            result: The normalized tool result or UI request.
-
-        Returns:
-            ``True`` if the result triggered a UI interaction signal,
-            ``False`` otherwise.
-
-        """
-        if isinstance(result, UiRequest):
-            if result.kind is UiRequestKind.WORKFLOW_HANDOFF:
-                workflow_request = build_tool_workflow_handoff(result.params)
-                if workflow_request is None:
-                    self._publish_response(
-                        "That XBrainLab settings surface is not available.",
-                        kind=AssistantResponseKind.BLOCKED,
-                    )
-                    return False
-                command = workflow_request.command
-                self.pending_interactions.begin_workflow_handoff(workflow_request)
-                route = (
-                    workflow_ui_handoff_route_for(command)
-                    if command is not None
-                    else None
-                )
-                is_action = bool(
-                    route is not None
-                    and route.surface_kind is WorkflowUiHandoffSurfaceKind.ACTION
-                )
-                self._publish_activity(
-                    (
-                        AssistantTurnActivityPhase.RUNNING_COMMAND
-                        if is_action
-                        else AssistantTurnActivityPhase.WAITING_FOR_DECISION
-                    ),
-                    command_name=workflow_request.tool_name,
-                    request_id=workflow_request.request_id,
-                    decision_owner=(
-                        None
-                        if is_action
-                        else self._workflow_handoff_decision_owner(command)
-                    ),
-                )
-                self.workflow_ui_handoff_requested.emit(workflow_request)
-                return True
-            if result.kind is UiRequestKind.SWITCH_PANEL:
-                try:
-                    navigation_request = AssistantPanelNavigationRequest(
-                        target=AssistantPanelTarget(
-                            str(result.params.get("panel", "")).strip().lower()
-                        ),
-                        view_mode=result.params.get("view_mode"),
-                        correlation=self._require_active_turn_correlation(),
-                    )
-                except (TypeError, ValueError):
-                    self._publish_response(
-                        "That XBrainLab view is not available. Choose Dataset, "
-                        "Preprocess, Training, Evaluation, or Visualization.",
-                        kind=AssistantResponseKind.BLOCKED,
-                    )
-                    return False
-                self.panel_navigation_requested.emit(navigation_request)
-                return True
+        """Only a typed UI request can defer completion to a correlated callback."""
+        if not isinstance(result, UiRequest):
             return False
-
-        # Ordinary tool results are presented by the terminal path. Only a typed
-        # UI request can keep this turn open for a later correlated result.
-        return False
+        if result.kind is UiRequestKind.WORKFLOW_HANDOFF:
+            request = build_tool_workflow_handoff(result.params)
+            if request is None:
+                self._publish_response(
+                    "That XBrainLab settings surface is not available.",
+                    kind=AssistantResponseKind.BLOCKED,
+                )
+                return False
+            self.pending_interactions.begin_workflow_handoff(request)
+            route = workflow_ui_handoff_route_for(request.command)
+            self._publish_activity(
+                AssistantTurnActivityPhase.RUNNING_COMMAND
+                if route and route.surface_kind is WorkflowUiHandoffSurfaceKind.ACTION
+                else AssistantTurnActivityPhase.WAITING_FOR_DECISION,
+                command_name=request.tool_name,
+                request_id=request.request_id,
+                decision_owner=route.decision_owner if route else None,
+            )
+            self.workflow_ui_handoff_requested.emit(request)
+            return True
+        if result.kind is not UiRequestKind.SWITCH_PANEL:
+            return False
+        try:
+            navigation = AssistantPanelNavigationRequest(
+                target=AssistantPanelTarget(
+                    str(result.params.get("panel", "")).strip().lower()
+                ),
+                view_mode=result.params.get("view_mode"),
+                correlation=self._require_active_turn_correlation(),
+            )
+        except (TypeError, ValueError):
+            self._publish_response(
+                "That XBrainLab view is not available. Choose Dataset, "
+                "Preprocess, Training, Evaluation, or Visualization.",
+                kind=AssistantResponseKind.BLOCKED,
+            )
+            return False
+        self.panel_navigation_requested.emit(navigation)
+        return True
 
     @pyqtSlot(str)
     def _on_runtime_error(self, error_msg: object) -> None:
@@ -1808,7 +1505,12 @@ class LLMController(QObject):
                 user_facing_generation_error(message),
                 kind=AssistantResponseKind.ERROR,
             )
-        self.status_update.emit("Error")
+        self._finish_error_activity(message, status="Error", outcome=outcome)
+
+    def _finish_error_activity(
+        self, message: str, *, status: str, outcome: str
+    ) -> None:
+        self.status_update.emit(status)
         self._publish_activity(
             AssistantTurnActivityPhase.NEEDS_ATTENTION,
             message=message,
@@ -1817,20 +1519,20 @@ class LLMController(QObject):
         self.is_processing = False
         self._emit_processing_finished(outcome)
 
+    def owned_subprocess_count(self) -> int:
+        """Count live generation and retrieval processes, including during cleanup."""
+        worker = self.worker
+        engine = worker.engine if worker is not None else None
+        return int(engine is not None and engine.is_alive) + int(
+            self._rag_lifecycle.has_active_process
+        )
+
     def close(self) -> bool:
         """Start signal-driven cleanup and report whether ownership is terminal."""
-        if self._closed:
-            if self._rag_shutdown_clean:
-                return True
-            self._rag_shutdown_clean = self._close_rag_lifecycle()
-            self.shutdown_finished.emit(
-                self._rag_shutdown_clean,
-                (
-                    ""
-                    if self._rag_shutdown_clean
-                    else self._rag_shutdown_failure_message()
-                ),
-            )
+        if self._shutdown_phase is _ControllerShutdownPhase.CLOSED:
+            if not self._rag_shutdown_clean:
+                self._rag_shutdown_clean = self._close_rag_lifecycle()
+                self._publish_shutdown_result()
             return self._rag_shutdown_clean
         if self._shutdown_phase in {
             _ControllerShutdownPhase.WORKER_STOPPING,
@@ -1838,29 +1540,26 @@ class LLMController(QObject):
         }:
             return False
 
-        self._closing = True
-        self._prepare_shutdown_once()
+        if not self._closing:
+            self._prepare_shutdown()
         worker = self.worker
-        if worker is None:
+        if worker is None or sip.isdeleted(worker):
             self._request_worker_thread_exit()
-            return self._closed and self._rag_shutdown_clean
-
-        if sip.isdeleted(worker):
-            self._request_worker_thread_exit()
-            return self._closed and self._rag_shutdown_clean
+            return (
+                self._shutdown_phase is _ControllerShutdownPhase.CLOSED
+                and self._rag_shutdown_clean
+            )
 
         self._shutdown_phase = _ControllerShutdownPhase.WORKER_STOPPING
         if not self._shutdown_timeout_timer.isActive():
             self._shutdown_timeout_timer.start(WORKER_SHUTDOWN_TIMEOUT_MS)
         self._request_worker_shutdown()
-        return self._closed
+        return self._shutdown_phase is _ControllerShutdownPhase.CLOSED
 
-    def _prepare_shutdown_once(self) -> None:
-        """Cancel controller-owned work exactly once before worker teardown."""
-        if self._shutdown_preamble_complete:
-            return
-        self._shutdown_preamble_complete = True
-        correlation = self._active_turn_correlation()
+    def _prepare_shutdown(self) -> None:
+        """Fence new turns before any cancellation callback can re-enter close."""
+        self._closing = True
+        correlation = self._turn_orchestrator.correlation
         self.is_processing = False
         self._turn_orchestrator.reset_for_shutdown()
         if correlation is not None:
@@ -1908,7 +1607,7 @@ class LLMController(QObject):
 
     def _request_worker_thread_exit(self) -> None:
         """Request event-loop exit; terminal signals start the native cleanup probe."""
-        if self._closed:
+        if self._shutdown_phase is _ControllerShutdownPhase.CLOSED:
             return
         self._shutdown_phase = _ControllerShutdownPhase.THREAD_STOPPING
         self._shutdown_retry_timer.stop()
@@ -1946,7 +1645,7 @@ class LLMController(QObject):
     @pyqtSlot()
     def _on_shutdown_timeout(self) -> None:
         """Report slow cleanup while retaining ownership until worker success."""
-        if self._closed:
+        if self._shutdown_phase is _ControllerShutdownPhase.CLOSED:
             return
         logger.error(
             "Assistant worker cleanup exceeded %sms; cleanup remains pending",
@@ -1955,10 +1654,9 @@ class LLMController(QObject):
         self._shutdown_timeout_timer.stop()
         worker = self.worker
         if worker is not None and not sip.isdeleted(worker):
-            self._disconnect_worker_callbacks(
-                worker,
-                preserve_shutdown_terminal=True,
-            )
+            for signal, slot in self._worker_callbacks(worker):
+                with suppress(RuntimeError, TypeError):
+                    signal.disconnect(slot)
         if not self._shutdown_retry_timer.isActive():
             self._shutdown_retry_timer.start(WORKER_SHUTDOWN_RETRY_INTERVAL_MS)
         self.shutdown_finished.emit(
@@ -1966,54 +1664,41 @@ class LLMController(QObject):
             "Assistant worker cleanup timed out; cleanup is still pending.",
         )
 
-    def _disconnect_worker_callbacks(
-        self,
-        worker: QObject,
-        *,
-        preserve_shutdown_terminal: bool = False,
-    ) -> None:
-        """Fence late worker signals while preserving terminal cleanup evidence."""
-        bindings = (
-            ("generation_chunk_received", self._on_chunk_received),
-            ("generation_finished", self._on_generation_finished),
-            ("generation_error", self._on_generation_error),
+    def _worker_callbacks(self, worker: AgentWorker):
+        """Worker notifications that must stop when cleanup times out."""
+        return (
+            (worker.generation_chunk_received, self._on_chunk_received),
+            (worker.generation_finished, self._on_generation_finished),
+            (worker.generation_error, self._on_generation_error),
             (
-                "generation_dispatch_acknowledged",
+                worker.generation_dispatch_acknowledged,
                 self._on_generation_dispatch_acknowledged,
             ),
-            ("error", self._on_runtime_error),
-            ("log", self.status_update),
-            ("generation_stop_finished", self._on_generation_stop_finished),
-            ("runtime_snapshot_changed", self._on_runtime_snapshot_changed),
-            ("shutdown_finished", self._on_worker_shutdown_finished),
+            (worker.error, self._on_runtime_error),
+            (worker.log, self.status_update),
+            (worker.generation_stop_finished, self._on_generation_stop_finished),
+            (worker.runtime_snapshot_changed, self._on_runtime_snapshot_changed),
         )
-        for signal_name, slot in bindings:
-            if preserve_shutdown_terminal and signal_name == "shutdown_finished":
-                continue
-            signal = getattr(worker, signal_name, None)
-            if signal is None:
-                continue
-            with suppress(RuntimeError, TypeError):
-                signal.disconnect(slot)
 
-    def _finalize_shutdown(self, detail: str = "") -> None:
+    def _finalize_shutdown(self) -> None:
         """Publish one terminal event without touching released Qt wrappers."""
-        if self._closed:
+        if self._shutdown_phase is _ControllerShutdownPhase.CLOSED:
             return
         self._shutdown_timeout_timer.stop()
         self._shutdown_retry_timer.stop()
         self.worker = None
-        self._closed = True
         self._shutdown_phase = _ControllerShutdownPhase.CLOSED
-        shutdown_ok = self._rag_shutdown_clean
-        terminal_detail = (
-            detail if shutdown_ok else self._rag_shutdown_failure_message()
-        )
-        self.shutdown_finished.emit(shutdown_ok, terminal_detail)
+        self._publish_shutdown_result()
 
-    @staticmethod
-    def _rag_shutdown_failure_message() -> str:
-        return "Assistant retrieval cleanup did not finish; cleanup is still pending."
+    def _publish_shutdown_result(self) -> None:
+        detail = (
+            ""
+            if self._rag_shutdown_clean
+            else (
+                "Assistant retrieval cleanup did not finish; cleanup is still pending."
+            )
+        )
+        self.shutdown_finished.emit(self._rag_shutdown_clean, detail)
 
     def _reject_command_while_closing(self, command: str) -> bool:
         """Reject new work once shutdown starts, while cleanup remains retryable."""
@@ -2089,7 +1774,7 @@ class LLMController(QObject):
                 self.status_update.emit("Stopping...")
                 self._publish_activity(AssistantTurnActivityPhase.STOPPING)
                 self.metrics.finish_turn()
-            if self._turn_orchestrator.waiting_for_rag:
+            if self._turn_orchestrator.active_rag_turn_id is not None:
                 self._invalidate_pending_rag_turn()
                 self._complete_cancelled_turn()
                 return
@@ -2146,12 +1831,7 @@ class LLMController(QObject):
         self._emit_processing_finished("cancelled")
 
     def set_model(self, launch_spec: AssistantRuntimeLaunchSpec):
-        """Forward one pre-resolved model selection to the worker.
-
-        Args:
-            launch_spec: Exact immutable selection resolved by the lifecycle.
-
-        """
+        """Forward one pre-resolved model selection to the worker."""
         if self._reject_command_while_closing("set model"):
             return
         if not isinstance(launch_spec, AssistantRuntimeLaunchSpec):
@@ -2166,7 +1846,7 @@ class LLMController(QObject):
         if self._reject_command_while_closing("reset conversation"):
             return
         if (
-            self._turn_orchestrator.has_active_host_turn
+            self._turn_orchestrator.correlation is not None
             or self.is_processing
             or self.pending_interactions.workflow_handoff is not None
         ):
@@ -2179,10 +1859,7 @@ class LLMController(QObject):
         self.pending_interactions.reset()
         self._turn_orchestrator.reset_conversation()
 
-        # Reset metrics for new conversation
         self.metrics.reset()
-
-        # Clear Assembler context as well
         self.assembler.clear_context()
 
         self.status_update.emit("Conversation reset.")
@@ -2196,63 +1873,21 @@ class LLMController(QObject):
         """Execute one host-correlated diagnostic tool request."""
         if not isinstance(payload, AssistantDebugToolRequest):
             raise TypeError("Assistant debug turns must use AssistantDebugToolRequest.")
-        try:
-            rejection = self._reject_unavailable_host_turn(payload)
-            if rejection is not None:
-                return rejection
-            self._turn_orchestrator.bind_correlation(payload.correlation)
-            self._execute_admitted_debug_tool(
-                payload.tool_name,
-                payload.to_params(),
-                confirmed=payload.confirmed,
-                authorization_text=payload.authorization_text,
-            )
-        except Exception as exc:
-            failure = safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_debug_controller",
-                operation=payload.tool_name,
-            )
-            self._finish_turn_delivery_error(payload)
-            return AssistantTurnDeliveryAcknowledgement(
-                correlation=payload.correlation,
-                phase=AssistantTurnDeliveryPhase.ERROR,
-                message=failure.message,
-            )
-        return AssistantTurnDeliveryAcknowledgement(
-            correlation=payload.correlation,
-            phase=AssistantTurnDeliveryPhase.ACCEPTED,
-        )
+        return self._deliver_host_turn(payload)
 
-    def _execute_admitted_debug_tool(
-        self,
-        tool_name: str,
-        params: dict[str, Any],
-        *,
-        confirmed: bool = False,
-        authorization_text: str = "",
-    ) -> None:
-        """Execute a diagnostic tool after exact host-turn admission.
-
-        Used by Debug Mode to invoke tools manually.  The call and its
-        result are recorded in conversation history.
-
-        Args:
-            tool_name: Name of the tool to execute.
-            params: Dictionary of parameters for the tool.
-
-        """
-        self._require_active_turn_correlation()
+    def _execute_admitted_debug_tool(self, request: AssistantDebugToolRequest) -> None:
+        """Exercise the registered tool boundary without accepting model authority."""
+        params = request.to_params()
+        tool_name = request.tool_name
         self._reset_user_turn_state()
         reserved_response = tool_name == MODEL_RESPONSE_TOOL_NAME
-        safe_tool_name = (
-            tool_name
-            if reserved_response
+        known = (
+            reserved_response
             or AGENT_ACTION_CONTRACTS.contract_for(tool_name) is not None
-            else "unknown_debug_tool"
         )
-        safe_tool_name = redact_public_text(safe_tool_name)
+        safe_tool_name = redact_public_text(
+            tool_name if known else "unknown_debug_tool"
+        )
         logger.info(
             "Debug execution requested for %s (parameter count: %d)",
             safe_tool_name,
@@ -2261,14 +1896,14 @@ class LLMController(QObject):
 
         self.is_processing = True
         self._append_history("internal", f"[DEBUG] Tool Call: {safe_tool_name}")
-        if confirmed:
+        if request.confirmed:
             logger.warning(
                 "Ignored pre-confirmed diagnostic action; confirmation is UI-owned."
             )
         if reserved_response:
             self._execute_debug_response(params)
             return
-        if AGENT_ACTION_CONTRACTS.contract_for(tool_name) is None:
+        if not known:
             self._handle_tool_attempt_blocked(
                 "unknown_debug_tool",
                 ToolCommandResult.failure(
@@ -2281,11 +1916,8 @@ class LLMController(QObject):
             return
 
         context = self._tool_attempt_coordinator.context_for(tool_name)
-        state = context.state if isinstance(context.state, dict) else {}
-        workflow_stage = str(state.get("pipeline_stage") or "unavailable")
         publication = PromptToolPublication(
             tool_names=frozenset({tool_name}),
-            workflow_stage=workflow_stage,
             backend_generation=context.generation,
             training_run=(
                 running_training_identity(context.state)
@@ -2299,9 +1931,9 @@ class LLMController(QObject):
         decision = self._tool_attempt_coordinator.evaluate(
             ToolAttemptRequest(
                 command_name=tool_name,
-                params=dict(params),
+                params=params,
                 publication=publication,
-                latest_user_text=authorization_text,
+                latest_user_text=request.authorization_text,
                 enforce_direct_parameter_origins=False,
             )
         )
@@ -2316,8 +1948,8 @@ class LLMController(QObject):
         self._turn_orchestrator.set_active_publication(publication)
         response_text = json.dumps(
             {
-                "tool_name": "respond_to_user",
-                "parameters": dict(params),
+                "tool_name": MODEL_RESPONSE_TOOL_NAME,
+                "parameters": params,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -2347,7 +1979,7 @@ class LLMController(QObject):
             logger.error("Ignored untyped assistant panel navigation result")
             return
         correlation = request.correlation
-        if correlation is None or correlation != self._active_turn_correlation():
+        if correlation is None or correlation != self._turn_orchestrator.correlation:
             logger.warning("Ignored stale assistant panel navigation result")
             return
         if request.view_mode:

@@ -1,9 +1,7 @@
 """Shared dialog helpers for consistent XBrainLab Qt dialogs."""
 
-from pathlib import Path
-
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QColor, QIcon, QPalette
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
@@ -13,14 +11,9 @@ from PyQt6.QtWidgets import (
     QTableWidget,
 )
 
+from XBrainLab.ui.components.presentation import apply_dark_table_palette
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
-
-
-def icon_path(name: str) -> str:
-    """Return an absolute resource icon path usable from Qt stylesheets."""
-    return (
-        Path(__file__).resolve().parents[2] / "resources" / "icons" / name
-    ).as_posix()
 
 
 def normalize_dialog_button_box(
@@ -63,7 +56,6 @@ def configure_dark_table(
     *,
     object_name: str | None = None,
     no_selection: bool = False,
-    compact_rows: bool = True,
 ) -> None:
     """Apply the common dark table behavior and palette to a table widget."""
     if object_name:
@@ -78,36 +70,12 @@ def configure_dark_table(
     vertical_header = table.verticalHeader()
     if vertical_header is not None:
         vertical_header.setVisible(False)
-        if compact_rows:
-            vertical_header.setDefaultSectionSize(30)
-            vertical_header.setMinimumSectionSize(28)
+        vertical_header.setDefaultSectionSize(30)
+        vertical_header.setMinimumSectionSize(28)
     header = table.horizontalHeader()
     if header is not None:
         header.setHighlightSections(False)
-    palette = table.palette()
-    for group in (
-        QPalette.ColorGroup.Active,
-        QPalette.ColorGroup.Inactive,
-        QPalette.ColorGroup.Disabled,
-    ):
-        palette.setColor(group, QPalette.ColorRole.Base, QColor(Theme.METRICS_TABLE_BG))
-        palette.setColor(
-            group,
-            QPalette.ColorRole.AlternateBase,
-            QColor(Theme.METRICS_TABLE_ALT_BG),
-        )
-        palette.setColor(group, QPalette.ColorRole.Text, QColor(Theme.TEXT_PRIMARY))
-        palette.setColor(
-            group,
-            QPalette.ColorRole.Highlight,
-            QColor(Theme.TABLE_SELECTION),
-        )
-        palette.setColor(
-            group,
-            QPalette.ColorRole.HighlightedText,
-            QColor(Theme.TEXT_PRIMARY),
-        )
-    table.setPalette(palette)
+    apply_dark_table_palette(table)
 
 
 def fit_table_height_to_contents(
@@ -256,6 +224,19 @@ def dark_dialog_stylesheet() -> str:
     """
 
 
+def combo_popup_stylesheet(selector: str = "QComboBox") -> str:
+    """Apply the same popup colors even when a dialog overrides the control itself."""
+    return f"""
+        {selector} QAbstractItemView {{
+            background-color: {Theme.METRICS_TABLE_BG};
+            color: {Theme.TEXT_PRIMARY};
+            border: 1px solid {Theme.METRICS_TABLE_BORDER};
+            selection-background-color: {Theme.TABLE_SELECTION};
+            selection-color: {Theme.TEXT_PRIMARY};
+        }}
+    """
+
+
 def form_control_stylesheet() -> str:
     """Common dark styling for line edits, combo boxes, and spin boxes."""
     chevron = icon_path("chevron-down.svg")
@@ -283,13 +264,7 @@ def form_control_stylesheet() -> str:
             width: 10px;
             height: 10px;
         }}
-        QComboBox QAbstractItemView {{
-            background-color: {Theme.METRICS_TABLE_BG};
-            color: {Theme.TEXT_PRIMARY};
-            border: 1px solid {Theme.METRICS_TABLE_BORDER};
-            selection-background-color: {Theme.TABLE_SELECTION};
-            selection-color: {Theme.TEXT_PRIMARY};
-        }}
+        {combo_popup_stylesheet()}
     """
 
 

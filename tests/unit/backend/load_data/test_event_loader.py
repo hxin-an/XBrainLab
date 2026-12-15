@@ -1,18 +1,11 @@
 import numpy as np
 import pytest
 
-from XBrainLab.backend.load_data import EventLoader
-
-from .test_raw import (
-    _set_event,
-    epoch,  # noqa: F401
-    mne_epoch,  # noqa: F401
-    mne_raw,  # noqa: F401
-    raw,  # noqa: F401
-)
+from tests.unit.backend.recording_fixtures import _set_event
+from XBrainLab.backend.load_data.event_loader import EventLoader
 
 
-def test_event_loader_init(raw):  # noqa: F811
+def test_event_loader_init(raw):
     _set_event(raw)
     event_loader = EventLoader(raw)
 
@@ -23,7 +16,7 @@ def test_event_loader_init(raw):  # noqa: F811
         event_loader.apply()
 
 
-def test_create_event_from_1d_list(raw):  # noqa: F811
+def test_create_event_from_1d_list(raw):
     event_loader = EventLoader(raw)
     # Simulate labels loaded from label_loader (1D list/array)
     event_loader.label_list = [1, 2, 3, 4]
@@ -54,7 +47,7 @@ def test_create_event_from_1d_list(raw):  # noqa: F811
         # In this mock raw, it might differ, but we check existence.
 
 
-def test_create_event_from_nx3_array(raw):  # noqa: F811
+def test_create_event_from_nx3_array(raw):
     event_loader = EventLoader(raw)
     # Simulate labels loaded from label_loader (Nx3 array, e.g. from GDF events)
     # Timestamps: 10, 20, 30, 40
@@ -72,7 +65,7 @@ def test_create_event_from_nx3_array(raw):  # noqa: F811
     assert events[0, -1] == 1
 
 
-def test_create_event_inconsistent(epoch):  # noqa: F811
+def test_create_event_inconsistent(epoch):
     event_loader = EventLoader(epoch)
     event_loader.label_list = [1]
 

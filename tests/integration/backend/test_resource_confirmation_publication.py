@@ -12,9 +12,12 @@ import mne
 import numpy as np
 import pytest
 
+from tests.integration.backend.training_inputs import one_epoch
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
+    save_trial_split,
 )
+from tests.split_data import split_epochs
 from XBrainLab.backend.application import (
     data_interpretation_service,
     training_service,
@@ -22,25 +25,22 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     Command,
-    ConfigureTrainingCommand,
     PreviewInterpretationCommand,
     ReloadInterpretationRecipeCommand,
     ResetSessionCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     TrainCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_recipe import ImportRecipe
 from XBrainLab.backend.application.resource_guard import (
     ResourceConfirmationRequiredError,
     ResourcePreflightResult,
 )
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.dataset import Epochs, EpochWindowProvenance
+from XBrainLab.backend.load_data.recipe import ImportRecipe
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.training.trainer import Trainer
 
 
 @dataclass(frozen=True)
@@ -96,35 +96,9 @@ def _warning_training_preflight(
 
 def _install_minimal_training_epoch(service: ApplicationService) -> None:
     """Install only the domain state this control-flow test does not exercise."""
-    labels = np.asarray([0, 1] * 6, dtype=int)
-    epoch = Epochs([])
-    epoch.data = np.zeros((len(labels), 2, 32), dtype=np.float32)
-    epoch.event_id = {"left": 0, "right": 1}
-    epoch.label_map = {0: "left", 1: "right"}
-    epoch.label = labels
-    epoch.subject = np.zeros(len(labels), dtype=int)
-    epoch.session = np.zeros(len(labels), dtype=int)
-    epoch.idx = np.arange(len(labels), dtype=int)
-    epoch.trial_group = np.arange(len(labels), dtype=int)
-    epoch.subject_map = {0: "S01"}
-    epoch.session_map = {0: "001"}
-    epoch.ch_names = ["C3", "C4"]
-    epoch.sfreq = 128.0
-    epoch.epoch_window_provenance = tuple(
-        EpochWindowProvenance(
-            source_recording_id=f"content-sha256:{index:064x}",
-            event_sample=index * 64,
-            window_start_sample=index * 64,
-            window_end_sample_exclusive=index * 64 + 32,
-            source_sfreq=128.0,
-            epoch_sfreq=128.0,
-            tmin_seconds=0.0,
-            tmax_seconds=31 / 128,
-            source_coordinates_verified=True,
-        )
-        for index in range(len(labels))
+    service.study.data_manager.epoch_data = split_epochs(
+        stride=64, samples=32, class_names=("left", "right")
     )
-    service.study.epoch_data = epoch
     service.get_state()
 
 
@@ -224,25 +198,10 @@ def _prepare_train(
     service = ApplicationService(Study())
     assert import_recording_through_interpretation(service, eeg_path).ok
     _install_minimal_training_epoch(service)
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    )
+    saved = save_trial_split(service)
     configured = service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            device="cpu",
-            output_dir=str(tmp_path / "training-output"),
-        )
+        one_epoch(tmp_path / "training-output", model_name="EEGNet", device="cpu")
     )
-    assert saved.ok, saved.message
     assert saved.state.dataset.split_spec_saved is True
     assert saved.state.dataset.available is False
     assert configured.ok, configured.message

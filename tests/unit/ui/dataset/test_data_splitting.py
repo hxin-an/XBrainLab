@@ -6,26 +6,22 @@ from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QAbstractItemView, QDialog, QLabel
+from PyQt6.QtWidgets import QAbstractItemView, QDialog, QLabel, QTreeWidget
 
-from tests.unit.ui.data_split_test_support import (
-    dialog_context_kwargs,
-    successful_preview,
-)
+from tests.unit.ui.data_split_test_support import dialog_context_kwargs
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitChoice,
     DatasetSplitContext,
     DatasetSplitPreviewRow,
-    DatasetSplitSpecification,
 )
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
     DataSplittingPreviewDialog,
 )
@@ -40,12 +36,42 @@ def _split_config() -> DataSplittingConfig:
     )
 
 
+def _saved_trial_split(split_type, unit, value):
+    return {
+        "split_type": split_type.value,
+        "split_unit": unit.value,
+        "value": value,
+        "is_option": True,
+    }
+
+
+def _trial_window(qtbot, specification, *, validation=False, cross_validation=False):
+    config = DataSplittingConfig(
+        TrainingType.FULL,
+        cross_validation,
+        [DataSplitter(ValSplitByType.TRIAL)] if validation else [],
+        [DataSplitter(SplitByType.TRIAL)],
+    )
+    window = DataSplittingPreviewDialog(
+        None,
+        "Test Window",
+        config=config,
+        initial_specification=specification,
+        **dialog_context_kwargs(),
+    )
+    qtbot.addWidget(window)
+    if window.preview_worker is not None:
+        window.preview_worker.join(timeout=1)
+        assert window.preview_worker.is_alive() is False
+    return window
+
+
 def _window(qtbot) -> DataSplittingPreviewDialog:
     window = DataSplittingPreviewDialog(
         None,
         "Test Window",
         config=_split_config(),
-        **dialog_context_kwargs(preview_provider=successful_preview),
+        **dialog_context_kwargs(),
     )
     qtbot.addWidget(window)
     if window.preview_worker is not None:
@@ -54,12 +80,22 @@ def _window(qtbot) -> DataSplittingPreviewDialog:
     return window
 
 
+def _only_preview_row(tree: QTreeWidget) -> list[str]:
+    assert tree.topLevelItemCount() == 1
+    item = tree.topLevelItem(0)
+    assert item is not None
+    return [item.text(column) for column in range(4)]
+
+
 def test_data_splitting_window_init_uses_detached_context(qtbot) -> None:
     window = _window(qtbot)
 
     assert window.windowTitle() == "Test Window"
+    assert window.tree is not None
     assert window.tree.columnCount() == 4
-    assert [window.tree.headerItem().text(i) for i in range(4)] == [
+    header = window.tree.headerItem()
+    assert header is not None
+    assert [header.text(i) for i in range(4)] == [
         "Split",
         "Train",
         "Validation",
@@ -77,9 +113,8 @@ def test_data_splitting_window_preview_renders_typed_rows(qtbot) -> None:
     window = _window(qtbot)
 
     assert window._preview_status == "succeeded"
-    assert window.tree.topLevelItemCount() == 1
-    item = window.tree.topLevelItem(0)
-    assert [item.text(column) for column in range(4)] == [
+    assert window.tree is not None
+    assert _only_preview_row(window.tree) == [
         "Fold 1",
         "80",
         "10",
@@ -108,7 +143,7 @@ def test_step_two_shows_trials_and_classes_but_keeps_atomic_counts_internal(
         None,
         "Test Window",
         config=_split_config(),
-        **dialog_context_kwargs(context=context, preview_provider=successful_preview),
+        **dialog_context_kwargs(context=context),
     )
     qtbot.addWidget(window)
     labels = [label.text() for label in window.findChildren(QLabel)]
@@ -149,7 +184,7 @@ def test_validation_card_is_visible_only_when_a_validation_rule_exists(
     )
     assert title.isVisible() is validation_enabled
     assert bool(window.val_widgets) is validation_enabled
-    assert bool(window.val_splitter_list) is validation_enabled
+    assert bool(window.config.val_splitter_list) is validation_enabled
     assert any(
         label.isVisible() and label.text() == "Testing split"
         for label in window.findChildren(QLabel)
@@ -174,31 +209,11 @@ def test_step_two_rehydrates_saved_test_unit_and_value(
             "is_cross_validation": False,
             "val_splitters": [],
             "test_splitters": [
-                {
-                    "split_type": SplitByType.TRIAL.value,
-                    "split_unit": split_unit.value,
-                    "value": value,
-                    "is_option": True,
-                }
+                _saved_trial_split(SplitByType.TRIAL, split_unit, value)
             ],
         }
     )
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        initial_specification=specification,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
+    window = _trial_window(qtbot, specification)
 
     unit_combo, entry = window.test_widgets[0]
     assert unit_combo.currentText() == split_unit.value
@@ -219,44 +234,19 @@ def test_step_two_rehydrates_saved_validation_unit_value_and_payload(
             "train_type": "Full Data",
             "is_cross_validation": False,
             "val_splitters": [
-                {
-                    "split_type": ValSplitByType.TRIAL.value,
-                    "split_unit": split_unit.value,
-                    "value": value,
-                    "is_option": True,
-                }
+                _saved_trial_split(ValSplitByType.TRIAL, split_unit, value)
             ],
             "test_splitters": [
-                {
-                    "split_type": SplitByType.TRIAL.value,
-                    "split_unit": "Ratio",
-                    "value": "0.2",
-                    "is_option": True,
-                }
+                _saved_trial_split(SplitByType.TRIAL, SplitUnit.RATIO, "0.2")
             ],
         }
     )
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        initial_specification=specification,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
+    window = _trial_window(qtbot, specification, validation=True)
 
     unit_combo, entry = window.val_widgets[0]
     assert unit_combo.currentText() == split_unit.value
     assert entry.text() == value
-    assert window._split_config_payload()["val_splitters"][0]["value"] == value
+    assert window.get_current_specification() == specification
 
 
 @pytest.mark.parametrize(
@@ -272,21 +262,9 @@ def test_step_two_projects_split_units_from_backend_context(
     expected_test_units,
     expected_validation_units,
 ) -> None:
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=cross_validation,
-        val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
+    window = _trial_window(
+        qtbot, None, validation=True, cross_validation=cross_validation
     )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
 
     val_combo, _val_entry = window.val_widgets[0]
     test_combo, _test_entry = window.test_widgets[0]
@@ -329,6 +307,7 @@ def test_kfold_default_uses_smallest_subject_scope(qtbot, training_type, strateg
 
 def test_data_splitting_window_update_table_replaces_calculating_row(qtbot) -> None:
     window = _window(qtbot)
+    assert window.tree is not None
     window.tree.clear()
     window._set_preview_state(
         window._preview_generation_id,
@@ -345,9 +324,7 @@ def test_data_splitting_window_update_table_replaces_calculating_row(qtbot) -> N
 
     window.update_table()
 
-    assert window.tree.topLevelItemCount() == 1
-    item = window.tree.topLevelItem(0)
-    assert [item.text(column) for column in range(4)] == [
+    assert _only_preview_row(window.tree) == [
         "Dataset1",
         "100",
         "20",
@@ -381,23 +358,7 @@ def test_preview_receipt_is_invalidated_when_a_split_control_changes(qtbot) -> N
             ],
         }
     )
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        initial_specification=specification,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
-        assert window.preview_worker.is_alive() is False
+    window = _trial_window(qtbot, specification)
 
     receipt = window.get_preview_receipt()
     assert receipt is not None
@@ -447,6 +408,7 @@ def test_old_preview_generation_cannot_overwrite_current_rows_or_receipt(qtbot) 
     assert window._preview_rows == ()
     assert window._preview_receipt is None
     window.update_table()
-    assert window.tree.topLevelItem(0).text(0) == "Updating preview"
+    assert window.tree is not None
+    assert _only_preview_row(window.tree)[0] == "Updating preview"
     if window.preview_debounce_timer is not None:
         window.preview_debounce_timer.stop()

@@ -79,8 +79,9 @@ class WorkflowUiHandoffSessionStatus(str, Enum):
 
 
 class WorkflowUiHandoffTransitionStatus(str, Enum):
-    """Result of applying one resolution to a handoff session."""
+    """Result of resolving a UI callback against the current handoff, if any."""
 
+    NO_PENDING = "no_pending"
     ADVANCED = "advanced"
     TERMINATED = "terminated"
     STALE = "stale"
@@ -100,37 +101,32 @@ def _require_typed_enum(
         raise TypeError(f"Workflow UI handoff {contract} {field_name} must be typed.")
 
 
-def _normalize_request_id(value: object, *, contract: str) -> str:
-    """Return one stable correlation identity or reject malformed input."""
-    if type(value) is not str:
-        raise TypeError(f"Workflow UI handoff {contract} request id must be a string.")
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError(f"Workflow UI handoff {contract} id cannot be empty.")
-    return normalized
-
-
-def _validate_decision_fields(
-    value: object,
+def _normalize_handoff(
+    handoff: WorkflowUiHandoffRequest | WorkflowUiHandoffResolution,
     *,
     contract: str,
 ) -> None:
-    """Validate the immutable decision-field representation."""
-    if type(value) is not tuple:
-        raise TypeError(
-            f"Workflow UI handoff {contract} decision_fields must be a tuple."
-        )
-    for field_name in value:
+    """Keep the correlation fields identical on both sides of the handoff."""
+    prefix = f"Workflow UI handoff {contract}"
+    if type(handoff.request_id) is not str:
+        raise TypeError(f"{prefix} request id must be a string.")
+    request_id = handoff.request_id.strip()
+    if not request_id:
+        raise ValueError(f"{prefix} id cannot be empty.")
+    object.__setattr__(handoff, "request_id", request_id)
+
+    tool_name = str(handoff.tool_name or handoff.command.value).strip()
+    if not tool_name:
+        raise ValueError(f"{prefix} tool name cannot be empty.")
+    object.__setattr__(handoff, "tool_name", tool_name)
+
+    if type(handoff.decision_fields) is not tuple:
+        raise TypeError(f"{prefix} decision_fields must be a tuple.")
+    for field_name in handoff.decision_fields:
         if type(field_name) is not str:
-            raise TypeError(
-                "Workflow UI handoff "
-                f"{contract} decision_fields entries must be strings."
-            )
+            raise TypeError(f"{prefix} decision_fields entries must be strings.")
         if not field_name.strip():
-            raise ValueError(
-                "Workflow UI handoff "
-                f"{contract} decision_fields entries cannot be empty."
-            )
+            raise ValueError(f"{prefix} decision_fields entries cannot be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,51 +178,53 @@ class WorkflowUiHandoffRouteDescriptor:
             object.__setattr__(self, field_name, normalized)
 
 
+def _dialog_route(
+    command: CommandName,
+    panel: WorkflowUiHandoffPanel,
+    identity: WorkflowUiHandoffRouteIdentity,
+    title: str,
+) -> WorkflowUiHandoffRouteDescriptor:
+    return WorkflowUiHandoffRouteDescriptor(
+        command=command,
+        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
+        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
+        target_panel=panel,
+        route_identity=identity,
+        presentation_step=f"Continue in {title}",
+        decision_copy=f"Finish or cancel in the open {title} dialog.",
+    )
+
+
 _WORKFLOW_UI_HANDOFF_ROUTES = (
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.SCAN_SOURCE,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.DATASET,
-        route_identity=WorkflowUiHandoffRouteIdentity.DATA_IMPORT_DIALOG,
-        presentation_step="Continue in Import EEG Data",
-        decision_copy="Finish or cancel in the open Import EEG Data dialog.",
+    _dialog_route(
+        CommandName.SCAN_SOURCE,
+        WorkflowUiHandoffPanel.DATASET,
+        WorkflowUiHandoffRouteIdentity.DATA_IMPORT_DIALOG,
+        "Import EEG Data",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.PREPROCESS,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.DATASET,
-        route_identity=WorkflowUiHandoffRouteIdentity.CHANNEL_SELECTION_DIALOG,
-        presentation_step="Continue in Channel Selection",
-        decision_copy="Finish or cancel in the open Channel Selection dialog.",
+    _dialog_route(
+        CommandName.PREPROCESS,
+        WorkflowUiHandoffPanel.DATASET,
+        WorkflowUiHandoffRouteIdentity.CHANNEL_SELECTION_DIALOG,
+        "Channel Selection",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.CREATE_EPOCH,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.PREPROCESS,
-        route_identity=WorkflowUiHandoffRouteIdentity.EPOCH_SETTINGS_DIALOG,
-        presentation_step="Continue in EEG Epoch Settings",
-        decision_copy="Finish or cancel in the open EEG Epoch Settings dialog.",
+    _dialog_route(
+        CommandName.CREATE_EPOCH,
+        WorkflowUiHandoffPanel.PREPROCESS,
+        WorkflowUiHandoffRouteIdentity.EPOCH_SETTINGS_DIALOG,
+        "EEG Epoch Settings",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.CONFIGURE_DATASET_SPLIT,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.TRAINING,
-        route_identity=WorkflowUiHandoffRouteIdentity.DATASET_SPLIT_DIALOG,
-        presentation_step="Continue in Dataset Split Settings",
-        decision_copy="Finish or cancel in the open Dataset Split Settings dialog.",
+    _dialog_route(
+        CommandName.CONFIGURE_DATASET_SPLIT,
+        WorkflowUiHandoffPanel.TRAINING,
+        WorkflowUiHandoffRouteIdentity.DATASET_SPLIT_DIALOG,
+        "Dataset Split Settings",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.CONFIGURE_TRAINING,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.TRAINING,
-        route_identity=WorkflowUiHandoffRouteIdentity.TRAINING_SETTINGS_DIALOG,
-        presentation_step="Continue in Training Settings",
-        decision_copy="Finish or cancel in the open Training Settings dialog.",
+    _dialog_route(
+        CommandName.CONFIGURE_TRAINING,
+        WorkflowUiHandoffPanel.TRAINING,
+        WorkflowUiHandoffRouteIdentity.TRAINING_SETTINGS_DIALOG,
+        "Training Settings",
     ),
     WorkflowUiHandoffRouteDescriptor(
         command=CommandName.SALIENCY,
@@ -239,14 +237,11 @@ _WORKFLOW_UI_HANDOFF_ROUTES = (
             "Wait for saliency computation to finish or cancel it in Visualization."
         ),
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.APPLY_MONTAGE,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.DATASET,
-        route_identity=WorkflowUiHandoffRouteIdentity.MONTAGE_SETTINGS_DIALOG,
-        presentation_step="Continue in Electrode Layout",
-        decision_copy="Finish or cancel in the open Electrode Layout dialog.",
+    _dialog_route(
+        CommandName.APPLY_MONTAGE,
+        WorkflowUiHandoffPanel.DATASET,
+        WorkflowUiHandoffRouteIdentity.MONTAGE_SETTINGS_DIALOG,
+        "Electrode Layout",
     ),
 )
 
@@ -335,16 +330,7 @@ class WorkflowUiHandoffRequest:
             contract="request",
             field_name="command",
         )
-        object.__setattr__(
-            self,
-            "request_id",
-            _normalize_request_id(self.request_id, contract="request"),
-        )
-        normalized_tool_name = str(self.tool_name or self.command.value).strip()
-        if not normalized_tool_name:
-            raise ValueError("Workflow UI handoff request tool name cannot be empty.")
-        object.__setattr__(self, "tool_name", normalized_tool_name)
-        _validate_decision_fields(self.decision_fields, contract="request")
+        _normalize_handoff(self, contract="request")
 
     @property
     def command_name(self) -> str:
@@ -442,18 +428,7 @@ class WorkflowUiHandoffResolution:
             contract="resolution",
             field_name="status",
         )
-        object.__setattr__(
-            self,
-            "request_id",
-            _normalize_request_id(self.request_id, contract="resolution"),
-        )
-        normalized_tool_name = str(self.tool_name or self.command.value).strip()
-        if not normalized_tool_name:
-            raise ValueError(
-                "Workflow UI handoff resolution tool name cannot be empty."
-            )
-        object.__setattr__(self, "tool_name", normalized_tool_name)
-        _validate_decision_fields(self.decision_fields, contract="resolution")
+        _normalize_handoff(self, contract="resolution")
 
     @property
     def command_name(self) -> str:

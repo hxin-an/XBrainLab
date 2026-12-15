@@ -5,97 +5,98 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
-import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
-)
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.dev import handoff_gate_spec as registry
 from scripts.dev.handoff_evidence_recorder import (
     DEFAULT_BRANCH,
     HandoffEvidenceError,
     persist_handoff_records,
     record_handoff_command,
     validate_handoff_dossier,
+    withdraw_dashboard_latest,
 )
-from scripts.dev.handoff_gate_spec import (
-    HANDOFF_GATE_SPECS,
-    HANDOFF_RELEASE_PROFILES,
-    REQUIRED_HANDOFF_CHECK_IDS,
-    handoff_profile_check_ids,
-)
-
-ROOT = Path(__file__).resolve().parents[2]
-
-_SERIAL_GATE_IDS = (
-    "git-status",
-    "git-head",
-    "git-upstream",
-    "git-divergence",
-    "git-worktrees",
-    "git-diff-check",
-    "ruff-check",
-    "ruff-format-check",
-    "basedpyright",
-    "mkdocs-strict",
-    "architecture-compliance",
-    "complete-regression",
-)
-_DEFERRED_PREREQUISITE_IDS = (
-    "fetch-required-ci",
-    "verify-required-ci",
-)
-_POST_REGRESSION_LANES = (
-    (
-        "command-spine",
-        "assistant-security-suite",
-        "assistant-frontend-contract",
-        "human-like-product",
-        "ui-reviewer-fixes",
-        "dataset-narrow",
-        "visualization-render",
-        "chatpanel-dpi",
-        "native-lifecycle-tests",
-        "preprocess-native-stress",
-        "ui-native-render-stress",
-        "real-data-interpretation-training",
-        "wizard-format-matrix",
-        "required-public-io",
-    ),
-    (
-        "data-import-wizard-capture",
-        "data-import-wizard-validate",
-        "startup-smoke",
-        "ui-visual-baseline",
-    ),
-    (
-        "granite-runtime",
-        "stable-assistant-model-eval",
-        "rag-offline",
-        "resource-calibration",
-    ),
-    (
-        "dataset-validation-matrix",
-        "data-interpretation-matrix",
-        "public-cross-source-training",
-        "moabb-import-conformance",
-    ),
-)
-_FINAL_GATE_IDS = ("handoff-dashboard",)
+from scripts.validation.capture_artifacts import collect_source_identity
 
 
 class HandoffManifestError(RuntimeError):
     """Raised when the checked-in required-gate registry is inconsistent."""
 
 
+def _schedule(profile: str) -> tuple[tuple[str, ...], dict[str, list[str]]]:
+    """The registry fixes both dossier order and order inside each worker."""
+    try:
+        required_check_ids = registry.handoff_profile_check_ids(profile)
+    except ValueError as error:
+        raise HandoffManifestError(str(error)) from error
+    groups: dict[str, list[str]] = {name: [] for name in registry.EXECUTION_LANES}
+    selected = []
+    for key, gate in registry.HANDOFF_GATE_SPECS.items():
+        if gate.profile in (None, profile):
+            groups[gate.lane].append(key)
+            selected.append(key)
+    if tuple(selected) != required_check_ids or not required_check_ids:
+        raise HandoffManifestError("Handoff release profile drifted from its registry.")
+    if (
+        groups["serial"] != selected[: len(groups["serial"])]
+        or groups["final"] != selected[-1:]
+    ):
+        raise HandoffManifestError(
+            "Handoff requires a serial prefix and one final dashboard."
+        )
+    return required_check_ids, groups
+
+
+def _deferred_records(
+    run_lane: Callable[[str], list[dict[str, Any]]],
+    lanes: list[str],
+    required_check_ids: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Run prerequisites first, returning all records in dossier order."""
+    deferred = run_lane("prepare")
+    if lanes and all(record["passed"] for record in deferred):
+        with ThreadPoolExecutor(
+            max_workers=len(lanes), thread_name_prefix="handoff-lane"
+        ) as pool:
+            for records in pool.map(run_lane, lanes):
+                deferred.extend(records)
+
+    order = {key: index for index, key in enumerate(required_check_ids)}
+    return sorted(deferred, key=lambda record: order[record["check_id"]])
+
+
+def _candidate_paths(
+    root: Path, evidence_root: Path | None
+) -> tuple[dict[str, Any], Path]:
+    """Bind the output location to the same clean source identity used by all gates."""
+    source = collect_source_identity(root, refresh=True)
+    if source.get("error"):
+        raise HandoffManifestError(str(source["error"]))
+    if source.get("dirty") is not False:
+        raise HandoffManifestError(
+            "Handoff manifest requires a clean full-source identity."
+        )
+    if evidence_root is None:
+        # Name the dossier after the exact checkout observed for these records.
+        commit = source.get("commit_sha")
+        if not isinstance(commit, str) or not commit:
+            raise HandoffManifestError("Could not resolve candidate commit.")
+        evidence_root = Path("build") / "handoff-evidence" / commit
+    return source, (root / evidence_root.expanduser()).resolve()
+
+
 def run_handoff_manifest(
     *,
     repo_root: Path,
-    evidence_root: Path,
+    evidence_root: Path | None = None,
     model_cache_dir: Path,
     rag_cache_dir: Path,
     expected_branch: str = DEFAULT_BRANCH,
@@ -104,280 +105,76 @@ def run_handoff_manifest(
     release_profile: str = "handoff",
 ) -> dict[str, Any]:
     """Record all required gates in order, then verify the complete dossier."""
-    try:
-        required_check_ids = handoff_profile_check_ids(release_profile)
-    except ValueError as error:
-        raise HandoffManifestError(str(error)) from error
-    if (
-        not required_check_ids
-        or len(required_check_ids) != len(set(required_check_ids))
-        or any(check_id not in HANDOFF_GATE_SPECS for check_id in required_check_ids)
-    ):
-        raise HandoffManifestError(
-            "Required handoff release profile drifted from its registered command set."
-        )
-
+    required_check_ids, groups = _schedule(release_profile)
     root = repo_root.expanduser().resolve()
-    expanded_evidence_root = evidence_root.expanduser()
-    output_root = (
-        expanded_evidence_root
-        if expanded_evidence_root.is_absolute()
-        else root / expanded_evidence_root
-    ).resolve()
-    manifest_source_identity = collect_source_identity(root, refresh=True)
-    if manifest_source_identity.get("error"):
-        raise HandoffManifestError(str(manifest_source_identity["error"]))
-    if manifest_source_identity.get("dirty") is not False:
-        raise HandoffManifestError(
-            "Handoff manifest requires a clean full-source identity."
-        )
-    execution_plan = _execution_plan_for_profile(release_profile)
-    _validate_fixed_execution_plan(required_check_ids, execution_plan)
+    source, output_root = _candidate_paths(root, evidence_root)
     completed: list[str] = []
 
-    def record_gate(
-        check_id: str,
-        *,
-        defer_dossier_update: bool,
-    ) -> dict[str, Any]:
-        spec = HANDOFF_GATE_SPECS[check_id]
-        print(
-            f"[handoff] section {spec.section}: {check_id}",
-            file=sys.stderr,
-            flush=True,
-        )
-        record = record_handoff_command(
-            repo_root=root,
-            evidence_root=output_root,
-            section=spec.section,
-            check_id=check_id,
-            command=spec.resolve_argv(output_root),
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=expected_branch,
-            require_upstream=require_upstream,
-            model_cache_dir=model_cache_dir,
-            rag_cache_dir=rag_cache_dir,
-            allow_external_evidence_root=allow_external_evidence_root,
-            manifest_source_identity=manifest_source_identity,
-            defer_dossier_update=defer_dossier_update,
-            release_profile=release_profile,
-        )
-        return record
-
-    (
-        serial_gate_ids,
-        deferred_prerequisite_ids,
-        post_regression_lanes,
-        final_gate_ids,
-    ) = execution_plan
-    for check_id in serial_gate_ids:
-        record = record_gate(check_id, defer_dossier_update=False)
-        completed.append(check_id)
-        if not record.get("passed"):
-            return _failed_result(
-                check_id,
-                record=record,
-                completed=completed,
-                required_check_ids=required_check_ids,
-                release_profile=release_profile,
-            )
-
-    deferred_records: list[dict[str, Any]] = []
-    for check_id in deferred_prerequisite_ids:
-        record = record_gate(check_id, defer_dossier_update=True)
-        deferred_records.append(record)
-        if not record.get("passed"):
-            break
-
-    if post_regression_lanes and all(
-        record.get("passed") for record in deferred_records
-    ):
-
-        def record_lane(check_ids: tuple[str, ...]) -> list[dict[str, Any]]:
-            lane_records: list[dict[str, Any]] = []
-            for check_id in check_ids:
-                record = record_gate(check_id, defer_dossier_update=True)
-                lane_records.append(record)
-                if not record.get("passed"):
-                    break
-            return lane_records
-
-        with ThreadPoolExecutor(
-            max_workers=len(post_regression_lanes),
-            thread_name_prefix="handoff-lane",
-        ) as executor:
-            futures = [
-                executor.submit(record_lane, lane) for lane in post_regression_lanes
-            ]
-            for future in futures:
-                deferred_records.extend(future.result())
-
-    deferred_by_id = {str(record["check_id"]): record for record in deferred_records}
-    ordered_deferred = [
-        deferred_by_id[check_id]
-        for check_id in required_check_ids
-        if check_id in deferred_by_id
-    ]
-    completed.extend(str(record["check_id"]) for record in ordered_deferred)
-    for record in ordered_deferred:
-        if not record.get("passed"):
-            return _failed_result(
-                str(record["check_id"]),
-                record=record,
-                completed=completed,
-                required_check_ids=required_check_ids,
-                release_profile=release_profile,
-            )
-
-    persist_handoff_records(
-        repo_root=root,
-        evidence_root=output_root,
-        records=ordered_deferred,
-        expected_branch=expected_branch,
-        require_upstream=require_upstream,
-        model_cache_dir=model_cache_dir,
-        rag_cache_dir=rag_cache_dir,
-        allow_external_evidence_root=allow_external_evidence_root,
-        manifest_source_identity=manifest_source_identity,
-        release_profile=release_profile,
-    )
-    for check_id in final_gate_ids:
-        record = record_gate(check_id, defer_dossier_update=False)
-        completed.append(check_id)
-        if not record.get("passed"):
-            return _failed_result(
-                check_id,
-                record=record,
-                completed=completed,
-                required_check_ids=required_check_ids,
-                release_profile=release_profile,
-            )
-
-    ok, reason = validate_handoff_dossier(
-        repo_root=root,
-        evidence_root=output_root,
-        required_check_ids=required_check_ids,
-        expected_branch=expected_branch,
-        require_upstream=require_upstream,
-        model_cache_dir=model_cache_dir,
-        rag_cache_dir=rag_cache_dir,
-        allow_external_evidence_root=allow_external_evidence_root,
-        release_profile=release_profile,
-    )
-    return {
-        "ok": ok,
-        "reason": reason,
-        "completed_check_ids": completed,
-        "required_check_ids": list(required_check_ids),
+    context: dict[str, Any] = {
+        "repo_root": root,
+        "evidence_root": output_root,
         "release_profile": release_profile,
-        "dossier_verified": ok,
+        "expected_branch": expected_branch,
+        "require_upstream": require_upstream,
+        "model_cache_dir": model_cache_dir,
+        "rag_cache_dir": rag_cache_dir,
+        "allow_external_evidence_root": allow_external_evidence_root,
     }
 
+    recording = {**context, "manifest_source_identity": source}
 
-def _execution_plan_for_profile(
-    profile: str,
-) -> tuple[
-    tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...], tuple[str, ...]
-]:
-    if profile not in HANDOFF_RELEASE_PROFILES:
-        raise HandoffManifestError(f"Unsupported handoff release profile: {profile!r}.")
-    if profile == "handoff":
-        return (
-            _SERIAL_GATE_IDS,
-            _DEFERRED_PREREQUISITE_IDS,
-            _POST_REGRESSION_LANES,
-            _FINAL_GATE_IDS,
-        )
-    replacements = dict(
-        zip(
-            HANDOFF_RELEASE_PROFILES["handoff"],
-            HANDOFF_RELEASE_PROFILES[profile],
-            strict=True,
-        )
-    )
-
-    def replace_ids(values: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(replacements.get(value, value) for value in values)
-
-    return (
-        replace_ids(_SERIAL_GATE_IDS),
-        replace_ids(_DEFERRED_PREREQUISITE_IDS),
-        tuple(replace_ids(lane) for lane in _POST_REGRESSION_LANES),
-        replace_ids(_FINAL_GATE_IDS),
-    )
-
-
-def _validate_fixed_execution_plan(
-    required_check_ids: tuple[str, ...],
-    execution_plan: tuple[
-        tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...], tuple[str, ...]
-    ],
-) -> None:
-    (
-        serial_gate_ids,
-        deferred_prerequisite_ids,
-        post_regression_lanes,
-        final_gate_ids,
-    ) = execution_plan
-    sequences = (
-        serial_gate_ids,
-        deferred_prerequisite_ids,
-        *post_regression_lanes,
-        final_gate_ids,
-    )
-    planned_ids = tuple(check_id for sequence in sequences for check_id in sequence)
-    if len(planned_ids) != len(set(planned_ids)) or set(planned_ids) != set(
-        required_check_ids
-    ):
-        raise HandoffManifestError(
-            "Fixed handoff execution plan drifted from the required gate registry."
-        )
-    registry_index = {
-        check_id: index for index, check_id in enumerate(required_check_ids)
-    }
-    for sequence in sequences:
-        indexes = tuple(registry_index[check_id] for check_id in sequence)
-        if indexes != tuple(sorted(indexes)):
-            raise HandoffManifestError(
-                "A fixed handoff lane drifted from registry order."
+    def run_lane(lane: str) -> list[dict[str, Any]]:
+        records = []
+        for key in groups[lane]:
+            print(
+                f"[handoff] section {registry.HANDOFF_GATE_SPECS[key].section}: {key}",
+                file=sys.stderr,
+                flush=True,
             )
+            record = record_handoff_command(
+                **recording,
+                check_id=key,
+                defer_dossier_update=lane not in ("serial", "final"),
+            )
+            records.append(record)
+            if not record["passed"]:
+                break
+        return records
 
+    def result(ok: bool, reason: str) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "reason": reason,
+            "completed_check_ids": completed,
+            "required_check_ids": list(required_check_ids),
+            "release_profile": release_profile,
+            "dossier_verified": ok,
+        }
 
-def _failed_result(
-    check_id: str,
-    *,
-    record: dict[str, Any],
-    completed: list[str],
-    required_check_ids: tuple[str, ...] = REQUIRED_HANDOFF_CHECK_IDS,
-    release_profile: str = "handoff",
-) -> dict[str, Any]:
-    reason = str(record.get("failure_reason") or "gate did not pass")
-    return {
-        "ok": False,
-        "reason": f"{check_id}: {reason}",
-        "completed_check_ids": completed,
-        "required_check_ids": list(required_check_ids),
-        "release_profile": release_profile,
-        "dossier_verified": False,
-    }
+    def track_results(records: list[dict[str, Any]]) -> str:
+        completed.extend(record["check_id"] for record in records)
+        for record in records:
+            if not record["passed"]:
+                reason = record.get("failure_reason") or "gate did not pass"
+                return f"{record['check_id']}: {reason}"
+        return ""
 
+    if reason := track_results(run_lane("serial")):
+        return result(False, reason)
 
-def _git_head(repo_root: Path) -> str:
-    git = shutil.which("git")
-    if git is None:
-        raise HandoffManifestError("git executable is unavailable.")
-    completed = subprocess.run(  # noqa: S603 - fixed git identity query.
-        [git, "rev-parse", "HEAD"],
-        cwd=repo_root,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise HandoffManifestError(f"Could not resolve candidate commit: {detail}")
-    return completed.stdout.strip()
+    lanes = [lane for lane in registry.PARALLEL_LANES if groups[lane]]
+    deferred = _deferred_records(run_lane, lanes, required_check_ids)
+    if reason := track_results(deferred):
+        return result(False, reason)
+    if deferred:
+        persist_handoff_records(**recording, records=deferred)
+    if reason := track_results(run_lane("final")):
+        return result(False, reason)
+
+    ok, reason = validate_handoff_dossier(**context)
+    if not ok:
+        withdraw_dashboard_latest(output_root)
+    return result(ok, reason)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -391,7 +188,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-external-evidence-root", action="store_true")
     parser.add_argument(
         "--release-profile",
-        choices=tuple(HANDOFF_RELEASE_PROFILES),
+        choices=tuple(registry.HANDOFF_RELEASE_PROFILES),
         default="handoff",
     )
     return parser
@@ -401,12 +198,9 @@ def main() -> int:
     args = _build_parser().parse_args()
     try:
         root = args.repo_root.expanduser().resolve(strict=True)
-        evidence_root = args.evidence_root
-        if evidence_root is None:
-            evidence_root = root / "build" / "handoff-evidence" / _git_head(root)
         result = run_handoff_manifest(
             repo_root=root,
-            evidence_root=evidence_root,
+            evidence_root=args.evidence_root,
             model_cache_dir=args.model_cache_dir,
             rag_cache_dir=args.rag_cache_dir,
             expected_branch=args.expected_branch,

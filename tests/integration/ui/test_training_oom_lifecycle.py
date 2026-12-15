@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from PyQt6.QtCore import Qt
 
+from tests.integration.data_interpretation_support import save_trial_split
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -17,7 +18,6 @@ from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     PreviewInterpretationCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
@@ -25,11 +25,11 @@ from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training import training_plan as training_plan_module
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
 )
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.panels.training.panel import TrainingPanel
@@ -94,14 +94,7 @@ def _prepare_real_training_service(tmp_path: Path) -> ApplicationService:
     assert service.execute(
         CreateEpochCommand(0, 4, event_ids=list(class_names.values()))
     ).ok
-    assert service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    ).ok
+    save_trial_split(service)
     assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok
     assert service.execute(
         ConfigureTrainingCommand(
@@ -135,8 +128,8 @@ def test_training_panel_recovers_after_async_cuda_oom(
     host = cast(Any, MainWindow(study))
     qtbot.addWidget(host)
     host.resize(1220, 820)
-    host.show()
-    qtbot.waitExposed(host)
+    with qtbot.waitExposed(host):
+        host.show()
     ready_panels = []
     host.switch_page(2, on_ready=ready_panels.append)
     qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=5_000)
@@ -165,18 +158,17 @@ def test_training_panel_recovers_after_async_cuda_oom(
             )
         while record.get_epoch() < holder.option.epoch:
             record.step()
-        record.set_eval_record(
-            EvalRecord(
-                label=np.array([0], dtype=np.int64),
-                output=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
-                gradient={},
-                gradient_input={},
-                smoothgrad={},
-                smoothgrad_sq={},
-                vargrad={},
-                evaluation_split="test",
-            )
+        result = EvalRecord(
+            label=np.array([0], dtype=np.int64),
+            output=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            gradient={},
+            gradient_input={},
+            smoothgrad={},
+            smoothgrad_sq={},
+            vargrad={},
+            evaluation_split="test",
         )
+        record.set_evaluation_records({"test": result}, primary_split="test")
 
     monkeypatch.setattr(
         training_plan_module,
@@ -189,38 +181,43 @@ def test_training_panel_recovers_after_async_cuda_oom(
         fail_once_then_complete,
     )
 
+    def wait_for_outcome(state: TrainingOutcomeState) -> None:
+        qtbot.waitUntil(
+            lambda: (
+                study.trainer is not None
+                and study.trainer.get_terminal_outcome().state is state
+                and not study.is_training()
+            ),
+            timeout=10_000,
+        )
+        qtbot.waitUntil(
+            lambda: application_command_registry().active_count(panel.sidebar) == 0,
+            timeout=5_000,
+        )
+
+    def wait_for_retry_controls() -> None:
+        qtbot.waitUntil(
+            lambda: (
+                not panel.sidebar.btn_stop.isEnabled()
+                and panel.sidebar.btn_start.isEnabled()
+            ),
+            timeout=5_000,
+        )
+
     qtbot.mouseClick(panel.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
     assert panel.isEnabled() is True
     assert host.isEnabled() is True
     assert panel.sidebar.btn_start.isEnabled() is False
 
-    qtbot.waitUntil(
-        lambda: (
-            study.trainer is not None
-            and study.trainer.get_terminal_outcome().state
-            is TrainingOutcomeState.FAILED
-            and not study.is_training()
-        ),
-        timeout=10_000,
-    )
-    qtbot.waitUntil(
-        lambda: application_command_registry().active_count(panel.sidebar) == 0,
-        timeout=5_000,
-    )
+    wait_for_outcome(TrainingOutcomeState.FAILED)
 
     outcome = study.trainer.get_terminal_outcome()
     assert outcome.state is TrainingOutcomeState.FAILED
     assert outcome.detail is not None
     assert "CUDA out of memory during training" in outcome.detail
     assert cache_release_calls == [torch]
-    qtbot.waitUntil(
-        lambda: (
-            not panel.sidebar.btn_stop.isEnabled()
-            and panel.sidebar.btn_start.isEnabled()
-        ),
-        timeout=5_000,
-    )
+    wait_for_retry_controls()
     qtbot.waitUntil(
         lambda: (
             "Training failed:" in panel.log_text.toPlainText()
@@ -239,26 +236,8 @@ def test_training_panel_recovers_after_async_cuda_oom(
 
     qtbot.mouseClick(panel.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
-    qtbot.waitUntil(
-        lambda: (
-            study.trainer is not None
-            and study.trainer.get_terminal_outcome().state
-            is TrainingOutcomeState.COMPLETED
-            and not study.is_training()
-        ),
-        timeout=10_000,
-    )
-    qtbot.waitUntil(
-        lambda: application_command_registry().active_count(panel.sidebar) == 0,
-        timeout=5_000,
-    )
-    qtbot.waitUntil(
-        lambda: (
-            not panel.sidebar.btn_stop.isEnabled()
-            and panel.sidebar.btn_start.isEnabled()
-        ),
-        timeout=5_000,
-    )
+    wait_for_outcome(TrainingOutcomeState.COMPLETED)
+    wait_for_retry_controls()
 
     trainer = study.trainer
     assert trainer is not None

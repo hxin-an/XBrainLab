@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
+from unittest.mock import call, create_autospec
 
 import psutil
 import pytest
@@ -22,16 +22,17 @@ POSIX_ONLY = pytest.mark.skipif(
 class _FakeProcess:
     def __init__(self, *, running: bool = True) -> None:
         self.pid = 4321
+        self.stdin: io.StringIO | None = None
         self.running = running
         self.signals: list[int] = []
         self.terminated = False
         self.killed = False
 
-    def poll(self):
+    def poll(self) -> int | None:
         return None if self.running else 0
 
-    def send_signal(self, value: int) -> None:
-        self.signals.append(value)
+    def send_signal(self, sig: int) -> None:
+        self.signals.append(sig)
 
     def terminate(self) -> None:
         self.terminated = True
@@ -39,87 +40,63 @@ class _FakeProcess:
     def kill(self) -> None:
         self.killed = True
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> int:
         del timeout
         self.running = False
         return 0
 
 
-def test_windows_group_creation_and_graceful_tree_termination_are_scoped(
-    monkeypatch,
-) -> None:
+@pytest.fixture
+def windows_process(monkeypatch) -> _FakeProcess:
     monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
-    monkeypatch.setattr(
-        owned_process_group.shutil,
-        "which",
-        lambda _name: "taskkill.exe",
-    )
+    return _FakeProcess()
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["graceful", "forced"])
+def test_windows_taskkill_targets_only_the_owned_pid_tree(
+    monkeypatch, windows_process, force
+) -> None:
     calls: list[list[str]] = []
+
+    def taskkill(argv, **kwargs):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
     monkeypatch.setattr(
-        owned_process_group.subprocess,
-        "run",
-        lambda argv, **_kwargs: calls.append(list(argv))
-        or SimpleNamespace(returncode=0),
+        owned_process_group.shutil, "which", lambda name: "taskkill.exe"
     )
-    process = _FakeProcess()
-
-    kwargs = owned_process_group.creation_kwargs()
-    owned_process_group.signal_owned_group(process, force=False)
-
-    assert kwargs == {
+    monkeypatch.setattr(subprocess, "run", taskkill)
+    assert owned_process_group.creation_kwargs() == {
         "creationflags": owned_process_group.WINDOWS_NEW_PROCESS_GROUP,
         "start_new_session": False,
     }
-    assert calls == [["taskkill.exe", "/PID", "4321", "/T"]]
-    assert process.signals == []
-    assert process.terminated is False
 
+    owned_process_group.signal_owned_group(windows_process, force=force)
 
-def test_windows_graceful_fallback_signals_the_owned_group(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
-    monkeypatch.setattr(owned_process_group.shutil, "which", lambda _name: None)
-    process = _FakeProcess()
-
-    owned_process_group.signal_owned_group(process, force=False)
-
-    assert process.signals == [owned_process_group.WINDOWS_CTRL_BREAK_EVENT]
-    assert process.terminated is False
-
-
-def test_windows_force_uses_exact_pid_tree_not_image_wide_taskkill(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
-    monkeypatch.setattr(
-        owned_process_group.shutil, "which", lambda _name: "taskkill.exe"
-    )
-    calls: list[list[str]] = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(list(argv))
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(owned_process_group.subprocess, "run", fake_run)
-    process = _FakeProcess()
-
-    owned_process_group.signal_owned_group(process, force=True)
-
-    assert calls == [["taskkill.exe", "/PID", "4321", "/T", "/F"]]
+    expected = ["taskkill.exe", "/PID", "4321", "/T"]
+    if force:
+        expected.append("/F")
+    assert calls == [expected]
     assert "/IM" not in calls[0]
-    assert process.killed is False
+    assert windows_process.signals == []
+    assert not windows_process.terminated
+    assert not windows_process.killed
 
 
-def test_windows_force_falls_back_to_direct_owned_process_kill(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
-    monkeypatch.setattr(owned_process_group.shutil, "which", lambda _name: None)
-    process = _FakeProcess()
+@pytest.mark.parametrize("force", [False, True], ids=["graceful", "forced"])
+def test_windows_fallback_without_taskkill(monkeypatch, windows_process, force) -> None:
+    monkeypatch.setattr(owned_process_group.shutil, "which", lambda name: None)
 
-    owned_process_group.signal_owned_group(process, force=True)
+    owned_process_group.signal_owned_group(windows_process, force=force)
 
-    assert process.killed is True
+    expected = [] if force else [owned_process_group.WINDOWS_CTRL_BREAK_EVENT]
+    assert windows_process.signals == expected
+    assert not windows_process.terminated
+    assert windows_process.killed is force
 
 
-@pytest.mark.platform_contract
-@POSIX_ONLY
-def test_posix_force_targets_only_the_owned_session(monkeypatch) -> None:
+@pytest.fixture
+def posix_group_signals(monkeypatch):
     monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "posix")
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(
@@ -128,7 +105,16 @@ def test_posix_force_targets_only_the_owned_session(monkeypatch) -> None:
         lambda pid, sig: calls.append((pid, sig)),
         raising=False,
     )
-    process = _FakeProcess()
+    return calls
+
+
+@pytest.mark.platform_contract
+@POSIX_ONLY
+@pytest.mark.parametrize("running", [True, False], ids=["live-leader", "exited-leader"])
+def test_posix_force_targets_only_the_owned_session(
+    posix_group_signals, running
+) -> None:
+    process = _FakeProcess(running=running)
 
     owned_process_group.signal_owned_group(process, force=True)
 
@@ -136,25 +122,7 @@ def test_posix_force_targets_only_the_owned_session(monkeypatch) -> None:
         "creationflags": 0,
         "start_new_session": True,
     }
-    assert calls == [(4321, signal.SIGKILL)]
-
-
-@pytest.mark.platform_contract
-@POSIX_ONLY
-def test_posix_group_is_still_signalled_after_its_leader_exits(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "posix")
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        owned_process_group.os,
-        "killpg",
-        lambda pid, sig: calls.append((pid, sig)),
-        raising=False,
-    )
-    process = _FakeProcess(running=False)
-
-    owned_process_group.signal_owned_group(process, force=True)
-
-    assert calls == [(4321, signal.SIGKILL)]
+    assert posix_group_signals == [(4321, signal.SIGKILL)]
 
 
 @pytest.mark.platform_contract
@@ -177,35 +145,14 @@ def test_posix_orphaned_group_permission_error_does_not_escape_or_widen_cleanup(
     assert process.terminated is False
 
 
-def test_windows_owner_closes_job_after_parent_already_exited(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
+@pytest.fixture
+def exited_windows_owner(monkeypatch, windows_process):
     calls: list[str] = []
 
     class FakeJob:
         def __init__(self, process) -> None:
+            assert process is windows_process
             assert process.pid == 4321
-
-        def terminate(self) -> None:
-            calls.append("terminate")
-
-        def close(self) -> None:
-            calls.append("close")
-
-    monkeypatch.setattr(owned_process_group, "_WindowsJobHandle", FakeJob)
-    owner = owned_process_group.own_process_group(_FakeProcess(running=False))
-
-    owner.close()
-
-    assert calls == ["terminate", "close"]
-
-
-def test_windows_owner_observes_job_quiescence_without_terminating(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
-    calls: list[str] = []
-
-    class FakeJob:
-        def __init__(self, _process) -> None:
-            pass
 
         def has_active_processes(self) -> bool:
             calls.append("inspect")
@@ -217,9 +164,21 @@ def test_windows_owner_observes_job_quiescence_without_terminating(monkeypatch) 
         def close(self) -> None:
             calls.append("close")
 
+    windows_process.running = False
     monkeypatch.setattr(owned_process_group, "_WindowsJobHandle", FakeJob)
-    owner = owned_process_group.own_process_group(_FakeProcess(running=False))
+    return owned_process_group.own_process_group(windows_process), calls
 
+
+def test_windows_owner_closes_job_after_parent_already_exited(exited_windows_owner):
+    owner, calls = exited_windows_owner
+    owner.close()
+    assert calls == ["terminate", "close"]
+
+
+def test_windows_owner_observes_job_quiescence_without_terminating(
+    exited_windows_owner,
+):
+    owner, calls = exited_windows_owner
     assert owner.wait_for_exit(0) is True
     assert calls == ["inspect"]
 
@@ -242,152 +201,123 @@ def test_posix_owner_reports_surviving_group_without_signalling(monkeypatch) -> 
     assert process.killed is False
 
 
-def test_windows_spawn_releases_target_only_after_job_ownership(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
+@pytest.mark.parametrize("assigned", [True, False], ids=["owned", "assignment-failed"])
+def test_windows_spawn_releases_target_only_after_job_ownership(
+    monkeypatch, windows_process, assigned
+) -> None:
     events: list[str] = []
 
-    class Handshake:
-        def write(self, value: str) -> int:
+    class Handshake(io.StringIO):
+        def write(self, value: str, /) -> int:
             assert value == "1"
             events.append("release")
-            return 1
+            return super().write(value)
 
         def flush(self) -> None:
             events.append("flush")
+            super().flush()
 
         def close(self) -> None:
             events.append("close-stdin")
+            super().close()
 
-    process = _FakeProcess()
-    process.stdin = Handshake()  # type: ignore[attr-defined]
+    command = ["target.exe", "--value"] if assigned else ["target.exe"]
+    windows_process.stdin = Handshake()
 
     def fake_popen(argv, **kwargs):
         events.append("spawn-bootstrap")
-        assert argv[-3:] == ["--", "target.exe", "--value"]
-        assert kwargs["stdin"] is owned_process_group.subprocess.PIPE
-        return process
+        assert argv[2:] == ["--", *command]
+        assert kwargs["stdin"] is subprocess.PIPE
+        return windows_process
 
-    owner = object()
-
-    def fake_own(candidate):
-        assert candidate is process
+    def assign_job(candidate):
+        assert candidate is windows_process
         events.append("own-job")
-        return owner
+        if not assigned:
+            raise OSError("job assignment failed")
+        return job
 
-    monkeypatch.setattr(owned_process_group.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(owned_process_group, "own_process_group", fake_own)
-
-    spawned, spawned_owner = owned_process_group.spawn_owned_process(
-        ["target.exe", "--value"],
-        text=True,
-    )
-
-    assert spawned is process
-    assert spawned_owner is owner
-    assert events == ["spawn-bootstrap", "own-job", "release", "flush", "close-stdin"]
-    assert process.stdin is None  # type: ignore[attr-defined]
-
-
-def test_windows_spawn_never_releases_target_when_job_ownership_fails(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "nt")
-    writes: list[str] = []
-
-    class Handshake:
-        def write(self, value: str) -> int:
-            writes.append(value)
-            return 1
-
-        def flush(self) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    process = _FakeProcess()
-    process.stdin = Handshake()  # type: ignore[attr-defined]
-    monkeypatch.setattr(
-        owned_process_group.subprocess,
-        "Popen",
-        lambda *_args, **_kwargs: process,
-    )
-    monkeypatch.setattr(
-        owned_process_group,
-        "own_process_group",
-        lambda _process: (_ for _ in ()).throw(OSError("job assignment failed")),
-    )
-
-    with pytest.raises(OSError, match="job assignment failed"):
-        owned_process_group.spawn_owned_process(["target.exe"], text=True)
-
-    assert writes == []
-    assert process.terminated or process.killed
-    assert process.running is False
-
-
-def test_windows_bootstrap_refuses_to_start_without_parent_handshake(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(
-        owned_process_bootstrap.subprocess,
-        "run",
-        lambda *_args, **_kwargs: pytest.fail("target must not start"),
-    )
-
-    assert (
-        owned_process_bootstrap.run_after_handshake(
-            ["target.exe"],
-            io.BytesIO(b""),
+    job = object()
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(owned_process_group, "_WindowsJobHandle", assign_job)
+    if assigned:
+        spawned, owner = owned_process_group.spawn_owned_process(
+            command.copy(), text=True
         )
-        == owned_process_bootstrap.HANDSHAKE_FAILURE_EXIT_CODE
-    )
+        assert spawned is windows_process
+        assert owner.process is spawned
+        assert owner._windows_job is job
+        assert events == [
+            "spawn-bootstrap",
+            "own-job",
+            "release",
+            "flush",
+            "close-stdin",
+        ]
+    else:
+        with pytest.raises(OSError, match="job assignment failed"):
+            owned_process_group.spawn_owned_process(command.copy(), text=True)
+        assert events == ["spawn-bootstrap", "own-job", "close-stdin"]
+        assert windows_process.terminated or windows_process.killed
+        assert not windows_process.running
+    assert windows_process.stdin is None
 
 
-def test_windows_bootstrap_runs_exact_argv_after_parent_handshake(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("token", "command", "expected"),
+    [
+        (b"", ["target.exe"], owned_process_bootstrap.HANDSHAKE_FAILURE_EXIT_CODE),
+        (b"1", ["target.exe", "--value"], 7),
+    ],
+)
+def test_windows_bootstrap_requires_parent_handshake(
+    monkeypatch, token, command, expected
+):
     calls: list[list[str]] = []
-    monkeypatch.setattr(
-        owned_process_bootstrap.subprocess,
-        "run",
-        lambda argv, **kwargs: calls.append(list(argv))
-        or SimpleNamespace(returncode=7),
-    )
 
-    assert (
-        owned_process_bootstrap.run_after_handshake(
-            ["target.exe", "--value"],
-            io.BytesIO(b"1"),
-        )
-        == 7
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 7)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = owned_process_bootstrap.run_after_handshake(
+        command.copy(), io.BytesIO(token)
     )
-    assert calls == [["target.exe", "--value"]]
+    assert result == expected
+    assert calls == ([command] if token else [])
 
 
 def test_terminate_and_collect_never_uses_unbounded_communicate(monkeypatch) -> None:
-    process = _FakeProcess()
-    communicate_timeouts: list[float | None] = []
-
-    def communicate(*, timeout=None):
-        communicate_timeouts.append(timeout)
-        raise owned_process_group.subprocess.TimeoutExpired(
-            cmd=["owned-check"],
-            timeout=timeout,
-            output="partial stdout",
-            stderr="partial stderr",
-        )
-
-    process.communicate = communicate  # type: ignore[attr-defined]
-    process.stdout = None  # type: ignore[attr-defined]
-    process.stderr = None  # type: ignore[attr-defined]
-    owner = SimpleNamespace(signal=lambda **_kwargs: None)
+    # Isolate OS signals while the real owner escalates after the first stalled read.
+    signals: list[bool] = []
+    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "posix")
+    monkeypatch.setattr(
+        owned_process_group,
+        "signal_owned_group",
+        lambda process, *, force: signals.append(force),
+    )
+    process = create_autospec(subprocess.Popen, instance=True)
+    process.stdout = io.StringIO()
+    process.stderr = io.StringIO()
+    process.communicate.side_effect = subprocess.TimeoutExpired(
+        cmd=["owned-check"],
+        timeout=0.01,
+        output="partial stdout",
+        stderr="partial stderr",
+    )
+    owner = owned_process_group.own_process_group(process)
 
     stdout, stderr = owned_process_group.terminate_and_collect(
-        process,  # type: ignore[arg-type]
-        owner,  # type: ignore[arg-type]
-        grace_seconds=0.01,
+        process, owner, grace_seconds=0.01
     )
 
-    assert communicate_timeouts == [0.01, 0.01]
+    assert process.communicate.call_args_list == [
+        call(timeout=0.01),
+        call(timeout=0.01),
+    ]
+    assert signals == [False, True]
+    process.wait.assert_called_once_with(timeout=0.01)
+    assert process.stdout.closed and process.stderr.closed
     assert stdout == "partial stdout"
     assert stderr == "partial stderr"
 
@@ -441,3 +371,93 @@ def test_native_windows_owner_reaps_descendant_after_parent_lifecycle(
     finally:
         owner.close()
         process.wait(timeout=5)
+
+
+@pytest.mark.platform_contract
+@POSIX_ONLY
+def test_nested_shard_cannot_outlive_terminated_runner(tmp_path):
+    """Terminate only the test-owned outer session. The stand-in shard self-expires."""
+    import fcntl
+
+    ready = tmp_path / "ready"
+    leaf = """
+import fcntl, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "w") as ready:
+    fcntl.flock(ready, fcntl.LOCK_EX)
+    print(os.getpid(), file=ready, flush=True)
+    time.sleep(8)
+"""
+    runner = """
+import sys
+from pathlib import Path
+from scripts.dev import run_tests
+run_tests.ROOT = Path(sys.argv[2]).parent
+run_tests._required_pytest_command = lambda *args, **kwargs: [sys.executable, "-c", *sys.argv[1:]]
+run_tests.run_pytest_attested(["--basetemp=unused"])
+"""
+    local = """
+import sys
+from pathlib import Path
+from scripts.dev import owned_process_group, run_tests as regression
+regression.GROUP_TIMEOUT_SECONDS = 10
+regression.spawn_owned_process = lambda argv, **kw: owned_process_group.spawn_owned_process(
+    [sys.executable, "-c", *sys.argv[1:]], **kw
+)
+regression._execute_group("fixture", evidence_dir=Path(sys.argv[-1]).parent)
+"""
+    command = [sys.executable, "-c", local, runner, leaf, str(ready)]
+    outer, owner = owned_process_group.spawn_owned_process(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={
+            **os.environ,
+            "XBRAINLAB_TEST_TMPDIR": str(tmp_path),
+            "XBL_TEST_SHARD_TIMEOUT_SECONDS": "10",
+        },
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and outer.poll() is None:
+            if ready.exists() and ready.stat().st_size:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("stand-in shard failed to start")
+        with ready.open() as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            owned_process_group.terminate_and_collect(outer, owner, grace_seconds=0.25)
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline, f"shard {lock.read()} survived"
+                    time.sleep(0.01)
+    finally:
+        owner.close(grace_seconds=0.25)
+        outer.wait(timeout=2)
+
+
+@pytest.mark.platform_contract
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("raise SystemExit(0)", 0),
+        ("raise SystemExit(37)", 37),
+        ("import signal; signal.raise_signal(signal.SIGTERM)", -signal.SIGTERM),
+    ],
+)
+def test_nested_exit_status(command, expected):
+    process, owner = owned_process_group.spawn_owned_process(
+        [sys.executable, "-c", command], nested=True
+    )
+    try:
+        assert process.wait(timeout=5) == expected
+    finally:
+        owner.close(grace_seconds=0.25)
+        process.wait(timeout=2)

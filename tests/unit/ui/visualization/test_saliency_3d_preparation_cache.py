@@ -8,8 +8,10 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.visualization.render_view_spy import method_coverage
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -17,62 +19,20 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.backend.application.state import (
-    SaliencyClassCoverageSnapshot,
-    SaliencyMethodCoverageSnapshot,
-)
+from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
 )
 
 
-class _Signal:
-    def __init__(self) -> None:
-        self._callbacks = []
-
-    def connect(self, callback) -> None:
-        self._callbacks.append(callback)
-
-    def disconnect(self, callback=None) -> None:
-        if callback is None:
-            self._callbacks.clear()
-            return
-        self._callbacks.remove(callback)
-
-    def emit(self, *args) -> None:
-        for callback in tuple(self._callbacks):
-            callback(*args)
-
-
-class _ImmediateWorker:
-    def __init__(self, fn, *args, **kwargs) -> None:
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = SimpleNamespace(
-            result=_Signal(),
-            error=_Signal(),
-            finished=_Signal(),
-        )
-
-    def run(self) -> None:
-        self.signals.result.emit(self.fn(*self.args, **self.kwargs))
-        self.signals.finished.emit()
-
-
 class _ImmediatePool:
-    def __init__(self) -> None:
-        self.workers: list[_ImmediateWorker] = []
+    """Run the actual Qt worker synchronously for deterministic cache transitions."""
 
-    def start(self, worker: _ImmediateWorker) -> None:
-        self.workers.append(worker)
-        try:
-            worker.run()
-        finally:
-            self.workers.remove(worker)
+    def start(self, worker):
+        worker.run()
 
-    def clear(self) -> None:
+    def clear(self):
         pass
 
 
@@ -114,7 +74,6 @@ def _publication(
 
 @pytest.fixture
 def widget(qtbot, monkeypatch) -> Saliency3DPlotWidget:
-    monkeypatch.setattr(plot_3d_view, "Worker", _ImmediateWorker)
     monkeypatch.setattr(
         Saliency3DPlotWidget,
         "_interactive_3d_runtime_available",
@@ -127,93 +86,71 @@ def widget(qtbot, monkeypatch) -> Saliency3DPlotWidget:
     plotter = QWidget(instance.plot_container)
     instance.plot_layout.addWidget(plotter)
     instance.plotter_widget = plotter
-    instance._do_3d_plot_if_alive = MagicMock()
-    instance.set_saliency_coverage(
-        SaliencyMethodCoverageSnapshot(
-            method="Gradient",
-            available=True,
-            complete=True,
-            classes=[
-                SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="left",
-                    available=True,
-                ),
-                SaliencyClassCoverageSnapshot(
-                    class_index=1,
-                    display_name="right",
-                    available=True,
-                ),
-            ],
-        )
-    )
+    instance.set_saliency_coverage(method_coverage(left=True, right=True))
     return instance
 
 
+@pytest.fixture
+def rendered(widget, monkeypatch):
+    """Observe engine delivery without retaining requests or starting VTK."""
+    engines = []
+
+    def record(*_args, prepared_engine, **_kwargs):
+        engines.append(prepared_engine)
+
+    monkeypatch.setattr(widget, "_do_3d_plot_if_alive", record)
+    return engines
+
+
+@pytest.fixture
+def prepared(monkeypatch):
+    """Keep detached engines alive so the weak-reference test detects retained inputs."""
+    engines = []
+
+    def prepare(render_data, *_args, **_kwargs):
+        values = np.asarray(render_data.saliency_by_class[0]).mean(axis=0)
+        engine = SimpleNamespace(saliency=values)
+        engines.append(engine)
+        return engine, 2
+
+    monkeypatch.setattr(
+        plot_3d_view.Saliency3D, "prepare_engine", staticmethod(prepare)
+    )
+    return engines
+
+
 def test_prepared_engine_cache_reuses_exact_toggle_requests(
-    qtbot,
-    widget: Saliency3DPlotWidget,
-    monkeypatch: pytest.MonkeyPatch,
+    qtbot, widget: Saliency3DPlotWidget, prepared, rendered
 ) -> None:
     raw = _publication()
     normalized = _publication(normalize=True)
-    prepared: list[tuple[object, int]] = []
 
-    def prepare_engine(*_args, **_kwargs):
-        result = (object(), 2)
-        prepared.append(result)
-        return result
+    def plot(publication, *, absolute=False):
+        expected = len(rendered) + 1
+        widget.update_plot(publication, absolute)
+        qtbot.waitUntil(lambda: len(rendered) == expected)
 
-    monkeypatch.setattr(
-        plot_3d_view.Saliency3D,
-        "prepare_engine",
-        staticmethod(prepare_engine),
-    )
-
-    widget.update_plot(raw, False)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 1)
-    widget.update_plot(raw, True)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 2)
-    widget.update_plot(raw, False)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 3)
+    plot(raw)
+    plot(raw, absolute=True)
+    plot(raw)
     widget.select_class_key(1)
-    widget.update_plot(raw, False)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 4)
+    plot(raw)
     widget.select_class_key(0)
-    widget.update_plot(raw, False)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 5)
-    widget.update_plot(normalized, False)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 6)
-    widget.update_plot(raw, False)
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 7)
+    plot(raw)
+    plot(normalized)
+    plot(raw)
 
     assert len(prepared) == 4
-    assert widget._do_3d_plot_if_alive.call_count == 7
+    assert len(rendered) == 7
+    assert rendered[0] is rendered[2] is rendered[4] is rendered[6]
 
-    equal_but_not_exact = replace(raw)
-    widget.update_plot(equal_but_not_exact, False)
-
+    widget.update_plot(replace(raw), False)
     assert len(prepared) == 5
 
 
 def test_prepared_engine_cache_does_not_own_full_publication_payloads(
-    widget: Saliency3DPlotWidget,
-    monkeypatch: pytest.MonkeyPatch,
+    widget: Saliency3DPlotWidget, prepared, rendered
 ) -> None:
-    prepare_count = 0
-
-    def prepare_engine(render_data, *_args, **_kwargs):
-        nonlocal prepare_count
-        prepare_count += 1
-        prepared_saliency = np.asarray(render_data.saliency_by_class[0]).mean(axis=0)
-        return SimpleNamespace(saliency=prepared_saliency), 2
-
-    monkeypatch.setattr(
-        plot_3d_view.Saliency3D,
-        "prepare_engine",
-        staticmethod(prepare_engine),
-    )
-
     publication_refs = []
     data_refs = []
     payload_refs = []
@@ -223,12 +160,13 @@ def test_prepared_engine_cache_does_not_own_full_publication_payloads(
         data_refs.append(weakref.ref(publication.data))
         payload_refs.append(weakref.ref(publication.data.saliency_by_class[0]))
         widget.update_plot(publication, False)
-        widget._do_3d_plot_if_alive.reset_mock()
 
     widget.update_plot(publication, False)
-    assert prepare_count == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
-    widget._do_3d_plot_if_alive.reset_mock()
+    assert len(prepared) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
     del publication
+    # Qt defers disposal of disconnected Python signal proxies.
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     gc.collect()
 
     assert all(reference() is None for reference in publication_refs)
@@ -237,22 +175,8 @@ def test_prepared_engine_cache_does_not_own_full_publication_payloads(
 
 
 def test_prepared_engine_cache_is_bounded_and_cleared_by_lifecycle(
-    widget: Saliency3DPlotWidget,
-    monkeypatch: pytest.MonkeyPatch,
+    widget: Saliency3DPlotWidget, prepared, rendered
 ) -> None:
-    prepare_count = 0
-
-    def prepare_engine(*_args, **_kwargs):
-        nonlocal prepare_count
-        prepare_count += 1
-        return object(), 2
-
-    monkeypatch.setattr(
-        plot_3d_view.Saliency3D,
-        "prepare_engine",
-        staticmethod(prepare_engine),
-    )
-
     publications = [
         _publication(generation=index + 1)
         for index in range(widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES + 2)
@@ -268,110 +192,124 @@ def test_prepared_engine_cache_is_bounded_and_cleared_by_lifecycle(
     assert not widget._prepared_engine_cache
 
     widget.update_plot(publications[-1], False)
-    assert prepare_count == len(publications) + 1
+    assert len(prepared) == len(publications) + 1
     assert widget._prepared_engine_cache
 
     widget.begin_render_shutdown()
     assert not widget._prepared_engine_cache
 
 
-def test_stale_prepared_engine_result_is_not_cached_or_rendered(
-    widget: Saliency3DPlotWidget,
+@pytest.mark.parametrize("failed", [False, True], ids=["late-result", "late-failure"])
+def test_stale_engine_callback_cannot_replace_a_newer_scene(
+    widget: Saliency3DPlotWidget, rendered, failed
 ) -> None:
-    publication = _publication(generation=31)
+    publication = _publication(generation=32 if failed else 31)
     request_id = widget._invalidate_async_requests()
     widget._current_publication_generation = publication.generation
-    worker = object()
+    worker = Worker(lambda: None)
     widget._engine_worker = worker
-    cache_key = widget._prepared_engine_cache_key(
-        publication,
-        "left",
-        absolute=False,
-    )
+    try:
+        cache_key = widget._prepared_engine_cache_key(
+            publication, "left", absolute=False
+        )
+        widget._invalidate_async_requests()
+        widget._current_publication_generation = publication.generation + 1
+        newer_scene_key = ("newer-scene",)
+        widget._active_scene_key = newer_scene_key
+        if failed:
+            widget._on_3d_engine_error(
+                worker,
+                request_id,
+                (RuntimeError, RuntimeError("stale engine failure"), ""),
+                publication_generation=publication.generation,
+            )
+        else:
+            widget._on_3d_engine_ready(
+                worker,
+                request_id,
+                (object(), 2),
+                publication_generation=publication.generation,
+                publication=publication,
+                prepared_cache_key=cache_key,
+            )
 
-    widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation + 1
-    widget._on_3d_engine_ready(
-        worker,
-        request_id,
-        (object(), 2),
-        publication_generation=publication.generation,
-        publication=publication,
-        prepared_cache_key=cache_key,
-    )
-
-    assert not widget._prepared_engine_cache
-    widget._do_3d_plot_if_alive.assert_not_called()
-    widget._engine_worker = None
-
-
-def test_stale_engine_failure_does_not_clear_a_newer_active_scene(
-    widget: Saliency3DPlotWidget,
-) -> None:
-    publication = _publication(generation=32)
-    stale_request_id = widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation
-    worker = object()
-    widget._engine_worker = worker
-
-    widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation + 1
-    newer_scene_key = ("newer-scene",)
-    widget._active_scene_key = newer_scene_key
-    widget._on_3d_engine_error(
-        worker,
-        stale_request_id,
-        (RuntimeError, RuntimeError("stale engine failure"), ""),
-        publication_generation=publication.generation,
-    )
-
-    assert widget._active_scene_key == newer_scene_key
-    widget._engine_worker = None
+        assert widget._active_scene_key == newer_scene_key
+        assert not widget._prepared_engine_cache
+        assert not rendered
+    finally:
+        widget._engine_worker = None
 
 
 def test_cached_engine_failure_releases_scene_key_for_identical_retry(
     qtbot,
+    rendered,
     widget: Saliency3DPlotWidget,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     publication = _publication(generation=33)
+    prepared = (object(), 2)
+    widget._active_scene_key = ("previous-scene",)
+    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", QWidget)
     monkeypatch.setattr(
         widget,
         "_cached_prepared_engine",
-        MagicMock(side_effect=RuntimeError("cached engine unavailable")),
+        MagicMock(side_effect=[RuntimeError("cached engine unavailable"), prepared]),
     )
-    widget.show_error = MagicMock()
 
     widget.update_plot(publication, False)
 
     assert widget._active_scene_key is None
+    assert widget._current_publication_generation is None
+    assert not rendered
 
-    prepared = (object(), 2)
-    monkeypatch.setattr(
-        widget,
-        "_cached_prepared_engine",
-        MagicMock(return_value=prepared),
-    )
     widget.update_plot(publication, False)
 
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 1)
-    widget._do_3d_plot_if_alive.assert_called_once()
+    qtbot.waitUntil(lambda: len(rendered) == 1)
+    assert rendered[0] is prepared[0]
 
 
 def test_cached_engine_failure_preserves_newer_scene_key(
     widget: Saliency3DPlotWidget,
+    rendered,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     publication = _publication(generation=34)
     newer_scene_key = ("newer-scene",)
 
     def fail_after_newer_scene_key(*_args, **_kwargs):
+        widget._invalidate_async_requests()
+        widget._current_publication_generation = publication.generation + 1
         widget._active_scene_key = newer_scene_key
         raise RuntimeError("cached engine unavailable")
 
     monkeypatch.setattr(widget, "_cached_prepared_engine", fail_after_newer_scene_key)
-    widget.show_error = MagicMock()
 
     widget.update_plot(publication, False)
 
     assert widget._active_scene_key == newer_scene_key
+    assert widget._current_publication_generation == publication.generation + 1
+    assert not rendered
+
+
+def test_identical_queued_requests_wait_for_actual_render(qtbot, widget, monkeypatch):
+    publication = _publication()
+    phases = []
+    widget.render_terminal.connect(lambda *args: phases.append(args))
+    scene = SimpleNamespace(engine=None, get_3d_head_plot=MagicMock())
+    monkeypatch.setattr(plot_3d_view, "Saliency3D", lambda **_: scene)
+    key = widget._prepared_engine_cache_key(publication, 0, absolute=False)
+    widget._cache_prepared_engine(key, publication, (object(), 2))
+
+    widget.update_plot(publication, False)
+    widget.update_plot(publication, False)
+    current = widget.active_render_generation
+    assert all(phase != "completed" for _, _, phase in phases)
+    qtbot.waitUntil(lambda: widget.scene_ready)
+    assert phases[-1] == (current, publication.generation, "completed")
+    widget.update_plot(publication, False)
+    assert phases[-1] == (
+        widget.active_render_generation,
+        publication.generation,
+        "completed",
+    )
+    scene.get_3d_head_plot.assert_called_once()

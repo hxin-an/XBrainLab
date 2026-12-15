@@ -15,27 +15,24 @@ from XBrainLab.llm.agent.confirmation import (
 from XBrainLab.llm.agent.pending_interaction import (
     PendingConfirmationDecision,
     PendingInteractionCoordinator,
-    PendingWorkflowHandoffDecision,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
-    ToolAttemptAction,
     ToolAttemptDecision,
 )
 from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
+    WorkflowUiHandoffTransitionStatus,
 )
+
+from .controller_support import confirmation_decision
 
 
 def _confirmation_pair(
     command_name: str = "destructive_probe",
 ) -> tuple[ToolAttemptDecision, AgentConfirmationRequest]:
-    decision = ToolAttemptDecision(
-        action=ToolAttemptAction.CONFIRMATION_REQUIRED,
-        command_name=command_name,
-        params={"reason": "test"},
-    )
+    decision = confirmation_decision(command_name, {"reason": "test"})
     request = AgentConfirmationRequest.for_action(
         command_name=command_name,
         params=decision.params,
@@ -104,77 +101,56 @@ def test_only_one_pending_interaction_kind_can_own_the_session() -> None:
         session.begin_confirmation(decision, request)
 
 
-def test_matching_confirmation_is_consumed_exactly_once() -> None:
+@pytest.mark.parametrize("approved", [True, False])
+def test_matching_confirmation_is_consumed_exactly_once(approved):
     session = PendingInteractionCoordinator()
     decision, request = _confirmation_pair()
-    resolution = AgentConfirmationResolution.for_request(
-        request,
-        status=AgentConfirmationResolutionStatus.APPROVED,
+    status = (
+        AgentConfirmationResolutionStatus.APPROVED
+        if approved
+        else AgentConfirmationResolutionStatus.CANCELLED
     )
+    resolution = AgentConfirmationResolution.for_request(request, status=status)
     session.begin_confirmation(decision, request)
 
     consumed = session.resolve_confirmation(resolution)
     duplicate = session.resolve_confirmation(resolution)
 
-    assert consumed.decision is PendingConfirmationDecision.APPROVE
+    assert consumed.decision is (
+        PendingConfirmationDecision.APPROVE
+        if approved
+        else PendingConfirmationDecision.CANCEL
+    )
     assert consumed.pending is not None
     assert consumed.pending.decision is decision
     assert consumed.pending.request is request
     assert consumed.outcome is not None
-    assert consumed.outcome.status.value == "confirmed"
+    assert consumed.outcome.status.value == ("confirmed" if approved else "cancelled")
     assert duplicate.decision is PendingConfirmationDecision.DUPLICATE
     assert duplicate.pending is None
     assert duplicate.outcome is None
     assert session.confirmation is None
 
 
-def test_cancelled_confirmation_uses_the_same_correlated_consume_boundary() -> None:
+@pytest.mark.parametrize("untyped", [True, False])
+def test_invalid_confirmation_preserves_pending_pair(untyped):
     session = PendingInteractionCoordinator()
     decision, request = _confirmation_pair()
+    _, stale = _confirmation_pair()
     session.begin_confirmation(decision, request)
-
-    consumed = session.resolve_confirmation(
-        AgentConfirmationResolution.for_request(
-            request,
-            status=AgentConfirmationResolutionStatus.CANCELLED,
+    resolution = (
+        True
+        if untyped
+        else AgentConfirmationResolution.for_request(
+            stale, status=AgentConfirmationResolutionStatus.APPROVED
         )
     )
-
-    assert consumed.decision is PendingConfirmationDecision.CANCEL
-    assert consumed.pending is not None
-    assert consumed.pending.decision is decision
-    assert consumed.outcome is not None
-    assert consumed.outcome.status.value == "cancelled"
-    assert session.confirmation is None
-
-
-def test_stale_confirmation_does_not_consume_current_pair() -> None:
-    session = PendingInteractionCoordinator()
-    decision, request = _confirmation_pair()
-    _stale_decision, stale_request = _confirmation_pair()
-    session.begin_confirmation(decision, request)
-
-    result = session.resolve_confirmation(
-        AgentConfirmationResolution.for_request(
-            stale_request,
-            status=AgentConfirmationResolutionStatus.APPROVED,
-        )
+    result = session.resolve_confirmation(resolution)
+    assert result.decision is (
+        PendingConfirmationDecision.INVALID
+        if untyped
+        else PendingConfirmationDecision.STALE
     )
-
-    assert result.decision is PendingConfirmationDecision.STALE
-    assert result.pending is None
-    assert session.confirmation is not None
-    assert session.confirmation.request is request
-
-
-def test_untyped_confirmation_is_invalid_and_does_not_consume_current_pair() -> None:
-    session = PendingInteractionCoordinator()
-    decision, request = _confirmation_pair()
-    session.begin_confirmation(decision, request)
-
-    result = session.resolve_confirmation(True)
-
-    assert result.decision is PendingConfirmationDecision.INVALID
     assert result.pending is None
     assert session.confirmation is not None
     assert session.confirmation.request is request
@@ -196,18 +172,19 @@ def test_matching_workflow_handoff_is_consumed_exactly_once() -> None:
     consumed = session.resolve_workflow_handoff(resolution)
     duplicate = session.resolve_workflow_handoff(resolution)
 
-    assert consumed.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert consumed.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert consumed.request is request
     assert consumed.outcome is not None
     assert consumed.outcome.status.value == "completed_in_ui"
     assert consumed.outcome.command_name == "create_epochs"
-    assert duplicate.decision is PendingWorkflowHandoffDecision.DUPLICATE
+    assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
     assert duplicate.request is None
     assert duplicate.outcome is None
     assert session.workflow_handoff is None
 
 
-def test_nonterminal_workflow_handoff_update_does_not_consume_request() -> None:
+@pytest.mark.parametrize("repeat", [False, True])
+def test_workflow_handoff_stays_pending_until_terminal(repeat):
     session = PendingInteractionCoordinator()
     request = WorkflowUiHandoffRequest.for_decision("create_epoch")
     session.begin_workflow_handoff(request)
@@ -219,32 +196,19 @@ def test_nonterminal_workflow_handoff_update_does_not_consume_request() -> None:
         )
     )
 
-    assert pending.decision is PendingWorkflowHandoffDecision.PROGRESS
+    assert pending.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
     assert pending.request is request
     assert pending.outcome is not None
     assert pending.outcome.status.value == "deferred_to_ui"
     assert session.workflow_handoff is request
-    duplicate = session.resolve_workflow_handoff(
-        WorkflowUiHandoffResolution.for_request(
-            request,
-            status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
+    if repeat:
+        duplicate = session.resolve_workflow_handoff(
+            WorkflowUiHandoffResolution.for_request(
+                request, status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
+            )
         )
-    )
-    assert duplicate.decision is PendingWorkflowHandoffDecision.DUPLICATE
-    assert session.workflow_handoff is request
-
-
-def test_terminal_workflow_handoff_callback_consumes_after_pending_update() -> None:
-    session = PendingInteractionCoordinator()
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    session.begin_workflow_handoff(request)
-    session.resolve_workflow_handoff(
-        WorkflowUiHandoffResolution.for_request(
-            request,
-            status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
-        )
-    )
-
+        assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
+        assert session.workflow_handoff is request
     terminal = session.resolve_workflow_handoff(
         WorkflowUiHandoffResolution.for_request(
             request,
@@ -252,7 +216,7 @@ def test_terminal_workflow_handoff_callback_consumes_after_pending_update() -> N
         )
     )
 
-    assert terminal.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert terminal.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert terminal.request is request
     assert terminal.outcome is not None
     assert terminal.outcome.status.value == "completed_in_ui"
@@ -272,7 +236,7 @@ def test_stale_workflow_resolution_does_not_consume_current_request() -> None:
         )
     )
 
-    assert result.decision is PendingWorkflowHandoffDecision.STALE
+    assert result.decision is WorkflowUiHandoffTransitionStatus.STALE
     assert session.workflow_handoff is current
 
 
@@ -287,7 +251,7 @@ def test_clear_removes_pending_state_and_reset_forgets_duplicate_history() -> No
     session.resolve_workflow_handoff(resolution)
     assert (
         session.resolve_workflow_handoff(resolution).decision
-        is PendingWorkflowHandoffDecision.DUPLICATE
+        is WorkflowUiHandoffTransitionStatus.DUPLICATE
     )
 
     decision, confirmation_request = _confirmation_pair()
@@ -301,7 +265,7 @@ def test_clear_removes_pending_state_and_reset_forgets_duplicate_history() -> No
     session.reset()
     assert (
         session.resolve_workflow_handoff(resolution).decision
-        is PendingWorkflowHandoffDecision.NO_PENDING
+        is WorkflowUiHandoffTransitionStatus.NO_PENDING
     )
 
 
@@ -312,7 +276,7 @@ def test_untyped_handoff_fails_and_consumes_the_current_request() -> None:
 
     result = session.resolve_workflow_handoff({"status": "completed"})
 
-    assert result.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert result.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert result.request is request
     assert result.outcome is not None
     assert result.outcome.status.value == "failed"
@@ -351,24 +315,13 @@ def test_handoff_terminal_status_maps_to_one_interaction_outcome(
         )
     )
 
-    assert result.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert result.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert result.outcome is not None
     assert result.outcome.status.value == outcome_status
     assert result.outcome.command_name == "create_epoch"
     assert result.outcome.request_id == request.request_id
     assert result.outcome.decision_fields == ("epoch_window",)
     assert result.outcome.message == "Specific product surface outcome."
-
-
-def test_controller_delegates_resolution_decisions_to_coordinator() -> None:
-    """Controller should wire outcomes, not reimplement correlation policy."""
-    repo_root = Path(__file__).resolve().parents[4]
-    source = (repo_root / "XBrainLab/llm/agent/controller.py").read_text(
-        encoding="utf-8"
-    )
-
-    assert "PendingInteractionConsumeStatus" not in source
-    assert ".consume_confirmation(" not in source
 
 
 def test_controller_product_code_does_not_read_or_write_legacy_pending_fields() -> None:

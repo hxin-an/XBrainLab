@@ -5,11 +5,12 @@ from typing import cast
 import mne
 import numpy as np
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..dataset.epochs import (
     read_verified_epoch_window_provenance,
     resampled_epoch_source_metadata,
 )
-from ..load_data import Raw
 from .base import PreprocessBase
 
 

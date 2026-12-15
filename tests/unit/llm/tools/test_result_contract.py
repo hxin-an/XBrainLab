@@ -87,8 +87,7 @@ _CENTRAL_REDACTORS = frozenset(
 )
 
 
-def _unsafe_exception_exposures(path: Path) -> list[tuple[int, str]]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _unsafe_exception_exposures(tree: ast.Module) -> list[tuple[int, str]]:
     findings: list[tuple[int, str]] = []
     for handler in (
         node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)
@@ -122,8 +121,7 @@ def _unsafe_exception_exposures(path: Path) -> list[tuple[int, str]]:
     return findings
 
 
-def _unsafe_dynamic_type_name_reads(path: Path) -> list[int]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _unsafe_dynamic_type_name_reads(tree: ast.Module) -> list[int]:
     findings: list[int] = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Attribute) and node.attr == "__name__"):
@@ -156,8 +154,7 @@ def _uses_central_redactor(node: ast.AST) -> bool:
     )
 
 
-def _unsafe_logger_values(path: Path) -> list[tuple[int, str]]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _unsafe_logger_values(tree: ast.Module) -> list[tuple[int, str]]:
     findings: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not (
@@ -194,31 +191,18 @@ def _unsafe_logger_values(path: Path) -> list[tuple[int, str]]:
     return findings
 
 
-def test_unexpected_failure_boundaries_have_no_raw_exception_exposure() -> None:
-    findings = {
-        relative_path: _unsafe_exception_exposures(PROJECT_ROOT / relative_path)
-        for relative_path in PUBLIC_LOG_BOUNDARIES
-    }
-
-    assert findings == {relative_path: [] for relative_path in findings}
-
-
-def test_public_log_boundaries_use_the_central_redactor() -> None:
-    findings = {
-        relative_path: _unsafe_logger_values(PROJECT_ROOT / relative_path)
-        for relative_path in PUBLIC_LOG_BOUNDARIES
-    }
-
-    assert findings == {relative_path: [] for relative_path in findings}
-
-
-def test_public_boundaries_do_not_read_dynamic_type_names() -> None:
-    findings = {
-        relative_path: _unsafe_dynamic_type_name_reads(PROJECT_ROOT / relative_path)
-        for relative_path in PUBLIC_EXCEPTION_TYPE_BOUNDARIES
-    }
-
-    assert findings == {relative_path: [] for relative_path in findings}
+@pytest.mark.parametrize(
+    "relative_path",
+    sorted(set(PUBLIC_LOG_BOUNDARIES) | set(PUBLIC_EXCEPTION_TYPE_BOUNDARIES)),
+)
+def test_public_boundaries_do_not_disclose_exception_or_log_values(relative_path):
+    path = PROJECT_ROOT / relative_path
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    if relative_path in PUBLIC_LOG_BOUNDARIES:
+        assert not _unsafe_exception_exposures(tree)
+        assert not _unsafe_logger_values(tree)
+    if relative_path in PUBLIC_EXCEPTION_TYPE_BOUNDARIES:
+        assert not _unsafe_dynamic_type_name_reads(tree)
 
 
 def test_arbitrary_compatibility_namespace_escape_hatch_is_removed() -> None:
@@ -425,7 +409,15 @@ def test_public_projection_shares_one_budget_across_envelope_fields() -> None:
     assert projection.diagnostics == {"shared": "[SHARED]"}
 
 
-def test_public_projection_and_tool_result_reject_hostile_truth_protocols() -> None:
+class _HostileTruth:
+    def __bool__(self) -> bool:
+        raise AssertionError("tool result truth protocol must not execute")
+
+
+@pytest.mark.parametrize("invalid_ok", [_HostileTruth(), 1], ids=["hostile", "integer"])
+def test_public_projection_and_tool_result_reject_hostile_truth_protocols(
+    invalid_ok,
+) -> None:
     class HostileDiagnostics(dict[str, object]):
         def __bool__(self) -> bool:
             raise AssertionError("diagnostic truth protocol must not execute")
@@ -433,17 +425,11 @@ def test_public_projection_and_tool_result_reject_hostile_truth_protocols() -> N
         def items(self):
             raise AssertionError("diagnostic mapping protocol must not execute")
 
-    class HostileTruth:
-        def __bool__(self) -> bool:
-            raise AssertionError("tool result truth protocol must not execute")
-
     projection = public_safe_result_projection(
         message="failed",
         diagnostics=HostileDiagnostics({"detail": "private"}),
     )
-    tool_result = ToolCommandResult(
-        ok=HostileTruth(), tool_name="probe", message="failed"
-    )  # type: ignore[arg-type]
+    tool_result = ToolCommandResult(ok=invalid_ok, tool_name="probe", message="failed")
 
     assert projection.diagnostics == {}
     assert tool_result.ok is False

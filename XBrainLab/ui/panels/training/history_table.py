@@ -17,6 +17,29 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
 
+def history_metrics(row) -> tuple[dict, dict, dict]:
+    """Read the same detached metric series for the table, plots and log."""
+    metrics = row.get("metrics") if isinstance(row, dict) else None
+    if not isinstance(metrics, dict):
+        return {}, {}, {}
+
+    def split(name):
+        series = metrics.get(name)
+        return series if isinstance(series, dict) else {}
+
+    return split("train"), split("validation"), split("test")
+
+
+def metric_value(source, key, index):
+    values = source.get(key, [])
+    if not values or index >= len(values):
+        return None
+    try:
+        return float(values[index])
+    except (ValueError, TypeError):
+        return None
+
+
 class TrainingHistoryTable(QTableWidget):
     """Table widget displaying real-time training history.
 
@@ -110,27 +133,7 @@ class TrainingHistoryTable(QTableWidget):
             for i in range(self.columnCount()):
                 header.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
 
-        header_metrics = (
-            header.fontMetrics() if header is not None else self.fontMetrics()
-        )
-        content_widths: list[int] = []
-        minimum_widths: list[int] = []
-        for column, preferred_width in enumerate(self.BASE_COLUMN_WIDTHS):
-            header_item = self.horizontalHeaderItem(column)
-            header_text = (
-                header_item.text() if header_item is not None else header_labels[column]
-            )
-            readable_width = (
-                header_metrics.horizontalAdvance(header_text) + self.HEADER_PADDING
-            )
-            minimum_widths.append(readable_width)
-            width = max(preferred_width, readable_width)
-            content_widths.append(width)
-            self.setColumnWidth(column, width)
-
-        self._content_column_widths = content_widths
-        self._minimum_column_widths = minimum_widths
-        self._minimum_content_width = sum(minimum_widths)
+        self._measure_columns(initial_labels=header_labels)
 
         if header:
             header.setStretchLastSection(False)
@@ -276,7 +279,9 @@ class TrainingHistoryTable(QTableWidget):
                     self.setItem(r, col, item)
                 if item.text() != text:
                     item.setText(text)
-                item.setToolTip(tooltip if tooltip is not None else text)
+                tip = tooltip if tooltip is not None else text
+                if item.toolTip() != tip:
+                    item.setToolTip(tip)
 
             set_item(0, group_name)
             set_item(1, run_name)
@@ -293,55 +298,19 @@ class TrainingHistoryTable(QTableWidget):
             )
             set_item(4, f"{epoch}/{max_epochs}")
 
-            metrics = data.get("metrics", {})
-            train_metrics = (
-                metrics.get("train", {}) if isinstance(metrics, dict) else {}
-            )
-            validation_metrics = (
-                metrics.get("validation", {}) if isinstance(metrics, dict) else {}
-            )
-            test_metrics = metrics.get("test", {}) if isinstance(metrics, dict) else {}
+            train, validation, test = history_metrics(data)
 
-            def get_last(key, source):
-                values = source.get(key, []) if hasattr(source, "get") else []
-                if values:
-                    val = values[-1]
-                    try:
-                        return float(val)
-                    except (ValueError, TypeError):
-                        return 0.0
-                return 0.0
+            def latest(source, key, fmt, missing="N/A", suffix=""):
+                value = metric_value(source, key, -1)
+                return f"{value:{fmt}}{suffix}" if value is not None else missing
 
-            def get_last_optional(key, source):
-                values = source.get(key, []) if hasattr(source, "get") else []
-                if not values:
-                    return None
-                try:
-                    return float(values[-1])
-                except (ValueError, TypeError):
-                    return None
-
-            train_loss = get_last(TrainRecordKey.LOSS, train_metrics)
-            train_acc = get_last(TrainRecordKey.ACC, train_metrics)
-            val_loss = get_last_optional(RecordKey.LOSS, validation_metrics)
-            val_acc = get_last_optional(RecordKey.ACC, validation_metrics)
-            test_acc = get_last_optional(RecordKey.ACC, test_metrics)
-            lr = get_last(TrainRecordKey.LR, train_metrics)
-
-            val_loss_str = f"{val_loss:.4f}" if val_loss is not None else "N/A"
-            val_acc_str = f"{val_acc:.2f}%" if val_acc is not None else "N/A"
-            test_acc_str = (
-                f"{test_acc:.2f}%"
-                if test_acc is not None
-                else ("N/A" if status in {"Completed", "Completed early"} else "—")
-            )
-
-            set_item(5, f"{train_loss:.4f}")
-            set_item(6, f"{train_acc:.2f}%")
-            set_item(7, val_loss_str)
-            set_item(8, val_acc_str)
-            set_item(9, test_acc_str)
-            set_item(10, f"{lr:.4g}")
+            missing_test = "N/A" if status in {"Completed", "Completed early"} else "—"
+            set_item(5, latest(train, TrainRecordKey.LOSS, ".4f", "0.0000"))
+            set_item(6, latest(train, TrainRecordKey.ACC, ".2f", "0.00%", "%"))
+            set_item(7, latest(validation, RecordKey.LOSS, ".4f"))
+            set_item(8, latest(validation, RecordKey.ACC, ".2f", suffix="%"))
+            set_item(9, latest(test, RecordKey.ACC, ".2f", missing_test, "%"))
+            set_item(10, latest(train, TrainRecordKey.LR, ".4g", "0"))
 
             time_str = "-"
             start_ts = data.get("start_timestamp")
@@ -357,56 +326,45 @@ class TrainingHistoryTable(QTableWidget):
 
         self.setProperty("terminalTrainingDevices", terminal_devices)
 
-        self._fit_key_columns_to_content()
+        self._measure_columns()
+        self._fit_columns_to_viewport()
         self._sync_content_height()
 
-    def _fit_key_columns_to_content(self) -> None:
-        """Keep identity text readable, then use spare width without scrolling."""
-        content_widths: list[int] = list(self.BASE_COLUMN_WIDTHS)
-        minimum_widths: list[int] = [0] * self.columnCount()
+    def _measure_columns(self, *, initial_labels: list[str] | None = None) -> None:
+        """Seed widths from headers, then include visible text on history refresh."""
         header = self.horizontalHeader()
-        header_metrics = (
-            header.fontMetrics() if header is not None else self.fontMetrics()
-        )
+        metrics = self.fontMetrics()
+        header_metrics = header.fontMetrics() if header is not None else metrics
+        minimum_widths: list[int] = []
+        content_widths: list[int] = list(self.BASE_COLUMN_WIDTHS)
         for column in range(self.columnCount()):
             item = self.horizontalHeaderItem(column)
-            header_text = item.text() if item is not None else ""
-            minimum_widths[column] = (
-                header_metrics.horizontalAdvance(header_text) + self.HEADER_PADDING
-            )
-        for column in range(self.columnCount()):
-            required_width = minimum_widths[column]
-            for row in range(self.rowCount()):
-                item = self.item(row, column)
-                if item is None:
-                    continue
-                required_width = max(
-                    required_width,
-                    self.fontMetrics().horizontalAdvance(item.text())
-                    + self.KEY_COLUMN_PADDING,
-                )
-            if column < len(self.KEY_COLUMN_MAX_CHARACTERS):
-                # Cap unusually long identity values by a font-relative character
-                # budget. A fixed pixel cap clips ordinary names under Windows DPI
-                # and font metrics even though horizontal scrolling is available.
-                max_width = (
-                    self.fontMetrics().averageCharWidth()
-                    * self.KEY_COLUMN_MAX_CHARACTERS[column]
-                    + self.KEY_COLUMN_PADDING
-                )
-                required_width = min(
-                    required_width,
-                    max_width,
-                )
-            minimum_widths[column] = required_width
-            content_widths[column] = max(
-                content_widths[column],
-                required_width,
-            )
+            fallback = initial_labels[column] if initial_labels is not None else ""
+            text = item.text() if item is not None else fallback
+            required = header_metrics.horizontalAdvance(text) + self.HEADER_PADDING
+            if initial_labels is None:
+                for row in range(self.rowCount()):
+                    cell = self.item(row, column)
+                    if cell is not None:
+                        required = max(
+                            required,
+                            metrics.horizontalAdvance(cell.text())
+                            + self.KEY_COLUMN_PADDING,
+                        )
+                if column < len(self.KEY_COLUMN_MAX_CHARACTERS):
+                    # A fixed pixel cap clips ordinary names under Windows DPI.
+                    cap = (
+                        metrics.averageCharWidth()
+                        * self.KEY_COLUMN_MAX_CHARACTERS[column]
+                    )
+                    required = min(required, cap + self.KEY_COLUMN_PADDING)
+            minimum_widths.append(required)
+            content_widths[column] = max(content_widths[column], required)
+            if initial_labels is not None:
+                self.setColumnWidth(column, content_widths[column])
         self._content_column_widths = content_widths
         self._minimum_column_widths = minimum_widths
         self._minimum_content_width = sum(minimum_widths)
-        self._fit_columns_to_viewport()
 
     @staticmethod
     def _shrink_widths_to_fit(

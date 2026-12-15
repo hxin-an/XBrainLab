@@ -99,6 +99,12 @@ class AssistantRuntimeLaunchSpec:
     selection_detail: str
     settings: AssistantRuntimeSettingsSnapshot
     device_fallback_reason: str = field(default="", kw_only=True)
+    # Zero means untagged. The lifecycle tags the copy it dispatches.
+    activation_id: int = field(default=0, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if type(self.activation_id) is not int or self.activation_id < 0:
+            raise ValueError("activation id must be a non-negative integer")
 
     @property
     def backend_mode(self) -> str:
@@ -182,11 +188,7 @@ class AssistantRuntimeLaunchResolver:
             )
 
         try:
-            ready = bool(config.local_backend_ready(model_id))
-            detail = config.local_backend_status_message(model_id)
-            device_fallback_reason = (
-                config.local_backend_cpu_fallback_reason() if ready else None
-            )
+            status = config.inspect_local_backend(model_id)
         except Exception as exc:
             return self._failure(
                 AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE,
@@ -198,8 +200,8 @@ class AssistantRuntimeLaunchResolver:
                 model_id=model_id,
             )
 
-        if not ready:
-            unavailable_detail = " ".join(str(detail or "").split())
+        if not status.ready:
+            unavailable_detail = " ".join(str(status.message or "").split())
             message = f"Requested local model {model_id} is unavailable."
             if unavailable_detail:
                 message = f"{message} {unavailable_detail}"
@@ -211,7 +213,9 @@ class AssistantRuntimeLaunchResolver:
             )
 
         settings = AssistantRuntimeSettingsSnapshot.from_config(config)
-        normalized_fallback_reason = " ".join(str(device_fallback_reason or "").split())
+        normalized_fallback_reason = " ".join(
+            str(status.cpu_fallback_reason or "").split()
+        )
         if normalized_fallback_reason:
             settings = replace(
                 settings,
@@ -226,7 +230,7 @@ class AssistantRuntimeLaunchResolver:
                 requested_model_id=model_id,
                 model_id=model_id,
                 outcome=AssistantRuntimeSelectionOutcome.EXACT,
-                selection_detail=" ".join(str(detail or "").split()),
+                selection_detail=" ".join(str(status.message or "").split()),
                 settings=settings,
                 device_fallback_reason=normalized_fallback_reason,
             )

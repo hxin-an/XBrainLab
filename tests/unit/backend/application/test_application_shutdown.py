@@ -49,15 +49,6 @@ def test_shutdown_fence_blocks_mutations_until_cancelled() -> None:
     assert resumed.ok is True
 
 
-def test_shutdown_fence_cancels_live_saliency_without_waiting() -> None:
-    service = ApplicationService(Study())
-    service.training_runtime.cancel_saliency_job = MagicMock()
-
-    service.request_shutdown_fence()
-
-    service.training_runtime.cancel_saliency_job.assert_called_once_with()
-
-
 def test_shutdown_fence_does_not_wait_for_saliency_terminal_reconciliation() -> None:
     service = ApplicationService(Study())
     command_lock_held = Event()
@@ -190,7 +181,7 @@ def test_shutdown_fence_release_rejects_unusable_refresh_publication() -> None:
     assert service.release_shutdown_fence() is False
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
     assert service.shutdown_lifecycle.fence_generation == fence_generation
-    assert service._committed_view_publication().usable is False
+    assert service._view_coordinator.committed().usable is False
 
     service.state_snapshot.build = original_build
 

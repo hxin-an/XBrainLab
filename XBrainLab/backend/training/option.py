@@ -5,7 +5,6 @@ import json
 import math
 import os
 import secrets
-from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
@@ -476,69 +475,7 @@ class TrainingOption:
             mode = ClassWeightMode.OFF
             custom = {}
 
-        normalized: dict[str, int | float] = {}
-
-        def normalize_value(
-            key: str,
-            message: str,
-            normalizer: Callable[[str, Any], int | float],
-            value: Any,
-        ) -> None:
-            try:
-                normalized[key] = normalizer(key, value)
-            except TrainingInputContractError:
-                errors.append(message)
-
-        if self.gpu_idx is not None:
-            normalize_value(
-                "gpu_idx",
-                "Invalid gpu_idx",
-                normalize_non_negative_integer,
-                self.gpu_idx,
-            )
-        normalize_value(
-            "epoch",
-            "Invalid epoch (must be a positive integer)",
-            normalize_positive_integer,
-            self.epoch,
-        )
-        normalize_value(
-            "bs",
-            "Invalid batch size (must be a positive integer)",
-            normalize_positive_integer,
-            self.bs,
-        )
-        normalize_value(
-            "lr",
-            "Invalid learning rate (must be positive)",
-            normalize_positive_finite_float,
-            self.lr,
-        )
-        normalize_value(
-            "checkpoint_epoch",
-            "Invalid checkpoint epoch",
-            normalize_non_negative_integer,
-            self.checkpoint_epoch,
-        )
-        normalize_value(
-            "repeat_num",
-            "Invalid repeat number",
-            normalize_positive_integer,
-            self.repeat_num,
-        )
-        normalize_value(
-            "early_stopping_patience",
-            "Invalid early stopping patience",
-            normalize_positive_integer,
-            self.early_stopping_patience,
-        )
-        normalize_value(
-            "early_stopping_min_delta",
-            "Invalid early stopping minimum improvement",
-            normalize_non_negative_finite_float,
-            self.early_stopping_min_delta,
-        )
-
+        normalized = self._normalize_numeric_fields(errors)
         normalized_seed: int | None = None
         try:
             normalized_seed = self._normalize_seed(
@@ -570,6 +507,52 @@ class TrainingOption:
         self.custom_class_weights = custom
         if self.gpu_idx is not None:
             self.gpu_idx = int(normalized["gpu_idx"])
+
+    def _normalize_numeric_fields(self, errors: list[str]) -> dict[str, int | float]:
+        """Collect errors in display order before changing any field."""
+        normalized: dict[str, int | float] = {}
+        for key, normalizer, message in (
+            ("gpu_idx", normalize_non_negative_integer, "Invalid gpu_idx"),
+            (
+                "epoch",
+                normalize_positive_integer,
+                "Invalid epoch (must be a positive integer)",
+            ),
+            (
+                "bs",
+                normalize_positive_integer,
+                "Invalid batch size (must be a positive integer)",
+            ),
+            (
+                "lr",
+                normalize_positive_finite_float,
+                "Invalid learning rate (must be positive)",
+            ),
+            (
+                "checkpoint_epoch",
+                normalize_non_negative_integer,
+                "Invalid checkpoint epoch",
+            ),
+            ("repeat_num", normalize_positive_integer, "Invalid repeat number"),
+            (
+                "early_stopping_patience",
+                normalize_positive_integer,
+                "Invalid early stopping patience",
+            ),
+            (
+                "early_stopping_min_delta",
+                normalize_non_negative_finite_float,
+                "Invalid early stopping minimum improvement",
+            ),
+        ):
+            if key == "gpu_idx" and self.gpu_idx is None:
+                continue
+            value = getattr(self, key)
+            try:
+                normalized[key] = normalizer(key, value)
+            except TrainingInputContractError:
+                errors.append(message)
+        return normalized
 
     @staticmethod
     def _normalize_seed(value: Any, *, repeat_num: int | None) -> int:
@@ -629,7 +612,7 @@ class TrainingOption:
             raise ValueError("Optimizer not set")
         return self.optim(params=model.parameters(), lr=self.lr, **self.optim_params)
 
-    def get_optimizer_name_repr(self) -> str:
+    def get_optim_name(self) -> str:
         """Return the optimizer class name as a string.
 
         Returns:
@@ -639,27 +622,6 @@ class TrainingOption:
         if self.optim is None:
             return "None"
         return self.optim.__name__
-
-    def get_optim_name(self) -> str:
-        """Alias for :meth:`get_optimizer_name_repr` for backward compatibility.
-
-        Returns:
-            The optimizer class name string.
-
-        """
-        return self.get_optimizer_name_repr()
-
-    def get_optim_desc_str(self) -> str:
-        """Return a formatted optimizer description string.
-
-        Returns:
-            A string formatted as ``'OptimizerName (param=value, ...)'``,
-            or ``'None'`` if the optimizer is not set.
-
-        """
-        if self.optim is None or self.optim_params is None:
-            return "None"
-        return parse_optim_name(self.optim, self.optim_params)
 
     def get_device_name(self) -> str:
         """Return a human-readable device description string.

@@ -587,120 +587,54 @@ ACTION_CARD_SECONDARY_BUTTON_STYLE = f"""
     }}
 """
 
+
 # Message Bubble Styles
-USER_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.BACKGROUND_MID};
-        border: 1px solid {Theme.BORDER};
-        border-radius: 8px;
-    }}
-"""
+def _bubble_frame(background: str, border: str) -> str:
+    return f"""
+        QFrame#BubbleFrame {{
+            background-color: {background};
+            border: 1px solid {border};
+            border-radius: 8px;
+        }}
+    """
 
-USER_BUBBLE_TEXT_STYLE = f"""
-    QTextBrowser {{
-        color: {Theme.TEXT_PRIMARY};
-        font-size: 14px;
-        background: transparent;
-    }}
-"""
 
-AGENT_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.CHAT_AI_BUBBLE};
-        border: 1px solid {Theme.ACCENT_PRIMARY};
-        border-radius: 8px;
-    }}
-"""
-
-CLARIFICATION_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.METRICS_TABLE_BG};
-        border: 1px solid {Theme.ACCENT_PRIMARY};
-        border-radius: 8px;
-    }}
-"""
-
-ATTENTION_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.METRICS_TABLE_BG};
-        border: 1px solid {Theme.BTN_WARNING_BORDER};
-        border-radius: 8px;
-    }}
-"""
-
-ERROR_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.METRICS_TABLE_BG};
-        border: 1px solid {Theme.BTN_DANGER_BORDER};
-        border-radius: 8px;
-    }}
-"""
-
-TOOL_RESULT_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.METRICS_TABLE_BG};
-        border: 1px solid {Theme.BTN_SUCCESS_BORDER};
-        border-radius: 8px;
-    }}
-"""
-
-CANCELLED_BUBBLE_FRAME_STYLE = f"""
-    QFrame#BubbleFrame {{
-        background-color: {Theme.METRICS_TABLE_BG};
-        border: 1px solid {Theme.BORDER};
-        border-radius: 8px;
-    }}
-"""
+USER_BUBBLE_FRAME_STYLE = _bubble_frame(Theme.BACKGROUND_MID, Theme.BORDER)
+AGENT_BUBBLE_FRAME_STYLE = _bubble_frame(Theme.CHAT_AI_BUBBLE, Theme.ACCENT_PRIMARY)
+CLARIFICATION_BUBBLE_FRAME_STYLE = _bubble_frame(
+    Theme.METRICS_TABLE_BG, Theme.ACCENT_PRIMARY
+)
+ATTENTION_BUBBLE_FRAME_STYLE = _bubble_frame(
+    Theme.METRICS_TABLE_BG, Theme.BTN_WARNING_BORDER
+)
+ERROR_BUBBLE_FRAME_STYLE = _bubble_frame(
+    Theme.METRICS_TABLE_BG, Theme.BTN_DANGER_BORDER
+)
+TOOL_RESULT_BUBBLE_FRAME_STYLE = _bubble_frame(
+    Theme.METRICS_TABLE_BG, Theme.BTN_SUCCESS_BORDER
+)
+CANCELLED_BUBBLE_FRAME_STYLE = _bubble_frame(Theme.METRICS_TABLE_BG, Theme.BORDER)
 
 MESSAGE_KIND_LABEL_STYLES = {
-    "clarification": f"""
+    kind: f"""
         QLabel#MessageKindLabel {{
-            color: {Theme.CHART_PRIMARY};
+            color: {color};
             background: transparent;
             border: none;
             font-size: 11px;
             font-weight: 700;
         }}
-    """,
-    "attention": f"""
-        QLabel#MessageKindLabel {{
-            color: {Theme.LOG_WARNING};
-            background: transparent;
-            border: none;
-            font-size: 11px;
-            font-weight: 700;
-        }}
-    """,
-    "error": f"""
-        QLabel#MessageKindLabel {{
-            color: {Theme.LOG_ERROR};
-            background: transparent;
-            border: none;
-            font-size: 11px;
-            font-weight: 700;
-        }}
-    """,
-    "tool_result": f"""
-        QLabel#MessageKindLabel {{
-            color: {Theme.LOG_INFO};
-            background: transparent;
-            border: none;
-            font-size: 11px;
-            font-weight: 700;
-        }}
-    """,
-    "cancelled": f"""
-        QLabel#MessageKindLabel {{
-            color: {Theme.TEXT_SECONDARY};
-            background: transparent;
-            border: none;
-            font-size: 11px;
-            font-weight: 700;
-        }}
-    """,
+    """
+    for kind, color in {
+        "clarification": Theme.CHART_PRIMARY,
+        "attention": Theme.LOG_WARNING,
+        "error": Theme.LOG_ERROR,
+        "tool_result": Theme.LOG_INFO,
+        "cancelled": Theme.TEXT_SECONDARY,
+    }.items()
 }
 
-AGENT_BUBBLE_TEXT_STYLE = f"""
+BUBBLE_TEXT_STYLE = f"""
     QTextBrowser {{
         color: {Theme.TEXT_PRIMARY};
         font-size: 14px;

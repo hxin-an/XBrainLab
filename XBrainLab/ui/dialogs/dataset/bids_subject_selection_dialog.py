@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QHeaderView,
     QLabel,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -38,7 +39,7 @@ class BidsSubjectSelectionDialog(BaseDialog):
         ]
         self.subject_table: QTableWidget
         self.selection_summary: QLabel
-        self.continue_button = None
+        self.continue_button: QPushButton | None = None
         super().__init__(parent, title="Choose BIDS Subjects")
         self.fit_to_content(minimum_width=780, maximum_width=780, maximum_height=520)
 
@@ -80,17 +81,11 @@ class BidsSubjectSelectionDialog(BaseDialog):
         self.subject_table.setColumnWidth(0, 140)
         self.subject_table.setColumnWidth(1, 90)
 
-        self.subject_table.blockSignals(True)
-        first_importable_row = next(
-            (
-                index
-                for index, row in enumerate(self.subject_rows)
-                if int(row.get("eeg_file_count") or 0) > 0
-            ),
-            -1,
-        )
+        first_importable_row = -1
         for row_index, subject in enumerate(self.subject_rows):
             eeg_file_count = int(subject.get("eeg_file_count") or 0)
+            if first_importable_row < 0 and eeg_file_count > 0:
+                first_importable_row = row_index
             subject_item = QTableWidgetItem(
                 str(subject.get("label") or f"sub-{subject.get('subject', '')}")
             )
@@ -129,7 +124,6 @@ class BidsSubjectSelectionDialog(BaseDialog):
                 if eeg_file_count > 0:
                     item.setToolTip(value)
                 self.subject_table.setItem(row_index, column, item)
-        self.subject_table.blockSignals(False)
         if first_importable_row >= 0:
             self.subject_table.setCurrentCell(first_importable_row, 0)
         self.subject_table.itemChanged.connect(self._update_selection_state)

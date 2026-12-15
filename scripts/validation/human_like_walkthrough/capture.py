@@ -1,0 +1,837 @@
+"""Full-dock GUI-with-Agent walkthrough capture."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
+
+from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtTest import QSignalSpy
+from PyQt6.QtWidgets import QApplication, QWidget
+
+from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.human_like_walkthrough.contract import (
+    ASSISTANT_BLOCKED_REQUEST,
+    ASSISTANT_CANCEL_CONFIRMATION_REQUEST,
+    ASSISTANT_CLARIFICATION_REQUEST,
+    ASSISTANT_CONFIRM_CONFIRMATION_REQUEST,
+    ASSISTANT_ERROR_REQUEST,
+    ASSISTANT_EXISTING_UI_REQUEST,
+    ASSISTANT_NARROW_DOCK_WIDTH,
+    ASSISTANT_NORMAL_REQUEST,
+    ASSISTANT_PHASE_SCREENSHOTS,
+    ASSISTANT_PROCESSING_REQUEST,
+    ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
+    ASSISTANT_STANDARD_DOCK_WIDTH,
+    ASSISTANT_SUCCESS_REQUEST,
+)
+from scripts.validation.human_like_walkthrough.driver import (
+    WalkthroughAssistantController,
+    append_chat_transcript,
+    click_assistant_control,
+    drive_assistant_request,
+    install_walkthrough_assistant,
+    observe_assistant_turn_completion,
+)
+from scripts.validation.human_like_walkthrough.evidence import (
+    assistant_dock_evidence,
+    assistant_error_evidence,
+    assistant_main_window_evidence,
+    assistant_main_window_handoff_evidence,
+    assistant_notice_evidence,
+    assistant_processing_evidence,
+    assistant_restored_state,
+    assistant_runtime_evidence,
+    assistant_signal_path_evidence,
+    chat_panel_geometry,
+    evaluation_plot_readability_evidence,
+)
+from scripts.validation.ui_navigation import set_window_geometry
+from XBrainLab.backend.application import NewSessionCommand, QueryStateCommand
+from XBrainLab.backend.application.results import CommandResult
+from XBrainLab.llm.agent.response_presentation import AssistantPanelNavigationRequest
+from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.model_catalog import model_snapshot_path
+from XBrainLab.ui.chat.action_card import AssistantConfirmationCard
+from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
+
+# MainWindow.MINIMUM_SIZE is the narrowest supported product surface.
+NARROW_WINDOW_SIZE = QSize(760, 520)
+
+
+def command_summary(result: CommandResult) -> dict[str, Any]:
+    """Return a compact command/tool transcript row."""
+    return {
+        "command": result.command_name,
+        "ok": result.ok,
+        "status": result.status.value,
+        "message": result.message,
+        "error_type": result.error_type.value,
+        "error_message": result.error_message,
+        "changed_state": result.changed_state.to_dict(),
+        "diagnostics_keys": sorted(result.diagnostics.keys()),
+    }
+
+
+def settle_widget_for_capture(
+    app: QApplication,
+    widget: QWidget,
+    *,
+    wait_ms: int = 120,
+) -> None:
+    """Flush deferred layouts and paints before recording UI evidence."""
+    app.processEvents()
+    widget.updateGeometry()
+    widget.repaint()
+    for child in widget.findChildren(QWidget):
+        if child.isVisible():
+            child.update()
+    app.processEvents()
+    deadline = time.monotonic() + max(wait_ms, 0) / 1000
+    while time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+
+
+@dataclass
+class AssistantSettingsIsolation:
+    """Temporary settings/cache paths and persisted recovery evidence."""
+
+    settings_path: Path
+    cache_root: Path
+    evidence: dict[str, Any]
+
+
+def _file_digest(path: Path) -> str:
+    if not path.exists():
+        return "<missing>"
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _runtime_sequence_since_failure(
+    controller: WalkthroughAssistantController,
+) -> list[str]:
+    phases = [
+        event.removeprefix("runtime:")
+        for event in controller.events
+        if event.startswith("runtime:")
+    ]
+    failed_indices = [index for index, phase in enumerate(phases) if phase == "failed"]
+    return phases[failed_indices[-1] :] if failed_indices else phases
+
+
+@contextmanager
+def isolated_assistant_settings():
+    """Keep the real settings dialog away from the user's host configuration."""
+    host_settings_path = Path(LLMConfig._default_settings_path())
+    host_digest = _file_digest(host_settings_path)
+    with isolated_capture_config(isolate_models=True) as root:
+        settings_path = root / "settings.json"
+        cache_root = root / "model-cache"
+        if (
+            Path(LLMConfig._default_settings_path()) != settings_path
+            or Path(LLMConfig(device="cpu").cache_dir) != cache_root
+        ):
+            raise RuntimeError("Assistant capture paths are not isolated.")
+        selected_model = LLMConfig.default_local_model_id()
+        selected_cache = model_snapshot_path(str(cache_root), selected_model)
+        if selected_cache is None:
+            raise RuntimeError(
+                f"Walkthrough model has no pinned cache layout: {selected_model}."
+            )
+        selected_cache.mkdir(parents=True, exist_ok=True)
+        for name in ("config.json", "tokenizer_config.json"):
+            (selected_cache / name).write_text("{}", encoding="utf-8")
+        # A sparse file keeps the isolated capture cheap while making the visible
+        # cache usage consistent with the installed-model state.
+        with (selected_cache / "model.safetensors").open("wb") as model_file:
+            model_file.truncate(256 * 1024 * 1024)
+
+        isolation = AssistantSettingsIsolation(
+            settings_path=settings_path,
+            cache_root=cache_root,
+            evidence={
+                "open_settings_clicked": False,
+                "dialog_opened": False,
+                "activate_clicked": False,
+                "save_observed": False,
+                "isolated_config": True,
+                "host_config_unchanged": False,
+                "runtime_sequence": [],
+                "settings_screenshot": "",
+            },
+        )
+        # First-run migration has no environment override. Never load the
+        # checkout's legacy settings while creating the isolated defaults.
+        with patch.object(
+            LLMConfig,
+            "_legacy_settings_path",
+            staticmethod(lambda: str(root / "legacy-settings.json")),
+        ):
+            yield isolation
+        isolation.evidence["host_config_unchanged"] = (
+            _file_digest(host_settings_path) == host_digest
+        )
+
+
+def set_assistant_dock_width(
+    app: QApplication,
+    window: Any,
+    dock: QWidget,
+    width: int,
+) -> None:
+    """Resize a docked assistant deterministically before full-dock capture."""
+    dock.setMinimumWidth(ASSISTANT_NARROW_DOCK_WIDTH)
+    window.resizeDocks([dock], [width], Qt.Orientation.Horizontal)
+    app.processEvents()
+    window.resizeDocks([dock], [width], Qt.Orientation.Horizontal)
+    settle_widget_for_capture(app, dock, wait_ms=40)
+
+
+PhaseNotes = dict[str, Any] | Callable[[], dict[str, Any]]
+CapturePhase = Callable[[str, PhaseNotes], dict[str, Any]]
+CaptureScreenshot = Callable[[QWidget, str], str]
+RecordPhase = Callable[[str, QWidget, dict[str, Any]], dict[str, Any]]
+
+
+def run_assistant_walkthrough(
+    app: QApplication,
+    window: Any,
+    service: Any,
+    user_transcript: list[dict[str, str]],
+    tool_transcript: list[dict[str, Any]],
+    *,
+    capture_screenshot: CaptureScreenshot,
+    record_phase: RecordPhase,
+) -> None:
+    """Drive loading, feedback, error, and dock-layout product states."""
+    with isolated_assistant_settings() as settings_isolation:
+        if window.agent_manager is None:
+            window.init_agent()
+            app.processEvents()
+        manager = window.agent_manager
+        if manager is None:
+            raise RuntimeError("Agent manager was not initialized.")
+        panel = manager.chat_panel
+        dock = manager.chat_dock
+        if panel is None or dock is None:
+            raise RuntimeError("ChatPanel was not initialized.")
+
+        controller = install_walkthrough_assistant(manager)
+
+        capture_phase = partial(
+            _capture_phase,
+            manager=manager,
+            controller=controller,
+            capture_screenshot=capture_screenshot,
+            record_phase=record_phase,
+        )
+        open_close_states = _exercise_open_close(app, dock)
+        set_assistant_dock_width(app, window, dock, ASSISTANT_STANDARD_DOCK_WIDTH)
+        _capture_runtime_states(
+            app,
+            manager,
+            controller,
+            open_close_states,
+            settings_isolation,
+            capture_phase,
+            capture_screenshot,
+        )
+    _capture_request_states(
+        app, manager, controller, service, tool_transcript, capture_phase
+    )
+    _capture_confirmation_interactions(
+        app, manager, controller, capture_phase, capture_screenshot
+    )
+    _capture_narrow_layout(app, window, controller, capture_phase)
+
+    append_chat_transcript(user_transcript, manager.chat_controller.messages)
+    manager.start_new_conversation()
+    app.processEvents()
+
+
+def _exercise_open_close(
+    app: QApplication,
+    dock: QWidget,
+) -> list[dict[str, Any]]:
+    states: list[dict[str, Any]] = []
+    dock.show()
+    app.processEvents()
+    for index in range(2):
+        states.append({"step": f"open-{index + 1}", "visible": dock.isVisible()})
+        dock.close()
+        app.processEvents()
+        states.append({"step": f"close-{index + 1}", "visible": dock.isVisible()})
+        dock.show()
+        app.processEvents()
+    return states
+
+
+def _capture_runtime_states(
+    app: QApplication,
+    manager: Any,
+    controller: WalkthroughAssistantController,
+    open_close_states: list[dict[str, Any]],
+    settings_isolation: AssistantSettingsIsolation,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
+) -> None:
+    panel = manager.chat_panel
+    for phase in ("idle", "loading", "failed"):
+        if phase == "failed":
+            controller.publish_runtime_failure()
+        else:
+            controller.publish_runtime(phase)
+        app.processEvents()
+        capture_phase(
+            f"assistant_runtime_{phase}",
+            {"assistant_runtime": assistant_runtime_evidence(panel)},
+        )
+
+    _drive_settings_recovery(
+        app,
+        controller,
+        panel,
+        settings_isolation,
+        capture_phase,
+        capture_screenshot,
+    )
+    controller.publish_runtime("ready")
+    app.processEvents()
+    if manager.assistant_runtime.current.phase.value != "ready":
+        raise RuntimeError(
+            "Assistant runtime did not become ready after settings save."
+        )
+    settings_isolation.evidence["runtime_sequence"] = _runtime_sequence_since_failure(
+        controller
+    )
+    if settings_isolation.evidence["runtime_sequence"] != [
+        "failed",
+        "loading",
+        "ready",
+    ]:
+        raise RuntimeError(
+            "Settings recovery did not publish failed -> loading -> ready."
+        )
+    manager.start_new_conversation()
+    app.processEvents()
+    capture_phase(
+        "assistant_runtime_ready",
+        {
+            "assistant_runtime": assistant_runtime_evidence(panel),
+            "assistant_settings_recovery": settings_isolation.evidence,
+        },
+    )
+    capture_phase(
+        "assistant_empty_state",
+        {"open_close": open_close_states},
+    )
+
+
+def _drive_settings_recovery(
+    app: QApplication,
+    controller: WalkthroughAssistantController,
+    panel: Any,
+    isolation: AssistantSettingsIsolation,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
+) -> None:
+    """Open, capture, and save the real Assistant Settings dialog."""
+    evidence = isolation.evidence
+    callback_error: list[str] = []
+
+    def interact_with_dialog() -> None:
+        dialogs = [
+            widget
+            for widget in app.topLevelWidgets()
+            if isinstance(widget, ModelSettingsDialog) and widget.isVisible()
+        ]
+        if len(dialogs) != 1:
+            callback_error.append(
+                f"Expected one Assistant Settings dialog, found {len(dialogs)}."
+            )
+            for widget in dialogs:
+                widget.reject()
+            return
+        dialog = dialogs[0]
+        evidence["dialog_opened"] = True
+        evidence["dialog_title"] = dialog.windowTitle()
+
+        def check_finished(pending: Callable[[], bool]) -> bool:
+            deadline = time.monotonic() + 20.0
+            while pending() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.005)
+            return not pending()
+
+        if not check_finished(lambda: dialog._persisted_config_pending):
+            callback_error.append(
+                "Assistant Settings initial model check did not finish."
+            )
+            dialog.reject()
+            return
+
+        selected_model = LLMConfig.default_local_model_id()
+        selected_index = dialog.local_model_combo.findData(selected_model)
+        if selected_index < 0:
+            callback_error.append(
+                f"Primary local model is missing from Assistant Settings: "
+                f"{selected_model}."
+            )
+            dialog.reject()
+            return
+        dialog.config.cache_dir = str(isolation.cache_root)
+        dialog.local_model_combo.setCurrentIndex(selected_index)
+        dialog.check_local_model_status()
+        if not check_finished(
+            lambda: dialog._pending_inspection_request_id is not None
+        ):
+            callback_error.append("Assistant Settings model check did not finish.")
+            dialog.reject()
+            return
+        dialog.response_style_control.set_selected("precise", emit=True)
+        dialog.update_validation_state()
+        evidence["selected_model"] = str(dialog.local_model_combo.currentData() or "")
+        evidence["selected_model_label"] = dialog.local_model_combo.currentText()
+        evidence["controlled_temperature"] = dialog.temperature_spin.value()
+        evidence["settings_screenshot"] = capture_screenshot(
+            dialog, "assistant_settings"
+        )
+        if not dialog.btn_activate.isEnabled():
+            callback_error.append("Assistant Settings Activate button was not enabled.")
+            dialog.reject()
+            return
+        evidence["activate_clicked"] = True
+        click_assistant_control(cast(QWidget, dialog.btn_activate))
+
+    QTimer.singleShot(0, interact_with_dialog)
+    evidence["open_settings_clicked"] = True
+    click_assistant_control(cast(QWidget, panel.setup_btn))
+    app.processEvents()
+    if callback_error:
+        raise RuntimeError(callback_error[0])
+    if not isolation.settings_path.exists():
+        raise RuntimeError("Assistant Settings did not save the isolated config.")
+    saved = json.loads(isolation.settings_path.read_text(encoding="utf-8"))
+    saved_local = saved.get("local", {})
+    evidence["save_observed"] = (
+        saved.get("generation", {}).get("temperature") == 0.2
+        and bool(saved_local.get("enabled"))
+        and saved_local.get("model_name") == LLMConfig.default_local_model_id()
+    )
+    if not evidence["save_observed"]:
+        raise RuntimeError("Assistant Settings save did not preserve the test setting.")
+
+    deadline = time.monotonic() + 2.0
+    while (
+        _runtime_sequence_since_failure(controller) == ["failed"]
+        and time.monotonic() < deadline
+    ):
+        app.processEvents()
+        time.sleep(0.005)
+    evidence["runtime_sequence"] = _runtime_sequence_since_failure(controller)
+    if evidence["runtime_sequence"] != ["failed", "loading"]:
+        raise RuntimeError("Settings save did not trigger assistant loading.")
+    capture_phase(
+        "assistant_runtime_recovery_loading",
+        {
+            "assistant_runtime": assistant_runtime_evidence(panel),
+            "assistant_settings_recovery": evidence,
+        },
+    )
+
+
+def _assistant_replies(messages: list[dict[str, Any]], start: int) -> list[str]:
+    return [
+        str(message.get("content") or "")
+        for message in messages[start:]
+        if message.get("role") == "assistant"
+    ]
+
+
+def _capture_request_states(
+    app: QApplication,
+    manager: Any,
+    controller: WalkthroughAssistantController,
+    service: Any,
+    tool_transcript: list[dict[str, Any]],
+    capture_phase: CapturePhase,
+) -> None:
+    panel = manager.chat_panel
+    drive_assistant_request(manager, ASSISTANT_NORMAL_REQUEST)
+    app.processEvents()
+    capture_phase(
+        "assistant_normal_message",
+        {"outcome": "normal_response"},
+    )
+
+    drive_assistant_request(
+        manager,
+        ASSISTANT_PROCESSING_REQUEST,
+        expect_processing=True,
+    )
+    app.processEvents()
+    processing_phase = capture_phase(
+        "assistant_processing_state",
+        lambda: {
+            "assistant_processing": assistant_processing_evidence(
+                panel, controller_processing=manager.chat_controller.is_processing
+            )
+        },
+    )
+
+    stop_message_start = len(manager.chat_controller.messages)
+    click_assistant_control(cast(QWidget, panel.send_btn))
+    deadline = time.monotonic() + 2.0
+    while "processing:stop" not in controller.events and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    processing_phase["notes"]["stopping_state"] = assistant_processing_evidence(
+        panel,
+        controller_processing=manager.chat_controller.is_processing,
+    )
+    with observe_assistant_turn_completion(manager):
+        controller.complete_stop()
+    stop_terminal_messages = _assistant_replies(
+        manager.chat_controller.messages, stop_message_start
+    )
+    restored = assistant_restored_state(
+        panel,
+        controller_processing=manager.chat_controller.is_processing,
+    )
+    processing_phase["notes"]["restored_state"] = restored
+    capture_phase(
+        "assistant_idle_after_stop",
+        {
+            "assistant_idle": restored,
+            "assistant_cancelled_turn": {
+                "terminal_messages": stop_terminal_messages,
+            },
+        },
+    )
+
+    drive_assistant_request(manager, ASSISTANT_CLARIFICATION_REQUEST)
+    app.processEvents()
+    capture_phase(
+        "assistant_missing_input_clarification",
+        {"clarification": "ambiguous workflow request"},
+    )
+
+    blocked_summary = command_summary(service.execute(NewSessionCommand()))
+    tool_transcript.append(blocked_summary)
+    drive_assistant_request(manager, ASSISTANT_BLOCKED_REQUEST)
+    app.processEvents()
+    capture_phase(
+        "assistant_blocked_command",
+        {
+            "blocked_reason": "active workflow replacement boundary",
+            "blocked_command": blocked_summary,
+        },
+    )
+
+    query_state = service.execute(QueryStateCommand())
+    state_summary = command_summary(query_state)
+    tool_transcript.append(state_summary)
+    state_response = controller.configure_state_response(
+        query_state,
+        query_state.state.to_dict(),
+    )
+    drive_assistant_request(manager, ASSISTANT_SUCCESS_REQUEST)
+    app.processEvents()
+    capture_phase(
+        "assistant_successful_tool_result",
+        {
+            "query_state": state_summary,
+            "assistant_claims": {
+                "command_result": state_summary,
+                "claims": list(state_response.claims),
+                "response_text": state_response.text,
+            },
+        },
+    )
+
+    drive_assistant_request(manager, ASSISTANT_ERROR_REQUEST)
+    app.processEvents()
+    capture_phase(
+        "assistant_sanitized_error",
+        {"assistant_error": assistant_error_evidence(panel)},
+    )
+
+
+def _capture_narrow_layout(
+    app: QApplication,
+    window: Any,
+    controller: WalkthroughAssistantController,
+    capture_phase: CapturePhase,
+) -> None:
+    manager = window.agent_manager
+    dock = manager.chat_dock
+    controller.publish_runtime("idle")
+    app.processEvents()
+    set_window_geometry(window, NARROW_WINDOW_SIZE)
+    set_assistant_dock_width(app, window, dock, ASSISTANT_NARROW_DOCK_WIDTH)
+    capture_phase(
+        "assistant_narrow_panel",
+        {
+            "width": window.width(),
+            "dock_width": dock.width(),
+            "assistant_runtime": assistant_runtime_evidence(manager.chat_panel),
+        },
+    )
+    controller.publish_runtime("ready")
+    app.processEvents()
+    set_window_geometry(window)
+    set_assistant_dock_width(app, window, dock, ASSISTANT_STANDARD_DOCK_WIDTH)
+    app.processEvents()
+
+
+def _capture_confirmation_interactions(
+    app: QApplication,
+    manager: Any,
+    controller: WalkthroughAssistantController,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
+) -> None:
+    """Exercise production manager routing for cancel, confirm, and UI handoff."""
+
+    dock = manager.chat_dock
+    panel = manager.chat_panel
+
+    def reset_scenario(name: str) -> tuple[int, QSignalSpy]:
+        manager.start_new_conversation()
+        app.processEvents()
+        start = len(manager.chat_controller.messages)
+        if start:
+            raise RuntimeError(f"Assistant {name} scenario did not start empty.")
+        controller.events.append(f"scenario:{name}:started")
+        return start, QSignalSpy(controller.activity_changed)
+
+    def terminal_evidence(start: int, activity: QSignalSpy) -> dict[str, Any]:
+        messages = manager.chat_controller.messages
+        terminal = _assistant_replies(messages, start)
+        normalized = [" ".join(item.split()).lower() for item in terminal]
+        return {
+            "terminal_messages": terminal,
+            "confirmed_execution_count": sum(
+                event.phase == "running_command"
+                and event.command_name == "reset_preprocessing"
+                for (event,) in activity
+            ),
+            "duplicate_terminal_message": len(normalized) != len(set(normalized)),
+            "scenario_start_message_count": start,
+            "scenario_message_count": len(messages),
+            "scenario_isolated": start == 0,
+        }
+
+    for decision, prompt in (
+        ("cancelled", ASSISTANT_CANCEL_CONFIRMATION_REQUEST),
+        ("confirmed", ASSISTANT_CONFIRM_CONFIRMATION_REQUEST),
+    ):
+        start, activity = reset_scenario(decision)
+        confirmations = QSignalSpy(controller.confirmation_requested)
+        approved = decision == "confirmed"
+        panel.input_field.setText(prompt)
+        click_assistant_control(cast(QWidget, panel.send_btn))
+
+        card = cast(
+            AssistantConfirmationCard,
+            panel.confirmation_card_widget,
+        )
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if card.isVisibleTo(dock) and card.request_id:
+                break
+            time.sleep(0.005)
+        if not card.isVisibleTo(dock) or not card.request_id:
+            raise RuntimeError("Expected one inline confirmation card.")
+
+        if len(confirmations) != 1:
+            raise RuntimeError("Expected one confirmation request.")
+        request = confirmations[0][0]
+        card_state = {
+            "card_opened": True,
+            "card_title": card.title_label.text(),
+            "card_request_id": card.request_id,
+            "request_correlated": request.request_id == card.request_id,
+            "primary_action": card.primary_button.text(),
+            "secondary_action": card.secondary_button.text(),
+            "waiting_surface": assistant_processing_evidence(
+                panel,
+                controller_processing=manager.chat_controller.is_processing,
+            ),
+        }
+        card_state["card_screenshot"] = (
+            capture_screenshot(dock, "assistant_confirmation_card") if approved else ""
+        )
+        decision_button = card.primary_button if approved else card.secondary_button
+        with observe_assistant_turn_completion(manager):
+            click_assistant_control(cast(QWidget, decision_button))
+        if card.isVisible():
+            raise RuntimeError(
+                "Assistant confirmation card remained open after completion."
+            )
+        interaction = {
+            **card_state,
+            **terminal_evidence(start, activity),
+            "request_kind": "production_confirmation_card",
+            "command_name": request.command_name,
+            "execution_evidence": "scripted_presentation_only",
+            "decision": decision,
+            "destructive": request.destructive,
+        }
+        capture_phase(
+            f"assistant_confirmation_{decision}", {"assistant_interaction": interaction}
+        )
+
+    start, activity = reset_scenario("handoff")
+    handoff = _navigation_evidence(manager, controller)
+    capture_phase(
+        "assistant_existing_ui_handoff",
+        {"assistant_interaction": {**terminal_evidence(start, activity), **handoff}},
+    )
+
+
+def _navigation_evidence(
+    manager: Any, controller: WalkthroughAssistantController
+) -> dict[str, Any]:
+    runtime = manager.assistant_runtime
+    requests = QSignalSpy(controller.panel_navigation_requested)
+    resolutions = QSignalSpy(runtime.dispatcher.panel_navigation_resolved_requested)
+    terminals = QSignalSpy(runtime.turn_finished)
+    drive_assistant_request(manager, ASSISTANT_EXISTING_UI_REQUEST)
+    QApplication.processEvents()
+    if len(requests) != 1 or len(resolutions) != 1 or len(terminals) != 1:
+        raise RuntimeError("Expected one Evaluation request, resolution and terminal.")
+    request = requests[0][0]
+    resolved, success = resolutions[0]
+    terminal = terminals[0][0]
+    main_window = manager.main_window
+    main_window_handoff = assistant_main_window_handoff_evidence(
+        main_window,
+        manager.chat_dock,
+    )
+    if (
+        main_window_handoff["active_panel"] != "Evaluation"
+        or main_window_handoff["active_index"]
+        != main_window_handoff["evaluation_index"]
+        or not main_window_handoff["evaluation_nav_checked"]
+    ):
+        raise RuntimeError("Typed assistant handoff did not activate Evaluation.")
+    if request.correlation is None or resolved.correlation is None:
+        raise RuntimeError("Evaluation navigation is missing turn correlation.")
+    return {
+        "request_kind": "correlated_panel_navigation",
+        "decision": "ready_in_main_window",
+        "target": request.target.value,
+        "correlation": asdict(request.correlation),
+        "resolution_target": resolved.target.value,
+        "resolution_correlation": asdict(resolved.correlation),
+        "navigation_success": success and terminal.outcome == "completed",
+        "request_resolution_correlated": (
+            resolved == request and terminal.correlation == request.correlation
+        ),
+        "terminal_count": len(terminals),
+        "typed_navigation_emitted": isinstance(
+            request, AssistantPanelNavigationRequest
+        ),
+        "main_window_handoff": main_window_handoff,
+    }
+
+
+def _capture_phase(
+    phase_name: str,
+    notes: PhaseNotes,
+    *,
+    manager: Any,
+    controller: WalkthroughAssistantController,
+    capture_screenshot: CaptureScreenshot,
+    record_phase: RecordPhase,
+) -> dict[str, Any]:
+    dock = manager.chat_dock
+    panel = manager.chat_panel
+    screenshot_key = ASSISTANT_PHASE_SCREENSHOTS[phase_name]
+    full_window_key = ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.get(phase_name)
+    main_window = dock.window()
+    if full_window_key and (
+        not isinstance(main_window, QWidget) or main_window is dock
+    ):
+        raise RuntimeError(f"{phase_name} cannot capture its owning full main window.")
+    target = main_window if full_window_key == screenshot_key else dock
+    screenshot = capture_screenshot(target, screenshot_key)
+    phase_notes = dict(notes() if callable(notes) else notes)
+    if full_window_key is not None and target is not main_window:
+        screenshot = capture_screenshot(main_window, full_window_key)
+    # Each grab pumps Qt events. Read layout only once the last frame has settled.
+    dock_state = assistant_dock_evidence(dock, panel)
+    if full_window_key is not None:
+        workflow_status = _observed_full_window_status(phase_name, phase_notes)
+        main_window_state = assistant_main_window_evidence(
+            main_window,
+            dock,
+            panel,
+            state=phase_name,
+            dock_state=dock_state,
+            workflow_status=workflow_status,
+        )
+        main_window_state.update(
+            {
+                "screenshot_key": full_window_key,
+                "screenshot": screenshot,
+            }
+        )
+        if phase_name == "assistant_narrow_panel":
+            main_window_state["evaluation_plot_readability"] = (
+                evaluation_plot_readability_evidence(main_window)
+            )
+        phase_notes["assistant_main_window"] = main_window_state
+    phase_notes.setdefault("evidence_scope", "agent_manager_qt_signal_product_evidence")
+    phase_notes["assistant_signal_path"] = assistant_signal_path_evidence(controller)
+    phase_notes["assistant_notice"] = assistant_notice_evidence(panel)
+    phase_notes["assistant_dock"] = dock_state
+    if geometry := chat_panel_geometry(panel):
+        phase_notes["chat_geometry"] = geometry
+    return record_phase(phase_name, dock, phase_notes)
+
+
+def _observed_full_window_status(
+    phase_name: str,
+    notes: dict[str, Any],
+) -> str:
+    """Derive the recorded state from observed evidence instead of phase naming."""
+    runtime = notes.get("assistant_runtime", {})
+    runtime = runtime if isinstance(runtime, dict) else {}
+    runtime_phase = str(runtime.get("phase") or "")
+    if phase_name in {
+        "assistant_runtime_idle",
+        "assistant_runtime_loading",
+        "assistant_runtime_failed",
+        "assistant_runtime_ready",
+        "assistant_narrow_panel",
+    }:
+        return "unavailable" if runtime_phase == "idle" else runtime_phase
+    if phase_name == "assistant_blocked_command":
+        result = notes.get("blocked_command", {})
+        result = result if isinstance(result, dict) else {}
+        return "blocked" if not bool(result.get("ok")) else "unexpected_success"
+    if phase_name == "assistant_existing_ui_handoff":
+        interaction = notes.get("assistant_interaction", {})
+        interaction = interaction if isinstance(interaction, dict) else {}
+        return (
+            "ready"
+            if interaction.get("navigation_success") is True
+            and interaction.get("terminal_count") == 1
+            and interaction.get("request_resolution_correlated") is True
+            else "not_ready"
+        )
+    return "unknown"

@@ -4,32 +4,22 @@ from __future__ import annotations
 
 import warnings
 from itertools import pairwise
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from PyQt6.QtWidgets import QScrollArea, QWidget
 
+from XBrainLab.ui.panels.evaluation import confusion_matrix, metrics_bar_chart
+from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
+from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
+
 # ============ ConfusionMatrix & MetricsBarChart ============
 
 
 class TestConfusionMatrix:
-    def test_update_plot_no_data(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
-        )
-
-        w = ConfusionMatrixWidget()
-        qtbot.addWidget(w)
-        w.update_plot(None)
-
     def test_update_none_releases_previous_canvas_and_children(self, qtbot):
         from PyQt6.QtWidgets import QLabel
-
-        from XBrainLab.ui.panels.evaluation import confusion_matrix
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
-        )
 
         class CleanupLabel(QLabel):
             deleted = False
@@ -56,6 +46,10 @@ class TestConfusionMatrix:
         assert old_canvas._draw_pending is False
         assert w.fig is None
         assert w.canvas is None
+        assert w.plot_layout.count() == 1
+        assert [label.text() for label in w.findChildren(QLabel)] == [
+            "No Data Available"
+        ]
 
     @pytest.mark.parametrize(
         ("canvas_width", "class_labels"),
@@ -75,9 +69,6 @@ class TestConfusionMatrix:
             EvaluationPlanIdentity,
             EvaluationRenderData,
             EvaluationSummaryIdentity,
-        )
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
         )
 
         plan = EvaluationPlanIdentity(plan_index=0)
@@ -110,13 +101,16 @@ class TestConfusionMatrix:
         widget.fit_plot_to_canvas()
         scroll = widget.findChild(QScrollArea)
         assert scroll is not None
-        qtbot.waitUntil(lambda: scroll.horizontalScrollBar().maximum() > 0)
-        assert widget.canvas.width() >= widget.canvas.minimumWidth()
         bar = scroll.horizontalScrollBar()
+        viewport = scroll.viewport()
+        assert bar is not None
+        assert viewport is not None
+        qtbot.waitUntil(lambda: bar.maximum() > 0)
+        assert widget.canvas.width() >= widget.canvas.minimumWidth()
         bar.setValue(bar.maximum())
         assert (
-            widget.canvas.mapTo(scroll.viewport(), widget.canvas.rect().topRight()).x()
-            <= scroll.viewport().width()
+            widget.canvas.mapTo(viewport, widget.canvas.rect().topRight()).x()
+            <= viewport.width()
         )
         widget.canvas.draw()
         renderer = widget.canvas.get_renderer()
@@ -153,65 +147,44 @@ class TestConfusionMatrix:
         assert min(bounds.y0 for bounds in decorated_bounds) >= 0
         assert max(bounds.y1 for bounds in decorated_bounds) <= widget.canvas.height()
 
-    def test_responsive_layout_contains_known_tight_layout_warning(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
-        )
-
+    def test_placeholder_resets_canvas_minimum_without_layout_warnings(self, qtbot):
         widget = ConfusionMatrixWidget()
         qtbot.addWidget(widget)
         assert widget.canvas is not None
 
-        def warn_about_transient_geometry(*args, **kwargs):
-            del args, kwargs
-            warnings.warn(
-                "Tight layout not applied. The left and right margins cannot be made large enough.",
-                UserWarning,
-                stacklevel=2,
-            )
-
-        widget.fig.tight_layout = warn_about_transient_geometry
+        widget.canvas.setMinimumSize(640, 480)
 
         with warnings.catch_warnings(record=True) as escaped_warnings:
             warnings.simplefilter("always")
             widget.fit_plot_to_canvas()
 
+        assert widget.canvas.minimumWidth() == 0
+        assert widget.canvas.minimumHeight() == 0
         assert escaped_warnings == []
 
 
 class TestMetricsBarChart:
-    def test_update_plot_no_data(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
-
-        w = MetricsBarChartWidget()
-        qtbot.addWidget(w)
-        w.update_plot(None)
-
     def test_update_plot_draws_without_queued_qt_callback(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
-
         w = MetricsBarChartWidget()
         qtbot.addWidget(w)
         assert w.canvas is not None
-        w.canvas.draw = MagicMock()
-        w.canvas.draw_idle = MagicMock()
+        w.update_plot({0: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75}})
+        assert w.ax is not None
+        assert len(w.ax.patches) == 3
+        draws: list[object] = []
+        w.canvas.mpl_connect("draw_event", draws.append)
 
         w.update_plot(None)
 
-        w.canvas.draw.assert_called_once_with()
-        w.canvas.draw_idle.assert_not_called()
+        assert len(draws) == 1
+        assert not w.canvas._draw_pending
+        assert w.ax is not None
+        assert not w.ax.patches
+        assert [text.get_text() for text in w.ax.texts] == ["No Data Available"]
 
     def test_close_releases_figure_and_canvas(self, qtbot):
         import matplotlib.pyplot as plt
         from PyQt6.QtGui import QCloseEvent
-
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
 
         w = MetricsBarChartWidget()
         qtbot.addWidget(w)
@@ -238,10 +211,6 @@ class TestMetricsBarChart:
 
         from PyQt6 import sip
         from PyQt6.QtCore import QCoreApplication, QEvent
-
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
 
         figure_refs = []
         metrics = {
@@ -280,18 +249,18 @@ class TestMetricsBarChart:
         # test temp root is a Windows-mounted path.
         assert all(reference() is None for reference in figure_refs)
 
-    def test_update_plot_layout_failure_is_not_logged_as_error(self, qtbot):
-        from XBrainLab.ui.panels.evaluation import metrics_bar_chart
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
-
+    def test_transient_canvas_draw_failure_preserves_metrics_without_error_log(
+        self, qtbot
+    ):
         w = MetricsBarChartWidget()
         qtbot.addWidget(w)
-        assert w.fig is not None
-        w.fig.tight_layout = MagicMock(side_effect=np.linalg.LinAlgError("singular"))
-
-        with patch.object(metrics_bar_chart.logger, "error") as error_logger:
+        assert w.canvas is not None
+        with (
+            patch.object(
+                w.canvas, "draw", side_effect=RuntimeError("canvas closed")
+            ) as draw,
+            patch.object(metrics_bar_chart.logger, "error") as error_logger,
+        ):
             w.update_plot(
                 {
                     0: {"precision": 0.0, "recall": 0.0, "f1-score": 0.0},
@@ -299,12 +268,12 @@ class TestMetricsBarChart:
                 },
             )
 
+        draw.assert_called_once_with()
         error_logger.assert_not_called()
+        assert w.ax is not None
+        assert len(w.ax.patches) == 6
 
     def test_update_plot_styles_per_class_metric_text_for_dark_theme(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
         from XBrainLab.ui.styles.theme import Theme
 
         w = MetricsBarChartWidget()
@@ -317,6 +286,7 @@ class TestMetricsBarChart:
             },
         )
 
+        assert w.ax is not None
         legend = w.ax.legend_
         assert legend is not None
         assert {text.get_color() for text in legend.get_texts()} == {Theme.TEXT_PRIMARY}
@@ -350,8 +320,8 @@ class TestFilteringDialog:
 
         d = FilteringDialog(None)
         qtbot.addWidget(d)
-        # get_params returns None before the dialog returns a confirmed result.
-        result = d.get_params()
+        # get_result returns None before the dialog returns a confirmed result.
+        result = d.get_result()
         assert result is None or isinstance(result, tuple)
 
 
@@ -359,19 +329,16 @@ class TestFilteringDialog:
 
 
 class TestDatasetPanel:
-    @pytest.fixture
-    def panel(self, qtbot):
-        with patch("XBrainLab.ui.core.base_panel.QtObserverBridge"):
-            from XBrainLab.ui.panels.dataset.panel import DatasetPanel
+    def test_update_panel_without_runtime_clears_stale_rows(self, qtbot):
+        from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
-            ctrl = MagicMock()
-            ctrl.get_loaded_data_list.return_value = []
-            p = DatasetPanel()
-            qtbot.addWidget(p)
-            yield p
+        panel = DatasetPanel()
+        qtbot.addWidget(panel)
+        panel.table.setRowCount(1)
+        panel.data_surface.setCurrentWidget(panel.table)
 
-    def test_update_panel(self, panel):
         panel.update_panel()
 
-
-# ============ TrainingPanel ============
+        assert panel.table.rowCount() == 0
+        assert panel.data_surface.currentWidget() is panel.empty_state
+        assert panel.empty_state_import_btn.isVisibleTo(panel)

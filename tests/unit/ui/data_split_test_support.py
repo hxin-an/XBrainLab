@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import TypedDict
 
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitContext,
@@ -52,18 +53,40 @@ def successful_preview(
     )
 
 
+_PreviewProvider = Callable[
+    [DatasetSplitPreviewRequest], DatasetSplitPreviewPublication
+]
+
+
+class _DialogContext(TypedDict):
+    split_context: DatasetSplitContext
+    publication_generation: int
+    preview_provider: _PreviewProvider
+    preview_canceller: Callable[[str], bool]
+
+
 def dialog_context_kwargs(
     *,
     context: DatasetSplitContext | None = None,
-    preview_provider: Callable[
-        [DatasetSplitPreviewRequest],
-        DatasetSplitPreviewPublication,
-    ] = successful_preview,
-) -> dict[str, object]:
+    preview_provider: _PreviewProvider = successful_preview,
+) -> _DialogContext:
     """Return keyword arguments shared by both split-dialog steps."""
     return {
         "split_context": context or split_context(),
         "publication_generation": TEST_PUBLICATION_GENERATION,
         "preview_provider": preview_provider,
         "preview_canceller": lambda _request_id: True,
+    }
+
+
+def split_config_payload() -> dict[str, object]:
+    return {
+        "train_type": "Individual",
+        "is_cross_validation": False,
+        "val_splitters": [
+            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
+        ],
+        "test_splitters": [
+            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
+        ],
     }

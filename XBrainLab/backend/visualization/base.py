@@ -1,15 +1,16 @@
 """Generate matplotlib figures from detached saliency render publications."""
 
-import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
 
 import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
+from XBrainLab.backend.saliency.methods import has_saliency_data, saliency_class_token
+
+from .saliency_semantics import mean_saliency_over_trials
 
 
 @dataclass(frozen=True)
@@ -22,20 +23,6 @@ class SaliencyClassIdentity:
     display_name: str
 
 
-def _identity_token(value: object) -> tuple[str, object]:
-    """Return a comparison token without conflating unrelated text values."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return ("integer", value)
-    if isinstance(value, np.integer):
-        return ("integer", int(cast(np.integer[Any], value).item()))
-    if isinstance(value, str):
-        stripped = value.strip()
-        with contextlib.suppress(ValueError):
-            return ("integer", int(stripped))
-        return ("text", stripped)
-    return ("typed", (type(value).__qualname__, repr(value)))
-
-
 def _unique_items_by_token(
     items: Sequence[tuple[object, object]],
     *,
@@ -44,7 +31,7 @@ def _unique_items_by_token(
     indexed: dict[tuple[str, object], tuple[object, object]] = {}
     duplicates: set[tuple[str, object]] = set()
     for item in items:
-        token = _identity_token(item[value_index])
+        token = saliency_class_token(item[value_index])
         if token in indexed:
             duplicates.add(token)
         else:
@@ -84,7 +71,7 @@ def resolve_saliency_class_identities(
 
     key_by_token: dict[tuple[str, object], object] = {}
     for key in saliency_keys:
-        token = _identity_token(key)
+        token = saliency_class_token(key)
         if token in key_by_token:
             raise ValueError(
                 "Saliency class keys are ambiguous after normalization: "
@@ -93,64 +80,45 @@ def resolve_saliency_class_identities(
         key_by_token[token] = key
 
     labels = list(label_items)
-    normalized_tokens = {_identity_token(index) for index in range(len(saliency_keys))}
-    is_normalized_store = set(key_by_token) == normalized_tokens
+    tokens = [saliency_class_token(index) for index in range(len(saliency_keys))]
     labels_by_code = _unique_items_by_token(labels, value_index=0)
-    labels_by_name = _unique_items_by_token(labels, value_index=1)
-
-    if is_normalized_store:
-        exact_code_match = all(
-            _identity_token(index) in labels_by_code
-            for index in range(len(saliency_keys))
-        )
-        if exact_code_match:
-            ordered_labels = [
-                labels_by_code[_identity_token(index)]
-                for index in range(len(saliency_keys))
-            ]
-        elif len(labels) == len(saliency_keys):
+    if key_by_token.keys() == set(tokens):
+        # Normalized class indices must follow model order, even if a saved
+        # mapping lists keys in a different order.
+        if labels_by_code.keys() >= key_by_token.keys():
+            ordered_labels = [labels_by_code[token] for token in tokens]
+        elif len(labels) == len(tokens):
             ordered_labels = labels
         else:
-            ordered_labels = [(None, str(index)) for index in range(len(saliency_keys))]
-
-        identities = [
-            SaliencyClassIdentity(
-                saliency_key=key_by_token[_identity_token(class_index)],
-                class_index=class_index,
-                event_code=event_code,
-                display_name=str(display_name),
-            )
-            for class_index, (event_code, display_name) in enumerate(ordered_labels)
-        ]
+            ordered_labels = [(None, str(index)) for index in range(len(tokens))]
     else:
-        matches_by_code = all(token in labels_by_code for token in key_by_token)
-        matches_by_name = all(token in labels_by_name for token in key_by_token)
-        if labels and not matches_by_code and not matches_by_name:
+        # Legacy stores retain insertion order and must use one schema throughout.
+        tokens = list(key_by_token)
+        lookup = labels_by_code
+        if not key_by_token.keys() <= lookup.keys():
+            lookup = _unique_items_by_token(labels, value_index=1)
+        if labels and not key_by_token.keys() <= lookup.keys():
             available = ", ".join(map(str, saliency_keys)) or "none"
             raise ValueError(
                 "Cannot establish a one-to-one class identity for saliency keys "
                 f"{available}."
             )
+        ordered_labels = (
+            [lookup[token] for token in tokens]
+            if labels
+            else [(key, key) for key in saliency_keys]
+        )
 
-        identities = []
-        for class_index, key in enumerate(saliency_keys):
-            token = _identity_token(key)
-            if matches_by_code:
-                event_code, display_name = labels_by_code[token]
-            elif matches_by_name:
-                event_code, display_name = labels_by_name[token]
-            else:
-                event_code, display_name = key, key
-            identities.append(
-                SaliencyClassIdentity(
-                    saliency_key=key,
-                    class_index=class_index,
-                    event_code=event_code,
-                    display_name=str(display_name),
-                )
-            )
-
-    display_tokens = [_identity_token(item.display_name) for item in identities]
+    identities = [
+        SaliencyClassIdentity(
+            saliency_key=key_by_token[tokens[class_index]],
+            class_index=class_index,
+            event_code=event_code,
+            display_name=str(display_name),
+        )
+        for class_index, (event_code, display_name) in enumerate(ordered_labels)
+    ]
+    display_tokens = [saliency_class_token(item.display_name) for item in identities]
     if len(display_tokens) != len(set(display_tokens)):
         raise ValueError("Resolved saliency class names are not unique.")
     return identities
@@ -225,6 +193,26 @@ class Visualizer:
                 self.fig = None
             raise
 
+    @property
+    def _figure(self) -> Figure:
+        if self.fig is None:
+            raise RuntimeError("Visualizer figure was not initialized")
+        return self.fig
+
+    def _empty_plot(self) -> Figure:
+        fig = self._figure
+        ax = fig.gca()
+        ax.text(0.5, 0.5, "No saliency data for this run.", ha="center")
+        ax.set_axis_off()
+        return fig
+
+    def _trial_means(
+        self, method: str, *, absolute: bool
+    ) -> Iterator[tuple[object, str, np.ndarray]]:
+        """Apply the magnitude option before averaging trials for either map."""
+        for key, name, values in self.iter_saliency_by_label(method):
+            yield key, name, mean_saliency_over_trials(values, absolute=absolute)
+
     def iter_saliency_by_label(
         self,
         saliency_name: str,
@@ -246,7 +234,7 @@ class Visualizer:
         missing_labels: list[str] = []
         for identity in identities:
             saliency = saliency_store[identity.saliency_key]
-            if not self._has_saliency_data(saliency):
+            if not has_saliency_data(saliency):
                 if self.render_data.selected_subject_id is None:
                     missing_labels.append(identity.display_name)
                 continue
@@ -269,10 +257,3 @@ class Visualizer:
                 f"not {saliency_name}."
             )
         return self.render_data.saliency_by_class
-
-    @staticmethod
-    def _has_saliency_data(saliency) -> bool:
-        try:
-            return len(saliency) > 0
-        except TypeError:
-            return False

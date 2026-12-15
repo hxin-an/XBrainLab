@@ -8,15 +8,16 @@ from threading import Event
 import numpy as np
 import pytest
 
+from tests.integration import script_study as scripts
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
     ReloadInterpretationRecipeCommand,
+    ResetPreprocessCommand,
     SaveInterpretationRecipeCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.application.python_script import preview_python_script
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.runtime import get_application_service
 
@@ -27,10 +28,8 @@ EEG = (
 
 
 def test_python_session_processes_reviewed_raw_and_preserves_rejected_state(tmp_path):
-    session = Session()
-    other = Session()
-    assert other.study is not session.study
-    try:
+    with scripts.analysis() as (session, service), closing(Session()) as other:
+        assert other.study is not session.study
         session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
         raw = session.study.loaded_data_list[0]
         assert Path(raw.get_filepath()) == EEG
@@ -56,43 +55,57 @@ def test_python_session_processes_reviewed_raw_and_preserves_rejected_state(tmp_
         assert other.study.loaded_data_list == []
 
         recipe = tmp_path / "import.json"
-        saved = get_application_service(session.study).execute(
-            SaveInterpretationRecipeCommand(str(recipe))
-        )
-        assert saved.ok, saved.message
+        scripts.execute(service, SaveInterpretationRecipeCommand(str(recipe)))
         other.load_recipe(recipe, confirmed=True)
         np.testing.assert_array_equal(
             raw.mne_data.get_data(), other.study.loaded_data_list[0].mne_data.get_data()
         )
-    finally:
-        get_application_service(session.study).close()
-        get_application_service(other.study).close()
+
+
+def test_reset_approval_cannot_cross_service_replacement(tmp_path):
+    """Repeat identical operations on a different recording in the same Study."""
+    with closing(Session()) as session:
+
+        def load_and_resample(name):
+            path = tmp_path / f"{name}-raw.fif"
+            path.write_bytes(EEG.read_bytes())
+            session.import_data(path, choices={"skip_labels": True}, confirmed=True)
+            session.resample(100)
+            return get_application_service(session.study)
+
+        original = load_and_resample("first")
+        reviewed = original.get_view_publication().generation
+        session.reset_preprocess(confirmed=True)
+        last_generation = original.get_view_publication().generation
+        session.close()
+
+        replacement = load_and_resample("second")
+        current = replacement.get_view_publication()
+        processed = session.study.preprocessed_data_list[0]
+        result = replacement.execute(
+            ResetPreprocessCommand(confirmed=True),
+            expected_publication_generation=reviewed,
+        )
+
+        assert not result.ok
+        assert result.diagnostics["stale_publication"] is True
+        assert current.generation > last_generation > reviewed
+        assert replacement.get_view_publication().generation == current.generation
+        assert session.study.preprocessed_data_list[0] is processed
+        assert processed.get_sfreq() == 100
 
 
 def _bids_import(tmp_path):
     from tests.integration.backend.test_application_service_workflow import (
-        _class_value_decisions,
         _write_bids_eeg_motor_imagery_fixture,
     )
 
     root, eeg, events, _ = _write_bids_eeg_motor_imagery_fixture(tmp_path)
     eeg_json = eeg.with_suffix(".json")
     eeg_json.write_text('{"TaskName": "mi", "SamplingFrequency": 128}')
-    choices = {
-        "selected_eeg_files": [str(eeg)],
-        "label_carrier_choices": {
-            str(events): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": _class_value_decisions(
-                    {"left": "Left hand", "right": "Right hand"}
-                ),
-            }
-        },
-    }
+    choices = scripts.bids_interval_choices(
+        eeg, events, {"left": "Left hand", "right": "Right hand"}
+    )
     return root, eeg, eeg_json, choices
 
 
@@ -100,9 +113,7 @@ def test_python_bids_workflow_reads_current_sources_and_recipe_checks_drift(
     tmp_path,
 ):
     root, _, eeg_json, choices = _bids_import(tmp_path)
-    session = Session()
-    service = get_application_service(session.study)
-    try:
+    with scripts.analysis() as (session, service):
         session.import_data(root, source_hint="bids", choices=choices, confirmed=True)
         raw = session.study.loaded_data_list[0]
         assert raw.get_subject_name() == "01"
@@ -110,16 +121,15 @@ def test_python_bids_workflow_reads_current_sources_and_recipe_checks_drift(
         assert len(codes) == 6
         assert set(labels) == {"Left hand", "Right hand"}
         recipe = tmp_path / "reviewed.json"
-        assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
-        script, blocker = preview_python_script(session.study)
-        assert not blocker, blocker
+        scripts.execute(service, SaveInterpretationRecipeCommand(str(recipe)))
+        assert service.wait_for_background_tasks(timeout=5)
+        script = scripts.export(service)
         assert "sha256" not in script
         assert "def load_reviewed_recordings(session):" in script
         script_path = tmp_path / "replay_bids.py"
         script_path.write_text(script, encoding="utf-8")
         build_session = runpy.run_path(str(script_path))["build_session"]
-        replayed = build_session()
-        try:
+        with closing(build_session()) as replayed:
             replayed_raw = replayed.study.loaded_data_list[0]
             replayed_codes, replayed_labels = replayed_raw.get_event_list()
             np.testing.assert_array_equal(replayed_codes, codes)
@@ -129,22 +139,15 @@ def test_python_bids_workflow_reads_current_sources_and_recipe_checks_drift(
             np.testing.assert_array_equal(
                 replayed_raw.mne_data.get_data(), raw.mne_data.get_data()
             )
-        finally:
-            get_application_service(replayed.study).close()
 
         eeg_json.write_text('{"TaskName": "changed", "SamplingFrequency": 128}')
-        updated = build_session()
-        try:
+        with closing(build_session()) as updated:
             np.testing.assert_array_equal(
                 updated.study.loaded_data_list[0].get_event_list()[0], codes
             )
-        finally:
-            get_application_service(updated.study).close()
         with pytest.raises(ApplicationError, match="recipe inputs changed"):
             session.load_recipe(recipe, confirmed=True)
         assert session.study.loaded_data_list[0] is raw
-    finally:
-        service.close()
 
 
 @pytest.fixture
@@ -164,10 +167,10 @@ def pending_bids_reload(tmp_path, monkeypatch):
             ("Pz", "0", "-0.05", "0.06"),
         ),
     )
-    with closing(Session()) as session:
-        service = get_application_service(session.study)
+    with scripts.analysis() as (session, service):
         montage = service.bids_montage_preparation
         commit = montage._commit_publication
+        assert commit is not None
         release = Event()
 
         def delayed_commit(work, snapshot):
@@ -187,12 +190,12 @@ def pending_bids_reload(tmp_path, monkeypatch):
                 root, source_hint="bids", choices=choices, confirmed=True
             )
             recipe = tmp_path / "review.json"
-            assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
+            scripts.execute(service, SaveInterpretationRecipeCommand(str(recipe)))
             assert (
                 service.get_view_publication().state.electrode_layout.status
                 == "pending"
             )
-            yield session, recipe, publish_geometry
+            yield session, service, recipe, publish_geometry
         finally:
             release.set()
 
@@ -201,8 +204,7 @@ def pending_bids_reload(tmp_path, monkeypatch):
 def test_reload_with_concurrent_electrode_publication(
     pending_bids_reload, monkeypatch, phase
 ):
-    session, recipe, publish_geometry = pending_bids_reload
-    service = get_application_service(session.study)
+    session, service, recipe, publish_geometry = pending_bids_reload
     old = session.study.loaded_data_list[0]
     if phase == "preparation":
         prepare = service.interpretation.prepare_apply_interpretation
@@ -218,15 +220,14 @@ def test_reload_with_concurrent_electrode_publication(
             service.interpretation, "prepare_apply_interpretation", concurrent_prepare
         )
     else:
-        apply = service._execute_apply_interpretation_two_phase
+        execute = service._execute_at_command_boundary
 
         def concurrent_apply(command, **kwargs):
-            publish_geometry()
-            return apply(command, **kwargs)
+            if isinstance(command, ApplyInterpretationCommand):
+                publish_geometry()
+            return execute(command, **kwargs)
 
-        monkeypatch.setattr(
-            service, "_execute_apply_interpretation_two_phase", concurrent_apply
-        )
+        monkeypatch.setattr(service, "_execute_at_command_boundary", concurrent_apply)
 
     if phase == "unconfirmed":
         with pytest.raises(ApplicationError) as exc:
@@ -247,8 +248,7 @@ def test_reload_with_concurrent_electrode_publication(
 def test_reload_preserves_concurrent_manual_layout_after_review(
     pending_bids_reload, monkeypatch
 ):
-    session, recipe, publish_geometry = pending_bids_reload
-    service = get_application_service(session.study)
+    session, service, recipe, publish_geometry = pending_bids_reload
     old = session.study.loaded_data_list[0]
     execute = service.execute
 
@@ -282,8 +282,7 @@ def test_reload_preserves_concurrent_manual_layout_after_review(
 def test_reload_preserves_new_eeg_mutation_after_advisory_publication(
     pending_bids_reload, monkeypatch
 ):
-    session, recipe, publish_geometry = pending_bids_reload
-    service = get_application_service(session.study)
+    session, service, recipe, publish_geometry = pending_bids_reload
     old = session.study.loaded_data_list[0]
     prepare = service.interpretation.prepare_apply_interpretation
 
@@ -304,10 +303,8 @@ def test_reload_preserves_new_eeg_mutation_after_advisory_publication(
 
 
 def test_generation_bound_apply_keeps_its_exact_publication(pending_bids_reload):
-    session, recipe, publish_geometry = pending_bids_reload
-    service = get_application_service(session.study)
-    reviewed = service.execute(ReloadInterpretationRecipeCommand(str(recipe)))
-    assert reviewed.ok, reviewed.message
+    session, service, recipe, publish_geometry = pending_bids_reload
+    reviewed = scripts.execute(service, ReloadInterpretationRecipeCommand(str(recipe)))
     old = session.study.loaded_data_list[0]
     expected = service.get_view_publication().generation
     publish_geometry()

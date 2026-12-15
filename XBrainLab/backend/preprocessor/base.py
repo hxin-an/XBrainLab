@@ -1,16 +1,27 @@
 """Base class for all EEG preprocessors."""
 
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any
+
+from XBrainLab.backend.dataset.recording import Raw
 
 from ..application.owned_work import (
     bind_captured_owned_work,
     capture_owned_work,
     owned_work_checkpoint,
 )
-from ..load_data import Raw
 from ..utils import validate_list_type
+
+
+def checked_recordings(recordings: list[Raw], stage: str) -> Iterator[Raw]:
+    """Check cancellation before work and report only completed recordings."""
+    total = len(recordings)
+    for index, recording in enumerate(recordings):
+        owned_work_checkpoint(stage, completed=index, total=total)
+        yield recording
+        owned_work_checkpoint(stage, completed=index + 1, total=total)
 
 
 class PreprocessBase:
@@ -27,48 +38,35 @@ class PreprocessBase:
 
     max_parallel_recordings = 1
 
-    def __init__(self, preprocessed_data_list: list[Raw]):
-        """Initializes the preprocessor with a deep copy of the data.
+    def __init__(
+        self, preprocessed_data_list: list[Raw], *, _reuse_detached: bool = False
+    ):
+        """Detach fresh inputs and preserve aliases across the working batch.
 
         Args:
             preprocessed_data_list: List of
                 :class:`~XBrainLab.backend.load_data.Raw` instances to
                 preprocess.
+            _reuse_detached: Only for later steps of one unpublished recipe.
 
         Raises:
             TypeError: If the list contains invalid types.
             ValueError: If the list is empty.
 
         """
-        self.preprocessed_data_list: list[Raw] = []
-        total = len(preprocessed_data_list)
-        memo: dict[int, Any] = {}
-        for index, preprocessed_data in enumerate(preprocessed_data_list):
-            owned_work_checkpoint(
-                "Preparing working EEG recordings",
-                completed=index,
-                total=total,
-            )
-            self.preprocessed_data_list.append(deepcopy(preprocessed_data, memo))
-            owned_work_checkpoint(
-                "Preparing working EEG recordings",
-                completed=index + 1,
-                total=total,
-            )
-        self.check_data()
-
-    def check_data(self) -> None:
-        """Check if the data is valid.
-
-        Raises:
-            TypeError: If the data contains items that are
-                        not instances of :class:`XBrainLab.backend.load_data.Raw`.
-            ValueError: If the data is empty.
-
-        """
-        if not self.preprocessed_data_list:
+        recordings = list(preprocessed_data_list)
+        if not recordings:
             raise ValueError("No valid data is loaded")
-        validate_list_type(self.preprocessed_data_list, Raw, "preprocessed_data_list")
+        validate_list_type(recordings, Raw, "preprocessed_data_list")
+        if not _reuse_detached:
+            memo: dict[int, Any] = {}
+            recordings = [
+                deepcopy(recording, memo)
+                for recording in checked_recordings(
+                    recordings, "Preparing working EEG recordings"
+                )
+            ]
+        self.preprocessed_data_list = recordings
 
     def get_preprocessed_data_list(self) -> list[Raw]:
         """Get the preprocessed data list."""
@@ -113,25 +111,16 @@ class PreprocessBase:
             or self.max_parallel_recordings == 1
             or not self._has_distinct_mne_instances()
         ):
-            return self._data_preprocess_serial(*args, **kwargs)
+            for recording in checked_recordings(
+                self.preprocessed_data_list, "Preprocessing EEG recordings"
+            ):
+                self._process_recording(recording, *args, **kwargs)
+            return self.preprocessed_data_list
         return self._data_preprocess_parallel(*args, **kwargs)
 
-    def _data_preprocess_serial(self, *args, **kwargs) -> list[Raw]:
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Preprocessing EEG recordings",
-                completed=index,
-                total=total,
-            )
-            self._data_preprocess(preprocessed_data, *args, **kwargs)
-            preprocessed_data.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
-            owned_work_checkpoint(
-                "Preprocessing EEG recordings",
-                completed=index + 1,
-                total=total,
-            )
-        return self.preprocessed_data_list
+    def _process_recording(self, recording: Raw, *args, **kwargs) -> None:
+        self._data_preprocess(recording, *args, **kwargs)
+        recording.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
 
     def _data_preprocess_parallel(self, *args, **kwargs) -> list[Raw]:
         """Run independent recording transforms with bounded worker ownership."""
@@ -147,38 +136,25 @@ class PreprocessBase:
                     completed=completed,
                     total=total,
                 )
-                self._data_preprocess(preprocessed_data, *args, **kwargs)
-                preprocessed_data.add_preprocess(
-                    self.get_preprocess_desc(*args, **kwargs)
-                )
+                self._process_recording(preprocessed_data, *args, **kwargs)
 
-        pending = iter(self.preprocessed_data_list)
         with ThreadPoolExecutor(
             max_workers=worker_count,
             thread_name_prefix="XBrainLab-preprocess-recording",
         ) as executor:
-            active: set[Future[None]] = set()
-            for _ in range(min(worker_count, total)):
-                active.add(executor.submit(process_one, next(pending)))
-            while active:
-                finished, _ = wait(active)
-                for future in finished:
-                    active.remove(future)
-                    # wait() drains this bounded batch; no queued futures remain
-                    # to cancel if one transform failed. Do not admit another batch.
+            # Submit only one bounded batch. Executor shutdown drains admitted
+            # workers before propagating a transform failure or cancellation.
+            for start in range(0, total, worker_count):
+                batch = self.preprocessed_data_list[start : start + worker_count]
+                futures = [executor.submit(process_one, row) for row in batch]
+                for future in futures:
                     future.result()
-                completed += len(finished)
+                completed += len(batch)
                 owned_work_checkpoint(
                     "Preprocessing EEG recordings",
                     completed=completed,
                     total=total,
                 )
-                for _ in finished:
-                    try:
-                        preprocessed_data = next(pending)
-                    except StopIteration:
-                        break
-                    active.add(executor.submit(process_one, preprocessed_data))
         return self.preprocessed_data_list
 
     def _has_distinct_mne_instances(self) -> bool:

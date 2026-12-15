@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import time
 import weakref
+from unittest import TestCase
 
 from XBrainLab.llm.agent.metrics import AgentMetricsTracker, TurnMetrics
 
@@ -49,7 +50,6 @@ class TestAgentMetricsTracker:
         t = AgentMetricsTracker()
         assert len(t.conversation_id) == 12
         assert t.current_turn is None
-        assert t.last_completed_turn is None
 
     def test_start_turn(self):
         t = AgentMetricsTracker()
@@ -57,46 +57,39 @@ class TestAgentMetricsTracker:
         assert turn.conversation_id == t.conversation_id
         assert t.current_turn is turn
 
-    def test_finish_turn(self):
+    def test_finished_turn_is_returned_and_released(self):
         t = AgentMetricsTracker()
         turn = t.start_turn()
-        turn.input_chars = 100
-        turn.output_chars = 200
-        finished = t.finish_turn()
-        assert finished is turn
-        assert finished.end_time > 0
+        reference = weakref.ref(turn)
+        assert t.finish_turn() is turn
+        assert turn.end_time >= turn.start_time
         assert t.current_turn is None
-        assert t.last_completed_turn is finished
-
-    def test_finish_turn_none(self):
-        t = AgentMetricsTracker()
         assert t.finish_turn() is None
-
-    def test_start_turn_auto_finalizes_previous(self):
-        t = AgentMetricsTracker()
-        turn1 = t.start_turn()
-        turn1.input_chars = 50
-        turn2 = t.start_turn()
-        assert t.last_completed_turn is turn1
-        assert t.current_turn is turn2
-
-    def test_tracker_releases_superseded_completed_turns(self):
-        t = AgentMetricsTracker()
-        turn1 = t.start_turn()
-        reference = weakref.ref(turn1)
-        t.finish_turn()
-        assert t.last_completed_turn is turn1
-        del turn1
-        turn2 = t.start_turn()
-        t.finish_turn()
+        del turn
         gc.collect()
         assert reference() is None
-        assert t.last_completed_turn is turn2
-        reset_reference = weakref.ref(turn2)
-        del turn2
-        t.reset()
-        gc.collect()
-        assert reset_reference() is None
+
+    def test_successive_turns_emit_completed_metrics_in_order(self):
+        t = AgentMetricsTracker()
+        with TestCase().assertLogs("XBrainLab.LLM.Metrics", level="INFO") as logs:
+            first = t.start_turn()
+            first.record_tool("import_eeg_data", True, 150.0)
+            second = t.start_turn()
+            assert first.end_time <= second.start_time
+            assert t.current_turn is second
+            second.llm_calls = 2
+            assert t.finish_turn() is second
+        summaries = [
+            entry.getMessage()
+            for entry in logs.records
+            if entry.getMessage().startswith("turn_complete | ")
+        ]
+        assert len(summaries) == 2
+        assert f"turn={first.turn_id} conv={t.conversation_id}" in summaries[0]
+        assert "tools=1/1" in summaries[0]
+        assert f"turn={second.turn_id} conv={t.conversation_id}" in summaries[1]
+        assert "llm_calls=2 " in summaries[1]
+        assert "tools=0/0" in summaries[1]
 
     def test_reset(self):
         t = AgentMetricsTracker()
@@ -106,4 +99,3 @@ class TestAgentMetricsTracker:
         t.reset()
         assert t.conversation_id != old_id
         assert t.current_turn is None
-        assert t.last_completed_turn is None

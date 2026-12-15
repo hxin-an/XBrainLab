@@ -8,8 +8,9 @@ split dialogs, and label tools should load only when the user opens them.
 
 from __future__ import annotations
 
-from importlib import import_module
 from typing import Any
+
+from XBrainLab import _load_export
 
 _EXPORT_MODULES = {
     "ChannelSelectionDialog": ".channel_selection_dialog",
@@ -21,10 +22,6 @@ __all__ = list(_EXPORT_MODULES)
 
 
 def __getattr__(name: str) -> Any:
-    module_name = _EXPORT_MODULES.get(name)
-    if module_name is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = import_module(module_name, __name__)
-    value = getattr(module, name)
+    value = _load_export(name, __name__, _EXPORT_MODULES)
     globals()[name] = value
     return value

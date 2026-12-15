@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from itertools import pairwise
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QPushButton
 
+from tests.assistant_runtime import ready_local_runtime
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
@@ -30,6 +32,7 @@ from XBrainLab.llm.core.model_download_lifecycle import (
     ModelStatusInspectionResult,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
+    AssistantRuntimeLifecycleState,
     RuntimeCommandAdmissionResult,
     RuntimeCommandAdmissionStatus,
 )
@@ -59,6 +62,9 @@ class _FakeDownloadLifecycle(QObject):
         self.start_requests.append((repo_id, cache_dir))
         self.active_target = ModelDownloadTarget.create(repo_id, cache_dir)
         return True
+
+    def ensure_download(self, repo_id: str, cache_dir: str) -> bool:
+        pytest.fail("Settings must start the explicitly requested download")
 
     def request_cancel(self) -> bool:
         self.cancel_requests += 1
@@ -93,9 +99,9 @@ class _FakeDownloadLifecycle(QObject):
     def complete_inspection(
         self,
         *,
-        installed: bool,
-        runtime_ready: bool,
-        runtime_message: str,
+        installed: bool = True,
+        runtime_ready: bool = True,
+        runtime_message: str = "Local runtime ready.",
         current_cache_bytes: int = 0,
         estimated_download_bytes: int = 8_000_000_000,
         projected_cache_bytes: int = 8_000_000_000,
@@ -171,25 +177,21 @@ class _FakeAgentManager(QObject):
 
 class _FakeRuntimeLifecycle(QObject):
     runtime_snapshot_changed = pyqtSignal(object)
+    state = AssistantRuntimeLifecycleState.OPEN
 
     def __init__(self, snapshot: AssistantRuntimeSnapshot) -> None:
         super().__init__()
         self.current = snapshot
-        self.blocks_deletion = snapshot.phase in {
-            AssistantRuntimePhase.LOADING,
-            AssistantRuntimePhase.READY,
-        }
 
     def publish(self, snapshot: AssistantRuntimeSnapshot) -> None:
         self.current = snapshot
-        self.blocks_deletion = snapshot.phase in {
-            AssistantRuntimePhase.LOADING,
-            AssistantRuntimePhase.READY,
-        }
         self.runtime_snapshot_changed.emit(snapshot)
 
     def active_local_runtime_blocks_model_deletion(self) -> bool:
-        return self.blocks_deletion
+        return self.current.phase in {
+            AssistantRuntimePhase.LOADING,
+            AssistantRuntimePhase.READY,
+        }
 
 
 @pytest.fixture
@@ -203,69 +205,67 @@ def config():
     return cfg
 
 
-def _runtime_dialog(qtbot, config, snapshot: AssistantRuntimeSnapshot):
+def _loading_snapshot(config):
+    return AssistantRuntimeSnapshot(
+        phase=AssistantRuntimePhase.LOADING,
+        initialized=False,
+        backend_mode="local",
+        requested_model_id=config.model_name,
+    )
+
+
+def _settings(qtbot, config=None, *, manager=None, lifecycle=None):
     from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
 
-    runtime = _FakeRuntimeLifecycle(snapshot)
-    manager = _FakeAgentManager(
-        RuntimeCommandAdmissionResult(
-            command_name="deactivate",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-        ),
-        runtime=runtime,
-    )
-    lifecycle = _FakeDownloadLifecycle()
     created = ModelSettingsDialog(
         config=config,
         agent_manager=manager,
-        download_lifecycle=lifecycle,
+        download_lifecycle=lifecycle or _FakeDownloadLifecycle(),
     )
     qtbot.addWidget(created)
+    return created
+
+
+def _manager(command, runtime=None):
+    return _FakeAgentManager(
+        RuntimeCommandAdmissionResult(
+            command_name=command, status=RuntimeCommandAdmissionStatus.ACCEPTED
+        ),
+        runtime=runtime,
+    )
+
+
+def _runtime_dialog(qtbot, config, snapshot: AssistantRuntimeSnapshot):
+    runtime = _FakeRuntimeLifecycle(snapshot)
+    lifecycle = _FakeDownloadLifecycle()
+    created = _settings(
+        qtbot, config, manager=_manager("deactivate", runtime), lifecycle=lifecycle
+    )
+    assert created.download_lifecycle is lifecycle
     return created, lifecycle, runtime
 
 
 @pytest.fixture
 def dialog(qtbot, config):
-    lifecycle = _FakeDownloadLifecycle()
-    with patch.object(LLMConfig, "load_from_file", return_value=config):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
+    return _settings(qtbot, config, manager=_manager("restart"))
 
-        dlg = ModelSettingsDialog(
-            parent=None,
-            config=config,
-            agent_manager=MagicMock(),
-            download_lifecycle=lifecycle,
-        )
-        qtbot.addWidget(dlg)
-        yield dlg
+
+@pytest.fixture
+def download_target(dialog):
+    return ModelDownloadTarget.create(
+        dialog.local_model_combo.currentData(),
+        dialog.config.cache_dir,
+    )
 
 
 class TestAssistantRestartSettings:
     @pytest.fixture
-    def restart_dialog(self, qtbot, config):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-        manager = _FakeAgentManager(
-            RuntimeCommandAdmissionResult(
-                command_name="restart",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            ),
-        )
-        lifecycle = _FakeDownloadLifecycle()
-        created = ModelSettingsDialog(
-            config=config,
-            agent_manager=manager,
-            download_lifecycle=lifecycle,
-        )
-        qtbot.addWidget(created)
-        created.show()
+    def restart_dialog(self, qtbot, dialog):
+        lifecycle = dialog.download_lifecycle
+        dialog.show()
         qtbot.waitUntil(lambda: bool(lifecycle.inspection_requests))
-        lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
-        return created, manager, lifecycle
+        lifecycle.complete_inspection()
+        return dialog, dialog.agent_manager, lifecycle
 
     def test_cancel_restart_preserves_settings_and_makes_no_request(
         self, restart_dialog
@@ -300,11 +300,7 @@ class TestAssistantRestartSettings:
         assert not dialog.local_action_btn.isEnabled()
         assert dialog.btn_cancel.isEnabled()
         manager.assistant_restart_progress.emit("Loading saved model…")
-        lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
+        lifecycle.complete_inspection()
         assert not dialog.btn_activate.isEnabled()
         assert not dialog.local_action_btn.isEnabled()
         assert dialog.restart_status_label.text() == "Loading saved model…"
@@ -370,6 +366,16 @@ class TestAssistantRestartSettings:
             assert left.geometry().right() < right.geometry().left()
 
 
+def _inspect_missing_model(dialog, **details):
+    dialog.check_local_model_status()
+    dialog.download_lifecycle.complete_inspection(
+        installed=False,
+        runtime_ready=False,
+        runtime_message="Local runtime unavailable. Model cache not found.",
+        **details,
+    )
+
+
 class TestModelSettingsInit:
     def test_creates_dialog(self, dialog):
         assert dialog.windowTitle() == "Assistant Settings"
@@ -382,7 +388,6 @@ class TestModelSettingsInit:
     ):
         lifecycle = _FakeDownloadLifecycle()
         with (
-            patch.object(LLMConfig, "load_from_file", return_value=config),
             patch(
                 "XBrainLab.llm.core.model_download_lifecycle.plan_model_download",
                 side_effect=AssertionError("cache scan ran in constructor"),
@@ -394,23 +399,11 @@ class TestModelSettingsInit:
             ),
             patch.object(
                 config,
-                "local_backend_ready",
+                "inspect_local_backend",
                 side_effect=AssertionError("runtime probe ran in constructor"),
             ),
-            patch.object(
-                config,
-                "local_backend_status_message",
-                side_effect=AssertionError("runtime status ran in constructor"),
-            ),
         ):
-            from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-            created = ModelSettingsDialog(
-                parent=None,
-                config=config,
-                download_lifecycle=lifecycle,
-            )
-            qtbot.addWidget(created)
+            created = _settings(qtbot, config, lifecycle=lifecycle)
 
         assert lifecycle.inspection_requests == []
         assert created.local_status_label.text() == "Checking..."
@@ -423,18 +416,57 @@ class TestModelSettingsInit:
             "load_from_file",
             side_effect=AssertionError("persisted config loaded in constructor"),
         ):
-            from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-            created = ModelSettingsDialog(
-                parent=None,
-                config=None,
-                download_lifecycle=lifecycle,
-            )
-            qtbot.addWidget(created)
-
+            created = _settings(qtbot, lifecycle=lifecycle)
         assert lifecycle.inspection_requests == []
         qtbot.waitUntil(lambda: len(lifecycle.inspection_requests) == 1, timeout=1000)
         assert lifecycle.inspection_requests[0].load_persisted_config is True
+        assert not created.disable_assistant_btn.isEnabled()
+        created.reject()
+        reopened = _settings(qtbot, lifecycle=lifecycle)
+        qtbot.waitUntil(lambda: len(lifecycle.inspection_requests) == 2)
+        old, new = lifecycle.inspection_requests
+        lifecycle.inspection_finished.emit(
+            ModelStatusInspectionResult.unavailable(old, "stale")
+        )
+        assert reopened.local_status_label.text() == "Checking..."
+        lifecycle.inspection_finished.emit(
+            ModelStatusInspectionResult.unavailable(new, "failed")
+        )
+        assert not reopened.disable_assistant_btn.isEnabled()
+        reopened.check_local_model_status()
+        assert lifecycle.inspection_requests[-1].load_persisted_config
+        lifecycle.complete_inspection(
+            resolved_config=LLMConfig(device="cpu", temperature=0.6)
+        )
+        assert reopened.config.temperature == 0.6
+        assert reopened.disable_assistant_btn.isEnabled()
+
+    def test_immediate_disable_failure_does_not_leave_dialog_busy(
+        self, dialog, monkeypatch
+    ):
+        dialog.check_local_model_status()
+        dialog.download_lifecycle.complete_inspection()
+        assert dialog.btn_activate.isEnabled()
+
+        def fail(_config):
+            dialog.agent_manager.assistant_deactivation_finished.emit(
+                False, "save failed"
+            )
+            return RuntimeCommandAdmissionResult(
+                command_name="deactivate", status=RuntimeCommandAdmissionStatus.ACCEPTED
+            )
+
+        monkeypatch.setattr(
+            dialog.agent_manager, "request_assistant_deactivation", fail
+        )
+        with patch(
+            "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
+            return_value=True,
+        ):
+            dialog.on_disable_assistant_clicked()
+        assert dialog.save_error_label.text() == "save failed"
+        assert dialog.disable_assistant_btn.isEnabled()
+        assert dialog.btn_activate.isEnabled()
 
     def test_combo_has_only_approved_local_models(self, dialog):
         model_labels = [
@@ -470,16 +502,9 @@ class TestModelSettingsInit:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
         legacy_model = "microsoft/Phi-4-mini-instruct"
         config = LLMConfig(model_name=legacy_model, device="cpu")
-        created = ModelSettingsDialog(
-            parent=None,
-            config=config,
-            download_lifecycle=_FakeDownloadLifecycle(),
-        )
-        qtbot.addWidget(created)
+        created = _settings(qtbot, config)
 
         assert config.model_name == legacy_model
         assert created.local_model_combo.currentData() == (
@@ -490,16 +515,9 @@ class TestModelSettingsInit:
         assert "not changed" in created.model_migration_label.text()
 
     def test_supported_lower_memory_selection_is_preserved_in_settings(self, qtbot):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
         lower_memory = "ibm-granite/granite-3.3-2b-instruct"
         config = LLMConfig(model_name=lower_memory, device="cpu")
-        created = ModelSettingsDialog(
-            parent=None,
-            config=config,
-            download_lifecycle=_FakeDownloadLifecycle(),
-        )
-        qtbot.addWidget(created)
+        created = _settings(qtbot, config)
 
         assert config.model_name == lower_memory
         assert created.local_model_combo.currentData() == lower_memory
@@ -565,6 +583,11 @@ class TestModelSettingsInit:
         assert dialog.btn_cancel.icon().isNull()
         assert dialog.btn_activate.icon().isNull()
 
+    @staticmethod
+    def _assert_footer_fits(dialog):
+        for button in (dialog.btn_activate, dialog.btn_cancel):
+            assert dialog.rect().contains(button.mapTo(dialog, button.rect().center()))
+
     def test_collapsed_settings_fit_all_primary_controls_before_scrolling(
         self,
         dialog,
@@ -581,12 +604,7 @@ class TestModelSettingsInit:
                 dialog.advanced_toggle.rect().center(),
             )
         )
-        assert dialog.rect().contains(
-            dialog.btn_activate.mapTo(dialog, dialog.btn_activate.rect().center())
-        )
-        assert dialog.rect().contains(
-            dialog.btn_cancel.mapTo(dialog, dialog.btn_cancel.rect().center())
-        )
+        self._assert_footer_fits(dialog)
 
     def test_dialog_supports_reasonable_resize_without_fixed_geometry(
         self,
@@ -620,12 +638,7 @@ class TestModelSettingsInit:
     ):
         dialog.show()
         dialog.resize(520, 560)
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
 
         dialog._start_download()
         dialog.on_download_progress(
@@ -676,12 +689,7 @@ class TestModelSettingsInit:
                 dialog.max_tokens_spin.rect().center(),
             )
         )
-        assert dialog.rect().contains(
-            dialog.btn_activate.mapTo(dialog, dialog.btn_activate.rect().center())
-        )
-        assert dialog.rect().contains(
-            dialog.btn_cancel.mapTo(dialog, dialog.btn_cancel.rect().center())
-        )
+        self._assert_footer_fits(dialog)
 
     def test_collapsing_advanced_restores_primary_content_to_viewport(
         self,
@@ -707,42 +715,22 @@ class TestModelSettingsInit:
         config.active_mode = "gemini"
         config.gemini_enabled = True
 
-        with patch.object(LLMConfig, "load_from_file", return_value=config):
-            from XBrainLab.ui.dialogs.model_settings_dialog import (
-                ModelSettingsDialog,
-            )
+        dlg = _settings(qtbot, config)
 
-            dlg = ModelSettingsDialog(
-                parent=None,
-                config=config,
-                download_lifecycle=_FakeDownloadLifecycle(),
-            )
-            qtbot.addWidget(dlg)
-
-        assert dlg.config.assistant_runtime_selection().backend_mode == "local"
         assert dlg.config.active_mode == "local"
         assert dlg.config.inference_mode == "local"
 
 
 class TestLocalModelSection:
     def test_check_local_model_status_not_downloaded(self, dialog):
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
 
         assert dialog.local_status_label.text() == "Not installed"
         assert dialog.local_action_btn.text() == "Install Model"
 
     def test_check_local_model_status_downloaded(self, dialog):
         dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
+        dialog.download_lifecycle.complete_inspection()
 
         assert dialog.local_downloaded is True
         assert dialog.local_status_label.text() == "Ready"
@@ -752,9 +740,6 @@ class TestLocalModelSection:
     def test_status_runtime_and_cache_are_rendered_from_one_snapshot(self, dialog):
         dialog.check_local_model_status()
         dialog.download_lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
             estimated_download_bytes=7_690_000_000,
             current_cache_bytes=3_250_000_000,
             projected_cache_bytes=10_940_000_000,
@@ -767,11 +752,8 @@ class TestLocalModelSection:
 
     def test_status_summary_never_exposes_the_local_cache_path(self, dialog):
         sensitive_cache = dialog.config.cache_dir
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
+        _inspect_missing_model(
+            dialog,
             current_cache_bytes=3_000_000_000,
             projected_cache_bytes=10_000_000_000,
         )
@@ -785,33 +767,13 @@ class TestLocalModelSection:
         )
         assert sensitive_cache not in visible
 
-    def test_settings_omit_unbound_last_start_failure(
-        self,
-        qtbot,
-        config,
-    ):
-        lifecycle = _FakeDownloadLifecycle()
-        manager = MagicMock()
-        with patch.object(LLMConfig, "load_from_file", return_value=config):
-            from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-            created = ModelSettingsDialog(
-                parent=None,
-                config=config,
-                agent_manager=manager,
-                download_lifecycle=lifecycle,
-            )
-            qtbot.addWidget(created)
-
+    def test_settings_omit_unbound_last_start_failure(self, qtbot, dialog):
+        lifecycle = dialog.download_lifecycle
         qtbot.waitUntil(lambda: len(lifecycle.inspection_requests) == 1, timeout=1000)
-        lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
+        lifecycle.complete_inspection()
 
-        assert created.local_runtime_label.text() == "Environment check: Ready"
-        assert not hasattr(created, "last_runtime_attempt_label")
+        assert dialog.local_runtime_label.text() == "Environment check: Ready"
+        assert not hasattr(dialog, "last_runtime_attempt_label")
 
     def test_runtime_details_are_available_only_in_advanced_settings(
         self,
@@ -819,12 +781,7 @@ class TestLocalModelSection:
         qtbot,
     ):
         dialog.show()
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
 
         assert not dialog.local_runtime_label.isVisibleTo(dialog)
         assert not dialog.check_runtime_btn.isVisibleTo(dialog)
@@ -837,11 +794,8 @@ class TestLocalModelSection:
 
     def test_start_download(self, dialog):
         dialog.is_downloading = False
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
+        _inspect_missing_model(
+            dialog,
             preflight_ok=True,
             preflight_message="Download allowed",
         )
@@ -874,12 +828,7 @@ class TestLocalModelSection:
 
     def test_start_failure_is_not_misreported_as_an_active_download(self, dialog):
         dialog.is_downloading = False
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
         with patch.object(
             dialog.download_lifecycle,
             "start_download",
@@ -894,11 +843,8 @@ class TestLocalModelSection:
 
     def test_start_download_blocks_failed_preflight(self, dialog):
         dialog.is_downloading = False
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
+        _inspect_missing_model(
+            dialog,
             preflight_ok=False,
             preflight_message="cache too large",
             current_cache_bytes=15_000_000_000,
@@ -930,18 +876,14 @@ class TestLocalModelSection:
     def test_download_failure_dialog_never_exposes_diagnostics(
         self,
         dialog,
+        download_target,
         sensitive,
     ):
-        target = ModelDownloadTarget.create(
-            dialog.local_model_combo.currentData(),
-            dialog.config.cache_dir,
-        )
         outcome = ModelDownloadOutcome(
-            target=target,
+            target=download_target,
             status=ModelDownloadStatus.FAILED,
             message=sensitive,
         )
-        dialog.download_lifecycle.idle = True
 
         with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as critical:
             dialog.on_download_failed(outcome)
@@ -953,19 +895,15 @@ class TestLocalModelSection:
     def test_download_timeout_explains_retry_without_exposing_diagnostics(
         self,
         dialog,
+        download_target,
     ):
-        target = ModelDownloadTarget.create(
-            dialog.local_model_combo.currentData(),
-            dialog.config.cache_dir,
-        )
         outcome = ModelDownloadOutcome(
-            target=target,
+            target=download_target,
             status=ModelDownloadStatus.FAILED,
             message=MODEL_DOWNLOAD_TIMEOUT_PUBLIC_MESSAGE,
             failure_code=ModelDownloadFailureCode.TIMEOUT,
             diagnostic_message="/private/cache token=hf_super_secret deadline exceeded",
         )
-        dialog.download_lifecycle.idle = True
 
         with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as critical:
             dialog.on_download_failed(outcome)
@@ -989,20 +927,16 @@ class TestLocalModelSection:
     def test_cache_cleanup_dialog_uses_public_message_only(
         self,
         dialog,
+        download_target,
         sensitive,
     ):
-        target = ModelDownloadTarget.create(
-            dialog.local_model_combo.currentData(),
-            dialog.config.cache_dir,
-        )
         result = ModelCacheCleanupResult(
             request=ModelCacheCleanupRequest(
-                target=target,
+                target=download_target,
                 reason=ModelCacheCleanupReason.USER_DELETE,
             ),
             errors=(sensitive,),
         )
-        dialog.download_lifecycle.idle = True
 
         with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning:
             dialog.on_cache_cleanup_finished(result)
@@ -1014,14 +948,11 @@ class TestLocalModelSection:
     def test_successful_cache_cleanup_is_inline_and_first_install_click_works(
         self,
         dialog,
+        download_target,
     ):
-        target = ModelDownloadTarget.create(
-            dialog.local_model_combo.currentData(),
-            dialog.config.cache_dir,
-        )
         result = ModelCacheCleanupResult(
             request=ModelCacheCleanupRequest(
-                target=target,
+                target=download_target,
                 reason=ModelCacheCleanupReason.USER_DELETE,
             ),
         )
@@ -1045,22 +976,17 @@ class TestLocalModelSection:
         dialog.local_action_btn.click()
 
         assert dialog.download_lifecycle.start_requests == [
-            (target.repo_id, target.cache_dir)
+            (download_target.repo_id, download_target.cache_dir)
         ]
 
-    def test_on_download_finished(self, dialog):
+    def test_on_download_finished(self, dialog, download_target):
         dialog.is_downloading = True
-        target = ModelDownloadTarget.create(
-            dialog.local_model_combo.currentData(),
-            dialog.config.cache_dir,
-        )
         outcome = ModelDownloadOutcome(
-            target=target,
+            target=download_target,
             status=ModelDownloadStatus.SUCCEEDED,
             message="/path/to/model",
             model_path="/path/to/model",
         )
-        dialog.download_lifecycle.idle = True
         with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert"):
             dialog.on_download_finished(outcome)
 
@@ -1087,135 +1013,110 @@ class TestLocalModelSection:
         assert dialog.is_downloading is False
         assert not hasattr(dialog, "_cleanup_partial_files")
 
-    def test_delete_model_aborts_when_agent_manager_blocks(self, dialog):
+    def test_delete_model_aborts_when_agent_manager_blocks(
+        self, qtbot, config, modal_alerts
+    ):
+        dialog, lifecycle, _ = _runtime_dialog(
+            qtbot, config, ready_local_runtime(config.model_name)
+        )
         dialog.local_downloaded = True
-        dialog.agent_manager.prepare_model_deletion.return_value = False
-        with (
-            patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert"),
-            patch("shutil.rmtree") as mock_rmtree,
-        ):
+        with patch("shutil.rmtree") as remove:
             dialog._delete_model()
 
-        mock_rmtree.assert_not_called()
+        [alert] = modal_alerts
+        assert alert[2] == "Assistant Model In Use"
+        remove.assert_not_called()
+        assert lifecycle.removal_requests == []
+        assert not dialog.is_downloading
 
     def test_destructive_confirmations_use_shared_danger_and_cancel_hierarchy(
-        self,
-        dialog,
+        self, dialog, monkeypatch
     ):
-        from XBrainLab.ui.components.modal_presentation import (
-            AlertSeverity,
-            ModalAlertDialog,
-        )
+        from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 
-        delete_box = ModalAlertDialog(
-            severity=AlertSeverity.WARNING,
-            title="Delete Model",
-            message="Delete the selected model?",
-            confirm_text="Delete Model",
-            destructive=True,
-        )
-        disable_box = ModalAlertDialog(
-            severity=AlertSeverity.WARNING,
-            title="Disable Assistant",
-            message="Disable Assistant?",
-            confirm_text="Disable Assistant",
-            destructive=True,
-        )
+        prompts = []
 
-        for box, expected_text in (
-            (delete_box, "Delete Model"),
-            (disable_box, "Disable Assistant"),
-        ):
-            confirm_button = box.confirm_button
-            cancel_button = box.cancel_button
-            assert confirm_button is not None
-            assert cancel_button is not None
-            assert confirm_button.text() == expected_text
-            assert confirm_button.objectName() == "ModalDestructiveConfirmButton"
-            assert cancel_button.objectName() == "AssistantSecondaryButton"
+        def decline(box):
+            confirm, cancel = box.confirm_button, box.cancel_button
+            assert confirm is not None and cancel is not None
+            assert box.parentWidget() is dialog
             assert box.objectName() == "XBrainLabModalAlert"
-            assert cancel_button.isDefault()
+            assert confirm.objectName() == "ModalDestructiveConfirmButton"
+            assert cancel.objectName() == "AssistantSecondaryButton"
+            assert cancel.isDefault()
+            prompts.append(confirm.text())
+            cancel.click()
+            return box.result()
+
+        monkeypatch.setattr(ModalAlertDialog, "exec", decline)
+        dialog._delete_model()
+        dialog.on_disable_assistant_clicked()
+
+        assert prompts == ["Delete Model", "Disable Assistant"]
+        assert not dialog.download_lifecycle.removal_requests
+        assert not dialog.agent_manager.deactivation_configs
 
     def test_runtime_loading_disables_delete_until_loading_finishes(
         self,
         qtbot,
         config,
     ):
-        model_id = config.model_name
         created, lifecycle, runtime = _runtime_dialog(
-            qtbot,
-            config,
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.LOADING,
-                initialized=False,
-                backend_mode="local",
-                requested_model_id=model_id,
-            ),
+            qtbot, config, _loading_snapshot(config)
         )
         created.check_local_model_status()
-        lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
+        lifecycle.complete_inspection()
 
         assert created.local_action_btn.text() == "Loading…"
         assert not created.local_action_btn.isEnabled()
 
-        runtime.publish(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode="local",
-                model_id=model_id,
-            )
-        )
+        runtime.publish(ready_local_runtime(config.model_name))
 
         assert created.local_action_btn.text() == "Delete"
         assert created.local_action_btn.isEnabled()
 
     def test_active_runtime_warning_is_owned_by_settings_dialog(
-        self,
-        qtbot,
-        config,
+        self, qtbot, config, modal_alerts
     ):
         created, lifecycle, _runtime = _runtime_dialog(
+            qtbot, config, ready_local_runtime(config.model_name)
+        )
+        created.local_downloaded = True
+        created._delete_model()
+
+        [(owner, _, title, message)] = modal_alerts
+        assert owner is created and title == "Assistant Model In Use"
+        assert "using this model" in message
+        assert lifecycle.removal_requests == []
+
+    def test_delete_rechecks_runtime_after_user_confirmation(
+        self, qtbot, config, modal_alerts
+    ):
+        dialog, lifecycle, runtime = _runtime_dialog(
             qtbot,
             config,
             AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode="local",
-                model_id=config.model_name,
+                phase=AssistantRuntimePhase.IDLE, initialized=False
             ),
         )
-        created.local_downloaded = True
-
-        with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning:
-            created._delete_model()
-
-        warning.assert_called_once()
-        assert warning.call_args.kwargs["title"] == "Assistant Model In Use"
-        assert "using this model" in warning.call_args.kwargs["message"]
-        assert lifecycle.removal_requests == []
-
-    def test_delete_rechecks_runtime_after_user_confirmation(self, dialog):
         dialog.local_downloaded = True
-        dialog.agent_manager.prepare_model_deletion.side_effect = [True, False]
 
-        with (
-            patch.object(
-                dialog,
-                "_confirm_destructive_action",
-                return_value=True,
-            ),
-            patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning,
+        def confirm_while_starting(*args, **kwargs):
+            runtime.publish(_loading_snapshot(config))
+            runtime.publish(ready_local_runtime(config.model_name))
+            return True
+
+        with patch(
+            "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
+            side_effect=confirm_while_starting,
         ):
             dialog._delete_model()
 
-        assert dialog.agent_manager.prepare_model_deletion.call_count == 2
-        assert warning.call_args_list[-1].args[0] is dialog
-        assert dialog.download_lifecycle.removal_requests == []
+        manager = dialog.agent_manager
+        assert isinstance(manager, _FakeAgentManager)
+        assert manager.deletion_checks == 2
+        assert modal_alerts[-1][0] is dialog
+        assert lifecycle.removal_requests == []
 
     def test_delete_model_delegates_recursive_cleanup_to_app_lifecycle(
         self,
@@ -1223,11 +1124,9 @@ class TestLocalModelSection:
     ):
         repo_id = dialog.local_model_combo.currentData()
         dialog.local_downloaded = True
-        dialog.agent_manager.prepare_model_deletion.return_value = True
         with (
-            patch.object(
-                dialog,
-                "_confirm_destructive_action",
+            patch(
+                "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
                 return_value=True,
             ),
             patch("shutil.rmtree") as mock_rmtree,
@@ -1255,47 +1154,33 @@ class TestLocalModelSection:
         assert dialog.disable_assistant_btn.isVisibleTo(dialog)
 
 
+def _assert_failed_save_stays_open(dialog):
+    accepted = QSignalSpy(dialog.accepted)
+    previous = vars(dialog.config).copy()
+    dialog.show()
+    with patch.object(LLMConfig, "save_to_file", return_value=False) as save:
+        dialog.on_activate_clicked()
+
+    save.assert_called_once_with()
+    assert vars(dialog.config) == previous
+    assert len(accepted) == 0
+    assert dialog.isVisible()
+    assert dialog.save_error_label.isVisible()
+    assert "could not be saved" in dialog.save_error_label.text().lower()
+
+
 class TestActivateAndSave:
-    def test_update_validation_state_not_ready(self, dialog):
-        dialog.local_downloaded = False
-        dialog.is_downloading = False
-        dialog.update_validation_state()
-
-        assert not dialog.btn_activate.isEnabled()
-
-    def test_disabled_assistant_requires_ready_runtime_before_enable(self, dialog):
-        dialog.config.local_model_enabled = False
-        dialog.local_downloaded = False
-        dialog.is_downloading = False
-
-        dialog.update_validation_state()
-
-        assert dialog.btn_activate.text() == "Enable Assistant"
-        assert not dialog.btn_activate.isEnabled()
-
-    def test_update_validation_state_ready(self, dialog):
+    @pytest.mark.parametrize("enabled", [False, True])
+    @pytest.mark.parametrize("ready", [False, True])
+    def test_save_and_enable_wait_for_runtime(self, dialog, enabled, ready):
+        dialog.config.local_model_enabled = enabled
         dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
+        assert dialog.btn_activate.text() == (
+            "Save Changes" if enabled else "Enable Assistant"
         )
-        dialog.is_downloading = False
-        dialog.update_validation_state()
-
-        assert dialog.btn_activate.isEnabled()
-
-    def test_update_validation_state_blocks_missing_local_runtime(self, dialog):
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Missing accelerate.",
-        )
-        dialog.is_downloading = False
-        dialog.update_validation_state()
-
         assert not dialog.btn_activate.isEnabled()
+        dialog.download_lifecycle.complete_inspection(runtime_ready=ready)
+        assert dialog.btn_activate.isEnabled() == ready
 
     def test_model_status_shows_cpu_fallback(self, dialog):
         dialog.check_local_model_status()
@@ -1311,155 +1196,96 @@ class TestActivateAndSave:
 
         assert "fall back to CPU" in dialog.local_runtime_label.text()
 
-    def test_on_activate_clicked(self, dialog):
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
+    def test_on_activate_clicked(self, dialog, tmp_path, monkeypatch):
+        target = tmp_path / "assistant-settings.json"
+        monkeypatch.setattr(
+            LLMConfig, "_default_settings_path", staticmethod(lambda: str(target))
         )
-        with patch.object(LLMConfig, "save_to_file", return_value=True) as save:
-            dialog.on_activate_clicked()
+        dialog.check_local_model_status()
+        dialog.download_lifecycle.complete_inspection()
+        dialog.temperature_spin.setValue(0.4)
+        dialog.on_activate_clicked()
 
-        save.assert_called_once()
-        assert dialog.config.inference_mode == "local"
-        assert dialog.config.active_mode == "local"
-        assert dialog.config.local_model_enabled is True
+        persisted = LLMConfig.load_from_file(str(target))
+        assert persisted is not None
+        assert persisted.model_name == dialog.config.model_name
+        assert persisted.temperature == dialog.config.temperature == 0.4
+        assert persisted.local_runtime_notice_acknowledged
+        assert persisted.local_model_enabled
         assert not hasattr(dialog.config, "gemini_enabled")
 
-    def test_disable_confirmation_waits_for_runtime_terminal(self, qtbot, config):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-        lifecycle = _FakeDownloadLifecycle()
-        manager = _FakeAgentManager(
-            RuntimeCommandAdmissionResult(
-                command_name="deactivate",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            )
+    def test_disable_confirmation_waits_for_runtime_terminal(self, dialog, config):
+        manager = dialog.agent_manager
+        manager.result = RuntimeCommandAdmissionResult(
+            command_name="deactivate",
+            status=RuntimeCommandAdmissionStatus.ACCEPTED,
         )
-        created = ModelSettingsDialog(
-            parent=None,
-            config=config,
-            agent_manager=manager,
-            download_lifecycle=lifecycle,
-        )
-        qtbot.addWidget(created)
-
-        with patch.object(
-            created,
-            "_confirm_destructive_action",
+        with patch(
+            "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
             return_value=True,
         ):
-            created.on_disable_assistant_clicked()
+            dialog.on_disable_assistant_clicked()
 
         assert manager.deactivation_configs == [config]
         assert config.local_model_enabled is True
-        assert created.assistant_state_label.text() == "Assistant is enabled"
-        assert created.disable_assistant_btn.text() == "Disabling…"
-        assert not created.disable_assistant_btn.isEnabled()
+        assert dialog.assistant_state_label.text() == "Assistant is enabled"
+        assert dialog.disable_assistant_btn.text() == "Disabling…"
+        assert not dialog.disable_assistant_btn.isEnabled()
 
         config.local_model_enabled = False
         manager.assistant_deactivation_finished.emit(True, "Assistant disabled.")
 
-        assert created.btn_activate.text() == "Enable Assistant"
-        assert created.assistant_state_label.text() == "Assistant is disabled"
-        assert created.disable_assistant_btn.text() == "Disable"
-        assert not created.disable_assistant_btn.isEnabled()
+        assert dialog.btn_activate.text() == "Enable Assistant"
+        assert dialog.assistant_state_label.text() == "Assistant is disabled"
+        assert dialog.disable_assistant_btn.text() == "Disable"
+        assert not dialog.disable_assistant_btn.isEnabled()
 
-    def test_disable_busy_requires_stop_without_mutating_config(self, qtbot, config):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-        manager = _FakeAgentManager(
-            RuntimeCommandAdmissionResult(
-                command_name="deactivate",
-                status=RuntimeCommandAdmissionStatus.BUSY,
-                message="Press Stop before disabling Assistant.",
-            )
+    def test_disable_busy_requires_stop_without_mutating_config(self, dialog, config):
+        dialog.agent_manager.result = RuntimeCommandAdmissionResult(
+            command_name="deactivate",
+            status=RuntimeCommandAdmissionStatus.BUSY,
+            message="Press Stop before disabling Assistant.",
         )
-        created = ModelSettingsDialog(
-            parent=None,
-            config=config,
-            agent_manager=manager,
-            download_lifecycle=_FakeDownloadLifecycle(),
-        )
-        qtbot.addWidget(created)
-
         with (
-            patch.object(
-                created,
-                "_confirm_destructive_action",
+            patch(
+                "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
                 return_value=True,
             ),
             patch(
                 "XBrainLab.ui.dialogs.model_settings_dialog.show_alert"
             ) as information,
         ):
-            created.on_disable_assistant_clicked()
+            dialog.on_disable_assistant_clicked()
 
         assert config.local_model_enabled is True
-        assert created.assistant_state_label.text() == "Assistant is enabled"
-        assert created.disable_assistant_btn.text() == "Disable"
+        assert dialog.assistant_state_label.text() == "Assistant is enabled"
+        assert dialog.disable_assistant_btn.text() == "Disable"
         information.assert_called_once()
         assert "Stop" in str(information.call_args.kwargs["message"])
 
     def test_save_failure_stays_open_and_shows_actionable_inline_error(self, dialog):
         dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
-        accepted = MagicMock()
-        dialog.accepted.connect(accepted)
-        dialog.show()
-
-        with patch.object(LLMConfig, "save_to_file", return_value=False) as save:
-            dialog.on_activate_clicked()
-
-        save.assert_called_once_with()
-        accepted.assert_not_called()
-        assert dialog.isVisible()
-        assert dialog.save_error_label.isVisible()
-        assert "could not be saved" in dialog.save_error_label.text().lower()
+        dialog.download_lifecycle.complete_inspection()
+        _assert_failed_save_stays_open(dialog)
         assert "writable" in dialog.save_error_label.text().lower()
 
     def test_first_run_save_failure_uses_same_non_accepting_error_boundary(
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
         lifecycle = _FakeDownloadLifecycle()
-        first_run_config = LLMConfig(device="cpu")
-        first_run_config.local_model_enabled = False
-        created = ModelSettingsDialog(
-            parent=None,
-            config=None,
-            download_lifecycle=lifecycle,
-        )
-        qtbot.addWidget(created)
+        first_run_config = LLMConfig(device="cpu", local_model_enabled=False)
+        created = _settings(qtbot, lifecycle=lifecycle)
         qtbot.waitUntil(lambda: len(lifecycle.inspection_requests) == 1, timeout=1000)
         lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
             resolved_config=first_run_config,
         )
-        accepted = MagicMock()
-        created.accepted.connect(accepted)
-        created.show()
-
-        with patch.object(LLMConfig, "save_to_file", return_value=False) as save:
-            created.on_activate_clicked()
-
-        save.assert_called_once_with()
-        accepted.assert_not_called()
+        _assert_failed_save_stays_open(created)
         assert created.config is first_run_config
-        assert created.isVisible()
-        assert created.save_error_label.isVisible()
-        assert "could not be saved" in created.save_error_label.text().lower()
 
     def test_on_activate_clicked_blocks_local_runtime_gap(self, dialog):
+        previous = vars(dialog.config).copy()
+        dialog.show()
         dialog.check_local_model_status()
         dialog.download_lifecycle.complete_inspection(
             installed=True,
@@ -1475,73 +1301,59 @@ class TestActivateAndSave:
             dialog.on_activate_clicked()
 
         mock_critical.assert_called_once()
+        assert mock_critical.call_args.kwargs["title"] == "Local Runtime Unavailable"
+        assert mock_critical.call_args.kwargs["message"] == "Missing accelerate"
         mock_save.assert_not_called()
+        assert vars(dialog.config) == previous
+        assert dialog.isVisible()
 
 
 class TestRejectAndClose:
-    def test_accept_detaches_download_observers(self, dialog):
-        dialog.local_status_label.setText("Before accept")
-
-        dialog.accept()
-        dialog.download_lifecycle.progress.emit(10, "Hidden callback")
-
-        assert dialog.local_status_label.text() == "Before accept"
-
-    def test_reject_while_downloading(self, dialog):
-        dialog.is_downloading = True
-        dialog.local_status_label.setText("Before reject")
-        dialog.reject()
-        dialog.download_lifecycle.progress.emit(10, "Hidden callback")
-
-        assert dialog.download_lifecycle.cancel_requests == 1
-        assert dialog.is_downloading is True
-        assert dialog.local_status_label.text() == "Before reject"
-
-    def test_close_event(self, dialog):
-        dialog.is_downloading = True
+    @pytest.mark.parametrize("finish", ["accept", "reject", "close"])
+    def test_closing_disconnects_and_cancels_once(self, dialog, finish):
+        dialog.show()
+        dialog.is_downloading = active = finish != "accept"
         dialog.local_status_label.setText("Before close")
-        from PyQt6.QtGui import QCloseEvent
-
-        event = QCloseEvent()
-        dialog.closeEvent(event)
+        if finish == "close":
+            assert dialog.close()
+        else:
+            getattr(dialog, finish)()
         dialog.download_lifecycle.progress.emit(10, "Hidden callback")
-
-        assert dialog.download_lifecycle.cancel_requests == 1
-        assert dialog.is_downloading is True
-        assert event.isAccepted() is True
+        assert dialog.download_lifecycle.cancel_requests == int(active)
+        assert dialog.is_downloading == active
         assert dialog.local_status_label.text() == "Before close"
+
+    def test_reopen_waits_for_disable_before_reading_settings(self, qtbot, config):
+        runtime = _FakeRuntimeLifecycle(ready_local_runtime(config.model_name))
+        runtime.state = AssistantRuntimeLifecycleState.DEACTIVATING
+        manager = _manager("deactivate", runtime)
+        lifecycle = _FakeDownloadLifecycle()
+        created = _settings(qtbot, manager=manager, lifecycle=lifecycle)
+        created.check_local_model_status()
+        assert not lifecycle.inspection_requests
+        assert not created.disable_assistant_btn.isEnabled()
+        runtime.state = AssistantRuntimeLifecycleState.OPEN
+        manager.assistant_deactivation_finished.emit(True, "Disabled")
+        config.local_model_enabled = False
+        lifecycle.complete_inspection(resolved_config=config)
+        assert created.btn_activate.text() == "Enable Assistant"
+        assert not created.disable_assistant_btn.isEnabled()
 
     def test_reject_detaches_runtime_snapshot_observer(self, qtbot, config):
         created, lifecycle, runtime = _runtime_dialog(
             qtbot,
             config,
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode="local",
-                model_id=config.model_name,
-            ),
+            ready_local_runtime(config.model_name),
         )
         created.check_local_model_status()
-        lifecycle.complete_inspection(
-            installed=True,
-            runtime_ready=True,
-            runtime_message="Local runtime ready.",
-        )
+        lifecycle.complete_inspection()
         assert created.local_action_btn.text() == "Delete"
 
         created.reject()
-        runtime.publish(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.LOADING,
-                initialized=False,
-                backend_mode="local",
-                requested_model_id=config.model_name,
-            )
-        )
+        runtime.publish(_loading_snapshot(config))
 
         assert created.local_action_btn.text() == "Delete"
-        assert created._runtime_observer_attached is False
+        assert not runtime.receivers(runtime.runtime_snapshot_changed)
 
     def test_get_result(self, dialog):
         cfg = dialog.get_result()

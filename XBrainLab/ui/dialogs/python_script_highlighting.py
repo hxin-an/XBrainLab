@@ -3,9 +3,10 @@
 import keyword
 import token
 import tokenize
+from bisect import bisect_left
 from io import StringIO
 
-from PyQt6.QtGui import QColor, QTextCursor
+from PyQt6.QtGui import QColor, QTextCursor, QTextDocument
 from PyQt6.QtWidgets import QPlainTextEdit, QTextEdit
 
 from XBrainLab.ui.styles.theme import Theme
@@ -25,6 +26,12 @@ _COLORS = {
 }
 
 
+def script_text(document: QTextDocument) -> str:
+    # Qt stores paragraph breaks as U+2029. toPlainText() also rewrites
+    # non-breaking spaces that may be part of Python strings.
+    return document.toRawText().replace("\u2029", "\n")
+
+
 def highlight_python_source(preview: QTextEdit | QPlainTextEdit) -> None:
     """Color the current document while preserving cursor, selection and undo."""
     preview.setExtraSelections([])
@@ -32,19 +39,23 @@ def highlight_python_source(preview: QTextEdit | QPlainTextEdit) -> None:
     if document is None or document.characterCount() > _MAX_HIGHLIGHT_CHARACTERS + 1:
         return
 
-    # QTextDocument normalizes line endings. Translate Python's (row, column)
-    # code-point spans into absolute UTF-16 offsets in that displayed document.
-    text = document.toRawText().replace("\u2029", "\n")
-    offsets = [[0]]
-    position = 0
-    for char in text:
-        position += 2 if ord(char) > 0xFFFF else 1
+    text = script_text(document)
+    # Qt counts UTF-16 units. Only line breaks and non-BMP characters
+    # change the mapping from Python token coordinates.
+    starts = [0]
+    wide = []
+    for index, char in enumerate(text):
         if char == "\n":
-            offsets.append([position])
-        else:
-            offsets[-1].append(position)
+            starts.append(index + 1)
+        elif ord(char) > 0xFFFF:
+            wide.append(index)
 
-    selections = []
+    def position(point: tuple[int, int]) -> int:
+        row, column = point
+        index = starts[row - 1] + column
+        return index + bisect_left(wide, index)
+
+    selections: list[QTextEdit.ExtraSelection] = []
     cursor = QTextCursor(document)
     try:
         for item in tokenize.generate_tokens(StringIO(text).readline):
@@ -57,12 +68,8 @@ def highlight_python_source(preview: QTextEdit | QPlainTextEdit) -> None:
             if len(selections) == _MAX_COLORED_TOKENS:
                 return
 
-            row, column = item.start
-            end_row, end_column = item.end
-            cursor.setPosition(offsets[row - 1][column])
-            cursor.setPosition(
-                offsets[end_row - 1][end_column], QTextCursor.MoveMode.KeepAnchor
-            )
+            cursor.setPosition(position(item.start))
+            cursor.setPosition(position(item.end), QTextCursor.MoveMode.KeepAnchor)
             selection = QTextEdit.ExtraSelection()
             selection.cursor = cursor
             selection.format.setForeground(QColor(color))

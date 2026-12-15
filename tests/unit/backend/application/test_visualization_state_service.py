@@ -4,54 +4,38 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from types import SimpleNamespace
-from typing import Any
 
 from XBrainLab.backend.application import ApplicationService, VisualizeCommand
-from XBrainLab.backend.services.visualization_state_service import (
+from XBrainLab.backend.application.saliency_state import (
     VisualizationStateService,
 )
 from XBrainLab.backend.study import Study
-
-
-class _TrainingManager:
-    def __init__(self) -> None:
-        self.holders = (object(), object())
-        self.params: dict[str, Any] | None = None
-        self.schedule: Any = None
-
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]:
-        return self.holders
-
-    def set_saliency_params(self, params: dict[str, Any]) -> Any:
-        self.params = params
-        return self.schedule
-
-    def get_saliency_params(self) -> dict[str, Any] | None:
-        return self.params
+from XBrainLab.backend.training.manager import TrainingManager
 
 
 def test_visualization_state_service_delegates_only_to_training_manager() -> None:
-    manager = _TrainingManager()
+    manager = TrainingManager()
     service = VisualizationStateService(manager)
-    params = {"method": "Gradient"}
+    params = {"Gradient": {}}
 
     schedule = service.set_saliency_params(params)
 
     assert schedule is None
-    assert service.get_trainers() == list(manager.holders)
-    assert service.get_saliency_params() is params
+    assert service.get_saliency_params() == manager.saliency_params == params
 
 
-def test_visualization_state_service_preserves_schedule_notification_policy() -> None:
-    manager = _TrainingManager()
+def test_visualization_state_service_preserves_schedule_notification_policy(
+    monkeypatch,
+) -> None:
+    manager = TrainingManager()
     service = VisualizationStateService(manager)
     notifications: list[str] = []
     service.subscribe("saliency_changed", lambda: notifications.append("changed"))
 
-    manager.schedule = SimpleNamespace(scheduled=False)
-    rejected = service.set_saliency_params({"method": "Gradient"})
-    manager.schedule = SimpleNamespace(scheduled=True)
-    scheduled = service.set_saliency_params({"method": "SmoothGrad"})
+    outcomes = iter([SimpleNamespace(scheduled=False), SimpleNamespace(scheduled=True)])
+    monkeypatch.setattr(manager, "set_saliency_params", lambda _params: next(outcomes))
+    rejected = service.set_saliency_params({"Gradient": {}})
+    scheduled = service.set_saliency_params({"SmoothGrad": {}})
 
     assert rejected is not None and rejected.scheduled is False
     assert scheduled is not None and scheduled.scheduled is True
@@ -59,7 +43,7 @@ def test_visualization_state_service_preserves_schedule_notification_policy() ->
 
 
 def test_visualization_state_service_preserves_batched_delivery_readback() -> None:
-    manager = _TrainingManager()
+    manager = TrainingManager()
     service = VisualizationStateService(manager)
     attempts = 0
 
@@ -74,7 +58,7 @@ def test_visualization_state_service_preserves_batched_delivery_readback() -> No
         generation = service.notification_batch_generation
         assert generation is not None
         assert service.is_notification_batch_active(generation) is True
-        service.set_saliency_params({"method": "Gradient"})
+        service.set_saliency_params({"Gradient": {}})
 
     assert attempts == 1
     assert service.is_notification_batch_active(generation) is False

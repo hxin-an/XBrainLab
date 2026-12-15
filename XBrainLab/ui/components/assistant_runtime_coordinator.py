@@ -25,7 +25,6 @@ class AssistantRuntimeCoordinator:
             initialized=False,
         )
         self._expected_launch_spec: AssistantRuntimeLaunchSpec | None = None
-        self._expected_activation_id: int | None = None
         self._active_runtime: AssistantRuntimeSnapshot | None = None
 
     @property
@@ -35,7 +34,8 @@ class AssistantRuntimeCoordinator:
     @property
     def expected_activation_id(self) -> int | None:
         """Return the activation request allowed to finish the current load."""
-        return self._expected_activation_id
+        expected = self._expected_launch_spec
+        return expected.activation_id if expected and expected.activation_id else None
 
     @property
     def owns_local_runtime(self) -> bool:
@@ -51,17 +51,8 @@ class AssistantRuntimeCoordinator:
             )
         )
 
-    def begin_loading(
-        self,
-        launch_spec: AssistantRuntimeLaunchSpec,
-        *,
-        activation_id: int | None = None,
-    ) -> None:
+    def begin_loading(self, launch_spec: AssistantRuntimeLaunchSpec) -> None:
         self._expected_launch_spec = launch_spec
-        request_id = activation_id
-        if request_id is None:
-            request_id = self._activation_id(launch_spec)
-        self._expected_activation_id = request_id
         self._publish(
             AssistantRuntimeSnapshot(
                 phase=AssistantRuntimePhase.LOADING,
@@ -73,7 +64,7 @@ class AssistantRuntimeCoordinator:
                 selection_detail=launch_spec.selection_detail,
                 execution_device=launch_spec.execution_device,
                 device_fallback_reason=launch_spec.device_fallback_reason,
-                activation_id=request_id or 0,
+                activation_id=launch_spec.activation_id,
             )
         )
 
@@ -85,7 +76,6 @@ class AssistantRuntimeCoordinator:
         request_context: AssistantRuntimeSnapshot | None = None,
     ) -> None:
         self._expected_launch_spec = None
-        self._expected_activation_id = None
         self._publish_failed(
             message,
             preserve_active_runtime=preserve_active_runtime,
@@ -102,7 +92,6 @@ class AssistantRuntimeCoordinator:
         if self._active_runtime is None:
             return False
         self._expected_launch_spec = None
-        self._expected_activation_id = None
         self._publish(self._active_runtime)
         return True
 
@@ -119,22 +108,16 @@ class AssistantRuntimeCoordinator:
         if snapshot.validation_error():
             return False
         expected = self._expected_launch_spec
-        expected_id = self._expected_activation_id
-        payload_id = self._activation_id(payload)
-        if expected_id is not None and payload_id is None:
+        if snapshot.activation_id != (expected.activation_id if expected else 0):
             return False
-        if payload_id is not None and (
-            expected_id is None or payload_id != expected_id
-        ):
-            return False
+        terminal = snapshot.phase in {
+            AssistantRuntimePhase.READY,
+            AssistantRuntimePhase.FAILED,
+        }
         if (
-            snapshot.phase
-            in {
-                AssistantRuntimePhase.READY,
-                AssistantRuntimePhase.FAILED,
-            }
+            terminal
             and expected is not None
-            and payload_id is None
+            and not snapshot.activation_id
             and (
                 snapshot.backend_mode != expected.backend_mode
                 or snapshot.model_id != expected.model_id
@@ -150,10 +133,6 @@ class AssistantRuntimeCoordinator:
                 execution_device=expected.execution_device,
                 device_fallback_reason=expected.device_fallback_reason,
             )
-        terminal = snapshot.phase in {
-            AssistantRuntimePhase.READY,
-            AssistantRuntimePhase.FAILED,
-        }
         if snapshot.phase is AssistantRuntimePhase.READY:
             self._active_runtime = snapshot
         elif not snapshot.initialized:
@@ -171,7 +150,6 @@ class AssistantRuntimeCoordinator:
             )
         if terminal:
             self._expected_launch_spec = None
-            self._expected_activation_id = None
         self._publish(snapshot)
         return terminal
 
@@ -187,11 +165,10 @@ class AssistantRuntimeCoordinator:
         A timed-out load keeps ownership so a late terminal worker update can
         reconcile UI truth with the engine that actually finished loading.
         """
-        if activation_id != self._expected_activation_id:
+        if activation_id != self.expected_activation_id:
             return False
         if not keep_expected:
             self._expected_launch_spec = None
-            self._expected_activation_id = None
         self._publish_failed(
             message,
             preserve_active_runtime=self._active_runtime is not None,
@@ -241,53 +218,32 @@ class AssistantRuntimeCoordinator:
                 error=normalized_message,
                 activation_id=activation_id,
             )
-        if preserve_active_runtime and self._active_runtime is not None:
+        active = self._active_runtime if preserve_active_runtime else None
+        if active is not None:
             failed = replace(
-                self._active_runtime,
+                active,
                 phase=AssistantRuntimePhase.FAILED,
                 initialized=True,
                 error=normalized_message,
                 activation_id=activation_id,
             )
-            if request_context is not None:
-                failed = replace(
-                    failed,
-                    requested_model_id=request_context.requested_model_id,
-                    selection_outcome=request_context.selection_outcome,
-                    selection_detail=request_context.selection_detail,
-                    execution_device=request_context.execution_device,
-                    device_fallback_reason=request_context.device_fallback_reason,
-                )
-            return failed
-        failed = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.FAILED,
-            initialized=False,
-            error=normalized_message,
-            activation_id=activation_id,
-        )
-        if request_context is not None:
-            failed = replace(
-                failed,
-                backend_mode=request_context.backend_mode,
-                requested_model_id=request_context.requested_model_id,
-                selection_outcome=request_context.selection_outcome,
-                selection_detail=request_context.selection_detail,
-                execution_device=request_context.execution_device,
-                device_fallback_reason=request_context.device_fallback_reason,
-            )
-        return failed
-
-    @staticmethod
-    def _activation_id(payload: object) -> int | None:
-        raw_value: object
-        if isinstance(payload, dict):
-            raw_value = payload.get("activation_id")
         else:
-            raw_value = getattr(payload, "activation_id", None)
-        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, str)):
-            return None
-        try:
-            value = int(raw_value)
-        except (TypeError, ValueError):
-            return None
-        return value if value > 0 else None
+            failed = AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.FAILED,
+                initialized=False,
+                error=normalized_message,
+                activation_id=activation_id,
+            )
+        if request_context is None:
+            return failed
+        return replace(
+            failed,
+            backend_mode=active.backend_mode
+            if active is not None
+            else request_context.backend_mode,
+            requested_model_id=request_context.requested_model_id,
+            selection_outcome=request_context.selection_outcome,
+            selection_detail=request_context.selection_detail,
+            execution_device=request_context.execution_device,
+            device_fallback_reason=request_context.device_fallback_reason,
+        )

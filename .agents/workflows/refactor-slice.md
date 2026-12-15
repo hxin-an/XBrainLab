@@ -1,15 +1,31 @@
 # Workflow: Refactor Slice
 
-Use `refactor-slicer` as primary; add `tdd-guard`, `test-quality-reviewer`, and `validation-runner` only when their step begins.
+Use the active plan for scope and dependencies. Resume outstanding outcomes across phases.
+For disjoint work apply the [delegation criteria](../README.md#delegation-and-review).
+For a project-wide cleanup, estimate deletions less replacement
+cost across the whole scope before implementation, counting shared work once. Separate behavior
+verification from the challenge to simplify the remaining implementation, including unchanged
+paths. Keep acceptance until the whole scope is ready.
 
-1. Persist problem, evidence, scope, non-goals, steps, validation and stop condition in `docs/planning/now.md`.
-2. List entry points, coupled callers/consumers and deletion candidates; define owners, affected files, rollback and the smallest coherent slice.
-3. Establish a passing characterization baseline, then implement without mixing unrelated UI redesign, backend cleanup and Assistant work.
-4. Re-run the same baseline and directly relevant regression or stable source guard.
-5. Record owners before/after and production LOC delta when a root complexity trigger applies.
-6. Continue declared work in the authorized outcome after each slice; an independent finding or material expansion needs a new scope record or user request.
-
-Track the original production/tests/scripts/config/docs scope with entries, owners, deletion/retention decisions and evidence; disclose unread or unverified areas. Slice approval is not module closure. Independent final review covers the integrated candidate, unchanged responsibilities and behavioral test quality—not just completed diffs.
-For deep cleanup, assess substantial responsibility groups through real entries, state readers/writers, callbacks and side effects. Compare deletion, local consolidation, existing-owner reuse, extraction and retention. Necessary behavior does not justify its present organization: retention needs concrete coupling/reliability tradeoffs, not passing tests, reviewer approval or rejection of line-count-only splits.
-The primary agent verifies regression safety and remaining structure against the original outcome. Unresolved analysis means incomplete, not an architecture pass or functional bug. Resolve in-scope blockers and re-review affected boundaries; separate handoff gates still apply. Do not build generic manifests or per-helper paperwork.
-For presentation-only work record layout/visual invariants; require command shape only for state-changing workflows. Independent findings do not expand scope.
+1. Describe the outcome, consumers, data invariants and credible failures. Use the
+   [architecture criteria](../skills/architecture-reviewer/SKILL.md#cleanup-decisions) to compare
+   deletion, consolidation and replacement before relying on historical retention decisions.
+2. Trace the supported entries to their outputs, then independently trace implementations back to
+   consumers. Include dynamic registrations, short helpers, tests, tooling and untouched files.
+   A caller demonstrates reachability. Justify each layer by a responsibility the simpler design
+   cannot meet, or remove it. Check language and library alternatives.
+3. Run a passing observable baseline. Implement in reversible commits, including any replacement
+   tests. Follow root complexity review. Rerun the same entry and check [test sensitivity](test-audit.md).
+4. Recompute the phase's candidates, including additions and renames. Compare both directions.
+   For each retained difference identify a distinguishing input, failure or consumer. Check
+   [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness) separately from
+   regressions. A file-level purpose cannot justify every function.
+5. For project-wide cleanup and other work requiring independent review, have a non-author
+   challenge the simplest alternative and scope before reading the author's conclusions.
+   Inspect the actual diff and evidence. Resolve gaps and recheck similar sites, including
+   previously reviewed phases. Leave a phase open while anything is unread, unresolved or untested.
+6. For project-wide cleanup, record the decision and a discriminating check in the plan with
+   separate tracked file:line references, author and reviewer. Reject placeholders, self-review
+   and unrelated citations on inspection. Examples cannot substitute for full coverage.
+   At final review bind the record to the last commit excluding the plan and use the
+   [handoff workflow](handoff-candidate.md).

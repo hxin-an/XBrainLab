@@ -87,19 +87,19 @@ def test_empty_change_set_fails_closed_to_product_and_ui_ci() -> None:
     )
 
 
-def test_ui_paths_continue_to_select_visual_regression() -> None:
-    assert classify_changed_paths(("XBrainLab/ui/main_window.py",)) == ChangeScope(
-        product=True,
-        ui_visual=True,
-        agent_guidance=False,
-    )
-
-
-def test_ui_visual_capture_helpers_select_visual_regression() -> None:
+def test_visual_inputs_individually_select_visual_regression() -> None:
     for path in (
-        "scripts/dev/chatpanel_guided_boundary/artifact_integrity.py",
-        "scripts/dev/human_like_walkthrough/readiness.py",
-        "scripts/dev/ui_navigation.py",
+        "XBrainLab/ui/main_window.py",
+        "XBrainLab/resources/icons/settings.svg",
+        "XBrainLab/config.py",
+        "scripts/dev/evidence_io.py",
+        "scripts/validation/capture_artifacts.py",
+        "scripts/validation/capture_manifest.py",
+        "scripts/validation/capture_config.py",
+        "scripts/validation/training_evidence_fixture.py",
+        "scripts/validation/run_native_platform_product_smoke.py",
+        "scripts/validation/human_like_walkthrough/readiness.py",
+        "scripts/validation/ui_navigation.py",
     ):
         assert classify_changed_paths((path,)) == ChangeScope(
             product=True,

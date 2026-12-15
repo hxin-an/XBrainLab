@@ -20,29 +20,22 @@ import pytest
 import torch
 from sklearn.metrics import cohen_kappa_score, roc_auc_score
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from scripts.validation.capture_artifacts import publication_io_path
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import RecordKey, TrainRecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 SOURCE_EVENT_CODES = {
     "left-hand imagery": 11,
@@ -133,6 +126,23 @@ def _build_controlled_oracle_split(epochs: Epochs) -> Dataset:
     return dataset
 
 
+def _oracle_training_option(output_dir: Path) -> TrainingOption:
+    return TrainingOption(
+        output_dir=str(output_dir),
+        optim=torch.optim.Adam,
+        optim_params={},
+        use_cpu=True,
+        gpu_idx=None,
+        epoch=1,
+        bs=4,
+        lr=0.001,
+        checkpoint_epoch=0,
+        evaluation_option=TrainingEvaluation.LAST_EPOCH,
+        repeat_num=1,
+        seed=1729,
+    )
+
+
 @pytest.mark.platform_contract
 def test_individual_subject_folds_finish_and_reload_from_nested_output(
     tmp_path: Path,
@@ -154,24 +164,11 @@ def test_individual_subject_folds_finish_and_reload_from_nested_output(
         [DataSplitter(SplitByType.TRIAL, "5", SplitUnit.KFOLD, True)],
         seed=173,
     )
-    datasets = DatasetGenerator(epochs, config).prepare_result()
+    datasets = DatasetGenerator(epochs, config).generate()
     assert len(datasets) == 15
     monkeypatch.chdir(tmp_path)
     output = tmp_path / ("o" * (145 - len(str(tmp_path)) - 1))
-    option = TrainingOption(
-        output_dir=str(output.relative_to(tmp_path)),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=4,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-        seed=1729,
-    )
+    option = _oracle_training_option(output.relative_to(tmp_path))
     holders = [
         TrainingPlanHolder(
             ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1}), dataset, option, {}
@@ -193,14 +190,17 @@ def test_individual_subject_folds_finish_and_reload_from_nested_output(
         loaded = load_model_state_dict(checkpoint)
         assert loaded
         for name, value in record.model.state_dict().items():
-            assert torch.equal(loaded[name], value.cpu())
-        assert (directory / "record").is_file()
-        payload = json.loads((directory / "record").read_text(encoding="utf-8"))[
-            "payload"
-        ]
+            assert loaded[name].equal(value.cpu())
+        published = publication_io_path(directory.absolute())
+        manifest = published / "record"
+        assert manifest.is_file()
+        payload = json.loads(manifest.read_text(encoding="utf-8"))["payload"]
         assert payload["split_seed"] == 173
         assert payload["seed"] == 1729
-        assert not list(directory.glob("*.tmp"))
+        # Unlike glob, iterdir propagates scan errors on long Windows paths.
+        entries = {path.name for path in published.iterdir()}
+        assert {manifest.name, checkpoint.name} <= entries
+        assert not {name for name in entries if name.casefold().endswith(".tmp")}
 
 
 def _assert_finite_history(
@@ -222,9 +222,9 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     dataset = _build_controlled_oracle_split(epochs)
 
     split_indices = {
-        "train": set(dataset.get_training_indices().tolist()),
-        "validation": set(dataset.get_val_indices().tolist()),
-        "test": set(dataset.get_test_indices().tolist()),
+        "train": set(np.flatnonzero(dataset.train_mask).tolist()),
+        "validation": set(np.flatnonzero(dataset.val_mask).tolist()),
+        "test": set(np.flatnonzero(dataset.test_mask).tolist()),
     }
     assert split_indices == {
         "train": set(range(8)),
@@ -234,23 +234,9 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     for left, right in combinations(split_indices.values(), 2):
         assert left.isdisjoint(right)
     assert set().union(*split_indices.values()) == set(range(len(EXPECTED_CLASSES)))
-    assert not dataset.get_remaining_mask().any()
 
     output_root = tmp_path / "training-output"
-    option = TrainingOption(
-        output_dir=str(output_root),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=4,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-        seed=1729,
-    )
+    option = _oracle_training_option(output_root)
     plan = TrainingPlanHolder(
         ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1}),
         dataset,
@@ -292,21 +278,22 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     targets = np.asarray(evaluation.label)
     logits = np.asarray(evaluation.output)
     predictions = logits.argmax(axis=1)
-    test_indices = dataset.get_test_indices()
+    test_indices = np.flatnonzero(dataset.test_mask)
 
     assert targets.shape == predictions.shape == (len(test_indices),)
     assert logits.shape == (len(test_indices), len(EVENT_TO_CLASS))
     np.testing.assert_array_equal(targets, EXPECTED_CLASSES[test_indices])
     assert np.isfinite(logits).all()
 
-    probabilities = torch.softmax(torch.from_numpy(logits), dim=1).numpy()
+    scores = torch.from_numpy(logits)
+    probabilities = scores.softmax(dim=1).numpy()
     assert probabilities.shape == logits.shape
     assert np.isfinite(probabilities).all()
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, rtol=1e-6, atol=1e-6)
 
     accuracy = float(evaluation.get_acc())
-    auc = Evaluator.compute_auc(targets, torch.from_numpy(logits))
-    kappa = float(cohen_kappa_score(targets, logits.argmax(axis=1)))
+    auc = Evaluator.compute_auc(targets, scores)
+    kappa = float(cohen_kappa_score(targets, predictions))
     assert auc is not None
     assert auc == pytest.approx(roc_auc_score(targets, probabilities[:, 1]))
     assert np.isfinite(np.asarray([accuracy, auc, kappa], dtype=float)).all()

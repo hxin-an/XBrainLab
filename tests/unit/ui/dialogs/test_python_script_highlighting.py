@@ -1,15 +1,16 @@
 """Read-only Python colors preserve the displayed token boundaries and text."""
 
 import pytest
-from PyQt6.QtWidgets import QTextEdit
+from PyQt6.QtWidgets import QPlainTextEdit, QTextEdit
 
 from XBrainLab.ui.dialogs.python_script_highlighting import highlight_python_source
 
 
-def test_colored_spans_match_python_text_and_do_not_reformat_it(qtbot):
-    preview = QTextEdit()
+@pytest.mark.parametrize("editor", [QTextEdit, QPlainTextEdit])
+def test_colored_spans_match_python_text_and_do_not_reformat_it(qtbot, editor):
+    preview = editor()
     qtbot.addWidget(preview)
-    source = '"""🧠\nif 11"""; return 42  # note\n'
+    source = '"""🧠\nif 🐍11🧠"""; return 42  # note\n'
     preview.setPlainText(source)
     highlight_python_source(preview)
     colors = {
@@ -19,7 +20,7 @@ def test_colored_spans_match_python_text_and_do_not_reformat_it(qtbot):
         for selection in preview.extraSelections()
     }
 
-    assert set(colors) == {'"""🧠\nif 11"""', "return", "42", "# note"}
+    assert set(colors) == {'"""🧠\nif 🐍11🧠"""', "return", "42", "# note"}
     assert len(set(colors.values())) == 4
     preview.selectAll()
     assert preview.textCursor().selection().toPlainText() == source

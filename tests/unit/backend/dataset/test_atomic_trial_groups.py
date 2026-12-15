@@ -2,74 +2,32 @@ from __future__ import annotations
 
 import time
 
-import mne
 import numpy as np
 import pytest
 
-import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitSpecification,
-)
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from tests.unit.backend.recording_fixtures import recording_epochs
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.audit import audit_dataset_splits
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
-    audit_dataset_splits,
 )
-from XBrainLab.backend.load_data import Raw
-
-
-def _recording_epochs(
-    filepath: str,
-    event_samples: list[int],
-    *,
-    labels: list[int] | None = None,
-) -> Raw:
-    sfreq = 100.0
-    labels = labels or [index % 2 + 1 for index in range(len(event_samples))]
-    info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    raw = mne.io.RawArray(
-        np.zeros((1, max(event_samples) + 300)),
-        info,
-        verbose=False,
-    )
-    events = np.column_stack(
-        (
-            np.asarray(event_samples),
-            np.zeros(len(event_samples), dtype=int),
-            np.asarray(labels),
-        ),
-    )
-    event_id = {f"class-{label}": label for label in sorted(set(labels))}
-    mne_epochs = mne.Epochs(
-        raw,
-        events,
-        event_id=event_id,
-        tmin=0.0,
-        tmax=0.99,
-        baseline=None,
-        preload=True,
-        verbose=False,
-    )
-    wrapped = Raw(filepath, mne_epochs)
-    epochs_module.mark_xbrainlab_raw_event_source_epochs(wrapped)
-    return wrapped
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 
 def _atomic_epochs() -> Epochs:
     return Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/source-a.fif",
                 [100, 150, 220, 320, 500, 700, 900, 1100, 1300],
             ),
-            _recording_epochs("recordings/source-b.fif", [100, 500]),
+            recording_epochs("recordings/source-b.fif", [100, 500]),
         ],
     )
 
@@ -86,6 +44,24 @@ def _assert_groups_are_atomic(
         assert np.all(selected_mask[group_mask])
 
 
+def _kfold(training_type, split_by, folds, *, validation=None):
+    return DataSplittingConfig(
+        training_type,
+        True,
+        [] if validation is None else [validation],
+        [DataSplitter(split_by, str(folds), SplitUnit.KFOLD)],
+    )
+
+
+def _trial_ratios(*, validation, test):
+    return DataSplittingConfig(
+        TrainingType.FULL,
+        False,
+        [DataSplitter(ValSplitByType.TRIAL, validation, SplitUnit.RATIO)],
+        [DataSplitter(SplitByType.TRIAL, test, SplitUnit.RATIO)],
+    )
+
+
 def test_atomic_groups_include_transitive_overlap_but_not_adjacency_or_other_source():
     epoch_data = _atomic_epochs()
 
@@ -98,12 +74,7 @@ def test_atomic_groups_include_transitive_overlap_but_not_adjacency_or_other_sou
 
 def test_trial_kfold_rejects_one_fold_before_any_split_is_materialized():
     epoch_data = _atomic_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 1)
 
     with pytest.raises(ValueError, match="Preview failed"):
         DatasetGenerator(epoch_data, config).generate()
@@ -140,46 +111,52 @@ def _multi_subject_kfold_epochs(subject_count: int = 2) -> Epochs:
 
 @pytest.mark.parametrize("training_type", [TrainingType.FULL, TrainingType.IND])
 @pytest.mark.parametrize("fold_count", [2, 3, 5, 7])
-def test_trial_kfold_generates_exact_disjoint_union_for_every_scope(
-    training_type: TrainingType,
-    fold_count: int,
-) -> None:
+@pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])
+def test_kfold_covers_every_scope_exactly_once(training_type, fold_count, split_type):
     epoch_data = _multi_subject_kfold_epochs()
-    config = DataSplittingConfig(
-        training_type,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, str(fold_count), SplitUnit.KFOLD)],
-    )
-
+    if split_type is SplitByType.SESSION:
+        _assign_seven_sessions(epoch_data, 2)
+    config = _kfold(training_type, split_type, fold_count)
     datasets = DatasetGenerator(epoch_data, config).generate()
-
-    expected_scopes = 1 if training_type is TrainingType.FULL else 2
-    assert len(datasets) == expected_scopes * fold_count
-    for subject in range(expected_scopes):
-        scope_datasets = (
-            datasets
-            if training_type is TrainingType.FULL
-            else datasets[subject * fold_count : (subject + 1) * fold_count]
+    scopes = 1 if training_type is TrainingType.FULL else 2
+    assert len(datasets) == scopes * fold_count
+    for i in range(scopes):
+        folds = datasets[i * fold_count : (i + 1) * fold_count]
+        scope = (
+            epoch_data.subject == i
+            if scopes == 2
+            else np.ones(epoch_data.get_data_length(), dtype=bool)
         )
-        tests = [dataset.test_mask for dataset in scope_datasets]
-        assert all(mask.any() for mask in tests)
-        assert not np.any(np.sum(np.asarray(tests, dtype=int), axis=0) > 1)
-        expected = np.ones(epoch_data.get_data_length(), dtype=bool)
-        if training_type is TrainingType.IND:
-            expected = epoch_data.subject == subject
-        assert np.array_equal(np.any(tests, axis=0), expected)
+        _assert_partition(folds, scope)
+        if split_type is SplitByType.SESSION:
+            for subject in set(epoch_data.subject[scope]):
+                sessions = [
+                    set(
+                        epoch_data.session[
+                            d.test_mask & (epoch_data.subject == subject)
+                        ]
+                    )
+                    for d in folds
+                ]
+                assert all(sessions)
+                assert sorted(s for fold in sessions for s in fold) == list(range(7))
+
+
+def _assert_partition(folds, scope):
+    masks = np.stack([d.test_mask for d in folds])
+    assert masks.any(axis=1).all()
+    np.testing.assert_array_equal(masks.sum(axis=0), scope)
+
+
+def _assign_seven_sessions(epoch_data, count):
+    epoch_data.session = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), count)
+    epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
 
 
 def test_trial_kfold_blocks_when_one_individual_scope_has_too_few_groups():
     epoch_data = _multi_subject_kfold_epochs()
     epoch_data.trial_group[epoch_data.subject == 1] = 99
-    config = DataSplittingConfig(
-        TrainingType.IND,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.IND, SplitByType.TRIAL, 2)
 
     with pytest.raises(ValueError, match="requires at least 2 atomic groups"):
         DatasetGenerator(epoch_data, config).generate()
@@ -190,7 +167,6 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
 ) -> None:
     """A real generator must cooperate with cancellation at a bounded scope edge."""
     epoch_data = _multi_subject_kfold_epochs()
-    initial_sequence = Dataset.SEQ
     generator = DatasetGenerator(
         epoch_data,
         DataSplittingConfig(
@@ -200,37 +176,30 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
             [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.NUMBER)],
         ),
     )
-    original_handle = generator.handle
+    original_validate = generator._validate_partition
     completed_scopes = 0
 
     def interrupt_after_first_scope(*args, **kwargs) -> None:
         nonlocal completed_scopes
-        original_handle(*args, **kwargs)
+        original_validate(*args, **kwargs)
         completed_scopes += 1
         generator.set_interrupt()
 
-    monkeypatch.setattr(generator, "handle", interrupt_after_first_scope)
+    monkeypatch.setattr(generator, "_validate_partition", interrupt_after_first_scope)
 
     with pytest.raises(KeyboardInterrupt):
         generator.generate()
 
     assert completed_scopes == 1
     assert generator.datasets == []
-    assert initial_sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])
 def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
     epoch_data = _multi_subject_kfold_epochs(subject_count=5)
     if split_type is SplitByType.SESSION:
-        epoch_data.session = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), 5)
-        epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
-    config = DataSplittingConfig(
-        TrainingType.IND,
-        True,
-        [],
-        [DataSplitter(split_type, "3", SplitUnit.KFOLD)],
-    )
+        _assign_seven_sessions(epoch_data, 5)
+    config = _kfold(TrainingType.IND, split_type, 3)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -242,16 +211,7 @@ def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
     )
     for subject in range(5):
         subject_datasets = datasets[subject * 3 : (subject + 1) * 3]
-        test_masks = np.asarray(
-            [dataset.test_mask for dataset in subject_datasets], dtype=int
-        )
-        subject_scope = epoch_data.subject == subject
-        assert all(
-            np.all(epoch_data.subject[dataset.test_mask] == subject)
-            for dataset in subject_datasets
-        )
-        assert not np.any(test_masks.sum(axis=0) > 1)
-        assert np.array_equal(test_masks.any(axis=0), subject_scope)
+        _assert_partition(subject_datasets, epoch_data.subject == subject)
         assert sorted(
             len(set(target_values[dataset.test_mask])) for dataset in subject_datasets
         ) == [2, 2, 3]
@@ -259,46 +219,6 @@ def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
             set(epoch_data.label[dataset.train_mask].tolist()) == {0, 1}
             for dataset in subject_datasets
         )
-
-
-@pytest.mark.parametrize("training_type", [TrainingType.FULL, TrainingType.IND])
-@pytest.mark.parametrize("fold_count", [2, 3, 5, 7])
-def test_session_kfold_generates_exact_folds_for_full_and_individual_scopes(
-    training_type: TrainingType,
-    fold_count: int,
-) -> None:
-    epoch_data = _multi_subject_kfold_epochs()
-    session_values = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), 2)
-    epoch_data.session = session_values
-    epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
-    config = DataSplittingConfig(
-        training_type,
-        True,
-        [],
-        [DataSplitter(SplitByType.SESSION, str(fold_count), SplitUnit.KFOLD)],
-    )
-
-    datasets = DatasetGenerator(epoch_data, config).generate()
-
-    scope_count = 1 if training_type is TrainingType.FULL else 2
-    assert len(datasets) == scope_count * fold_count
-    for subject in range(2):
-        subject_datasets = (
-            datasets
-            if training_type is TrainingType.FULL
-            else datasets[subject * fold_count : (subject + 1) * fold_count]
-        )
-        selected_sessions = [
-            set(epoch_data.session[dataset.test_mask & (epoch_data.subject == subject)])
-            for dataset in subject_datasets
-        ]
-        assert all(selected_sessions)
-        assert not any(
-            left & right
-            for index, left in enumerate(selected_sessions)
-            for right in selected_sessions[index + 1 :]
-        )
-        assert set().union(*selected_sessions) == set(range(7))
 
 
 def test_individual_subject_kfold_is_rejected_by_the_public_config_contract() -> None:
@@ -332,30 +252,17 @@ def test_subject_kfold_generates_exact_folds_for_full_scope(fold_count: int) -> 
     epoch_data.subject_map = {index: f"S{index:02d}" for index in range(7)}
     epoch_data.session_map = {0: "ses-0"}
     epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.SUBJECT, str(fold_count), SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.SUBJECT, fold_count)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
     assert len(datasets) == fold_count
-    tests = [dataset.test_mask for dataset in datasets]
-    assert all(mask.any() for mask in tests)
-    assert not np.any(np.sum(np.asarray(tests, dtype=int), axis=0) > 1)
-    assert np.array_equal(np.any(tests, axis=0), np.ones(7, dtype=bool))
+    _assert_partition(datasets, np.ones(7, dtype=bool))
 
 
 def test_generator_joint_high_trial_ratios_reject_oversized_targets():
     epoch_data = _multi_subject_kfold_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.8", test="0.8")
 
     with pytest.raises(ValueError):
         DatasetGenerator(epoch_data, config).generate()
@@ -364,12 +271,7 @@ def test_generator_joint_high_trial_ratios_reject_oversized_targets():
 def test_joint_ratio_allocation_rejects_oversized_targets_even_with_multilabel_train():
     epoch_data = _four_atomic_group_epochs([0, 1, 0, 1, 0, 1])
     epoch_data.trial_group = np.repeat(np.arange(3), 2)
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.8", test="0.8")
 
     with pytest.raises(ValueError):
         DatasetGenerator(epoch_data, config).generate()
@@ -378,32 +280,22 @@ def test_joint_ratio_allocation_rejects_oversized_targets_even_with_multilabel_t
 def test_generator_joint_high_ratios_reject_infeasible_fixed_targets():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/five-groups-high-ratio.fif",
                 [100, 150, 300, 350, 500, 550, 700, 750, 900, 950],
                 labels=[1, 2] * 5,
             )
         ]
     )
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.8", test="0.8")
     with pytest.raises(ValueError):
         DatasetGenerator(epoch_data, config).generate()
 
 
 def test_generator_split_masks_and_materialization_digest_are_deterministic():
     epoch_data = _multi_subject_kfold_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-    )
-    from XBrainLab.backend.dataset.split_audit import materialization_digest
+    config = _trial_ratios(validation="0.2", test="0.2")
+    from XBrainLab.backend.splitting.audit import materialization_digest
 
     first = DatasetGenerator(epoch_data, config).generate()
     second = DatasetGenerator(epoch_data, config).generate()
@@ -414,8 +306,9 @@ def test_generator_split_masks_and_materialization_digest_are_deterministic():
         assert np.array_equal(left.test_mask, right.test_mask)
 
 
-def _many_balanced_atomic_trial_epochs(group_count: int = 1719) -> Epochs:
+def _many_balanced_atomic_trial_epochs() -> Epochs:
     """Build the Zhou2020-scale trial scope without loading EEG payloads."""
+    group_count = 1719
     epoch_data = Epochs([])
     epoch_data.data = np.zeros((group_count, 1, 8), dtype=np.float32)
     epoch_data.subject = np.zeros(group_count, dtype=int)
@@ -452,12 +345,7 @@ def test_large_non_cv_trial_ratio_preview_is_fast_and_uses_original_scope_target
 ) -> None:
     """Changing ratio must promptly recompute the original 1,719-group scope."""
     epoch_data = _many_balanced_atomic_trial_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, validation_ratio, SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, test_ratio, SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation=validation_ratio, test=test_ratio)
 
     started = time.monotonic()
     dataset = DatasetGenerator(epoch_data, config).generate()[0]
@@ -582,12 +470,7 @@ def test_mixed_non_cv_trial_test_and_session_validation_is_rejected(
 
 def test_class_aware_kfold_rebalances_a_layout_that_round_robin_would_break():
     epoch_data = _four_atomic_group_epochs([1, 0, 1, 0])
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -600,12 +483,7 @@ def test_class_aware_kfold_rebalances_a_layout_that_round_robin_would_break():
 def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
     epoch_data = _four_atomic_group_epochs([0, 1, 0, 1])
     epoch_data.trial_group = np.asarray([0, 1, 2, 2])
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -617,12 +495,7 @@ def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
 
 def test_class_aware_kfold_blocks_when_no_atomic_assignment_can_keep_train_classes():
     epoch_data = _four_atomic_group_epochs([0, 0, 0, 1])
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     with pytest.raises(ValueError, match="Training split is missing"):
         DatasetGenerator(epoch_data, config).generate()
@@ -631,11 +504,11 @@ def test_class_aware_kfold_blocks_when_no_atomic_assignment_can_keep_train_class
 def test_cv_ratio_validation_rejects_infeasible_original_scope_target():
     epoch_data = _four_atomic_group_epochs([0, 1] * 4)
     epoch_data.trial_group = np.repeat(np.arange(4), 2)
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        2,
+        validation=DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO),
     )
 
     with pytest.raises(ValueError):
@@ -651,11 +524,11 @@ def test_cv_kfold_swaps_fixed_capacity_test_groups_for_validation_feasibility():
         trial_groups=[0, 1, 1, 2, 3, 3],
         sessions=[0, 0, 0, 0, 0, 0],
     )
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.TRIAL, "0.25", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        2,
+        validation=DataSplitter(ValSplitByType.TRIAL, "0.25", SplitUnit.RATIO),
     )
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -684,12 +557,7 @@ def test_large_kfold_materializes_exact_disjoint_coverage_with_train_classes():
     epoch_data.subject_map = {0: "S01"}
     epoch_data.session_map = {0: "ses-0"}
     epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "100", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 100)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -726,19 +594,14 @@ def test_generator_blocks_when_any_required_test_split_removes_a_train_only_clas
 def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/five-atomic-groups.fif",
                 [100, 300, 500, 700, 900],
                 labels=[1, 2, 1, 2, 1],
             )
         ]
     )
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.4", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.2", test="0.4")
 
     dataset = DatasetGenerator(epoch_data, config).generate()[0]
 
@@ -754,7 +617,7 @@ def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
 def test_non_cv_ratio_without_validation_rejects_target_that_removes_train_classes():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/four-atomic-groups.fif",
                 [100, 300, 500, 700],
                 labels=[1, 2, 1, 2],
@@ -784,15 +647,11 @@ def test_cv_validation_number_selects_exactly_one_unit_group_per_fold(
     epoch_data.session_map = {
         session: f"ses-{session}" for session in np.unique(epoch_data.session)
     }
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(validation_type, "1", SplitUnit.NUMBER)],
-        [
-            DataSplitter(
-                SplitByType(validation_type.value), str(fold_count), SplitUnit.KFOLD
-            )
-        ],
+        SplitByType(validation_type.value),
+        fold_count,
+        validation=DataSplitter(validation_type, "1", SplitUnit.NUMBER),
     )
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -847,11 +706,11 @@ def test_cv_trial_kfold_with_number_subject_validation_is_rejected(
     fold_count: int,
 ) -> None:
     epoch_data = _cv_subject_validation_epochs(session_count=3)
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER)],
-        [DataSplitter(SplitByType.TRIAL, str(fold_count), SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        fold_count,
+        validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
     )
 
     with pytest.raises(ValueError):
@@ -863,11 +722,11 @@ def test_cv_session_kfold_with_number_subject_validation_is_rejected(
     fold_count: int,
 ) -> None:
     epoch_data = _cv_subject_validation_epochs(session_count=3)
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER)],
-        [DataSplitter(SplitByType.SESSION, str(fold_count), SplitUnit.KFOLD)],
+        SplitByType.SESSION,
+        fold_count,
+        validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
     )
 
     with pytest.raises(ValueError):
@@ -878,11 +737,11 @@ def test_dataset_generator_keeps_atomic_groups_across_kfold_test_val_and_train()
     epoch_data = _atomic_epochs()
     epoch_data.subject[:] = 0
     epoch_data.subject_map = {0: "S01"}
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "3", SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        3,
+        validation=DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO),
     )
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -899,7 +758,7 @@ def test_dataset_generator_keeps_atomic_groups_across_kfold_test_val_and_train()
 def test_class_coverage_audit_does_not_break_atomic_group_to_repair_train_split():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/class-boundary.fif",
                 [100, 150, 400, 600],
                 labels=[2, 2, 1, 1],

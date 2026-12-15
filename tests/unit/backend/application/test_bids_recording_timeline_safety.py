@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import mne
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -16,18 +18,18 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_bids import (
+from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.load_data.bids import (
     review_strict_bids_event_runs,
 )
-from XBrainLab.backend.application.data_interpretation_bids_resources import (
+from XBrainLab.backend.load_data.bids_resources import (
     bids_eeg_json_resources_by_recording,
 )
-from XBrainLab.backend.application.data_interpretation_content_identity import (
+from XBrainLab.backend.load_data.content_identity import (
     assert_review_content_unchanged,
     build_review_content_identity,
 )
-from XBrainLab.backend.application.data_interpretation_event_values import RESOLVED
-from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.load_data.event_values import RESOLVED
 
 
 def _write_bids_run(
@@ -206,35 +208,33 @@ def _timestamp_choices(events_path: Path) -> dict[str, object]:
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": {
-                    "left": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "left",
-                    }
-                },
+                "value_decisions": class_value_decisions({"left": "left"}),
             }
         }
     }
 
 
+def _preview_run(
+    service: ApplicationService, root: Path, eeg_path: Path, events_path: Path
+):
+    assert service.execute(
+        ScanSourceCommand(source_path=str(root), source_hint="bids")
+    ).ok
+    return service.execute(
+        PreviewInterpretationCommand(
+            choices={
+                "selected_eeg_files": [str(eeg_path)],
+                **_timestamp_choices(events_path),
+            }
+        )
+    )
+
+
 def test_candidate_blocks_epoched_bids_before_mutating_data(tmp_path: Path) -> None:
     root = tmp_path / "bids"
     eeg_path, events_path, _sidecar = _write_bids_run(root, recording_type="epoched")
-    service = ApplicationService()
-    try:
-        assert service.execute(
-            ScanSourceCommand(source_path=str(root), source_hint="bids")
-        ).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(eeg_path)],
-                    **_timestamp_choices(events_path),
-                }
-            )
-        )
+    with closing(ApplicationService()) as service:
+        preview = _preview_run(service, root, eeg_path, events_path)
         validation = service.execute(ValidateInterpretationCommand())
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
 
@@ -249,8 +249,6 @@ def test_candidate_blocks_epoched_bids_before_mutating_data(tmp_path: Path) -> N
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert applied.failed is True
         assert applied.state.raw.count == 0
-    finally:
-        service.close()
 
 
 def test_candidate_rejects_timeline_sidecar_change_after_preview(
@@ -262,19 +260,8 @@ def test_candidate_rejects_timeline_sidecar_change_after_preview(
         json.dumps({"RecordingType": "epoched", "EpochLength": 1.0}),
         encoding="utf-8",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(
-            ScanSourceCommand(source_path=str(root), source_hint="bids")
-        ).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(eeg_path)],
-                    **_timestamp_choices(events_path),
-                }
-            )
-        )
+    with closing(ApplicationService()) as service:
+        preview = _preview_run(service, root, eeg_path, events_path)
         reviewed_size = sidecar.stat().st_size
         sidecar.write_text(
             json.dumps({"RecordingType": "continuous", "EpochLength": 2.0}),
@@ -297,8 +284,6 @@ def test_candidate_rejects_timeline_sidecar_change_after_preview(
             for item in decision["blocked_reasons"]
         )
         assert validation.state.raw.count == 0
-    finally:
-        service.close()
 
 
 def test_candidate_rejects_new_timeline_sidecar_after_preview(tmp_path: Path) -> None:
@@ -308,19 +293,8 @@ def test_candidate_rejects_new_timeline_sidecar_after_preview(tmp_path: Path) ->
         recording_type="continuous",
         write_sidecar=False,
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(
-            ScanSourceCommand(source_path=str(root), source_hint="bids")
-        ).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(eeg_path)],
-                    **_timestamp_choices(events_path),
-                }
-            )
-        )
+    with closing(ApplicationService()) as service:
+        preview = _preview_run(service, root, eeg_path, events_path)
         sidecar.write_text(
             json.dumps({"RecordingType": "epoched", "EpochLength": 1.0}),
             encoding="utf-8",
@@ -331,8 +305,6 @@ def test_candidate_rejects_new_timeline_sidecar_after_preview(tmp_path: Path) ->
         assert preview.ok is True
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert validation.state.raw.count == 0
-    finally:
-        service.close()
 
 
 def test_apply_rejects_new_timeline_sidecar_after_validation(tmp_path: Path) -> None:
@@ -342,19 +314,8 @@ def test_apply_rejects_new_timeline_sidecar_after_validation(tmp_path: Path) -> 
         recording_type="continuous",
         write_sidecar=False,
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(
-            ScanSourceCommand(source_path=str(root), source_hint="bids")
-        ).ok
-        assert service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(eeg_path)],
-                    **_timestamp_choices(events_path),
-                }
-            )
-        ).ok
+    with closing(ApplicationService()) as service:
+        assert _preview_run(service, root, eeg_path, events_path).ok
         assert (
             service.execute(ValidateInterpretationCommand()).diagnostics[
                 "validation_decision"
@@ -373,5 +334,3 @@ def test_apply_rejects_new_timeline_sidecar_after_validation(tmp_path: Path) -> 
             applied.diagnostics["code"] == "bids_dataset_structure_changed_after_review"
         )
         assert applied.state.raw.count == 0
-    finally:
-        service.close()

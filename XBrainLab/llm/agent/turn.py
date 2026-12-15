@@ -338,7 +338,3 @@ class AssistantTurnTerminal:
     @property
     def turn_id(self) -> int:
         return self.correlation.turn_id
-
-    @property
-    def generation(self) -> int:
-        return self.correlation.generation

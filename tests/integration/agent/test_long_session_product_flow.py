@@ -6,19 +6,27 @@ import json
 import os
 import sys
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil
+from operator import attrgetter
 from time import monotonic
-from typing import Any, cast
-from unittest.mock import patch
+from typing import Any
 
 import mne
 import numpy as np
 import pytest
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QMainWindow
+from PyQt6.QtCore import Qt, QTimer, pyqtSlot
+from PyQt6.QtTest import QSignalSpy
+from PyQt6.QtWidgets import QMainWindow, QPushButton
 
+from tests.integration.agent.runtime_workflow_support import (
+    acknowledge_generation,
+    emit_runtime_ready,
+    local_test_launch_spec,
+)
+from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     PreprocessCommand,
@@ -29,44 +37,34 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
     get_application_service,
 )
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatMessagePresentationKind,
-    ChatMessageRecord,
-    ChatMessageRole,
-)
 from XBrainLab.backend.study import Study
 from XBrainLab.chat_contract import (
     CHAT_HISTORY_LIVE_WINDOW_ROWS,
     MAX_CHAT_HISTORY_ROWS,
     MAX_CHAT_MODEL_REQUEST_UTF8_BYTES,
 )
-from XBrainLab.llm.agent.confirmation import AgentConfirmationResolution
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
-    AssistantGenerationDispatchPhase,
     AssistantGenerationRequest,
-    AssistantTurnCorrelation,
-    AssistantTurnRequest,
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.generation import GenerationProfile
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatMessagePresentationKind,
+    ChatMessageRecord,
+    ChatMessageRole,
+)
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,
-    RuntimeActivationResult,
-    RuntimeActivationStatus,
-    RuntimeCommandAdmissionResult,
-    RuntimeCommandAdmissionStatus,
+    AssistantRuntimeLifecycleState,
 )
 from XBrainLab.ui.components.assistant_status_projection import (
     build_assistant_status_projection,
@@ -122,62 +120,16 @@ def _long_session_timing_policy(
     )
 
 
-class _DeterministicRagRetriever:
-    """Cheap retrieval double at the external embedding/index boundary."""
-
+class _CountingRag(EmptyRagLifecycle):
     def __init__(self) -> None:
-        self.started = False
-        self.closed = False
-        self.requests: list[tuple[str, frozenset[str] | None]] = []
+        super().__init__()
+        self.requests = []
 
-    def initialize(self) -> None:
-        self.started = True
-
-    def get_similar_examples(
-        self,
-        text: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        self.requests.append((text, allowed_tool_names))
-        return ""
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _ImmediateRagLifecycle:
-    """Run deterministic retrieval without bypassing controller RAG admission."""
-
-    def __init__(self, retriever: _DeterministicRagRetriever) -> None:
-        self.retriever = retriever
-
-    def start(self) -> bool:
-        self.retriever.initialize()
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback: Any,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        callback(
-            turn_id,
-            query,
-            self.retriever.get_similar_examples(
-                query,
-                allowed_tool_names=allowed_tool_names,
-            ),
-            "",
+    def retrieve(self, turn_id, query_text, callback, *, allowed_tool_names=None):
+        self.requests.append((query_text, allowed_tool_names))
+        return super().retrieve(
+            turn_id, query_text, callback, allowed_tool_names=allowed_tool_names
         )
-        return True
-
-    def close(self) -> bool:
-        self.retriever.close()
-        return True
 
 
 class _DeterministicModelWorker(AgentWorker):
@@ -189,6 +141,11 @@ class _DeterministicModelWorker(AgentWorker):
         super().__init__()
         self.requests: list[AssistantGenerationRequest] = []
 
+    @pyqtSlot(object)
+    def initialize_agent(self, launch_spec):
+        emit_runtime_ready(self, launch_spec)
+
+    @pyqtSlot(object)
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         self.requests.append(request)
         generation_id = request.generation_id
@@ -201,176 +158,104 @@ class _DeterministicModelWorker(AgentWorker):
             },
             separators=(",", ":"),
         )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
+        acknowledge_generation(self, generation_id)
         self.generation_chunk_received.emit(
             generation_id,
             response_text,
         )
         self.generation_finished.emit(generation_id, [])
 
-    def shutdown(self, wait_ms: int = 0) -> bool:
-        del wait_ms
-        self.shutdown_finished.emit(True)
-        return True
 
-
-class _ControllerRuntime(QObject):
-    """Lifecycle-shaped host around the real product agent controller."""
-
-    controller_created = pyqtSignal(object)
-    runtime_snapshot_changed = pyqtSignal(object)
-    turn_finished = pyqtSignal(object)
-    deactivation_finished = pyqtSignal(bool, str)
-    restart_started = pyqtSignal()
-    restart_progress = pyqtSignal(str)
-    restart_finished = pyqtSignal(bool, str)
-    _turn_requested = pyqtSignal(object)
-    _confirmation_requested = pyqtSignal(object)
-    _navigation_resolved = pyqtSignal(object, bool)
-
-    def __init__(
-        self,
-        controller: LLMController,
-        rag_lifecycle: _ImmediateRagLifecycle,
-    ) -> None:
+class _ChatWindow(QMainWindow):
+    def __init__(self):
         super().__init__()
-        self.controller = controller
-        self._rag_lifecycle = rag_lifecycle
-        self.initialized = True
-        self.restart_in_progress = False
-        self.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="deterministic-long-session-model",
-        )
-        self.admissions: list[RuntimeCommandAdmissionResult] = []
-        self.terminals: list[AssistantTurnTerminal] = []
-        self._started = False
-        self._next_turn_id = 1
-        self._turn_requested.connect(
-            controller.handle_user_turn, Qt.ConnectionType.QueuedConnection
-        )
-        self._confirmation_requested.connect(
-            controller.on_user_confirmation_resolved, Qt.ConnectionType.QueuedConnection
-        )
-        self._navigation_resolved.connect(
-            controller.on_panel_navigation_resolved, Qt.ConnectionType.QueuedConnection
-        )
-        controller.turn_finished.connect(self._forward_terminal)
+        self.ai_btn = QPushButton(self)
+        self.ai_btn.setCheckable(True)
 
-    def _forward_terminal(self, payload: object) -> None:
-        if isinstance(payload, AssistantTurnTerminal):
-            self.terminals.append(payload)
-        self.turn_finished.emit(payload)
 
-    def replay_runtime_snapshot(self) -> None:
-        self.runtime_snapshot_changed.emit(self.current)
+class _ConfirmationWindow(_ChatWindow):
+    def __init__(self):
+        super().__init__()
+        self.assistant_navigation_requests = []
 
-    def start(self) -> bool:
-        if not self._started:
-            self._started = True
-            self._rag_lifecycle.start()
-            self.controller_created.emit(self.controller)
-        self.runtime_snapshot_changed.emit(self.current)
+    def switch_page(self, panel_index, *, on_ready=None, on_failed=None):
+        self.assistant_navigation_requests.append(panel_index)
+        if on_ready is not None:
+            on_ready(None)
         return True
 
-    def submit(
-        self,
-        text: str,
-        *,
-        generation: int | None = None,
-    ) -> RuntimeCommandAdmissionResult:
-        correlation = AssistantTurnCorrelation(
-            generation=1 if generation is None else generation,
-            turn_id=self._next_turn_id,
+
+@contextmanager
+def _chat_session(
+    qtbot, study, window, worker_factory, rag, *, seed_rows=0, terminals=None
+):
+    """Start the real dispatcher after seeding history and await shutdown on failure."""
+    qtbot.addWidget(window)
+    created: list[LLMController] = []
+
+    def create_controller(session_study):
+        assert session_study is study
+        controller = LLMController(
+            study, worker_factory=worker_factory, rag_lifecycle=rag
         )
-        self._next_turn_id += 1
-        self._turn_requested.emit(
-            AssistantTurnRequest(
-                correlation=correlation,
-                text=text,
+        created.append(controller)
+        return controller
+
+    runtime = AssistantRuntimeLifecycle(study, controller_factory=create_controller)
+    manager = AgentManager(window, study, runtime_lifecycle=runtime)
+    try:
+        if terminals is not None:
+            runtime.turn_finished.connect(terminals.append)
+        for index in range(seed_rows):
+            manager.chat_controller.add_user_message(
+                f"Persisted seed row {index} claims an obsolete workflow state."
             )
+        manager.init_ui()
+        assert runtime.start(launch_spec=local_test_launch_spec())
+        qtbot.waitUntil(
+            lambda: runtime.current.phase is AssistantRuntimePhase.READY, timeout=2_000
         )
-        admission = RuntimeCommandAdmissionResult(
-            command_name="submit",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            turn_id=correlation.turn_id,
-            generation=correlation.generation,
-        )
-        self.admissions.append(admission)
-        return admission
-
-    def confirm(
-        self,
-        resolution: AgentConfirmationResolution,
-    ) -> RuntimeCommandAdmissionResult:
-        """Queue a typed UI-card decision through the Qt event loop."""
-        if not isinstance(resolution, AgentConfirmationResolution):
-            raise TypeError("Assistant confirmation resolution must be typed.")
-        self._confirmation_requested.emit(resolution)
-        return RuntimeCommandAdmissionResult(
-            command_name="confirm",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-        )
-
-    def resolve_panel_navigation(
-        self, request: object, *, success: bool
-    ) -> RuntimeCommandAdmissionResult:
-        self._navigation_resolved.emit(request, success)
-        return RuntimeCommandAdmissionResult(
-            command_name="resolve_panel_navigation",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-        )
-
-    def activate_persisted(self) -> RuntimeActivationResult:
-        return RuntimeActivationResult(RuntimeActivationStatus.ALREADY_READY)
-
-    def active_local_runtime_blocks_model_deletion(self) -> bool:
-        return False
-
-    def close(self) -> bool:
-        return self.controller.close()
+        [controller] = created
+        assert manager.agent_controller is controller
+        assert manager.chat_panel is not None
+        yield manager, controller
+    finally:
+        if not manager.close():
+            qtbot.waitUntil(
+                lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
+                timeout=5_000,
+            )
 
 
 def _send_ui_turn(
     manager: AgentManager,
-    runtime: _ControllerRuntime,
+    terminals: list[AssistantTurnTerminal],
     text: str,
     qtbot: Any,
-) -> tuple[float, int]:
+) -> float:
     panel = manager.chat_panel
     assert panel is not None
-    admission_count = len(runtime.admissions)
-    terminal_count = len(runtime.terminals)
+    terminal_count = len(terminals)
     panel.input_field.setText(text)
 
     started = monotonic()
     panel._on_send()
-    pruned_at_boundary = manager.chat_controller.pruned_row_count
+    admitted = manager._assistant_turn_state.lease
+    assert admitted is not None
+    records_at_boundary = manager.chat_controller.get_typed_history()
     qtbot.waitUntil(
-        lambda: len(runtime.terminals) == terminal_count + 1,
+        lambda: len(terminals) == terminal_count + 1,
         timeout=2_000,
     )
     latency = monotonic() - started
 
-    assert len(runtime.admissions) == admission_count + 1
-    assert runtime.admissions[-1].accepted
-    assert runtime.terminals[-1].correlation == runtime.admissions[-1].correlation
-    assert runtime.terminals[-1].outcome == "completed"
-    assert manager.chat_controller.pruned_row_count == pruned_at_boundary
-    return latency, pruned_at_boundary
+    assert terminals[-1].correlation == admitted
+    assert terminals[-1].outcome == "completed"
+    assert (
+        manager.chat_controller.get_typed_history()[: len(records_at_boundary)]
+        == records_at_boundary
+    )
+    return latency
 
 
 def _request_latest_user_text(request: AssistantGenerationRequest) -> str:
@@ -745,16 +630,15 @@ class _ResetPreprocessingProposalWorker(_DeterministicModelWorker):
     proposed_action = "reset_preprocessing"
 
 
-def _prepare_preprocessed_confirmation_state(
-    service: Any,
-    source_path: Any,
-) -> tuple[bytes, Any]:
+def _write_recording(source_path):
     raw = mne.io.RawArray(
         np.zeros((2, 512)),
         mne.create_info(["C3", "C4"], sfreq=256, ch_types="eeg"),
     )
     raw.save(source_path, overwrite=True, verbose=False)
-    source_bytes = source_path.read_bytes()
+
+
+def _import_recording(service, source_path):
     for command in (
         ScanSourceCommand(source_path=str(source_path), source_hint="file"),
         PreviewInterpretationCommand(
@@ -765,9 +649,19 @@ def _prepare_preprocessed_confirmation_state(
         ),
         ValidateInterpretationCommand(),
         ApplyInterpretationCommand(confirmed=True),
-        PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=128.0),
     ):
         assert service.execute(command).success is True
+
+
+def _prepare_preprocessed_confirmation_state(
+    service: Any,
+    source_path: Any,
+) -> tuple[bytes, Any]:
+    _write_recording(source_path)
+    source_bytes = source_path.read_bytes()
+    _import_recording(service, source_path)
+    resample = PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=128.0)
+    assert service.execute(resample).success is True
     assert len(service.study.loaded_data_list) == 1
     assert len(service.study.preprocessed_data_list) == 1
     assert service.study.loaded_data_list[0].get_mne().info["sfreq"] == 256.0
@@ -775,243 +669,168 @@ def _prepare_preprocessed_confirmation_state(
     return source_bytes, service.study.loaded_data_list[0]
 
 
-def _open_reset_preprocessing_confirmation(
-    qtbot: Any,
-    tmp_path: Any,
-) -> tuple[
-    Any,
-    Any,
-    _ControllerRuntime,
-    LLMController,
-    _ResetPreprocessingProposalWorker,
-    bytes,
-    Any,
-]:
+@pytest.fixture
+def reset_prompt(qtbot, tmp_path):
+    """Show the real confirmation card and keep the manager alive through replay."""
     study = Study()
     service = get_application_service(study)
     source_bytes, loaded_raw = _prepare_preprocessed_confirmation_state(
         service,
         tmp_path / "confirmation-source_raw.fif",
     )
-    retriever = _DeterministicRagRetriever()
-    rag_lifecycle = _ImmediateRagLifecycle(retriever)
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = type(
-        "AssistantButton",
-        (),
-        {
-            "blockSignals": lambda _self, _blocked: None,
-            "setChecked": lambda _self, _checked: None,
-        },
-    )()
-    main_window.assistant_navigation_requests = []
-
-    def switch_page(panel_index, *, on_ready=None, on_failed=None):
-        del on_failed
-        main_window.assistant_navigation_requests.append(panel_index)
-        if on_ready is not None:
-            on_ready(None)
-        return True
-
-    main_window.switch_page = switch_page
-    qtbot.addWidget(main_window)
-    with patch(
-        "XBrainLab.llm.agent.controller.AgentWorker",
+    with _chat_session(
+        qtbot,
+        study,
+        _ConfirmationWindow(),
         _ResetPreprocessingProposalWorker,
-    ):
-        controller = LLMController(
-            study,
-            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-        )
-    worker = controller.worker
-    assert isinstance(worker, _ResetPreprocessingProposalWorker)
-    runtime = _ControllerRuntime(controller, rag_lifecycle)
-    manager = None
-    try:
-        manager = AgentManager(
-            main_window,
-            study,
-            runtime_lifecycle=cast(AssistantRuntimeLifecycle, runtime),
-        )
-        manager.init_ui()
-        assert runtime.start()
-        assert manager.chat_panel is not None
-        main_window.show()
+        _CountingRag(),
+    ) as (manager, controller):
+        worker = controller.worker
+        assert isinstance(worker, _ResetPreprocessingProposalWorker)
+        runtime = manager.assistant_runtime
+        chat = manager.chat_panel
+        assert chat is not None
+        manager.main_window.show()
+        assert manager.chat_dock is not None
         manager.chat_dock.show()
-        manager.chat_panel.input_field.setText("Reset preprocessing changes.")
-        manager.chat_panel._on_send()
+        chat.input_field.setText("Reset preprocessing changes.")
+        chat._on_send()
         qtbot.waitUntil(
-            lambda: manager.chat_panel.confirmation_card_widget.isVisible(),
+            lambda: chat.confirmation_card_widget.isVisible(),
             timeout=2_000,
         )
         assert (
             worker.requests[-1].generation_profile
             is GenerationProfile.STRUCTURED_DECISION
         )
-        assert manager.chat_panel.confirmation_card_widget.command_name == (
-            "reset_preprocessing"
-        )
-    except BaseException:
-        if manager is not None:
-            manager.close()
-        else:
-            controller.close()
-        raise
-    else:
-        return service, manager, runtime, controller, worker, source_bytes, loaded_raw
+        assert chat.confirmation_card_widget.command_name == ("reset_preprocessing")
+        yield service, manager, runtime, controller, worker, source_bytes, loaded_raw
 
 
-def test_model_confirmation_card_approval_resets_preprocessing_once(
-    qtbot: Any,
-    tmp_path: Any,
-) -> None:
-    service, manager, runtime, controller, _worker, source_bytes, loaded_raw = (
-        _open_reset_preprocessing_confirmation(qtbot, tmp_path)
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "blocked"])
+def test_model_confirmation_card_only_resets_the_reviewed_recording(
+    qtbot, tmp_path, reset_prompt, outcome
+):
+    service, manager, runtime, controller, worker, source_bytes, loaded_raw = (
+        reset_prompt
     )
     panel = manager.chat_panel
-    assert panel is not None
     card = panel.confirmation_card_widget
-    emitted_resolutions: list[AgentConfirmationResolution] = []
-    panel.confirmation_decision_requested.connect(emitted_resolutions.append)
-    starts: list[object] = []
-    completions: list[object] = []
-    controller.application_command_started.connect(lambda: starts.append(object()))
-    controller.application_command_completed.connect(
-        lambda *_args: completions.append(object())
-    )
+    request_id = card.request_id
+    assert request_id is not None
+    resolutions = QSignalSpy(panel.confirmation_decision_requested)
+    starts = QSignalSpy(controller.application_command_started)
+    completions = QSignalSpy(controller.application_command_completed)
     before = service.get_view_publication()
-    request_id = card.request_id
-    assert request_id is not None
-
-    try:
-        qtbot.mouseClick(card.primary_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: len(emitted_resolutions) == 1, timeout=2_000)
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=2_000)
-        qtbot.waitUntil(
-            lambda: service.study.preprocessed_data_list[0].get_sfreq() == 256.0,
-            timeout=2_000,
-        )
-
-        approved = emitted_resolutions[0]
-        # Reset also starts backend montage preparation. Its independent terminal
-        # publication must settle before a duplicate's no-mutation baseline.
-        qtbot.waitUntil(
-            lambda: service.get_view_publication().state.visualization.montage_preparation_state
-            == "not_applicable",
-            timeout=2_000,
-        )
-        after_approval = service.get_view_publication()
-        assert approved.request_id == request_id
-        assert approved.command_name == "reset_preprocessing"
-        assert len(starts) == 1
-        assert len(completions) == 1
-        assert after_approval.generation > before.generation
-        assert after_approval.revision > before.revision
-        assert service.study.loaded_data_list[0] is loaded_raw
-        assert loaded_raw.get_mne().info["sfreq"] == 256.0
-        assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
-        assert service.study.preprocessed_data_list[0] is loaded_raw
-        assert service.study.preprocessed_data_list[0].get_preprocess_history() == []
-        assert manager.main_window.assistant_navigation_requests
-
-        runtime.confirm(approved)
-        qtbot.wait(20)
-        replay = service.get_view_publication()
-        assert replay.generation == after_approval.generation
-        assert replay.revision == after_approval.revision
-        assert len(starts) == 1
-        assert len(completions) == 1
-    finally:
-        manager.close()
-
-
-def test_model_confirmation_card_cancellation_keeps_preprocessing(
-    qtbot: Any,
-    tmp_path: Any,
-) -> None:
-    service, manager, _runtime, controller, _worker, source_bytes, loaded_raw = (
-        _open_reset_preprocessing_confirmation(qtbot, tmp_path)
-    )
-    panel = manager.chat_panel
-    assert panel is not None
-    card = panel.confirmation_card_widget
-    emitted_resolutions: list[AgentConfirmationResolution] = []
-    panel.confirmation_decision_requested.connect(emitted_resolutions.append)
-    starts: list[object] = []
-    controller.application_command_started.connect(lambda: starts.append(object()))
-    before = service.get_view_publication()
-    request_id = card.request_id
-    assert request_id is not None
-
-    try:
-        qtbot.mouseClick(card.secondary_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: len(emitted_resolutions) == 1, timeout=2_000)
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=2_000)
-
-        after = service.get_view_publication()
-        assert emitted_resolutions[0].request_id == request_id
-        assert after.generation == before.generation
-        assert after.revision == before.revision
-        assert after.state.preprocessed.available is True
-        assert service.study.preprocessed_data_list[0].get_sfreq() == 128.0
-        assert service.study.loaded_data_list[0] is loaded_raw
-        assert loaded_raw.get_mne().info["sfreq"] == 256.0
-        assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
-        assert starts == []
-    finally:
-        manager.close()
-
-
-def test_stale_model_confirmation_cannot_reset_new_preprocessing(
-    qtbot: Any,
-    tmp_path: Any,
-) -> None:
-    service, manager, _runtime, controller, _worker, source_bytes, loaded_raw = (
-        _open_reset_preprocessing_confirmation(qtbot, tmp_path)
-    )
-    panel = manager.chat_panel
-    assert panel is not None
-    card = panel.confirmation_card_widget
-    emitted_resolutions: list[AgentConfirmationResolution] = []
-    panel.confirmation_decision_requested.connect(emitted_resolutions.append)
-    starts: list[object] = []
-    completions: list[object] = []
-    controller.application_command_started.connect(lambda: starts.append(object()))
-    controller.application_command_completed.connect(
-        lambda *_args: completions.append(object())
-    )
-    pending = service.get_view_publication()
-    request_id = card.request_id
-    assert request_id is not None
-
-    try:
+    if outcome == "blocked":
+        # Invalidate the proposal while the card is visible.
         external = service.execute(
             PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=64.0)
         )
         assert external.success is True
         current = service.get_view_publication()
-        assert current.generation > pending.generation
-        assert current.revision > pending.revision
+        assert current.generation > before.generation
+        assert current.revision > before.revision
         assert current.state.preprocessed.available is True
         assert service.study.preprocessed_data_list[0].get_sfreq() == 64.0
+        before = current
 
-        qtbot.mouseClick(card.primary_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: len(emitted_resolutions) == 1, timeout=2_000)
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=2_000)
+    correlation = manager._assistant_turn_state.lease
+    assert correlation is not None
+    button = card.secondary_button if outcome == "cancelled" else card.primary_button
+    with qtbot.waitSignal(runtime.turn_finished, timeout=2_000) as finished:
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert finished.args == [AssistantTurnTerminal(correlation, outcome)]
+    assert manager._assistant_turn_state.lease is None
+    assert not controller.is_processing
+    assert len(resolutions) == 1
+    resolution = resolutions[0][0]
+    assert resolution.request_id == request_id
+    assert resolution.command_name == "reset_preprocessing"
+    assert service.study.loaded_data_list[0] is loaded_raw
+    assert loaded_raw.get_mne().info["sfreq"] == 256.0
+    assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
 
+    if outcome != "completed":
         after = service.get_view_publication()
-        assert emitted_resolutions[0].request_id == request_id
-        assert after.generation == current.generation
-        assert after.revision == current.revision
+        assert after.generation == before.generation
+        assert after.revision == before.revision
         assert after.state.preprocessed.available is True
-        assert service.study.preprocessed_data_list[0].get_sfreq() == 64.0
-        assert service.study.loaded_data_list[0] is loaded_raw
-        assert loaded_raw.get_mne().info["sfreq"] == 256.0
-        assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
-        assert starts == []
-        assert completions == []
-    finally:
-        manager.close()
+        expected_rate = 64.0 if outcome == "blocked" else 128.0
+        assert service.study.preprocessed_data_list[0].get_sfreq() == expected_rate
+        assert len(starts) == len(completions) == 0
+        return
+
+    # Settle montage preparation before measuring the duplicate's side effects.
+    qtbot.waitUntil(
+        lambda: service.study.preprocessed_data_list[0].get_sfreq() == 256.0,
+        timeout=2_000,
+    )
+    qtbot.waitUntil(
+        lambda: service.get_view_publication().state.visualization.montage_preparation_state
+        == "not_applicable",
+        timeout=2_000,
+    )
+    after = service.get_view_publication()
+    assert after.generation > before.generation
+    assert after.revision > before.revision
+    assert service.study.preprocessed_data_list[0] is loaded_raw
+    assert loaded_raw.get_preprocess_history() == []
+    qtbot.waitUntil(
+        lambda: bool(manager.main_window.assistant_navigation_requests), timeout=2_000
+    )
+    assert len(starts) == len(completions) == 1
+    assert runtime.confirm(resolution).accepted
+    # Drain the same dispatcher with a second user turn.
+    worker.proposed_action = None
+    terminals = []
+    runtime.turn_finished.connect(terminals.append)
+    _send_ui_turn(manager, terminals, "Explain an EEG epoch.", qtbot)
+    replay = service.get_view_publication()
+    assert replay.generation == after.generation
+    assert replay.revision == after.revision
+    assert len(starts) == len(completions) == 1
+
+
+def _wait_for_projection(qtbot, service, manager, stage: str | None = None):
+    publication = service.get_view_publication()
+    if stage is not None:
+        assert publication.state.pipeline_stage == stage
+    qtbot.waitUntil(
+        lambda: manager.assistant_status_projection is not None
+        and manager.assistant_status_projection.publication_revision
+        == publication.revision,
+        timeout=2_000,
+    )
+
+    return publication
+
+
+def _wait_for_transcript(qtbot, manager, turn_index, *, timeout):
+    panel = manager.chat_panel
+    expected = [
+        record.message_id for record in manager.chat_controller.get_typed_history()
+    ]
+    try:
+        qtbot.waitUntil(lambda: _layout_bubble_ids(panel) == expected, timeout=timeout)
+    except Exception as exc:
+        view = panel.transcript_view
+        pytest.fail(
+            "typed transcript did not converge after turn "
+            f"{turn_index}: expected={len(expected)} actual={len(_layout_bubble_ids(panel))} "
+            f"phase={view._history_rebuild_phase} deltas={len(view._history_rebuild_deltas)}; {exc}"
+        )
+
+
+def _assert_plain_response(manager):
+    response = manager.chat_controller.get_typed_history()[-1]
+    assert response.presentation_kind is ChatMessagePresentationKind.ASSISTANT
+    assert not hasattr(response, "actions")
+    assert not hasattr(manager.chat_panel, "response_actions_widget")
+
+
+def _wait_for_next_tick(qtbot, ticks, previous_count):
+    qtbot.waitUntil(lambda: len(ticks) > previous_count, timeout=1_000)
 
 
 def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
@@ -1020,308 +839,174 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
 ) -> None:
     study = Study()
     service = get_application_service(study)
-    retriever = _DeterministicRagRetriever()
-    rag_lifecycle = _ImmediateRagLifecycle(retriever)
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = type(
-        "AssistantButton",
-        (),
-        {
-            "blockSignals": lambda _self, _blocked: None,
-            "setChecked": lambda _self, _checked: None,
-        },
-    )()
-    qtbot.addWidget(main_window)
-    manager: AgentManager | None = None
-    controller: LLMController | None = None
-    heartbeat = QTimer()
-    heartbeat.setInterval(2)
-    heartbeat_ticks: list[float] = []
-    heartbeat.timeout.connect(lambda: heartbeat_ticks.append(monotonic()))
-
-    try:
-        with patch(
-            "XBrainLab.llm.agent.controller.AgentWorker",
-            _DeterministicModelWorker,
-        ):
-            controller = LLMController(
-                study,
-                rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-            )
+    rag_lifecycle = _CountingRag()
+    main_window = _ChatWindow()
+    terminals: list[AssistantTurnTerminal] = []
+    with _chat_session(
+        qtbot,
+        study,
+        main_window,
+        _DeterministicModelWorker,
+        rag_lifecycle,
+        seed_rows=MAX_CHAT_HISTORY_ROWS,
+        terminals=terminals,
+    ) as (manager, controller):
         worker = controller.worker
         assert isinstance(worker, _DeterministicModelWorker)
-        runtime = _ControllerRuntime(controller, rag_lifecycle)
-        manager = AgentManager(
-            main_window,
-            study,
-            runtime_lifecycle=cast(AssistantRuntimeLifecycle, runtime),
-        )
-
-        for index in range(MAX_CHAT_HISTORY_ROWS):
-            manager.chat_controller.add_user_message(
-                f"Persisted seed row {index} claims an obsolete workflow state."
-            )
-
-        manager.init_ui()
-        assert runtime.start()
-        assert manager.agent_controller is controller
-        assert not hasattr(controller, "_product_turn_policy")
-        assert manager.chat_panel is not None
+        panel = manager.chat_panel
+        assert panel is not None
         assert manager.chat_dock is not None
         main_window.resize(1100, 760)
         main_window.show()
         manager.chat_dock.show()
+        heartbeat = QTimer()
+        heartbeat.setInterval(2)
+        heartbeat_ticks: list[float] = []
+        heartbeat.timeout.connect(lambda: heartbeat_ticks.append(monotonic()))
         heartbeat_started = monotonic()
         heartbeat.start()
-        qtbot.waitUntil(lambda: len(heartbeat_ticks) >= 2, timeout=1_000)
+        try:
+            qtbot.waitUntil(lambda: len(heartbeat_ticks) >= 2, timeout=1_000)
 
-        application_command_starts: list[float] = []
-        controller.application_command_started.connect(
-            lambda: application_command_starts.append(monotonic())
-        )
-        turn_latencies: list[float] = []
-        turn_ui_settle_latencies: list[float] = []
-        prune_heartbeat_gaps: list[float] = []
-        turn_heartbeat_gaps: list[tuple[int, float]] = []
-        prune_events: list[tuple[int, int, int]] = []
-        prune_notices: list[str] = []
-        visible_notices: list[str] = []
-        controller_history_sizes: list[int] = []
-        publication_stages: dict[int, str] = {}
-        turn_count = 202
-        external_data_path = tmp_path / "external-session_raw.fif"
-        raw = mne.io.RawArray(
-            np.zeros((2, 512)),
-            mne.create_info(["C3", "C4"], sfreq=256, ch_types="eeg"),
-        )
-        raw.save(external_data_path, overwrite=True, verbose=False)
-
-        for turn_index in range(turn_count):
-            # Start each measurement from a newly delivered tick. Otherwise the
-            # gap includes assertions from the preceding turn, which coverage
-            # instrumentation can incorrectly report as product UI starvation.
-            heartbeat_count_before_boundary = len(heartbeat_ticks)
-            qtbot.waitUntil(
-                lambda heartbeat_count_before_boundary=(
-                    heartbeat_count_before_boundary
-                ): len(heartbeat_ticks) > heartbeat_count_before_boundary,
-                timeout=1_000,
+            application_command_starts: list[float] = []
+            controller.application_command_started.connect(
+                lambda: application_command_starts.append(monotonic())
             )
-            turn_started = monotonic()
-            heartbeat_count_before_turn = len(heartbeat_ticks)
-            if turn_index == 0:
-                text = "Help me process the data."
-            elif turn_index == 200:
-                evidence_before_reference = (
-                    len(retriever.requests),
-                    len(worker.requests),
-                    len(application_command_starts),
-                )
-                text = _EARLIER_ACTION_REQUEST
-            else:
-                text = f"Record a bounded session checkpoint for turn {turn_index}."
+            turn_latencies: list[float] = []
+            turn_ui_settle_latencies: list[float] = []
+            prune_heartbeat_gaps: list[float] = []
+            turn_heartbeat_gaps: list[tuple[int, float]] = []
+            prune_events: list[tuple[int, int]] = []
+            prune_notices: list[str] = []
+            visible_notices: list[str] = []
+            controller_history_sizes: list[int] = []
+            publication_stages: dict[int, str] = {}
+            turn_count = 202
+            external_data_path = tmp_path / "external-session_raw.fif"
+            _write_recording(external_data_path)
 
-            if turn_index == turn_count // 4:
-                for command in (
-                    ScanSourceCommand(
-                        source_path=str(external_data_path), source_hint="file"
-                    ),
-                    PreviewInterpretationCommand(
-                        choices={
-                            "selected_eeg_files": [str(external_data_path)],
-                            "skip_labels": True,
-                        }
-                    ),
-                    ValidateInterpretationCommand(),
-                    ApplyInterpretationCommand(confirmed=True),
-                ):
-                    result = service.execute(command)
+            resize_at = {
+                turn_count // 3: (960, 700),
+                (turn_count * 2) // 3: (1240, 820),
+            }
+            load_turn = turn_count // 4
+            reset_turn = (turn_count * 3) // 4
+            for turn_index in range(turn_count):
+                # Start each measurement from a newly delivered tick. Otherwise the
+                # gap includes assertions from the preceding turn, which coverage
+                # instrumentation can incorrectly report as product UI starvation.
+                _wait_for_next_tick(qtbot, heartbeat_ticks, len(heartbeat_ticks))
+                turn_started = monotonic()
+                heartbeat_count_before_turn = len(heartbeat_ticks)
+                if turn_index == 0:
+                    text = "Help me process the data."
+                elif turn_index == 200:
+                    evidence_before_reference = (
+                        len(rag_lifecycle.requests),
+                        len(worker.requests),
+                        len(application_command_starts),
+                    )
+                    text = _EARLIER_ACTION_REQUEST
+                else:
+                    text = f"Record a bounded session checkpoint for turn {turn_index}."
+
+                if turn_index == load_turn:
+                    _import_recording(service, external_data_path)
+                    _wait_for_projection(qtbot, service, manager, "data_loaded")
+                elif turn_index == reset_turn:
+                    result = service.execute(ResetSessionCommand(confirmed=True))
                     assert result.success is True
-                publication = service.get_view_publication()
-                assert publication.state.pipeline_stage == "data_loaded"
-                expected_revision = publication.revision
-                qtbot.waitUntil(
-                    lambda expected_revision=expected_revision: manager is not None
-                    and manager.assistant_status_projection is not None
-                    and manager.assistant_status_projection.publication_revision
-                    == expected_revision,
-                    timeout=2_000,
-                )
-            elif turn_index == (turn_count * 3) // 4:
-                result = service.execute(ResetSessionCommand(confirmed=True))
-                assert result.success is True
-                publication = service.get_view_publication()
-                assert publication.state.pipeline_stage == "empty"
-                expected_revision = publication.revision
-                qtbot.waitUntil(
-                    lambda expected_revision=expected_revision: manager is not None
-                    and manager.assistant_status_projection is not None
-                    and manager.assistant_status_projection.publication_revision
-                    == expected_revision,
-                    timeout=2_000,
-                )
+                    _wait_for_projection(qtbot, service, manager, "empty")
 
-            if turn_index in {turn_count // 3, (turn_count * 2) // 3}:
-                main_window.resize(
-                    960 if turn_index == turn_count // 3 else 1240,
-                    700 if turn_index == turn_count // 3 else 820,
-                )
+                if turn_index in resize_at:
+                    main_window.resize(*resize_at[turn_index])
 
-            records_before_turn = manager.chat_controller.get_typed_history()
-            bubble_ids_before_turn = _layout_bubble_ids(manager.chat_panel)
-            pruned_before = manager.chat_controller.pruned_row_count
-            latency, pruned_at_boundary = _send_ui_turn(
-                manager,
-                runtime,
-                text,
-                qtbot,
-            )
-            turn_latencies.append(latency)
-            if pruned_at_boundary != pruned_before:
-                prune_events.append((turn_index, pruned_before, pruned_at_boundary))
-                prune_notices.append(manager.chat_panel.notice_label.text())
-                assert (
-                    manager.chat_controller.get_typed_history()[0].role
-                    is ChatMessageRole.USER
+                records_before_turn = manager.chat_controller.get_typed_history()
+                bubble_ids_before_turn = _layout_bubble_ids(panel)
+                latency = _send_ui_turn(manager, terminals, text, qtbot)
+                surviving_ids = {
+                    row.message_id
+                    for row in manager.chat_controller.get_typed_history()
+                }
+                rows_pruned = sum(
+                    row.message_id not in surviving_ids for row in records_before_turn
                 )
-                expected_ids = [
-                    record.message_id
-                    for record in manager.chat_controller.get_typed_history()
+                turn_latencies.append(latency)
+                if rows_pruned:
+                    prune_events.append((turn_index, rows_pruned))
+                    prune_notices.append(panel.notice_label.text())
+                    assert (
+                        manager.chat_controller.get_typed_history()[0].role
+                        is ChatMessageRole.USER
+                    )
+                    _wait_for_transcript(qtbot, manager, turn_index, timeout=5_000)
+                visible_notices.append(panel.notice_label.text())
+                controller_history_sizes.append(len(controller.history))
+                _wait_for_transcript(qtbot, manager, turn_index, timeout=2_000)
+                _assert_turn_transcript_parity(
+                    before_records=records_before_turn,
+                    before_bubble_ids=bubble_ids_before_turn,
+                    after_records=manager.chat_controller.get_typed_history(),
+                    after_bubble_ids=_layout_bubble_ids(panel),
+                    rows_pruned=rows_pruned,
+                    prompt=text,
+                )
+                _wait_for_next_tick(qtbot, heartbeat_ticks, heartbeat_count_before_turn)
+                turn_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
+                turn_tick_gaps = [
+                    current - previous for previous, current in pairwise(turn_ticks)
                 ]
-                qtbot.waitUntil(
-                    lambda expected_ids=expected_ids: _layout_bubble_ids(
-                        manager.chat_panel
-                    )
-                    == expected_ids,
-                    timeout=5_000,
-                )
-            visible_notices.append(manager.chat_panel.notice_label.text())
-            controller_history_sizes.append(len(controller.history))
-            expected_turn_ids = [
-                record.message_id
-                for record in manager.chat_controller.get_typed_history()
-            ]
-            try:
-                qtbot.waitUntil(
-                    lambda expected_turn_ids=expected_turn_ids: _layout_bubble_ids(
-                        manager.chat_panel
-                    )
-                    == expected_turn_ids,
-                    timeout=2_000,
-                )
-            except Exception as exc:
-                actual_turn_ids = _layout_bubble_ids(manager.chat_panel)
-                pytest.fail(
-                    "typed transcript did not converge after turn "
-                    f"{turn_index}: expected={len(expected_turn_ids)} "
-                    f"actual={len(actual_turn_ids)} "
-                    f"phase={manager.chat_panel.transcript_view._history_rebuild_phase} "
-                    f"deltas={len(manager.chat_panel.transcript_view._history_rebuild_deltas)}; "
-                    f"{exc}"
-                )
-            _assert_turn_transcript_parity(
-                before_records=records_before_turn,
-                before_bubble_ids=bubble_ids_before_turn,
-                after_records=manager.chat_controller.get_typed_history(),
-                after_bubble_ids=_layout_bubble_ids(manager.chat_panel),
-                rows_pruned=pruned_at_boundary - pruned_before,
-                prompt=text,
-            )
-            qtbot.waitUntil(
-                lambda heartbeat_count_before_turn=heartbeat_count_before_turn: (
-                    len(heartbeat_ticks) > heartbeat_count_before_turn
-                ),
-                timeout=1_000,
-            )
-            turn_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
-            turn_tick_gaps = [
-                current - previous for previous, current in pairwise(turn_ticks)
-            ]
-            if turn_tick_gaps:
+                assert turn_tick_gaps
                 turn_heartbeat_gaps.append((turn_index, max(turn_tick_gaps)))
-            turn_ui_settle_latencies.append(monotonic() - turn_started)
-            if pruned_at_boundary != pruned_before:
-                prune_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
-                prune_heartbeat_gaps.extend(
-                    current - previous for previous, current in pairwise(prune_ticks)
-                )
+                turn_ui_settle_latencies.append(monotonic() - turn_started)
+                if rows_pruned:
+                    prune_heartbeat_gaps.extend(turn_tick_gaps)
 
-            if turn_index == 0:
-                source_response = manager.chat_controller.get_typed_history()[-1]
-                assert (
-                    source_response.presentation_kind
-                    is ChatMessagePresentationKind.ASSISTANT
-                )
-                assert not hasattr(source_response, "actions")
-                assert not hasattr(manager.chat_panel, "response_actions_widget")
-                assert len(retriever.requests) == 1
-                assert len(worker.requests) == 1
-            elif turn_index in {
-                turn_count // 4,
-                (turn_count * 3) // 4,
-            }:
-                model_request = worker.requests[-1]
-                assert _request_latest_user_text(model_request) == text
-                publication_stages[turn_index] = _request_workflow_stage(model_request)
-            elif turn_index == 200:
-                assert (
-                    len(retriever.requests),
-                    len(worker.requests),
-                    len(application_command_starts),
-                ) == (
-                    evidence_before_reference[0] + 1,
-                    evidence_before_reference[1] + 1,
-                    evidence_before_reference[2],
-                )
-                historical_response = manager.chat_controller.get_typed_history()[-1]
-                assert (
-                    historical_response.presentation_kind
-                    is ChatMessagePresentationKind.ASSISTANT
-                )
-                assert not hasattr(historical_response, "actions")
-                assert not hasattr(manager.chat_panel, "response_actions_widget")
-                assert controller._tool_attempt_session.execution_count == 0
-                assert not controller.is_processing
+                if turn_index == 0:
+                    _assert_plain_response(manager)
+                    assert len(rag_lifecycle.requests) == 1
+                    assert len(worker.requests) == 1
+                elif turn_index in {load_turn, reset_turn}:
+                    model_request = worker.requests[-1]
+                    assert _request_latest_user_text(model_request) == text
+                    publication_stages[turn_index] = _request_workflow_stage(
+                        model_request
+                    )
+                elif turn_index == 200:
+                    assert (
+                        len(rag_lifecycle.requests),
+                        len(worker.requests),
+                        len(application_command_starts),
+                    ) == (
+                        evidence_before_reference[0] + 1,
+                        evidence_before_reference[1] + 1,
+                        evidence_before_reference[2],
+                    )
+                    _assert_plain_response(manager)
+                    assert controller._tool_attempt_session.execution_count == 0
+                    assert not controller.is_processing
 
-            if turn_index % 8 == 0:
-                qtbot.wait(5)
+                if turn_index % 8 == 0:
+                    qtbot.wait(5)
 
-        qtbot.waitUntil(
-            lambda: manager is not None
-            and manager.chat_panel is not None
-            and len(
-                manager.chat_panel.transcript_view.content_widget.findChildren(
-                    MessageBubble
+            qtbot.waitUntil(
+                lambda: len(
+                    panel.transcript_view.content_widget.findChildren(MessageBubble)
                 )
+                == len(manager.chat_controller.get_typed_history()),
+                timeout=5_000,
             )
-            == len(manager.chat_controller.get_typed_history()),
-            timeout=5_000,
-        )
-        heartbeat_stopped = monotonic()
-        heartbeat.stop()
-        publication = service.get_view_publication()
-        qtbot.waitUntil(
-            lambda: manager is not None
-            and manager.assistant_status_projection is not None
-            and manager.assistant_status_projection.publication_revision
-            == publication.revision,
-            timeout=2_000,
-        )
+            heartbeat_stopped = monotonic()
+        finally:
+            heartbeat.stop()
+        publication = _wait_for_projection(qtbot, service, manager)
 
         first_prune = MAX_CHAT_HISTORY_ROWS - CHAT_HISTORY_LIVE_WINDOW_ROWS
-        second_prune = first_prune + (
-            MAX_CHAT_HISTORY_ROWS - CHAT_HISTORY_LIVE_WINDOW_ROWS - 2
-        )
-        assert prune_events == [
-            (0, 0, first_prune),
-            (199, first_prune, second_prune),
-        ]
+        assert prune_events == [(0, first_prune), (199, first_prune - 2)]
         assert prune_notices == [_PRUNE_NOTICE, _PRUNE_NOTICE]
         assert _HARD_BLOCK_NOTICE not in visible_notices
-        assert all(admission.accepted for admission in runtime.admissions)
-        assert len(runtime.admissions) == turn_count
-        assert len(runtime.terminals) == turn_count
-        assert {terminal.outcome for terminal in runtime.terminals} == {"completed"}
+        assert len(terminals) == turn_count
+        assert {terminal.outcome for terminal in terminals} == {"completed"}
 
         assert publication_stages == {
             turn_count // 4: "data_loaded",
@@ -1334,46 +1019,26 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
 
         records = manager.chat_controller.get_typed_history()
         persisted = manager.chat_controller.get_history()
-        layout_bubbles: list[MessageBubble] = []
-        for index in range(manager.chat_panel.transcript_view.content_layout.count()):
-            item = manager.chat_panel.transcript_view.content_layout.itemAt(index)
-            if item is None:
-                continue
-            widget = item.widget()
-            if isinstance(widget, MessageBubble):
-                layout_bubbles.append(widget)
-
         assert len(records) == (
             MAX_CHAT_HISTORY_ROWS
             + turn_count * 2
-            - manager.chat_controller.pruned_row_count
+            - sum(rows for _, rows in prune_events)
         )
         assert len(records) <= MAX_CHAT_HISTORY_ROWS
         assert len(persisted) == len(records)
-        layout_ids = [bubble.property("chatMessageId") for bubble in layout_bubbles]
+        layout_ids = _layout_bubble_ids(panel)
         record_ids = [record.message_id for record in records]
         assert layout_ids == record_ids
         assert len(layout_ids) == len(set(layout_ids))
         restored = ChatController()
         assert restored.restore_history(persisted) == len(records)
         restored_records = restored.get_typed_history()
-        assert [
-            (
-                record.role,
-                record.content,
-                record.presentation_kind,
-                record.message_id,
-            )
-            for record in restored_records
-        ] == [
-            (
-                record.role,
-                record.content,
-                record.presentation_kind,
-                record.message_id,
-            )
-            for record in records
-        ]
+        persisted_fields = attrgetter(
+            "role", "content", "presentation_kind", "message_id"
+        )
+        assert list(map(persisted_fields, restored_records)) == list(
+            map(persisted_fields, records)
+        )
         assert all(not hasattr(record, "actions") for record in restored_records)
         normalized_persistence = restored.get_history()
         canonical_restore = ChatController()
@@ -1383,18 +1048,14 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         assert max(controller_history_sizes) <= LLMController.MAX_HISTORY
         assert len(controller.history) <= LLMController.MAX_HISTORY
         assert len(worker.requests) == turn_count
-        assert len(retriever.requests) == len(worker.requests)
+        assert len(rag_lifecycle.requests) == len(worker.requests)
         assert application_command_starts == []
         assert all(
             _request_utf8_bytes(request) <= MAX_CHAT_MODEL_REQUEST_UTF8_BYTES
             for request in worker.requests
         )
 
-        assert heartbeat_ticks
-        heartbeat_gaps = [
-            current - previous for previous, current in pairwise(heartbeat_ticks)
-        ]
-        assert heartbeat_gaps
+        assert len(heartbeat_ticks) >= 2
         assert prune_heartbeat_gaps
         timing_policy = _long_session_timing_policy(
             platform_name=sys.platform,
@@ -1431,10 +1092,3 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
             enforce_hard_ceiling=timing_policy.enforce_absolute_latency_budget,
         )
         assert not ui_settle_failures, ui_settle_failures
-    finally:
-        heartbeat.stop()
-        if manager is not None:
-            closed = manager.close()
-            if controller is not None and not closed:
-                qtbot.waitUntil(lambda: controller is not None and controller._closed)
-                assert controller.close() is True

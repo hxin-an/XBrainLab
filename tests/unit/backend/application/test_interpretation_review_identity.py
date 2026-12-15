@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import pytest
 
-from XBrainLab.backend.application.data_interpretation_candidate import (
-    InterpretationCandidate,
-)
-from XBrainLab.backend.application.data_interpretation_review import (
-    InterpretationPreview,
-    ValidationDecision,
-)
-from XBrainLab.backend.application.data_interpretation_scan import ScanResult
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.view_publication import (
     InterpretationReviewIdentity,
 )
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
+)
+from XBrainLab.backend.load_data.review import (
+    InterpretationPreview,
+    ValidationDecision,
+)
+from XBrainLab.backend.load_data.scan import ScanResult
 from XBrainLab.backend.study import Study
 
 

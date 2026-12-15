@@ -69,21 +69,7 @@ class _ControllerShutdownBridge(QObject):
         if not isinstance(payload, AssistantTurnRequest):
             logger.error("Ignored untyped queued assistant turn delivery: %r", payload)
             return
-        try:
-            result = self._invoke_turn_handler(payload)
-        except Exception:
-            logger.exception(
-                "Assistant controller rejected queued turn %s during delivery",
-                payload.turn_id,
-            )
-            acknowledgement = AssistantTurnDeliveryAcknowledgement(
-                correlation=payload.correlation,
-                phase=AssistantTurnDeliveryPhase.ERROR,
-                message=_QUEUED_CONTROLLER_FAILURE_MESSAGE,
-            )
-        else:
-            acknowledgement = self._normalize_turn_delivery(payload, result)
-        self.turn_delivery_acknowledged.emit(acknowledgement)
+        self._deliver_request(payload)
 
     @pyqtSlot(object)
     def deliver_debug(self, payload: object) -> None:
@@ -91,11 +77,32 @@ class _ControllerShutdownBridge(QObject):
         if not isinstance(payload, AssistantDebugToolRequest):
             logger.error("Ignored untyped queued assistant debug delivery: %r", payload)
             return
+        self._deliver_request(payload)
+
+    def _invoke_request(
+        self, payload: AssistantTurnRequest | AssistantDebugToolRequest
+    ) -> object:
+        debug = isinstance(payload, AssistantDebugToolRequest)
+        handler = getattr(
+            self._controller,
+            "execute_debug_tool" if debug else "handle_user_turn",
+            None,
+        )
+        if not callable(handler):
+            kind = "debug" if debug else "turn"
+            raise RuntimeError(f"Assistant controller {kind} handler is unavailable.")
+        return handler(payload)
+
+    def _deliver_request(
+        self, payload: AssistantTurnRequest | AssistantDebugToolRequest
+    ) -> None:
+        debug = isinstance(payload, AssistantDebugToolRequest)
         try:
-            result = self._invoke_debug_handler(payload)
+            result = self._invoke_request(payload)
         except Exception:
             logger.exception(
-                "Assistant controller rejected queued debug turn %s during delivery",
+                "Assistant controller rejected queued %sturn %s during delivery",
+                "debug " if debug else "",
                 payload.turn_id,
             )
             acknowledgement = AssistantTurnDeliveryAcknowledgement(
@@ -106,18 +113,6 @@ class _ControllerShutdownBridge(QObject):
         else:
             acknowledgement = self._normalize_turn_delivery(payload, result)
         self.turn_delivery_acknowledged.emit(acknowledgement)
-
-    def _invoke_turn_handler(self, request: AssistantTurnRequest) -> object:
-        handler = getattr(self._controller, "handle_user_turn", None)
-        if not callable(handler):
-            raise RuntimeError("Assistant controller turn handler is unavailable.")
-        return handler(request)
-
-    def _invoke_debug_handler(self, request: AssistantDebugToolRequest) -> object:
-        handler = getattr(self._controller, "execute_debug_tool", None)
-        if not callable(handler):
-            raise RuntimeError("Assistant controller debug handler is unavailable.")
-        return handler(request)
 
     @staticmethod
     def _normalize_turn_delivery(

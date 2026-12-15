@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,11 +13,10 @@ from scripts.dev.handoff_gate_spec import (
     HANDOFF_RELEASE_PROFILES,
     MODEL_CACHE_DIR_TOKEN,
     RAG_CACHE_DIR_TOKEN,
-    REQUIRED_HANDOFF_CHECK_IDS,
     GateSpec,
     OutcomePolicy,
 )
-from scripts.dev.update_quality_dashboard import REQUIRED_PUBLIC_IO_TEST_NODES
+from scripts.dev.run_handoff_validation_manifest import _schedule
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -43,7 +43,6 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "rag-offline",
     "human-like-product",
     "ui-reviewer-fixes",
-    "dataset-narrow",
     "visualization-render",
     "chatpanel-dpi",
     "data-import-wizard-capture",
@@ -54,7 +53,6 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "fetch-required-ci",
     "verify-required-ci",
     "dataset-validation-matrix",
-    "data-interpretation-matrix",
     "real-data-interpretation-training",
     "moabb-import-conformance",
     "wizard-format-matrix",
@@ -65,6 +63,7 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "ui-visual-baseline",
     "handoff-dashboard",
 )
+NATIVE_PYTHON = ("prlimit", "--core=0", "--", "poetry", "run", "--", "python")
 LOCAL_RUNTIME_CHECK_IDS = (
     "granite-runtime",
     "stable-assistant-model-eval",
@@ -73,7 +72,6 @@ LOCAL_RUNTIME_CHECK_IDS = (
 
 
 def test_checked_in_registry_is_nonempty_exact_and_complete() -> None:
-    assert REQUIRED_HANDOFF_CHECK_IDS == EXPECTED_HANDOFF_CHECK_IDS
     assert set(HANDOFF_GATE_SPECS) == {
         *EXPECTED_HANDOFF_CHECK_IDS,
         "bounded-assistant-model-eval",
@@ -91,21 +89,37 @@ def test_checked_in_registry_is_nonempty_exact_and_complete() -> None:
     assert {spec.section for spec in HANDOFF_GATE_SPECS.values()} == {
         str(number) for number in range(1, 9)
     }
+    for spec in HANDOFF_GATE_SPECS.values():
+        assert "/bin/true" not in spec.argv
+        assert spec.argv[0] != "true"
     sections = tuple(int(spec.section) for spec in HANDOFF_GATE_SPECS.values())
     assert sections == tuple(sorted(sections))
-    assert REQUIRED_HANDOFF_CHECK_IDS[-1] == "handoff-dashboard"
-
-    for check_id, spec in HANDOFF_GATE_SPECS.items():
-        assert spec.check_id == check_id
-        assert spec.argv
-        assert spec.timeout_seconds > 0
-        assert spec.outcome.allowed_return_codes
-        assert "/bin/true" not in spec.argv
-        assert len(spec.required_artifact_paths) == len(
-            set(spec.required_artifact_paths)
-        )
-        if spec.stdout_artifact_path is not None:
-            assert spec.stdout_artifact_path in spec.required_artifact_paths
+    for profile, ids in HANDOFF_RELEASE_PROFILES.items():
+        required, groups = _schedule(profile)
+        assert required == ids
+        assert groups["serial"] == list(EXPECTED_HANDOFF_CHECK_IDS[:12])
+        assert groups["prepare"] == ["fetch-required-ci", "verify-required-ci"]
+        assert groups["desktop"] == [
+            "data-import-wizard-capture",
+            "data-import-wizard-validate",
+            "startup-smoke",
+            "ui-visual-baseline",
+        ]
+        assert groups["models"] == [
+            "granite-runtime",
+            "stable-assistant-model-eval"
+            if profile == "handoff"
+            else "bounded-assistant-model-eval",
+            "rag-offline",
+            "resource-calibration",
+        ]
+        assert groups["data"] == [
+            "dataset-validation-matrix",
+            "moabb-import-conformance",
+            "public-cross-source-training",
+        ]
+        assert groups["final"] == [ids[-1]]
+        assert sorted(key for group in groups.values() for key in group) == sorted(ids)
 
 
 def test_strict_pytest_outcome_requires_a_recognized_pytest_entrypoint() -> None:
@@ -130,19 +144,33 @@ def test_required_pytest_selectors_require_attested_evidence() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("required", "preserved", "reason"),
+    [
+        (("a", "a"), ("b", "b"), "repeats an artifact path"),
+        (("a",), ("b", "b"), "repeats a preserved input"),
+        (("../a",), ("b",), "preserved inputs must also be required"),
+        (("../a",), (), "unsafe artifact path"),
+        ((), (), "stdout artifact must also be required"),
+    ],
+)
+def test_artifact_contract_rejects_first_violation(required, preserved, reason):
+    with pytest.raises(ValueError, match=reason):
+        replace(
+            HANDOFF_GATE_SPECS["startup-smoke"],
+            required_artifact_paths=required,
+            preserved_input_artifact_paths=preserved,
+        )
+
+
 def test_complete_regression_uses_the_bounded_fail_closed_full_runner() -> None:
     spec = HANDOFF_GATE_SPECS["complete-regression"]
 
     assert spec.section == "2"
     assert spec.argv == (
-        "prlimit",
-        "--core=0",
-        "--",
-        "poetry",
-        "run",
-        "--",
-        "python",
-        "scripts/dev/run_local_handoff_regression.py",
+        *NATIVE_PYTHON,
+        "scripts/dev/run_tests.py",
+        "all",
         "--evidence-dir",
         f"{EVIDENCE_ROOT_TOKEN}/complete-regression-shards",
         "--result-json",
@@ -183,13 +211,7 @@ def test_stable_assistant_frontend_and_model_gates_are_exact() -> None:
     frontend = HANDOFF_GATE_SPECS["assistant-frontend-contract"]
     assert frontend.section == "4"
     assert frontend.argv == (
-        "prlimit",
-        "--core=0",
-        "--",
-        "poetry",
-        "run",
-        "--",
-        "python",
+        *NATIVE_PYTHON,
         "-m",
         "scripts.dev.run_required_pytest_gate",
         "--result-json",
@@ -215,14 +237,8 @@ def test_stable_assistant_frontend_and_model_gates_are_exact() -> None:
     model_eval = HANDOFF_GATE_SPECS["stable-assistant-model-eval"]
     assert model_eval.section == "4"
     assert model_eval.argv == (
-        "prlimit",
-        "--core=0",
-        "--",
-        "poetry",
-        "run",
-        "--",
-        "python",
-        "scripts/dev/run_stable_assistant_model_eval.py",
+        *NATIVE_PYTHON,
+        "scripts/validation/run_stable_assistant_model_eval.py",
         "--device",
         "cuda",
         "--strict",
@@ -248,14 +264,8 @@ def test_resource_calibration_is_generated_then_preserved_for_dashboard() -> Non
 
     assert calibration.section == "8"
     assert calibration.argv == (
-        "prlimit",
-        "--core=0",
-        "--",
-        "poetry",
-        "run",
-        "--",
-        "python",
-        "scripts/dev/calibrate_resource_guard.py",
+        *NATIVE_PYTHON,
+        "scripts/validation/calibrate_resource_guard.py",
         "--strict",
         "--output",
         f"{EVIDENCE_ROOT_TOKEN}/resource-calibration.json",
@@ -268,14 +278,13 @@ def test_resource_calibration_is_generated_then_preserved_for_dashboard() -> Non
     )
     assert dashboard.required_artifact_paths == (
         "resource-calibration.json",
-        "dashboard",
+        "dashboard/history.jsonl",
+        "dashboard/latest.json",
+        "dashboard/latest.md",
     )
-    assert dashboard.preserved_input_artifact_paths == ("resource-calibration.json",)
-    assert REQUIRED_HANDOFF_CHECK_IDS[-4:] == (
-        "resource-calibration",
-        "startup-smoke",
-        "ui-visual-baseline",
-        "handoff-dashboard",
+    assert dashboard.preserved_input_artifact_paths == (
+        "resource-calibration.json",
+        "dashboard/history.jsonl",
     )
 
 
@@ -284,7 +293,10 @@ def test_startup_and_visual_baseline_are_explicit_pre_dashboard_gates() -> None:
     baseline = HANDOFF_GATE_SPECS["ui-visual-baseline"]
     dashboard = HANDOFF_GATE_SPECS["handoff-dashboard"]
 
-    assert startup.argv[-1] == "scripts/dev/run_startup_smoke.py"
+    assert startup.argv[-2:] == (
+        "scripts/validation/run_native_platform_product_smoke.py",
+        "--startup",
+    )
     assert startup.required_artifact_paths == ("startup-smoke.json",)
     assert startup.stdout_artifact_path == "startup-smoke.json"
     assert baseline.argv[-2:] == (
@@ -292,12 +304,6 @@ def test_startup_and_visual_baseline_are_explicit_pre_dashboard_gates() -> None:
         f"{EVIDENCE_ROOT_TOKEN}/ui/visual-baseline",
     )
     assert baseline.required_artifact_paths == ("ui/visual-baseline",)
-    assert REQUIRED_HANDOFF_CHECK_IDS.index("startup-smoke") < (
-        REQUIRED_HANDOFF_CHECK_IDS.index("handoff-dashboard")
-    )
-    assert REQUIRED_HANDOFF_CHECK_IDS.index("ui-visual-baseline") < (
-        REQUIRED_HANDOFF_CHECK_IDS.index("handoff-dashboard")
-    )
     assert dashboard.argv[-2:] == (
         "--handoff-evidence-path",
         f"{EVIDENCE_ROOT_TOKEN}/handoff-evidence.json",
@@ -317,26 +323,16 @@ def test_local_runtime_gates_bind_both_redacted_d_drive_cache_paths() -> None:
             ("XBRAINLAB_RAG_CACHE_DIR", RAG_CACHE_DIR_TOKEN),
         )
         assert policy.required == offline_cache_environment
-        assert policy.as_dict()["XBRAINLAB_MODEL_CACHE_DIR"] == MODEL_CACHE_DIR_TOKEN
-        assert policy.as_dict()["XBRAINLAB_RAG_CACHE_DIR"] == RAG_CACHE_DIR_TOKEN
         assert policy.redacted_path_names == (
             "XBRAINLAB_MODEL_CACHE_DIR",
             "XBRAINLAB_RAG_CACHE_DIR",
         )
-        assert policy.as_dict()["HF_HUB_OFFLINE"] == "1"
-        assert policy.as_dict()["TRANSFORMERS_OFFLINE"] == "1"
 
 
 def test_gate_registry_tracks_security_and_artifact_policy() -> None:
     command_spine = HANDOFF_GATE_SPECS["command-spine"]
     assert command_spine.environment.as_dict() == {"MNE_DONTWRITE_HOME": "true"}
     assert command_spine.outcome.require_pytest_attestation is True
-    assert command_spine.argv[3:7] == (
-        "poetry",
-        "run",
-        "--",
-        "python",
-    )
     assert (
         "tests/integration/pipeline/test_application_service_fif_visualization_smoke.py"
         in command_spine.argv
@@ -363,14 +359,6 @@ def test_gate_registry_tracks_security_and_artifact_policy() -> None:
     assert granite.required_artifact_paths == ("granite-runtime.json",)
     assert granite.argv[granite.argv.index("--model") + 1] == PRIMARY_LOCAL_MODEL_ID
 
-    frontend = HANDOFF_GATE_SPECS["assistant-frontend-contract"]
-    assert frontend.required_artifact_paths == (
-        "pytest-attestations/assistant-frontend-contract.json",
-    )
-    model_eval = HANDOFF_GATE_SPECS["stable-assistant-model-eval"]
-    assert model_eval.required_artifact_paths == ("stable-assistant-model-eval.json",)
-    assert any(EVIDENCE_ROOT_TOKEN in part for part in model_eval.argv)
-
     data_import_validation = HANDOFF_GATE_SPECS["data-import-wizard-validate"]
     assert data_import_validation.required_artifact_paths == (
         "ui/data-import-wizard-steps",
@@ -380,49 +368,40 @@ def test_gate_registry_tracks_security_and_artifact_policy() -> None:
     )
 
 
-def test_every_attested_pytest_gate_uses_poetry_argument_separator() -> None:
-    attested = tuple(
-        spec
-        for spec in HANDOFF_GATE_SPECS.values()
-        if spec.outcome.require_pytest_attestation
-    )
-
-    assert attested
-    for spec in attested:
-        poetry_index = spec.argv.index("poetry")
-        assert spec.argv[poetry_index : poetry_index + 4] == (
-            "poetry",
-            "run",
-            "--",
-            "python",
-        ), spec.check_id
-
-
-def test_every_registered_poetry_gate_uses_argument_separator() -> None:
-    poetry_gates = tuple(
-        spec for spec in HANDOFF_GATE_SPECS.values() if "poetry" in spec.argv
-    )
-
-    assert poetry_gates
-    for spec in poetry_gates:
-        poetry_index = spec.argv.index("poetry")
-        assert spec.argv[poetry_index : poetry_index + 3] == (
-            "poetry",
-            "run",
-            "--",
-        ), spec.check_id
+def test_registered_python_commands_preserve_argument_boundaries() -> None:
+    for spec in HANDOFF_GATE_SPECS.values():
+        if spec.outcome.require_pytest_attestation:
+            assert spec.argv[: len(NATIVE_PYTHON)] == NATIVE_PYTHON, spec.check_id
+        elif "poetry" in spec.argv:
+            start = spec.argv.index("poetry")
+            assert spec.argv[start : start + 3] == ("poetry", "run", "--"), (
+                spec.check_id
+            )
 
 
 def test_required_public_io_gate_uses_exact_mandatory_nodes() -> None:
     argv = HANDOFF_GATE_SPECS["required-public-io"].argv
     declared_nodes = tuple(item for item in argv if item.startswith("tests/"))
 
-    assert declared_nodes[: len(REQUIRED_PUBLIC_IO_TEST_NODES)] == (
-        REQUIRED_PUBLIC_IO_TEST_NODES
+    methods = (
+        "test_load_gdf_file_success",
+        "test_load_gdf_file_restores_known_graz_channel_names",
+        "test_load_supported_real_formats",
+        "test_application_service_import_supported_real_formats",
+        "test_application_service_summary_excludes_resolved_gdf_channel_normalization",
+        "test_load_public_real_formats",
+        "test_application_service_import_public_real_formats",
+        "test_load_non_existent_file",
+        "test_load_invalid_extension",
     )
-    assert "test_openneuro_bids_channels_apply_to_real_mne_raw" not in argv
-    assert "test_sleep_edf_infers_prefixed_types_without_renaming_channels" not in argv
-    assert "test_chbmit_duplicate_channel_names_keep_mne_unique_identity" not in argv
+    assert declared_nodes == (
+        *(
+            f"tests/integration/io/test_io_integration.py::TestIOIntegration::{name}"
+            for name in methods
+        ),
+        "tests/integration/io/test_public_bids_fixture.py",
+        "tests/integration/pipeline/test_public_cross_source_training_smoke.py",
+    )
 
 
 def test_real_data_interpretation_training_gate_is_strict_and_continuous() -> None:

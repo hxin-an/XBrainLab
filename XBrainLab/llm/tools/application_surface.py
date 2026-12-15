@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from XBrainLab.backend.application import (
     ClearTrainingHistoryCommand,
@@ -31,6 +32,7 @@ from XBrainLab.backend.training.input_contract import (
     TrainingInputContractError,
     normalize_strict_boolean,
 )
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
     AgentExecutionKind,
@@ -120,22 +122,42 @@ class ApplicationToolRuntime(Protocol):
 
 @dataclass(frozen=True)
 class _StudyApplicationToolRuntime:
-    """Production adapter from a real Study to ApplicationService."""
+    """The two operations used by tool policy, execution, and state recovery."""
 
-    study: Study
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        return get_application_service(self.study).get_view_publication()
+    get_view_publication: Callable[[], ApplicationViewPublication]
+    dispatch: Callable[[Command], CommandResult]
 
     def execute(self, command: Command) -> CommandResult:
-        return get_application_service(self.study).execute(command)
+        return self.dispatch(command)
 
 
-def application_tool_runtime(study: Any) -> ApplicationToolRuntime | None:
-    """Return the production runtime only for a genuine Study implementation."""
+def application_tool_runtime(
+    study: Any,
+    *,
+    generation: int | None = None,
+    expected_training_run: TrainingRunIdentity | None = None,
+) -> ApplicationToolRuntime | None:
+    """Resolve the current service lazily for prompts and pin it for execution."""
     if not issubclass(type(study), Study):
         return None
-    return _StudyApplicationToolRuntime(cast(Study, study))
+    if generation is None:
+        return _StudyApplicationToolRuntime(
+            lambda: get_application_service(study).get_view_publication(),
+            lambda command: get_application_service(study).execute(command),
+        )
+
+    service = get_application_service(study)
+
+    def execute_reviewed(command: Command) -> CommandResult:
+        if isinstance(command, StopTrainingCommand):
+            if expected_training_run is None:
+                raise ValueError(
+                    "A verified training run is required for assistant stop."
+                )
+            command = replace(command, expected_run=expected_training_run)
+        return service.execute(command, expected_publication_generation=generation)
+
+    return _StudyApplicationToolRuntime(service.get_view_publication, execute_reviewed)
 
 
 def _resolve_application_tool_runtime(
@@ -149,9 +171,6 @@ TOOL_TO_COMMAND: dict[str, CommandName] = AGENT_ACTION_CONTRACTS.tool_to_command
 
 APPLICATION_COMMAND_TOOLS = AGENT_ACTION_CONTRACTS.tool_names_for_kind(
     AgentExecutionKind.APPLICATION_COMMAND
-)
-READ_ONLY_TOOLS = AGENT_ACTION_CONTRACTS.tool_names_for_kind(
-    AgentExecutionKind.READ_ONLY
 )
 UI_REQUEST_TOOLS = AGENT_ACTION_CONTRACTS.tool_names_for_kind(
     AgentExecutionKind.UI_REQUEST
@@ -269,6 +288,19 @@ def build_agent_tool_policy(
     runtime: ApplicationToolRuntime | None = None,
 ) -> dict[str, ToolAvailability]:
     """Return agent tool availability from the ApplicationService policy."""
+    current = _policy_publication(study, runtime, publication)
+    capabilities = current.effective_capabilities
+    return {
+        name: _tool_availability(name, current, capabilities)
+        for name in (*TOOL_TO_COMMAND, "switch_panel")
+    }
+
+
+def _policy_publication(
+    study: Any,
+    runtime: ApplicationToolRuntime | None,
+    publication: ApplicationViewPublication | None = None,
+) -> ApplicationViewPublication:
     application_runtime = _resolve_application_tool_runtime(study, runtime)
     if application_runtime is None:
         raise CapabilityPolicyUnavailableError(
@@ -276,44 +308,32 @@ def build_agent_tool_policy(
             "ApplicationToolRuntime.",
         )
 
-    current = publication
-    if current is None:
-        current = application_runtime.get_view_publication()
-    return _build_agent_tool_policy_from_publication(current)
+    if publication is not None:
+        return publication
+    return application_runtime.get_view_publication()
 
 
-def _build_agent_tool_policy_from_publication(
+def _tool_availability(
+    tool_name: str,
     publication: ApplicationViewPublication,
-) -> dict[str, ToolAvailability]:
-    """Build one tool policy from a single committed application generation."""
-    app_policy = publication.effective_capabilities
-    tool_policy: dict[str, ToolAvailability] = {}
-    for tool_name, command_name in TOOL_TO_COMMAND.items():
-        capability = app_policy.get(command_name)
-        tool_policy[tool_name] = _from_capability(tool_name, command_name, capability)
-    tool_policy["switch_panel"] = ToolAvailability(
-        tool_name="switch_panel",
-        enabled=True,
-        read_only=True,
-    )
-    if not publication.usable:
-        reason = publication.public_unavailable_reason or (
-            PUBLIC_VIEW_UNAVAILABLE_MESSAGE
+    capabilities: CapabilityPolicy,
+) -> ToolAvailability:
+    if tool_name == "switch_panel":
+        return ToolAvailability(tool_name="switch_panel", enabled=True, read_only=True)
+    command = TOOL_TO_COMMAND.get(tool_name)
+    if command is None:
+        return ToolAvailability(
+            tool_name=tool_name,
+            enabled=False,
+            reasons=("Tool is not part of the unified ApplicationService surface.",),
         )
-        tool_policy = {
-            name: (
-                availability
-                if name == "switch_panel"
-                else replace(
-                    availability,
-                    enabled=False,
-                    reasons=(reason,),
-                    can_auto_execute=False,
-                )
-            )
-            for name, availability in tool_policy.items()
-        }
-    return tool_policy
+    availability = _from_capability(tool_name, command, capabilities.get(command))
+    if publication.usable:
+        return availability
+    reason = publication.public_unavailable_reason or PUBLIC_VIEW_UNAVAILABLE_MESSAGE
+    return replace(
+        availability, enabled=False, reasons=(reason,), can_auto_execute=False
+    )
 
 
 def get_application_context(
@@ -327,24 +347,15 @@ def get_application_context(
     if application_runtime is None:
         return None
     publication = application_runtime.get_view_publication()
-    policy = _build_agent_tool_policy_from_publication(publication)
-    availability = policy.get(
-        tool_name,
-        ToolAvailability(
-            tool_name=tool_name,
-            enabled=False,
-            reasons=("Tool is not part of the unified ApplicationService surface.",),
-        ),
-    )
-    policy_error = None
-    if not publication.usable:
-        policy_error = publication.public_unavailable_reason
+    capabilities = publication.effective_capabilities
     return ToolAvailabilityContext(
-        availability=availability,
+        availability=_tool_availability(tool_name, publication, capabilities),
         state=publication.state.to_dict(),
         generation=publication.generation,
-        policy_error=policy_error,
-        capabilities=publication.effective_capabilities,
+        policy_error=None
+        if publication.usable
+        else publication.public_unavailable_reason,
+        capabilities=capabilities,
     )
 
 
@@ -355,57 +366,37 @@ def get_tool_availability(
     runtime: ApplicationToolRuntime | None = None,
 ) -> ToolAvailability:
     """Return a single tool availability record."""
-    policy = build_agent_tool_policy(study, runtime=runtime)
-    if tool_name in policy:
-        return policy[tool_name]
-    return ToolAvailability(
-        tool_name=tool_name,
-        enabled=False,
-        reasons=("Tool is not part of the unified ApplicationService surface.",),
+    publication = _policy_publication(study, runtime)
+    return _tool_availability(
+        tool_name, publication, publication.effective_capabilities
     )
 
 
-def normalize_tool_result(
+def checked_application_result(
     study: Any,
     tool_name: str,
-    raw_result: Any,
-    availability: ToolAvailability | None = None,
-    state: dict[str, Any] | None = None,
-    *,
-    runtime: ApplicationToolRuntime | None = None,
-) -> result_contract.ToolCommandResult | UiRequest:
-    """Convert a real tool return value into a structured agent result."""
-    if type(raw_result) is result_contract.ToolCommandResult:
-        return raw_result
-    if type(raw_result) is UiRequest:
-        return raw_result
-
-    if availability is None:
-        try:
-            availability = get_tool_availability(
-                study,
-                tool_name,
-                runtime=runtime,
-            )
-        except CapabilityPolicyUnavailableError:
-            availability = None
-
-    capability = availability.to_dict() if availability else None
+    result: object,
+    context: ToolAvailabilityContext,
+    runtime: ApplicationToolRuntime | None,
+) -> result_contract.ToolCommandResult:
+    """Use the same availability snapshot for invocation and result validation."""
+    if type(result) is result_contract.ToolCommandResult:
+        return result
+    if result is None:
+        raise TypeError("Mapped application command returned no result")
+    if type(result) is UiRequest:
+        raise TypeError("Application command returned an unexpected UI request")
     return result_contract.ToolCommandResult.failure(
         tool_name,
         "The assistant tool returned an invalid result contract.",
-        command_name=(
-            availability.command_name
-            if availability
-            else _command_name_for_tool(tool_name)
-        ),
-        state=(
-            state if state is not None else _state_snapshot_dict(study, runtime=runtime)
-        ),
-        capability=capability,
+        command_name=context.availability.command_name,
+        state=context.state
+        if context.state is not None
+        else _state_snapshot_dict(study, runtime=runtime),
+        capability=context.availability.to_dict(),
         error_type="contract",
         recoverable=False,
-        diagnostics={"returned_type": _public_unsupported_result_type(raw_result)},
+        diagnostics={"returned_type": _public_unsupported_result_type(result)},
     )
 
 
@@ -430,13 +421,12 @@ def execute_application_tool_command(
     if contract.execution_kind is not AgentExecutionKind.APPLICATION_COMMAND:
         return None
 
+    mapped_command = contract.capability_command
+    if mapped_command is None:  # guarded by registry validation
+        raise RuntimeError(f"Application tool '{tool_name}' has no capability command.")
+
     application_runtime = _resolve_application_tool_runtime(study, runtime)
     if application_runtime is None:
-        mapped_command = contract.capability_command
-        if mapped_command is None:  # guarded by registry validation
-            raise RuntimeError(
-                f"Application tool '{tool_name}' has no capability command."
-            )
         failure = APPLICATION_TOOL_RUNTIME_REQUIRED_FAILURE
         return result_contract.ToolCommandResult.failure(
             tool_name,
@@ -454,55 +444,12 @@ def execute_application_tool_command(
             },
         )
 
-    command_params = dict(params)
     input_error: str | None = None
     try:
-        command = _command_for_tool(tool_name, command_params)
+        command = _command_for_tool(tool_name, params)
     except TrainingInputContractError as exc:
         command = None
         input_error = str(exc)
-    if command is None:
-        mapped_command = contract.capability_command
-        if mapped_command is None:  # guarded by registry validation
-            raise RuntimeError(
-                f"Application tool '{tool_name}' has no capability command."
-            )
-
-        if availability is None:
-            try:
-                availability = get_tool_availability(
-                    study,
-                    tool_name,
-                    runtime=application_runtime,
-                )
-            except CapabilityPolicyUnavailableError:
-                return None
-
-        if not availability.enabled:
-            return blocked_tool_result(
-                tool_name,
-                availability,
-                state=(
-                    state
-                    if state is not None
-                    else _state_snapshot_dict(study, runtime=application_runtime)
-                ),
-            )
-
-        return result_contract.ToolCommandResult.failure(
-            tool_name,
-            input_error or "Required inputs are missing for this workflow command.",
-            command_name=mapped_command.value,
-            state=(
-                state
-                if state is not None
-                else _state_snapshot_dict(study, runtime=application_runtime)
-            ),
-            capability=availability.to_dict(),
-            error_type="input",
-            recoverable=True,
-        )
-
     if availability is None:
         try:
             availability = get_tool_availability(
@@ -513,10 +460,27 @@ def execute_application_tool_command(
         except CapabilityPolicyUnavailableError:
             availability = None
 
+    if command is None:
+        if availability is None:
+            return None
+        if state is None:
+            state = _state_snapshot_dict(study, runtime=application_runtime)
+        if not availability.enabled:
+            return blocked_tool_result(tool_name, availability, state=state)
+
+        return result_contract.ToolCommandResult.failure(
+            tool_name,
+            input_error or "Required inputs are missing for this workflow command.",
+            command_name=mapped_command.value,
+            state=state,
+            capability=availability.to_dict(),
+            error_type="input",
+            recoverable=True,
+        )
+
     result = application_runtime.execute(command)
     result_availability = availability
-    mapped_command = TOOL_TO_COMMAND.get(tool_name)
-    if mapped_command is not None and hasattr(result.state, "state_reliable"):
+    if hasattr(result.state, "state_reliable"):
         capability = build_capability_policy(result.state).get(mapped_command)
         result_availability = _from_capability(
             tool_name,
@@ -535,12 +499,6 @@ def _command_for_tool(
     params: dict[str, Any],
 ) -> Command | None:
     """Build an ApplicationService command for a supported agent tool."""
-    contract = AGENT_ACTION_CONTRACTS.contract_for(tool_name)
-    if (
-        contract is None
-        or contract.execution_kind is not AgentExecutionKind.APPLICATION_COMMAND
-    ):
-        return None
     if tool_name == "apply_bandpass_filter":
         low_freq = params.get("low_freq")
         high_freq = params.get("high_freq")
@@ -570,23 +528,16 @@ def _command_for_tool(
             rate=int(rate),
         )
 
-    if tool_name == "normalize_data":
+    if tool_name in ("normalize_data", "set_reference"):
         method = params.get("method")
         if method is None:
             return None
-        return PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method=str(method),
+        operation = (
+            PreprocessOperation.NORMALIZE
+            if tool_name == "normalize_data"
+            else PreprocessOperation.REREFERENCE
         )
-
-    if tool_name == "set_reference":
-        method = params.get("method")
-        if method is None:
-            return None
-        return PreprocessCommand(
-            operation=PreprocessOperation.REREFERENCE,
-            method=str(method),
-        )
+        return PreprocessCommand(operation=operation, method=str(method))
 
     if tool_name == "reset_preprocessing":
         return ResetPreprocessCommand(
@@ -657,11 +608,6 @@ def _from_capability(
             capability.blocks_downstream_until_confirmed
         ),
     )
-
-
-def _command_name_for_tool(tool_name: str) -> str | None:
-    command_name = TOOL_TO_COMMAND.get(tool_name)
-    return command_name.value if command_name else None
 
 
 def _state_snapshot_dict(

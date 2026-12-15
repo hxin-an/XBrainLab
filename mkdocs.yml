@@ -33,15 +33,6 @@ extra_javascript:
   - https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js
   - javascripts/mermaid-init.js
 
-exclude_docs: |
-  agent/**
-  api/**
-  development/**
-  getting-started/**
-  reference/**
-  contributing.md
-  architecture/overview.md
-
 nav:
   - 首頁: index.md
   - 開發者入門:
@@ -51,7 +42,7 @@ nav:
       - 測試與驗證: developer/testing.md
       - 變更與驗證流程: developer/change-workflow.md
   - 專案現況:
-      - 目前真相: current.md
+      - 功能與限制: current.md
       - 下一步: planning/now.md
   - 目前架構:
       - 架構總覽: architecture/README.md
@@ -61,9 +52,8 @@ nav:
       - Assistant 現況: architecture/agent.md
   - 驗證:
       - 驗證策略: validation/README.md
-      - Assistant 判分工程校準: validation/assistant_benchmark_calibration.md
+      - MOABB 驗證清單: validation/moabb-inventory.md
   - 產品方向:
-      - Roadmap: planning/roadmap.md
       - 目標總覽: target/README.md
       - 目標架構: target/architecture.md
       - 產品需求: target/requirements.md
@@ -71,21 +61,8 @@ nav:
       - Assistant 目標: target/agent.md
       - Training 目標: target/training.md
       - 決策紀錄: decisions/README.md
-  - 研究:
-      - EEG Import / Label Design: research/bci_eeg_import_label_design_source.md
-  - 歷史:
-      - 歷史索引: records/README.md
 plugins:
   - search
-  - mkdocstrings:
-      handlers:
-        python:
-          options:
-            show_source: true
-            show_root_heading: true
-            heading_level: 2
-            docstring_style: google
-            members_order: source
 
 markdown_extensions:
   - admonition

@@ -11,10 +11,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
+from tests.assistant_runtime import local_launch_spec, ready_local_runtime
 from XBrainLab.llm.agent import worker as worker_module
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationRequest,
@@ -24,16 +24,12 @@ from XBrainLab.llm.agent.turn import (
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_coordinator import (
     AssistantRuntimeCoordinator,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
-    AssistantRuntimeActivationRequest,
     AssistantRuntimeLifecycle,
 )
 
@@ -141,20 +137,11 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
     old_owner = _ReadyOwner(initial_spec.build_config())
     worker.engine = cast(Any, old_owner)
     worker._runtime_launch_spec = initial_spec
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=initial_spec.model_id,
-        )
-    )
-    target = AssistantRuntimeActivationRequest.from_launch_spec(
-        replace(
-            initial_spec,
-            model_id="ibm-granite/granite-3.3-2b-instruct",
-            requested_model_id="ibm-granite/granite-3.3-2b-instruct",
-        ),
+    coordinator.accept_worker_snapshot(ready_local_runtime(initial_spec.model_id))
+    target = replace(
+        initial_spec,
+        model_id="ibm-granite/granite-3.3-2b-instruct",
+        requested_model_id="ibm-granite/granite-3.3-2b-instruct",
         activation_id=2,
     )
     failed = _FailedOwner(target.build_config())
@@ -164,7 +151,7 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
         worker_module, "LocalRuntimeProcessOwner", lambda _config: failed
     )
     monkeypatch.setattr(LLMConfig, "save_to_file", lambda _self: True)
-    coordinator.begin_loading(target, activation_id=2)
+    coordinator.begin_loading(target)
 
     worker.reinitialize_agent(target)
     qtbot.waitUntil(lambda: worker.runtime_load_thread is None, timeout=1_000)
@@ -213,9 +200,7 @@ def test_repeated_initialization_does_not_announce_allocated_owner_as_ready(
     qtbot, monkeypatch
 ):
     worker = AgentWorker()
-    spec = AssistantRuntimeActivationRequest.from_launch_spec(
-        _launch_spec(), activation_id=1
-    )
+    spec = replace(_launch_spec(), activation_id=1)
     owner = _BlockingLoadOwner(spec.build_config())
     monkeypatch.setattr(
         worker_module, "LocalRuntimeProcessOwner", lambda _config: owner
@@ -237,13 +222,7 @@ def test_repeated_initialization_does_not_announce_allocated_owner_as_ready(
         worker.deleteLater()
 
 
-@pytest.mark.parametrize(
-    "terminal", ["failed", "shutdown_failed", "shutdown_succeeded", "restart"]
-)
-@pytest.mark.parametrize("close_raises", [False, True])
-def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
-    terminal, close_raises
-):
+def _retained_owner(worker, spec, *, close_raises=False):
     class _UnstoppedOwner(_ReadyOwner):
         def __init__(self, config):
             super().__init__(config)
@@ -257,15 +236,24 @@ def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
                 raise OSError("owned process join failed")
             return self.allow_close
 
-    worker = AgentWorker()
-    spec = AssistantRuntimeActivationRequest.from_launch_spec(
-        _launch_spec(), activation_id=1
-    )
     owner = _UnstoppedOwner(spec.build_config())
     worker.engine = cast(Any, owner)
     worker._runtime_launch_spec = spec
     load_thread = worker_module.RuntimeLoadThread(cast(Any, owner))
     worker.runtime_load_thread = load_thread
+    return owner, load_thread
+
+
+@pytest.mark.parametrize(
+    "terminal", ["failed", "shutdown_failed", "shutdown_succeeded", "restart"]
+)
+@pytest.mark.parametrize("close_raises", [False, True])
+def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
+    terminal, close_raises
+):
+    worker = AgentWorker()
+    spec = replace(_launch_spec(), activation_id=1)
+    owner, load_thread = _retained_owner(worker, spec, close_raises=close_raises)
     snapshots = []
     worker.runtime_snapshot_changed.connect(snapshots.append)
     worker._shutdown_requested = terminal.startswith("shutdown")
@@ -293,13 +281,6 @@ def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
 
 
 def test_unready_retained_owner_blocks_model_deletion_until_cleanup_succeeds():
-    class _UnstoppedOwner(_ReadyOwner):
-        active_backend = None
-        allow_close = False
-
-        def close(self, wait_timeout=0.25):
-            return self.allow_close
-
     worker = AgentWorker()
     lifecycle = AssistantRuntimeLifecycle(
         study=object(), controller_factory=lambda _study: worker
@@ -307,13 +288,7 @@ def test_unready_retained_owner_blocks_model_deletion_until_cleanup_succeeds():
     lifecycle._controller = worker
     worker.runtime_snapshot_changed.connect(lifecycle.accept_runtime_snapshot)
     spec = _launch_spec()
-    owner = _UnstoppedOwner(spec.build_config())
-    owner.active_backend = None
-    worker.engine = cast(Any, owner)
-    worker._runtime_launch_spec = spec
-    load_thread = worker_module.RuntimeLoadThread(cast(Any, owner))
-    worker.runtime_load_thread = load_thread
-
+    owner, load_thread = _retained_owner(worker, spec)
     worker._on_runtime_load_failed(load_thread, RuntimeError("load failed"))
 
     assert worker.engine is owner
@@ -337,15 +312,7 @@ def test_unready_retained_owner_blocks_model_deletion_until_cleanup_succeeds():
 
 def _launch_spec() -> AssistantRuntimeLaunchSpec:
     config = LLMConfig()
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=config.model_name,
-        model_id=config.model_name,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Local runtime ready.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, "Local runtime ready.")
 
 
 def test_generation_is_not_started_before_owned_runtime_is_ready() -> None:

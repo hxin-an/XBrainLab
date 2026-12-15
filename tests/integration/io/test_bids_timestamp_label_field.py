@@ -7,12 +7,22 @@ generic flash codes reused by more than one reviewed ``trial_id`` class.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import mne
 import numpy as np
 import pytest
 
+from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    execute_ok,
+    flash_class_event_samples,
+    flash_trial_choices,
+    inherited_flash_dataset,
+    preview_bids,
+    write_flash_bids,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -23,132 +33,25 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
 )
 
-
-def _write_brainvision_bids_with_generic_flash_codes(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path]:
-    root = tmp_path / "bids"
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps(
-            {"Name": "timestamp label-field regression", "BIDSVersion": "1.10.0"}
-        ),
-        encoding="utf-8",
-    )
-    eeg = eeg_dir / "sub-01_task-cvep_eeg.vhdr"
-    # A real tiny recording without a dependency on the optional pybv exporter.
-    eeg.with_suffix(".eeg").write_bytes(np.zeros((1_000, 2), dtype="<f4").tobytes())
-    eeg.write_text(
-        "Brain Vision Data Exchange Header File Version 1.0\n"
-        "[Common Infos]\nCodepage=UTF-8\n"
-        f"DataFile={eeg.with_suffix('.eeg').name}\n"
-        f"MarkerFile={eeg.with_suffix('.vmrk').name}\n"
-        "DataFormat=BINARY\nDataOrientation=MULTIPLEXED\n"
-        "NumberOfChannels=2\nSamplingInterval=10000\n"
-        "[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n"
-        "[Channel Infos]\nCh1=C3,,1,µV\nCh2=C4,,1,µV\n",
-        encoding="utf-8",
-    )
-    eeg.with_suffix(".vmrk").write_text(
-        "Brain Vision Data Exchange Marker File, Version 1.0\n"
-        "[Common Infos]\nCodepage=UTF-8\n"
-        f"DataFile={eeg.with_suffix('.eeg').name}\n"
-        "[Marker Infos]\n"
-        "Mk1=Comment,0.0,101,1,0\nMk2=Comment,1.0,201,1,0\n"
-        "Mk3=Comment,0.0,301,1,0\nMk4=Comment,1.0,401,1,0\n",
-        encoding="utf-8",
-    )
-    events = eeg_dir / "sub-01_task-cvep_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\ttrial_id\n"
-        "1.0\t0\t0.0\t1\t0\n"
-        "2.0\t0\t1.0\t2\tn/a\n"
-        "3.0\t0\t0.0\t1\t1\n"
-        "4.0\t0\t1.0\t2\tn/a\n",
-        encoding="utf-8",
-    )
-    events.with_suffix(".json").write_text(
-        json.dumps(
-            {
-                "trial_id": {
-                    "Description": "Source-owned target ID at a trial onset.",
-                    "Levels": {"0": "Target 0", "1": "Target 1"},
-                },
-                "value": {"Description": "Generic binary flash code, not a class."},
-            }
-        ),
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-cvep_channels.tsv").write_text(
-        "name\ttype\tunits\tstatus\nC3\tEEG\tuV\tgood\nC4\tEEG\tuV\tgood\n",
-        encoding="utf-8",
-    )
-    return root, eeg, events
-
-
-def _choices(eeg: Path, events: Path) -> dict[str, object]:
-    return {
-        "selected_eeg_files": [str(eeg)],
-        "label_carrier_choices": {
-            str(events): {
-                "label_field": "trial_id",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "time_field",
-                "granularity": "trial",
-                "value_decisions": {
-                    "0": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Target 0",
-                    },
-                    "1": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Target 1",
-                    },
-                },
-            }
-        },
-    }
-
-
-def _class_event_samples(service: ApplicationService) -> dict[str, list[int]]:
-    events, event_id = service.study.loaded_data_list[0].get_event_list()
-    return {
-        name: events[events[:, 2] == code, 0].tolist()
-        for name, code in event_id.items()
-        if name in {"Target 0", "Target 1"}
-    }
+TARGET_SAMPLES = {"Target 0": [100], "Target 1": [300]}
 
 
 def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recipe(
     tmp_path: Path,
 ) -> None:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    root, eeg, events = write_flash_bids(tmp_path)
     eeg.with_suffix(".json").write_text(
         '{"RecordingType": "continuous"}', encoding="utf-8"
     )
     recipe = tmp_path / "trial-id-recipe.json"
-    writer = ApplicationService()
-    try:
-        assert writer.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = writer.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as writer:
+        preview = preview_bids(writer, root, flash_trial_choices(eeg, events))
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
             0
         ]
         assert reviewed["event_code_class_map"] == {}
-        assert writer.execute(ValidateInterpretationCommand()).ok
-        applied = writer.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
-        assert _class_event_samples(writer) == {"Target 0": [100], "Target 1": [300]}
+        apply_reviewed(writer)
+        assert flash_class_event_samples(writer) == TARGET_SAMPLES
         annotations = {
             str(description).removeprefix("Comment/")
             for description in writer.study.loaded_data_list[0]
@@ -161,36 +64,25 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
             "Target 0",
             "Target 1",
         }
-        assert writer.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
+        execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
         identity = json.loads(recipe.read_text(encoding="utf-8"))["content_identity"]
         assert "bids_eeg_json" in {item["role"] for item in identity["files"]}
-    finally:
-        writer.close()
 
-    replay = ApplicationService()
-    try:
-        assert replay.execute(ReloadInterpretationRecipeCommand(str(recipe))).ok
-        assert replay.execute(ValidateInterpretationCommand()).ok
-        reapplied = replay.execute(ApplyInterpretationCommand(confirmed=True))
-        assert reapplied.ok, reapplied.message
-        assert _class_event_samples(replay) == {"Target 0": [100], "Target 1": [300]}
-    finally:
-        replay.close()
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+        apply_reviewed(replay)
+        assert flash_class_event_samples(replay) == TARGET_SAMPLES
 
 
 def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
     tmp_path: Path,
 ) -> None:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
-    choices = _choices(eeg, events)
-    carrier = choices["label_carrier_choices"][str(events)]
-    carrier["placement_method"] = "event_code"
-    carrier["anchor"] = "value"
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+    root, eeg, events = write_flash_bids(tmp_path)
+    choices = flash_trial_choices(
+        eeg, events, anchor="value", placement_method="event_code"
+    )
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, choices)
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
             0
         ]
@@ -198,13 +90,10 @@ def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
             issue["code"] == "event_code_has_multiple_classes"
             for issue in reviewed["issues"]
         )
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok
+        execute_ok(service, ValidateInterpretationCommand())
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert not applied.ok
         assert "multiple classes" in applied.message
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -217,52 +106,37 @@ def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
 def test_bids_sample_index_choices_survive_fresh_recipe_replay(
     tmp_path: Path, base: str, origin: str, samples: tuple[int, int]
 ) -> None:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    root, eeg, events = write_flash_bids(tmp_path)
     events.write_text(
         "onset\tduration\ttrial_id\tsample\n"
         f"1\t0\t0\t{samples[0]}\n3\t0\t1\t{samples[1]}\n",
         encoding="utf-8",
     )
-    choices = _choices(eeg, events)
-    choices["label_carrier_choices"][str(events)].update(
+    choices = flash_trial_choices(
+        eeg,
+        events,
         anchor="sample",
         time_model="sample_index",
         sample_index_base=base,
         sample_index_origin=origin,
     )
     recipe = tmp_path / "sample-index-recipe.json"
-    writer = ApplicationService()
-    try:
-        assert writer.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert writer.execute(PreviewInterpretationCommand(choices=choices)).ok
-        assert writer.execute(ValidateInterpretationCommand()).ok
-        applied = writer.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
-        assert _class_event_samples(writer) == {"Target 0": [100], "Target 1": [300]}
-        assert writer.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
-    finally:
-        writer.close()
+    with closing(ApplicationService()) as writer:
+        preview_bids(writer, root, choices)
+        apply_reviewed(writer)
+        assert flash_class_event_samples(writer) == TARGET_SAMPLES
+        execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
 
-    replay = ApplicationService()
-    try:
-        reloaded = replay.execute(ReloadInterpretationRecipeCommand(str(recipe)))
-        assert reloaded.ok, reloaded.message
-        assert replay.execute(ValidateInterpretationCommand()).ok
-        reapplied = replay.execute(ApplyInterpretationCommand(confirmed=True))
-        assert reapplied.ok, reapplied.message
-        assert _class_event_samples(replay) == {"Target 0": [100], "Target 1": [300]}
-    finally:
-        replay.close()
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+        apply_reviewed(replay)
+        assert flash_class_event_samples(replay) == TARGET_SAMPLES
 
 
 def test_shared_bids_sample_indexes_are_converted_for_each_recording(
     tmp_path: Path,
 ) -> None:
-    from tests.integration.io.test_bids_inherited_sidecars import (
-        _inherited_dataset,
-    )
-
-    root, recordings, choices, waveform, _channels = _inherited_dataset(
+    root, recordings, choices, waveform, _channels = inherited_flash_dataset(
         tmp_path, multiple=True
     )
     second = recordings[1]
@@ -285,8 +159,7 @@ def test_shared_bids_sample_indexes_are_converted_for_each_recording(
     )
     recipe = tmp_path / "shared-sample-recipe.json"
     for replay in (False, True):
-        service = ApplicationService()
-        try:
+        with closing(ApplicationService()) as service:
             if replay:
                 result = service.execute(ReloadInterpretationRecipeCommand(str(recipe)))
             else:
@@ -295,9 +168,7 @@ def test_shared_bids_sample_indexes_are_converted_for_each_recording(
                 ).ok
                 result = service.execute(PreviewInterpretationCommand(choices=choices))
             assert result.ok, result.message
-            assert service.execute(ValidateInterpretationCommand()).ok
-            applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-            assert applied.ok, applied.message
+            apply_reviewed(service)
             assert len(service.study.loaded_data_list) == 2
             for loaded, expected_sfreq in zip(
                 service.study.loaded_data_list, (100.0, 200.0), strict=True
@@ -311,37 +182,31 @@ def test_shared_bids_sample_indexes_are_converted_for_each_recording(
                     for name, code in classes.items()
                 } == {"Target 0": [100], "Target 1": [300]}
             if not replay:
-                assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
-        finally:
-            service.close()
+                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
 
 
 @pytest.mark.parametrize("sample", ["1000", "100.5"])
 def test_bids_selected_sample_anchor_is_checked_before_apply(
     tmp_path: Path, sample: str
 ) -> None:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    root, eeg, events = write_flash_bids(tmp_path)
     events.write_text(
         f"onset\tduration\ttrial_id\tsample\n1\t0\t0\t100\n3\t0\t1\t{sample}\n",
         encoding="utf-8",
     )
-    choices = _choices(eeg, events)
-    choices["label_carrier_choices"][str(events)].update(
+    choices = flash_trial_choices(
+        eeg,
+        events,
         anchor="sample",
         time_model="sample_index",
         sample_index_base="zero_based",
         sample_index_origin="recording_relative",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(PreviewInterpretationCommand(choices=choices)).ok
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok, validation.message
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, choices)
+        validation = execute_ok(service, ValidateInterpretationCommand())
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert service.study.loaded_data_list == []
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -354,9 +219,7 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
     """A controlled FIF exercises nonzero first_samp, not BIDS format coverage."""
     from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
 
-    root, brainvision, events = _write_brainvision_bids_with_generic_flash_codes(
-        tmp_path
-    )
+    root, brainvision, events = write_flash_bids(tmp_path)
     eeg = brainvision.with_suffix(".fif")
     mne.io.RawArray(
         np.zeros((2, 1000)),
@@ -370,20 +233,18 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
         f"3\t{bids_duration}\t1\t{first_sample + 300}\t{first_sample + 350}\n",
         encoding="utf-8",
     )
-    choices = _choices(eeg, events)
-    choices["label_carrier_choices"][str(events)].update(
+    choices = flash_trial_choices(
+        eeg,
+        events,
         anchor="sample",
         duration_field="end",
         time_model="sample_index",
         sample_index_base="zero_based",
         sample_index_origin="absolute",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(PreviewInterpretationCommand(choices=choices)).ok
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok, validation.message
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, choices)
+        validation = execute_ok(service, ValidateInterpretationCommand())
         if first_sample < 0:
             # Preserve the existing BIDS apply policy rejecting raw negative samples.
             assert (
@@ -391,9 +252,8 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
             )
             assert service.study.loaded_data_list == []
             return
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
-        assert _class_event_samples(service) == {
+        execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+        assert flash_class_event_samples(service) == {
             "Target 0": [first_sample + 100],
             "Target 1": [first_sample + 300],
         }
@@ -409,8 +269,6 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
         ]
         assert class_durations == [0.5, 0.5]
         assert loaded.get_runtime_detail(EPOCH_HINT_KEY)["duration_stats"]["max"] == 0.5
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -425,8 +283,8 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
 def test_bids_rejects_unapplicable_timestamp_choices_during_review(
     tmp_path: Path, case: str, expected_issue: str
 ) -> None:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
-    choices = _choices(eeg, events)
+    root, eeg, events = write_flash_bids(tmp_path)
+    choices = flash_trial_choices(eeg, events)
     carrier = choices["label_carrier_choices"][str(events)]
     if case == "bad_class":
         carrier["value_decisions"]["0"]["class_name"] = "Badminton"
@@ -452,17 +310,13 @@ def test_bids_rejects_unapplicable_timestamp_choices_during_review(
             encoding="utf-8",
         )
     original_events = events.read_bytes()
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, choices)
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
             0
         ]
         assert expected_issue in {issue["code"] for issue in reviewed["issues"]}
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok, validation.message
+        validation = execute_ok(service, ValidateInterpretationCommand())
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert validation.state.interpretation.blocked_reasons
         assert service.study.loaded_data_list == []
@@ -470,27 +324,20 @@ def test_bids_rejects_unapplicable_timestamp_choices_during_review(
         assert not applied.ok
         assert service.study.loaded_data_list == []
         assert events.read_bytes() == original_events
-    finally:
-        service.close()
 
 
 def test_bids_point_on_last_stored_sample_remains_applicable(tmp_path: Path) -> None:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    root, eeg, events = write_flash_bids(tmp_path)
     events.write_text(
         "onset\tduration\ttrial_id\n1\t0\t0\n9.99\t0\t1\n",
         encoding="utf-8",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        ).ok
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, flash_trial_choices(eeg, events))
+        validation = execute_ok(service, ValidateInterpretationCommand())
         assert not validation.state.interpretation.blocked_reasons
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
-        assert _class_event_samples(service) == {"Target 0": [100], "Target 1": [999]}
-    finally:
-        service.close()
+        execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+        assert flash_class_event_samples(service) == {
+            "Target 0": [100],
+            "Target 1": [999],
+        }

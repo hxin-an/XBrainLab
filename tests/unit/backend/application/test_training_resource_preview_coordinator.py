@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from threading import Event
+from dataclasses import dataclass, field
+from threading import Event, Thread
 from time import monotonic
 
 import pytest
@@ -26,14 +27,10 @@ from XBrainLab.backend.application.training_resource_preview_coordinator import 
 )
 
 
-def _request(
-    *,
-    request_generation: int,
-    publication_generation: int = 7,
-) -> TrainingResourcePreviewRequest:
+def _request(generation: int) -> TrainingResourcePreviewRequest:
     return TrainingResourcePreviewRequest(
-        request_generation=request_generation,
-        publication_generation=publication_generation,
+        request_generation=generation,
+        publication_generation=7,
         model_name="EEGNet",
         model_params={},
         device="cuda:0",
@@ -64,29 +61,54 @@ def _result(request: TrainingResourcePreviewRequest) -> TrainingResourcePreviewR
     )
 
 
-def test_close_cancels_active_and_pending_owned_preview_then_retry_succeeds() -> None:
-    registry = OwnedWorkRegistry()
-    first_started = Event()
-    release_first = Event()
-    estimate_calls: list[int] = []
+def _assert_idle(coordinator: TrainingResourcePreviewCoordinator) -> None:
+    assert coordinator.background_work_snapshot() == {
+        "idle": True,
+        "remaining_workers": 0,
+        "alive_workers": 0,
+        "active_jobs": 0,
+        "pending_jobs": 0,
+    }
 
-    def estimate(request, _context):
-        estimate_calls.append(request.request_generation)
-        owned_work_checkpoint("Estimating training preview resources")
+
+@dataclass
+class _HeldEstimate:
+    """Block the first request so callers can queue, cancel or invalidate it."""
+
+    checkpoints: bool = False
+    generation: int = 7
+    request: TrainingResourcePreviewRequest = field(default_factory=lambda: _request(1))
+    started: Event = field(default_factory=Event)
+    release: Event = field(default_factory=Event)
+    calls: list[int] = field(default_factory=list)
+
+    def estimate(
+        self,
+        request: TrainingResourcePreviewRequest,
+        _context: TrainingResourcePreviewContext,
+    ) -> TrainingResourcePreviewResult:
+        self.calls.append(request.request_generation)
+        if self.checkpoints:
+            owned_work_checkpoint("Estimating training preview resources")
         if request.request_generation == 1:
-            first_started.set()
-            assert release_first.wait(timeout=2.0)
-            owned_work_checkpoint("Verifying training preview resources")
+            self.started.set()
+            assert self.release.wait(timeout=2.0)
+            if self.checkpoints:
+                owned_work_checkpoint("Verifying training preview resources")
         return _result(request)
 
+
+def test_close_cancels_active_and_pending_owned_preview_then_retry_succeeds() -> None:
+    registry = OwnedWorkRegistry()
+    held = _HeldEstimate(checkpoints=True)
     coordinator = TrainingResourcePreviewCoordinator(
-        estimate=estimate,
+        estimate=held.estimate,
         generation_is_current=lambda _generation: True,
         registry=registry,
     )
-    active = coordinator.submit(_request(request_generation=1), _context())
-    assert first_started.wait(timeout=2.0)
-    pending = coordinator.submit(_request(request_generation=2), _context())
+    active = coordinator.submit(held.request, _context())
+    assert held.started.wait(timeout=2.0)
+    pending = coordinator.submit(_request(2), _context())
 
     assert active.operation_id != pending.operation_id
     assert registry.snapshot(active.operation_id).kind is (
@@ -105,26 +127,20 @@ def test_close_cancels_active_and_pending_owned_preview_then_retry_succeeds() ->
     with pytest.raises(PreconditionError, match="closing"):
         pending.result(timeout=0.1)
 
-    release_first.set()
+    held.release.set()
     with pytest.raises(PreconditionError, match="closing"):
         active.result(timeout=2.0)
     assert coordinator.close(timeout=2.0)
     assert registry.snapshot(active.operation_id).phase is OwnedWorkPhase.CANCELLED
     assert registry.wait_for_idle(timeout=0.0)
-    assert coordinator.background_work_snapshot() == {
-        "idle": True,
-        "remaining_workers": 0,
-        "alive_workers": 0,
-        "active_jobs": 0,
-        "pending_jobs": 0,
-    }
+    _assert_idle(coordinator)
 
     assert coordinator.cancel_close()
-    retried = coordinator.submit(_request(request_generation=3), _context())
+    retried = coordinator.submit(_request(3), _context())
     assert retried.result(timeout=2.0).request_generation == 3
     assert registry.snapshot(retried.operation_id).phase is OwnedWorkPhase.COMPLETED
     assert coordinator.close(timeout=2.0)
-    assert estimate_calls == [1, 3]
+    assert held.calls == [1, 3]
 
 
 def test_worker_start_failure_terminalizes_owned_preview(
@@ -132,28 +148,13 @@ def test_worker_start_failure_terminalizes_owned_preview(
 ) -> None:
     registry = OwnedWorkRegistry()
     operation_ids: list[str] = []
-    original_begin = registry.begin
 
-    def capture_begin(*args, **kwargs):
-        operation = original_begin(*args, **kwargs)
-        operation_ids.append(operation.operation_id)
-        return operation
-
-    monkeypatch.setattr(registry, "begin", capture_begin)
-
-    class FailingThread:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def start() -> None:
+    class UnstartableThread(Thread):
+        def start(self) -> None:
+            operation_ids.extend(op.operation_id for op in registry.active_snapshots())
             raise RuntimeError("thread unavailable")
 
-        @staticmethod
-        def is_alive() -> bool:
-            return False
-
-    monkeypatch.setattr(preview_coordinator_module, "Thread", FailingThread)
+    monkeypatch.setattr(preview_coordinator_module, "Thread", UnstartableThread)
     coordinator = TrainingResourcePreviewCoordinator(
         estimate=lambda request, _context: _result(request),
         generation_is_current=lambda _generation: True,
@@ -161,135 +162,67 @@ def test_worker_start_failure_terminalizes_owned_preview(
     )
 
     with pytest.raises(RuntimeError, match="thread unavailable"):
-        coordinator.submit(_request(request_generation=1), _context())
+        coordinator.submit(_request(1), _context())
 
     assert len(operation_ids) == 1
     assert registry.snapshot(operation_ids[0]).phase is OwnedWorkPhase.FAILED
     assert registry.active_snapshots() == ()
-    assert coordinator.background_work_snapshot() == {
-        "idle": True,
-        "remaining_workers": 0,
-        "alive_workers": 0,
-        "active_jobs": 0,
-        "pending_jobs": 0,
-    }
+    _assert_idle(coordinator)
 
 
-def test_two_clients_share_one_active_estimate() -> None:
-    estimate_started = Event()
-    release_estimate = Event()
-    estimate_calls: list[int] = []
-
-    def estimate(request, _context):
-        estimate_calls.append(request.request_generation)
-        estimate_started.set()
-        assert release_estimate.wait(timeout=2.0)
-        return _result(request)
-
+@pytest.fixture
+def active_preview():
+    held = _HeldEstimate()
     coordinator = TrainingResourcePreviewCoordinator(
-        estimate=estimate,
-        generation_is_current=lambda _generation: True,
+        estimate=held.estimate,
+        generation_is_current=lambda value: value == held.generation,
         registry=OwnedWorkRegistry(),
     )
     try:
-        request = _request(request_generation=1)
-        first = coordinator.submit(request, _context())
-        assert estimate_started.wait(timeout=2.0)
-        second = coordinator.submit(request, _context())
-
-        release_estimate.set()
-
-        first_result = first.result(timeout=2.0)
-        second_result = second.result(timeout=2.0)
-        assert first_result == second_result
-        assert first_result.receipt is not None
-        assert first_result.request_generation == request.request_generation
-        assert first_result.suggested_batch_size == request.batch_size
-        assert estimate_calls == [1]
-        assert coordinator.wait_for_idle(timeout=2.0)
+        active = coordinator.submit(held.request, _context())
+        assert held.started.wait(timeout=2.0)
+        yield coordinator, active, held
     finally:
-        release_estimate.set()
+        held.release.set()
         assert coordinator.close(timeout=2.0)
 
 
-def test_latest_pending_request_replaces_obsolete_pending_work() -> None:
-    first_started = Event()
-    release_first = Event()
-    estimate_calls: list[int] = []
-
-    def estimate(request, _context):
-        estimate_calls.append(request.request_generation)
-        if request.request_generation == 1:
-            first_started.set()
-            assert release_first.wait(timeout=2.0)
-        return _result(request)
-
-    coordinator = TrainingResourcePreviewCoordinator(
-        estimate=estimate,
-        generation_is_current=lambda _generation: True,
-        registry=OwnedWorkRegistry(),
-    )
-    try:
-        first = coordinator.submit(_request(request_generation=1), _context())
-        assert first_started.wait(timeout=2.0)
-        obsolete = coordinator.submit(_request(request_generation=2), _context())
-        latest = coordinator.submit(_request(request_generation=3), _context())
-        release_first.set()
-
-        assert first.result(timeout=2.0).request_generation == 1
-        with pytest.raises(PreconditionError, match="newer training resource preview"):
-            obsolete.result(timeout=2.0)
-        assert latest.result(timeout=2.0).request_generation == 3
-        assert estimate_calls == [1, 3]
-    finally:
-        release_first.set()
-        assert coordinator.close(timeout=2.0)
+def test_two_clients_share_one_active_estimate(active_preview):
+    coordinator, first, held = active_preview
+    request = held.request
+    second = coordinator.submit(request, _context())
+    held.release.set()
+    result = first.result(timeout=2.0)
+    assert result == second.result(timeout=2.0)
+    assert result.receipt is not None
+    assert result.request_generation == request.request_generation
+    assert result.suggested_batch_size == request.batch_size
+    assert held.calls == [1]
+    assert coordinator.wait_for_idle(timeout=2.0)
 
 
-def test_generation_is_rechecked_after_estimation() -> None:
-    estimate_started = Event()
-    release_estimate = Event()
-    current_generation = 7
-
-    def estimate(request, _context):
-        estimate_started.set()
-        assert release_estimate.wait(timeout=2.0)
-        return _result(request)
-
-    coordinator = TrainingResourcePreviewCoordinator(
-        estimate=estimate,
-        generation_is_current=lambda generation: generation == current_generation,
-        registry=OwnedWorkRegistry(),
-    )
-    try:
-        ticket = coordinator.submit(_request(request_generation=1), _context())
-        assert estimate_started.wait(timeout=2.0)
-        current_generation = 8
-        release_estimate.set()
-
-        with pytest.raises(PreconditionError, match="Training context changed"):
-            ticket.result(timeout=2.0)
-    finally:
-        release_estimate.set()
-        assert coordinator.close(timeout=2.0)
+def test_latest_pending_request_replaces_obsolete_pending_work(active_preview):
+    coordinator, first, held = active_preview
+    obsolete = coordinator.submit(_request(2), _context())
+    latest = coordinator.submit(_request(3), _context())
+    held.release.set()
+    assert first.result(timeout=2.0).request_generation == 1
+    with pytest.raises(PreconditionError, match="newer training resource preview"):
+        obsolete.result(timeout=2.0)
+    assert latest.result(timeout=2.0).request_generation == 3
+    assert held.calls == [1, 3]
 
 
-def test_close_fences_new_work_and_joins_owned_non_daemon_worker() -> None:
-    estimate_started = Event()
-    release_estimate = Event()
+def test_generation_is_rechecked_after_estimation(active_preview):
+    _, ticket, held = active_preview
+    held.generation = 8
+    held.release.set()
+    with pytest.raises(PreconditionError, match="Training context changed"):
+        ticket.result(timeout=2.0)
 
-    def estimate(request, _context):
-        estimate_started.set()
-        assert release_estimate.wait(timeout=2.0)
-        return _result(request)
 
-    coordinator = TrainingResourcePreviewCoordinator(
-        estimate=estimate,
-        generation_is_current=lambda _generation: True,
-        registry=OwnedWorkRegistry(),
-    )
-    ticket = coordinator.submit(_request(request_generation=1), _context())
-    assert estimate_started.wait(timeout=2.0)
+def test_close_fences_new_work_and_joins_owned_non_daemon_worker(active_preview):
+    coordinator, ticket, held = active_preview
     assert coordinator.background_work_snapshot() == {
         "idle": False,
         "remaining_workers": 1,
@@ -301,26 +234,20 @@ def test_close_fences_new_work_and_joins_owned_non_daemon_worker() -> None:
 
     assert coordinator.close(timeout=0.0) is False
     with pytest.raises(PreconditionError, match="closing"):
-        coordinator.submit(_request(request_generation=2), _context())
+        coordinator.submit(_request(2), _context())
 
-    release_estimate.set()
+    held.release.set()
 
     with pytest.raises(PreconditionError, match="closing"):
         ticket.result(timeout=2.0)
     assert coordinator.close(timeout=2.0)
     assert ticket.done is True
-    assert coordinator.background_work_snapshot() == {
-        "idle": True,
-        "remaining_workers": 0,
-        "alive_workers": 0,
-        "active_jobs": 0,
-        "pending_jobs": 0,
-    }
+    _assert_idle(coordinator)
     worker = coordinator.worker_thread
     assert worker is None or not worker.is_alive()
 
     assert coordinator.cancel_close() is True
-    retried = coordinator.submit(_request(request_generation=2), _context())
+    retried = coordinator.submit(_request(2), _context())
     assert retried.result(timeout=2.0).request_generation == 2
     assert coordinator.close(timeout=2.0)
 
@@ -332,9 +259,7 @@ def test_worker_exits_after_queue_becomes_idle() -> None:
         registry=OwnedWorkRegistry(),
     )
 
-    result = coordinator.submit(_request(request_generation=1), _context()).result(
-        timeout=2.0
-    )
+    result = coordinator.submit(_request(1), _context()).result(timeout=2.0)
 
     assert result.request_generation == 1
     assert coordinator.wait_for_idle(timeout=2.0)

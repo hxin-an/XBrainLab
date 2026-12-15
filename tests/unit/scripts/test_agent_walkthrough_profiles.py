@@ -5,7 +5,7 @@ from pathlib import Path
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 
-PROFILE_ROOT = Path("scripts/dev/agent_tool_walkthrough")
+PROFILE_ROOT = Path("scripts/validation/agent_tool_walkthrough")
 VALIDATION_GUIDE = Path("docs/validation/README.md")
 PROFILE_NAMES = (
     "response-presentation",

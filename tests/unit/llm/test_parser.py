@@ -2,14 +2,8 @@ import json
 
 import pytest
 
+from tests.unit.llm.examples import tool_proposal as proposal
 from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
-
-
-def proposal(tool_name="apply_bandpass_filter", parameters=None):
-    return {
-        "tool_name": tool_name,
-        "parameters": parameters if parameters is not None else {},
-    }
 
 
 def parse(value):

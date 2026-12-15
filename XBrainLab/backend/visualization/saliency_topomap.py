@@ -7,7 +7,10 @@ import numpy as np
 from matplotlib.ticker import MaxNLocator, ScalarFormatter
 
 from .base import Visualizer
-from .saliency_semantics import mean_saliency_over_trials, saliency_color_scale
+from .saliency_semantics import (
+    saliency_color_scale,
+    select_display_classes,
+)
 
 SPARSE_INTERPOLATION_CHANNEL_LIMIT = 8
 TOPOGRAPHIC_COLORBAR_RECT = (0.87, 0.20, 0.018, 0.60)
@@ -29,24 +32,8 @@ class SaliencyTopoMapViz(Visualizer):
         selected_label_key: object | None = None,
         display_mode: str = "all",
     ) -> Any:
-        """Render the topographic saliency map figure.
-
-        Args:
-            method: Name of the saliency method (e.g. ``"Gradient"``).
-            absolute: If ``True``, use absolute saliency values with a
-                ``"Reds"`` colour map; otherwise use signed values with
-                ``"coolwarm"``.
-
-        Returns:
-            matplotlib.figure.Figure: The rendered topomap figure.
-
-        Raises:
-            ValueError: If no montage positions are available.
-
-        """
-        if self.fig is None:
-            raise RuntimeError("Visualizer figure was not initialized")
-        fig = self.fig
+        """Project one trial- and time-averaged value per montage channel."""
+        fig = self._figure
         positions = self.render_data.get_montage_position()
 
         if positions is None or len(positions) == 0:
@@ -70,21 +57,10 @@ class SaliencyTopoMapViz(Visualizer):
                 "The number of channel names and montage positions must match "
                 f"({len(chs)} names, {len(pos_array)} positions).",
             )
-        saliency_by_label = self.iter_saliency_by_label(method)
-        if not saliency_by_label:
-            ax = fig.add_subplot(111)
-            ax.text(0.5, 0.5, "No saliency data for this run.", ha="center")
-            ax.set_axis_off()
-            return fig
-
         display_by_label = []
-        for label_key, label_name, raw_saliency in saliency_by_label:
-            saliency = mean_saliency_over_trials(
-                raw_saliency,
-                absolute=absolute,
-            )
-
-            # average over time
+        for label_key, label_name, saliency in self._trial_means(
+            method, absolute=absolute
+        ):
             data = saliency.mean(axis=1, dtype=np.float64)
             data_channel_count = int(data.shape[0]) if data.ndim >= 1 else 0
             if data.ndim != 1 or data_channel_count != len(chs):
@@ -96,21 +72,17 @@ class SaliencyTopoMapViz(Visualizer):
 
             display_by_label.append((label_key, label_name, data))
 
+        if not display_by_label:
+            return self._empty_plot()
         cmap, color_min, color_max = saliency_color_scale(
             method,
             [data for _label_key, _label_name, data in display_by_label],
             absolute=absolute,
             normalized=self.render_data.normalized,
         )
-        if display_mode not in {"all", "single"}:
-            raise ValueError("display_mode must be 'all' or 'single'")
-        plotted_by_label = display_by_label
-        if display_mode == "single":
-            plotted_by_label = [
-                item for item in display_by_label if item[0] == selected_label_key
-            ]
-            if not plotted_by_label:
-                raise ValueError("Selected saliency class is not available.")
+        plotted_by_label = select_display_classes(
+            display_by_label, display_mode, selected_label_key
+        )
         visible_label_number = len(plotted_by_label)
         rows = 1 if visible_label_number <= self.MIN_LABEL_NUMBER_FOR_MULTI_ROW else 2
         cols = int(np.ceil(visible_label_number / rows))

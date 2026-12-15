@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from threading import Lock
 from typing import Any
+from weakref import ref
 
 from XBrainLab.backend.utils.logger import logger
 
@@ -96,6 +97,30 @@ class Observable:
                 self._observers[event_name] = []
             if callback not in self._observers[event_name]:
                 self._observers[event_name].append(callback)
+
+    def subscribe_with_cleanup(
+        self, event_name: str, callback: Callable[..., object]
+    ) -> Callable[[], None]:
+        """Subscribe and return a release action that weakly references this source."""
+        source_ref = ref(self)
+
+        def remove() -> None:
+            source = source_ref()
+            if source is not None:
+                source.unsubscribe(event_name, callback)
+
+        try:
+            self.subscribe(event_name, callback)
+        except BaseException:
+            # Preserve the registration error even if releasing the callback also fails.
+            try:
+                remove()
+            except Exception:
+                logger.debug(
+                    "Could not undo interrupted observer registration", exc_info=True
+                )
+            raise
+        return remove
 
     def unsubscribe(self, event_name: str, callback: Callable) -> None:
         """Unsubscribe a callback function from an event.

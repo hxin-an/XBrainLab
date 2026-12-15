@@ -13,7 +13,7 @@ import logging
 import os
 import tempfile
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,8 +26,7 @@ from XBrainLab.llm.core.model_catalog import (
 )
 from XBrainLab.platform_paths import (
     SETTINGS_FILENAME,
-    user_model_cache_dir,
-    user_settings_path,
+    UserPaths,
 )
 
 
@@ -41,19 +40,11 @@ def _cuda_available() -> bool:
         return False
 
 
-@dataclass
-class AssistantRuntimeSelection:
-    """Structured runtime-selection truth for the assistant stack.
-
-    ``backend_mode`` drives actual backend loading and generation.
-    ``model_id`` identifies the concrete model inside that backend family.
-    ``ui_active_mode`` remains as a compatibility field for UI callers; in
-    the product runtime it is always ``local``.
-    """
-
-    backend_mode: str
-    model_id: str
-    ui_active_mode: str
+@dataclass(frozen=True)
+class _LocalBackendStatus:
+    ready: bool
+    message: str
+    cpu_fallback_reason: str | None = None
 
 
 @dataclass
@@ -89,13 +80,10 @@ class LLMConfig:
     load_in_4bit: bool = False
 
     # Paths
-    cache_dir: str = field(default_factory=lambda: str(user_model_cache_dir()))
+    cache_dir: str = field(default_factory=lambda: str(UserPaths().models))
 
-    # Runtime selection. Legacy values from env/settings are migrated by
-    # ``__post_init__`` and ``load_from_file``.
-    inference_mode: str = field(
-        default_factory=lambda: os.getenv("INFERENCE_MODE", "local"),
-    )
+    # Persisted mode fields also accept old settings at construction.
+    inference_mode: str = "local"
     active_mode: str = "local"
 
     local_model_enabled: bool = True  # Whether local model features are enabled
@@ -103,9 +91,9 @@ class LLMConfig:
 
     def __post_init__(self) -> None:
         """Migrate any remote runtime request to the local product runtime."""
-        self._force_local_runtime_selection()
+        self.normalize_local_runtime()
 
-    def _force_local_runtime_selection(self) -> None:
+    def normalize_local_runtime(self) -> None:
         """Normalize execution/UI modes to the only product runtime."""
         self.inference_mode = "local"
         self.active_mode = "local"
@@ -120,34 +108,12 @@ class LLMConfig:
             if hasattr(self, legacy_attr):
                 delattr(self, legacy_attr)
 
-    def assistant_runtime_selection(self) -> AssistantRuntimeSelection:
-        """Return the normalized runtime-selection truth for the assistant."""
-        return AssistantRuntimeSelection(
-            backend_mode="local",
-            model_id=self.model_name,
-            ui_active_mode="local",
-        )
-
-    def apply_runtime_selection(
-        self,
-        backend_mode: str,
-        *,
-        model_id: str | None = None,
-        ui_active_mode: str | None = None,
-    ) -> AssistantRuntimeSelection:
-        """Persist a normalized backend/model/UI selection into this config."""
-        _ = backend_mode, ui_active_mode
-        resolved_backend = "local"
-
-        if model_id:
-            policy_error = local_model_policy_error(model_id)
-            if policy_error is not None:
-                raise ValueError(policy_error)
-            self.model_name = model_id
-
-        self.inference_mode = resolved_backend
-        self.active_mode = "local"
-        return self.assistant_runtime_selection()
+    def for_local_model(self, model_id: str) -> LLMConfig:
+        """Validate a new model without changing the current settings."""
+        error = local_model_policy_error(model_id)
+        if error is not None:
+            raise ValueError(error)
+        return replace(self, model_name=model_id)
 
     def missing_local_runtime_packages(self) -> list[str]:
         """Return optional local-backend packages missing in this environment.
@@ -164,14 +130,9 @@ class LLMConfig:
             package for package in required if importlib.util.find_spec(package) is None
         ]
 
-    def _local_cache_candidates(self, model_name: str | None = None) -> list[str]:
-        """Return candidate cache paths for a local Hugging Face model."""
-        repo_id = model_name or self.model_name
-        return model_cache_candidates(self.cache_dir, repo_id)
-
     def local_cache_candidates(self, model_name: str | None = None) -> list[str]:
         """Return the supported cache layouts for a local Hugging Face model."""
-        return list(self._local_cache_candidates(model_name))
+        return model_cache_candidates(self.cache_dir, model_name or self.model_name)
 
     def has_local_model_cache(self, model_name: str | None = None) -> bool:
         """Return ``True`` only for a complete startup-usable model cache."""
@@ -206,43 +167,47 @@ class LLMConfig:
 
         return None
 
-    def local_backend_ready(self, model_name: str | None = None) -> bool:
-        """Return ``True`` when the configured local backend can start."""
-        if local_model_policy_error(model_name or self.model_name):
-            return False
-        return (
-            not self.missing_local_runtime_packages()
-        ) and self.has_local_model_cache(model_name)
-
-    def local_backend_status_message(self, model_name: str | None = None) -> str:
-        """Describe local-backend readiness in user-facing terms."""
-        repo_id = model_name or self.model_name
+    def _local_backend_problem(
+        self, repo_id: str, installed: bool | None
+    ) -> str | None:
         policy_error = local_model_policy_error(repo_id)
         if policy_error is not None:
             return f"Local runtime unavailable. {policy_error}"
 
         missing = self.missing_local_runtime_packages()
-        if not missing:
-            if self.has_local_model_cache(repo_id):
-                fallback_reason = self.local_backend_cpu_fallback_reason()
-                if fallback_reason is None:
-                    return "Local runtime ready."
+        if missing:
+            packages = ", ".join(missing)
+            return (
+                "Local runtime unavailable. Missing optional packages: "
+                f"{packages}. Install the Poetry llm group to enable local startup."
+            )
 
-                suffix = " and disable 4-bit loading" if self.load_in_4bit else ""
-                return (
-                    "Local runtime ready. GPU execution is unavailable in this "
-                    f"environment, so startup will fall back to CPU{suffix}."
-                )
-
+        if installed is None:
+            installed = self.has_local_model_cache(repo_id)
+        if not installed:
             return (
                 "Local runtime unavailable. Model cache not found for "
                 f"{repo_id}. Install the model in Settings to enable local startup."
             )
+        return None
 
-        packages = ", ".join(missing)
-        return (
-            "Local runtime unavailable. Missing optional packages: "
-            f"{packages}. Install the Poetry llm group to enable local startup."
+    def inspect_local_backend(
+        self, model_name: str | None = None, *, installed: bool | None = None
+    ) -> _LocalBackendStatus:
+        """Describe one inspection, reusing the cache observation if already made."""
+        problem = self._local_backend_problem(model_name or self.model_name, installed)
+        if problem is not None:
+            return _LocalBackendStatus(False, problem)
+
+        reason = self.local_backend_cpu_fallback_reason()
+        if reason is None:
+            return _LocalBackendStatus(True, "Local runtime ready.")
+        suffix = " and disable 4-bit loading" if self.load_in_4bit else ""
+        return _LocalBackendStatus(
+            True,
+            "Local runtime ready. GPU execution is unavailable in this "
+            f"environment, so startup will fall back to CPU{suffix}.",
+            reason,
         )
 
     def configured_model_unavailable_message(self) -> str | None:
@@ -273,7 +238,7 @@ class LLMConfig:
     @staticmethod
     def _default_settings_path() -> str:
         """Return the OS per-user path for mutable assistant settings."""
-        return str(user_settings_path())
+        return str(UserPaths().settings)
 
     @staticmethod
     def _legacy_settings_path() -> str:
@@ -348,6 +313,8 @@ class LLMConfig:
             with open(filepath, encoding="utf-8") as f:
                 data = json.load(f)
 
+            if not isinstance(data, dict):
+                return None
             config = cls()
             if "local" in data:
                 config.model_name = data["local"].get("model_name", config.model_name)
@@ -356,11 +323,7 @@ class LLMConfig:
                     "runtime_notice_acknowledged",
                     False,
                 )
-            # Old settings may contain remote active/inference modes. They are
-            # accepted as migration input and immediately normalized to local.
-            config.active_mode = data.get("active_mode", "local")
-            config.inference_mode = data.get("inference_mode", config.active_mode)
-            config._force_local_runtime_selection()
+            # Only local settings are copied. Remote modes and secrets are ignored.
 
             if "generation" in data:
                 gen = data["generation"]

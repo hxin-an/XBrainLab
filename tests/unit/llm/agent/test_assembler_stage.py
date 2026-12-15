@@ -6,6 +6,8 @@ import json
 from dataclasses import replace
 from unittest.mock import patch
 
+import pytest
+
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
@@ -17,33 +19,6 @@ from XBrainLab.llm.agent.prompt_policy import (
 )
 from XBrainLab.llm.pipeline_state import PipelineStage
 from XBrainLab.llm.tools.base import BaseTool
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
-
-# ---------------------------------------------------------------------------
-# Test tools
-# ---------------------------------------------------------------------------
-
-
-class _FakeTool(BaseTool):
-    """Configurable fake tool for testing."""
-
-    def __init__(self, tool_name: str):
-        self._name = tool_name
-
-    @property
-    def name(self):
-        return self._name
-
-    @property
-    def description(self):
-        return f"desc-{self._name}"
-
-    @property
-    def parameters(self):
-        return {"type": "object", "properties": {}}
-
-    def execute(self, study, **kwargs):
-        return ""
 
 
 def _prompt_policy_read(
@@ -71,9 +46,9 @@ class TestStageBasedFiltering:
     """ContextAssembler only includes tools allowed by the current stage."""
 
     def _build(self, stage: PipelineStage, tool_names: list[str]):
-        registry = ToolRegistry()
+        registry = {}
         for n in tool_names:
-            registry.register(_FakeTool(n))
+            registry[n] = BaseTool(n, f"desc-{n}", {"type": "object", "properties": {}})
 
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
@@ -85,65 +60,48 @@ class TestStageBasedFiltering:
             assembler = ContextAssembler(registry, Study())
             return assembler.build_system_prompt()
 
-    def test_empty_stage_only_shows_allowed_tools(self):
-        prompt = self._build(
-            PipelineStage.EMPTY,
-            [
-                "import_eeg_data",
-                "switch_panel",
-                "apply_bandpass_filter",
-            ],
-        )
-        assert '"name": "import_eeg_data"' in prompt
-        assert '"name": "switch_panel"' in prompt
-        assert '"name": "apply_bandpass_filter"' not in prompt
-
-    def test_data_loaded_shows_preprocess_not_training(self):
-        prompt = self._build(
-            PipelineStage.DATA_LOADED,
-            ["select_channels", "apply_bandpass_filter", "start_training"],
-        )
-        assert '"name": "select_channels"' in prompt
-        assert '"name": "apply_bandpass_filter"' in prompt
-        assert '"name": "start_training"' not in prompt
-
-    def test_dataset_ready_shows_training_not_preprocess(self):
-        prompt = self._build(
-            PipelineStage.DATASET_READY,
-            [
-                "select_model",
-                "configure_training",
-                "start_training",
-                "apply_bandpass_filter",
-            ],
-        )
-        assert '"name": "select_model"' in prompt
-        assert '"name": "start_training"' in prompt
-        assert '"name": "apply_bandpass_filter"' not in prompt
-
-    def test_training_only_switch_panel(self):
-        prompt = self._build(
-            PipelineStage.TRAINING,
-            ["switch_panel", "select_model", "stop_training"],
-        )
-        assert '"name": "switch_panel"' in prompt
-        assert '"name": "stop_training"' in prompt
-        assert '"name": "select_model"' not in prompt
-
-    def test_trained_allows_retraining(self):
-        prompt = self._build(
-            PipelineStage.TRAINED,
-            [
-                "select_model",
-                "configure_training",
-                "start_training",
-                "clear_training_history",
-                "switch_panel",
-            ],
-        )
-        assert '"name": "select_model"' in prompt
-        assert '"name": "start_training"' in prompt
-        assert '"name": "clear_training_history"' in prompt
+    @pytest.mark.parametrize(
+        ("stage", "allowed", "excluded"),
+        [
+            (
+                PipelineStage.EMPTY,
+                ("import_eeg_data", "switch_panel"),
+                ("apply_bandpass_filter",),
+            ),
+            (
+                PipelineStage.DATA_LOADED,
+                ("select_channels", "apply_bandpass_filter"),
+                ("start_training",),
+            ),
+            (
+                PipelineStage.DATASET_READY,
+                ("select_model", "configure_training", "start_training"),
+                ("apply_bandpass_filter",),
+            ),
+            (
+                PipelineStage.TRAINING,
+                ("switch_panel", "stop_training"),
+                ("select_model",),
+            ),
+            (
+                PipelineStage.TRAINED,
+                (
+                    "select_model",
+                    "configure_training",
+                    "start_training",
+                    "clear_training_history",
+                    "switch_panel",
+                ),
+                (),
+            ),
+        ],
+    )
+    def test_stage_filters_backend_enabled_tools(self, stage, allowed, excluded):
+        prompt = self._build(stage, [*allowed, *excluded])
+        for name in allowed:
+            assert f'"name": "{name}"' in prompt
+        for name in excluded:
+            assert f'"name": "{name}"' not in prompt
 
     def test_no_tools_registered_shows_fallback(self):
         prompt = self._build(PipelineStage.EMPTY, [])
@@ -189,19 +147,9 @@ class TestStageBasedFiltering:
             "save_interpretation_recipe",
             "reload_interpretation_recipe",
         }
-        registry = ToolRegistry()
-        for name in (*retired, "import_eeg_data", "switch_panel"):
-            registry.register(_FakeTool(name))
-        with patch(
-            "XBrainLab.llm.agent.assembler.read_prompt_policy",
-            return_value=_prompt_policy_read(
-                PipelineStage.EMPTY,
-                published_tools=frozenset(
-                    retired | {"import_eeg_data", "switch_panel"}
-                ),
-            ),
-        ):
-            prompt = ContextAssembler(registry, Study()).build_system_prompt()
+        prompt = self._build(
+            PipelineStage.EMPTY, [*retired, "import_eeg_data", "switch_panel"]
+        )
 
         assert '"name": "import_eeg_data"' in prompt
         assert '"name": "switch_panel"' in prompt
@@ -212,37 +160,35 @@ class TestStageBasedFiltering:
 class TestPromptContent:
     """Host policy/stage stay separate from untrusted runtime context."""
 
-    def test_backend_stage_fact_is_present_without_workflow_instructions(self):
-        registry = ToolRegistry()
+    @pytest.mark.parametrize("stage", list(PipelineStage))
+    def test_stage_fact_and_available_actions_are_input_only(self, stage):
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
-            return_value=_prompt_policy_read(PipelineStage.PREPROCESSED),
+            return_value=_prompt_policy_read(stage),
         ):
-            assembler = ContextAssembler(registry, Study())
+            assembler = ContextAssembler({}, Study())
+            messages = assembler.get_messages(
+                [{"role": "user", "content": "Explain the current state."}]
+            )
             prompt = assembler.build_system_prompt()
 
-        assert "Current backend workflow stage: preprocessed\n" in prompt
+        state_card = json.loads(messages[-1]["content"])["application_state"]
+        assert state_card["workflow_stage"] == stage.value
+        assert prompt == messages[0]["content"]
+        assert f"Current backend workflow stage: {stage.value}\n" in prompt
+        assert '"workflow_stage":' not in prompt
         assert "Help the user operate EEG software in English" in prompt
-
-    def test_stage_guidance_is_not_in_system_policy(self):
-        registry = ToolRegistry()
-        with patch(
-            "XBrainLab.llm.agent.assembler.read_prompt_policy",
-            return_value=_prompt_policy_read(PipelineStage.EMPTY),
-        ):
-            assembler = ContextAssembler(registry, Study())
-            prompt = assembler.build_system_prompt()
-
         assert "no data is loaded" not in prompt.lower()
         assert "Optional references arrive separately" in prompt
+        assert "backend-stage-published action contracts" in prompt
+        assert "No executable workflow actions are available at this stage" in prompt
 
     def test_rag_context_is_in_separate_untrusted_message(self):
-        registry = ToolRegistry()
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
             return_value=_prompt_policy_read(PipelineStage.EMPTY),
         ):
-            assembler = ContextAssembler(registry, Study())
+            assembler = ContextAssembler({}, Study())
             assembler.add_context("RAG info")
             messages = assembler.get_messages(
                 [{"role": "user", "content": "Import EEG data."}]
@@ -255,39 +201,3 @@ class TestPromptContent:
         )
         assert runtime_item["data"] == {"text": "RAG info"}
         assert runtime_item["source"] == {"kind": "assistant_runtime_context"}
-
-    def test_each_backend_stage_remains_in_context_not_model_output(self):
-        """The host supplies state; the model does not echo it in its decision."""
-        for stage in PipelineStage:
-            registry = ToolRegistry()
-            with patch(
-                "XBrainLab.llm.agent.assembler.read_prompt_policy",
-                return_value=_prompt_policy_read(stage),
-            ):
-                assembler = ContextAssembler(registry, Study())
-                messages = assembler.get_messages(
-                    [{"role": "user", "content": "Explain the current state."}]
-                )
-            state_card = json.loads(messages[-1]["content"])["application_state"]
-            assert state_card["workflow_stage"] == stage.value
-            assert assembler.latest_tool_publication.workflow_stage == stage.value
-            assert (
-                f"Current backend workflow stage: {stage.value}\n"
-                in messages[0]["content"]
-            )
-            assert '"workflow_stage":' not in messages[0]["content"]
-
-    def test_rule_6_only_listed_tools(self):
-        """Prompt instructs LLM not to call unlisted tools."""
-        registry = ToolRegistry()
-        with patch(
-            "XBrainLab.llm.agent.assembler.read_prompt_policy",
-            return_value=_prompt_policy_read(PipelineStage.EMPTY),
-        ):
-            assembler = ContextAssembler(registry, Study())
-            prompt = assembler.build_system_prompt()
-
-        assert "backend-stage-published action contracts" in prompt
-        assert (
-            "Only the listed workflow actions are available at this stage" in prompt
-        ) or "No executable workflow actions are available at this stage" in prompt

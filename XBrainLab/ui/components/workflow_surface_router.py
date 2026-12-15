@@ -100,19 +100,6 @@ class WorkflowSurfaceOutcome:
     message: str
     request_id: str = ""
 
-    @property
-    def routed(self) -> bool:
-        """Whether navigation reached a real product surface."""
-        return self.status not in {
-            WorkflowSurfaceStatus.UNAVAILABLE,
-            WorkflowSurfaceStatus.FAILED,
-        }
-
-    @property
-    def is_verified_completion(self) -> bool:
-        """Whether the product surface verified the requested state change."""
-        return self.status is WorkflowSurfaceStatus.COMPLETED
-
 
 class WorkflowSurfaceRouter:
     """Navigate and invoke host-injected workflow surface adapters.

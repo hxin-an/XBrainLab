@@ -11,10 +11,19 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
-import mne
 import numpy as np
 import pytest
 
+from scripts.validation.capture_artifacts import publication_io_path
+from scripts.validation.training_evidence_fixture import (
+    training_record_manifests,
+    write_training_ready_raw_fif,
+)
+from tests.integration.data_interpretation_support import (
+    embedded_fif_commands,
+    embedded_left_right_choices,
+    execute_ok,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -38,35 +47,14 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.errors import ErrorType
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
-from XBrainLab.backend.training import TrainingPlanHolder
 from XBrainLab.backend.training.record import EvalRecord
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _write_command_spine_fif(target: Path) -> None:
-    sfreq = 128.0
-    channel_names = ["C3", "C4", "Cz", "Pz"]
-    info = mne.create_info(channel_names, sfreq=sfreq, ch_types="eeg")
-    samples = int(sfreq * 26)
-    rng = np.random.default_rng(20260730)
-    data = rng.standard_normal((len(channel_names), samples))
-    raw = mne.io.RawArray(data, info, verbose=False)
-    events = np.asarray(
-        [
-            [second * int(sfreq), 0, 1 if index % 2 == 0 else 2]
-            for index, second in enumerate(range(1, 25, 2))
-        ],
-        dtype=int,
-    )
-    raw.set_annotations(
-        mne.annotations_from_events(
-            events,
-            sfreq=sfreq,
-            event_desc={1: "left", 2: "right"},
-        )
-    )
-    raw.save(target, overwrite=True, verbose=False)
+    write_training_ready_raw_fif(target, seed=20260730, duration=26)
 
 
 def test_application_service_fif_reaches_persisted_visualization_readiness(
@@ -79,29 +67,7 @@ def test_application_service_fif_reaches_persisted_visualization_readiness(
     service = ApplicationService()
 
     try:
-        scanned = service.execute(
-            ScanSourceCommand(source_path=str(fif_path), source_hint="file")
-        )
-        previewed = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(fif_path)],
-                    "label_carrier": "embedded_events",
-                    "class_map": {"left": "left", "right": "right"},
-                    "internal_event_selection": {
-                        "label_event_codes": ["left", "right"],
-                        "class_map": {"left": "left", "right": "right"},
-                    },
-                }
-            )
-        )
-        validated = service.execute(ValidateInterpretationCommand())
-        imported = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert scanned.ok, scanned.message
-        assert previewed.ok, previewed.message
-        assert validated.ok, validated.message
-        assert imported.ok, imported.message
+        imported = execute_ok(service, *embedded_fif_commands(fif_path))
         assert imported.state.raw.files == [fif_path.name]
         assert imported.state.interpretation.epoch_handoff["supervised_ready"] is True
 
@@ -165,7 +131,8 @@ def test_application_service_fif_reaches_persisted_visualization_readiness(
             visualized.diagnostics["available_views"]
         )
 
-        persisted_files = [path for path in output_root.rglob("*") if path.is_file()]
+        output = publication_io_path(output_root)
+        persisted_files = [path for path in output.rglob("*") if path.is_file()]
         assert persisted_files
         assert any(path.name == "record" for path in persisted_files)
         assert any(path.name.startswith("Epoch-1-model") for path in persisted_files)
@@ -301,12 +268,7 @@ def test_command_subject_folds_stop_restart_and_reopen_exact_results(
                         path.name: {"subject": f"S{index}", "session": "01"}
                         for index, path in enumerate(paths)
                     },
-                    "label_carrier": "embedded_events",
-                    "class_map": {"left": "left", "right": "right"},
-                    "internal_event_selection": {
-                        "label_event_codes": ["left", "right"],
-                        "class_map": {"left": "left", "right": "right"},
-                    },
+                    **embedded_left_right_choices(),
                 },
             ),
             ValidateInterpretationCommand(),
@@ -364,7 +326,7 @@ def test_command_subject_folds_stop_restart_and_reopen_exact_results(
             service.get_owned_operation(first_operation.operation_id).phase
             is OwnedWorkPhase.CANCELLED
         )
-        saved_before_restart = set(output_root.rglob("record"))
+        saved_before_restart = set(training_record_manifests(output_root))
         assert len(saved_before_restart) == 1
         previous_bytes = {path: path.read_bytes() for path in saved_before_restart}
 
@@ -396,7 +358,7 @@ def test_command_subject_folds_stop_restart_and_reopen_exact_results(
             path.read_bytes() == content for path, content in previous_bytes.items()
         )
 
-        records = set(output_root.rglob("record"))
+        records = set(training_record_manifests(output_root))
         assert len(records - saved_before_restart) == 15
         for path in records:
             reloaded = EvalRecord.load(str(path.parent))

@@ -2,10 +2,8 @@
 
 import pytest
 
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitContext,
-    DatasetSplitSpecification,
-)
+from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 
 def payload(test="By Trial", validation="By Trial", *, seed=42):

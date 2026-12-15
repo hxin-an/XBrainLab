@@ -8,8 +8,7 @@ debug-mode interception.
 from contextlib import suppress
 from weakref import ReferenceType, ref
 
-from PyQt6.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -24,11 +23,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatHistoryReplacement,
-    ChatHistoryReplacementKind,
-)
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
 from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
@@ -36,6 +30,11 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.runtime_state import AssistantRuntimePhase
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatHistoryReplacement,
+    ChatHistoryReplacementKind,
+)
 from XBrainLab.ui.product_language import workflow_stage_text_label
 
 from ..styles.theme import Theme
@@ -70,7 +69,7 @@ from .styles import (
     TURN_ACTIVITY_STYLE,
     TURN_ACTIVITY_TITLE_STYLE,
 )
-from .suggestion_card import AssistantSuggestionCard
+from .suggestion_card import AssistantSuggestionCard, fit_wrapped_label
 from .transcript_view import ChatTranscriptView
 
 CHAT_SURFACE_MAX_WIDTH = 620
@@ -141,7 +140,6 @@ class ChatPanel(QWidget):
     def __init__(self):
         """Initialize the ChatPanel with UI components and optional debug mode."""
         super().__init__()
-        self.is_processing = False
         self._runtime_phase = AssistantRuntimePhase.IDLE
         self._notice_owner: str | None = None
         self._runtime_recovery = False
@@ -174,12 +172,13 @@ class ChatPanel(QWidget):
         self.confirmation_card_widget.decision_requested.connect(
             self._on_confirmation_decision
         )
-        for surface, maximum_width in (
+        self._surface_widths = (
             (self.runtime_state_widget, STATE_SURFACE_MAX_WIDTH),
             (self.empty_state_widget, EMPTY_STATE_MAX_WIDTH),
             (self.confirmation_card_widget, CHAT_SURFACE_MAX_WIDTH),
             (self.turn_activity_widget, STATE_SURFACE_MAX_WIDTH),
-        ):
+        )
+        for surface, maximum_width in self._surface_widths:
             surface.setMaximumWidth(maximum_width)
             surface.setSizePolicy(
                 QSizePolicy.Policy.Expanding,
@@ -203,7 +202,6 @@ class ChatPanel(QWidget):
             QSizePolicy.Policy.Maximum,
         )
         control_layout = QVBoxLayout(control_panel)
-        self.control_layout = control_layout
         control_layout.setContentsMargins(12, 10, 12, 11)
         control_layout.setSpacing(8)
 
@@ -266,7 +264,6 @@ class ChatPanel(QWidget):
             QSizePolicy.Policy.Fixed,
         )
         composer_action_layout = QHBoxLayout(self.composer_actions)
-        self.composer_action_layout = composer_action_layout
         composer_action_layout.setContentsMargins(0, 0, 0, 0)
         composer_action_layout.setSpacing(0)
 
@@ -325,6 +322,29 @@ class ChatPanel(QWidget):
         host_layout.addStretch(1)
         return host
 
+    @staticmethod
+    def _add_status_label(layout: QVBoxLayout, name: str, style: str) -> QLabel:
+        label = QLabel("")
+        label.setObjectName(name)
+        label.setStyleSheet(style)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        return label
+
+    @staticmethod
+    def _add_progress(
+        layout: QVBoxLayout, name: str, description: str, style: str
+    ) -> QProgressBar:
+        bar = QProgressBar()
+        bar.setObjectName(name)
+        bar.setRange(0, 0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(4)
+        bar.setAccessibleName(description)
+        bar.setStyleSheet(style)
+        layout.addWidget(bar)
+        return bar
+
     def _build_runtime_state(self) -> QFrame:
         """Build the single inline local-runtime status and recovery surface."""
         state = QFrame()
@@ -334,32 +354,22 @@ class ChatPanel(QWidget):
         state_layout.setContentsMargins(14, 12, 14, 12)
         state_layout.setSpacing(7)
 
-        self.runtime_state_title = QLabel("")
-        self.runtime_state_title.setObjectName("AssistantRuntimeTitle")
-        self.runtime_state_title.setStyleSheet(RUNTIME_STATE_TITLE_STYLE)
-        self.runtime_state_title.setWordWrap(True)
-        state_layout.addWidget(self.runtime_state_title)
-
-        self.runtime_state_detail = QLabel("")
-        self.runtime_state_detail.setObjectName("AssistantRuntimeDetail")
-        self.runtime_state_detail.setStyleSheet(RUNTIME_STATE_DETAIL_STYLE)
-        self.runtime_state_detail.setWordWrap(True)
-        state_layout.addWidget(self.runtime_state_detail)
-
-        self.runtime_progress = QProgressBar()
-        self.runtime_progress.setObjectName("AssistantRuntimeProgress")
-        self.runtime_progress.setRange(0, 0)
-        self.runtime_progress.setTextVisible(False)
-        self.runtime_progress.setFixedHeight(4)
+        self.runtime_state_title = self._add_status_label(
+            state_layout, "AssistantRuntimeTitle", RUNTIME_STATE_TITLE_STYLE
+        )
+        self.runtime_state_detail = self._add_status_label(
+            state_layout, "AssistantRuntimeDetail", RUNTIME_STATE_DETAIL_STYLE
+        )
+        self.runtime_progress = self._add_progress(
+            state_layout,
+            "AssistantRuntimeProgress",
+            "Local assistant startup progress",
+            RUNTIME_PROGRESS_STYLE,
+        )
         self.runtime_progress.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
         )
-        self.runtime_progress.setAccessibleName("Local assistant startup progress")
-        self.runtime_progress.setStyleSheet(RUNTIME_PROGRESS_STYLE)
-        self.runtime_progress.setVisible(False)
-        state_layout.addWidget(self.runtime_progress)
-
         self.runtime_actions = QWidget()
         self.runtime_actions.setObjectName("AssistantRuntimeActions")
         self.runtime_actions.setStyleSheet("background: transparent; border: none;")
@@ -373,50 +383,28 @@ class ChatPanel(QWidget):
 
         self.retry_runtime_btn = QPushButton("Retry local assistant")
         self._runtime_primary_action = "retry"
-        self.retry_runtime_btn.setObjectName("AssistantRetryRuntimeButton")
-        self.retry_runtime_btn.setMinimumHeight(34)
-        self.retry_runtime_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.retry_runtime_btn.setAccessibleName("Retry local assistant")
-        self.retry_runtime_btn.setProperty(
-            "assistantFullLabel",
-            "Retry local assistant",
-        )
+        self.setup_btn = QPushButton("Open Assistant Settings")
+        for button, name in (
+            (self.retry_runtime_btn, "AssistantRetryRuntimeButton"),
+            (self.setup_btn, "AssistantSetupButton"),
+        ):
+            button.setObjectName(name)
+            button.setMinimumHeight(34)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.setAccessibleName(button.text())
+            button.setProperty("assistantFullLabel", button.text())
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(RUNTIME_PRIMARY_ACTION_STYLE)
+            button.ensurePolished()
+            button.setMinimumWidth(0)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button.setVisible(False)
+            action_layout.addWidget(button, 1)
         self.retry_runtime_btn.setToolTip(
             "Try to start the selected local model again."
         )
-        self.retry_runtime_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.retry_runtime_btn.setStyleSheet(RUNTIME_PRIMARY_ACTION_STYLE)
-        self.retry_runtime_btn.ensurePolished()
-        self.retry_runtime_btn.setMinimumWidth(0)
-        self.retry_runtime_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
         self.retry_runtime_btn.clicked.connect(self._dispatch_runtime_primary_action)
-        self.retry_runtime_btn.setVisible(False)
-        self.retry_runtime_btn.setEnabled(False)
-        action_layout.addWidget(self.retry_runtime_btn, 1)
-
-        self.setup_btn = QPushButton("Open Assistant Settings")
-        self.setup_btn.setObjectName("AssistantSetupButton")
-        self.setup_btn.setMinimumHeight(34)
-        self.setup_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setup_btn.setAccessibleName("Open Assistant Settings")
-        self.setup_btn.setProperty(
-            "assistantFullLabel",
-            "Open Assistant Settings",
-        )
-        self.setup_btn.setStyleSheet(RUNTIME_PRIMARY_ACTION_STYLE)
-        self.setup_btn.ensurePolished()
-        self.setup_btn.setMinimumWidth(0)
-        self.setup_btn.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setup_btn.clicked.connect(self.open_settings_requested)
-        self.setup_btn.setVisible(False)
-        action_layout.addWidget(self.setup_btn, 1)
         self.runtime_actions.setVisible(False)
         state_layout.addWidget(self.runtime_actions)
         state.setVisible(False)
@@ -462,45 +450,27 @@ class ChatPanel(QWidget):
         activity = QFrame()
         activity.setObjectName("AssistantTurnActivity")
         activity.setStyleSheet(TURN_ACTIVITY_STYLE)
-        activity.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Minimum,
-        )
         activity_layout = QVBoxLayout(activity)
         activity_layout.setContentsMargins(14, 12, 14, 12)
         activity_layout.setSpacing(7)
 
-        self.turn_activity_title = QLabel("")
-        self.turn_activity_title.setObjectName("AssistantTurnActivityTitle")
-        self.turn_activity_title.setStyleSheet(TURN_ACTIVITY_TITLE_STYLE)
-        self.turn_activity_title.setWordWrap(True)
-        activity_layout.addWidget(self.turn_activity_title)
-
-        self.turn_activity_step = QLabel("")
-        self.turn_activity_step.setObjectName("AssistantTurnActivityStep")
-        self.turn_activity_step.setStyleSheet(TURN_ACTIVITY_STEP_STYLE)
-        self.turn_activity_step.setWordWrap(True)
-        activity_layout.addWidget(self.turn_activity_step)
-
-        self.turn_activity_progress = QProgressBar()
-        self.turn_activity_progress.setObjectName("AssistantTurnActivityProgress")
-        self.turn_activity_progress.setRange(0, 0)
-        self.turn_activity_progress.setTextVisible(False)
-        self.turn_activity_progress.setFixedHeight(4)
-        self.turn_activity_progress.setAccessibleName("Assistant request progress")
-        self.turn_activity_progress.setStyleSheet(TURN_ACTIVITY_PROGRESS_STYLE)
-        activity_layout.addWidget(self.turn_activity_progress)
-
-        self.turn_activity_cancelability = QLabel("")
-        self.turn_activity_cancelability.setObjectName(
-            "AssistantTurnActivityCancelability"
+        self.turn_activity_title = self._add_status_label(
+            activity_layout, "AssistantTurnActivityTitle", TURN_ACTIVITY_TITLE_STYLE
         )
-        self.turn_activity_cancelability.setStyleSheet(
-            TURN_ACTIVITY_CANCELABILITY_STYLE
+        self.turn_activity_step = self._add_status_label(
+            activity_layout, "AssistantTurnActivityStep", TURN_ACTIVITY_STEP_STYLE
         )
-        self.turn_activity_cancelability.setWordWrap(True)
-        activity_layout.addWidget(self.turn_activity_cancelability)
-
+        self.turn_activity_progress = self._add_progress(
+            activity_layout,
+            "AssistantTurnActivityProgress",
+            "Assistant request progress",
+            TURN_ACTIVITY_PROGRESS_STYLE,
+        )
+        self.turn_activity_cancelability = self._add_status_label(
+            activity_layout,
+            "AssistantTurnActivityCancelability",
+            TURN_ACTIVITY_CANCELABILITY_STYLE,
+        )
         activity.setVisible(False)
         return activity
 
@@ -641,15 +611,7 @@ class ChatPanel(QWidget):
         )
 
     def connect_controller(self, controller: ChatController):
-        """Connect to a backend ChatController for state synchronization.
-
-        Wires the controller's typed transcript and processing signals to the
-        corresponding UI rendering methods.
-
-        Args:
-            controller: The ``ChatController`` instance to bind.
-
-        """
+        """Rebind transcript and processing signals before replaying a snapshot."""
         if not isinstance(controller, ChatController):
             raise TypeError("ChatPanel requires a ChatController.")
         previous = (
@@ -657,37 +619,26 @@ class ChatPanel(QWidget):
             if self._chat_controller_ref is not None
             else None
         )
-        if previous is not None and previous is not controller:
-            with suppress(TypeError):
-                previous.message_record_added.disconnect(
-                    self.transcript_view.append_record
-                )
-            with suppress(TypeError):
-                previous.processing_state_changed.disconnect(self._update_processing_ui)
-            with suppress(TypeError):
-                previous.history_replaced.disconnect(self._on_history_replaced)
         if previous is not controller:
+            if previous is not None:
+                for signal, slot in (
+                    (previous.message_record_added, self.transcript_view.append_record),
+                    (previous.processing_state_changed, self._update_processing_ui),
+                    (previous.history_replaced, self.transcript_view.replace_history),
+                ):
+                    with suppress(TypeError):
+                        signal.disconnect(slot)
             controller.message_record_added.connect(self.transcript_view.append_record)
             controller.processing_state_changed.connect(self._update_processing_ui)
-            controller.history_replaced.connect(self._on_history_replaced)
+            controller.history_replaced.connect(self.transcript_view.replace_history)
         self._chat_controller_ref = ref(controller)
-        self._restore_controller_state(controller)
-
-    def _restore_controller_state(self, controller: ChatController) -> None:
-        """Rebuild a controller snapshot without monopolizing the Qt thread."""
-        self._on_history_replaced(
+        self.transcript_view.replace_history(
             ChatHistoryReplacement(
                 kind=ChatHistoryReplacementKind.RESTORE,
                 records=controller.get_typed_history(),
             )
         )
         self._update_processing_ui(controller.is_processing)
-
-    def _on_history_replaced(self, replacement: ChatHistoryReplacement) -> None:
-        """Render one immutable controller snapshot without polling live truth."""
-        if not isinstance(replacement, ChatHistoryReplacement):
-            raise TypeError("ChatPanel history replacements must be typed.")
-        self.transcript_view.replace_history(replacement)
 
     def _on_history_replacement_started(self, has_records: bool) -> None:
         """Clear transient decisions only after the viewport captures its reader."""
@@ -702,16 +653,16 @@ class ChatPanel(QWidget):
             and self._runtime_phase is AssistantRuntimePhase.READY
         )
 
-    def _sync_control_context_visibility(self) -> None:
-        """Keep transient workflow copy in the typed activity surface."""
-        self.workflow_run_status_label.setVisible(False)
+    @property
+    def is_processing(self) -> bool:
+        """The typed turn owns busy state, including pending decisions."""
+        return self._turn_presentation.is_busy
 
     def set_turn_activity(self, presentation: ChatTurnPresentation) -> None:
         """Render one complete typed status, step, and cancelability state."""
         if not isinstance(presentation, ChatTurnPresentation):
             raise TypeError("ChatPanel turn activity must be typed.")
         self._turn_presentation = presentation
-        self.is_processing = presentation.is_busy
         self.turn_activity_title.setText(presentation.primary_status)
         self.turn_activity_step.setText(
             f"Current step: {presentation.step}" if presentation.step else ""
@@ -739,7 +690,7 @@ class ChatPanel(QWidget):
         ):
             self.empty_state_widget.setVisible(True)
         self._apply_composer_activity_state()
-        self._sync_control_context_visibility()
+        self.workflow_run_status_label.setVisible(False)
         self._publish_header_status()
         self.transcript_view.refresh_layout()
         if presentation.is_visible and self.transcript_view.is_near_bottom():
@@ -758,16 +709,12 @@ class ChatPanel(QWidget):
         if self.is_processing and waiting_for_user:
             self.send_btn.setText("Waiting")
             self.send_btn.setAccessibleName("Waiting for your decision")
-            self.send_btn.setIcon(QIcon())
-            self.send_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self.send_btn.setToolTip(self._turn_presentation.cancelability_text)
             self.send_btn.setStyleSheet(SEND_BUTTON_LOCKED_STYLE)
             send_enabled = False
         elif self.is_processing and cancelability is ChatTurnCancelability.CANCELLABLE:
             self.send_btn.setText("Stop")
             self.send_btn.setAccessibleName("Stop current request")
-            self.send_btn.setIcon(QIcon())
-            self.send_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self.send_btn.setToolTip("Stop this request before an action starts.")
             self.send_btn.setStyleSheet(SEND_BUTTON_PROCESSING_STYLE)
             send_enabled = runtime_ready
@@ -777,8 +724,6 @@ class ChatPanel(QWidget):
             self.send_btn.setAccessibleName(
                 "Stopping current request" if stopping else "Assistant is working"
             )
-            self.send_btn.setIcon(QIcon())
-            self.send_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self.send_btn.setToolTip(
                 "Waiting for the local assistant to stop."
                 if stopping
@@ -792,8 +737,6 @@ class ChatPanel(QWidget):
         else:
             self.send_btn.setText("Send")
             self.send_btn.setAccessibleName("Send request")
-            self.send_btn.setIcon(QIcon())
-            self.send_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self.send_btn.setToolTip("Send request")
             self.send_btn.setStyleSheet(SEND_BUTTON_STYLE)
             send_enabled = runtime_ready and (
@@ -885,8 +828,6 @@ class ChatPanel(QWidget):
         is active, dispatches the next debug tool call. Otherwise, emits
         ``send_message`` with the user's input text.
         """
-        # UI Check: Processing state is now managed via signals
-        # Use internal state instead of checking button text
         if (
             self.is_processing
             and self._turn_presentation.cancelability
@@ -897,7 +838,6 @@ class ChatPanel(QWidget):
         if self.is_processing:
             return
 
-        # M3.1 Debug Mode Interception
         if self.debug_mode:
             call = self.debug_mode.begin_call()
             if call is not None:
@@ -914,7 +854,6 @@ class ChatPanel(QWidget):
             return
 
         self.send_message.emit(text)
-        # The typed assistant activity publication owns the processing state.
 
     def accept_composer_submission(self, text: str) -> None:
         """Clear only the exact draft that the runtime accepted."""
@@ -977,13 +916,8 @@ class ChatPanel(QWidget):
             self._runtime_phase = AssistantRuntimePhase(str(phase).lower())
         except ValueError:
             self._runtime_phase = AssistantRuntimePhase.FAILED
-        if (
-            self._runtime_phase is not AssistantRuntimePhase.FAILED
-            and self._notice_owner == "runtime"
-        ):
-            self._notice_owner = None
-            self.notice_label.setText("")
-            self.notice_label.setVisible(False)
+        if self._runtime_phase is not AssistantRuntimePhase.FAILED:
+            self.clear_runtime_notice()
         self._runtime_recovery = (
             self._runtime_phase is AssistantRuntimePhase.LOADING
             and (
@@ -997,23 +931,23 @@ class ChatPanel(QWidget):
 
         self._hide_runtime_surfaces()
 
-        if self._runtime_phase is not AssistantRuntimePhase.READY:
-            self.is_processing = False
-
-        if self.debug_mode is not None:
-            self.input_widget.setVisible(True)
-            self.runtime_progress.setVisible(False)
-            self.retry_runtime_btn.setVisible(False)
-            self.retry_runtime_btn.setEnabled(False)
-            self.setup_btn.setVisible(False)
-            self.runtime_actions.setVisible(False)
-            self.runtime_state_widget.setVisible(False)
-            self._update_processing_ui(self.is_processing)
+        ready = self._runtime_phase is AssistantRuntimePhase.READY
+        loading = self._runtime_phase is AssistantRuntimePhase.LOADING
+        failed = self._runtime_phase is AssistantRuntimePhase.FAILED
+        debug = self.debug_mode is not None
+        self.input_widget.setVisible(True)
+        self.runtime_progress.setVisible(loading and not debug)
+        self.retry_runtime_btn.setVisible(failed and not debug)
+        self.retry_runtime_btn.setEnabled(failed and not debug)
+        needs_setup = not (ready or loading or debug)
+        self.setup_btn.setVisible(needs_setup)
+        self.runtime_actions.setVisible(needs_setup)
+        if debug:
+            self._update_processing_ui(ready and self.is_processing)
             self._refresh_debug_walkthrough_ui()
             return
 
-        if self._runtime_phase is AssistantRuntimePhase.LOADING:
-            self.input_widget.setVisible(True)
+        if loading:
             title = (
                 "Retrying local assistant"
                 if self._runtime_recovery
@@ -1033,52 +967,28 @@ class ChatPanel(QWidget):
             self.runtime_state_title.setText(title)
             self.runtime_state_detail.setText(detail)
             self.runtime_state_widget.setVisible(True)
-            self.runtime_progress.setVisible(True)
-            self.workflow_run_status_label.setText("")
-            self.workflow_run_status_label.setVisible(False)
-            self.retry_runtime_btn.setVisible(False)
-            self.retry_runtime_btn.setEnabled(False)
-            self.setup_btn.setVisible(False)
-            self.runtime_actions.setVisible(False)
-        elif self._runtime_phase is AssistantRuntimePhase.READY:
-            self.input_widget.setVisible(True)
+        elif ready:
             self.input_field.setPlaceholderText("Ask about EEG...")
-            self.workflow_run_status_label.setVisible(False)
-            self.runtime_progress.setVisible(False)
-            self.retry_runtime_btn.setVisible(False)
-            self.retry_runtime_btn.setEnabled(False)
-            self.setup_btn.setVisible(False)
-            self.runtime_actions.setVisible(False)
-            self.runtime_state_widget.setVisible(False)
             if not self.transcript_view.has_messages():
                 self.empty_state_widget.setVisible(True)
         else:
-            is_failed = self._runtime_phase is AssistantRuntimePhase.FAILED
             self._runtime_primary_action = "retry"
-            title = "Assistant unavailable" if is_failed else "Assistant setup required"
+            title = "Assistant unavailable" if failed else "Assistant setup required"
             detail = self._plain_runtime_message(message)
             if not detail:
                 detail = (
                     "The selected local model could not start. Review the assistant "
                     "settings and try again."
-                    if is_failed
+                    if failed
                     else "Choose a local model before using the assistant."
                 )
             self.input_field.setPlaceholderText(
-                "Assistant unavailable" if is_failed else "Set up assistant"
+                "Assistant unavailable" if failed else "Set up assistant"
             )
             self.runtime_state_title.setText(title)
             self.runtime_state_detail.setText(detail)
             self.runtime_state_widget.setVisible(True)
-            self.runtime_progress.setVisible(False)
-            self.empty_state_widget.setVisible(False)
-            self.workflow_run_status_label.setText("")
-            self.workflow_run_status_label.setVisible(False)
-            self.retry_runtime_btn.setVisible(is_failed)
-            self.retry_runtime_btn.setEnabled(is_failed)
-            self.setup_btn.setText(
-                "Settings" if is_failed else "Open Assistant Settings"
-            )
+            self.setup_btn.setText("Settings" if failed else "Open Assistant Settings")
             self.setup_btn.setProperty(
                 "assistantFullLabel",
                 self.setup_btn.text(),
@@ -1086,14 +996,11 @@ class ChatPanel(QWidget):
             self.setup_btn.setAccessibleName("Open Assistant Settings")
             self.setup_btn.setStyleSheet(
                 RUNTIME_SECONDARY_ACTION_STYLE
-                if is_failed
+                if failed
                 else RUNTIME_PRIMARY_ACTION_STYLE
             )
-            self.setup_btn.setVisible(True)
-            self.runtime_actions.setVisible(True)
-            self.input_widget.setVisible(True)
         self._fit_runtime_state_to_contents()
-        self._update_processing_ui(self.is_processing)
+        self._update_processing_ui(ready and self.is_processing)
         self._publish_header_status()
         self.transcript_view.refresh_layout()
         if (
@@ -1206,22 +1113,7 @@ class ChatPanel(QWidget):
         if label.isHidden() or not label.text():
             label.setMinimumHeight(0)
             return
-        label.ensurePolished()
-        width = max(label.contentsRect().width(), 1)
-        needed = (
-            label.fontMetrics()
-            .boundingRect(
-                QRect(0, 0, width, 10_000),
-                int(
-                    Qt.AlignmentFlag.AlignLeft
-                    | Qt.AlignmentFlag.AlignTop
-                    | Qt.TextFlag.TextWordWrap
-                ),
-                label.text(),
-            )
-            .height()
-        )
-        label.setMinimumHeight(max(needed, label.fontMetrics().height()))
+        fit_wrapped_label(label)
 
     def set_product_status(
         self,
@@ -1306,13 +1198,7 @@ class ChatPanel(QWidget):
             ),
             1,
         )
-        surface_widths = (
-            (self.runtime_state_widget, STATE_SURFACE_MAX_WIDTH),
-            (self.empty_state_widget, EMPTY_STATE_MAX_WIDTH),
-            (self.confirmation_card_widget, CHAT_SURFACE_MAX_WIDTH),
-            (self.turn_activity_widget, STATE_SURFACE_MAX_WIDTH),
-        )
-        for surface, maximum_width in surface_widths:
+        for surface, maximum_width in self._surface_widths:
             target_width = min(transcript_surface_width, maximum_width)
             if surface.width() != target_width:
                 surface.setFixedWidth(target_width)

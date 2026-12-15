@@ -14,13 +14,14 @@ from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     ApplySmartParseCommand,
     PreviewInterpretationCommand,
+    ReloadInterpretationRecipeCommand,
     RemoveFilesCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 
 
@@ -54,9 +55,7 @@ def _service_with_applied_interpretation(
     # Interpretation Apply prepares a detached replacement batch before it
     # commits the Study.  Supply real Raw holders at that public loader seam;
     # mocking the retired mutation API would bypass the two-phase contract.
-    service.dataset._raw_factory_provider = lambda: MagicMock(
-        load=lambda path: raws_by_path[str(path)]
-    )
+    service.dataset._read_recording = lambda path: raws_by_path[str(path)]
     assert service.execute(ScanSourceCommand(source_path=str(source))).ok
     assert service.execute(PreviewInterpretationCommand()).ok
     assert service.execute(ValidateInterpretationCommand()).ok
@@ -70,6 +69,26 @@ def _service_with_applied_interpretation(
     assert saved.state.interpretation.has_recipe
     assert saved.state.interpretation.epoch_handoff
     return service, raws
+
+
+def test_in_memory_recipe_does_not_claim_the_previous_saved_file(
+    tmp_path: Path,
+) -> None:
+    service, _ = _service_with_applied_interpretation(tmp_path)
+    try:
+        saved = service.get_state().interpretation
+        assert saved.recipe_path
+        generated = service.execute(SaveInterpretationRecipeCommand())
+        assert generated.ok, generated.message
+        latest = generated.state.interpretation
+        assert latest.has_recipe and latest.latest_recipe_id != saved.latest_recipe_id
+        assert latest.recipe_path is None
+        reopened = service.execute(ReloadInterpretationRecipeCommand(saved.recipe_path))
+        assert reopened.ok, reopened.message
+        assert reopened.state.interpretation.latest_recipe_id == saved.latest_recipe_id
+        assert reopened.state.interpretation.recipe_path == saved.recipe_path
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize(
@@ -123,7 +142,7 @@ def test_legacy_raw_handler_failure_invalidates_interpretation_fail_closed(
     tmp_path: Path,
 ) -> None:
     service, _raws = _service_with_applied_interpretation(tmp_path)
-    service.dataset_state.update_metadata_batch = MagicMock(
+    service.dataset.update_metadata_batch = MagicMock(
         side_effect=RuntimeError("metadata outcome is unknown")
     )
 

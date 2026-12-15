@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from PyQt6.QtCore import QSize
+from PyQt6.QtCore import QSignalBlocker, QSize
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QDialogButtonBox,
@@ -22,7 +22,8 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import icon_path, normalize_dialog_button_box
+from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
 _EEG_FILE_FILTER = (
@@ -200,9 +201,8 @@ class EegSourceChooserDialog(BaseDialog):
 
     def _sync_path_display(self, value: str) -> None:
         if self.path_edit.text() != value:
-            self.path_edit.blockSignals(True)
-            self.path_edit.setText(value)
-            self.path_edit.blockSignals(False)
+            with QSignalBlocker(self.path_edit):
+                self.path_edit.setText(value)
         self.path_edit.setCursorPosition(0)
 
     def _apply_style(self) -> None:

@@ -7,17 +7,25 @@ import json
 import math
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.evidence_io import JsonDocument, source_file_digests
+from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
+    publication_io_path,
     source_identity_digest,
 )
-from scripts.dev.moabb_ui_evidence.contract import validate_capture_manifest
+from scripts.validation.moabb_ui_evidence.contract import (
+    dataset_revision,
+    validate_capture_manifest,
+)
+from scripts.validation.moabb_user_journeys.evidence import has_training_curve
+from scripts.validation.moabb_user_journeys.storage import file_sha256
 
 CAPTURE_MANIFEST_NAME = "qt-capture-manifest.json"
 PUBLICATION_SCHEMA_VERSION = "1.0.0"
@@ -87,16 +95,15 @@ def publish_capture_manifest(
     """Validate one exact Qt capture and publish only bounded immutable assets."""
     capture_path = capture_manifest_path.expanduser().resolve()
     registry_path = registry_path.expanduser().resolve()
-    docs_root = docs_dir.expanduser().resolve()
-    capture = _read_json(capture_path, "capture manifest")
+    docs_root = publication_io_path(docs_dir.expanduser()).resolve()
+    manifest = _read_json(capture_path, "capture manifest")
+    capture = manifest.payload
     registry = _read_json(registry_path, "MOABB journey registry")
-    manifest_sha = _sha256(capture_path)
+    manifest_sha = manifest.sha256
     verified = _validate_capture(
         capture,
         capture_path=capture_path,
-        manifest_sha=manifest_sha,
         registry=registry,
-        registry_path=registry_path,
         case_map=case_map,
     )
     write_plans, published_datasets = _publication_plans(
@@ -114,19 +121,34 @@ def publish_capture_manifest(
         "run_id": capture["run_id"],
         "manifest_sha256": manifest_sha,
         "application_source_digest": capture["application_source"]["source_digest"],
-        "registry_sha256": _sha256(registry_path),
+        "registry_sha256": registry.sha256,
         "datasets": published_datasets,
         "_created_asset_paths": [str(path) for path in created_assets],
     }
+
+
+def registry_datasets(registry: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Reject ambiguous dataset identities before indexing a registry by ID."""
+    rows = registry.get("datasets")
+    if not isinstance(rows, list):
+        raise EvidencePublicationError("registry dataset inventory is invalid")
+    datasets = {
+        dataset_id: row
+        for row in rows
+        if isinstance(row, dict) and isinstance(dataset_id := row.get("id"), str)
+    }
+    if len(datasets) != len(rows):
+        raise EvidencePublicationError(
+            "registry dataset inventory contains missing or duplicate IDs"
+        )
+    return datasets
 
 
 def _validate_capture(
     capture: dict[str, Any],
     *,
     capture_path: Path,
-    manifest_sha: str,
-    registry: dict[str, Any],
-    registry_path: Path,
+    registry: JsonDocument,
     case_map: Mapping[str, Mapping[str, str]],
 ) -> dict[str, Any]:
     if capture_path.name != CAPTURE_MANIFEST_NAME:
@@ -162,48 +184,29 @@ def _validate_capture(
             "capture is not eligible for bounded publication"
         )
     _validate_timestamps(capture)
-    if not HEX_SHA256.fullmatch(manifest_sha):
-        raise EvidencePublicationError("capture manifest digest is invalid")
 
-    registry_sha = _sha256(registry_path)
     recorded_registry = _mapping(capture.get("registry"))
-    if recorded_registry.get("sha256") != registry_sha:
+    if recorded_registry.get("sha256") != registry.sha256:
         raise EvidencePublicationError("capture registry digest is stale")
-    if recorded_registry.get("profile_id") != registry.get("profile_id"):
+    if recorded_registry.get("profile_id") != registry.payload.get("profile_id"):
         raise EvidencePublicationError("capture registry profile does not match")
-    release = _mapping(registry.get("moabb_release"))
+    release = _mapping(registry.payload.get("moabb_release"))
     if not HEX_GIT_SHA.fullmatch(str(release.get("commit") or "")):
         raise EvidencePublicationError("registry MOABB source revision is incomplete")
 
-    registry_rows = registry.get("datasets")
-    if not isinstance(registry_rows, list):
-        raise EvidencePublicationError("registry dataset inventory is invalid")
-    registry_by_id = {
-        str(item.get("id")): item
-        for item in registry_rows
-        if isinstance(item, Mapping) and item.get("id")
-    }
-    expected_ids = list(case_map)
-    if list(registry_by_id) != expected_ids:
+    registry_by_id = registry_datasets(registry.payload)
+    if list(registry_by_id) != list(case_map):
         raise EvidencePublicationError("registry dataset inventory is not exact")
-    capture_rows = capture.get("datasets")
-    if not isinstance(capture_rows, list):
-        raise EvidencePublicationError("capture dataset inventory is invalid")
-    capture_by_id = {
-        str(item.get("dataset_id")): item
-        for item in capture_rows
-        if isinstance(item, Mapping) and item.get("dataset_id")
-    }
-    if list(capture_by_id) != expected_ids:
-        raise EvidencePublicationError("capture dataset inventory is not exact")
-
+    # validate_capture_manifest has already checked the ordered, complete
+    # capture inventory. Bind each row to the corresponding website case.
     verified: dict[str, Any] = {}
-    for dataset_id in expected_ids:
+    for dataset_id, row in zip(case_map, capture["datasets"], strict=True):
+        if row["dataset_id"] != dataset_id:
+            raise EvidencePublicationError("capture dataset inventory is not exact")
         verified[dataset_id] = _validate_dataset(
-            capture_by_id[dataset_id],
+            row,
             registry_by_id[dataset_id],
             capture_root=capture_path.parent,
-            manifest_sha=manifest_sha,
             capture=capture,
         )
     return verified
@@ -214,11 +217,10 @@ def _validate_dataset(
     registry_dataset: Mapping[str, Any],
     *,
     capture_root: Path,
-    manifest_sha: str,
     capture: Mapping[str, Any],
 ) -> dict[str, Any]:
     dataset_id = str(capture_dataset.get("dataset_id") or "")
-    revision = _json_digest(registry_dataset)
+    revision = dataset_revision(registry_dataset)
     if capture_dataset.get("dataset_revision") != revision:
         raise EvidencePublicationError(f"{dataset_id}: dataset revision is stale")
     exact_source = _mapping(capture_dataset.get("exact_source"))
@@ -244,9 +246,10 @@ def _validate_dataset(
         execution.get("evidence_path"),
         label=f"{dataset_id} execution evidence",
     )
-    if _sha256(evidence_path) != execution.get("evidence_sha256"):
+    document = _read_json(evidence_path, f"{dataset_id} execution evidence")
+    if document.sha256 != execution.get("evidence_sha256"):
         raise EvidencePublicationError(f"{dataset_id}: execution evidence hash changed")
-    evidence = _read_json(evidence_path, f"{dataset_id} execution evidence")
+    evidence = document.payload
     if _mapping(evidence.get("dataset")).get("id") != dataset_id:
         raise EvidencePublicationError(f"{dataset_id}: execution run identity is wrong")
     if evidence.get("failures") != []:
@@ -292,7 +295,6 @@ def _validate_dataset(
         "limitations": limitations,
         "curves": curves,
         "screenshots": screenshots,
-        "manifest_sha256": manifest_sha,
         "saliency_methods": list(_mapping(evidence.get("saliency")).get("methods", [])),
     }
 
@@ -333,9 +335,6 @@ def _validate_source_identity(identity: Mapping[str, Any]) -> None:
         ) from exc
     if expected_digest != identity.get("source_digest"):
         raise EvidencePublicationError("application source digest is inconsistent")
-    capture_digest = str(identity.get("source_digest") or "")
-    if not HEX_SHA256.fullmatch(capture_digest):
-        raise EvidencePublicationError("application source digest is invalid")
 
 
 def _validate_source_files(
@@ -377,19 +376,24 @@ def _validate_source_files(
             or path.stat().st_size != size
         ):
             raise EvidencePublicationError(f"{dataset_id}: source size does not match")
-        sha256 = _hash_file(path, "sha256")
+        algorithm = str(checksum.get("algorithm") or "").casefold()
+        expected_digest = str(checksum.get("value") or "").casefold()
+        try:
+            measured_size, sha256, actual_digest = source_file_digests(path, algorithm)
+        except ValueError as exc:
+            if source.get("sha256") != file_sha256(path):
+                raise EvidencePublicationError(
+                    f"{dataset_id}: source SHA-256 does not match"
+                ) from exc
+            raise EvidencePublicationError(
+                f"{dataset_id}: source checksum algorithm is unsupported"
+            ) from exc
+        if measured_size != size:
+            raise EvidencePublicationError(f"{dataset_id}: source size does not match")
         if source.get("sha256") != sha256:
             raise EvidencePublicationError(
                 f"{dataset_id}: source SHA-256 does not match"
             )
-        algorithm = str(checksum.get("algorithm") or "").casefold()
-        expected_digest = str(checksum.get("value") or "").casefold()
-        try:
-            actual_digest = _hash_file(path, algorithm)
-        except ValueError as exc:
-            raise EvidencePublicationError(
-                f"{dataset_id}: source checksum algorithm is unsupported"
-            ) from exc
         if actual_digest != expected_digest:
             raise EvidencePublicationError(f"{dataset_id}: source checksum changed")
         result.append(
@@ -444,18 +448,13 @@ def _validate_trace(value: object, *, dataset_id: str) -> None:
             raise EvidencePublicationError(
                 f"{dataset_id}: unsuccessful command trace stage {stage or 'unknown'}"
             )
-    cursor = 0
+    remaining = iter(successful)
     for required in REQUIRED_TRACE:
-        found = False
-        while cursor < len(successful):
-            stage = successful[cursor]
-            cursor += 1
-            if (required == "preprocess:*" and stage.startswith("preprocess:")) or (
-                stage == required
-            ):
-                found = True
-                break
-        if not found:
+        if not any(
+            stage == required
+            or (required == "preprocess:*" and stage.startswith("preprocess:"))
+            for stage in remaining
+        ):
             raise EvidencePublicationError(
                 f"{dataset_id}: successful {required} stage is missing"
             )
@@ -556,17 +555,6 @@ def _validate_training_curves(
             label="training curve",
             required_kind="training_curves",
         )
-        try:
-            payload = json.loads(source.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise EvidencePublicationError(
-                f"{dataset_id}: training curve file is unreadable"
-            ) from exc
-        rows = payload.get("rows") if isinstance(payload, dict) else None
-        if not isinstance(rows, list) or not _has_multi_point_curve(rows):
-            raise EvidencePublicationError(
-                f"{dataset_id}: training curve has no observed multi-point history"
-            )
         curves.append(source)
     return curves
 
@@ -619,7 +607,7 @@ def _validate_screenshots(
             raise EvidencePublicationError(
                 f"{dataset_id}: {stage_name} screenshot is not PNG"
             )
-        digest = _sha256(path)
+        digest = file_sha256(path)
         if (
             screenshot.get("sha256") != digest
             or screenshot.get("size_bytes") != path.stat().st_size
@@ -687,8 +675,17 @@ def _validate_artifact(
         or size <= 0
         or size != path.stat().st_size
         or not HEX_SHA256.fullmatch(digest)
-        or _sha256(path) != digest
     ):
+        raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
+    if required_kind == "training_curves":
+        curve = _read_json(path, f"{dataset_id}: training curve file")
+        if len(curve.content) != size or curve.sha256 != digest:
+            raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
+        if not has_training_curve(curve.payload.get("rows")):
+            raise EvidencePublicationError(
+                f"{dataset_id}: training curve has no observed multi-point history"
+            )
+    elif file_sha256(path) != digest:
         raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
     return _CopySource(path=path, sha256=digest, size_bytes=size, kind=kind or label)
 
@@ -714,6 +711,42 @@ def _limitations(
     return limitations
 
 
+CASE_STAGES = (
+    ("Source and dataset", "source_and_dataset"),
+    ("Import scope", "import_scope"),
+    ("Labels and metadata", "labels_and_metadata"),
+    ("Preprocess", "preprocess"),
+    ("Epoch", "epoch"),
+    ("Split", "split"),
+    ("Model and training", "model_and_training"),
+    ("Evaluation", "evaluation"),
+    ("Saliency", "saliency"),
+    ("Reproducibility and limitations", "reproducibility_and_limitations"),
+)
+
+ARTIFACT_STAGES = {
+    "training_curves": ("model_and_training", "evaluation"),
+    "import_review_screenshot": ("import_scope", "labels_and_metadata"),
+    "evaluation_screenshot": ("evaluation",),
+    "saliency_screenshot": ("saliency",),
+}
+
+
+def bounded_stages(
+    receipts: Sequence[Mapping[str, Any]], summary: str
+) -> dict[str, dict[str, Any]]:
+    """Keep the summary first, then the matching artifacts in receipt order."""
+    stages = {key: [summary] for _, key in CASE_STAGES}
+    for item in receipts:
+        if item["kind"] != "bounded_metrics":
+            for key in ARTIFACT_STAGES[item["kind"]]:
+                stages[key].append(item["reference"])
+    return {
+        key: {"status": PUBLICATION_STATUS, "evidence_files": refs}
+        for key, refs in stages.items()
+    }
+
+
 def _publication_plans(
     verified: Mapping[str, Mapping[str, Any]],
     *,
@@ -729,51 +762,24 @@ def _publication_plans(
         if not RUN_ID.fullmatch(case_id):
             raise EvidencePublicationError(f"{dataset_id}: case id is invalid")
         prefix = (
-            Path("assets")
-            / "evidence"
-            / "moabb"
+            Path("assets/evidence/moabb")
             / case_id
             / f"{capture['run_id']}-{manifest_sha}"
         )
         receipts: list[dict[str, Any]] = []
-        stage_references: dict[str, list[str]] = {
-            "source_and_dataset": [],
-            "import_scope": [],
-            "labels_and_metadata": [],
-            "preprocess": [],
-            "epoch": [],
-            "split": [],
-            "model_and_training": [],
-            "evaluation": [],
-            "saliency": [],
-            "reproducibility_and_limitations": [],
-        }
-        for curve in evidence["curves"]:
-            plan = _copy_plan(curve, prefix=prefix, docs_root=docs_root)
+        for source in (*evidence["curves"], *evidence["screenshots"].values()):
+            plan = _copy_plan(source, prefix=prefix, docs_root=docs_root)
             plans.append(plan)
             receipts.append(_receipt(plan))
-            stage_references["model_and_training"].append(plan.reference)
-            stage_references["evaluation"].append(plan.reference)
-        for stage_name, screenshot in evidence["screenshots"].items():
-            plan = _copy_plan(screenshot, prefix=prefix, docs_root=docs_root)
-            plans.append(plan)
-            receipts.append(_receipt(plan))
-            if stage_name == "import_review":
-                stage_references["import_scope"].append(plan.reference)
-                stage_references["labels_and_metadata"].append(plan.reference)
-            else:
-                stage_references[stage_name].append(plan.reference)
 
-        summary = _bounded_summary(
-            capture=capture,
-            evidence=evidence,
-            manifest_sha=manifest_sha,
-        )
+        summary = _bounded_summary(capture, evidence, manifest_sha)
         summary_content = (
             json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         ).encode("utf-8")
         summary_sha = hashlib.sha256(summary_content).hexdigest()
-        summary_ref = (prefix / f"bounded-metrics-{summary_sha}.json").as_posix()
+        summary_ref = (
+            prefix / artifact_name("bounded_metrics", summary_sha)
+        ).as_posix()
         summary_plan = _WritePlan(
             target=docs_root / summary_ref,
             reference=summary_ref,
@@ -784,8 +790,6 @@ def _publication_plans(
         )
         plans.append(summary_plan)
         receipts.append(_receipt(summary_plan))
-        for references in stage_references.values():
-            references.insert(0, summary_ref)
         evidence_files = [item["reference"] for item in receipts]
         published[dataset_id] = {
             "publication_status": PUBLICATION_STATUS,
@@ -799,18 +803,17 @@ def _publication_plans(
             "publication": {
                 "schema_version": PUBLICATION_SCHEMA_VERSION,
                 "input_manifest_sha256": manifest_sha,
-                "application_source_digest": capture["application_source"][
-                    "source_digest"
-                ],
+                "application_source_digest": summary["application"]["source_digest"],
                 "registry_sha256": capture["registry"]["sha256"],
                 "execution_sha256": evidence["execution_sha256"],
                 "published_artifacts": receipts,
             },
-            "published_artifacts": receipts,
-            "metrics": evidence["metrics"],
-            "limitations": evidence["limitations"],
-            "saliency_methods": evidence["saliency_methods"],
-            "stage_evidence": stage_references,
+            "observations": {
+                "metrics": evidence["metrics"],
+                "limitations": evidence["limitations"],
+                "saliency_methods": evidence["saliency_methods"],
+            },
+            "stages": bounded_stages(receipts, summary_ref),
         }
     total = sum(plan.size_bytes for plan in plans)
     if total > MAX_PUBLISHED_TOTAL_BYTES:
@@ -821,7 +824,6 @@ def _publication_plans(
 
 
 def _bounded_summary(
-    *,
     capture: Mapping[str, Any],
     evidence: Mapping[str, Any],
     manifest_sha: str,
@@ -850,14 +852,17 @@ def _bounded_summary(
     }
 
 
+def artifact_name(kind: str, digest: str) -> str:
+    suffix = ".png" if kind.endswith("_screenshot") else ".json"
+    return f"{kind.replace('_', '-')}-{digest}{suffix}"
+
+
 def _copy_plan(source: _CopySource, *, prefix: Path, docs_root: Path) -> _WritePlan:
     if source.size_bytes > MAX_PUBLISHED_FILE_BYTES:
         raise EvidencePublicationError(
             f"verified {source.kind} exceeds the per-file publication budget"
         )
-    suffix = source.path.suffix.casefold()
-    kind = re.sub(r"[^a-z0-9]+", "-", source.kind.casefold()).strip("-")
-    reference = (prefix / f"{kind}-{source.sha256}{suffix}").as_posix()
+    reference = (prefix / artifact_name(source.kind, source.sha256)).as_posix()
     return _WritePlan(
         target=docs_root / reference,
         reference=reference,
@@ -881,7 +886,7 @@ def _preflight_targets(plans: Sequence[_WritePlan], *, docs_root: Path) -> None:
         target_conflicts = plan.target.exists() and (
             not plan.target.is_file()
             or plan.target.stat().st_size != plan.size_bytes
-            or _sha256(plan.target) != plan.sha256
+            or file_sha256(plan.target) != plan.sha256
         )
         if target_is_unsafe or target_conflicts:
             raise EvidencePublicationError(
@@ -897,32 +902,33 @@ def _write_assets(plans: Sequence[_WritePlan]) -> list[Path]:
             if plan.reference in written or plan.target.is_file():
                 continue
             written.add(plan.reference)
-            plan.target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = plan.target.with_name(f".{plan.target.name}.part")
-            temporary.unlink(missing_ok=True)
-            try:
-                if plan.source is not None:
-                    shutil.copyfile(plan.source, temporary)
-                elif plan.content is not None:
-                    temporary.write_bytes(plan.content)
-                else:  # pragma: no cover - guarded by construction
-                    raise EvidencePublicationError("publication plan has no source")
-                if (
-                    temporary.stat().st_size != plan.size_bytes
-                    or _sha256(temporary) != plan.sha256
-                ):
-                    raise EvidencePublicationError(
-                        f"verified asset changed during publication: {plan.reference}"
-                    )
-                temporary.replace(plan.target)
-                created.append(plan.target)
-            finally:
-                temporary.unlink(missing_ok=True)
+            _write_verified_asset(plan)
+            created.append(plan.target)
     except Exception:
         for path in reversed(created):
             path.unlink(missing_ok=True)
         raise
     return created
+
+
+def _write_verified_asset(plan: _WritePlan) -> None:
+    plan.target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=plan.target.parent) as directory:
+        temporary = Path(directory) / "asset"
+        if plan.source is not None:
+            shutil.copyfile(plan.source, temporary)
+        elif plan.content is not None:
+            temporary.write_bytes(plan.content)
+        else:  # pragma: no cover - guarded by construction
+            raise EvidencePublicationError("publication plan has no source")
+        if (
+            temporary.stat().st_size != plan.size_bytes
+            or file_sha256(temporary) != plan.sha256
+        ):
+            raise EvidencePublicationError(
+                f"verified asset changed during publication: {plan.reference}"
+            )
+        temporary.replace(plan.target)
 
 
 def _receipt(plan: _WritePlan) -> dict[str, Any]:
@@ -961,39 +967,11 @@ def _relative_file(root: Path, value: object, *, label: str) -> Path:
     return target
 
 
-def _read_json(path: Path, label: str) -> dict[str, Any]:
+def _read_json(path: Path, label: str) -> JsonDocument:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        return JsonDocument.read(path)
+    except (OSError, ValueError) as exc:
         raise EvidencePublicationError(f"{label} is unreadable: {exc}") from exc
-    if not isinstance(value, dict):
-        raise EvidencePublicationError(f"{label} must contain an object")
-    return value
-
-
-def _hash_file(path: Path, algorithm: str) -> str:
-    try:
-        digest = hashlib.new(algorithm)
-    except ValueError:
-        raise
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _sha256(path: Path) -> str:
-    return _hash_file(path, "sha256")
-
-
-def _json_digest(value: Mapping[str, Any]) -> str:
-    content = json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(content).hexdigest()
 
 
 def _valid_metric(value: object) -> bool:
@@ -1003,15 +981,6 @@ def _valid_metric(value: object) -> bool:
         and math.isfinite(float(value))
         and 0.0 <= float(value) <= 1.0
     )
-
-
-def _has_multi_point_curve(rows: Sequence[object]) -> bool:
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        if any(isinstance(value, list) and len(value) > 1 for value in row.values()):
-            return True
-    return False
 
 
 def _mapping(value: object) -> Mapping[str, Any]:

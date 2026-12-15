@@ -1,19 +1,17 @@
 """Tests for the single assistant runtime presentation owner."""
 
-from dataclasses import dataclass
+from dataclasses import replace
 
 import pytest
 
+from tests.assistant_runtime import local_launch_spec, ready_local_runtime
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_coordinator import (
     AssistantRuntimeCoordinator,
@@ -23,22 +21,9 @@ TEST_ACTIVE_MODEL_ID = "test/runtime-active"
 TEST_TARGET_MODEL_ID = "test/runtime-target"
 
 
-@dataclass(frozen=True)
-class _ActivationTransition(AssistantRuntimeSnapshot):
-    activation_id: int = 0
-
-
 def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id=AssistantRuntimeBackend.LOCAL.value,
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Test runtime ready.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, "Test runtime ready.")
 
 
 def test_runtime_coordinator_serializes_preflight_and_worker_transitions():
@@ -47,14 +32,7 @@ def test_runtime_coordinator_serializes_preflight_and_worker_transitions():
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
 
     coordinator.begin_loading(spec)
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=spec.model_id,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(spec.model_id))
 
     assert [snapshot.phase for snapshot in published] == [
         AssistantRuntimePhase.LOADING,
@@ -67,18 +45,13 @@ def test_runtime_coordinator_preserves_explicit_execution_device() -> None:
     published: list[AssistantRuntimeSnapshot] = []
     coordinator = AssistantRuntimeCoordinator(published.append)
     original = _launch_spec(TEST_ACTIVE_MODEL_ID)
-    spec = AssistantRuntimeLaunchSpec(
-        backend=original.backend,
-        requested_backend_id=original.requested_backend_id,
-        requested_model_id=original.requested_model_id,
-        model_id=original.model_id,
-        outcome=original.outcome,
+    spec = replace(
+        original,
         selection_detail="Local runtime ready on CPU.",
-        settings=original.settings,
         device_fallback_reason="CUDA is not available",
     )
 
-    coordinator.begin_loading(spec, activation_id=17)
+    coordinator.begin_loading(replace(spec, activation_id=17))
     coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -107,12 +80,7 @@ def test_runtime_coordinator_owns_preflight_failure_copy():
 def test_runtime_coordinator_rejects_untyped_payload_without_losing_truth():
     published: list[AssistantRuntimeSnapshot] = []
     coordinator = AssistantRuntimeCoordinator(published.append)
-    trusted = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="local",
-        model_id="trusted-model",
-    )
+    trusted = ready_local_runtime("trusted-model")
     assert coordinator.accept_worker_snapshot(trusted) is True
 
     accepted = coordinator.accept_worker_snapshot(object())
@@ -162,27 +130,13 @@ def test_runtime_coordinator_rejects_ready_snapshot_from_previous_model_request(
     target_spec = _launch_spec(target_model)
 
     coordinator.begin_loading(target_spec)
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=stale_model,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(stale_model))
 
     assert coordinator.current.phase is AssistantRuntimePhase.LOADING
     assert coordinator.current.model_id == target_model
     assert len(published) == 1
 
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=target_model,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(target_model))
 
     assert coordinator.current.phase is AssistantRuntimePhase.READY
     assert coordinator.current.model_id == target_model
@@ -195,10 +149,10 @@ def test_runtime_coordinator_rejects_stale_same_model_activation_outcome() -> No
     coordinator = AssistantRuntimeCoordinator(published.append)
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
 
-    coordinator.begin_loading(spec, activation_id=41)
-    coordinator.begin_loading(spec, activation_id=42)
+    coordinator.begin_loading(replace(spec, activation_id=41))
+    coordinator.begin_loading(replace(spec, activation_id=42))
     coordinator.accept_worker_snapshot(
-        _ActivationTransition(
+        AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
             initialized=True,
             backend_mode=spec.backend_mode,
@@ -212,7 +166,7 @@ def test_runtime_coordinator_rejects_stale_same_model_activation_outcome() -> No
     assert coordinator.expected_activation_id == 42
 
     accepted_terminal = coordinator.accept_worker_snapshot(
-        _ActivationTransition(
+        AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
             initialized=True,
             backend_mode=spec.backend_mode,
@@ -240,9 +194,9 @@ def test_failed_switch_retires_runtime_when_worker_reports_it_unloaded() -> None
         )
     )
 
-    coordinator.begin_loading(target, activation_id=73)
+    coordinator.begin_loading(replace(target, activation_id=73))
     accepted = coordinator.accept_worker_snapshot(
-        _ActivationTransition(
+        AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.FAILED,
             initialized=False,
             backend_mode=target.backend_mode,
@@ -274,7 +228,7 @@ def test_runtime_coordinator_rejects_untagged_terminal_during_tagged_activation(
     coordinator = AssistantRuntimeCoordinator(published.append)
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
 
-    coordinator.begin_loading(spec, activation_id=42)
+    coordinator.begin_loading(replace(spec, activation_id=42))
     accepted = coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -295,8 +249,8 @@ def test_runtime_coordinator_timeout_cannot_fail_a_newer_activation() -> None:
     first = _launch_spec(TEST_ACTIVE_MODEL_ID)
     second = _launch_spec(TEST_TARGET_MODEL_ID)
 
-    coordinator.begin_loading(first, activation_id=7)
-    coordinator.begin_loading(second, activation_id=8)
+    coordinator.begin_loading(replace(first, activation_id=7))
+    coordinator.begin_loading(replace(second, activation_id=8))
 
     assert coordinator.fail_activation(7, "activation timed out") is False
     assert coordinator.current.phase is AssistantRuntimePhase.LOADING

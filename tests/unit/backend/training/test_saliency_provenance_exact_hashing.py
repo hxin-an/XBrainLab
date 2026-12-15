@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.training import saliency_provenance as provenance
-from XBrainLab.backend.training.saliency_provenance import (
+from tests.unit.backend.resource_fixtures import observe_numpy_hash_chunks
+from tests.unit.backend.training.plan_fixtures import FakeCudaTensor
+from XBrainLab.backend.saliency import provenance
+from XBrainLab.backend.saliency.provenance import (
     SALIENCY_CONTEXT_SCHEMA_VERSION,
     SALIENCY_PRODUCER_SCHEMA_VERSION,
     SaliencyArtifactContext,
@@ -47,32 +49,6 @@ class _NoWholeArrayMaterialization(np.ndarray):
 
     def copy(self, *args: Any, **kwargs: Any) -> np.ndarray:
         raise AssertionError("fingerprinting copied the complete NumPy array")
-
-
-class _FakeCudaTensor(torch.Tensor):
-    """CPU-backed tensor that exercises CUDA transfer logic without a GPU."""
-
-    transferred_bytes: list[int] | None = None
-
-    @staticmethod
-    def __new__(cls, value: torch.Tensor) -> _FakeCudaTensor:
-        return torch.Tensor._make_subclass(  # pyright: ignore[reportPrivateUsage]
-            cls,
-            value,
-            value.requires_grad,
-        )
-
-    @property
-    def device(self) -> torch.device:
-        return torch.device("cuda")
-
-    def to(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        device = kwargs.get("device", args[0] if args else None)
-        if device is not None and torch.device(device).type == "cpu":
-            if self.transferred_bytes is not None:
-                self.transferred_bytes.append(self.numel() * self.element_size())
-            return self.as_subclass(torch.Tensor)
-        return super().to(*args, **kwargs)
 
 
 def _producer_identity() -> SaliencyProducerIdentity:
@@ -156,7 +132,7 @@ def test_noncontiguous_cpu_tensor_matches_same_logical_content() -> None:
 def test_noncontiguous_cuda_tensor_matches_cpu_logical_content() -> None:
     cpu_source = _torch_arange(1200, dtype_name="float32").reshape(30, 40)
     cpu_noncontiguous = cpu_source.transpose(0, 1)
-    fake_cuda_noncontiguous = _FakeCudaTensor(cpu_noncontiguous)
+    fake_cuda_noncontiguous = FakeCudaTensor(cpu_noncontiguous)
     assert not fake_cuda_noncontiguous.is_contiguous()
 
     expected = fingerprint_saliency_model_state({"weight": cpu_noncontiguous})
@@ -176,10 +152,10 @@ def test_cuda_hashing_transfers_only_bounded_chunks(monkeypatch) -> None:
     chunk_bytes = 64
     source = _torch_arange(4096, dtype_name="float32").reshape(64, 64)
     seen_transfer_bytes: list[int] = []
-    source = _FakeCudaTensor(source.transpose(0, 1))
+    source = FakeCudaTensor(source.transpose(0, 1))
 
     monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
-    monkeypatch.setattr(_FakeCudaTensor, "transferred_bytes", seen_transfer_bytes)
+    monkeypatch.setattr(FakeCudaTensor, "transferred_bytes", seen_transfer_bytes)
 
     fingerprint_saliency_model_state({"weight": source})
 
@@ -191,25 +167,11 @@ def test_numpy_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
     chunk_bytes = 64
     source = np.arange(4096, dtype=np.float32).reshape(64, 64).T
     guarded = source.view(_NoWholeArrayMaterialization)
-    seen_chunk_bytes: list[int] = []
-    original_chunk_view = provenance._numpy_chunk_as_byte_view
-
-    def checked_chunk_view(chunk: np.ndarray) -> memoryview:
-        seen_chunk_bytes.append(int(chunk.nbytes))
-        assert chunk.nbytes <= chunk_bytes
-        return original_chunk_view(chunk)
-
-    monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
-    monkeypatch.setattr(
-        provenance,
-        "_numpy_chunk_as_byte_view",
-        checked_chunk_view,
-    )
-
+    seen_chunk_bytes = observe_numpy_hash_chunks(monkeypatch, chunk_bytes)
     fingerprint_saliency_model_state({"weight": guarded})
 
     assert len(seen_chunk_bytes) > 1
-    assert max(seen_chunk_bytes) <= chunk_bytes
+    assert sum(seen_chunk_bytes) == source.nbytes
 
 
 def test_torch_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
@@ -218,9 +180,6 @@ def test_torch_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
     source = source.transpose(0, 1)
     seen_chunk_bytes: list[int] = []
     original_chunk_view = provenance._torch_chunk_as_byte_view
-    original_contiguous = torch.Tensor.contiguous
-    original_numpy = torch.Tensor.numpy
-    original_reshape = torch.Tensor.reshape
 
     def checked_chunk_view(chunk: torch.Tensor) -> memoryview:
         size_bytes = chunk.numel() * chunk.element_size()
@@ -228,28 +187,22 @@ def test_torch_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
         assert size_bytes <= chunk_bytes
         return original_chunk_view(chunk)
 
-    def guarded_contiguous(tensor: torch.Tensor, *args: Any, **kwargs: Any):
-        assert tensor.numel() * tensor.element_size() <= chunk_bytes
-        return original_contiguous(tensor, *args, **kwargs)
+    def bounded(method):
+        def guarded(tensor: torch.Tensor, *args: Any, **kwargs: Any):
+            assert tensor.numel() * tensor.element_size() <= chunk_bytes
+            return method(tensor, *args, **kwargs)
 
-    def guarded_numpy(tensor: torch.Tensor, *args: Any, **kwargs: Any):
-        assert tensor.numel() <= chunk_bytes
-        return original_numpy(tensor, *args, **kwargs)
-
-    def guarded_reshape(tensor: torch.Tensor, *args: Any, **kwargs: Any):
-        assert tensor.numel() * tensor.element_size() <= chunk_bytes
-        return original_reshape(tensor, *args, **kwargs)
+        return guarded
 
     monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
     monkeypatch.setattr(provenance, "_torch_chunk_as_byte_view", checked_chunk_view)
-    monkeypatch.setattr(torch.Tensor, "contiguous", guarded_contiguous)
-    monkeypatch.setattr(torch.Tensor, "numpy", guarded_numpy)
-    monkeypatch.setattr(torch.Tensor, "reshape", guarded_reshape)
+    for name in ("contiguous", "numpy", "reshape"):
+        monkeypatch.setattr(torch.Tensor, name, bounded(getattr(torch.Tensor, name)))
 
     fingerprint_saliency_model_state({"weight": source})
 
     assert len(seen_chunk_bytes) > 1
-    assert max(seen_chunk_bytes) <= chunk_bytes
+    assert sum(seen_chunk_bytes) == source.numel() * source.element_size()
 
 
 def test_previous_bounded_hash_schemas_fail_closed() -> None:

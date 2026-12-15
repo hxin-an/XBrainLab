@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from scripts.dev.evidence_io import write_json_atomic
 
 SCHEMA_VERSION = 2
 REQUIRED_PYTEST_RUNNER_ID = "xbrainlab.required-pytest-gate"
@@ -49,22 +49,7 @@ def build_attestation(
 
 def write_attestation(path: Path, payload: Mapping[str, Any]) -> None:
     """Atomically publish evidence only after the runner has completed."""
-    target = path.expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(dict(payload), indent=2, sort_keys=True) + "\n"
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        temporary = Path(handle.name)
-        handle.write(encoded)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, target)
+    write_json_atomic(path.expanduser().resolve(), payload, sync=True)
 
 
 def validate_attestation(
@@ -99,25 +84,22 @@ def validate_attestation_payload(
     """Validate an already-decoded completion payload against its invocation."""
     if not isinstance(raw, dict):
         return None, "Pytest completion attestation is malformed."
-    if raw.get("schema_version") != SCHEMA_VERSION:
+    version = raw.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         return None, "Pytest completion attestation schema is unsupported."
     if raw.get("runner") != expected_runner:
         return None, "Pytest completion attestation runner does not match."
     if raw.get("completed") is not True:
         return None, "Pytest runner did not attest normal completion."
-    if raw.get("exit_code") != expected_exit_code:
+    exit_code = raw.get("exit_code")
+    if type(exit_code) is not int or exit_code != expected_exit_code:
         return None, "Pytest completion attestation exit code does not match."
     if raw.get("command_args") != [str(part) for part in expected_args]:
         return None, "Pytest completion attestation arguments do not match."
     counts = raw.get("counts")
     if not isinstance(counts, dict) or set(counts) != set(COUNT_NAMES):
         return None, "Pytest completion attestation counts are malformed."
-    if any(
-        isinstance(counts[name], bool)
-        or not isinstance(counts[name], int)
-        or counts[name] < 0
-        for name in COUNT_NAMES
-    ):
+    if any(type(n) is not int or n < 0 for n in counts.values()):
         return None, "Pytest completion attestation counts are invalid."
     terminal_total = sum(int(counts[name]) for name in OUTCOME_NAMES[:-1])
     if terminal_total != counts["executed"]:
@@ -172,24 +154,48 @@ def aggregate_outcomes(attestations: Sequence[Mapping[str, Any]]) -> dict[str, s
 def required_outcome_failure(
     attestation: Mapping[str, Any],
     selectors: Sequence[str],
+    *,
+    allow_skipped: bool = False,
+    require_exact_scope: bool = False,
 ) -> str | None:
     """Return why required file/node selectors lack passing terminal evidence."""
     outcomes = attestation.get("outcomes", {})
     if not isinstance(outcomes, Mapping):
         return "Pytest completion attestation outcomes are malformed."
+    # The full Linux suite declares files. Only named tests or classes need
+    # finer matching within a file, including their parametrized cases.
+    by_file: dict[str, dict[str, str]] = {}
+    for nodeid, outcome in outcomes.items():
+        name = str(nodeid)
+        by_file.setdefault(name.partition("::")[0], {})[name] = str(outcome)
+    matched: set[str] = set()
+    allowed = {"passed", "skipped"} if allow_skipped else {"passed"}
     for selector in selectors:
-        matches = {
-            str(nodeid): str(outcome)
-            for nodeid, outcome in outcomes.items()
-            if str(nodeid) == selector or str(nodeid).startswith(f"{selector}::")
-        }
+        file, separator, _ = selector.partition("::")
+        matches = by_file.get(file, {})
+        if separator:
+            prefixes = (f"{selector}::", f"{selector}[")
+            matches = {
+                nodeid: outcome
+                for nodeid, outcome in matches.items()
+                if nodeid == selector or nodeid.startswith(prefixes)
+            }
         if not matches:
             return f"Required pytest selector {selector!r} has no terminal evidence."
+        matched.update(matches)
         nonpassing = sorted(
-            nodeid for nodeid, outcome in matches.items() if outcome != "passed"
+            nodeid for nodeid, outcome in matches.items() if outcome not in allowed
         )
         if nonpassing:
             return f"Required pytest selector {selector!r} did not pass: " + ", ".join(
                 nonpassing
+            )
+    if require_exact_scope:
+        unexpected = next(
+            (nodeid for nodeid in outcomes if nodeid not in matched), None
+        )
+        if unexpected is not None:
+            return (
+                f"Unexpected pytest outcome outside the declared scope: {unexpected!r}."
             )
     return None

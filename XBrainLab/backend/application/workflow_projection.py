@@ -233,26 +233,22 @@ def _evidence(
         return (f"{state.preprocessed.count} preprocessed item(s) are available.",)
     if command_name == CommandName.CONFIGURE_DATASET_SPLIT.value:
         return ("EEG epoch data is available.",)
-    if command_name == CommandName.CONFIGURE_TRAINING.value:
-        if _has_available_generated_dataset(state):
-            return ("A generated dataset is available.",)
-        if _has_saved_split_specification(state):
-            return (
-                "Data splitting is configured; dataset materialization is deferred "
-                "until training starts.",
-            )
-        return ()
-    if command_name == CommandName.TRAIN.value:
-        if _has_available_generated_dataset(state):
-            return ("Dataset, model, and training options are configured.",)
-        if _has_saved_split_specification(state):
-            return (
-                "Data splitting, model, and training options are configured; dataset "
-                "materialization is deferred until training starts.",
-            )
-        return ()
+    training = command_name == CommandName.TRAIN.value
     if _has_available_generated_dataset(state):
+        if training:
+            return ("Dataset, model, and training options are configured.",)
         return ("A generated dataset is available.",)
+    if (training or command_name == CommandName.CONFIGURE_TRAINING.value) and (
+        _has_saved_split_specification(state)
+    ):
+        configured = (
+            "Data splitting, model, and training options are configured"
+            if training
+            else "Data splitting is configured"
+        )
+        return (
+            f"{configured}; dataset materialization is deferred until training starts.",
+        )
     return ()
 
 

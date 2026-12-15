@@ -12,7 +12,7 @@ Use the authority map in root `AGENTS.md`; do not reproduce it in another guidan
 ## Workflow
 
 1. Verify disputed statements against Git, source, runtime evidence, and canonical docs.
-2. Classify each statement by the routing table.
+2. Classify each statement using the [documentation workflow](../../workflows/documentation-review.md).
 3. Merge useful content into the existing authority; prefer deletion over redirect-only duplicates.
 4. Mark retained records historical and remove them from dispatch/navigation labels.
 5. Repair links, MkDocs navigation, and instruction references.

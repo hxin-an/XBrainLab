@@ -1,51 +1,33 @@
 """Real GUI-command configuration survives export and executable Python replay."""
 
-from contextlib import closing
-
 import numpy as np
 import pytest
 import torch
 
-from tests.integration.backend.test_python_session_training import _ready_for_training
-from XBrainLab import Session
+from tests.integration import script_study as scripts
 from XBrainLab.backend.application.commands import (
     ConfigureTrainingCommand,
     SaliencyCommand,
     TrainCommand,
 )
-from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_snapshot import training_option_snapshot
-from XBrainLab.script_execution import build_script_session
-
-
-def _export(service):
-    source, blocker = service.get_python_script_preview()
-    assert not blocker, blocker
-    return source
 
 
 def test_partial_settings_and_pretraining_saliency_survive_replay(tmp_path):
-    with closing(Session()) as original:
-        _ready_for_training(original, tmp_path)
-        original.split_data(
-            training_mode="full_data",
-            test_by="trial",
-            test_ratio=0.25,
-            validation_by="trial",
-            validation_ratio=0.25,
-        )
-        service = get_application_service(original.study)
-        result = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
-        assert result.ok, result.message
-        with closing(build_script_session(_export(service))) as replay:
-            state = get_application_service(replay.study).get_state().training
+    with scripts.analysis() as (original, service):
+        scripts.ready_for_training(original, tmp_path)
+        scripts.split_trials(original)
+        scripts.execute(service, ConfigureTrainingCommand(model_name="EEGNet"))
+        with scripts.analysis(scripts.export(service)) as (_, second):
+            state = second.get_state().training
             assert (
                 state.has_model
                 and not state.has_training_option
                 and not state.has_trainer
             )
 
-        result = service.execute(
+        scripts.execute(
+            service,
             ConfigureTrainingCommand(
                 epoch=3,
                 batch_size=2,
@@ -62,10 +44,10 @@ def test_partial_settings_and_pretraining_saliency_survive_replay(tmp_path):
                 custom_class_weights={"left": 1.5, "right": 2.0},
                 device="cpu",
                 output_dir=str(tmp_path / "options"),
-            )
+            ),
         )
-        assert result.ok, result.message
-        result = service.execute(
+        scripts.execute(
+            service,
             SaliencyCommand(
                 params={
                     "methods": ["SmoothGrad"],
@@ -76,11 +58,9 @@ def test_partial_settings_and_pretraining_saliency_survive_replay(tmp_path):
                         "stdevs": 0.07,
                     },
                 }
-            )
+            ),
         )
-        assert result.ok, result.message
-        with closing(build_script_session(_export(service))) as replay:
-            second = get_application_service(replay.study)
+        with scripts.analysis(scripts.export(service)) as (_, second):
             assert not second.get_state().training.has_trainer
             assert (
                 second.get_state().visualization.saliency_params
@@ -92,29 +72,23 @@ def test_partial_settings_and_pretraining_saliency_survive_replay(tmp_path):
                 service.training_runtime.resource_context().training_option
             )
 
-        result = service.execute(TrainCommand(confirmed=True, interactive=False))
-        assert result.ok, result.message
-        with closing(build_script_session(_export(service))) as replay:
-            second = get_application_service(replay.study)
+        scripts.execute(service, TrainCommand(confirmed=True, interactive=False))
+        with scripts.analysis(scripts.export(service)) as (_, second):
+            actual = second.get_state().visualization
+            expected = service.get_state().visualization
+            assert actual.saliency_params == expected.saliency_params
             assert (
-                second.get_state().visualization.saliency_params
-                == service.get_state().visualization.saliency_params
+                actual.post_training_saliency.phase
+                == expected.post_training_saliency.phase
             )
-            assert (
-                second.get_state().visualization.post_training_saliency.phase
-                == service.get_state().visualization.post_training_saliency.phase
-            )
-            assert (
-                second.get_state().visualization.saliency_coverage
-                == service.get_state().visualization.saliency_coverage
-            )
+            assert actual.saliency_coverage == expected.saliency_coverage
 
 
 def test_training_settings_without_a_model_do_not_select_one_on_replay(tmp_path):
-    with closing(Session()) as session:
-        _ready_for_training(session, tmp_path)
-        service = get_application_service(session.study)
-        result = service.execute(
+    with scripts.analysis() as (session, service):
+        scripts.ready_for_training(session, tmp_path)
+        scripts.execute(
+            service,
             ConfigureTrainingCommand(
                 epoch=2,
                 batch_size=4,
@@ -122,11 +96,10 @@ def test_training_settings_without_a_model_do_not_select_one_on_replay(tmp_path)
                 seed=23,
                 device="cpu",
                 output_dir=str(tmp_path / "draft"),
-            )
+            ),
         )
-        assert result.ok, result.message
-        with closing(build_script_session(_export(service))) as replay:
-            trained = get_application_service(replay.study).get_state().training
+        with scripts.analysis(scripts.export(service)) as (_, second):
+            trained = second.get_state().training
             assert not trained.has_model and not trained.has_trainer
             assert (
                 trained.training_option == service.get_state().training.training_option
@@ -137,11 +110,11 @@ def test_training_settings_without_a_model_do_not_select_one_on_replay(tmp_path)
 def test_weights_retained_saliency_and_next_model_replay(
     tmp_path, append_before_gradient
 ):
-    with closing(Session()) as session:
-        _ready_for_training(session, tmp_path)
-        service = get_application_service(session.study)
+    with scripts.analysis() as (session, service):
+        scripts.ready_for_training(session, tmp_path)
         assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok
         model = service.training_runtime.resource_context().model_holder
+        assert model is not None and session.study.epoch_data is not None
         weights = tmp_path / "initial.pt"
         torch.save(
             model.get_model(session.study.epoch_data.get_model_args()).state_dict(),
@@ -165,16 +138,13 @@ def test_weights_retained_saliency_and_next_model_replay(
             session.start_training()
         session.compute_saliency(methods=["Gradient"])
         assert service.execute(ConfigureTrainingCommand(model_name="SCCNet")).ok
-        with closing(build_script_session(_export(service))) as replay:
-            second = get_application_service(replay.study)
-            assert (
-                second.get_state().training.model_name
-                == service.get_state().training.model_name
-            )
+        with scripts.analysis(scripts.export(service)) as (replay, second):
+            original, restored = service.get_state(), second.get_state()
+            assert restored.training.model_name == original.training.model_name
             assert replay.evaluation_metrics() == session.evaluation_metrics()
             assert (
-                second.get_state().visualization.saliency_coverage
-                == service.get_state().visualization.saliency_coverage
+                restored.visualization.saliency_coverage
+                == original.visualization.saliency_coverage
             )
             actual = second.training_runtime.training_plan_holders()[0]
             expected = service.training_runtime.training_plan_holders()[0]

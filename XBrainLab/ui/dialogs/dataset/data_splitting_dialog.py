@@ -6,14 +6,12 @@ strategies such as subject-wise, session-wise, or trial-wise splits.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from enum import Enum
-from pathlib import Path
 
-import numpy as np
-from PyQt6.QtCore import QRect, Qt
+from PyQt6.QtCore import QRect, QSignalBlocker, Qt
 from PyQt6.QtGui import QBrush, QColor, QPainter
 from PyQt6.QtWidgets import (
-    QWIDGETSIZE_MAX,
     QBoxLayout,
     QCheckBox,
     QComboBox,
@@ -33,27 +31,26 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublication,
     DatasetSplitPreviewReceipt,
     DatasetSplitPreviewRequest,
-    DatasetSplitSpecification,
 )
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
     ValSplitByType,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import checkbox_stylesheet
 from XBrainLab.ui.styles.theme import Theme
 
 from .data_splitting_preview_dialog import (
+    SPLIT_COMBO_ARROW_STYLE,
     DataSplittingPreviewDialog,
+    reflow_split_controls,
+    split_control_defaults,
 )
 
 _NARROW_FLOW_BREAKPOINT = 800
-_CHEVRON_DOWN_ICON = (
-    Path(__file__).resolve().parents[3] / "resources" / "icons" / "chevron-down.svg"
-).as_posix()
 
 
 class DrawColor(Enum):
@@ -71,157 +68,29 @@ class DrawColor(Enum):
     TEST = QColor("#2f9f64")
 
 
-class DrawRegion:
-    """Helper class for managing 2D drawing regions in the split preview.
+@dataclass(frozen=True, slots=True)
+class _Region:
+    """Every cell of a rectangular block uses the same horizontal fraction."""
 
-    Handles coordinate mapping and canvas operations for rendering
-    training, validation, and test split regions.
+    sessions: int
+    subjects: int
+    first_session: int = 0
+    first_subject: int = 0
+    start: float = 0
+    end: float = 1
 
-    Attributes:
-        w: Width of the canvas grid.
-        h: Height of the canvas grid.
-        from_canvas: Numpy array tracking region start boundaries.
-        to_canvas: Numpy array tracking region end boundaries.
-        from_x: Starting X coordinate of the active region.
-        from_y: Starting Y coordinate of the active region.
-        to_x: Ending X coordinate of the active region.
-        to_y: Ending Y coordinate of the active region.
-
-    """
-
-    def __init__(self, w: int, h: int):
-        self.w = w
-        self.h = h
-        self.from_canvas = np.zeros((w, h))
-        self.to_canvas = np.zeros((w, h))
-        self.from_x = 0
-        self.from_y = 0
-        self.to_x = 0
-        self.to_y = 0
-
-    def reset(self) -> None:
-        """Reset the canvas and coordinates."""
-        self.from_canvas *= 0
-        self.to_canvas *= 0
-
-    def set_from(self, x, y):
-        """Set the starting coordinates for the active region.
-
-        Args:
-            x: Starting X coordinate.
-            y: Starting Y coordinate.
-
-        """
-        self.reset()
-        self.from_x = x
-        self.from_y = y
-
-    def set_to_ref(self, x, y, ref):
-        """Set ending coordinates using values from a reference region.
-
-        Args:
-            x: Ending X coordinate.
-            y: Ending Y coordinate.
-            ref: Reference DrawRegion to copy canvas values from.
-
-        """
-        self.to_x = x
-        self.to_y = y
-        self.from_canvas[self.from_x : self.to_x, self.from_y : self.to_y] = (
-            ref.from_canvas[self.from_x : self.to_x, self.from_y : self.to_y]
-        )
-        self.to_canvas[self.from_x : self.to_x, self.from_y : self.to_y] = (
-            ref.to_canvas[self.from_x : self.to_x, self.from_y : self.to_y]
-        )
-
-    def set_to(self, x, y, from_w, to_w):
-        """Set ending coordinates and fill the canvas with given values.
-
-        Args:
-            x: Ending X coordinate.
-            y: Ending Y coordinate.
-            from_w: Value to fill in from_canvas.
-            to_w: Value to fill in to_canvas.
-
-        """
-        self.to_x = x
-        self.to_y = y
-        self.from_canvas[self.from_x : self.to_x, self.from_y : self.to_y] = from_w
-        self.to_canvas[self.from_x : self.to_x, self.from_y : self.to_y] = to_w
-
-    def mask(self, rhs):
-        """Apply a mask from another region, adjusting canvas boundaries.
-
-        Args:
-            rhs: DrawRegion whose boundaries define the mask.
-
-        """
-        idx = (
-            rhs.from_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-            != rhs.to_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-        )
-        filter_idx = (
-            idx
-            & (
-                self.from_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-                <= rhs.from_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-            )
-            & (
-                rhs.from_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-                <= self.to_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-            )
-        )
-
-        self.to_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y] *= np.logical_not(
-            filter_idx,
-        )
-        self.to_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y] += (
-            filter_idx * rhs.from_canvas[rhs.from_x : rhs.to_x, rhs.from_y : rhs.to_y]
-        )
-
-        # Simplified boundary checks (might need full logic from original if buggy)
-        if (
-            self.to_x > 0
-            and (
-                self.to_canvas[self.to_x - 1, self.from_y : self.to_y]
-                == self.from_canvas[self.to_x - 1, self.from_y : self.to_y]
-            ).all()
-        ):
-            self.to_x -= 1
-        if (
-            self.to_y > 0
-            and (
-                self.to_canvas[self.from_x : self.to_x, self.to_y - 1]
-                == self.from_canvas[self.from_x : self.to_x, self.to_y - 1]
-            ).all()
-        ):
-            self.to_y -= 1
-
-    def decrease_w_head(self, w):
-        """Shrink the region from the head end by a proportional factor.
-
-        Args:
-            w: Proportion (0.0 to 1.0) to retain from the head.
-
-        """
-        self.from_canvas[self.from_x : self.to_x, self.from_y : self.to_y] = (
-            self.to_canvas[self.from_x : self.to_x, self.from_y : self.to_y]
-            - self.from_canvas[self.from_x : self.to_x, self.from_y : self.to_y]
-        ) * w + self.from_canvas[self.from_x : self.to_x, self.from_y : self.to_y]
-
-    def copy(self, rhs):
-        """Deep copy all attributes from another DrawRegion.
-
-        Args:
-            rhs: Source DrawRegion to copy from.
-
-        """
-        self.from_x = rhs.from_x
-        self.from_y = rhs.from_y
-        self.to_x = rhs.to_x
-        self.to_y = rhs.to_y
-        self.from_canvas = rhs.from_canvas.copy()
-        self.to_canvas = rhs.to_canvas.copy()
+    def hold_out(self, strategy: str) -> tuple["_Region", "_Region"]:
+        """Return the remainder and the illustrative holdout within this block."""
+        if strategy == SplitByType.SESSION.value:
+            last = max(0, self.sessions - 1)
+            return replace(self, sessions=last), replace(self, first_session=last)
+        if strategy == SplitByType.SUBJECT.value:
+            last = max(0, self.subjects - 1)
+            return replace(self, subjects=last), replace(self, first_subject=last)
+        if strategy == SplitByType.TRIAL.value:
+            boundary = self.end * 0.8
+            return replace(self, end=boundary), replace(self, start=boundary)
+        return self, _Region(0, 0)
 
 
 class PreviewCanvas(QWidget):
@@ -231,7 +100,7 @@ class PreviewCanvas(QWidget):
     with colored regions indicating training, validation, and test splits.
 
     Attributes:
-        regions: List of (DrawRegion, DrawColor) tuples to render.
+        regions: List of (_Region, DrawColor) tuples to render.
         subject_num: Number of subjects (rows) in the grid.
         session_num: Number of sessions (columns) in the grid.
 
@@ -242,7 +111,7 @@ class PreviewCanvas(QWidget):
         self.setObjectName("DataSplitPreviewCanvas")
         self.setMinimumSize(320, 260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.regions = []  # List of (DrawRegion, DrawColor)
+        self.regions = []  # List of (_Region, DrawColor)
         self.subject_num = 5
         self.session_num = 5
 
@@ -250,7 +119,7 @@ class PreviewCanvas(QWidget):
         """Set the regions to draw and trigger a repaint.
 
         Args:
-            regions: List of (DrawRegion, DrawColor) tuples.
+            regions: List of (_Region, DrawColor) tuples.
 
         """
         self.regions = regions
@@ -297,14 +166,11 @@ class PreviewCanvas(QWidget):
             painter.setBrush(QBrush(color.value))
             painter.setPen(Qt.PenStyle.NoPen)
 
-            for i in range(region.from_x, region.to_x):
-                for j in range(region.from_y, region.to_y):
-                    if region.from_canvas[i, j] == region.to_canvas[i, j]:
-                        continue
-
-                    x1 = left + delta_x * (i + region.from_canvas[i, j])
+            for i in range(region.first_session, region.sessions):
+                for j in range(region.first_subject, region.subjects):
+                    x1 = left + delta_x * (i + region.start)
                     y1 = top + delta_y * j
-                    x2 = left + delta_x * (i + region.to_canvas[i, j])
+                    x2 = left + delta_x * (i + region.end)
                     y2 = top + delta_y * (j + 1)
 
                     left_px = round(x1)
@@ -369,9 +235,6 @@ class DataSplittingDialog(BaseDialog):
         split_context: Detached counts and choices published by ApplicationService.
         subject_num: Number of subjects for preview grid.
         session_num: Number of sessions for preview grid.
-        train_region: DrawRegion for training data visualization.
-        val_region: DrawRegion for validation data visualization.
-        test_region: DrawRegion for testing data visualization.
         step2_window: Reference to the preview dialog (step 2).
         split_result: The finalized split result after confirmation.
 
@@ -424,9 +287,6 @@ class DataSplittingDialog(BaseDialog):
         self.session_num = (
             split_context.session_count if split_context is not None else 0
         )
-        self.train_region = DrawRegion(self.session_num, self.subject_num)
-        self.val_region = DrawRegion(self.session_num, self.subject_num)
-        self.test_region = DrawRegion(self.session_num, self.subject_num)
 
         self.step2_window: DataSplittingPreviewDialog | None = None
         self.split_result: dict[str, object] | None = None
@@ -442,7 +302,6 @@ class DataSplittingDialog(BaseDialog):
         self.blocked_label: QLabel | None = None
         self.content_layout: QBoxLayout | None = None
         self.content_scroll: QScrollArea | None = None
-        self.preview_group: QFrame | None = None
         self.options_group: QFrame | None = None
 
         super().__init__(parent, title="Data Splitting Setting")
@@ -480,7 +339,6 @@ class DataSplittingDialog(BaseDialog):
 
         # Left: Preview
         preview_group = QFrame()
-        self.preview_group = preview_group
         preview_group.setObjectName("DataSplitPreviewGroup")
         preview_group.setFrameShape(QFrame.Shape.NoFrame)
         left_layout = QVBoxLayout(preview_group)
@@ -582,11 +440,10 @@ class DataSplittingDialog(BaseDialog):
         cv_check.stateChanged.connect(self.update_preview)
         body_layout.addWidget(cv_check)
         self._sync_strategy_options()
-        self._apply_initial_specification()
-        self._sync_strategy_options()
         if self.initial_specification is None:
             self._apply_initial_values()
-        self._sync_strategy_options()
+        else:
+            self._apply_initial_specification()
 
         blocked_label = QLabel("")
         self.blocked_label = blocked_label
@@ -618,38 +475,12 @@ class DataSplittingDialog(BaseDialog):
         super().resizeEvent(event)
 
     def _update_content_flow(self, width: int) -> None:
-        if (
-            self.content_layout is None
-            or self.preview_group is None
-            or self.options_group is None
-        ):
-            return
-        is_narrow = width < _NARROW_FLOW_BREAKPOINT
-        direction = (
-            QBoxLayout.Direction.TopToBottom
-            if is_narrow
-            else QBoxLayout.Direction.LeftToRight
-        )
-        if self.content_layout.direction() != direction:
-            self.content_layout.setDirection(direction)
-
-        if is_narrow:
-            self.options_group.setMaximumWidth(QWIDGETSIZE_MAX)
-            self.options_group.setSizePolicy(
-                QSizePolicy.Policy.Expanding,
-                QSizePolicy.Policy.Maximum,
-            )
-        else:
-            self.options_group.setMaximumWidth(360)
-            self.options_group.setSizePolicy(
-                QSizePolicy.Policy.Fixed,
-                QSizePolicy.Policy.Maximum,
-            )
-        self.content_layout.setAlignment(
+        reflow_split_controls(
+            self.content_layout,
             self.options_group,
-            Qt.AlignmentFlag.AlignTop,
+            narrow=width < _NARROW_FLOW_BREAKPOINT,
+            wide_limit=360,
         )
-        self.content_layout.invalidate()
 
     @staticmethod
     def _configure_split_combo(combo: QComboBox) -> None:
@@ -687,7 +518,7 @@ class DataSplittingDialog(BaseDialog):
 
     def _apply_initial_specification(self) -> None:
         """Restore the last application-owned split before assistant draft hints."""
-        specification = self.initial_specification
+        specification = split_control_defaults(self.initial_specification)
         if specification is None:
             return
         if self.train_type_combo is not None:
@@ -733,97 +564,35 @@ class DataSplittingDialog(BaseDialog):
     @staticmethod
     def _replace_combo_items(combo: QComboBox, values: tuple[str, ...]) -> None:
         selected = combo.currentText()
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItems(values)
-        combo.setCurrentText(selected if selected in values else values[0])
-        combo.blockSignals(False)
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(values)
+            combo.setCurrentText(selected if selected in values else values[0])
 
     def update_preview(self, *args):
         """Recalculate and redraw the split preview based on current settings."""
-        if not self.canvas or not self.train_type_combo:
+        if (
+            not self.canvas
+            or not self.train_type_combo
+            or not self.test_combo
+            or not self.val_combo
+        ):
             return
-
-        # Reset regions
-        self.train_region = DrawRegion(self.session_num, self.subject_num)
-        self.val_region = DrawRegion(self.session_num, self.subject_num)
-        self.test_region = DrawRegion(self.session_num, self.subject_num)
-
         if self.subject_num <= 0 or self.session_num <= 0:
             self.canvas.set_regions([])
             return
 
-        # Handle Data
-        train_type = self.train_type_combo.currentText()
-        if train_type == TrainingType.FULL.value:
-            self.train_region.set_to(self.session_num, self.subject_num, 0, 1)
-        elif train_type == TrainingType.IND.value:
-            self.train_region.set_to(self.session_num, 1, 0, 1)
-
-        self.handle_testing()
-        self.train_region.mask(self.test_region)
-
-        self.handle_validation()
-        self.train_region.mask(self.val_region)
-
+        individual = self.train_type_combo.currentText() == TrainingType.IND.value
+        scope = _Region(self.session_num, 1 if individual else self.subject_num)
+        remaining, test = scope.hold_out(self.test_combo.currentText())
+        train, validation = remaining.hold_out(self.val_combo.currentText())
         self.canvas.set_regions(
             [
-                (self.train_region, DrawColor.TRAIN),
-                (self.val_region, DrawColor.VAL),
-                (self.test_region, DrawColor.TEST),
-            ],
+                (train, DrawColor.TRAIN),
+                (validation, DrawColor.VAL),
+                (test, DrawColor.TEST),
+            ]
         )
-
-    def handle_testing(self):
-        """Calculate the testing region based on the selected split type."""
-        if not self.test_combo:
-            return
-        test_type = self.test_combo.currentText()
-        ref = DrawRegion(self.train_region.w, self.train_region.h)
-        ref.copy(self.train_region)
-
-        if test_type == SplitByType.SESSION.value:
-            self.test_region.set_from(ref.to_x - 1, ref.from_y)
-            self.test_region.set_to_ref(ref.to_x, ref.to_y, ref)
-
-        elif test_type == SplitByType.TRIAL.value:
-            self.test_region.copy(ref)
-            self.test_region.decrease_w_head(0.8)
-
-        elif test_type == SplitByType.SUBJECT.value:
-            self.test_region.set_from(ref.from_x, ref.to_y - 1)
-            self.test_region.set_to_ref(ref.to_x, ref.to_y, ref)
-
-    def handle_validation(self):
-        """Calculate the validation region based on the selected split type."""
-        if not self.val_combo:
-            return
-        val_type = self.val_combo.currentText()
-        if val_type == ValSplitByType.SESSION.value:
-            self.val_region.copy(self.train_region)
-            self.val_region.set_from(
-                self.train_region.to_x - 1,
-                self.train_region.from_y,
-            )
-            self.val_region.set_to_ref(
-                self.train_region.to_x,
-                self.train_region.to_y,
-                self.train_region,
-            )
-        elif val_type == ValSplitByType.TRIAL.value:
-            self.val_region.copy(self.train_region)
-            self.val_region.decrease_w_head(0.8)
-        elif val_type == ValSplitByType.SUBJECT.value:
-            self.val_region.copy(self.train_region)
-            self.val_region.set_from(
-                self.train_region.from_x,
-                self.train_region.to_y - 1,
-            )
-            self.val_region.set_to_ref(
-                self.train_region.to_x,
-                self.train_region.to_y,
-                self.train_region,
-            )
 
     def confirm(self):
         """Build the splitting config and open the preview dialog (step 2)."""
@@ -834,42 +603,19 @@ class DataSplittingDialog(BaseDialog):
             or not self.cv_check
         ):
             return
-        if not self._preview_available():
-            self._sync_availability()
+        if not self._sync_availability():
             return
 
-        # Get Training Type
-        train_type = TrainingType.FULL  # Default
-        for t_type in TrainingType:
-            if t_type.value == self.train_type_combo.currentText():
-                train_type = t_type
-                break
-
-        # Get Val Types
-        val_type_list = []
-        for v_type in ValSplitByType:
-            if v_type.value == self.val_combo.currentText():
-                if v_type != ValSplitByType.DISABLE:
-                    val_type_list.append(v_type)
-                break
-
-        # Get Test Types
-        test_type_list = []
-        for s_type in SplitByType:
-            if s_type.value == self.test_combo.currentText():
-                test_type_list.append(s_type)
-                break
-
-        # Create DataSplitter instances for val and test
-        val_splitters: list[DataSplitter] = [DataSplitter(t) for t in val_type_list]
-        test_splitters: list[DataSplitter] = [DataSplitter(t) for t in test_type_list]
-
-        # Create DataSplittingConfig directly with backend class
+        validation = ValSplitByType(self.val_combo.currentText())
         config = DataSplittingConfig(
-            train_type=train_type,
+            train_type=TrainingType(self.train_type_combo.currentText()),
             is_cross_validation=self.cv_check.isChecked(),
-            val_splitter_list=val_splitters,
-            test_splitter_list=test_splitters,
+            val_splitter_list=[]
+            if validation is ValSplitByType.DISABLE
+            else [DataSplitter(validation)],
+            test_splitter_list=[
+                DataSplitter(SplitByType(self.test_combo.currentText()))
+            ],
         )
         if self.initial_specification is not None:
             config.seed = self.initial_specification.seed
@@ -912,9 +658,8 @@ class DataSplittingDialog(BaseDialog):
         """Return detached evidence for the exact accepted split preview."""
         return self.split_preview_receipt
 
-    def _sync_availability(self) -> None:
+    def _sync_availability(self) -> bool:
         """Reflect whether detached context and preview service are available."""
-        blocked = not self._preview_available()
         if self.split_context is None:
             message = "Dataset splitting context is unavailable."
         elif not self.split_context.epoch_available:
@@ -926,21 +671,12 @@ class DataSplittingDialog(BaseDialog):
         else:
             message = ""
         if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(not blocked)
+            self.btn_confirm.setEnabled(not message)
             self.btn_confirm.setToolTip(message)
         if self.blocked_label is not None:
             self.blocked_label.setText(message)
-            self.blocked_label.setVisible(blocked)
-
-    def _preview_available(self) -> bool:
-        context = self.split_context
-        return bool(
-            context is not None
-            and context.epoch_available
-            and self.publication_generation is not None
-            and self.preview_provider is not None
-            and self.preview_canceller is not None
-        )
+            self.blocked_label.setVisible(bool(message))
+        return not message
 
     @staticmethod
     def _dialog_style() -> str:
@@ -991,18 +727,9 @@ class DataSplittingDialog(BaseDialog):
             border-radius: 4px;
             padding: 5px 28px 5px 8px;
         }
-        QComboBox::drop-down {
-            subcontrol-origin: padding;
-            subcontrol-position: top right;
-            border: none;
-            background: transparent;
-            width: 24px;
-        }
-        QComboBox::down-arrow {
-            image: url("__CHEVRON_DOWN_ICON__");
-            width: 10px;
-            height: 10px;
-        }
+        """
+            + SPLIT_COMBO_ARROW_STYLE
+            + """
         QComboBox QAbstractItemView {
             background: #25272a;
             color: #f2f5f8;
@@ -1035,7 +762,7 @@ class DataSplittingDialog(BaseDialog):
         }
         """
         )
-        return style.replace("__CHEVRON_DOWN_ICON__", _CHEVRON_DOWN_ICON).replace(
+        return style.replace(
             "__TABLE_SELECTION__",
             Theme.TABLE_SELECTION,
         )

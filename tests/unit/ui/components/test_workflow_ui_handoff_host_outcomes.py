@@ -59,43 +59,21 @@ class _DeferredWindow:
 
 
 class _FailingDeferredWindow(_DeferredWindow):
-    def switch_page(
-        self,
-        index: int,
-        *,
-        on_ready: Callable[[object], None] | None = None,
-        on_failed: Callable[[object], None] | None = None,
-    ) -> bool:
-        self.navigation_calls.append(index)
-        self.navigation_sessions.append(current_interaction_completion())
-        if on_ready is not None:
-            self.ready_callbacks.append(on_ready)
-        if on_failed is not None:
-            self.failed_callbacks.append(on_failed)
+    def switch_page(self, index, **callbacks):
+        super().switch_page(index, **callbacks)
         raise RuntimeError("panel preparation could not start")
 
 
 class _SynchronouslyFailedWindow(_DeferredWindow):
-    def switch_page(
-        self,
-        index: int,
-        *,
-        on_ready: Callable[[object], None] | None = None,
-        on_failed: Callable[[object], None] | None = None,
-    ) -> bool:
-        self.navigation_calls.append(index)
-        self.navigation_sessions.append(current_interaction_completion())
-        if on_ready is not None:
-            self.ready_callbacks.append(on_ready)
-        if on_failed is not None:
-            self.failed_callbacks.append(on_failed)
-            on_failed(
-                PanelPreparationFailure(
-                    panel_index=index,
-                    panel_name="Preprocess",
-                    message="Could not open Preprocess.",
-                )
+    def switch_page(self, index, **callbacks):
+        super().switch_page(index, **callbacks)
+        self.failed_callbacks[0](
+            PanelPreparationFailure(
+                panel_index=index,
+                panel_name="Preprocess",
+                message="Could not open Preprocess.",
             )
+        )
         return False
 
 
@@ -242,6 +220,10 @@ def test_deferred_modal_rebinds_original_session_until_async_terminal() -> None:
             WorkflowUiHandoffResolutionStatus.CANCELLED,
         ),
         (
+            InteractionOutcome.accepted("Epoch settings were accepted."),
+            WorkflowUiHandoffResolutionStatus.FAILED,
+        ),
+        (
             InteractionOutcome.failed("Epoch settings could not be opened."),
             WorkflowUiHandoffResolutionStatus.FAILED,
         ),
@@ -268,56 +250,8 @@ def test_deferred_modal_delivers_one_immediate_terminal_outcome(
     window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
 
 
-def test_deferred_modal_acceptance_without_command_fails_terminally() -> None:
-    window = _DeferredWindow(
-        lambda: InteractionOutcome.accepted("Epoch settings were accepted.")
-    )
-    host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    terminal: list[WorkflowUiHandoffResolution] = []
-
-    initial = host.open(request, on_terminal=terminal.append)
-    window.deliver_ready()
-    window.deliver_ready()
-
-    assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-    assert len(terminal) == 1
-    assert terminal[0].status is WorkflowUiHandoffResolutionStatus.FAILED
-    assert terminal[0].matches(request)
-    assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
-
-
-def test_stop_before_ready_invalidates_modal_callback_without_terminal_delivery() -> (
-    None
-):
-    window = _DeferredWindow(
-        lambda: InteractionOutcome.completed("Epoch settings were applied.")
-    )
-    host = WorkflowUiHandoffHost(window)
-    terminal: list[WorkflowUiHandoffResolution] = []
-    initial = host.open(
-        WorkflowUiHandoffRequest.for_decision("create_epoch"),
-        on_terminal=terminal.append,
-    )
-
-    host.abandon_active()
-    window.failed_callbacks[0](
-        PanelPreparationFailure(
-            panel_index=1,
-            panel_name="Preprocess",
-            message="Could not open Preprocess.",
-        )
-    )
-    window.deliver_ready()
-
-    assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-    assert terminal == []
-    assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
-
-
-def test_prepare_failure_is_terminal_and_invalidates_late_ready_callback() -> None:
+@pytest.mark.parametrize("abandon", [True, False])
+def test_late_ready_after_preparation_failure_never_opens_dialog(abandon):
     window = _DeferredWindow(
         lambda: InteractionOutcome.completed("Epoch settings were applied.")
     )
@@ -329,6 +263,8 @@ def test_prepare_failure_is_terminal_and_invalidates_late_ready_callback() -> No
 
     assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
     assert len(window.failed_callbacks) == 1
+    if abandon:
+        host.abandon_active()
 
     window.failed_callbacks[0](
         PanelPreparationFailure(
@@ -339,15 +275,21 @@ def test_prepare_failure_is_terminal_and_invalidates_late_ready_callback() -> No
     )
     window.deliver_ready()
 
-    assert len(terminal) == 1
-    assert terminal[0].status is WorkflowUiHandoffResolutionStatus.FAILED
-    assert terminal[0].matches(request)
+    if abandon:
+        assert terminal == []
+    else:
+        [outcome] = terminal
+        assert outcome.status is WorkflowUiHandoffResolutionStatus.FAILED
+        assert outcome.matches(request)
     assert host.active_request is None
     window.preprocess_panel.sidebar.open_epoching.assert_not_called()
 
 
-def test_synchronous_prepare_start_failure_returns_correlated_terminal() -> None:
-    window = _SynchronouslyFailedWindow(
+@pytest.mark.parametrize(
+    "window_type", [_SynchronouslyFailedWindow, _FailingDeferredWindow]
+)
+def test_synchronous_prepare_start_failure_returns_correlated_terminal(window_type):
+    window = window_type(
         lambda: InteractionOutcome.completed("Epoch settings were applied.")
     )
     host = WorkflowUiHandoffHost(window)
@@ -358,21 +300,5 @@ def test_synchronous_prepare_start_failure_returns_correlated_terminal() -> None
 
     assert outcome.status is WorkflowUiHandoffResolutionStatus.FAILED
     assert outcome.matches(request)
-    assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
-
-
-def test_navigation_preparation_failure_invalidates_late_ready_callback() -> None:
-    window = _FailingDeferredWindow(
-        lambda: InteractionOutcome.completed("Epoch settings were applied.")
-    )
-    host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-
-    initial = host.open(request)
-    window.deliver_ready()
-
-    assert initial.status is WorkflowUiHandoffResolutionStatus.FAILED
-    assert initial.matches(request)
     assert host.active_request is None
     window.preprocess_panel.sidebar.open_epoching.assert_not_called()

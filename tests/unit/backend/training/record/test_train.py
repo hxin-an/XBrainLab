@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from types import MappingProxyType
@@ -7,67 +8,74 @@ import numpy as np
 import pytest
 import torch
 
-from tests.unit.backend.training.test_training_plan import (
-    CLASS_NUM,
-    FakeModel,
-    dataset,  # noqa: F401
-    epochs,  # noqa: F401
-    export_mocker,  # noqa: F401
-    model_holder,  # noqa: F401
-    preprocessed_data_list,  # noqa: F401
-    training_option,  # noqa: F401
-    y,  # noqa: F401
-)
+from tests.unit.backend.training import plan_fixtures
+from tests.unit.backend.training.plan_fixtures import CLASS_NUM, FakeModel
 from XBrainLab.backend.training.record import (
     EvalRecord,
     RecordKey,
     TrainRecord,
     TrainRecordKey,
+    UnsupportedArtifactError,
 )
 from XBrainLab.backend.training.state_tracker import TrainingStateTracker
 from XBrainLab.backend.utils import set_seed
 from XBrainLab.backend.utils.filesystem_identity import filesystem_safe_identity
 
+epoch_template = plan_fixtures.epoch_template
+epochs = plan_fixtures.epochs
+dataset = plan_fixtures.dataset
+model_holder = plan_fixtures.model_holder
+training_option = plan_fixtures.training_option
 
-def test_train_record(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+
+def test_cpu_record_can_pause_and_resume_without_opening_cuda(
+    dataset,
+    training_option,
+    model_holder,
+    monkeypatch,
 ):
-    repeat = 0
-    seed = set_seed(0)
     model = model_holder.get_model({})
-    with patch.object(TrainRecord, "init_dir") as init_dir_mock:
-        TrainRecord(repeat, dataset, model, training_option, seed)
-        init_dir_mock.assert_called_once()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_rng_state_all", lambda: pytest.fail("CPU run opened CUDA")
+    )
+    record = TrainRecord(0, dataset, model, training_option, seed=0)
+    assert record.target_path is not None
+    assert Path(record.target_path).is_dir()
+    record.pause()
+    expected = torch.rand(3)
+    record.resume()
+    assert expected.equal(torch.rand(3))
 
 
 def test_train_record_does_not_implicitly_load_existing_output(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
 ):
     seed = set_seed(0)
     model = model_holder.get_model({})
-    with (
-        patch.object(TrainRecord, "init_dir"),
-        patch.object(TrainRecord, "load") as load_mock,
-    ):
-        TrainRecord(0, dataset, model, training_option, seed, plan_id="fresh-plan")
+    with patch.object(TrainRecord, "load") as load:
+        first = TrainRecord(
+            0, dataset, model, training_option, seed, plan_id="fresh-plan"
+        )
+        assert first.get_epoch() == 0
+        assert first.target_path is not None
+        assert Path(first.target_path).is_dir()
+        with pytest.raises(FileExistsError, match="implicit resume"):
+            TrainRecord(0, dataset, model, training_option, seed, plan_id="fresh-plan")
 
-    load_mock.assert_not_called()
+    load.assert_not_called()
 
 
-def test_train_record_getter(
-    export_mocker,  # noqa: F811
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
-):
-    repeat = 0
+@pytest.fixture
+def fresh_record(dataset, training_option, model_holder):
     seed = set_seed(0)
-    model = model_holder.get_model({})
-    record = TrainRecord(repeat, dataset, model, training_option, seed)
+    return TrainRecord(0, dataset, model_holder.get_model({}), training_option, seed)
+
+
+def test_train_record_getter(eval_record, training_option, fresh_record):
+    record = fresh_record
     assert record.get_name() == "Repeat-0"
     assert record.get_epoch() == 0
 
@@ -81,7 +89,7 @@ def test_train_record_getter(
         assert record.get_epoch() == i + 1
         assert record.is_finished() is False
     assert record.is_finished() is False
-    record.set_eval_record("test")
+    record.set_evaluation_records({"test": eval_record}, primary_split="test")
     assert record.is_finished()
 
 
@@ -102,15 +110,8 @@ def test_resume_and_pause_preserve_training_interval_boundaries(train_record):
     assert train_record.end_timestamp is None
 
 
-def test_train_record_init_dir(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
-):
-    repeat = 0
-    seed = set_seed(0)
-    model = model_holder.get_model({})
-    record = TrainRecord(repeat, dataset, model, training_option, seed)
+def test_train_record_init_dir(dataset, training_option, fresh_record):
+    record = fresh_record
     expected_path = (
         Path(training_option.get_output_dir()).resolve()
         / filesystem_safe_identity(
@@ -127,7 +128,7 @@ def test_train_record_init_dir(
 
 
 @pytest.fixture()
-def train_record(tmp_path, dataset, training_option, model_holder):  # noqa: F811
+def train_record(tmp_path, dataset, training_option, model_holder):
     repeat = 0
     seed = set_seed(0)
     model = model_holder.get_model({})
@@ -146,54 +147,23 @@ def test_train_record_update_train_fills_missing_epochs(train_record):
 
 
 @pytest.mark.parametrize(
-    "test_result_key, expected_key",
+    ("metric", "best", "improving", "worsening"),
     [
-        (TrainRecordKey.LOSS, "best_val_loss"),
+        (TrainRecordKey.LOSS, "best_val_loss", [0.7, 0.5, 0.3], [0.4, 0.6]),
+        (TrainRecordKey.ACC, "best_val_accuracy", [45, 60, 75], [70, 55]),
+        (TrainRecordKey.AUC, "best_val_auc", [0.62, 0.71, 0.87], [0.81, 0.67]),
     ],
 )
-def test_train_record_update_smaller(train_record, test_result_key, expected_key):
-    for i in range(10):
-        v = 0.1 / (i + 1)
-        train_record.update_validation({test_result_key: v})
+def test_validation_keeps_the_best_epoch(
+    train_record, metric, best, improving, worsening
+):
+    for epoch, value in enumerate(improving + worsening):
+        train_record.update_validation({metric: value})
         train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == v
-        assert train_record.best_record[expected_key + "_epoch"] == i
-
-    expected_value = v
-    for i in range(10):
-        v = i + 1
-        train_record.update_validation({test_result_key: v})
-        train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == expected_value
-        assert train_record.best_record[expected_key + "_epoch"] == 9
-
-
-@pytest.mark.parametrize(
-    "test_result_key, expected_key",
-    [
-        (TrainRecordKey.ACC, "best_val_accuracy"),
-        (TrainRecordKey.AUC, "best_val_auc"),
-    ],
-)
-def test_train_record_update_larger(train_record, test_result_key, expected_key):
-    for i in range(10):
-        v = i + 1
-        train_record.update_validation({test_result_key: v})
-        train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == v
-        assert train_record.best_record[expected_key + "_epoch"] == i
-
-    expected_value = v
-    for i in range(10):
-        v = 0.1 / (i + 1)
-        train_record.update_validation({test_result_key: v})
-        train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == expected_value
-        assert train_record.best_record[expected_key + "_epoch"] == 9
+        expected = min(epoch, len(improving) - 1)
+        assert train_record.val[metric][-1] == value
+        assert train_record.best_record[best] == improving[expected]
+        assert train_record.best_record[best + "_epoch"] == expected
 
 
 def test_train_record_does_not_rank_undefined_auc(train_record):
@@ -205,10 +175,47 @@ def test_train_record_does_not_rank_undefined_auc(train_record):
     assert train_record.best_val_auc_model is None
 
 
+def test_validation_captures_one_model_for_all_improving_metrics(train_record):
+    # A state-dict hook can be stateful. Every metric from this epoch must
+    # describe the same snapshot, even when all three improve together.
+    captures = []
+
+    def capture(_module, state, _prefix, _metadata):
+        captures.append(len(captures) + 1)
+        state["version"] = torch.LongTensor([captures[-1]])[0]
+
+    hook = train_record.model.register_state_dict_post_hook(capture)
+    try:
+        train_record.update_validation({"loss": 0.4, "accuracy": 70, "auc": 0.8})
+        train_record.step()
+        train_record.update_validation({"loss": 0.5, "accuracy": 60, "auc": None})
+    finally:
+        hook.remove()
+
+    assert captures == [1]
+    train_record.export_checkpoint()
+    for metric in RecordKey():
+        saved = Path(train_record.target_path) / f"best_val_{metric}_model"
+        state = torch.load(saved, map_location="cpu", weights_only=True)
+        assert state["version"].item() == 1
+    # Callers can still edit each selected snapshot independently.
+    train_record.best_val_loss_model["version"].zero_()
+    assert train_record.best_val_accuracy_model["version"].item() == 1
+    assert train_record.best_val_auc_model["version"].item() == 1
+
+
 def test_train_record_update_validation(train_record):
-    with patch.object(train_record, "_update_validation_metrics") as update_mock:
-        train_record.update_validation("testing")
-        update_mock.assert_called_once_with("testing")
+    train_record.update_validation({RecordKey.LOSS: 0.4, RecordKey.ACC: 70.0})
+    original = train_record.model.fc.weight.detach().clone()
+    with torch.no_grad():
+        train_record.model.fc.weight.add_(1)
+    train_record.step()
+    train_record.update_validation({RecordKey.LOSS: 0.5, RecordKey.ACC: 80.0})
+
+    assert train_record.val[RecordKey.LOSS] == [0.4, 0.5]
+    assert train_record.val[RecordKey.ACC] == [70.0, 80.0]
+    assert original.equal(train_record.best_val_loss_model["fc.weight"])
+    assert (original + 1).equal(train_record.best_val_accuracy_model["fc.weight"])
 
 
 def test_train_record_has_no_writable_per_epoch_test_api(train_record):
@@ -217,24 +224,17 @@ def test_train_record_has_no_writable_per_epoch_test_api(train_record):
     assert not any(key.startswith("best_test_") for key in train_record.best_record)
 
 
-def test_train_record_update_train(train_record):
-    mock = {"accuracy": "testing", "loss": "testing2"}
-    train_record.update_train(mock)
-    for key, value in mock.items():
-        assert train_record.train[key][-1] == value
-
-
-def test_train_record_update_statistic(train_record):
-    mock = {TrainRecordKey.TIME: "testing", TrainRecordKey.LR: "testing2"}
-    train_record.update_statistic(mock)
-    for key, value in mock.items():
-        assert train_record.train[key][-1] == value
-
-
-def test_train_record_step(train_record):
-    for i in range(10):
-        train_record.step()
-        assert train_record.get_epoch() == i + 1
+def test_train_record_combines_statistics_and_corrects_same_epoch(train_record):
+    train_record.update_train({RecordKey.ACC: 71.0, RecordKey.LOSS: 0.7})
+    train_record.update_statistic({TrainRecordKey.TIME: 0.2, TrainRecordKey.LR: 0.01})
+    train_record.update_train({RecordKey.LOSS: 0.5})
+    assert train_record.train == {
+        "accuracy": [71.0],
+        "loss": [0.5],
+        "time": [0.2],
+        "lr": [0.01],
+        "auc": [],
+    }
 
 
 @pytest.fixture()
@@ -248,12 +248,6 @@ def eval_record():
     return EvalRecord(label, output, gradient, {}, {}, {}, {})
 
 
-def test_train_record_eval_record_getter(train_record, eval_record):
-    assert train_record.get_eval_record() is None
-    train_record.set_eval_record(eval_record)
-    assert train_record.get_eval_record() is eval_record
-
-
 @pytest.mark.parametrize("key", list(RecordKey()))
 def test_export_writes_only_validation_checkpoints(train_record, key):
     train_record.export_checkpoint()
@@ -264,7 +258,7 @@ def test_export_writes_only_validation_checkpoints(train_record, key):
     assert "record.npz" in files
 
     checkpoint_name = "best_val_" + key + "_model"
-    expected_state = {"weight": torch.tensor([1.0])}
+    expected_state = {"weight": torch.FloatTensor([1.0])}
     setattr(train_record, checkpoint_name, expected_state)
     train_record.export_checkpoint()
 
@@ -317,86 +311,61 @@ def test_export_without_target_path_has_no_filesystem_side_effect(
     assert list(tmp_path.iterdir()) == []
 
 
+def eval_for(split: str, label: int = 0, *, gradient=None) -> EvalRecord:
+    return EvalRecord(
+        np.array([label]),
+        np.array([[0.9, 0.1]]),
+        gradient or {},
+        {},
+        {},
+        {},
+        {},
+        evaluation_split=split,
+    )
+
+
+@pytest.mark.parametrize("primary", ["test", "validation"])
 def test_split_prediction_records_round_trip_with_primary_split(
-    tmp_path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
+    primary,
 ):
-    seed = set_seed(0)
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            seed,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
+    record = TrainRecord(
+        0, dataset, model_holder.get_model({}), training_option, seed=17
+    )
     records = {
-        split: EvalRecord(
-            np.array([index]),
-            np.array([[0.9, 0.1]]),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split=split,
-        )
+        split: eval_for(split, index)
         for index, split in enumerate(("training", "validation", "test"))
     }
-    record.complete_evaluation(records, primary_split="test")
+    record.complete_evaluation(records, primary_split=primary)
+    record.eval_record = None
+    record.evaluation_records = {}
+    record.seed = 0
+    record.load()
 
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            seed,
-        )
-    restored.target_path = str(tmp_path)
-    restored._artifact_io_path = str(tmp_path)
-    restored.load()
-
-    assert set(restored.evaluation_records) == {
-        "training",
-        "validation",
-        "test",
-    }
-    for index, split in enumerate(("training", "validation", "test")):
-        loaded = restored.evaluation_records[split]
+    assert record.seed == 17
+    assert record.evaluation_records.keys() == records.keys()
+    for split, original in records.items():
+        loaded = record.evaluation_records[split]
+        assert loaded is not original
         assert loaded.evaluation_split == split
-        np.testing.assert_array_equal(loaded.label, np.array([index]))
-    assert restored.eval_record is restored.evaluation_records["test"]
+        np.testing.assert_array_equal(loaded.label, original.label)
+    assert record.eval_record is record.evaluation_records[primary]
 
 
 @pytest.mark.parametrize("failure", [OSError("export failed"), KeyboardInterrupt()])
 def test_failed_completion_restores_prior_records_before_becoming_stable(
     train_record, monkeypatch, failure
 ):
-    def evaluation(split):
-        return EvalRecord(
-            np.array([0]),
-            np.array([[0.9, 0.1]]),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split=split,
-        )
-
     tracker = TrainingStateTracker()
     train_record.bind_state_tracker(tracker)
-    previous = evaluation("validation")
+    previous = eval_for("validation")
     train_record.set_evaluation_records(
         {"validation": previous}, primary_split="validation"
     )
     previous_store = train_record.evaluation_records
-    replacement = evaluation("test")
+    replacement = eval_for("test")
 
     def fail_export():
         assert not tracker.token().stable
@@ -414,101 +383,39 @@ def test_failed_completion_restores_prior_records_before_becoming_stable(
     assert train_record.get_available_evaluation_splits() == ["validation"]
 
 
+@pytest.mark.parametrize("sidecar", [False, True])
 def test_eval_artifact_load_preserves_primary_base_and_split_sidecars(
-    tmp_path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    train_record, sidecar
 ):
-    """Characterize real artifact precedence before result-read migration."""
-    seed = set_seed(0)
+    directory = train_record.target_path
+    eval_for("test", 4).export(directory)
+    if sidecar:
+        eval_for("test", 5).export(directory, artifact_basename="eval-test")
+    train_record.load()
+    primary = train_record.get_eval_record()
+    saved = train_record.get_saved_evaluation_record("test")
+    assert primary.evaluation_split == "test"
+    np.testing.assert_array_equal(primary.label, [4])
+    np.testing.assert_array_equal(saved.label, [5 if sidecar else 4])
+    assert (saved is primary) == (not sidecar)
 
-    def new_record(path: Path) -> TrainRecord:
-        with patch.object(TrainRecord, "init_dir"):
-            result = TrainRecord(
-                0,
-                dataset,
-                model_holder.get_model({}),
-                training_option,
-                seed,
-            )
-        result.target_path = str(path)
-        result._artifact_io_path = str(path)
-        return result
 
-    def eval_for(split: str, label: int) -> EvalRecord:
-        return EvalRecord(
-            np.array([label]),
-            np.array([[0.9, 0.1]]),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split=split,
-        )
-
-    three_split_path = tmp_path / "three-split"
-    three_split_path.mkdir()
-    original = new_record(three_split_path)
-    original.set_evaluation_records(
-        {
-            "training": eval_for("training", 0),
-            "validation": eval_for("validation", 1),
-            "test": eval_for("test", 2),
-        },
-        primary_split="validation",
+@pytest.mark.parametrize("declared", ["validation", " TRAINING "])
+def test_conflicting_saved_split_cannot_replace_results(train_record, declared):
+    previous = eval_for("validation")
+    train_record.set_evaluation_records(
+        {"validation": previous}, primary_split="validation"
     )
-    original.export_checkpoint()
-
-    restored = new_record(three_split_path)
-    restored.load()
-    assert restored.eval_record is restored.evaluation_records["validation"]
-    assert set(restored.evaluation_records) == {"training", "validation", "test"}
-
-    base_only_path = tmp_path / "base-only"
-    base_only_path.mkdir()
-    base_only = new_record(base_only_path)
-    base_only.eval_record = eval_for("test", 3)
-    base_only.eval_record.export(str(base_only_path))
-    restored = new_record(base_only_path)
-    restored.load()
-    assert restored.eval_record.evaluation_split == "test"
-    assert restored.evaluation_records["test"] is restored.eval_record
-
-    conflicting_path = tmp_path / "conflicting"
-    conflicting_path.mkdir()
-    primary_base = eval_for("test", 4)
-    primary_base.export(str(conflicting_path))
-    eval_for("test", 5).export(str(conflicting_path), artifact_basename="eval-test")
-    restored = new_record(conflicting_path)
-    restored.load()
-    np.testing.assert_array_equal(restored.eval_record.label, np.array([4]))
-    np.testing.assert_array_equal(
-        restored.evaluation_records["test"].label, np.array([5])
-    )
-
-
-def test_evaluation_result_queries_preserve_primary_split_and_saliency(
-    train_record,
-):
-    def eval_for(
-        split: str,
-        label: int,
-        *,
-        gradient: dict[int, np.ndarray] | None = None,
-    ) -> EvalRecord:
-        return EvalRecord(
-            np.array([label]),
-            np.array([[0.9, 0.1]]),
-            gradient or {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split=split,
+    with pytest.raises(ValueError, match="split"):
+        train_record.complete_evaluation(
+            {"test": eval_for(declared)}, primary_split="test"
         )
+    assert train_record.get_eval_record() is previous
+    assert train_record.get_available_evaluation_splits() == ["validation"]
+    assert not (Path(train_record.target_path) / "eval-test").exists()
 
+
+def test_evaluation_result_queries_preserve_primary_split_and_saliency(train_record):
     primary = eval_for("validation", 0)
     train_record.set_evaluation_records(
         {
@@ -530,6 +437,7 @@ def test_evaluation_result_queries_preserve_primary_split_and_saliency(
     train_record.evaluation_records["test"] = eval_for("validation", 3)
     assert train_record.get_saved_evaluation_record("test") is None
     assert train_record.get_evaluation_record_for_split("test") is None
+    assert train_record.get_available_evaluation_splits() == ["training", "validation"]
 
     uppercase_test = eval_for("TEST", 4)
     train_record.evaluation_records = MappingProxyType({"test": uppercase_test})
@@ -548,3 +456,53 @@ def test_evaluation_result_queries_preserve_primary_split_and_saliency(
 
     assert train_record.get_eval_record() is primary
     assert train_record.get_saliency_eval_record() is saliency
+    assert train_record.get_available_evaluation_splits() == ["test", "validation"]
+
+
+@pytest.mark.parametrize(
+    ("name", "failure"),
+    [
+        ("record", "malformed"),
+        ("eval", "unsupported"),
+        ("eval-validation", "unsupported"),
+        ("eval-validation", "malformed"),
+        ("eval-validation", "mismatched-split"),
+    ],
+)
+def test_failed_reopen_preserves_one_complete_generation(train_record, name, failure):
+    train_record.update_train({RecordKey.LOSS: 0.2})
+    train_record.step()
+    train_record.complete_evaluation(
+        {"validation": eval_for("validation"), "test": eval_for("test")},
+        primary_split="test",
+    )
+    path = Path(train_record.target_path) / name
+    if failure == "unsupported":
+        path.write_bytes(b"unsupported artifact")
+    elif failure == "mismatched-split":
+        eval_for("test").export(train_record.target_path, artifact_basename=name)
+    else:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        del manifest["payload"]["seed" if name == "record" else "label_array"]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    previous = eval_for("training")
+    train_record.set_evaluation_records(
+        {"training": previous}, primary_split="training"
+    )
+    previous_store = train_record.evaluation_records
+    criterion = train_record.criterion
+    train_record.seed = 37
+    train_record.update_train({RecordKey.LOSS: 0.1})
+    train_record.step()
+    if failure == "unsupported":
+        with pytest.raises(UnsupportedArtifactError):
+            train_record.load()
+    else:
+        train_record.load()
+    assert train_record.seed == 37
+    assert train_record.epoch == 2
+    assert train_record.train[RecordKey.LOSS] == [0.2, 0.1]
+    assert train_record.criterion is criterion
+    assert train_record.eval_record is previous
+    assert train_record.evaluation_records is previous_store

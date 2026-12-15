@@ -31,16 +31,6 @@ class PipelineStage(str, Enum):
         """Return the stable label used in stage-specific model prompts."""
         return pipeline_stage_contract(self).prompt_label
 
-    @property
-    def status_label(self) -> str:
-        """Return the shared UI/agent status label for this stage."""
-        return pipeline_stage_contract(self).status_label
-
-    @property
-    def next_command(self) -> str | None:
-        """Return the default next workflow command for this stage."""
-        return pipeline_stage_contract(self).next_command
-
 
 @dataclass(frozen=True)
 class PipelineStageContract:

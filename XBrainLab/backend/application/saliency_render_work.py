@@ -130,12 +130,6 @@ class SaliencyRenderWorkController:
             return False
         return True
 
-    def cancel(self, operation_id: str) -> bool:
-        return self._registry.cancel(str(operation_id))
-
-    def snapshot(self, operation_id: str) -> OwnedOperationSnapshot:
-        return self._registry.snapshot(str(operation_id))
-
     @staticmethod
     def _validate_publication(
         publication: object,

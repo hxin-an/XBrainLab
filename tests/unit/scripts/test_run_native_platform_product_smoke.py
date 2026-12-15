@@ -1,18 +1,41 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtCore import QSettings
 
-from scripts.dev import run_native_platform_product_smoke as smoke
+from scripts.validation import run_native_platform_product_smoke as smoke
 
 
 def _set_isolated_environment(monkeypatch, root) -> None:
     for index, variable in enumerate(smoke.REQUIRED_ISOLATED_ENV):
         monkeypatch.setenv(variable, str(root / f"path {index}"))
+
+
+def test_smoke_owns_all_mutable_paths_without_exporting_to_other_steps(tmp_path):
+    root = tmp_path / "Native 測試"
+    paths = smoke.build_isolated_environment(root)
+    assert paths.keys() == {
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "XBRAINLAB_CONFIG_DIR",
+        "XBRAINLAB_DATA_DIR",
+        "XBRAINLAB_CACHE_DIR",
+        "XBRAINLAB_LOG_DIR",
+        "XBRAINLAB_MODEL_CACHE_DIR",
+        "HF_HOME",
+        "MPLCONFIGDIR",
+    }
+    assert all(
+        Path(path).is_dir() and Path(path).is_relative_to(root.resolve())
+        for path in paths.values()
+    )
+    assert paths["TMPDIR"] == paths["TEMP"] == paths["TMP"]
+    assert len(set(paths.values())) == 8
 
 
 def test_isolated_environment_requires_space_and_non_ascii_root(
@@ -89,21 +112,11 @@ def test_shutdown_snapshot_rejects_incomplete_or_leaked_state(change, value) -> 
     }
     snapshot[change] = value
 
-    assert smoke._shutdown_snapshot_is_clean(snapshot) is False
-
-
-def test_native_smoke_artifact_is_atomic_json(tmp_path) -> None:
-    output = tmp_path / "artifact" / "native.json"
-    payload = {"schema_version": 1, "passed": True}
-
-    smoke._write_artifact(output, payload)
-
-    assert json.loads(output.read_text(encoding="utf-8")) == payload
-    assert not output.with_suffix(".json.tmp").exists()
+    assert smoke.shutdown_snapshot_is_clean(snapshot) is False
 
 
 def test_panel_failure_closes_real_service_and_window(monkeypatch, tmp_path, qapp):
-    from scripts.dev import ui_navigation
+    from scripts.validation import ui_navigation
     from XBrainLab.backend.application.runtime import get_application_service
     from XBrainLab.ui import main_window, qt_settings
 
@@ -163,24 +176,32 @@ def test_native_product_smoke_rejects_unbounded_panel_timeout(
 
 def test_main_forwards_explicit_panel_timeout(monkeypatch, tmp_path) -> None:
     output = tmp_path / "native.json"
-    observed = {}
+    neighbor = tmp_path / "native.json.tmp"
+    neighbor.write_bytes(b"unrelated")
+    root = tmp_path / "Native 測試"
     monkeypatch.setattr(
-        smoke,
-        "_parse_args",
-        lambda: SimpleNamespace(
-            expected_platform="cocoa",
-            expected_isolated_root=tmp_path,
-            panel_timeout_ms=45_000,
-            output=output,
-        ),
+        "sys.argv",
+        [
+            "run_native_platform_product_smoke.py",
+            "--expected-platform",
+            "cocoa",
+            "--root",
+            str(root),
+            "--panel-timeout-ms",
+            "45000",
+            "--output",
+            str(output),
+        ],
     )
+    for key in smoke.REQUIRED_ISOLATED_ENV:
+        monkeypatch.setenv(key, str(tmp_path / "outside"))
 
-    def _run(**kwargs):
-        observed.update(kwargs)
-        return {"schema_version": 1, "passed": True}
+    def probe(*, expected_platform, expected_isolated_root, panel_timeout_ms):
+        paths = smoke.validate_isolated_environment(expected_isolated_root)
+        assert paths["TEMP"] == os.environ["TEMP"]
+        return {"passed": expected_platform == "cocoa" and panel_timeout_ms == 45_000}
 
-    monkeypatch.setattr(smoke, "run_native_product_smoke", _run)
-
+    monkeypatch.setattr(smoke, "run_native_product_smoke", probe)
     assert smoke.main() == 0
-    assert observed["panel_timeout_ms"] == 45_000
+    assert neighbor.read_bytes() == b"unrelated"
     assert json.loads(output.read_text(encoding="utf-8"))["passed"] is True

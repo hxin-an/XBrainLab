@@ -5,15 +5,15 @@ from __future__ import annotations
 import mne
 import numpy as np
 
+from tests.integration.data_interpretation_support import (
+    embedded_fif_commands,
+    execute_ok,
+)
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     CreateEpochCommand,
     ErrorType,
-    PreviewInterpretationCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
-    resource_guard,
 )
 
 
@@ -37,42 +37,10 @@ def test_all_dropped_epochs_fail_without_committing_or_locking(
     mne_raw.save(fif_path, overwrite=True, verbose=False)
 
     service = ApplicationService()
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 2 * 10**12,
-                "used_bytes": 10**12,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, total=2 * 10**12)
 
     try:
-        scanned = service.execute(
-            ScanSourceCommand(source_path=str(fif_path), source_hint="file")
-        )
-        previewed = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(fif_path)],
-                    "label_carrier": "embedded_events",
-                    "class_map": {"left": "left", "right": "right"},
-                    "internal_event_selection": {
-                        "label_event_codes": ["left", "right"],
-                        "class_map": {"left": "left", "right": "right"},
-                    },
-                }
-            )
-        )
-        validated = service.execute(ValidateInterpretationCommand())
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert scanned.ok, scanned.message
-        assert previewed.ok, previewed.message
-        assert validated.ok, validated.message
-        assert applied.ok, applied.message
+        applied = execute_ok(service, *embedded_fif_commands(fif_path))
         assert applied.state.interpretation.epoch_handoff["ready"] is True
         assert set(
             applied.state.interpretation.epoch_handoff["default_epoch_events"]

@@ -8,6 +8,7 @@ from typing import Any
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QPushButton, QWidget
 
+from XBrainLab.ui import application_capabilities as capabilities
 from XBrainLab.ui.status import publish_owned_operation_progress
 
 
@@ -22,8 +23,8 @@ class OwnedOperationPresenter(QObject):
         owner: QWidget,
         *,
         cancel_button: QPushButton,
-        snapshot_getter: Callable[[str], Any | None],
-        canceller: Callable[[str], bool],
+        snapshot_getter: Callable[[str], Any | None] | None = None,
+        canceller: Callable[[str], bool] | None = None,
         interval_ms: int = 250,
         connect_button: bool = True,
         hide_when_idle: bool = True,
@@ -72,7 +73,11 @@ class OwnedOperationPresenter(QObject):
         if operation_id is None:
             return False
         self._cancel_button.setEnabled(False)
-        requested = bool(self._canceller(operation_id))
+        requested = (
+            bool(self._canceller(operation_id))
+            if self._canceller is not None
+            else capabilities.cancel_application_operation(self._owner, operation_id)
+        )
         if not requested:
             self._cancel_button.setEnabled(True)
         self.refresh()
@@ -84,7 +89,11 @@ class OwnedOperationPresenter(QObject):
         if operation_id is None:
             self._timer.stop()
             return
-        snapshot = self._snapshot_getter(operation_id)
+        snapshot = (
+            self._snapshot_getter(operation_id)
+            if self._snapshot_getter is not None
+            else capabilities.get_application_operation(self._owner, operation_id)
+        )
         if snapshot is None:
             return
         raw_phase = getattr(snapshot, "phase", "running")
@@ -123,10 +132,3 @@ class OwnedOperationPresenter(QObject):
         self._cancel_button.setVisible(not self._hide_when_idle)
         self._active_operation_id = None
         self.terminal.emit(operation_id, phase)
-
-    def abandon(self) -> None:
-        """Stop presentation during widget teardown without cancelling work."""
-        self._timer.stop()
-        self._active_operation_id = None
-        self._cancel_button.setVisible(not self._hide_when_idle)
-        self._cancel_button.setEnabled(False)

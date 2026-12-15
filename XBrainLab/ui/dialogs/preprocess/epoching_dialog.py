@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
 
-from PyQt6.QtCore import QEvent, QSize, Qt
+from PyQt6.QtCore import QEvent, QSignalBlocker, QSize, Qt
 from PyQt6.QtGui import QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -39,6 +39,7 @@ from XBrainLab.backend.application.epoch_context import (
     validated_epoch_context_availability,
     validated_epoch_window_mode,
 )
+from XBrainLab.backend.event_semantics import event_code_sort_key
 from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.components.presentation import fit_table_to_all_rows
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -242,26 +243,8 @@ class EpochingDialog(BaseDialog):
         self.confirmation_requirement: dict | None = None
         self.confirmation_receipt: str | None = None
 
-        # UI Elements
-        self.event_list: QTableWidget | None = None
         self.handoff_label: QLabel | None = None
-        self.tmin_spin: QDoubleSpinBox | None = None
-        self.tmax_spin: QDoubleSpinBox | None = None
-        self.duration_label: QLabel | None = None
-        self.warning_label: QLabel | None = None
-        self.confirmation_check: QCheckBox | None = None
-        self.baseline_check: QCheckBox | None = None
-        self.baseline_group: QFrame | None = None
-        self.baseline_content: QWidget | None = None
-        self.baseline_title_label: QLabel | None = None
-        self.baseline_help_label: QLabel | None = None
-        self.baseline_min_label: QLabel | None = None
-        self.baseline_max_label: QLabel | None = None
-        self.b_min_spin: QDoubleSpinBox | None = None
-        self.b_max_spin: QDoubleSpinBox | None = None
-        self.baseline_error_label: QLabel | None = None
         self.create_button: QPushButton | None = None
-        self.content_scroll: QScrollArea | None = None
         self._content_fit_ready = False
 
         super().__init__(parent, title="Time Epoching")
@@ -378,47 +361,29 @@ class EpochingDialog(BaseDialog):
             )
             event_list.setItem(row, 0, use_item)
 
-            event_item = QTableWidgetItem(event_name)
-            event_item.setFlags(event_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            event_list.setItem(row, 1, event_item)
-
-            event_type = (
+            count = event.get("count")
+            fields = (
+                event_name,
                 "Training label"
                 if event_name in recommended_events
-                else "Available event"
+                else "Available event",
+                f"{count} events" if count is not None else "-",
             )
-            type_item = QTableWidgetItem(event_type)
-            type_item.setFlags(type_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            event_list.setItem(row, 2, type_item)
-
-            count = event.get("count")
-            count_text = f"{count} events" if count is not None else "-"
-            count_item = QTableWidgetItem(count_text)
-            count_item.setFlags(count_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            event_list.setItem(row, 3, count_item)
-            if count is not None:
-                for col in range(4):
-                    item = event_list.item(row, col)
-                    if item is not None:
-                        item.setToolTip(f"{event_name}: {count} event(s)")
+            tooltip = f"{event_name}: {count} event(s)" if count is not None else ""
+            if tooltip:
+                use_item.setToolTip(tooltip)
+            for column, text in enumerate(fields, 1):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if tooltip:
+                    item.setToolTip(tooltip)
+                event_list.setItem(row, column, item)
 
         event_header = event_list.horizontalHeader()
         if event_header is not None:
-            event_header.setSectionResizeMode(
-                0,
-                QHeaderView.ResizeMode.ResizeToContents,
-            )
+            event_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
             event_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-            event_header.setSectionResizeMode(
-                2,
-                QHeaderView.ResizeMode.ResizeToContents,
-            )
-            event_header.setSectionResizeMode(
-                3,
-                QHeaderView.ResizeMode.ResizeToContents,
-            )
         fit_table_to_all_rows(event_list)
-        event_list.itemChanged.connect(self._confirmation_scope_changed)
         event_layout.addWidget(event_list)
         content_layout.addWidget(event_group)
 
@@ -431,43 +396,27 @@ class EpochingDialog(BaseDialog):
             mode_label.setWordWrap(True)
             param_layout.addWidget(mode_label)
 
-        tmin_spin = QDoubleSpinBox()
-        self.tmin_spin = tmin_spin
-        tmin_spin.setObjectName("EpochStartInput")
-        tmin_spin.setRange(-300, 300)
-        tmin_spin.setValue(float(self.epoch_context.get("suggested_t_min", -0.2)))
-        tmin_spin.setSingleStep(0.1)
-        self._configure_compact_spinbox(tmin_spin)
-        tmin_spin.valueChanged.connect(self.update_duration_info)
-        tmin_spin.valueChanged.connect(self._confirmation_scope_changed)
-
-        tmax_spin = QDoubleSpinBox()
-        self.tmax_spin = tmax_spin
-        tmax_spin.setObjectName("EpochEndInput")
-        tmax_spin.setRange(-300, 300)
-        tmax_spin.setDecimals(
-            max(
-                2,
-                min(
-                    int(self.epoch_context.get("suggested_t_max_decimals", 2)),
-                    9,
-                ),
-            )
+        self.tmin_spin = self._time_input(
+            "EpochStartInput", self.epoch_context.get("suggested_t_min", -0.2)
         )
-        tmax_spin.setValue(float(self.epoch_context.get("suggested_t_max", 1.0)))
-        tmax_spin.setSingleStep(0.1)
-        self._configure_compact_spinbox(tmax_spin)
-        tmax_spin.valueChanged.connect(self.update_duration_info)
-        tmax_spin.valueChanged.connect(self._confirmation_scope_changed)
+        self.tmax_spin = self._time_input(
+            "EpochEndInput",
+            self.epoch_context.get("suggested_t_max", 1.0),
+            decimals=max(
+                2, min(int(self.epoch_context.get("suggested_t_max_decimals", 2)), 9)
+            ),
+        )
+        self.tmin_spin.setSingleStep(0.1)
+        self.tmax_spin.setSingleStep(0.1)
 
         window_grid = QGridLayout()
         window_grid.setContentsMargins(0, 2, 0, 0)
         window_grid.setHorizontalSpacing(12)
         window_grid.setVerticalSpacing(8)
         window_grid.addWidget(self._field_label("Start (s)"), 0, 0)
-        window_grid.addWidget(tmin_spin, 0, 1)
+        window_grid.addWidget(self.tmin_spin, 0, 1)
         window_grid.addWidget(self._field_label("End (s)"), 0, 2)
-        window_grid.addWidget(tmax_spin, 0, 3)
+        window_grid.addWidget(self.tmax_spin, 0, 3)
 
         # Duration info label
         duration_label = QLabel()
@@ -492,10 +441,6 @@ class EpochingDialog(BaseDialog):
         window_grid.addWidget(confirmation_check, 3, 0, 1, 4)
         window_grid.setColumnStretch(4, 1)
         param_layout.addLayout(window_grid)
-
-        # Now update duration info (which uses warning_label)
-        self.update_duration_info()
-        self._refresh_confirmation_requirement()
 
         content_layout.addWidget(param_group)
 
@@ -536,35 +481,19 @@ class EpochingDialog(BaseDialog):
         baseline_content_layout.addWidget(baseline_help_label)
         baseline_check.toggled.connect(self.toggle_baseline)
 
-        b_min_spin = QDoubleSpinBox()
-        self.b_min_spin = b_min_spin
-        b_min_spin.setObjectName("EpochBaselineStartInput")
-        b_min_spin.setRange(-300, 300)
-        baseline_min = (
-            suggested_baseline[0]
-            if isinstance(suggested_baseline, (list, tuple))
-            and suggested_baseline
-            and suggested_baseline[0] is not None
-            else -0.2
+        baseline = (
+            suggested_baseline if isinstance(suggested_baseline, (list, tuple)) else ()
         )
-        b_min_spin.setValue(float(baseline_min))
-        self._configure_compact_spinbox(b_min_spin)
-
-        b_max_spin = QDoubleSpinBox()
-        self.b_max_spin = b_max_spin
-        b_max_spin.setObjectName("EpochBaselineEndInput")
-        b_max_spin.setRange(-300, 300)
-        baseline_max = (
-            suggested_baseline[1]
-            if isinstance(suggested_baseline, (list, tuple))
-            and len(suggested_baseline) > 1
-            and suggested_baseline[1] is not None
-            else 0.0
+        self.b_min_spin = self._time_input(
+            "EpochBaselineStartInput",
+            baseline[0] if baseline and baseline[0] is not None else -0.2,
         )
-        b_max_spin.setValue(float(baseline_max))
-        self._configure_compact_spinbox(b_max_spin)
-        b_min_spin.valueChanged.connect(self._refresh_submit_validity)
-        b_max_spin.valueChanged.connect(self._refresh_submit_validity)
+        self.b_max_spin = self._time_input(
+            "EpochBaselineEndInput",
+            baseline[1] if len(baseline) > 1 and baseline[1] is not None else 0.0,
+        )
+        self.b_min_spin.valueChanged.connect(self._refresh_submit_validity)
+        self.b_max_spin.valueChanged.connect(self._refresh_submit_validity)
 
         baseline_grid = QGridLayout()
         baseline_grid.setContentsMargins(0, 0, 0, 0)
@@ -572,10 +501,10 @@ class EpochingDialog(BaseDialog):
         baseline_grid.setVerticalSpacing(8)
         self.baseline_min_label = self._field_label("Baseline Min (s)")
         baseline_grid.addWidget(self.baseline_min_label, 0, 0)
-        baseline_grid.addWidget(b_min_spin, 0, 1)
+        baseline_grid.addWidget(self.b_min_spin, 0, 1)
         self.baseline_max_label = self._field_label("Baseline Max (s)")
         baseline_grid.addWidget(self.baseline_max_label, 0, 2)
-        baseline_grid.addWidget(b_max_spin, 0, 3)
+        baseline_grid.addWidget(self.b_max_spin, 0, 3)
         baseline_grid.setColumnStretch(4, 1)
         baseline_content_layout.addLayout(baseline_grid)
         baseline_error_label = QLabel()
@@ -586,7 +515,7 @@ class EpochingDialog(BaseDialog):
         baseline_error_label.hide()
         baseline_content_layout.addWidget(baseline_error_label)
         baseline_layout.addWidget(baseline_content)
-        self.toggle_baseline(baseline_check.isChecked())
+        baseline_content.setEnabled(baseline_check.isChecked())
 
         content_layout.addWidget(baseline_group)
         layout.addWidget(scroll, stretch=1)
@@ -608,13 +537,18 @@ class EpochingDialog(BaseDialog):
         buttons.accepted.connect(self.accept)
         footer.addWidget(buttons)
         layout.addLayout(footer)
-        self._refresh_submit_validity()
+
+        # Connect only after every field participating in validation exists.
+        event_list.itemChanged.connect(self.update_duration_info)
+        self.tmin_spin.valueChanged.connect(self.update_duration_info)
+        self.tmax_spin.valueChanged.connect(self.update_duration_info)
+        self.update_duration_info()
 
     def _fit_to_visible_content(self) -> None:
         """Fit content height, retaining screen-bounded scrolling for long forms."""
-        scroll = self.content_scroll
-        if not self._content_fit_ready or scroll is None:
+        if not self._content_fit_ready:
             return
+        scroll = self.content_scroll
         content = scroll.widget()
         if content is None:
             return
@@ -690,10 +624,16 @@ class EpochingDialog(BaseDialog):
         return label
 
     @staticmethod
-    def _configure_compact_spinbox(spinbox: QDoubleSpinBox) -> None:
+    def _time_input(name: str, value: float, *, decimals: int = 2) -> QDoubleSpinBox:
+        spinbox = QDoubleSpinBox()
+        spinbox.setObjectName(name)
+        spinbox.setRange(-300, 300)
+        spinbox.setDecimals(decimals)
+        spinbox.setValue(float(value))
         spinbox.setMinimumWidth(116)
         spinbox.setMaximumWidth(150)
         spinbox.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        return spinbox
 
     def _build_import_hint_card(self) -> QFrame:
         card = QFrame()
@@ -750,7 +690,7 @@ class EpochingDialog(BaseDialog):
         grid.setVerticalSpacing(6)
         label_field = str(self.epoch_context.get("label_field") or "").strip()
         if self._is_bids_epoch_context():
-            rows = []
+            rows: list[tuple[str, str | None]] = []
             if label_field:
                 rows.append(("Label field", label_field))
             rows.append(("Window mode", self._effective_window_mode_text()))
@@ -797,8 +737,6 @@ class EpochingDialog(BaseDialog):
         placement = str(self.epoch_context.get("placement_method") or "").strip()
         time_field = str(self.epoch_context.get("time_field") or "").strip()
         duration_field = str(self.epoch_context.get("duration_field") or "").strip()
-        if placement in {"internal_events", "event_code", "eeg_event"}:
-            return []
         if placement == "time_field":
             return [("Time field", time_field)]
         if placement == "interval":
@@ -855,16 +793,15 @@ class EpochingDialog(BaseDialog):
                 return context
             blockers = [str(item) for item in handoff.get("supervised_blockers", [])]
             ready = bool(handoff.get("ready")) and not blockers
-            placement_modes = [
-                str(item).strip()
-                for item in handoff.get("placement_modes", []) or []
-                if str(item).strip()
-            ]
-            default_events = [
-                str(item).strip()
-                for item in handoff.get("default_epoch_events", []) or []
-                if str(item).strip()
-            ]
+
+            def handoff_values(key: str) -> list[str]:
+                return [
+                    text
+                    for item in handoff.get(key) or []
+                    if (text := str(item).strip())
+                ]
+
+            placement_modes = handoff_values("placement_modes")
             context.update(
                 {
                     "source": _label_source_display(handoff.get("label_source")),
@@ -872,7 +809,9 @@ class EpochingDialog(BaseDialog):
                         placement_modes[0] if placement_modes else "manual"
                     ),
                     "placement_label": _placement_mode_display(placement_modes),
-                    "recommended_events": default_events if ready else [],
+                    "recommended_events": handoff_values("default_epoch_events")
+                    if ready
+                    else [],
                     "has_import_hint": True,
                     "epoch_handoff": handoff,
                     "handoff_ready": ready,
@@ -908,6 +847,7 @@ class EpochingDialog(BaseDialog):
         if not isinstance(catalog, list):
             return []
         grouped: dict[str, dict[str, object]] = {}
+        sources: dict[str, dict[str, None]] = {}
         for row in catalog:
             if not isinstance(row, dict):
                 return []
@@ -932,69 +872,37 @@ class EpochingDialog(BaseDialog):
                 "keep_event": keep_event,
                 "use_as_class": use_as_class,
                 "class_name": class_name,
-                "sources": [source],
             }
-            prior = grouped.get(event_value)
-            if prior is None:
-                grouped[event_value] = current
-                continue
-            if any(
-                prior[field] != current[field]
-                for field in (
-                    "event_role",
-                    "keep_event",
-                    "use_as_class",
-                    "class_name",
-                )
-            ):
-                # A single value with inconsistent applied semantics cannot
-                # honestly be collapsed into one visible decision row.
+            # A value can only collapse to one row when all recordings agree.
+            if grouped.setdefault(event_value, current) != current:
                 return []
-            sources = prior["sources"]
-            if isinstance(sources, list) and source not in sources:
-                sources.append(source)
-        return [grouped[key] for key in sorted(grouped, key=str.casefold)]
+            sources.setdefault(event_value, {})[source] = None
+        return [
+            {**grouped[key], "sources": list(sources[key])}
+            for key in sorted(grouped, key=str.casefold)
+        ]
 
-    def _confirmation_scope_changed(self, *_args: object) -> None:
-        self._refresh_confirmation_requirement()
-
-    def _refresh_confirmation_requirement(self) -> None:
-        if self.tmin_spin is None or self.tmax_spin is None or self.event_list is None:
-            return
+    def _refresh_confirmation_requirement(self, events: list[str]) -> None:
+        previous = self.confirmation_requirement or {}
         requirement = (
             build_epoch_confirmation_requirement(
                 self.epoch_context,
                 t_min=self.tmin_spin.value(),
                 t_max=self.tmax_spin.value(),
-                event_ids=self._selected_event_names(),
+                event_ids=events,
             )
             if self.context_availability.available
             else None
         )
-        previous_receipt = (
-            str(self.confirmation_requirement.get("receipt") or "")
-            if isinstance(self.confirmation_requirement, dict)
-            else ""
-        )
-        current_receipt = (
-            str(requirement.get("receipt") or "")
-            if isinstance(requirement, dict)
-            else ""
-        )
         self.confirmation_requirement = requirement
         self.confirmation_receipt = None
-        if self.confirmation_check is None:
-            return
-        if requirement is None:
-            self.confirmation_check.setChecked(False)
-            self.confirmation_check.hide()
-            self._refresh_submit_validity()
-            return
-        if current_receipt != previous_receipt:
-            self.confirmation_check.setChecked(False)
-        self.confirmation_check.setText("I reviewed this window.")
-        self.confirmation_check.show()
-        self._refresh_submit_validity()
+        if requirement is None or requirement.get("receipt") != previous.get("receipt"):
+            # The enclosing refresh validates the new scope once.
+            with QSignalBlocker(self.confirmation_check):
+                self.confirmation_check.setChecked(False)
+        if requirement is not None:
+            self.confirmation_check.setText("I reviewed this window.")
+        self.confirmation_check.setVisible(requirement is not None)
 
     def _handoff_summary_text(self) -> str:
         handoff = self.epoch_context.get("epoch_handoff")
@@ -1005,18 +913,17 @@ class EpochingDialog(BaseDialog):
                 blocker_text = "; ".join(str(item) for item in blockers)
                 return f"{source} needs review: {blocker_text}"
             return ""
-        if self.epoch_context.get("has_import_hint"):
-            if self._is_bids_epoch_context():
-                return ""
+        if (
+            self.epoch_context.get("has_import_hint")
+            and not self._is_bids_epoch_context()
+        ):
             return "Import choices are available for this EEG epoch setup."
         return ""
 
     @staticmethod
     def _event_item_sort_key(item: dict) -> tuple[int, int | str]:
         text = str(item.get("name") or "").strip()
-        if text.isdigit():
-            return (0, int(text))
-        return (1, text.casefold())
+        return event_code_sort_key(text)
 
     @staticmethod
     def _dialog_style() -> str:
@@ -1149,14 +1056,7 @@ class EpochingDialog(BaseDialog):
         )
 
     def toggle_baseline(self, checked):
-        """Enable or disable baseline correction spin boxes.
-
-        Args:
-            checked: Whether baseline correction is enabled.
-
-        """
-        if self.baseline_content is not None:
-            self.baseline_content.setEnabled(checked)
+        self.baseline_content.setEnabled(checked)
         self._refresh_submit_validity()
 
     def _baseline_is_inside_window(self, value: object) -> bool:
@@ -1165,8 +1065,6 @@ class EpochingDialog(BaseDialog):
             or len(value) < 2
             or value[0] is None
             or value[1] is None
-            or self.tmin_spin is None
-            or self.tmax_spin is None
         ):
             return False
         try:
@@ -1185,93 +1083,60 @@ class EpochingDialog(BaseDialog):
             is None
         )
 
-    def _current_submission_validation(self) -> EpochSubmissionValidation | None:
-        if (
-            self.event_list is None
-            or self.baseline_check is None
-            or self.b_min_spin is None
-            or self.b_max_spin is None
-            or self.tmin_spin is None
-            or self.tmax_spin is None
-        ):
-            return None
-        requirement = self.confirmation_requirement
-        return validate_epoch_submission(
+    def _refresh_submit_validity(
+        self, *_args: object, refresh_scope: bool = False
+    ) -> tuple[EpochSubmissionValidation, list[str]]:
+        events = self._selected_event_names()
+        if refresh_scope:
+            self._refresh_confirmation_requirement(events)
+        requirement = self.confirmation_requirement or {}
+        validation = validate_epoch_submission(
             context_available=self.context_availability.available,
             context_unavailable_reason=self.context_availability.reason,
             window_mode=self.window_mode,
-            selected_events=self._selected_event_names(),
+            selected_events=events,
             t_min=self.tmin_spin.value(),
             t_max=self.tmax_spin.value(),
             baseline_enabled=self.baseline_check.isChecked(),
             baseline_min=self.b_min_spin.value(),
             baseline_max=self.b_max_spin.value(),
-            confirmation_required=requirement is not None,
-            confirmation_accepted=(
-                self.confirmation_check is not None
-                and self.confirmation_check.isChecked()
-            ),
-            confirmation_title=(
-                str(requirement.get("title") or "")
-                if isinstance(requirement, dict)
-                else ""
-            ),
-            confirmation_message=(
-                str(requirement.get("message") or "")
-                if isinstance(requirement, dict)
-                else ""
-            ),
+            confirmation_required=self.confirmation_requirement is not None,
+            confirmation_accepted=self.confirmation_check.isChecked(),
+            confirmation_title=str(requirement.get("title") or ""),
+            confirmation_message=str(requirement.get("message") or ""),
         )
-
-    def _refresh_submit_validity(self, *_args: object) -> None:
-        validation = self._current_submission_validation()
-        if validation is None:
-            return
         baseline_error = (
             validation.message
             if validation.issue is EpochSubmissionIssue.BASELINE
             else ""
         )
-        if self.baseline_error_label is not None:
-            self.baseline_error_label.setText(baseline_error)
-            self.baseline_error_label.setVisible(bool(baseline_error))
-        if self.warning_label is not None:
-            window_error = (
-                validation.message
-                if validation.issue
-                not in {
-                    EpochSubmissionIssue.NONE,
-                    EpochSubmissionIssue.BASELINE,
-                    EpochSubmissionIssue.CONFIRMATION_REQUIRED,
-                }
-                else ""
-            )
-            notice = window_error or self._default_window_notice()
-            self.warning_label.setText(notice)
-            self.warning_label.setVisible(bool(notice))
+        self.baseline_error_label.setText(baseline_error)
+        self.baseline_error_label.setVisible(bool(baseline_error))
+        notice = (
+            self._default_window_notice()
+            if validation.issue
+            in {
+                EpochSubmissionIssue.NONE,
+                EpochSubmissionIssue.BASELINE,
+                EpochSubmissionIssue.CONFIRMATION_REQUIRED,
+            }
+            else validation.message
+        )
+        self.warning_label.setText(notice)
+        self.warning_label.setVisible(bool(notice))
         if self.create_button is not None:
             self.create_button.setEnabled(validation.allowed)
         self._fit_to_visible_content()
+        return validation, events
 
     def update_duration_info(self):
-        """Update duration information and show warning if duration is too short."""
-        if (
-            not self.tmin_spin
-            or not self.tmax_spin
-            or not self.duration_label
-            or not self.warning_label
-        ):
-            return
-
+        """Refresh the window and the confirmation bound to its selected events."""
         tmin = self.tmin_spin.value()
         tmax = self.tmax_spin.value()
-        duration = tmax - tmin
-
         self.duration_label.setText(
-            f"{duration:.2f} s window ({tmin:.2f} to {tmax:.2f} s)"
+            f"{tmax - tmin:.2f} s window ({tmin:.2f} to {tmax:.2f} s)"
         )
-
-        self._refresh_submit_validity()
+        self._refresh_submit_validity(refresh_scope=True)
 
     def _default_window_notice(self) -> str:
         if self.confirmation_requirement is not None:
@@ -1279,8 +1144,6 @@ class EpochingDialog(BaseDialog):
         context_warning = str(self.epoch_context.get("window_warning") or "").strip()
         if context_warning:
             return context_warning
-        if self.tmin_spin is None or self.tmax_spin is None:
-            return ""
         if self.tmax_spin.value() - self.tmin_spin.value() < 1.0:
             return (
                 "Short analysis window. Exact compatibility with the selected model "
@@ -1289,50 +1152,31 @@ class EpochingDialog(BaseDialog):
         return ""
 
     def accept(self):
-        """Validate parameters and accept the dialog.
-
-        Raises:
-            Warning dialog: shown if no events are selected or time range
-                is invalid.
-
-        """
-        if (
-            not self.event_list
-            or not self.tmin_spin
-            or not self.tmax_spin
-            or not self.baseline_check
-            or not self.b_min_spin
-            or not self.b_max_spin
-        ):
-            return
-
-        self._refresh_confirmation_requirement()
-        selected_events = self._selected_event_names()
-        tmin = self.tmin_spin.value()
-        tmax = self.tmax_spin.value()
-        validation = self._current_submission_validation()
-        if validation is None:
-            return
+        """Recheck confirmation against the exact event selection being submitted."""
+        validation, selected_events = self._refresh_submit_validity(refresh_scope=True)
         if not validation.allowed:
             show_warning(self, validation.title, validation.message)
             return
 
-        baseline = None
-        if self.baseline_check.isChecked():
-            baseline_min = self.b_min_spin.value()
-            baseline_max = self.b_max_spin.value()
-            baseline = (baseline_min, baseline_max)
+        baseline = (
+            (self.b_min_spin.value(), self.b_max_spin.value())
+            if self.baseline_check.isChecked()
+            else None
+        )
         self.confirmation_receipt = (
             str(self.confirmation_requirement["receipt"])
             if self.confirmation_requirement is not None
             else None
         )
-        self.params = (baseline, selected_events, tmin, tmax)
+        self.params = (
+            baseline,
+            selected_events,
+            self.tmin_spin.value(),
+            self.tmax_spin.value(),
+        )
         super().accept()
 
     def _selected_event_names(self) -> list[str]:
-        if self.event_list is None:
-            return []
         checked_events: list[str] = []
         for row in range(self.event_list.rowCount()):
             check_item = self.event_list.item(row, 0)
@@ -1343,15 +1187,6 @@ class EpochingDialog(BaseDialog):
                 checked_events.append(event_item.text())
         return checked_events
 
-    def get_params(self):
-        """Return the configured epoching parameters.
-
-        Returns:
-            Tuple of (baseline, selected_events, tmin, tmax) or None.
-
-        """
-        return self.params
-
     def get_result(self):
         """Return the configured epoching parameters.
 
@@ -1359,7 +1194,7 @@ class EpochingDialog(BaseDialog):
             Tuple of (baseline, selected_events, tmin, tmax) or None.
 
         """
-        return self.get_params()
+        return self.params
 
     def get_confirmation_receipt(self) -> str | None:
         """Return the backend-issued receipt accepted for the current parameters."""

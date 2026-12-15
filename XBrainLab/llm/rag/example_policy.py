@@ -23,10 +23,10 @@ def _live_tool_schema_validator() -> ToolSchemaValidator | None:
     """Use the product schemas, failing closed when unavailable."""
     try:
         from XBrainLab.llm.agent.verifier import ToolSchemaValidator  # noqa: PLC0415
-        from XBrainLab.llm.tools import get_all_tools  # noqa: PLC0415
+        from XBrainLab.llm.tools import tool_catalog  # noqa: PLC0415
 
         return ToolSchemaValidator(
-            {tool.name: tool.parameters for tool in get_all_tools()}
+            {tool.name: tool.parameters for tool in tool_catalog().values()}
         )
     except Exception:
         logger.exception("RAG example policy could not load live tool schemas")
@@ -46,6 +46,20 @@ def _is_strict_json_value(value: Any) -> bool:
             for key, item in value.items()
         )
     return False
+
+
+def validated_example(item: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """Validate once for both indexes. Only the dense index stores the decision."""
+    if "prior_turn" in item:
+        return None
+    metadata = {
+        "id": item.get("id"),
+        "category": item.get("category"),
+        "proposal": json.dumps(item.get("expected_proposal")),
+        "source_text": item.get("input", ""),
+    }
+    name = example_decision_name(metadata)
+    return (metadata, name) if name is not None else None
 
 
 def prompt_proposal_from_metadata(
@@ -70,7 +84,7 @@ def prompt_proposal_from_metadata(
     if parsed.status is not ToolEnvelopeStatus.VALID or parsed.command is None:
         return None
     action, parameters = parsed.command
-    if action not in AGENT_ACTION_CONTRACTS.model_tool_names():
+    if action not in AGENT_ACTION_CONTRACTS.tool_names():
         return None
     validator = _live_tool_schema_validator()
     if (
@@ -80,13 +94,6 @@ def prompt_proposal_from_metadata(
     ):
         return None
     return parsed.proposal_dict()
-
-
-def example_search_text(metadata: dict[str, Any]) -> str | None:
-    """Index only the complete current question; there is no prior-turn merge."""
-    if prompt_proposal_from_metadata(metadata) is None:
-        return None
-    return metadata["source_text"]
 
 
 def prompt_example_from_metadata(metadata: dict[str, Any]) -> dict[str, Any] | None:
@@ -99,7 +106,3 @@ def prompt_example_from_metadata(metadata: dict[str, Any]) -> dict[str, Any] | N
 def example_decision_name(metadata: dict[str, Any] | None) -> str | None:
     proposal = prompt_proposal_from_metadata(metadata)
     return proposal["tool_name"] if proposal is not None else None
-
-
-def is_primary_workflow_example(metadata: dict[str, Any] | None) -> bool:
-    return prompt_proposal_from_metadata(metadata) is not None

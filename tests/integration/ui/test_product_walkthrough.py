@@ -3,32 +3,40 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
-import mne
-import numpy as np
 import pytest
-import torch
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractButton,
+    QDialog,
     QLabel,
-    QMessageBox,
     QWidget,
 )
 
 import XBrainLab.backend.application.training_service as training_service_module
-from tests.qt_lifecycle import close_controller_and_wait
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
+from tests.integration.agent.runtime_workflow_support import (
+    acknowledge_generation,
+    emit_runtime_ready,
+    local_test_launch_spec,
+)
+from tests.integration.backend.training_inputs import (
+    EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY,
+)
+from tests.integration.ui.modal_helpers import (
+    answer_dialogs,
+    capture_modal_alerts,
+)
+from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplyInterpretationCommand,
     CommandName,
-    DatasetSplitContextRequest,
     DatasetSplitPreviewReceipt,
-    DatasetSplitPreviewRequest,
-    DatasetSplitSpecification,
     PreviewInterpretationCommand,
     QueryStateCommand,
     ScanSourceCommand,
@@ -36,210 +44,69 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
     get_application_service,
 )
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.application.workflow_projection import (
     build_workflow_projection,
 )
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
 )
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecordKey
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.response_presentation import AssistantResponsePresentation
-from XBrainLab.llm.agent.runtime_state import (
-    AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
-)
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
-    AssistantGenerationDispatchPhase,
     AssistantGenerationRequest,
     AssistantTurnCorrelation,
+    AssistantTurnDeliveryAcknowledgement,
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.ui_handoff import WorkflowUiHandoffRequest
 from XBrainLab.llm.agent.worker import AgentWorker
+from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
+from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
+    AssistantRuntimeLifecycle,
     RuntimeActivationResult,
     RuntimeActivationStatus,
-    RuntimeCommandAdmissionResult,
-    RuntimeCommandAdmissionStatus,
 )
 from XBrainLab.ui.components.assistant_status_projection import (
-    AssistantWorkflowSurface,
     build_assistant_status_projection,
 )
+from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
+from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
+    DataSplittingPreviewDialog,
+)
+from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
+from XBrainLab.ui.dialogs.preprocess.filtering_dialog import FilteringDialog
+from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
+from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettingDialog
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _dataset_dialog_start_directory,
 )
-
-EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY = {
-    "count": 1,
-    "train_count": 6,
-    "val_count": 3,
-    "test_count": 3,
-    "audit": {
-        "ok": True,
-        "dataset_count": 1,
-        "issues": [],
-        "truncated_issue_count": 0,
-    },
-}
-
-
-class _ReadyAssistantIntegrationRuntime(QObject):
-    """Admit real controller turns without loading an external model."""
-
-    controller_created = pyqtSignal(object)
-    runtime_snapshot_changed = pyqtSignal(object)
-    turn_finished = pyqtSignal(object)
-    deactivation_finished = pyqtSignal(bool, str)
-    restart_started = pyqtSignal()
-    restart_progress = pyqtSignal(str)
-    restart_finished = pyqtSignal(bool, str)
-    _turn_requested = pyqtSignal(object)
-
-    def __init__(self, controller: LLMController) -> None:
-        super().__init__()
-        self.controller = controller
-        self.initialized = True
-        self.restart_in_progress = False
-        self.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="integration-test-model",
-        )
-        self.submissions: list[str] = []
-        self.delivery_phases: list[AssistantTurnDeliveryPhase] = []
-        self._started = False
-        self._next_turn_id = 1
-        self._turn_requested.connect(
-            self._deliver_turn, Qt.ConnectionType.QueuedConnection
-        )
-        controller.turn_finished.connect(self.turn_finished.emit)
-
-    def _deliver_turn(self, request: AssistantTurnRequest) -> None:
-        delivery = self.controller.handle_user_turn(request)
-        self.delivery_phases.append(delivery.phase)
-
-    def replay_runtime_snapshot(self) -> None:
-        self.runtime_snapshot_changed.emit(self.current)
-
-    def start(self) -> bool:
-        if not self._started:
-            self._started = True
-            self.controller_created.emit(self.controller)
-        self.runtime_snapshot_changed.emit(self.current)
-        return True
-
-    def submit(
-        self,
-        text: str,
-        *,
-        generation: int | None = None,
-    ) -> RuntimeCommandAdmissionResult:
-        correlation = AssistantTurnCorrelation(
-            generation=1 if generation is None else generation,
-            turn_id=self._next_turn_id,
-        )
-        self._next_turn_id += 1
-        self.submissions.append(text)
-        self._turn_requested.emit(
-            AssistantTurnRequest(
-                correlation=correlation,
-                text=text,
-            )
-        )
-        return RuntimeCommandAdmissionResult(
-            command_name="submit",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            turn_id=correlation.turn_id,
-            generation=correlation.generation,
-        )
-
-    def resolve_ui_handoff(self, resolution) -> RuntimeCommandAdmissionResult:
-        self.controller.on_workflow_ui_handoff_resolved(resolution)
-        return RuntimeCommandAdmissionResult(
-            command_name="resolve_ui_handoff",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-        )
-
-    def activate_persisted(self) -> RuntimeActivationResult:
-        return RuntimeActivationResult(RuntimeActivationStatus.ALREADY_READY)
-
-    def active_local_runtime_blocks_model_deletion(self) -> bool:
-        return False
-
-    def close(self) -> bool:
-        return bool(self.controller.close())
+from XBrainLab.ui.product_language import command_label, decision_field_labels
 
 
 class _ImportEegToolWorker(AgentWorker):
     """Return one strict target action at the external model boundary."""
 
+    def initialize_agent(self, launch_spec: AssistantRuntimeLaunchSpec) -> None:
+        emit_runtime_ready(self, launch_spec)
+
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         generation_id = request.generation_id
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
+        acknowledge_generation(self, generation_id)
         self.generation_chunk_received.emit(
             generation_id,
             '{"tool_name":"import_eeg_data","parameters":{}}',
         )
         self.generation_finished.emit(generation_id, [])
-
-
-class _EmptyRagLifecycle:
-    """Deterministic no-context RAG seam for this product walkthrough."""
-
-    def start(self) -> bool:
-        return True
-
-    def retrieve(
-        self,
-        turn_id,
-        query,
-        callback,
-        *,
-        allowed_tool_names=None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        del turn_id
-        return False
-
-    def close(self) -> bool:
-        return True
 
 
 def _click(qtbot, button) -> None:
@@ -250,11 +117,6 @@ def _click(qtbot, button) -> None:
         pos=button.rect().center(),
     )
     qtbot.wait(50)
-
-
-def _wait_for_panel_idle(qtbot, panel, *, timeout: int = 10000) -> None:
-    """Wait for an async UI command to release its observable busy state."""
-    qtbot.waitUntil(panel.isEnabled, timeout=timeout)
 
 
 def _application_state(study):
@@ -296,38 +158,19 @@ def _query_diagnostics(study, query: str):
 
 
 def _write_synthetic_raw_fif(tmp_path):
-    sfreq = 128
-    ch_names = ["C3", "C4", "Cz", "Pz"]
-    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
-    event_samples = sfreq + np.arange(12) * int(1.5 * sfreq)
-    data = np.random.default_rng(7).normal(
-        size=(len(ch_names), int(event_samples[-1] + 2 * sfreq)),
+    return write_training_ready_raw_fif(
+        tmp_path / "product_walkthrough_raw.fif",
+        seed=7,
+        duration=19.5,
+        onsets=tuple(1 + 1.5 * i for i in range(12)),
     )
-    raw = mne.io.RawArray(data, info)
-    events = np.column_stack(
-        (
-            event_samples,
-            np.zeros(len(event_samples), dtype=int),
-            np.tile([1, 2], len(event_samples) // 2),
-        ),
-    )
-    raw.set_annotations(
-        mne.annotations_from_events(
-            events,
-            sfreq=sfreq,
-            event_desc={1: "left", 2: "right"},
-        )
-    )
-    path = tmp_path / "product_walkthrough_raw.fif"
-    raw.save(path, overwrite=True)
-    return path
 
 
 def _assert_assistant_status_matches_publication(
     manager,
     *,
     command_name: str,
-    surface: AssistantWorkflowSurface,
+    surface: str,
     decision_fields: tuple[str, ...],
 ) -> None:
     service = get_application_service(manager.study)
@@ -342,13 +185,6 @@ def _assert_assistant_status_matches_publication(
 
     assert ui_projection is not None
     assert ui_projection.publication_generation == publication.generation
-    assert ui_projection.recommended_command == command_name
-    assert ui_projection.recommended_command == backend_projection.recommended_command
-    assert ui_projection.blocked_command == backend_projection.blocked_command
-    assert ui_projection.blocked_reasons == backend_projection.blocked_reasons
-    assert ui_projection.decision_fields == decision_fields
-    assert ui_projection.decision_fields == backend_projection.decision_fields
-    assert ui_projection.existing_ui_surface is surface
     assert manager.chat_panel.empty_state_title.text() == "Get started with XBrainLab"
     assert [
         button.property("assistantPrompt")
@@ -359,17 +195,21 @@ def _assert_assistant_status_matches_publication(
         "What can you help me with?",
     ]
     tooltip = manager.chat_panel.empty_state_widget.toolTip()
-    assert surface.value in tooltip
+    assert f"Suggested next action: {command_label(command_name)}" in tooltip
+    assert f"Continue in: {surface}" in tooltip
+    if decision_fields:
+        assert (
+            "Required choices: " + ", ".join(decision_field_labels(decision_fields))
+            in tooltip
+        )
     for reason in backend_projection.blocked_reasons:
         assert reason in tooltip
     if not backend_projection.blocked_reasons:
         assert "Action required:" not in tooltip
 
 
-def test_assistant_product_click_through_layout(test_app, qtbot):
-    """Open assistant, verify product language, bubbles, composer, and nav."""
-    test_app.init_agent()
-    manager = test_app.agent_manager
+@contextmanager
+def _unavailable_assistant(manager):
     with (
         patch.object(
             manager.assistant_runtime,
@@ -390,6 +230,14 @@ def test_assistant_product_click_through_layout(test_app, qtbot):
             ),
         ),
     ):
+        yield
+
+
+def test_assistant_product_click_through_layout(test_app, qtbot):
+    """Open assistant, verify product language, bubbles, composer, and nav."""
+    test_app.init_agent()
+    manager = test_app.agent_manager
+    with _unavailable_assistant(manager):
         _click(qtbot, test_app.ai_btn)
 
     panel = manager.chat_panel
@@ -575,27 +423,7 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
     dock = manager.chat_dock
     panel = manager.chat_panel
 
-    assert dock.isHidden()
-    with (
-        patch.object(
-            manager.assistant_runtime,
-            "load_config",
-            return_value=SimpleNamespace(),
-        ),
-        patch.object(
-            manager.assistant_runtime,
-            "needs_first_run",
-            return_value=False,
-        ),
-        patch.object(
-            manager.assistant_runtime,
-            "activate",
-            return_value=RuntimeActivationResult(
-                RuntimeActivationStatus.UNAVAILABLE,
-                message="Model cache not found.",
-            ),
-        ),
-    ):
+    def open_at_standard_width() -> None:
         _click(qtbot, test_app.ai_btn)
         assert dock.isVisible()
         qtbot.waitUntil(
@@ -604,6 +432,10 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
         )
         assert dock.width() == 420
         assert panel.width() == 420
+
+    assert dock.isHidden()
+    with _unavailable_assistant(manager):
+        open_at_standard_width()
 
         for phase, message in (
             ("idle", "Choose a local model."),
@@ -633,14 +465,7 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
         for _cycle in range(2):
             _click(qtbot, test_app.ai_btn)
             assert dock.isHidden()
-            _click(qtbot, test_app.ai_btn)
-            assert dock.isVisible()
-            qtbot.waitUntil(
-                lambda: dock.width() == 420 and panel.width() == 420,
-                timeout=2_000,
-            )
-            assert dock.width() == 420
-            assert panel.width() == 420
+            open_at_standard_width()
 
 
 def test_assistant_dock_width_stays_within_responsive_product_bounds(
@@ -709,18 +534,11 @@ def test_assistant_dock_preserves_workflow_width_with_wide_platform_title(
 def test_assistant_first_open_uses_inline_setup_without_activation(test_app, qtbot):
     test_app.init_agent()
     manager = test_app.agent_manager
-    config = SimpleNamespace(model_name=PRIMARY_LOCAL_MODEL_ID)
+    config = LLMConfig(
+        model_name=PRIMARY_LOCAL_MODEL_ID, local_runtime_notice_acknowledged=False
+    )
     with (
-        patch.object(
-            manager.assistant_runtime,
-            "load_config",
-            return_value=config,
-        ),
-        patch.object(
-            manager.assistant_runtime,
-            "needs_first_run",
-            return_value=True,
-        ),
+        patch.object(manager.assistant_runtime, "load_config", return_value=config),
         patch.object(
             manager.assistant_runtime,
             "preview_launch",
@@ -761,7 +579,7 @@ def test_assistant_status_uses_real_interpretation_confirmation_publication(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="apply_interpretation",
-        surface=AssistantWorkflowSurface.DATA_IMPORT,
+        surface="Data Import",
         decision_fields=("metadata_review", "label_matching"),
     )
 
@@ -772,12 +590,18 @@ def test_model_import_action_opens_typed_product_surface_directly(
     monkeypatch,
 ) -> None:
     """Route one strict model action through the typed product handoff."""
-    with patch("XBrainLab.llm.agent.controller.AgentWorker", _ImportEegToolWorker):
-        controller = LLMController(
-            test_app.study,
-            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, _EmptyRagLifecycle()),
-        )
-    runtime = _ReadyAssistantIntegrationRuntime(controller)
+    runtime = AssistantRuntimeLifecycle(
+        test_app.study,
+        controller_factory=lambda study: LLMController(
+            study,
+            worker_factory=_ImportEegToolWorker,
+            rag_lifecycle=EmptyRagLifecycle(),
+        ),
+    )
+    submissions: list[AssistantTurnRequest] = []
+    deliveries: list[AssistantTurnDeliveryAcknowledgement] = []
+    runtime.dispatcher.input_requested.connect(submissions.append)
+    runtime.dispatcher.turn_delivery_acknowledged.connect(deliveries.append)
     manager = AgentManager(
         test_app,
         test_app.study,
@@ -798,24 +622,34 @@ def test_model_import_action_opens_typed_product_surface_directly(
             return None
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.actions.EegSourceChooserDialog",
+        "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
         _CancelledSourceChooser,
     )
 
     try:
         manager.init_ui()
-        assert runtime.start()
+        assert runtime.start(launch_spec=local_test_launch_spec())
+        qtbot.waitUntil(lambda: runtime.accepts_commands, timeout=2_000)
+        controller = runtime.controller
+        assert isinstance(controller, LLMController)
         controller.workflow_ui_handoff_requested.connect(handoff_requests.append)
+        assert manager.chat_dock is not None
         manager.chat_dock.show()
         qtbot.waitUntil(manager.chat_dock.isVisible, timeout=2_000)
 
         panel = manager.chat_panel
+        assert panel is not None
         panel.input_field.setText("Import an EEG data file.")
         qtbot.waitUntil(panel.send_btn.isEnabled, timeout=2_000)
         _click(qtbot, panel.send_btn)
-        qtbot.waitUntil(lambda: bool(chooser_calls), timeout=2_000)
-        assert runtime.submissions == ["Import an EEG data file."]
-        assert runtime.delivery_phases == [AssistantTurnDeliveryPhase.ACCEPTED]
+        qtbot.waitUntil(
+            lambda: bool(chooser_calls) and not runtime.turn_in_flight, timeout=2_000
+        )
+        [submitted] = submissions
+        [delivered] = deliveries
+        assert submitted.text == "Import an EEG data file."
+        assert delivered.correlation == submitted.correlation
+        assert delivered.phase is AssistantTurnDeliveryPhase.ACCEPTED
         assert len(handoff_requests) == 1
         assert handoff_requests[0].command is CommandName.SCAN_SOURCE
         assert not hasattr(panel, "response_actions_widget")
@@ -830,7 +664,14 @@ def test_model_import_action_opens_typed_product_surface_directly(
             for message in manager.chat_controller.messages
         )
     finally:
-        close_controller_and_wait(controller, qtbot)
+        shutdown: list[tuple[bool, str]] = []
+        runtime.cleanup_finished.connect(
+            lambda ok, detail: shutdown.append((ok, detail))
+        )
+        if not runtime.close():
+            qtbot.waitUntil(lambda: bool(shutdown), timeout=2_000)
+            assert shutdown == [(True, "")]
+        assert runtime.close()
 
 
 def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
@@ -858,7 +699,7 @@ def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
         ),
     )
     assert homepage_copy[0] == "Get started with XBrainLab"
-    terminal_publications = []
+    terminal_publications: list[ApplicationViewPublication] = []
     service.subscribe(
         APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         terminal_publications.append,
@@ -915,7 +756,7 @@ def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
     assert refreshed_projection is not None
     assert refreshed_projection.publication_generation == publication.generation
     assert refreshed_projection == expected_projection
-    assert refreshed_projection.recommended_command is None
+    assert "Suggested next action: none" in panel.empty_state_widget.toolTip()
     assert (
         panel.empty_state_title.text(),
         panel.empty_state_intro.text(),
@@ -926,194 +767,40 @@ def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
     ) == homepage_copy
 
 
-def test_import_command_success_refreshes_dataset_table_without_stale_controller(
-    test_app,
-    qtbot,
-    tmp_path,
-):
-    """A backend import command success must refresh UI from command/query truth."""
+class _ConfirmEmbeddedEvents(QDialog):
+    """Drive the regular deferred dialog destruction before applying the import."""
+
+    def __init__(self, parent, **_kwargs):
+        super().__init__(parent)
+
+    def exec(self):
+        return QDialog.DialogCode.Accepted
+
+    def get_result(self):
+        return {"confirmed": True, "choices": {"label_carrier": "embedded_events"}}
+
+
+def _import_embedded_fif(test_app, qtbot, fif_path):
     from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
         EegSourceSelection,
     )
 
-    fif_path = _write_synthetic_raw_fif(tmp_path)
     test_app.switch_page(0)
 
     with (
         patch(
-            "XBrainLab.ui.panels.dataset.actions.EegSourceChooserDialog",
+            "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
         ) as SourceChooser,
         patch(
-            "XBrainLab.ui.panels.dataset.actions.DataInterpretationPreviewDialog",
-        ) as PreviewDialog,
+            "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
+            _ConfirmEmbeddedEvents,
+        ),
     ):
         SourceChooser.return_value.exec.return_value = True
         SourceChooser.return_value.get_result.return_value = EegSourceSelection(
             kind="files",
             paths=(str(fif_path),),
         )
-        PreviewDialog.return_value.exec.return_value = True
-        PreviewDialog.return_value.get_result.return_value = {
-            "confirmed": True,
-            "choices": {"label_carrier": "embedded_events"},
-        }
-        _click(qtbot, test_app.dataset_panel.sidebar.import_btn)
-        _wait_for_raw_count(qtbot, test_app.study, 1)
-
-    qtbot.waitUntil(lambda: test_app.dataset_panel.table.rowCount() == 1, timeout=5000)
-    loaded_rows = _query_diagnostics(test_app.study, "data_lists")["raw_rows"]
-    assert test_app.dataset_panel.table.rowCount() == 1
-    name_item = test_app.dataset_panel.table.item(0, 0)
-    assert name_item.data(Qt.ItemDataRole.UserRole) is None
-    row_identity = name_item.data(test_app.dataset_panel._ROW_IDENTITY_ROLE)
-    assert row_identity.canonical_filepath.endswith(loaded_rows[0]["filename"])
-    ledger = test_app.dataset_panel._application_render_ledger
-    assert ledger.pending_publication is None
-    assert ledger.timer.isActive() is False
-    assert ledger._attempts == 0
-
-
-def test_pipeline_product_walkthrough_uses_user_facing_actions(
-    test_app, qtbot, tmp_path, monkeypatch
-):
-    """Drive import -> preprocess -> epoch -> split -> configure -> dry-run train UI."""
-    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
-        EegSourceSelection,
-    )
-
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    blocking_messages: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        QMessageBox,
-        "warning",
-        lambda _parent, title, text, *_args, **_kwargs: blocking_messages.append(
-            (str(title), str(text)),
-        ),
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "critical",
-        lambda _parent, title, text, *_args, **_kwargs: blocking_messages.append(
-            (str(title), str(text)),
-        ),
-    )
-    fif_path = _write_synthetic_raw_fif(tmp_path)
-    training_option_holder = {}
-    fake_train_calls = []
-
-    def fake_start_train_after_preflight(
-        _training_commands,
-        command,
-        *,
-        preflight,
-        receipt_reused,
-    ):
-        """Populate finished-run state through the command route without real training."""
-        assert isinstance(command, TrainCommand)
-        assert command.confirmed is True
-        assert preflight.ok is True
-        assert receipt_reused is False
-        assert command.interactive is True
-        assert service.get_state().dataset.split_materialized is True
-        fake_train_calls.append(command)
-        eval_record = EvalRecord(
-            label=np.array([0, 1, 0, 1]),
-            output=np.array(
-                [
-                    [4.0, -4.0],
-                    [-4.0, 4.0],
-                    [4.0, -4.0],
-                    [-4.0, 4.0],
-                ]
-            ),
-            evaluation_split="test",
-            gradient={},
-            gradient_input={},
-            smoothgrad={},
-            smoothgrad_sq={},
-            vargrad={},
-        )
-        model_holder = ModelHolder(EEGNet, {}, None)
-        option = training_option_holder["option"]
-        admitted_datasets = (
-            _training_commands.training_runtime.resource_context().datasets
-        )
-        assert len(admitted_datasets) == 1
-        completed_plan = TrainingPlanHolder(
-            model_holder,
-            admitted_datasets[0],
-            option,
-            None,
-        )
-        record = completed_plan.train_record_list[0]
-        record.update_train(
-            {
-                TrainRecordKey.LOSS: 0.25,
-                TrainRecordKey.ACC: 100.0,
-                TrainRecordKey.AUC: None,
-            }
-        )
-        record.update_statistic(
-            {
-                TrainRecordKey.LR: 0.001,
-                TrainRecordKey.TIME: 0.1,
-            }
-        )
-        record.update_validation(
-            {
-                RecordKey.LOSS: 0.2,
-                RecordKey.ACC: 100.0,
-                RecordKey.AUC: None,
-            }
-        )
-        record.step()
-        record.set_eval_record(eval_record)
-        completed_plan.status = "Finished"
-        test_app.study.trainer = Trainer([completed_plan])
-        return (
-            "Training started.",
-            {
-                "append": command.append,
-                "interactive": command.interactive,
-                "fake_training": True,
-            },
-        )
-
-    original_service = get_application_service(test_app.study)
-    monkeypatch.setattr(
-        training_service_module.TrainingCommandService,
-        "_start_train_after_preflight",
-        fake_start_train_after_preflight,
-    )
-    service = get_application_service(test_app.study)
-    assert service is original_service
-    test_app.init_agent()
-    manager = test_app.agent_manager
-
-    test_app.switch_page(0)
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.dataset.actions.EegSourceChooserDialog",
-        ) as SourceChooser,
-        patch(
-            "XBrainLab.ui.panels.dataset.actions.DataInterpretationPreviewDialog",
-        ) as PreviewDialog,
-    ):
-        SourceChooser.return_value.exec.return_value = True
-        SourceChooser.return_value.get_result.return_value = EegSourceSelection(
-            kind="files",
-            paths=(str(fif_path),),
-        )
-        PreviewDialog.return_value.exec.return_value = True
-        PreviewDialog.return_value.get_result.return_value = {
-            "confirmed": True,
-            "choices": {"label_carrier": "embedded_events"},
-        }
         assert test_app.dataset_panel.sidebar.import_btn.text() == "Import Data"
         _click(qtbot, test_app.dataset_panel.sidebar.import_btn)
         _wait_for_raw_count(qtbot, test_app.study, 1)
@@ -1121,6 +808,168 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     qtbot.waitUntil(lambda: test_app.dataset_panel.table.rowCount() == 1, timeout=5000)
     assert test_app.dataset_panel.table.rowCount() == 1
 
+
+def test_import_command_success_refreshes_dataset_table_without_stale_controller(
+    test_app,
+    qtbot,
+    tmp_path,
+):
+    """A backend import command success must refresh UI from command/query truth."""
+    fif_path = _write_synthetic_raw_fif(tmp_path)
+    _import_embedded_fif(test_app, qtbot, fif_path)
+    loaded_rows = _query_diagnostics(test_app.study, "data_lists")["raw_rows"]
+    assert test_app.dataset_panel.table.rowCount() == 1
+    name_item = test_app.dataset_panel.table.item(0, 0)
+    assert name_item.data(Qt.ItemDataRole.UserRole) is None
+    row_identity = name_item.data(test_app.dataset_panel._ROW_IDENTITY_ROLE)
+    assert isinstance(row_identity, str)
+    assert Path(row_identity).is_absolute()
+    assert Path(row_identity).samefile(fif_path)
+    assert name_item.text() == loaded_rows[0]["filename"]
+    ledger = test_app.dataset_panel._application_render_ledger
+    assert ledger.pending_publication is None
+    assert ledger.timer.isActive() is False
+    assert ledger._attempts == 0
+
+
+@pytest.fixture
+def walkthrough_blockers(allow_real_modals):
+    with capture_modal_alerts() as messages:
+        yield messages
+    assert not messages, messages
+
+
+def _click_through_dialogs(qtbot, button, *steps):
+    qtbot.waitUntil(button.isEnabled, timeout=10000)
+    with answer_dialogs(*steps):
+        _click(qtbot, button)
+
+
+def _accept_filter(dialog):
+    assert dialog.sampling_rate_hz == pytest.approx(128.0)
+    dialog.bandpass_check.setChecked(True)
+    dialog.notch_check.setChecked(False)
+    dialog.l_freq_spin.setValue(1.0)
+    dialog.h_freq_spin.setValue(40.0)
+    dialog.accept()
+    return dialog.result()
+
+
+def _accept_epochs(dialog):
+    for row in range(dialog.event_list.rowCount()):
+        name = dialog.event_list.item(row, 1).text()
+        dialog.event_list.item(row, 0).setCheckState(
+            Qt.CheckState.Checked
+            if name in {"left", "right"}
+            else Qt.CheckState.Unchecked
+        )
+    dialog.baseline_check.setChecked(False)
+    dialog.tmin_spin.setValue(0)
+    dialog.tmax_spin.setValue(1.3)
+    dialog.accept()
+    assert set(dialog.get_result()[1]) == {"left", "right"}
+    return dialog.result()
+
+
+def _select_trial_split(dialog):
+    assert dialog.split_context.epoch_available
+    assert dialog.split_context.trial_count == 12
+    dialog.train_type_combo.setCurrentText(TrainingType.IND.value)
+    dialog.cv_check.setChecked(False)
+    dialog.test_combo.setCurrentText(SplitByType.TRIAL.value)
+    dialog.val_combo.setCurrentText(ValSplitByType.TRIAL.value)
+    dialog.confirm()
+    return dialog.result()
+
+
+def _confirm_split(dialog, qtbot, receipts):
+    for combo, entry in (*dialog.test_widgets, *dialog.val_widgets):
+        combo.setCurrentText(SplitUnit.RATIO.value)
+        entry.setText("0.25")
+    qtbot.waitUntil(dialog.btn_confirm.isEnabled, timeout=10000)
+    dialog.confirm()
+    receipt = dialog.get_preview_receipt()
+    assert isinstance(receipt, DatasetSplitPreviewReceipt)
+    receipts.append(receipt)
+    return dialog.result()
+
+
+def _select_eegnet(dialog):
+    results = dialog.model_results
+    for index in range(results.count()):
+        item = results.item(index)
+        if item.data(Qt.ItemDataRole.UserRole) == "xbrainlab.eegnet":
+            results.setCurrentItem(item)
+            dialog.accept()
+            return dialog.result()
+    pytest.fail("The XBrainLab EEGNet entry is missing from the model catalog.")
+
+
+def _accept_cpu_settings(qtbot, tmp_path, dialog):
+    dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+    assert dialog.device_combo.currentData() == "cpu"
+    for entry, value in (
+        (dialog.epoch_entry, "1"),
+        (dialog.bs_entry, "2"),
+        (dialog.lr_entry, "0.001"),
+        (dialog.repeat_entry, "1"),
+        (dialog.checkpoint_entry, "0"),
+    ):
+        entry.selectAll()
+        qtbot.keyClicks(entry, value)
+    dialog.evaluation_combo.setCurrentIndex(
+        dialog.evaluation_combo.findData(TrainingEvaluation.VAL_ACC)
+    )
+    dialog.output_dir = str(tmp_path / "training-output")
+    dialog.accept()
+    return dialog.result()
+
+
+def test_pipeline_product_walkthrough_uses_user_facing_actions(
+    test_app, qtbot, tmp_path, monkeypatch, walkthrough_blockers
+):
+    """Drive import -> preprocess -> epoch -> split -> configure -> one CPU training epoch."""
+    blocking_messages = walkthrough_blockers
+    fif_path = _write_synthetic_raw_fif(tmp_path)
+    train_calls: list[TrainCommand] = []
+
+    def observe_start(
+        _training_commands,
+        command,
+        *,
+        preflight,
+        receipt_reused,
+    ):
+        """Check actual admission at the instant training starts."""
+        assert isinstance(command, TrainCommand)
+        assert command.confirmed is True
+        assert preflight.ok is True
+        assert receipt_reused is False
+        assert command.interactive is True
+        assert service.get_state().dataset.split_materialized is True
+        train_calls.append(command)
+        return start_train(
+            _training_commands,
+            command,
+            preflight=preflight,
+            receipt_reused=receipt_reused,
+        )
+
+    start_train = (
+        training_service_module.TrainingCommandService._start_train_after_preflight
+    )
+    original_service = get_application_service(test_app.study)
+    monkeypatch.setattr(
+        training_service_module.TrainingCommandService,
+        "_start_train_after_preflight",
+        observe_start,
+    )
+    service = get_application_service(test_app.study)
+    assert service is original_service
+    test_app.init_agent()
+    manager = test_app.agent_manager
+
+    _import_embedded_fif(test_app, qtbot, fif_path)
     _click(qtbot, test_app.nav_btns[1])
     _wait_for_workflow_panel(qtbot, test_app, 1, "preprocess_panel")
     qtbot.waitUntil(
@@ -1135,44 +984,21 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         is test_app.preprocess_panel.preview_widget.plot_content
     )
 
-    class FakeFilteringDialog:
-        def __init__(self, _parent, *, sampling_rate_hz=None):
-            assert sampling_rate_hz == pytest.approx(128.0)
-
-        def exec(self):
-            return True
-
-        def get_params(self):
-            return (1.0, 40.0, None)
-
-    class FakeEpochingDialog:
-        def __init__(self, _parent, *, epoch_context, **_dialog_context):
-            available_events = {
-                str(row.get("name"))
-                for row in epoch_context.get("available_events", [])
-            }
-            assert {"left", "right"} <= available_events
-
-        def exec(self):
-            return True
-
-        def get_params(self):
-            return (None, ["left", "right"], 0.0, 1.3)
-
-        def get_confirmation_receipt(self):
-            return None
-
-    with patch(
-        "XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog",
-        FakeFilteringDialog,
-    ):
-        _click(qtbot, test_app.preprocess_panel.sidebar.btn_filter)
-    _wait_for_panel_idle(qtbot, test_app.preprocess_panel)
+    _click_through_dialogs(
+        qtbot,
+        test_app.preprocess_panel.sidebar.btn_filter,
+        (FilteringDialog, _accept_filter),
+    )
+    qtbot.waitUntil(
+        lambda: bool(_application_state(test_app.study)["preprocessed"]["operations"])
+        and test_app.preprocess_panel.sidebar.isEnabled(),
+        timeout=10000,
+    )
     assert _application_state(test_app.study)["preprocessed"]["count"] == 1
     _assert_assistant_status_matches_publication(
         manager,
         command_name="create_epoch",
-        surface=AssistantWorkflowSurface.EPOCH_SETTINGS,
+        surface="EEG epoch settings",
         decision_fields=("target_event", "epoch_window"),
     )
     qtbot.waitUntil(
@@ -1180,11 +1006,11 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         timeout=5000,
     )
 
-    with patch(
-        "XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog",
-        FakeEpochingDialog,
-    ):
-        _click(qtbot, test_app.preprocess_panel.sidebar.btn_epoch)
+    _click_through_dialogs(
+        qtbot,
+        test_app.preprocess_panel.sidebar.btn_epoch,
+        (EpochingDialog, _accept_epochs),
+    )
     qtbot.waitUntil(
         lambda: bool(_application_state(test_app.study)["epoch"]["exists"])
         or bool(blocking_messages),
@@ -1200,130 +1026,23 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="configure_dataset_split",
-        surface=AssistantWorkflowSurface.DATASET_SPLIT,
+        surface="Dataset split",
         decision_fields=("split_strategy", "training_mode"),
     )
 
     _click(qtbot, test_app.nav_btns[2])
     _wait_for_workflow_panel(qtbot, test_app, 2, "training_panel")
 
-    split_config = DataSplittingConfig(
-        train_type=TrainingType.IND,
-        is_cross_validation=False,
-        val_splitter_list=[
-            DataSplitter(
-                split_type=ValSplitByType.TRIAL,
-                value_var="0.25",
-                split_unit=SplitUnit.RATIO,
-            )
-        ],
-        test_splitter_list=[
-            DataSplitter(
-                split_type=SplitByType.TRIAL,
-                value_var="0.25",
-                split_unit=SplitUnit.RATIO,
-            )
-        ],
-    )
-    split_service = get_application_service(test_app.study)
-    split_context = split_service.get_dataset_split_context(
-        DatasetSplitContextRequest(
-            publication_generation=split_service.get_view_publication().generation,
+    split_preview_receipts: list[DatasetSplitPreviewReceipt] = []
+    _click_through_dialogs(
+        qtbot,
+        test_app.training_panel.sidebar.btn_split,
+        (DataSplittingDialog, _select_trial_split),
+        (
+            DataSplittingPreviewDialog,
+            lambda dialog: _confirm_split(dialog, qtbot, split_preview_receipts),
         ),
     )
-    assert split_context.context.epoch_available is True
-    split_payload = {
-        "train_type": split_config.train_type.value,
-        "is_cross_validation": split_config.is_cross_validation,
-        "val_splitters": [
-            {
-                "split_type": ValSplitByType.TRIAL.value,
-                "split_unit": SplitUnit.RATIO.value,
-                "value": "0.25",
-                "is_option": True,
-            },
-        ],
-        "test_splitters": [
-            {
-                "split_type": SplitByType.TRIAL.value,
-                "split_unit": SplitUnit.RATIO.value,
-                "value": "0.25",
-                "is_option": True,
-            },
-        ],
-    }
-    split_preview_receipts: list[DatasetSplitPreviewReceipt] = []
-
-    class FakeSplitDialog:
-        def __init__(
-            self,
-            _parent,
-            *,
-            split_context,
-            publication_generation,
-            preview_provider,
-            **_dialog_context,
-        ):
-            assert split_context.epoch_available is True
-            assert split_context.trial_count == 12
-            preview = preview_provider(
-                DatasetSplitPreviewRequest(
-                    request_id="product-walkthrough-split-preview",
-                    publication_generation=publication_generation,
-                    specification=DatasetSplitSpecification.from_payload(split_payload),
-                )
-            )
-            self.preview_receipt = preview.receipt
-            assert isinstance(self.preview_receipt, DatasetSplitPreviewReceipt)
-            split_preview_receipts.append(self.preview_receipt)
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            return split_payload
-
-        def get_preview_receipt(self):
-            return self.preview_receipt
-
-    class FakeModelDialog:
-        def __init__(self, _parent, **_dialog_context):
-            pass
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            return ModelHolder(EEGNet, {}, None)
-
-    class FakeTrainingSettingDialog:
-        def __init__(self, _parent, **_dialog_context):
-            pass
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            option = TrainingOption(
-                output_dir=str(tmp_path / "training-output"),
-                optim=torch.optim.Adam,
-                optim_params={},
-                use_cpu=True,
-                gpu_idx=None,
-                epoch=1,
-                bs=2,
-                lr=0.001,
-                checkpoint_epoch=0,
-                evaluation_option=TrainingEvaluation.VAL_ACC,
-                repeat_num=1,
-            )
-            training_option_holder["option"] = option
-            return option
-
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog", FakeSplitDialog
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_split)
     qtbot.waitUntil(
         lambda: _application_state(test_app.study)["dataset"]["split_spec_saved"]
         or bool(blocking_messages),
@@ -1342,50 +1061,51 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="configure_training",
-        surface=AssistantWorkflowSurface.TRAINING_SETTINGS,
+        surface="Training settings",
         decision_fields=("model", "training_options"),
     )
 
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog", FakeModelDialog
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_model)
+    _click_through_dialogs(
+        qtbot,
+        test_app.training_panel.sidebar.btn_model,
+        (ModelSelectionDialog, _select_eegnet),
+    )
     training_state = _application_state(test_app.study)["training"]
     assert training_state["has_model"] is True
     assert training_state["model_name"] == "EEGNet (XBrainLab)"
 
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog",
-        FakeTrainingSettingDialog,
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_setting)
+    _click_through_dialogs(
+        qtbot,
+        test_app.training_panel.sidebar.btn_setting,
+        (
+            TrainingSettingDialog,
+            lambda dialog: _accept_cpu_settings(qtbot, tmp_path, dialog),
+        ),
+    )
     training_state = _application_state(test_app.study)["training"]
     assert training_state["has_training_option"] is True
     assert training_state["training_option"]["epoch"] == 1
     assert training_state["training_option"]["batch_size"] == 2
     assert test_app.training_panel.sidebar.btn_start.isEnabled()
 
-    with patch.object(
-        QMessageBox,
-        "question",
-        return_value=QMessageBox.StandardButton.Yes,
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_start)
-        qtbot.waitUntil(lambda: len(fake_train_calls) == 1, timeout=5000)
+    _click(qtbot, test_app.training_panel.sidebar.btn_start)
+    qtbot.waitUntil(
+        lambda: len(train_calls) == 1 or bool(blocking_messages), timeout=5000
+    )
+    assert not blocking_messages, blocking_messages
 
-    assert len(fake_train_calls) == 1
+    assert len(train_calls) == 1
     _wait_for_dataset_count(qtbot, test_app.study, 1)
     dataset_state = _application_state(test_app.study)["dataset"]
-    assert dataset_state["count"] == EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY["count"]
+    assert dataset_state["count"] == EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY["count"]
     assert dataset_state["split_materialized"] is True
     assert (
-        dataset_state["active_split_summary"]
-        == EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY
+        dataset_state["active_split_summary"] == EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY
     )
     qtbot.waitUntil(
         lambda: _application_state(test_app.study)["training"]["finished_run_count"]
         == 1,
-        timeout=5000,
+        timeout=30000,
     )
     training_state = _application_state(test_app.study)["training"]
     assert training_state["has_trainer"] is True
@@ -1401,10 +1121,10 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         timeout=10_000,
     )
     qtbot.waitUntil(
-        lambda: test_app.evaluation_panel._evaluation_render_worker is None,
+        test_app.evaluation_panel.evaluation_background_work_idle,
         timeout=10_000,
     )
-    assert test_app.evaluation_panel.metrics_table.property(
-        "splitSpecificationFingerprint"
-    )
-    assert test_app.evaluation_panel.metrics_table.property("splitEpochRevision")
+    render = test_app.evaluation_panel._evaluation_render
+    assert render.split_specification_fingerprint
+    assert render.split_epoch_revision
+    assert test_app.evaluation_panel.metrics_table.rowCount() > 0

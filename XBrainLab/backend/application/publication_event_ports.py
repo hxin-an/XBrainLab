@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Literal, Protocol
 
-from XBrainLab.backend.training_state_contract import TrainingLifecycleEvent
+from XBrainLab.backend.training.state import TrainingLifecycleEvent
 
 TrainingLifecycleCallback = Callable[..., object]
 
@@ -13,35 +13,11 @@ TrainingLifecycleCallback = Callable[..., object]
 class TrainingLifecycleEventPort(Protocol):
     """Training event surface required by application publication orchestration."""
 
-    def subscribe_training_started(
+    def subscribe_with_cleanup(
         self,
+        event_name: Literal["training_started", "training_updated", "training_stopped"],
         callback: TrainingLifecycleCallback,
-    ) -> None: ...
-
-    def unsubscribe_training_started(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-
-    def subscribe_training_updated(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-
-    def unsubscribe_training_updated(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-
-    def subscribe_training_stopped(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-
-    def unsubscribe_training_stopped(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
+    ) -> Callable[[], None]: ...
 
     def publish_training_terminal(self, event: TrainingLifecycleEvent) -> object: ...
 

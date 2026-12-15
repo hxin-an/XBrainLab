@@ -10,26 +10,28 @@ import numpy as np
 import torch
 
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
-from XBrainLab.backend.training import ModelHolder, TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.input_contract import (
     normalize_non_negative_integer,
     normalize_positive_integer,
     normalize_training_input,
 )
+from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import (
     ClassWeightMode,
+    TrainingEvaluation,
+    TrainingOption,
     class_map_fingerprint,
     normalize_class_weight_mode,
     resolve_class_weighting,
     validate_custom_class_weight_names,
 )
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingRunIdentity,
+)
 from XBrainLab.backend.training.utils import (
     get_optimizer_classes,
     instantiate_optimizer,
-)
-from XBrainLab.backend.training_state_contract import (
-    TrainingOutcomeState,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.logger import logger
 
@@ -40,7 +42,12 @@ from .commands import (
     DiscardTrainingPreparationCommand,
     TrainCommand,
 )
-from .errors import ApplicationError, PreconditionError, map_exception
+from .errors import (
+    ApplicationError,
+    PreconditionError,
+    map_exception,
+    require_trainer_identity,
+)
 from .owned_work import owned_work_checkpoint
 from .resource_guard import (
     ResourceConfirmationRequiredError,
@@ -52,7 +59,7 @@ from .resource_guard import (
     check_training_resource_preflight,
     preview_training_resources,
 )
-from .results import ErrorType
+from .results import ErrorType, HandlerResult
 from .state import ApplicationStateSnapshot
 from .training_recommendation import TrainingRecommendationService
 from .training_resource_receipt import (
@@ -79,7 +86,12 @@ from .training_submission import (
 if TYPE_CHECKING:
     from .dataset_generation_service import DatasetGenerationCommandService
 
-HandlerResult = str | tuple[str, dict[str, Any]]
+
+def _split_failure(exc: Exception, **diagnostics: bool) -> ApplicationError:
+    """Attach the split transaction outcome to an isolated application error."""
+    error = map_exception(exc)
+    error.diagnostics.update(diagnostics)
+    return error
 
 
 class TrainingCommandService:
@@ -112,14 +124,11 @@ class TrainingCommandService:
 
         option_values = (command.epoch, command.batch_size, command.learning_rate)
         wants_option = (
-            any(value is not None for value in option_values)
+            not command.model_name
             or command.seed is not None
+            or any(value is not None for value in option_values)
         )
-        if wants_option and not all(value is not None for value in option_values):
-            raise PreconditionError(
-                "Training epochs, batch size, and learning rate are required.",
-            )
-        if not command.model_name and not wants_option:
+        if wants_option and any(value is None for value in option_values):
             raise PreconditionError(
                 "Training epochs, batch size, and learning rate are required.",
             )
@@ -137,8 +146,12 @@ class TrainingCommandService:
 
         option: TrainingOption | None = None
         if wants_option:
-            epoch, batch_size, learning_rate = self._normalize_training_numbers(
-                command,
+            training_input = normalize_training_input(
+                {
+                    "epoch": command.epoch,
+                    "batch_size": command.batch_size,
+                    "learning_rate": command.learning_rate,
+                }
             )
             weight_mode = normalize_class_weight_mode(command.class_weight_mode)
             class_identity = None
@@ -160,9 +173,9 @@ class TrainingCommandService:
                 optim_params=dict(command.optimizer_params),
                 use_cpu=use_cpu,
                 gpu_idx=gpu_idx,
-                epoch=epoch,
-                bs=batch_size,
-                lr=learning_rate,
+                epoch=training_input.epoch,
+                bs=training_input.batch_size,
+                lr=training_input.learning_rate,
                 checkpoint_epoch=save_checkpoints_every,
                 evaluation_option=evaluation_option,
                 repeat_num=repeat,
@@ -189,14 +202,12 @@ class TrainingCommandService:
                 signal_context=self._model_signal_context(),
             )
 
-        self.training.apply_configuration(
+        self.training_runtime.apply_configuration(
             model_holder=holder,
             training_option=option,
-            update_model=holder is not None,
-            update_option=option is not None,
         )
         if option is not None and self._recommendation is not None:
-            refinements = ()
+            refinements: tuple[TrainingResourceRefinement, ...] = ()
             if (
                 self._resource_refinement_provider is not None
                 and training_submission_resource_preview_receipt(command) is not None
@@ -264,16 +275,8 @@ class TrainingCommandService:
             raise
         except Exception as exc:
             candidate_discarded = dataset_generation.discard_prepared_split()
-            application_error = map_exception(exc)
-            raise ApplicationError(
-                message=application_error.message,
-                error_type=application_error.error_type,
-                recoverable=application_error.recoverable,
-                diagnostics={
-                    **application_error.diagnostics,
-                    "state_preserved": True,
-                    "split_candidate_discarded": candidate_discarded,
-                },
+            raise _split_failure(
+                exc, state_preserved=True, split_candidate_discarded=candidate_discarded
             ) from exc
 
         split_preparation: dict[str, Any] | None = None
@@ -285,35 +288,21 @@ class TrainingCommandService:
                 receipt_reused=receipt_reused,
             )
         except Exception as exc:
-            if split_preparation is not None:
-                try:
-                    dataset_generation.restore_committed_candidate(candidate)
-                except Exception as rollback_exc:
-                    rollback_error = map_exception(rollback_exc)
-                    raise ApplicationError(
-                        message=rollback_error.message,
-                        error_type=rollback_error.error_type,
-                        recoverable=rollback_error.recoverable,
-                        diagnostics={
-                            **rollback_error.diagnostics,
-                            "state_preserved": False,
-                            "split_rollback": False,
-                            "rollback_failed": True,
-                        },
-                    ) from rollback_exc
-                application_error = map_exception(exc)
-                raise ApplicationError(
-                    message=application_error.message,
-                    error_type=application_error.error_type,
-                    recoverable=application_error.recoverable,
-                    diagnostics={
-                        **application_error.diagnostics,
-                        "state_preserved": True,
-                        "split_rollback": True,
-                    },
-                ) from exc
-            dataset_generation.discard_prepared_split()
-            raise
+            if split_preparation is None:
+                dataset_generation.discard_prepared_split()
+                raise
+            try:
+                dataset_generation.restore_committed_candidate(candidate)
+            except Exception as rollback_exc:
+                raise _split_failure(
+                    rollback_exc,
+                    state_preserved=False,
+                    split_rollback=False,
+                    rollback_failed=True,
+                ) from rollback_exc
+            raise _split_failure(
+                exc, state_preserved=True, split_rollback=True
+            ) from exc
         return message, {**diagnostics, "split_preparation": split_preparation}
 
     def _resolve_train_preflight(
@@ -323,9 +312,21 @@ class TrainingCommandService:
         datasets: Sequence[Any],
     ) -> tuple[ResourcePreflightResult, bool]:
         """Authorize one train command against its prepared dataset candidate."""
-        context = self._resource_preflight_context()
-        context["datasets"] = list(datasets)
-        preflight = self._build_resource_preflight(command, context)
+        context = replace(
+            self.training_runtime.resource_context(), datasets=tuple(datasets)
+        )
+        preflight = check_training_resource_preflight(
+            context.datasets, context.training_option, context.model_holder
+        )
+        diagnostics = {
+            **preflight.diagnostics,
+            "payload_type": "training_resource_preflight",
+            "model_name": snapshot_model_name(context.model_holder),
+            "training_batch_size": getattr(context.training_option, "bs", None),
+        }
+        preflight = self._resource_receipts.annotate(
+            command, context, replace(preflight, diagnostics=diagnostics)
+        )
         receipt_reused = self._resource_receipts.authorize(command, preflight)
         return preflight, receipt_reused
 
@@ -351,8 +352,9 @@ class TrainingCommandService:
             raise RuntimeError(
                 "Training controller returned an invalid terminal handoff generation."
             )
-        trainer_identity = self._require_training_identity(
-            self._training_terminal_outcome()
+        run = self.training_runtime.terminal_outcome().run
+        trainer_identity = require_trainer_identity(
+            run.trainer_id if run is not None else None
         )
         completion_diagnostics: dict[str, Any] = {}
         if not command.interactive:
@@ -459,28 +461,35 @@ class TrainingCommandService:
     def complete_synchronous_training(
         self,
         expected_trainer_identity: str,
+        *,
+        expected_run: TrainingRunIdentity | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Verify one deferred synchronous run after its worker has exited."""
-        self._raise_for_synchronous_training_failure(expected_trainer_identity)
-        outcome = self._training_terminal_outcome(expected_trainer_identity)
-        return (
-            "Training completed.",
-            {
-                "terminal_outcome": outcome.state.value,
-                "training_run": (
-                    outcome.run.to_dict() if outcome.run is not None else None
-                ),
-            },
-        )
-
-    def _raise_for_synchronous_training_failure(
-        self,
-        expected_trainer_identity: str,
-    ) -> None:
-        """Require typed completion before publishing synchronous success."""
-        outcome = self._training_terminal_outcome(expected_trainer_identity)
-        if outcome.state is TrainingOutcomeState.COMPLETED:
-            return
+        """Verify and report the same typed outcome after worker exit."""
+        outcome = self.training_runtime.terminal_outcome()
+        run = outcome.run
+        if (
+            run is None
+            or run.trainer_id != expected_trainer_identity
+            or (expected_run is not None and run != expected_run)
+        ):
+            raise ApplicationError(
+                message="Training runtime changed before completion could be verified.",
+                error_type=ErrorType.TRAINING,
+                recoverable=True,
+                diagnostics={
+                    "training_failed": True,
+                    "training_trainer_identity": expected_trainer_identity,
+                    "observed_training_trainer_identity": (
+                        run.trainer_id if run is not None else None
+                    ),
+                },
+            )
+        diagnostics = {
+            "terminal_outcome": outcome.state.value,
+            "training_run": run.to_dict(),
+        }
+        if outcome.successful:
+            return "Training completed.", diagnostics
         if outcome.state is TrainingOutcomeState.FAILED:
             failure = outcome.detail or "Training failed."
         elif outcome.state is TrainingOutcomeState.CANCELLED:
@@ -498,57 +507,9 @@ class TrainingCommandService:
             diagnostics={
                 "training_failed": True,
                 "cuda_oom": "out of memory" in failure.lower(),
-                "terminal_outcome": outcome.state.value,
-                "training_run": (
-                    outcome.run.to_dict() if outcome.run is not None else None
-                ),
+                **diagnostics,
             },
         )
-
-    def _training_terminal_outcome(
-        self,
-        expected_trainer_identity: str | None = None,
-    ) -> TrainingTerminalOutcome:
-        outcome = self.training_runtime.terminal_outcome()
-        if expected_trainer_identity is None:
-            return outcome
-        run = outcome.run
-        if run is None or run.trainer_id != expected_trainer_identity:
-            raise ApplicationError(
-                message=(
-                    "Training runtime changed before completion could be verified."
-                ),
-                error_type=ErrorType.TRAINING,
-                recoverable=True,
-                diagnostics={
-                    "training_failed": True,
-                    "training_trainer_identity": expected_trainer_identity,
-                    "observed_training_trainer_identity": (
-                        run.trainer_id if run is not None else None
-                    ),
-                },
-            )
-        return outcome
-
-    @staticmethod
-    def _require_training_identity(outcome: TrainingTerminalOutcome) -> str:
-        run = outcome.run
-        if run is None or not run.trainer_id.strip():
-            raise ApplicationError(
-                message="Training runtime identity is unavailable.",
-                error_type=ErrorType.TRAINING,
-                recoverable=True,
-                diagnostics={
-                    "training_failed": True,
-                    "training_trainer_identity_invalid": True,
-                },
-            )
-        return run.trainer_id
-
-    def get_resource_preflight(self) -> ResourcePreflightResult:
-        """Check the current application-owned training configuration."""
-        context = self._resource_preflight_context()
-        return self._build_resource_preflight(TrainCommand(), context)
 
     def get_resource_preview(
         self,
@@ -587,38 +548,6 @@ class TrainingCommandService:
         owned_work_checkpoint("Training preview model holder ready")
         return holder
 
-    def _build_resource_preflight(
-        self,
-        command: TrainCommand,
-        context: dict[str, Any],
-    ) -> ResourcePreflightResult:
-        """Build preflight diagnostics and fingerprints for one train command."""
-        preflight = check_training_resource_preflight(
-            context.get("datasets", []),
-            context.get("training_option"),
-            context.get("model_holder"),
-        )
-        option = context.get("training_option")
-        diagnostics = {
-            **preflight.diagnostics,
-            "payload_type": "training_resource_preflight",
-            "model_name": snapshot_model_name(context.get("model_holder")),
-            "training_batch_size": getattr(option, "bs", None),
-        }
-        return self._resource_receipts.annotate(
-            command,
-            context,
-            ResourcePreflightResult(
-                issues=preflight.issues,
-                warnings=preflight.warnings,
-                unknowns=preflight.unknowns,
-                diagnostics=diagnostics,
-            ),
-        )
-
-    def _resource_preflight_context(self) -> dict[str, Any]:
-        return self.training_runtime.resource_context().to_mapping()
-
     def handle_clear_training_history(self, command: Command) -> HandlerResult:
         if not isinstance(command, ClearTrainingHistoryCommand):
             raise TypeError("Invalid command for clear_training_history")
@@ -647,17 +576,8 @@ class TrainingCommandService:
     ) -> ModelHolder:
         """Build a detached holder through the same catalog used by configure."""
         model_spec = get_model_spec(model_name, signal_context=signal_context)
-        if not model_spec.available:
-            reason = model_spec.unavailable_reason or "Model is unavailable."
-            raise ValueError(f"{model_spec.display_name} cannot be selected. {reason}")
-        return ModelHolder(
-            model_spec.factory,
-            dict(model_params),
-            pretrained_weight_path,
-            model_id=model_spec.model_id,
-            display_name=model_spec.display_name,
-            provider=model_spec.provider,
-            source_revision=model_spec.source_revision,
+        return ModelHolder.from_spec(
+            model_spec, dict(model_params), pretrained_weight_path
         )
 
     def _model_signal_context(self) -> dict[str, Any] | None:
@@ -722,21 +642,3 @@ class TrainingCommandService:
             if normalized in {option.name.lower(), option.value.lower()}:
                 return option
         raise ValueError(f"Unknown training evaluation: {value}")
-
-    @staticmethod
-    def _normalize_training_numbers(
-        command: ConfigureTrainingCommand,
-    ) -> tuple[int, int, float]:
-        training_input = normalize_training_input(
-            {
-                "epoch": command.epoch,
-                "batch_size": command.batch_size,
-                "learning_rate": command.learning_rate,
-            }
-        )
-
-        return (
-            training_input.epoch,
-            training_input.batch_size,
-            training_input.learning_rate,
-        )

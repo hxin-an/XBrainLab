@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,60 +23,65 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.application import (
-    ApplicationError,
     EvaluateCommand,
     EvaluationCrossFoldIdentity,
     EvaluationPlanIdentity,
-    EvaluationRenderPublication,
     EvaluationRenderRequest,
     EvaluationRunIdentity,
     EvaluationSummaryIdentity,
 )
+from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
+from XBrainLab.backend.application.evaluation_render import EvaluationRenderPublication
 from XBrainLab.backend.application.owned_work import OwnedOperationCancelledError
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.serialization import serialize_json_value
 from XBrainLab.backend.application.state import EvaluationStateSnapshot
 from XBrainLab.backend.application.view_publication import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.evaluation.results import EvaluationSelectionIdentity
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingTerminalOutcome,
 )
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
+    ApplicationCommandPort,
     ApplicationPublicationSubscriptionPort,
-    ApplicationUiRuntime,
-    EvaluationActionPort,
     EvaluationQueryPort,
     application_ui_runtime,
-    begin_evaluation_render_operation,
+    begin_render_operation,
     cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
     fail_application_operation,
     get_application_view_publication,
-    run_evaluation_render_operation,
 )
 from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
     is_valid_application_view_publication,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
-from XBrainLab.ui.components.presentation import ElidingComboBox, ResponsiveControlsBar
+from XBrainLab.ui.components.presentation import (
+    ElidingComboBox,
+    ResponsiveControlsBar,
+    select_combo_option,
+    set_combo_options,
+)
 from XBrainLab.ui.core.base_panel import BasePanel
-from XBrainLab.ui.core.worker import PythonThreadWorker
+from XBrainLab.ui.core.worker import PythonThreadWorker, worker_error_details
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
-from XBrainLab.ui.product_language import (
-    fold_display_label,
-    run_display_label,
+from XBrainLab.ui.panels.evaluation.selection import (
+    SPLIT_LABELS,
+    EvaluationChoices,
+    FoldGroup,
 )
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
+EVALUATION_LOAD_FAILED_TEXT = (
+    "The Evaluation result could not be loaded. Refresh Evaluation and try again."
+)
 MODEL_SUMMARY_UNAVAILABLE_TEXT = (
     "Model summary unavailable for the selected run because its trained model "
     "artifact is not available. Train the run again or select another completed run."
@@ -99,47 +104,6 @@ COMPACT_HEIGHT_BREAKPOINT = 600
 INFO_SIDEBAR_WIDTH = 260
 COMPACT_INFO_SIDEBAR_BREAKPOINT = 540
 logger = logging.getLogger(__name__)
-EVALUATION_SPLIT_OPTIONS = (
-    ("training", "Train"),
-    ("validation", "Validation"),
-    ("test", "Test"),
-)
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationRunChoice:
-    identity: EvaluationRunIdentity
-    finished: bool
-    splits: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationPlanChoice:
-    identity: EvaluationPlanIdentity
-    name: str
-    runs: tuple[_EvaluationRunChoice, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationCrossFoldChoice:
-    identity: EvaluationCrossFoldIdentity
-    display_name: str
-    run_label: str
-    splits: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationCrossFoldGroup:
-    display_name: str
-    plan_indexes: tuple[int, ...]
-    choices: tuple[_EvaluationCrossFoldChoice, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationSummary:
-    available: bool
-    plans: tuple[_EvaluationPlanChoice, ...]
-    cross_fold_choices: tuple[_EvaluationCrossFoldChoice, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +112,8 @@ class _EvaluationPublicationSignature:
 
     usable: bool
     trainer_identity: str | None
+    split_fingerprint: str | None
+    split_revision: int | None
     training_boundary_stable: bool
     has_model: bool
     model_name: str | None
@@ -163,11 +129,15 @@ class _EvaluationPublicationSignature:
     evaluation_state: EvaluationStateSnapshot
 
 
-@dataclass(frozen=True, slots=True)
-class _ModelSummaryRequest:
-    sequence: int
-    identity: EvaluationSummaryIdentity
-    publication_generation: int | None
+@dataclass(slots=True)
+class _EvaluationRenderJob:
+    """One owned worker, retained through delivery of its final Qt signal."""
+
+    worker: PythonThreadWorker
+    request: EvaluationRenderRequest
+    operation_id: str
+    pending: EvaluationRenderRequest | None = None
+    result_seen: bool = False
 
 
 class EvaluationPanel(BasePanel):
@@ -196,7 +166,7 @@ class EvaluationPanel(BasePanel):
         *,
         query_port: EvaluationQueryPort | None = None,
         publication_port: ApplicationPublicationSubscriptionPort | None = None,
-        action_port: EvaluationActionPort | None = None,
+        action_port: ApplicationCommandPort | None = None,
     ):
         """Initialize the evaluation panel.
 
@@ -207,11 +177,9 @@ class EvaluationPanel(BasePanel):
             action_port: Typed Evaluation command port.
 
         """
-        self._evaluation_summary: _EvaluationSummary | None = None
+        self._evaluation_summary: EvaluationChoices | None = None
         self._evaluation_error: str | None = None
         self._application_generation: int | None = None
-        self._application_view_publication: ApplicationViewPublication | None = None
-        self._last_application_revision = 0
         self._last_evaluation_publication_signature: (
             _EvaluationPublicationSignature | None
         ) = None
@@ -219,65 +187,33 @@ class EvaluationPanel(BasePanel):
         self._model_summary_identity: EvaluationSummaryIdentity | None = None
         self._model_summary_text = ""
         self._model_summary_status: str | None = None
-        self._model_summary_request_sequence = 0
-        self._active_model_summary_request: _ModelSummaryRequest | None = None
+        self._active_model_summary_request: object | None = None
         self._application_summary_dirty = True
-        self._evaluation_render_worker: PythonThreadWorker | None = None
-        self._evaluation_render_active_request: EvaluationRenderRequest | None = None
-        self._evaluation_render_active_operation_id: str | None = None
-        self._evaluation_render_pending_request: EvaluationRenderRequest | None = None
-        self._evaluation_render_result_seen = False
+        self._render_job: _EvaluationRenderJob | None = None
         self._evaluation_render_shutdown_requested = False
         self._evaluation_render_cleaned_up = False
         self._info_in_chart_tabs = False
 
         super().__init__(parent=parent)
-
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Evaluation",
-            render_publication=self._render_application_publication,
-            commit_publication=self._record_application_revision,
-            parent=self,
-        )
-        self._application_refresh_timer = self._application_render_ledger.timer
         runtime = application_ui_runtime(self)
         self._query_port = query_port if query_port is not None else runtime
         self._publication_port = (
             publication_port if publication_port is not None else runtime
         )
         self._action_port = action_port if action_port is not None else runtime
-        self._subscribe_to_application_publications()
+        self._subscribe_to_publications(self._publication_port)
         self.init_ui()
 
-    def _subscribe_to_application_publications(self) -> None:
-        """Refresh state-changing content from the sole application truth."""
-        publication_port = self._publication_port
-        if publication_port is None:
-            return
-        self._create_bridge(
-            cast(Observable, publication_port),
-            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-            self._on_application_view_publication_changed,
-        )
-
-    def _on_application_view_publication_changed(
-        self,
-        publication: object,
+    def _apply_publication_inline(
+        self, publication: ApplicationViewPublication
     ) -> bool:
-        """Render each valid application publication revision at most once."""
-        if not is_valid_application_view_publication(publication):
-            logger.error("Ignored malformed Evaluation application publication.")
-            return False
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision <= self._last_application_revision:
-            return True
-        self._application_view_publication = typed_publication
-        signature = self._evaluation_publication_signature(typed_publication)
+        self._application_view_publication = publication
+        signature = self._evaluation_publication_signature(publication)
         if signature == self._last_evaluation_publication_signature:
-            self._application_generation = typed_publication.generation
-            return self._application_render_ledger.record_rendered(typed_publication)
+            self._application_generation = publication.generation
+            return True
         self.mark_refresh_dirty()
-        return self._application_render_ledger.queue(typed_publication)
+        return False
 
     def _render_application_publication(
         self,
@@ -301,38 +237,17 @@ class EvaluationPanel(BasePanel):
     def update_panel(self):
         """Refresh Evaluation and commit a direct render only after success."""
         self._update_panel_content()
-        if self._application_render_ledger.render_in_progress:
-            return
-        publication = self._application_view_publication
-        if publication is not None:
-            self._application_render_ledger.record_rendered(publication)
+        self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def _update_panel_content(self):
         """Update panel content when switched to."""
-        if hasattr(self, "info_panel"):
-            pass  # Handled by InfoPanelService
-
         previous_generation = self._application_generation
         previous_signature = self._last_evaluation_publication_signature
-        previous_trainer_identity = (
-            previous_signature.trainer_identity
-            if previous_signature is not None
-            else None
-        )
-        previous_plan_identity = (
-            self.model_combo.currentData() if hasattr(self, "model_combo") else None
-        )
-        previous_cross_fold_plan_indexes = (
-            previous_plan_identity.plan_indexes
-            if isinstance(previous_plan_identity, _EvaluationCrossFoldGroup)
-            else None
-        )
-        previous_run_identity = (
-            self.run_combo.currentData() if hasattr(self, "run_combo") else None
-        )
-        previous_split = (
-            self.split_combo.currentData() if hasattr(self, "split_combo") else None
-        )
+        previous_fold = self.model_combo.currentData()
+        previous_run = self.run_combo.currentData()
+        previous_split = self.split_combo.currentData()
         if self._application_summary_dirty or (
             self._evaluation_summary is None and self._evaluation_error is None
         ):
@@ -343,94 +258,64 @@ class EvaluationPanel(BasePanel):
                 == "Evaluation results are temporarily unavailable."
             )
 
-        if self._application_query_blocks_display():
+        summary = self._evaluation_summary
+        if (
+            self._evaluation_error is not None
+            or summary is None
+            or not summary.available
+        ):
             self._show_no_data_available()
             return
 
-        current_publication = self._application_view_publication
-        current_trainer_identity = (
-            current_publication.training_boundary.trainer_identity
-            if current_publication is not None
-            else None
-        )
-        preserve_cross_fold_selection = (
-            previous_generation != self._application_generation
-            and previous_cross_fold_plan_indexes is not None
-            and isinstance(previous_run_identity, EvaluationCrossFoldIdentity)
-            and previous_trainer_identity is not None
-            and previous_trainer_identity == current_trainer_identity
-        )
+        # Only an exact cohort in the same training round survives a new generation.
+        publication = self._application_view_publication
+        changed = previous_generation != self._application_generation
+        preferred_indexes = None
         if (
-            previous_generation != self._application_generation
-            and not preserve_cross_fold_selection
+            changed
+            and isinstance(previous_fold, FoldGroup)
+            and isinstance(previous_run, EvaluationCrossFoldIdentity)
+            and previous_signature is not None
+            and previous_signature.trainer_identity is not None
+            and publication is not None
+            and previous_signature.trainer_identity
+            == publication.training_boundary.trainer_identity
         ):
-            previous_plan_identity = None
-            previous_run_identity = None
+            preferred_indexes = previous_fold.plan_indexes
+        elif changed:
+            previous_fold = previous_run = None
 
-        self.model_combo.blockSignals(True)
-        self.model_combo.clear()
-
-        plans = self._plans_from_application_query()
-        if plans:
-            self._show_evaluation_controls_available()
-            for plan_choice in plans:
-                if not any(run_choice.finished for run_choice in plan_choice.runs):
-                    continue
-                self.model_combo.addItem(
-                    fold_display_label(
-                        plan_choice.identity.plan_index,
-                        plan_choice.name,
-                    ),
-                    plan_choice.identity,
-                )
-            for group in self._cross_fold_groups():
-                self.model_combo.addItem(
-                    group.display_name,
-                    group,
-                )
-
-            if self.model_combo.count() > 0:
-                selected_index = 0
-                for i in range(self.model_combo.count()):
-                    candidate_identity = self.model_combo.itemData(i)
-                    if candidate_identity == previous_plan_identity or (
-                        preserve_cross_fold_selection
-                        and isinstance(candidate_identity, _EvaluationCrossFoldGroup)
-                        and candidate_identity.plan_indexes
-                        == previous_cross_fold_plan_indexes
-                    ):
-                        selected_index = i
-                        break
-
-                self.model_combo.setCurrentIndex(selected_index)
-                self.on_model_changed(
-                    selected_index,
-                    preferred_run_identity=previous_run_identity,
-                    preferred_split=previous_split,
-                )
-            else:
+        with QSignalBlocker(self.model_combo):
+            folds = tuple(summary.fold_options())
+            set_combo_options(self.model_combo, folds)
+            selected_index = 0
+            for index, (fold, _) in enumerate(folds):
+                if fold == previous_fold or (
+                    isinstance(fold, FoldGroup)
+                    and fold.plan_indexes == preferred_indexes
+                ):
+                    selected_index = index
+            if not self.model_combo.count():
                 self._show_no_data_available()
-        else:
-            self._show_no_data_available()
-
-        self.model_combo.blockSignals(False)
+                return
+            self._show_evaluation_controls_available()
+            self.model_combo.setCurrentIndex(selected_index)
+            self.on_model_changed(
+                selected_index,
+                preferred_run_identity=previous_run,
+                preferred_split=previous_split,
+            )
 
     def mark_refresh_dirty(self) -> None:
         """Invalidate the cached ApplicationService evaluation summary."""
         self._application_summary_dirty = True
         self._evaluation_render = None
-        self._evaluation_render_pending_request = None
+        if self._render_job is not None:
+            self._render_job.pending = None
         self._model_summary_identity = None
         self._model_summary_text = ""
         self._model_summary_status = None
         self._invalidate_model_summary_request()
-
-    def _application_query_blocks_display(self) -> bool:
-        """Return whether ApplicationService says evaluation is not displayable."""
-        summary = self._evaluation_summary
-        return self._evaluation_error is not None or (
-            summary is not None and not summary.available
-        )
 
     def _refresh_application_query(self) -> bool:
         """Refresh the serializable Evaluation catalog."""
@@ -449,7 +334,7 @@ class EvaluationPanel(BasePanel):
             self,
             EvaluateCommand(),
             expected_publication_generation=before_publication.generation,
-            runtime=cast(ApplicationUiRuntime, self._action_port),
+            runtime=self._action_port,
         )
         if not isinstance(result, CommandResult):
             self._evaluation_summary = None
@@ -487,7 +372,7 @@ class EvaluationPanel(BasePanel):
         try:
             publication = get_application_view_publication(
                 self,
-                runtime=cast(ApplicationUiRuntime, query_port),
+                runtime=query_port,
             )
         except Exception:
             logger.error(
@@ -499,14 +384,10 @@ class EvaluationPanel(BasePanel):
             return None
         return cast(ApplicationViewPublication, publication)
 
-    def _record_application_revision(
+    def _commit_application_publication(
         self,
         publication: ApplicationViewPublication,
     ) -> None:
-        self._last_application_revision = max(
-            self._last_application_revision,
-            publication.revision,
-        )
         self._last_evaluation_publication_signature = (
             self._evaluation_publication_signature(publication)
         )
@@ -526,6 +407,8 @@ class EvaluationPanel(BasePanel):
         return _EvaluationPublicationSignature(
             usable=publication.usable,
             trainer_identity=boundary.trainer_identity,
+            split_fingerprint=publication.state.dataset.split_specification_fingerprint,
+            split_revision=publication.state.dataset.split_epoch_revision,
             training_boundary_stable=boundary.stable,
             has_model=training.has_model,
             model_name=training.model_name,
@@ -562,55 +445,39 @@ class EvaluationPanel(BasePanel):
         on_ready=None,
     ) -> bool:
         """Load one model summary off the UI thread."""
-        self._model_summary_request_sequence += 1
-        request = _ModelSummaryRequest(
-            sequence=self._model_summary_request_sequence,
-            identity=summary_identity,
-            publication_generation=self._application_generation,
-        )
+        request = object()
         self._active_model_summary_request = request
 
         def _handle_result(result) -> None:
-            if self._active_model_summary_request != request:
+            if self._active_model_summary_request is not request:
                 return
             if not isinstance(result, CommandResult):
                 logger.error(
                     "Evaluation background query returned an invalid result: %s",
                     type(result).__name__,
                 )
-                self._active_model_summary_request = None
-                self._show_async_query_failure()
-                return
-            if result.failed:
+            elif result.failed:
                 logger.error(
                     "Evaluation background query failed: %s",
                     getattr(result, "error_message", None)
                     or getattr(result, "message", "")
                     or "No diagnostic message was provided.",
                 )
-                self._active_model_summary_request = None
-                self._show_async_query_failure()
+            elif self._accept_model_summary(result, summary_identity):
+                self._invalidate_model_summary_request()
+                if callable(on_ready):
+                    on_ready()
                 return
-            if not self._accept_model_summary(result, summary_identity):
-                self._active_model_summary_request = None
-                self._show_async_query_failure()
-                return
-            self._active_model_summary_request = None
-            if callable(on_ready):
-                on_ready()
+            self._fail_model_summary_request()
 
         def _handle_error(error: tuple) -> None:
-            if self._active_model_summary_request != request:
+            if self._active_model_summary_request is not request:
                 return
-            value = error[1] if len(error) > 1 else error
-            formatted_traceback = error[2] if len(error) > 2 else ""
             logger.error(
                 "Evaluation background query raised: %s\n%s",
-                value,
-                formatted_traceback,
+                *worker_error_details(error),
             )
-            self._active_model_summary_request = None
-            self._show_async_query_failure()
+            self._fail_model_summary_request()
 
         started = execute_application_command_async(
             self,
@@ -618,236 +485,43 @@ class EvaluationPanel(BasePanel):
             on_result=_handle_result,
             on_error=_handle_error,
             busy_target=self,
-            expected_publication_generation=request.publication_generation,
-            runtime=cast(ApplicationUiRuntime, self._action_port),
+            expected_publication_generation=self._application_generation,
+            runtime=self._action_port,
         )
-        if not started and self._active_model_summary_request == request:
-            self._active_model_summary_request = None
+        if not started and self._active_model_summary_request is request:
+            self._invalidate_model_summary_request()
         return started
 
     def _invalidate_model_summary_request(self) -> None:
         """Make every already-dispatched model-summary callback stale."""
         self._active_model_summary_request = None
 
-    def _show_async_query_failure(self) -> None:
+    def _fail_model_summary_request(self) -> None:
         """Publish a stable terminal state without exposing backend diagnostics."""
+        self._invalidate_model_summary_request()
         self.summary_text.setText(MODEL_SUMMARY_LOAD_FAILED_TEXT)
-
-    def _plans_from_application_query(self):
-        summary = self._evaluation_summary
-        return summary.plans if summary is not None else ()
 
     def _accept_application_summary(self, result: CommandResult) -> bool:
         if result.failed:
-            self._evaluation_summary = None
-            self._evaluation_error = str(result.message).strip() or (
-                "No evaluation results available yet."
+            error = (
+                str(result.message).strip() or "No evaluation results available yet."
             )
-            self._application_generation = None
-            return False
-        diagnostics = result.diagnostics
-        if (
-            not isinstance(diagnostics, Mapping)
-            or diagnostics.get("payload_type") != "evaluation_summary"
-            or not isinstance(diagnostics.get("available"), bool)
-        ):
-            self._evaluation_summary = None
-            self._evaluation_error = "Evaluation results are temporarily unavailable."
-            self._application_generation = None
-            return False
-        try:
-            plans = self._parse_plan_choices(diagnostics.get("plans"))
-            cross_fold_choices = self._parse_cross_fold_choices(
-                diagnostics.get("cross_fold_choices", []),
-                plans=plans,
-            )
-        except (TypeError, ValueError):
-            logger.error("Evaluation summary identities are invalid.", exc_info=True)
-            self._evaluation_summary = None
-            self._evaluation_error = "Evaluation results are temporarily unavailable."
-            self._application_generation = None
-            return False
-        available = diagnostics["available"]
-        if available and not plans:
-            self._evaluation_summary = None
-            self._evaluation_error = "Evaluation results are temporarily unavailable."
-            self._application_generation = None
-            return False
-        self._evaluation_summary = _EvaluationSummary(
-            available=available,
-            plans=plans,
-            cross_fold_choices=cross_fold_choices,
-        )
-        self._evaluation_error = None
-        self._evaluation_render = None
-        return True
-
-    @staticmethod
-    def _parse_plan_choices(value: object) -> tuple[_EvaluationPlanChoice, ...]:
-        if not isinstance(value, list):
-            raise TypeError("Evaluation plans must be a list")
-        choices: list[_EvaluationPlanChoice] = []
-        seen_plans: set[EvaluationPlanIdentity] = set()
-        for expected_plan_index, raw_plan in enumerate(value):
-            if not isinstance(raw_plan, Mapping):
-                raise TypeError("Evaluation plan summary must be a mapping")
-            raw_identity = raw_plan.get("identity")
-            if not isinstance(raw_identity, Mapping):
-                raise TypeError("Evaluation plan identity must be a mapping")
-            plan_identity = EvaluationPlanIdentity(
-                plan_index=raw_identity.get("plan_index"),
-            )
-            if (
-                plan_identity.plan_index != expected_plan_index
-                or plan_identity in seen_plans
-            ):
-                raise ValueError("Evaluation plan identity is not canonical")
-            seen_plans.add(plan_identity)
-            name = raw_plan.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("Evaluation plan name is invalid")
-            raw_runs = raw_plan.get("runs")
-            if not isinstance(raw_runs, list):
-                raise TypeError("Evaluation run summaries must be a list")
-            runs: list[_EvaluationRunChoice] = []
-            for expected_run_index, raw_run in enumerate(raw_runs):
-                if not isinstance(raw_run, Mapping):
-                    raise TypeError("Evaluation run summary must be a mapping")
-                raw_run_identity = raw_run.get("identity")
-                if not isinstance(raw_run_identity, Mapping):
-                    raise TypeError("Evaluation run identity must be a mapping")
-                run_identity = EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(
-                        plan_index=raw_run_identity.get("plan_index"),
-                    ),
-                    run_index=raw_run_identity.get("run_index"),
+        else:
+            try:
+                self._evaluation_summary = EvaluationChoices.from_payload(
+                    result.diagnostics
                 )
-                if (
-                    run_identity.plan != plan_identity
-                    or run_identity.run_index != expected_run_index
-                ):
-                    raise ValueError("Evaluation run identity is not canonical")
-                run_name = raw_run.get("name")
-                finished = raw_run.get("finished")
-                if not isinstance(run_name, str) or not run_name.strip():
-                    raise ValueError("Evaluation run name is invalid")
-                if not isinstance(finished, bool):
-                    raise TypeError("Evaluation run completion must be boolean")
-                raw_splits = raw_run.get("evaluation_splits")
-                if not isinstance(raw_splits, list):
-                    raise TypeError("Evaluation run splits must be a list")
-                splits = tuple(
-                    split
-                    for split, _label in EVALUATION_SPLIT_OPTIONS
-                    if split
-                    in {
-                        str(value).strip().casefold()
-                        for value in raw_splits
-                        if value is not None
-                    }
-                )
-                runs.append(
-                    _EvaluationRunChoice(
-                        identity=run_identity,
-                        finished=finished,
-                        splits=splits,
-                    )
-                )
-            choices.append(
-                _EvaluationPlanChoice(
-                    identity=plan_identity,
-                    name=name.strip(),
-                    runs=tuple(runs),
-                )
-            )
-        return tuple(choices)
-
-    @staticmethod
-    def _parse_cross_fold_choices(
-        value: object,
-        *,
-        plans: tuple[_EvaluationPlanChoice, ...],
-    ) -> tuple[_EvaluationCrossFoldChoice, ...]:
-        if not isinstance(value, list):
-            raise TypeError("Evaluation cross-fold choices must be a list")
-        choices: list[_EvaluationCrossFoldChoice] = []
-        seen_identities: set[EvaluationCrossFoldIdentity] = set()
-        for raw_choice in value:
-            if not isinstance(raw_choice, Mapping):
-                raise TypeError("Evaluation cross-fold choice must be a mapping")
-            raw_identity = raw_choice.get("identity")
-            raw_members = (
-                raw_identity.get("members")
-                if isinstance(raw_identity, Mapping)
-                else None
-            )
-            if not isinstance(raw_members, list):
-                raise TypeError("Evaluation cross-fold members must be a list")
-            members: list[EvaluationRunIdentity] = []
-            for raw_member in raw_members:
-                if not isinstance(raw_member, Mapping):
-                    raise TypeError("Evaluation cross-fold member must be a mapping")
-                member = EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(
-                        plan_index=raw_member.get("plan_index"),
-                    ),
-                    run_index=raw_member.get("run_index"),
-                )
-                if member.plan.plan_index >= len(plans):
-                    raise ValueError("Evaluation cross-fold member plan is unavailable")
-                plan = plans[member.plan.plan_index]
-                if member.run_index >= len(plan.runs):
-                    raise ValueError("Evaluation cross-fold member run is unavailable")
-                run = plan.runs[member.run_index]
-                if run.identity != member or not run.finished:
-                    raise ValueError("Evaluation cross-fold member is not complete")
-                members.append(member)
-            identity = EvaluationCrossFoldIdentity(members=tuple(members))
-            if identity in seen_identities:
-                raise ValueError("Evaluation cross-fold identity is duplicated")
-            seen_identities.add(identity)
-            display_name = raw_choice.get("display_name")
-            run_label = raw_choice.get("run_label")
-            raw_splits = raw_choice.get("evaluation_splits")
-            fold_count = raw_choice.get("fold_count")
-            sample_count = raw_choice.get("sample_count")
-            if not isinstance(display_name, str) or not display_name.strip():
-                raise ValueError("Evaluation cross-fold display name is invalid")
-            if not isinstance(run_label, str) or not run_label.strip():
-                raise ValueError("Evaluation cross-fold run label is invalid")
-            if not isinstance(raw_splits, list):
-                raise TypeError("Evaluation cross-fold splits must be a list")
-            normalized_splits = {
-                str(raw_split).strip().casefold() for raw_split in raw_splits
-            }
-            splits = tuple(
-                split
-                for split, _label in EVALUATION_SPLIT_OPTIONS
-                if split in normalized_splits
-            )
-            if splits != ("test",):
-                raise ValueError("Cross-fold summaries must be test-only")
-            if (
-                isinstance(fold_count, bool)
-                or not isinstance(fold_count, int)
-                or fold_count != len(identity.members)
-            ):
-                raise ValueError("Evaluation cross-fold count is invalid")
-            if (
-                isinstance(sample_count, bool)
-                or not isinstance(sample_count, int)
-                or sample_count < 1
-            ):
-                raise ValueError("Evaluation cross-fold sample count is invalid")
-            choices.append(
-                _EvaluationCrossFoldChoice(
-                    identity=identity,
-                    display_name=display_name.strip(),
-                    run_label=run_label.strip(),
-                    splits=splits,
-                )
-            )
-        return tuple(choices)
+            except (TypeError, ValueError):
+                logger.error("Evaluation summary is invalid.", exc_info=True)
+                error = "Evaluation results are temporarily unavailable."
+            else:
+                self._evaluation_error = None
+                self._evaluation_render = None
+                return True
+        self._evaluation_summary = None
+        self._application_generation = None
+        self._evaluation_error = error
+        return False
 
     def _accept_model_summary(
         self,
@@ -892,23 +566,13 @@ class EvaluationPanel(BasePanel):
         return True
 
     def _show_no_data_available(self) -> None:
-        message = self._evaluation_empty_state_message()
+        message = self._evaluation_error or "No evaluation results available yet."
         self._invalidate_model_summary_request()
-        self.model_combo.blockSignals(True)
-        self.model_combo.clear()
-        self.model_combo.setEnabled(False)
-        self.model_combo.setToolTip(message)
-        self.model_combo.blockSignals(False)
-        self.run_combo.blockSignals(True)
-        self.run_combo.clear()
-        self.run_combo.setEnabled(False)
-        self.run_combo.setToolTip(message)
-        self.run_combo.blockSignals(False)
-        self.split_combo.blockSignals(True)
-        self.split_combo.clear()
-        self.split_combo.setEnabled(False)
-        self.split_combo.setToolTip(message)
-        self.split_combo.blockSignals(False)
+        for combo in (self.model_combo, self.run_combo, self.split_combo):
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.setEnabled(False)
+                combo.setToolTip(message)
         self.chk_percentage.setEnabled(False)
         self._clear_metric_views()
         self.summary_text.clear()
@@ -917,23 +581,16 @@ class EvaluationPanel(BasePanel):
         self.bottom_tabs.setVisible(False)
 
     def _show_evaluation_controls_available(self) -> None:
-        self.model_combo.setEnabled(True)
-        self.model_combo.setToolTip("")
-        self.run_combo.setEnabled(True)
-        self.run_combo.setToolTip("")
-        self.split_combo.setEnabled(True)
-        self.split_combo.setToolTip("")
+        for combo in (self.model_combo, self.run_combo, self.split_combo):
+            combo.setEnabled(True)
+            combo.setToolTip("")
         self.chk_percentage.setEnabled(True)
         self.bottom_tabs.setVisible(True)
-
-    def _evaluation_empty_state_message(self) -> str:
-        return self._evaluation_error or "No evaluation results available yet."
 
     def _clear_metric_views(self) -> None:
         self.matrix_widget.update_plot(None)
         self.bar_chart.update_plot({})
         self.metrics_table.update_data({})
-        self.metrics_table.setProperty("evaluationOutputNumericSummary", None)
 
     def on_model_changed(
         self,
@@ -946,54 +603,14 @@ class EvaluationPanel(BasePanel):
             return
 
         plan_identity = self.model_combo.currentData()
-        if isinstance(plan_identity, _EvaluationCrossFoldGroup):
-            self.run_combo.blockSignals(True)
-            self.run_combo.clear()
-            for choice in plan_identity.choices:
-                self.run_combo.addItem(choice.run_label, choice.identity)
-            selected_index = 0
-            for i in range(self.run_combo.count()):
-                if self.run_combo.itemData(i) == preferred_run_identity:
-                    selected_index = i
-                    break
-            if self.run_combo.count() > 0:
-                self.run_combo.setCurrentIndex(selected_index)
-            self.run_combo.blockSignals(False)
-            self._sync_split_options(preferred_split=preferred_split)
-            self.update_views()
+        if not isinstance(plan_identity, (EvaluationPlanIdentity, FoldGroup)):
             return
-        if not isinstance(plan_identity, EvaluationPlanIdentity):
-            return
-        plan_choice = self._plan_choice(plan_identity)
-        if plan_choice is None:
+        summary = self._evaluation_summary
+        options = summary.run_options(plan_identity) if summary else None
+        if options is None:
             self._show_no_data_available()
             return
-
-        self.run_combo.blockSignals(True)
-        self.run_combo.clear()
-
-        for run_choice in plan_choice.runs:
-            if not run_choice.finished:
-                continue
-            self.run_combo.addItem(
-                run_display_label(run_choice.identity.run_index),
-                run_choice.identity,
-            )
-        if self.run_combo.count() > 1:
-            self.run_combo.addItem(
-                "Summary",
-                plan_choice.identity,
-            )
-
-        if self.run_combo.count() > 0:
-            selected_index = 0
-            for i in range(self.run_combo.count()):
-                if self.run_combo.itemData(i) == preferred_run_identity:
-                    selected_index = i
-                    break
-            self.run_combo.setCurrentIndex(selected_index)
-
-        self.run_combo.blockSignals(False)
+        select_combo_option(self.run_combo, options, preferred_run_identity)
         self._sync_split_options(preferred_split=preferred_split)
         self.update_views()
 
@@ -1002,159 +619,50 @@ class EvaluationPanel(BasePanel):
         self._sync_split_options(preferred_split=preferred_split)
         self.update_views()
 
-    def _available_splits_for_selection(
-        self,
-        selection: (
-            EvaluationPlanIdentity | EvaluationRunIdentity | EvaluationCrossFoldIdentity
-        ),
-    ) -> tuple[str, ...]:
-        if isinstance(selection, EvaluationRunIdentity):
-            run = self._run_choice(selection)
-            return run.splits if run is not None and run.finished else ()
-        if isinstance(selection, EvaluationCrossFoldIdentity):
-            choice = self._cross_fold_choice(selection)
-            return choice.splits if choice is not None else ()
-        plan = self._plan_choice(selection)
-        if plan is None:
-            return ()
-        finished = [run for run in plan.runs if run.finished]
-        if not finished:
-            return ()
-        common = set(finished[0].splits)
-        for run in finished[1:]:
-            common.intersection_update(run.splits)
-        return tuple(
-            split for split, _label in EVALUATION_SPLIT_OPTIONS if split in common
-        )
-
     def _sync_split_options(self, *, preferred_split=None) -> None:
-        selection = self.run_combo.currentData()
-        splits = (
-            self._available_splits_for_selection(selection)
-            if isinstance(
-                selection,
-                (
-                    EvaluationPlanIdentity,
-                    EvaluationRunIdentity,
-                    EvaluationCrossFoldIdentity,
-                ),
+        summary = self._evaluation_summary
+        splits = summary.splits_for(self.run_combo.currentData()) if summary else ()
+        with QSignalBlocker(self.split_combo):
+            select_combo_option(
+                self.split_combo,
+                [(split, SPLIT_LABELS[split]) for split in splits],
+                preferred_split if preferred_split in splits else "test",
             )
-            else ()
-        )
-        self.split_combo.blockSignals(True)
-        self.split_combo.clear()
-        labels = dict(EVALUATION_SPLIT_OPTIONS)
-        for split in splits:
-            self.split_combo.addItem(labels[split], split)
-        selected_split = (
-            preferred_split
-            if preferred_split in splits
-            else "test"
-            if "test" in splits
-            else splits[0]
-            if splits
-            else None
-        )
-        if selected_split is not None:
-            self.split_combo.setCurrentIndex(self.split_combo.findData(selected_split))
-        self.split_combo.setEnabled(bool(splits))
-        self.split_combo.setToolTip(
-            "" if splits else "No saved predictions are available for this selection."
-        )
-        self.split_combo.blockSignals(False)
-
-    def _plan_choice(
-        self,
-        identity: EvaluationPlanIdentity,
-    ) -> _EvaluationPlanChoice | None:
-        summary = self._evaluation_summary
-        if summary is None:
-            return None
-        return next(
-            (choice for choice in summary.plans if choice.identity == identity),
-            None,
-        )
-
-    def _cross_fold_groups(self) -> tuple[_EvaluationCrossFoldGroup, ...]:
-        summary = self._evaluation_summary
-        if summary is None:
-            return ()
-        grouped: dict[tuple[int, ...], list[_EvaluationCrossFoldChoice]] = {}
-        for choice in summary.cross_fold_choices:
-            key = tuple(member.plan.plan_index for member in choice.identity.members)
-            grouped.setdefault(key, []).append(choice)
-        return tuple(
-            _EvaluationCrossFoldGroup(
-                display_name=choices[0].display_name,
-                plan_indexes=plan_indexes,
-                choices=tuple(choices),
+            self.split_combo.setEnabled(bool(splits))
+            self.split_combo.setToolTip(
+                ""
+                if splits
+                else "No saved predictions are available for this selection."
             )
-            for plan_indexes, choices in grouped.items()
-        )
-
-    def _cross_fold_choice(
-        self,
-        identity: EvaluationCrossFoldIdentity,
-    ) -> _EvaluationCrossFoldChoice | None:
-        summary = self._evaluation_summary
-        if summary is None:
-            return None
-        return next(
-            (
-                choice
-                for choice in summary.cross_fold_choices
-                if choice.identity == identity
-            ),
-            None,
-        )
-
-    def _run_choice(
-        self,
-        identity: EvaluationRunIdentity,
-    ) -> _EvaluationRunChoice | None:
-        plan_choice = self._plan_choice(identity.plan)
-        if plan_choice is None:
-            return None
-        return next(
-            (choice for choice in plan_choice.runs if choice.identity == identity),
-            None,
-        )
 
     def update_views(self):
         """Update Matrix and Table based on current selection."""
         selection = self.run_combo.currentData()
         split = self.split_combo.currentData()
-        if not isinstance(
-            selection,
-            (
-                EvaluationPlanIdentity,
-                EvaluationRunIdentity,
-                EvaluationCrossFoldIdentity,
-            ),
-        ) or not isinstance(split, str):
+        if not isinstance(selection, EvaluationSelectionIdentity) or not isinstance(
+            split, str
+        ):
             self._evaluation_render = None
             self._clear_metric_views()
             return
 
-        summary_identity = self._summary_identity(selection)
+        summary_identity = EvaluationSummaryIdentity.for_selection(selection)
         if isinstance(selection, EvaluationRunIdentity):
-            run_choice = self._run_choice(selection)
-            if run_choice is None or not run_choice.finished:
+            summary = self._evaluation_summary
+            if summary is None or split not in summary.splits_for(selection):
                 self._evaluation_render = None
                 self._clear_metric_views()
                 self._update_summary_if_visible(summary_identity)
                 return
 
-        self._clear_metric_views()
         render = self._render_for_selection(selection, split=split)
         if render is None:
             self._evaluation_render = None
-            self._clear_metric_views()
             self._update_summary_if_visible(summary_identity)
             return
         render_data = render.data
         if render_data.evaluation_split != split:
-            self._show_evaluation_render_unavailable(
+            self._show_render_placeholder(
                 "The selected split changed while Evaluation was updating."
             )
             return
@@ -1165,87 +673,29 @@ class EvaluationPanel(BasePanel):
         metrics = dict(render_data.metrics)
         class_names = dict(render_data.class_labels)
         self.metrics_table.update_data(metrics, class_names=class_names)
-        self.metrics_table.setProperty(
-            "classLabels",
-            [str(value) for _, value in sorted(class_names.items())],
-        )
-        self.metrics_table.setProperty(
-            "publicationGeneration",
-            render.generation,
-        )
-        self.metrics_table.setProperty("operationId", render.operation_id or "")
-        self.metrics_table.setProperty(
-            "trainingGeneration",
-            render.training_boundary.token.generation,
-        )
-        self.metrics_table.setProperty(
-            "trainingBoundaryStable",
-            render.training_boundary.stable,
-        )
-        self.metrics_table.setProperty(
-            "splitSpecificationFingerprint",
-            render.split_specification_fingerprint or "",
-        )
-        self.metrics_table.setProperty(
-            "splitEpochRevision",
-            render.split_epoch_revision or 0,
-        )
-        self.metrics_table.setProperty(
-            "evaluationOutputNumericSummary",
-            render_data.output_numeric_summary.to_dict(),
-        )
-        plan_indexes: list[int] = []
-        run_indexes: list[int] = []
-        selection_type = ""
-        self.metrics_table.setProperty("fold", -1)
-        self.metrics_table.setProperty("runId", "")
-        if isinstance(selection, EvaluationRunIdentity):
-            plan_index = selection.plan.plan_index
-            run_index = selection.run_index
-            plan_indexes = [plan_index]
-            run_indexes = [run_index]
-            self.metrics_table.setProperty("fold", plan_index)
-            self.metrics_table.setProperty(
-                "runId",
-                f"plan-{plan_index}:run-{run_index}",
-            )
-            selection_type = "run"
-        elif isinstance(selection, EvaluationPlanIdentity):
-            plan_indexes = [selection.plan_index]
-            selection_type = "plan"
-        else:
-            plan_indexes = [member.plan.plan_index for member in selection.members]
-            run_indexes = [member.run_index for member in selection.members]
-            selection_type = "cross_fold"
-        self.metrics_table.setProperty("planIndexes", plan_indexes)
-        self.metrics_table.setProperty("runIndexes", run_indexes)
-        self.metrics_table.setProperty("selectionType", selection_type)
-        self.metrics_table.setProperty("evaluationSplit", split)
         self.bar_chart.update_plot(metrics, class_names=class_names)
         self._update_responsive_layout()
         self._update_summary_if_visible(render_data.summary_identity)
 
     def _render_for_selection(
         self,
-        selection: (
-            EvaluationPlanIdentity | EvaluationRunIdentity | EvaluationCrossFoldIdentity
-        ),
+        selection: EvaluationSelectionIdentity,
         *,
         split: str,
     ) -> EvaluationRenderPublication | None:
         request = self._build_evaluation_render_request(selection, split=split)
         if request is None:
+            self._clear_metric_views()
             return None
         cached = self._evaluation_render
-        if cached is not None and self._same_evaluation_render_target(
-            cached.request,
-            request,
-        ):
+        if cached is not None and cached.request.same_target(request):
             return cached
         if self._request_evaluation_render(request):
-            self._show_evaluation_render_loading()
+            self._show_render_placeholder(
+                "Preparing the Evaluation result...", loading=True
+            )
         else:
-            self._show_evaluation_render_unavailable(
+            self._show_render_placeholder(
                 "The Evaluation result could not start in the background. "
                 "Refresh Evaluation and try again."
             )
@@ -1255,28 +705,19 @@ class EvaluationPanel(BasePanel):
         """Serialize expensive cross-fold publication reads outside the GUI thread."""
         if self._evaluation_render_shutdown_requested:
             return False
-        if self._evaluation_render_worker is not None:
-            if self._same_evaluation_render_target(
-                request,
-                self._evaluation_render_active_request,
-            ):
-                self._evaluation_render_pending_request = (
-                    request if self._evaluation_render_result_seen else None
-                )
-            else:
-                self._evaluation_render_pending_request = request
+        if (job := self._render_job) is not None:
+            job.pending = (
+                request
+                if job.result_seen or not request.same_target(job.request)
+                else None
+            )
             return True
         runtime = self._query_port
         if runtime is None:
             return False
-        operation = begin_evaluation_render_operation(
-            self,
-            request,
-            runtime=cast(ApplicationUiRuntime, runtime),
-        )
-        if operation is None:
+        operation_id = begin_render_operation(runtime.begin_evaluation_render, request)
+        if operation_id is None:
             return False
-        operation_id = operation.operation_id
         worker = PythonThreadWorker(
             self._load_evaluation_render,
             runtime,
@@ -1284,26 +725,16 @@ class EvaluationPanel(BasePanel):
             request,
             name=f"xbrainlab-evaluation-render-{operation_id[:8]}",
         )
+        self._render_job = job = _EvaluationRenderJob(worker, request, operation_id)
         worker.signals.result.connect(
-            lambda result, owned=worker, oid=operation_id: (
-                self._on_evaluation_render_ready(owned, oid, result)
-            )
+            lambda result: self._on_evaluation_render_ready(job, result)
         )
         worker.signals.error.connect(
-            lambda error, owned=worker, oid=operation_id: (
-                self._on_evaluation_render_error(owned, oid, error)
-            )
+            lambda error: self._on_evaluation_render_error(job, error)
         )
         worker.signals.finished.connect(
-            lambda owned=worker, oid=operation_id: (
-                self._on_evaluation_render_finished(owned, oid)
-            )
+            lambda: self._on_evaluation_render_finished(job)
         )
-        self._evaluation_render_worker = worker
-        self._evaluation_render_active_request = request
-        self._evaluation_render_active_operation_id = operation_id
-        self._evaluation_render_pending_request = None
-        self._evaluation_render_result_seen = False
         try:
             worker.start()
         except Exception:
@@ -1311,11 +742,9 @@ class EvaluationPanel(BasePanel):
                 self,
                 operation_id,
                 message="The Evaluation worker could not be scheduled.",
-                runtime=cast(ApplicationUiRuntime, runtime),
+                runtime=runtime,
             )
-            self._evaluation_render_worker = None
-            self._evaluation_render_active_request = None
-            self._evaluation_render_active_operation_id = None
+            self._render_job = None
             logger.error(
                 "Evaluation render publication worker could not start.",
                 exc_info=True,
@@ -1325,153 +754,89 @@ class EvaluationPanel(BasePanel):
 
     @staticmethod
     def _load_evaluation_render(
-        runtime,
+        runtime: EvaluationQueryPort,
         operation_id: str,
         request: EvaluationRenderRequest,
-    ) -> tuple[EvaluationRenderRequest, object]:
+    ) -> EvaluationRenderPublication | ApplicationError:
         try:
-            publication = run_evaluation_render_operation(
-                None,
-                operation_id,
-                request,
-                runtime=runtime,
-            )
+            publication = runtime.run_evaluation_render(operation_id, request)
         except ApplicationError as error:
             if (
                 error.diagnostics.get("evaluation_render_stale") is True
                 and error.diagnostics.get("retryable") is True
             ):
                 # Expected unavailability belongs to the panel, not the worker log.
-                return request, error
+                return error
             raise
-        if publication is None:
-            raise RuntimeError("Evaluation render publication is unavailable")
-        return request, publication
+        if not isinstance(publication, EvaluationRenderPublication):
+            raise TypeError("Application runtime returned an invalid Evaluation render")
+        return publication
+
+    def _accept_render_callback(self, job: _EvaluationRenderJob) -> bool:
+        """Remember discarded results so a reselected target can be retried."""
+        if job is not self._render_job or self._evaluation_render_shutdown_requested:
+            return False
+        job.result_seen = True
+        return job.request.same_target(self._current_evaluation_render_request())
 
     def _on_evaluation_render_ready(
-        self,
-        worker: PythonThreadWorker,
-        operation_id: str,
-        result: object,
+        self, job: _EvaluationRenderJob, result: object
     ) -> None:
-        if (
-            worker is not self._evaluation_render_worker
-            or operation_id != self._evaluation_render_active_operation_id
+        if not self._accept_render_callback(job):
+            return
+        if isinstance(result, ApplicationError):
+            self._show_render_error(result)
+        elif (
+            isinstance(result, EvaluationRenderPublication)
+            and result.request == job.request
         ):
-            return
-        request = self._evaluation_render_active_request
-        if self._evaluation_render_shutdown_requested or request is None:
-            return
-        self._evaluation_render_result_seen = True
-        if (
-            isinstance(result, tuple)
-            and len(result) == 2
-            and result[0] == request
-            and isinstance(result[1], ApplicationError)
-        ):
-            error = result[1]
-            self._on_evaluation_render_error(
-                worker,
-                operation_id,
-                (type(error), error, ""),
-            )
-            return
-        if (
-            not isinstance(result, tuple)
-            or len(result) != 2
-            or result[0] != request
-            or getattr(result[1], "request", None) != request
-        ):
-            if self._same_evaluation_render_target(
-                request,
-                self._current_evaluation_render_request(),
-            ):
-                self._show_evaluation_render_unavailable(
-                    "The Evaluation result could not be loaded. "
-                    "Refresh Evaluation and try again."
-                )
-            return
-        if not self._same_evaluation_render_target(
-            request,
-            self._current_evaluation_render_request(),
-        ):
-            return
-        self._evaluation_render = cast(EvaluationRenderPublication, result[1])
-        self.update_views()
+            self._evaluation_render = result
+            self.update_views()
+        else:
+            self._show_render_placeholder(EVALUATION_LOAD_FAILED_TEXT)
 
     def _on_evaluation_render_error(
-        self,
-        worker: PythonThreadWorker,
-        operation_id: str,
-        error: tuple,
+        self, job: _EvaluationRenderJob, error: tuple
     ) -> None:
-        if (
-            worker is not self._evaluation_render_worker
-            or operation_id != self._evaluation_render_active_operation_id
-        ):
+        if not self._accept_render_callback(job):
             return
-        request = self._evaluation_render_active_request
-        if self._evaluation_render_shutdown_requested or request is None:
-            return
-        self._evaluation_render_result_seen = True
         value: object = (
             error[1]
             if len(error) > 1
             else RuntimeError("Evaluation render worker returned an invalid error")
         )
-        if isinstance(value, OwnedOperationCancelledError):
-            return
-        if not self._same_evaluation_render_target(
-            request,
-            self._current_evaluation_render_request(),
-        ):
-            return
+        if not isinstance(value, OwnedOperationCancelledError):
+            self._show_render_error(value)
+
+    def _show_render_error(self, value: object) -> None:
         if isinstance(value, ApplicationError):
-            application_error = cast(ApplicationError, value)
-            diagnostics = application_error.diagnostics
+            diagnostics = value.diagnostics
             if (
                 diagnostics.get("evaluation_final_unavailable") is True
                 or diagnostics.get("evaluation_split_unavailable") is True
             ):
-                self._show_evaluation_render_unavailable(str(value))
+                self._show_render_placeholder(str(value))
                 return
             if (
                 diagnostics.get("evaluation_render_stale") is True
                 and diagnostics.get("retryable") is True
             ):
                 self.mark_refresh_dirty()
-                self._show_evaluation_render_unavailable(str(value))
+                self._show_render_placeholder(str(value))
                 return
         logger.error("Evaluation render publication failed: %s", value)
         self.mark_refresh_dirty()
-        self._show_evaluation_render_unavailable(
-            "The Evaluation result could not be loaded. "
-            "Refresh Evaluation and try again."
-        )
+        self._show_render_placeholder(EVALUATION_LOAD_FAILED_TEXT)
 
-    def _on_evaluation_render_finished(
-        self,
-        worker: PythonThreadWorker,
-        operation_id: str,
-    ) -> None:
-        if (
-            worker is not self._evaluation_render_worker
-            or operation_id != self._evaluation_render_active_operation_id
-        ):
+    def _on_evaluation_render_finished(self, job: _EvaluationRenderJob) -> None:
+        if job is not self._render_job:
             return
-        self._evaluation_render_worker = None
-        self._evaluation_render_active_request = None
-        self._evaluation_render_active_operation_id = None
-        self._evaluation_render_result_seen = False
-        pending = self._evaluation_render_pending_request
-        self._evaluation_render_pending_request = None
+        self._render_job = None
+        pending = job.pending
         if (
             not self._evaluation_render_shutdown_requested
             and pending is not None
-            and self._same_evaluation_render_target(
-                pending,
-                self._current_evaluation_render_request(),
-            )
+            and pending.same_target(self._current_evaluation_render_request())
         ):
             self._request_evaluation_render(pending)
 
@@ -1483,78 +848,38 @@ class EvaluationPanel(BasePanel):
             # A terminal worker callback can arrive after Qt has deleted the
             # panel during close; it is no longer eligible to publish.
             return None
-        if not isinstance(
-            selection,
-            (
-                EvaluationPlanIdentity,
-                EvaluationRunIdentity,
-                EvaluationCrossFoldIdentity,
-            ),
-        ) or not isinstance(split, str):
+        if not isinstance(selection, EvaluationSelectionIdentity) or not isinstance(
+            split, str
+        ):
             return None
         return self._build_evaluation_render_request(selection, split=split)
 
     def _build_evaluation_render_request(
         self,
-        selection: (
-            EvaluationPlanIdentity | EvaluationRunIdentity | EvaluationCrossFoldIdentity
-        ),
+        selection: EvaluationSelectionIdentity,
         *,
         split: str,
     ) -> EvaluationRenderRequest | None:
-        generation = self._application_generation
         publication = self._application_view_publication
-        if generation is None or publication is None or not publication.usable:
+        if (
+            publication is None
+            or self._application_generation != publication.generation
+        ):
             return None
-        trainer_identity = publication.training_boundary.trainer_identity
-        dataset = publication.state.dataset
-        fingerprint = dataset.split_specification_fingerprint
-        revision = dataset.split_epoch_revision
-        if trainer_identity is None or fingerprint is None or revision is None:
-            return None
-        return EvaluationRenderRequest(
-            publication_generation=generation,
-            selection=selection,
-            trainer_identity=trainer_identity,
-            split_specification_fingerprint=fingerprint,
-            split_epoch_revision=revision,
-            split=split,
-        )
-
-    @staticmethod
-    def _same_evaluation_render_target(
-        left: EvaluationRenderRequest | None,
-        right: EvaluationRenderRequest | None,
-    ) -> bool:
-        """Compare render freshness by its selected semantic origin."""
-        return (
-            left is not None
-            and right is not None
-            and (
-                left.selection == right.selection
-                and left.split == right.split
-                and left.trainer_identity == right.trainer_identity
-                and left.split_specification_fingerprint
-                == right.split_specification_fingerprint
-                and left.split_epoch_revision == right.split_epoch_revision
+        try:
+            return EvaluationRenderRequest.from_publication(
+                publication, selection, split=split
             )
-        )
+        except PreconditionError:
+            return None
 
-    def _show_evaluation_render_unavailable(self, message: str) -> None:
-        """Show one stable, user-facing reason for inadmissible final metrics."""
+    def _show_render_placeholder(self, message: str, *, loading: bool = False) -> None:
+        """Remove prior results and keep summary tabs available while loading."""
         self._evaluation_render = None
         self._clear_metric_views()
         self.no_data_label.setText(message)
         self.plot_stack.setCurrentIndex(1)
-        self.bottom_tabs.setVisible(False)
-
-    def _show_evaluation_render_loading(self) -> None:
-        """Replace prior metrics while one All Folds publication is prepared."""
-        self._evaluation_render = None
-        self._clear_metric_views()
-        self.no_data_label.setText("Preparing the Evaluation result...")
-        self.plot_stack.setCurrentIndex(1)
-        self.bottom_tabs.setVisible(True)
+        self.bottom_tabs.setVisible(loading)
 
     def _on_percentage_toggled(self, _checked: bool) -> None:
         """Redraw only the matrix; summary metrics remain raw values."""
@@ -1571,17 +896,17 @@ class EvaluationPanel(BasePanel):
         self._evaluation_render_cleaned_up = True
         self.begin_evaluation_render_shutdown()
         self._invalidate_model_summary_request()
-        self._application_render_ledger.cleanup()
+        super().cleanup()
         if hasattr(self, "matrix_widget"):
             self.matrix_widget.cleanup()
         if hasattr(self, "bar_chart"):
             self.bar_chart.cleanup()
-        super().cleanup()
 
     def begin_evaluation_render_shutdown(self) -> None:
         """Reject new renders and request cancellation without blocking Qt."""
         self._evaluation_render_shutdown_requested = True
-        self._evaluation_render_pending_request = None
+        if self._render_job is not None:
+            self._render_job.pending = None
         self.cancel_evaluation_render()
 
     def cancel_evaluation_render_shutdown(self) -> None:
@@ -1595,56 +920,35 @@ class EvaluationPanel(BasePanel):
         request = self._current_evaluation_render_request()
         if request is None:
             return
-        if self._evaluation_render_worker is not None:
-            self._evaluation_render_pending_request = request
+        if self._render_job is not None:
+            self._render_job.pending = request
             return
         QTimer.singleShot(0, self.update_views)
 
     def cancel_evaluation_render(self) -> bool:
         """Request active Evaluation cancellation without the command lock."""
-        operation_id = self._evaluation_render_active_operation_id
-        if operation_id is None:
-            return False
-        return cancel_application_operation(
-            self,
-            operation_id,
-            runtime=cast(ApplicationUiRuntime, self._query_port),
+        return self._render_job is not None and cancel_application_operation(
+            self, self._render_job.operation_id, runtime=self._query_port
         )
 
     def evaluation_background_work_snapshot(self) -> dict[str, int | bool | str]:
         """Expose exact, non-blocking worker ownership for close diagnostics."""
-        worker = self._evaluation_render_worker
-        alive = bool(worker is not None and worker.is_alive())
+        job = self._render_job
         return {
-            "idle": worker is None,
-            "remaining_workers": int(worker is not None),
-            "alive_workers": int(alive),
-            "operation_id": self._evaluation_render_active_operation_id or "",
+            "idle": job is None,
+            "remaining_workers": int(job is not None),
+            "alive_workers": int(job is not None and job.worker.is_alive()),
+            "operation_id": job.operation_id if job else "",
         }
 
     def evaluation_background_work_idle(self) -> bool:
-        """Return true only after the worker's terminal Qt callback releases it."""
-        return self._evaluation_render_worker is None
+        """Wait for Qt to release the worker, even after the OS thread exited."""
+        return self._render_job is None
 
     def closeEvent(self, event):  # noqa: N802
         """Release the application publication subscription on panel close."""
         self.cleanup()
         super().closeEvent(event)
-
-    @staticmethod
-    def _summary_identity(
-        selection: (
-            EvaluationPlanIdentity | EvaluationRunIdentity | EvaluationCrossFoldIdentity
-        ),
-    ) -> EvaluationSummaryIdentity | None:
-        if isinstance(selection, EvaluationRunIdentity):
-            return EvaluationSummaryIdentity(
-                plan=selection.plan,
-                run=selection,
-            )
-        if isinstance(selection, EvaluationPlanIdentity):
-            return EvaluationSummaryIdentity(plan=selection)
-        return None
 
     def update_model_summary(
         self,
@@ -1702,22 +1006,13 @@ class EvaluationPanel(BasePanel):
         if not self._summary_tab_visible():
             return
         selection = self.run_combo.currentData()
-        if isinstance(selection, EvaluationCrossFoldIdentity):
-            self._invalidate_model_summary_request()
-            self.summary_text.setText(MODEL_SUMMARY_CROSS_FOLD_TEXT)
-            return
-        if not isinstance(
-            selection,
-            (
-                EvaluationPlanIdentity,
-                EvaluationRunIdentity,
-                EvaluationCrossFoldIdentity,
-            ),
-        ):
+        if not isinstance(selection, EvaluationSelectionIdentity):
             self._invalidate_model_summary_request()
             self.summary_text.clear()
             return
-        self.update_model_summary(self._summary_identity(selection))
+        self._update_summary_if_visible(
+            EvaluationSummaryIdentity.for_selection(selection)
+        )
 
     def _on_chart_tab_changed(self, _index: int) -> None:
         """Load deferred model details when compact mode owns the summary tab."""
@@ -1726,10 +1021,6 @@ class EvaluationPanel(BasePanel):
             and self.chart_tabs.currentWidget() is self.summary_tab
         ):
             self._on_bottom_tab_changed(-1)
-
-    def update_info(self):
-        """Update the aggregate info panel."""
-        # Handled by InfoPanelService
 
     def init_ui(self):
         """Build the evaluation panel layout with plots, toolbar, tabs, and sidebar."""
@@ -1776,18 +1067,10 @@ class EvaluationPanel(BasePanel):
             }}
             """
         )
-        main_layout = QHBoxLayout(self)
+        main_layout, left_widget, left_layout = self._panel_columns(spacing=20)
         # Native minimum hints must not prevent the tabbed compact mode.
         main_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # --- Left Side: Main Content ---
-        left_widget = QWidget()
         left_widget.setObjectName("EvaluationLeft")
-        left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(20, 20, 20, 20)
-        left_layout.setSpacing(20)
         self.left_widget = left_widget
         self.left_layout = left_layout
 
@@ -1840,57 +1123,34 @@ class EvaluationPanel(BasePanel):
         self.no_data_label.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11pt;")
         self.plot_stack.addWidget(self.no_data_label)
 
-        # Model Selection
-        self.model_combo = ElidingComboBox()
-        self.model_combo.setMinimumWidth(110)
-        self.model_combo.setMaximumWidth(240)
-        self.model_combo.setMinimumContentsLength(20)
-        self.model_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon,
-        )
-        self.model_combo.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.model_combo.setStyleSheet(
-            f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: 100px; }}"
-        )
-        model_view = self.model_combo.view()
-        if model_view is not None:
-            model_view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        def selector(
+            minimum: int,
+            maximum: int,
+            *,
+            content_length: int | None = None,
+            css_minimum: int = 100,
+        ) -> ElidingComboBox:
+            combo = ElidingComboBox()
+            combo.setMinimumWidth(minimum)
+            combo.setMaximumWidth(maximum)
+            if content_length is not None:
+                combo.setMinimumContentsLength(content_length)
+                combo.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+            combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            combo.setStyleSheet(
+                f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: {css_minimum}px; }}"
+            )
+            if content_length is not None and (view := combo.view()) is not None:
+                view.setTextElideMode(Qt.TextElideMode.ElideRight)
+            return combo
+
+        self.model_combo = selector(110, 240, content_length=20)
         self.model_combo.currentIndexChanged.connect(self.on_model_changed)
-
-        # Run Selection
-        self.run_combo = ElidingComboBox()
-        self.run_combo.setMinimumWidth(140)
-        self.run_combo.setMaximumWidth(240)
-        self.run_combo.setMinimumContentsLength(18)
-        self.run_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon,
-        )
-        self.run_combo.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.run_combo.setStyleSheet(
-            f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: 100px; }}"
-        )
-        run_view = self.run_combo.view()
-        if run_view is not None:
-            run_view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.run_combo = selector(140, 240, content_length=18)
         self.run_combo.currentIndexChanged.connect(self._on_run_changed)
-
-        # Prediction split selection
-        self.split_combo = ElidingComboBox()
-        self.split_combo.setMinimumWidth(80)
-        self.split_combo.setMaximumWidth(130)
-        self.split_combo.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.split_combo.setStyleSheet(
-            f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: 70px; }}"
-        )
+        self.split_combo = selector(80, 130, css_minimum=70)
         self.split_combo.currentIndexChanged.connect(self.update_views)
 
         for combo in (self.model_combo, self.run_combo, self.split_combo):
@@ -1970,7 +1230,6 @@ class EvaluationPanel(BasePanel):
 
         # Aggregate Info
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         self.right_layout.addWidget(self.info_panel)
 
         self.right_layout.addStretch()
@@ -1992,6 +1251,8 @@ class EvaluationPanel(BasePanel):
         self._update_responsive_layout()
 
     def _update_responsive_layout(self) -> None:
+        if self._evaluation_render_cleaned_up:
+            return
         compact_summary = self.contentsRect().width() < COMPACT_INFO_SIDEBAR_BREAKPOINT
         if compact_summary:
             self.right_panel.hide()
@@ -2050,8 +1311,7 @@ class EvaluationPanel(BasePanel):
             self.contentsRect().height() < COMPACT_HEIGHT_BREAKPOINT
             and self._charts_are_tabbed
         )
-        compact_margins = self._charts_are_tabbed or compact_height
-        if compact_margins:
+        if self._charts_are_tabbed:
             self.left_layout.setContentsMargins(12, 12, 12, 12)
             self.left_layout.setSpacing(0 if compact_height else 12)
             self.plots_layout.setContentsMargins(6, 20, 6, 10)
@@ -2059,46 +1319,34 @@ class EvaluationPanel(BasePanel):
             self.left_layout.setContentsMargins(20, 20, 20, 20)
             self.left_layout.setSpacing(20)
             self.plots_layout.setContentsMargins(10, 20, 10, 10)
-        if compact_height:
-            self._move_details_into_chart_tabs()
+        self._set_details_in_chart_tabs(compact_height)
+
+    def _set_details_in_chart_tabs(self, compact: bool) -> None:
+        """Move both detail pages together, preserving Qt's tab-change order."""
+        if compact == self._details_in_chart_tabs:
+            return
+        source, target = self.bottom_tabs, self.chart_tabs
+        if not compact:
+            source, target = target, source
+        for page in (self.metrics_tab, self.summary_tab):
+            index = source.indexOf(page)
+            if index >= 0:
+                source.removeTab(index)
+        if self.chart_tabs.count() >= 2:
+            self.chart_tabs.setTabText(0, "Matrix" if compact else "Confusion Matrix")
+            self.chart_tabs.setTabText(1, "Class" if compact else "Per-Class Metrics")
+        tab_bar = self.chart_tabs.tabBar()
+        if tab_bar is not None:
+            tab_bar.setStyleSheet(
+                "QTabBar::tab { padding: 4px 3px; min-width: 0; }" if compact else ""
+            )
+        target.addTab(self.metrics_tab, "Metrics" if compact else "Metrics Summary")
+        target.addTab(self.summary_tab, "Model" if compact else "Model Summary")
+        if compact:
+            self.bottom_tabs.hide()
         else:
-            self._restore_detail_tabs()
-
-    def _move_details_into_chart_tabs(self) -> None:
-        if self._details_in_chart_tabs:
-            return
-        for page in (self.metrics_tab, self.summary_tab):
-            index = self.bottom_tabs.indexOf(page)
-            if index >= 0:
-                self.bottom_tabs.removeTab(index)
-        if self.chart_tabs.count() >= 2:
-            self.chart_tabs.setTabText(0, "Matrix")
-            self.chart_tabs.setTabText(1, "Class")
-        tab_bar = self.chart_tabs.tabBar()
-        if tab_bar is not None:
-            tab_bar.setStyleSheet("QTabBar::tab { padding: 4px 3px; min-width: 0; }")
-        self.chart_tabs.addTab(self.metrics_tab, "Metrics")
-        self.chart_tabs.addTab(self.summary_tab, "Model")
-        self.bottom_tabs.hide()
-        self._details_in_chart_tabs = True
-
-    def _restore_detail_tabs(self) -> None:
-        if not self._details_in_chart_tabs:
-            return
-        for page in (self.metrics_tab, self.summary_tab):
-            index = self.chart_tabs.indexOf(page)
-            if index >= 0:
-                self.chart_tabs.removeTab(index)
-        if self.chart_tabs.count() >= 2:
-            self.chart_tabs.setTabText(0, "Confusion Matrix")
-            self.chart_tabs.setTabText(1, "Per-Class Metrics")
-        tab_bar = self.chart_tabs.tabBar()
-        if tab_bar is not None:
-            tab_bar.setStyleSheet("")
-        self.bottom_tabs.addTab(self.metrics_tab, "Metrics Summary")
-        self.bottom_tabs.addTab(self.summary_tab, "Model Summary")
-        self.bottom_tabs.setVisible(self.plot_stack.currentIndex() == 0)
-        self._details_in_chart_tabs = False
+            self.bottom_tabs.setVisible(self.plot_stack.currentIndex() == 0)
+        self._details_in_chart_tabs = compact
 
     def _update_chart_layout(self) -> None:
         if not hasattr(self, "chart_tabs"):
@@ -2124,7 +1372,7 @@ class EvaluationPanel(BasePanel):
             self.charts_layout.addWidget(self.chart_tabs, stretch=1)
             self.chart_tabs.show()
         else:
-            self._restore_detail_tabs()
+            self._set_details_in_chart_tabs(False)
             self.charts_layout.removeWidget(self.chart_tabs)
             while self.chart_tabs.count():
                 self.chart_tabs.removeTab(0)

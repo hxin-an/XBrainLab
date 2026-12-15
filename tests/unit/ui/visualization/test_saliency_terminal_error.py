@@ -4,19 +4,11 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
-
+from tests.unit.ui.visualization.render_view_spy import single_channel_publication
 from XBrainLab.backend.application.results import (
     ChangedState,
     CommandResult,
     ErrorType,
-)
-from XBrainLab.backend.application.saliency_render import (
-    SaliencyPlanIdentity,
-    SaliencyRenderData,
-    SaliencyRenderPublication,
-    SaliencyRenderRequest,
-    SaliencyRunIdentity,
 )
 from XBrainLab.backend.application.state import (
     SaliencyClassCoverageSnapshot,
@@ -28,32 +20,6 @@ from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import 
     BaseSaliencyView,
 )
 from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
-
-
-def _render_publication() -> SaliencyRenderPublication:
-    request = SaliencyRenderRequest(
-        publication_generation=3,
-        run=SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(plan_index=0),
-            run_index=0,
-        ),
-        method="Gradient",
-    )
-    return SaliencyRenderPublication(
-        request=request,
-        generation=3,
-        training_generation=1,
-        data=SaliencyRenderData(
-            method="Gradient",
-            saliency_by_class={0: np.ones((1, 1, 3))},
-            class_map=((0, "left"),),
-            event_ids={"left": 0},
-            channel_names=("C3",),
-            channel_positions=((0.0, 0.0, 0.1),),
-            sfreq=128.0,
-            tmin=0.0,
-        ),
-    )
 
 
 def test_render_exception_is_sanitized_for_user_and_product_log(
@@ -121,7 +87,9 @@ def test_preparation_exception_is_sanitized_before_render_dispatch(
         ),
         capture_product_logs(logging.ERROR),
     ):
-        view.update_plot(_render_publication(), False)
+        view.update_plot(
+            single_channel_publication(generation=3, training_generation=1), False
+        )
 
     visible = view.error_label.text()
     assert visible == (
@@ -158,11 +126,7 @@ def test_visualization_query_failure_message_sanitizes_internal_backend_detail(
     assert "private visualization state tuple" in caplog.text
 
 
-def test_compute_failed_result_uses_retryable_product_copy_without_backend_message(
-    qtbot,
-    caplog,
-    capture_product_logs,
-) -> None:
+def _pending_saliency(qtbot):
     panel = VisualizationPanel()
     qtbot.addWidget(panel)
     current_widget = panel.tabs.currentWidget()
@@ -170,6 +134,15 @@ def test_compute_failed_result_uses_retryable_product_copy_without_backend_messa
     attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
     panel._saliency_compute_attempted.add(attempt_key)
     panel._saliency_compute_in_progress = True
+    return panel, current_widget, attempt_key
+
+
+def test_compute_failed_result_uses_retryable_product_copy_without_backend_message(
+    qtbot,
+    caplog,
+    capture_product_logs,
+) -> None:
+    panel, current_widget, attempt_key = _pending_saliency(qtbot)
     result = CommandResult.failure_result(
         command_name="saliency",
         message="RuntimeError: CUDA kernel tuple ('private', 0)",
@@ -201,13 +174,7 @@ def test_compute_worker_error_tuple_is_sanitized_and_logged(
     caplog,
     capture_product_logs,
 ) -> None:
-    panel = VisualizationPanel()
-    qtbot.addWidget(panel)
-    current_widget = panel.tabs.currentWidget()
-    assert isinstance(current_widget, BaseSaliencyView)
-    attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
-    panel._saliency_compute_attempted.add(attempt_key)
-    panel._saliency_compute_in_progress = True
+    panel, current_widget, attempt_key = _pending_saliency(qtbot)
     error = RuntimeError("private async tuple")
 
     with capture_product_logs(logging.ERROR):
@@ -237,7 +204,7 @@ def test_saliency_product_code_has_no_raw_terminal_error_ui_sinks() -> None:
     )
 
     forbidden = (
-        "self._display_error(str(value))",
+        "self._display_message(str(value)",
         "self.show_error(str(e))",
         "self.show_error(str(message))",
         'f"Saliency failed: {result.message}"',

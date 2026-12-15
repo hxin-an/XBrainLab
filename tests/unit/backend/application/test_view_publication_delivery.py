@@ -3,6 +3,8 @@
 from dataclasses import replace
 from threading import Thread
 
+import pytest
+
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_event_publisher import (
     ApplicationViewEventPublisher,
@@ -11,7 +13,7 @@ from XBrainLab.backend.application.view_event_publisher import (
 from XBrainLab.backend.application.view_publication import (
     ApplicationViewStore,
 )
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable, ObserverDeliveryStatus
 
 
@@ -20,9 +22,12 @@ def test_view_store_revisions_include_stale_and_recovery_transitions() -> None:
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
 
-    stale = store.mark_stale("background read failed")
-    duplicate_stale = store.mark_stale("background read failed")
-    recovered = store.restore_verified(initial)
+    store.mark_stale("background read failed")
+    stale = store.read()
+    store.mark_stale("background read failed")
+    duplicate_stale = store.read()
+    store.restore_verified(initial)
+    recovered = store.read()
 
     assert stale.generation == initial.generation
     assert stale.revision == initial.revision + 1
@@ -32,14 +37,23 @@ def test_view_store_revisions_include_stale_and_recovery_transitions() -> None:
     assert recovered.usable is True
 
 
-def test_view_event_publisher_suppresses_delivered_revision_duplicates() -> None:
+@pytest.fixture
+def publications():
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
-    changed = store.publish(
+    store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
     )
+    changed = store.read()
+    return initial, changed
+
+
+def test_view_event_publisher_suppresses_delivered_revision_duplicates(
+    publications,
+) -> None:
+    initial, changed = publications
     delivered = []
     publisher = ApplicationViewEventPublisher(
         initial_revision=initial.revision,
@@ -52,14 +66,8 @@ def test_view_event_publisher_suppresses_delivered_revision_duplicates() -> None
     assert delivered == [changed]
 
 
-def test_view_event_publisher_requires_explicit_no_render_policy() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    changed = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
+def test_view_event_publisher_requires_explicit_no_render_policy(publications) -> None:
+    initial, changed = publications
     observable = Observable()
     desktop_publisher = ApplicationViewEventPublisher(
         initial_revision=initial.revision,
@@ -85,14 +93,28 @@ def test_view_event_publisher_requires_explicit_no_render_policy() -> None:
     assert headless_publisher.has_delivered_revision(changed.revision) is True
 
 
-def test_view_event_publisher_retries_unacknowledged_revision() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    changed = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
+def test_failed_callback_leaves_the_same_revision_retryable() -> None:
+    publication = ApplicationViewStore(
+        ApplicationStateSnapshot.empty(), TrainingReadBoundary.no_trainer()
+    ).read()
+    attempts = []
+
+    def deliver(target):
+        attempts.append(target.revision)
+        if len(attempts) == 1:
+            raise RuntimeError("render failed")
+        return True
+
+    publisher = ApplicationViewEventPublisher(initial_revision=1, deliver=deliver)
+    with pytest.raises(RuntimeError, match="render failed"):
+        publisher.publish(publication)
+    assert not publisher.has_delivered_revision(publication.revision)
+    assert publisher.publish(publication)
+    assert attempts == [publication.revision, publication.revision]
+
+
+def test_view_event_publisher_retries_unacknowledged_revision(publications) -> None:
+    initial, changed = publications
     attempts = []
 
     def deliver(publication):
@@ -111,14 +133,8 @@ def test_view_event_publisher_retries_unacknowledged_revision() -> None:
     assert attempts == [changed.revision, changed.revision]
 
 
-def test_view_event_publisher_accepts_late_ui_acknowledgement() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    changed = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
+def test_view_event_publisher_accepts_late_ui_acknowledgement(publications) -> None:
+    initial, changed = publications
     attempts = []
     publisher = ApplicationViewEventPublisher(
         initial_revision=initial.revision,
@@ -136,14 +152,10 @@ def test_view_event_publisher_accepts_late_ui_acknowledgement() -> None:
     assert attempts == [changed.revision]
 
 
-def test_visible_owner_mode_rejects_non_owner_success_while_owner_is_deferred() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    changed = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
+def test_visible_owner_mode_rejects_non_owner_success_while_owner_is_deferred(
+    publications,
+) -> None:
+    initial, changed = publications
     observable = Observable()
     non_owner_attempts: list[int] = []
     owner_attempts: list[int] = []
@@ -171,22 +183,18 @@ def test_visible_owner_mode_rejects_non_owner_success_while_owner_is_deferred() 
     assert publisher.publish(changed) is False
     assert publisher.has_delivered_revision(changed.revision) is False
     assert publisher.acknowledge(changed.revision, owner=object()) is False
-    assert publisher.reject(changed, owner=object()) is False
     assert publisher.has_delivered_revision(changed.revision) is False
     assert publisher.acknowledge(changed.revision, owner=visible_owner) is True
+    assert publisher.has_delivered_revision(changed.revision) is True
 
     assert non_owner_attempts == [changed.revision]
     assert owner_attempts == [changed.revision]
 
 
-def test_visible_owner_mode_never_promotes_aggregate_observer_success() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    changed = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
+def test_visible_owner_mode_never_promotes_aggregate_observer_success(
+    publications,
+) -> None:
+    initial, changed = publications
     publisher = ApplicationViewEventPublisher(
         initial_revision=initial.revision,
         deliver=lambda _publication: ObserverDeliveryStatus.DELIVERED,
@@ -200,14 +208,8 @@ def test_visible_owner_mode_never_promotes_aggregate_observer_success() -> None:
     assert publisher.acknowledge(changed.revision, owner=visible_owner) is True
 
 
-def test_view_event_publisher_allows_synchronous_observer_reentry() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    changed = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
+def test_view_event_publisher_allows_synchronous_observer_reentry(publications) -> None:
+    initial, changed = publications
     delivered = []
     nested_results = []
     publisher: ApplicationViewEventPublisher
@@ -236,46 +238,60 @@ def test_view_event_publisher_allows_synchronous_observer_reentry() -> None:
     assert delivered == [changed]
 
 
-def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
+def _successive_publications():
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
-    first = store.publish(
+    store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
     )
-    second = store.publish(
+    first = store.read()
+    store.publish(
         replace(state, pipeline_stage="preprocessed"),
         TrainingReadBoundary.no_trainer(),
     )
-    delivered_revisions: list[int] = []
-    nested_results: list[bool] = []
-    delivery_depth = 0
-    max_delivery_depth = 0
-    publisher: ApplicationViewEventPublisher
+    second = store.read()
+    return initial, first, second
+
+
+def _publish_during_delivery(initial, first, second, *, owner=None):
+    delivered = []
+    acknowledged = []
+    nested_results = []
+    delivering = False
 
     def deliver(publication):
-        nonlocal delivery_depth, max_delivery_depth
-        delivery_depth += 1
-        max_delivery_depth = max(max_delivery_depth, delivery_depth)
+        nonlocal delivering
+        assert not delivering, "subscriber was recursively entered"
+        delivering = True
         try:
-            delivered_revisions.append(publication.revision)
+            delivered.append(publication.revision)
             if publication.revision == first.revision:
                 nested_results.append(publisher.publish(second))
-            return ObserverDeliveryStatus.DEFERRED
+            if owner is None:
+                return ObserverDeliveryStatus.DEFERRED
+            acknowledged.append(publication.revision)
+            assert publisher.acknowledge(publication.revision, owner=owner) is True
+            return ObserverDeliveryStatus.DELIVERED
         finally:
-            delivery_depth -= 1
+            delivering = False
 
     publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=deliver,
+        initial_revision=initial.revision, deliver=deliver
     )
-
-    assert publisher.publish(first) is False
-
+    if owner is not None:
+        publisher.require_acknowledging_subscriber(owner)
+    assert publisher.publish(first) is (owner is not None)
     assert nested_results == [True]
-    assert delivered_revisions == [first.revision, second.revision]
-    assert max_delivery_depth == 1
+    assert delivered == [first.revision, second.revision]
+    assert acknowledged == ([] if owner is None else delivered)
+    return publisher, delivered
+
+
+def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
+    initial, first, second = _successive_publications()
+    publisher, delivered_revisions = _publish_during_delivery(initial, first, second)
     assert publisher.has_delivered_revision(first.revision) is False
     assert publisher.acknowledge(first.revision) is True
     assert publisher.has_delivered_revision(first.revision) is True
@@ -286,57 +302,10 @@ def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
 
 
 def test_owned_reentrant_publication_drains_after_synchronous_acknowledgement() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    first = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
+    initial, first, second = _successive_publications()
+    publisher, delivered_revisions = _publish_during_delivery(
+        initial, first, second, owner=object()
     )
-    second = store.publish(
-        replace(state, pipeline_stage="preprocessed"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    acknowledgement_owner = object()
-    delivered_revisions: list[int] = []
-    acknowledged_revisions: list[int] = []
-    nested_results: list[bool] = []
-    delivery_depth = 0
-    max_delivery_depth = 0
-    publisher: ApplicationViewEventPublisher
-
-    def deliver(publication):
-        nonlocal delivery_depth, max_delivery_depth
-        delivery_depth += 1
-        max_delivery_depth = max(max_delivery_depth, delivery_depth)
-        try:
-            delivered_revisions.append(publication.revision)
-            if publication.revision == first.revision:
-                nested_results.append(publisher.publish(second))
-            acknowledged_revisions.append(publication.revision)
-            assert (
-                publisher.acknowledge(
-                    publication.revision,
-                    owner=acknowledgement_owner,
-                )
-                is True
-            )
-            return ObserverDeliveryStatus.DELIVERED
-        finally:
-            delivery_depth -= 1
-
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=deliver,
-    )
-    publisher.require_acknowledging_subscriber(acknowledgement_owner)
-
-    assert publisher.publish(first) is True
-
-    assert nested_results == [True]
-    assert delivered_revisions == [first.revision, second.revision]
-    assert acknowledged_revisions == [first.revision, second.revision]
-    assert max_delivery_depth == 1
     assert publisher.has_delivered_revision(second.revision) is True
     assert publisher.publish(second) is True
     assert delivered_revisions == [first.revision, second.revision]

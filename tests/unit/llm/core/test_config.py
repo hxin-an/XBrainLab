@@ -1,6 +1,5 @@
 """Unit tests for LLMConfig — dataclass, serialisation, and defaults."""
 
-import inspect
 import json
 import logging
 import os
@@ -10,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import XBrainLab.llm.core.config as config_module
+from tests.model_cache import isolated_settings_paths
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import model_snapshot_path
 
@@ -370,87 +370,6 @@ class TestSaveAndLoad:
 
 
 class TestPerUserSettingsBoundary:
-    def test_windows_uses_roaming_app_data(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        roaming = tmp_path / "AppData" / "Roaming"
-
-        path = user_settings_path(
-            environ={"APPDATA": str(roaming)},
-            system_name="Windows",
-            home=tmp_path / "home",
-        )
-
-        assert path == roaming / "XBrainLab" / "settings.json"
-
-    def test_linux_uses_xdg_config_home(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        xdg_home = tmp_path / "xdg"
-
-        path = user_settings_path(
-            environ={"XDG_CONFIG_HOME": str(xdg_home)},
-            system_name="Linux",
-            home=tmp_path / "home",
-        )
-
-        assert path == xdg_home / "xbrainlab" / "settings.json"
-
-    def test_wsl_uses_linux_per_user_config_boundary(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        home = tmp_path / "wsl-home"
-
-        path = user_settings_path(
-            environ={"WSL_DISTRO_NAME": "Ubuntu"},
-            system_name="Linux",
-            home=home,
-        )
-
-        assert path == home / ".config" / "xbrainlab" / "settings.json"
-
-    def test_explicit_config_directory_override_has_priority(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        override = tmp_path / "isolated-config"
-
-        path = user_settings_path(
-            environ={
-                "APPDATA": str(tmp_path / "ignored"),
-                "XBRAINLAB_CONFIG_DIR": str(override),
-            },
-            system_name="Windows",
-            home=tmp_path / "home",
-        )
-
-        assert path == override / "settings.json"
-
-    def test_relative_override_is_anchored_to_user_home(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        home = tmp_path / "home"
-
-        path = user_settings_path(
-            environ={"XBRAINLAB_CONFIG_DIR": "isolated-config"},
-            system_name="Linux",
-            home=home,
-        )
-
-        assert path == home / "isolated-config" / "settings.json"
-
-    def test_relative_xdg_config_home_is_ignored(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        home = tmp_path / "home"
-
-        path = user_settings_path(
-            environ={"XDG_CONFIG_HOME": "relative-config"},
-            system_name="Linux",
-            home=home,
-        )
-
-        assert path == home / ".config" / "xbrainlab" / "settings.json"
-
     def test_default_path_never_uses_repo_root(self, tmp_path):
         from XBrainLab.config import AppConfig
 
@@ -465,32 +384,13 @@ class TestPerUserSettingsBoundary:
         assert default_path == config_dir / "settings.json"
         assert default_path != Path(AppConfig.BASE_DIR) / "settings.json"
 
-    def test_default_path_source_guard_rejects_repo_root_dependency(self):
-        source = inspect.getsource(LLMConfig._default_settings_path)
+    @pytest.fixture
+    def settings_paths(self, tmp_path, monkeypatch):
+        return isolated_settings_paths(tmp_path, monkeypatch)
 
-        assert "user_settings_path" in source
-        assert "legacy" not in source.lower()
-        assert "AppConfig" not in source
-        assert "BASE_DIR" not in source
-        assert 'return "settings.json"' not in source
-
-    def test_first_run_writes_defaults_only_to_per_user_path(self, tmp_path):
-        user_path = tmp_path / "user" / "settings.json"
-        missing_legacy_path = tmp_path / "repo" / "settings.json"
-
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(missing_legacy_path),
-            ),
-        ):
-            loaded = LLMConfig.load_from_file()
+    def test_first_run_writes_defaults_only_to_per_user_path(self, settings_paths):
+        user_path, missing_legacy_path = settings_paths
+        loaded = LLMConfig.load_from_file()
 
         assert loaded is not None
         assert loaded.model_name == LLMConfig.default_local_model_id()
@@ -500,29 +400,13 @@ class TestPerUserSettingsBoundary:
     def test_first_run_uses_model_cache_override_without_persisting_it(
         self,
         tmp_path,
+        settings_paths,
+        monkeypatch,
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        missing_legacy_path = tmp_path / "repo" / "settings.json"
+        user_path, missing_legacy_path = settings_paths
         model_cache = tmp_path / "model-cache"
-
-        with (
-            patch.dict(
-                os.environ,
-                {"XBRAINLAB_MODEL_CACHE_DIR": str(model_cache)},
-                clear=False,
-            ),
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(missing_legacy_path),
-            ),
-        ):
-            loaded = LLMConfig.load_from_file()
+        monkeypatch.setenv("XBRAINLAB_MODEL_CACHE_DIR", str(model_cache))
+        loaded = LLMConfig.load_from_file()
 
         assert loaded is not None
         assert loaded.cache_dir == str(model_cache)
@@ -531,11 +415,10 @@ class TestPerUserSettingsBoundary:
 
     def test_retired_legacy_file_migrates_to_default_without_modifying_source(
         self,
-        tmp_path,
+        settings_paths,
         capture_product_logs,
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
+        user_path, legacy_path = settings_paths
         legacy_path.parent.mkdir(parents=True)
         legacy_model = "microsoft/Phi-3.5-mini-instruct"
         legacy_path.write_text(
@@ -544,19 +427,7 @@ class TestPerUserSettingsBoundary:
         )
         original_legacy = legacy_path.read_bytes()
 
-        with (
-            capture_product_logs(logging.INFO) as captured,
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_path),
-            ),
-        ):
+        with capture_product_logs(logging.INFO) as captured:
             first = LLMConfig.load_from_file()
             assert legacy_path.read_bytes() == original_legacy
             legacy_path.write_text(
@@ -575,9 +446,10 @@ class TestPerUserSettingsBoundary:
         assert persisted["local"]["model_name"] == product_model
         assert "Migrated local LLM settings" in captured.text
 
-    def test_existing_malformed_user_file_never_falls_back_to_legacy(self, tmp_path):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
+    def test_existing_malformed_user_file_never_falls_back_to_legacy(
+        self, settings_paths
+    ):
+        user_path, legacy_path = settings_paths
         user_path.parent.mkdir(parents=True)
         legacy_path.parent.mkdir(parents=True)
         user_path.write_text("{not-json", encoding="utf-8")
@@ -586,30 +458,17 @@ class TestPerUserSettingsBoundary:
             encoding="utf-8",
         )
 
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_path),
-            ),
-        ):
-            loaded = LLMConfig.load_from_file()
+        loaded = LLMConfig.load_from_file()
 
         assert loaded is None
         assert user_path.read_text(encoding="utf-8") == "{not-json"
 
     def test_failed_migration_write_does_not_use_legacy_as_runtime_config(
         self,
-        tmp_path,
+        settings_paths,
         capture_product_logs,
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
+        _, legacy_path = settings_paths
         legacy_path.parent.mkdir(parents=True)
         legacy_path.write_text(
             json.dumps(_settings_payload("legacy/not-persisted")),
@@ -618,16 +477,6 @@ class TestPerUserSettingsBoundary:
 
         with (
             capture_product_logs(logging.INFO) as captured,
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_path),
-            ),
             patch.object(LLMConfig, "save_to_file", return_value=False),
         ):
             loaded = LLMConfig.load_from_file()
@@ -639,7 +488,8 @@ class TestPerUserSettingsBoundary:
 
 
 class TestLocalRuntimeReadiness:
-    def test_missing_local_runtime_packages(self):
+    @pytest.fixture
+    def missing_packages_config(self):
         cfg = LLMConfig()
         cfg.load_in_4bit = True
 
@@ -649,10 +499,13 @@ class TestLocalRuntimeReadiness:
             if name in {"accelerate", "bitsandbytes"}
             else object(),
         ):
-            assert cfg.missing_local_runtime_packages() == [
-                "accelerate",
-                "bitsandbytes",
-            ]
+            yield cfg
+
+    def test_missing_local_runtime_packages(self, missing_packages_config):
+        assert missing_packages_config.missing_local_runtime_packages() == [
+            "accelerate",
+            "bitsandbytes",
+        ]
 
     def test_local_backend_status_message_ready(self, tmp_path, monkeypatch):
         cfg = LLMConfig()
@@ -664,8 +517,9 @@ class TestLocalRuntimeReadiness:
             "XBrainLab.llm.core.config.importlib.util.find_spec",
             return_value=object(),
         ):
-            assert cfg.local_backend_ready() is True
-            assert cfg.local_backend_status_message() == "Local runtime ready."
+            status = cfg.inspect_local_backend()
+            assert status.ready is True
+            assert status.message == "Local runtime ready."
 
     def test_local_backend_status_message_missing_model_cache(self, tmp_path):
         cfg = LLMConfig()
@@ -676,23 +530,17 @@ class TestLocalRuntimeReadiness:
             "XBrainLab.llm.core.config.importlib.util.find_spec",
             return_value=object(),
         ):
-            assert cfg.local_backend_ready() is False
-            message = cfg.local_backend_status_message()
+            status = cfg.inspect_local_backend()
+            assert status.ready is False
+            message = status.message
 
         assert "Model cache not found" in message
         assert cfg.model_name in message
 
-    def test_local_backend_status_message_missing_packages(self):
-        cfg = LLMConfig()
-        cfg.load_in_4bit = True
-
-        with patch(
-            "XBrainLab.llm.core.config.importlib.util.find_spec",
-            side_effect=lambda name: None
-            if name in {"accelerate", "bitsandbytes"}
-            else object(),
-        ):
-            message = cfg.local_backend_status_message()
+    def test_local_backend_status_message_missing_packages(
+        self, missing_packages_config
+    ):
+        message = missing_packages_config.inspect_local_backend().message
 
         assert "accelerate, bitsandbytes" in message
         assert "enable local startup" in message
@@ -718,40 +566,38 @@ class TestLocalRuntimeReadiness:
             ),
             patch.dict("sys.modules", {"torch": mock_torch}),
         ):
-            assert cfg.local_backend_ready() is True
-            message = cfg.local_backend_status_message()
+            status = cfg.inspect_local_backend()
+            assert status.ready is True
+            message = status.message
 
         assert "fall back to CPU" in message
         assert "disable 4-bit loading" in message
 
 
-class TestAssistantRuntimeSelection:
-    def test_selection_migrates_legacy_remote_runtime_to_local(self):
-        cfg = LLMConfig()
-        cfg.active_mode = "gemini"
-        cfg.inference_mode = "api"
-        cfg.__dict__["api_model_name"] = "gpt-4o"
+def test_local_candidate_validates_without_mutating_config():
+    original = LLMConfig(model_name="retired", device="cpu")
+    original.inference_mode = "api"
+    original.active_mode = "gemini"
+    original.__dict__["api_model_name"] = "retired"
+    candidate = original.for_local_model(LLMConfig.default_local_model_id())
+    assert candidate.inference_mode == candidate.active_mode == "local"
+    assert candidate.model_name == LLMConfig.default_local_model_id()
+    assert not hasattr(candidate, "api_model_name")
+    assert original.model_name == "retired"
+    assert original.inference_mode == "api"
 
-        selection = cfg.assistant_runtime_selection()
 
-        assert selection.backend_mode == "local"
-        assert selection.model_id == cfg.model_name
-        assert selection.ui_active_mode == "local"
+@pytest.mark.parametrize("unknown", ["", "not/in-catalog"])
+def test_invalid_local_candidate_does_not_change_settings(unknown):
+    config = LLMConfig(device="cpu")
+    previous = vars(config).copy()
+    with pytest.raises(ValueError):
+        config.for_local_model(unknown)
+    assert vars(config) == previous
 
-    def test_apply_runtime_selection_updates_model_id_and_ui_mode(self):
-        cfg = LLMConfig()
-        cfg.active_mode = "local"
-        cfg.inference_mode = "local"
-        cfg.model_name = "microsoft/Phi-Old"
 
-        selection = cfg.apply_runtime_selection(
-            "local",
-            model_id=LLMConfig.default_local_model_id(),
-        )
-
-        assert cfg.inference_mode == "local"
-        assert cfg.active_mode == "local"
-        assert cfg.model_name == LLMConfig.default_local_model_id()
-        assert selection.backend_mode == "local"
-        assert selection.model_id == LLMConfig.default_local_model_id()
-        assert selection.ui_active_mode == "local"
+@pytest.mark.parametrize("payload", [[], "oops", None])
+def test_settings_require_an_object(tmp_path, payload):
+    target = tmp_path / "invalid.json"
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    assert LLMConfig.load_from_file(str(target)) is None

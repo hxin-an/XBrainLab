@@ -10,18 +10,15 @@ import pytest
 from XBrainLab.backend.application import (
     label_resource_admission as label_admission_module,
 )
-from XBrainLab.backend.application import label_resource_reader
 from XBrainLab.backend.application.commands import LabelImportPlan
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.application.label_resource_admission import (
-    LabelResourceSpec,
-)
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
-from XBrainLab.backend.application.resource_label_estimation import (
+from XBrainLab.backend.load_data import label_loader, label_resource_reader
+from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
+from XBrainLab.backend.load_data.resource_label_estimation import (
     LABEL_CARRIER_FILE_SIZE_MULTIPLIERS,
     SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
 )
-from XBrainLab.backend.load_data import label_loader
 
 
 def test_reviewed_label_session_does_not_read_payload_before_actual_load(
@@ -43,7 +40,7 @@ def test_reviewed_label_session_does_not_read_payload_before_actual_load(
     monkeypatch.setattr(
         label_resource_reader._BoundedBinaryReader, "read", counted_read
     )
-    session = label_admission_module.session_from_resource_preflight(
+    session = label_admission_module.admit_label_resources(
         [LabelResourceSpec(path=str(label_path))], preflight
     )
     admission_payload_bytes = payload_bytes
@@ -86,7 +83,7 @@ def test_reviewed_label_session_rejects_changed_file_before_parser_entry(
     monkeypatch.setattr(label_admission_module, "owned_work_checkpoint", checkpoint)
     monkeypatch.setattr(label_loader, "_load_label_source", parser)
     with pytest.raises(PreconditionError) as rejected:
-        session = label_admission_module.session_from_resource_preflight(
+        session = label_admission_module.admit_label_resources(
             [LabelResourceSpec(path=str(label_path))], preflight
         )
         if mutation_phase == "before_load":
@@ -119,12 +116,11 @@ def test_reviewed_label_session_reports_each_real_resource_checkpoint(
         ),
     )
 
-    session = label_admission_module.session_from_resource_preflight(
+    session = label_admission_module.admit_label_resources(
         [LabelResourceSpec(path=path) for path in paths],
         preflight,
     )
 
-    assert len(session.specs) == 2
     assert stages == [
         ("Normalizing reviewed label resource scope", None, None),
         ("Inspecting reviewed label resource 1 of 2", 0, 2),
@@ -134,6 +130,32 @@ def test_reviewed_label_session_reports_each_real_resource_checkpoint(
         ("Verifying reviewed label resource 2 of 2", 1, 2),
         ("Reviewed label resources admitted", 2, 2),
     ]
+
+    assert session.load(str(second)).tolist() == [2]
+    assert session.load(str(first)).tolist() == [1]
+
+
+def test_admission_binds_parser_choices_to_the_exact_reviewed_path(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "labels.csv"
+    source.write_text("a,b\n1,2\n", encoding="utf-8")
+    other = tmp_path / "other" / source.name
+    other.parent.mkdir()
+    other.write_bytes(source.read_bytes())
+    preflight = check_import_resource_preflight([str(source), str(other)])
+    spec = LabelResourceSpec(str(source), label_field=" b ", sequence_only=True)
+    session = label_admission_module.admit_label_resources([spec, spec], preflight)
+    assert session.load(str(source)).tolist() == ["2"]
+    with pytest.raises(PreconditionError) as rejected:
+        session.load(str(other))
+    assert rejected.value.diagnostics["code"] == "label_resource_not_admitted"
+
+    with pytest.raises(PreconditionError) as conflict:
+        label_admission_module.admit_label_resources(
+            [spec, LabelResourceSpec(str(source), label_field="a")], preflight
+        )
+    assert conflict.value.diagnostics["code"] == "label_resource_configuration_conflict"
 
 
 def test_public_label_import_plan_cannot_accept_prematerialized_payloads() -> None:

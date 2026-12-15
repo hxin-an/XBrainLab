@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import pytest
 
+from XBrainLab.backend.application.resource_guard import (
+    ResourceConfirmationRequiredError,
+    ResourcePreflightResult,
+)
 from XBrainLab.backend.application.resource_preflight import (
     RESOURCE_PREFLIGHT_SCHEMA_VERSION,
     ResourceConfirmationChallenge,
@@ -13,12 +15,8 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightView,
 )
 from XBrainLab.backend.application.resource_receipt import (
-    ResourceReceiptAuthority,
+    PreflightReceiptAuthority,
 )
-
-
-def _challenge_ids() -> Iterator[str]:
-    yield from ("challenge-1", "challenge-2", "challenge-3")
 
 
 @pytest.mark.parametrize(
@@ -154,152 +152,101 @@ def test_preflight_view_rejects_malformed_contract_values(
         ResourcePreflightView.from_diagnostics(diagnostics)
 
 
-def test_receipt_authority_consumes_one_exact_scope_once() -> None:
-    ids = _challenge_ids()
-    authority = ResourceReceiptAuthority[str](
-        command_name="apply_interpretation",
+def _warn(authority, token=None, *, confirmed=False, candidate="candidate", **changes):
+    preflight = ResourcePreflightResult(
+        issues=(),
+        warnings=("High memory use",),
+        diagnostics={
+            "scope_fingerprint": "scope",
+            "preflight_fingerprint": "risk",
+            "configuration_fingerprint": "config",
+            **changes,
+        },
+    )
+    return authority.authorize_preflight(
+        preflight,
+        candidate_id=candidate,
+        token=token,
+        confirmed=confirmed,
+        reuse_pending=token is None,
+    )
+
+
+def _challenge(authority, *args, **kwargs):
+    with pytest.raises(ResourceConfirmationRequiredError) as raised:
+        _warn(authority, *args, **kwargs)
+    view = ResourcePreflightView.from_diagnostics(raised.value.diagnostics)
+    assert view is not None and view.challenge is not None
+    return view.challenge
+
+
+@pytest.mark.parametrize("command", ["apply_interpretation", "start_training"])
+def test_only_explicit_confirmation_can_use_an_exact_challenge_once(command):
+    authority = PreflightReceiptAuthority(command_name=command)
+    challenge = _challenge(authority)
+    assert challenge == ResourceConfirmationChallenge(
+        challenge_id=challenge.challenge_id,
+        command_name=command,
         ttl_seconds=120.0,
-        challenge_id_factory=lambda: next(ids),
+        scope_fingerprint="scope",
+        configuration_fingerprint="config",
+        preflight_fingerprint="risk",
+        candidate_id="candidate",
     )
-    record = authority.issue(
-        scope_fingerprint="scope-a",
-        payload="warning-preflight",
-        candidate_id="candidate-a",
-        preflight_fingerprint="preflight-a",
-    )
-    challenge = record.challenge
-
-    consumed = authority.consume(
-        challenge.challenge_id,
-        scope_fingerprint="scope-a",
-        candidate_id="candidate-a",
-        preflight_fingerprint="preflight-a",
-    )
-
-    assert consumed is record
-    assert consumed.payload == "warning-preflight"
-    assert consumed.challenge == challenge
     assert (
-        authority.consume(
-            challenge.challenge_id,
-            scope_fingerprint="scope-a",
-            candidate_id="candidate-a",
-            preflight_fingerprint="preflight-a",
-        )
-        is None
+        _challenge(authority)
+        == _challenge(authority, challenge.challenge_id)
+        == challenge
     )
+    assert _warn(authority, challenge.challenge_id, confirmed=True)
+    assert _challenge(authority, challenge.challenge_id, confirmed=True) != challenge
 
 
-def test_receipt_authority_rejects_and_discards_mismatched_scope() -> None:
-    ids = _challenge_ids()
-    authority = ResourceReceiptAuthority[str](
+@pytest.mark.parametrize(
+    "field",
+    [
+        "scope_fingerprint",
+        "configuration_fingerprint",
+        "preflight_fingerprint",
+        "candidate",
+    ],
+)
+def test_mismatched_confirmation_invalidates_original_challenge(field):
+    authority = PreflightReceiptAuthority(command_name="apply_interpretation")
+    token = _challenge(authority).challenge_id
+    _challenge(authority, token, confirmed=True, **{field: "other"})
+    _challenge(authority, token, confirmed=True)
+
+
+def test_challenge_collision_never_overwrites_an_active_grant():
+    authority = PreflightReceiptAuthority(
         command_name="start_training",
-        ttl_seconds=120.0,
-        challenge_id_factory=lambda: next(ids),
+        max_receipts=1,
+        challenge_id_factory=lambda: "duplicate",
     )
-    record = authority.issue(
-        scope_fingerprint="scope-a",
-        payload="warning-preflight",
-        configuration_fingerprint="config-a",
-        preflight_fingerprint="preflight-a",
-    )
-    challenge = record.challenge
-
-    assert (
-        authority.consume(
-            challenge.challenge_id,
-            scope_fingerprint="scope-b",
-            configuration_fingerprint="config-a",
-            preflight_fingerprint="preflight-a",
-        )
-        is None
-    )
-    assert (
-        authority.consume(
-            challenge.challenge_id,
-            scope_fingerprint="scope-a",
-            configuration_fingerprint="config-a",
-            preflight_fingerprint="preflight-a",
-        )
-        is None
-    )
-
-
-def test_receipt_authority_never_overwrites_a_challenge_id_collision() -> None:
-    authority = ResourceReceiptAuthority[str](
-        command_name="start_training",
-        challenge_id_factory=lambda: "duplicate-challenge",
-    )
-    authority.issue(scope_fingerprint="scope-a", payload="first")
-
+    original = _challenge(authority)
     with pytest.raises(RuntimeError, match="challenge ID collision"):
-        authority.issue(scope_fingerprint="scope-b", payload="second")
-
-    original = authority.consume(
-        "duplicate-challenge",
-        scope_fingerprint="scope-a",
-    )
-    assert original is not None
-    assert original.payload == "first"
+        _challenge(authority, scope_fingerprint="different")
+    assert _warn(authority, original.challenge_id, confirmed=True)
 
 
-def test_receipt_authority_rejects_expired_challenge() -> None:
+def test_expiry_including_during_confirmation():
     now = 10.0
-    ids = _challenge_ids()
-    authority = ResourceReceiptAuthority[str](
-        command_name="start_training",
-        ttl_seconds=5.0,
-        clock=lambda: now,
-        challenge_id_factory=lambda: next(ids),
+    authority = PreflightReceiptAuthority(
+        command_name="start_training", ttl_seconds=5, clock=lambda: now
     )
-    record = authority.issue(
-        scope_fingerprint="scope-a",
-        payload="warning-preflight",
-        preflight_fingerprint="preflight-a",
-    )
-    challenge = record.challenge
+    first = _challenge(authority)
     now = 15.0
-
-    assert (
-        authority.consume(
-            challenge.challenge_id,
-            scope_fingerprint="scope-a",
-            preflight_fingerprint="preflight-a",
-        )
-        is None
-    )
+    second = _challenge(authority, first.challenge_id, confirmed=True)
+    assert first != second
+    times = iter([19.99, 20.0])
+    authority._clock = lambda: next(times, 20.0)
+    assert _challenge(authority, second.challenge_id, confirmed=True) != second
 
 
-def test_import_and_training_challenges_share_one_wire_contract() -> None:
-    ids = _challenge_ids()
-    import_authority = ResourceReceiptAuthority[str](
-        command_name="apply_interpretation",
-        ttl_seconds=120.0,
-        challenge_id_factory=lambda: next(ids),
-    )
-    training_authority = ResourceReceiptAuthority[str](
-        command_name="start_training",
-        ttl_seconds=120.0,
-        challenge_id_factory=lambda: next(ids),
-    )
-
-    import_record = import_authority.issue(
-        scope_fingerprint="import-scope",
-        payload="import-preflight",
-        candidate_id="candidate-1",
-        preflight_fingerprint="import-preflight-fingerprint",
-    )
-    training_record = training_authority.issue(
-        scope_fingerprint="training-scope",
-        payload="training-preflight",
-        configuration_fingerprint="training-config",
-        preflight_fingerprint="training-preflight-fingerprint",
-    )
-    import_challenge = import_record.challenge
-    training_challenge = training_record.challenge
-
-    assert import_challenge.to_diagnostics().keys() == (
-        training_challenge.to_diagnostics().keys()
-    )
-    assert import_challenge.command_name == "apply_interpretation"
-    assert training_challenge.command_name == "start_training"
+def test_oldest_pending_challenge_is_evicted_at_capacity():
+    authority = PreflightReceiptAuthority(command_name="start_training", max_receipts=2)
+    first, second, third = [_challenge(authority, candidate=x) for x in "abc"]
+    assert _warn(authority, second.challenge_id, confirmed=True, candidate="b")
+    assert _warn(authority, third.challenge_id, confirmed=True, candidate="c")
+    _challenge(authority, first.challenge_id, confirmed=True, candidate="a")

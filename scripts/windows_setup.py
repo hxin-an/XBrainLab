@@ -36,14 +36,7 @@ from XBrainLab.llm.core.model_catalog import (
     local_model_spec,
     plan_model_download,
 )
-from XBrainLab.platform_paths import (
-    user_cache_dir,
-    user_data_dir,
-    user_log_dir,
-    user_model_cache_dir,
-    user_rag_cache_dir,
-    user_settings_path,
-)
+from XBrainLab.platform_paths import UserPaths
 
 POETRY_VERSION = "2.3.4"
 POETRY_INSTALLER_COMMIT = (
@@ -112,51 +105,27 @@ def choose_compute_plan(
     force_cpu: bool,
 ) -> ComputePlan:
     """Select CUDA only for an NVIDIA driver compatible with CUDA 13."""
-    driver_version: str | None = None
-    gpu_name: str | None = None
-    first_line = next(
-        (line.strip() for line in nvidia_smi_output.splitlines() if line.strip()),
-        "",
-    )
-    if first_line:
-        driver_text, separator, name = first_line.partition(",")
-        driver_version = driver_text.strip() or None
-        gpu_name = name.strip() if separator and name.strip() else None
-
-    if force_cpu:
-        return ComputePlan(
-            extra="cpu",
-            forced=True,
-            driver_version=driver_version,
-            gpu_name=gpu_name,
-            reason="CPU was explicitly requested.",
-        )
-
+    first = next((line for line in nvidia_smi_output.splitlines() if line.strip()), "")
+    driver, _, name = first.partition(",")
+    driver_version = driver.strip() or None
+    gpu_name = name.strip() or None
     try:
-        driver_major = int(str(driver_version or "").split(".", maxsplit=1)[0])
+        driver_major = int(driver.partition(".")[0])
     except ValueError:
         driver_major = 0
-    if driver_major >= CUDA_MINIMUM_DRIVER_MAJOR:
-        return ComputePlan(
-            extra="cuda",
-            forced=False,
-            driver_version=driver_version,
-            gpu_name=gpu_name,
-            reason=(
-                f"NVIDIA driver {driver_version} meets the R"
-                f"{CUDA_MINIMUM_DRIVER_MAJOR}+ requirement."
-            ),
-        )
-    if driver_version:
-        reason = (
-            f"NVIDIA driver {driver_version} is older than R"
-            f"{CUDA_MINIMUM_DRIVER_MAJOR}; using CPU."
-        )
+
+    cuda = not force_cpu and driver_major >= CUDA_MINIMUM_DRIVER_MAJOR
+    if force_cpu:
+        reason = "CPU was explicitly requested."
+    elif cuda:
+        reason = f"NVIDIA driver {driver_version} meets the R{CUDA_MINIMUM_DRIVER_MAJOR}+ requirement."
+    elif driver_version:
+        reason = f"NVIDIA driver {driver_version} is older than R{CUDA_MINIMUM_DRIVER_MAJOR}; using CPU."
     else:
         reason = "No compatible NVIDIA driver was detected; using CPU."
     return ComputePlan(
-        extra="cpu",
-        forced=False,
+        extra="cuda" if cuda else "cpu",
+        forced=force_cpu,
         driver_version=driver_version,
         gpu_name=gpu_name,
         reason=reason,
@@ -214,13 +183,14 @@ def run_model_download(
         raise ValueError("An application is required with an injected lifecycle.")
 
     lifecycle = lifecycle_factory()
-    terminal: list[bool] = []
+    terminal: bool | None = None
 
     def on_progress(percent: int, message: str) -> None:
         emit(f"{percent}% {message}")
 
     def on_terminal(ok: bool, message: str) -> None:
-        terminal.append(bool(ok))
+        nonlocal terminal
+        terminal = bool(ok)
         emit(message)
         application.quit()
 
@@ -229,8 +199,8 @@ def run_model_download(
     if not lifecycle.ensure_download(model_id, cache_dir):
         emit("Model download could not start because the lifecycle is busy.")
         return 2
-    if terminal:
-        return 0 if terminal[-1] else 1
+    if terminal is not None:
+        return 0 if terminal else 1
 
     previous_handler: Any = None
     can_handle_signal = hasattr(signal, "SIGINT")
@@ -247,10 +217,10 @@ def run_model_download(
     finally:
         if can_handle_signal:
             signal.signal(signal.SIGINT, previous_handler)
-    if not terminal:
+    if terminal is None:
         emit("Model download stopped without a terminal result.")
         return 3
-    return 0 if terminal[-1] else 1
+    return 0 if terminal else 1
 
 
 def _run(
@@ -258,10 +228,9 @@ def _run(
     *,
     cwd: Path,
     env: dict[str, str] | None = None,
-    capture: bool = False,
     stage: str,
     timeout: float | None = None,
-) -> subprocess.CompletedProcess[str]:
+) -> None:
     command = [str(item) for item in argv]
     print(f"\n[{stage}]")
     LOGGER.info("started: %s", stage)
@@ -270,19 +239,13 @@ def _run(
         cwd=cwd,
         env=env,
         text=True,
-        capture_output=capture,
         check=False,
         timeout=timeout,
     )
     if result.returncode != 0:
         LOGGER.error("failed (%s): %s", result.returncode, stage)
-        detail = ""
-        if capture:
-            detail = (result.stderr or result.stdout or "").strip()
-        suffix = f" {detail}" if detail else ""
-        raise SetupError(f"{stage} failed with exit code {result.returncode}.{suffix}")
+        raise SetupError(f"{stage} failed with exit code {result.returncode}.")
     LOGGER.info("completed: %s", stage)
-    return result
 
 
 def _nvidia_smi_output(repo_root: Path) -> str:
@@ -580,7 +543,7 @@ def _build_plan(
     model_plan = plan_model_download(model_id, str(model_cache))
     if not model_plan.ok:
         raise SetupError(model_plan.message)
-    rag_cache = user_rag_cache_dir() / "models"
+    rag_cache = UserPaths().rag / "models"
     rag_plan = plan_model_download(RAG_EMBEDDING_SPEC.repo_id, str(rag_cache))
     if not rag_plan.ok:
         raise SetupError(rag_plan.message)
@@ -687,7 +650,7 @@ def _check_combined_cache_budget(
     model_cache: Path, *, pending_download_bytes: int = 0
 ) -> None:
     """Recheck actual usage after downloads; estimates never certify completion."""
-    roots = {model_cache.resolve(), (user_rag_cache_dir() / "models").resolve()}
+    roots = {model_cache.resolve(), (UserPaths().rag / "models").resolve()}
     # Count nested/shared roots once; different drives/roots still share one cap.
     distinct = [
         root for root in roots if not any(parent in roots for parent in root.parents)
@@ -729,30 +692,23 @@ def _setup_environment(
     setup_env["POETRY_INSTALLER_RE_RESOLVE"] = "true"
     setup_env["XBRAINLAB_MODEL_CACHE_DIR"] = str(model_cache)
 
-    _run(
-        [poetry, "config", "virtualenvs.in-project", "true", "--local"],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Configure repository-local environment",
+    steps = (
+        (
+            "Configure repository-local environment",
+            [poetry, "config", "virtualenvs.in-project", "true", "--local"],
+        ),
+        (
+            "Configure deterministic Poetry resolution",
+            [poetry, "config", "installer.re-resolve", "true", "--local"],
+        ),
+        ("Select Windows Python 3.12", [poetry, "env", "use", bootstrap_python]),
+        (
+            f"Install XBrainLab dependencies ({compute.extra})",
+            poetry_sync_argv(poetry, compute.extra),
+        ),
     )
-    _run(
-        [poetry, "config", "installer.re-resolve", "true", "--local"],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Configure deterministic Poetry resolution",
-    )
-    _run(
-        [poetry, "env", "use", bootstrap_python],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Select Windows Python 3.12",
-    )
-    _run(
-        poetry_sync_argv(poetry, compute.extra),
-        cwd=repo_root,
-        env=setup_env,
-        stage=f"Install XBrainLab dependencies ({compute.extra})",
-    )
+    for stage, command in steps:
+        _run(command, cwd=repo_root, env=setup_env, stage=stage)
 
     environment_python = repo_root / ".venv" / "Scripts" / "python.exe"
     ready_state = _inspect_environment(repo_root / ".venv")
@@ -785,7 +741,7 @@ def _setup_environment(
         stage="Prepare local Assistant model",
     )
     rag_plan = plan_model_download(
-        RAG_EMBEDDING_SPEC.repo_id, str(user_rag_cache_dir() / "models")
+        RAG_EMBEDDING_SPEC.repo_id, str(UserPaths().rag / "models")
     )
     if not rag_plan.ok:
         raise SetupError(rag_plan.message)
@@ -850,7 +806,7 @@ def _argument_parser() -> argparse.ArgumentParser:
 def prepare_rag() -> int:
     """Use the shared download owner, then require real offline RAG readiness."""
     result = run_model_download(
-        RAG_EMBEDDING_SPEC.repo_id, str(user_rag_cache_dir() / "models")
+        RAG_EMBEDDING_SPEC.repo_id, str(UserPaths().rag / "models")
     )
     if result:
         return result
@@ -933,11 +889,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             force_cpu=bool(args.cpu),
         )
         environment = _inspect_environment(REPO_ROOT / ".venv")
-        data_root = user_data_dir()
-        poetry_home = data_root / "tools" / f"poetry-{POETRY_VERSION}"
-        poetry_cache = user_cache_dir() / "poetry"
-        model_cache = user_model_cache_dir()
-        model_id = select_model_id(user_settings_path())
+        paths = UserPaths()
+        poetry_home = paths.data / "tools" / f"poetry-{POETRY_VERSION}"
+        poetry_cache = paths.cache / "poetry"
+        model_cache = paths.models
+        model_id = select_model_id(paths.settings)
         poetry = _resolve_poetry(poetry_home, REPO_ROOT)
         plan = _build_plan(
             repo_root=REPO_ROOT,
@@ -957,7 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Setup cancelled. No project environment changes were made.")
             return 10
 
-        log_path = _start_log(user_log_dir())
+        log_path = _start_log(paths.logs)
         print(f"Setup log: {log_path}")
         LOGGER.info("setup accepted")
         try:
@@ -987,21 +943,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Fix the reported issue, then run setup-windows.cmd again.", file=sys.stderr
         )
         return 1
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(
-            f"\nSetup error: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        print(
-            "The existing downloads were kept; run setup-windows.cmd again.",
-            file=sys.stderr,
-        )
-        return 1
     except Exception as exc:
-        print(
-            f"\nUnexpected setup error: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
+        expected = isinstance(exc, (OSError, subprocess.SubprocessError))
+        title = "Setup error" if expected else "Unexpected setup error"
+        print(f"\n{title}: {type(exc).__name__}: {exc}", file=sys.stderr)
         print(
             "The existing downloads were kept; run setup-windows.cmd again.",
             file=sys.stderr,

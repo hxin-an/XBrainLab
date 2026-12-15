@@ -8,6 +8,7 @@ verification, backend capability, confirmation, and one-action admission.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
@@ -17,9 +18,8 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightContractError,
     ResourcePreflightView,
 )
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.tools.application_surface import (
-    READ_ONLY_TOOLS,
     TOOL_TO_COMMAND,
     CapabilityPolicyUnavailableError,
     ToolAvailability,
@@ -41,7 +41,6 @@ from .confirmation import (
     AgentConfirmationRisk,
     running_training_identity,
 )
-from .execution_policy import HostExecutionPolicy
 from .parser import ToolCommand
 from .verifier import (
     VerificationResult,
@@ -50,6 +49,22 @@ from .verifier import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _needs_confirmation(
+    tool: BaseTool | None, availability: ToolAvailability | None
+) -> bool:
+    if tool is not None and tool.requires_confirmation:
+        return True
+    if availability is None:
+        return False
+    return (
+        availability.requires_confirmation
+        or availability.confirmation_required
+        or availability.long_running
+        or availability.destructive
+        or not availability.can_auto_execute
+    )
 
 
 def _resource_receipt_contract_error(
@@ -126,12 +141,6 @@ class ApplicationToolContextSource:
         return get_application_context(self.study, tool_name)
 
 
-class ToolRegistryView(Protocol):
-    """Registry surface needed by tool-attempt policy."""
-
-    def get_tool(self, name: str) -> BaseTool | None: ...
-
-
 class ToolCallVerifier(Protocol):
     """Schema/semantic verifier surface needed by tool-attempt policy."""
 
@@ -152,15 +161,13 @@ class ToolAttemptCoordinator:
     def __init__(
         self,
         *,
-        registry: ToolRegistryView,
+        registry: Mapping[str, BaseTool],
         verifier: ToolCallVerifier,
         context_source: ToolContextSource,
-        execution_policy: HostExecutionPolicy | None = None,
     ) -> None:
         self._registry = registry
         self._verifier = verifier
         self._context_source = context_source
-        self._execution_policy = execution_policy or HostExecutionPolicy()
 
     def admit_proposal(
         self,
@@ -170,14 +177,10 @@ class ToolAttemptCoordinator:
         cancelled: bool,
     ) -> ToolCommand | None:
         """Admit the parser's single proposal under cancellation and turn limits."""
-        start = self._execution_policy.before_command(
-            execution_count=execution_count,
-            cancelled=cancelled,
-        )
-        if not start.continue_workflow:
+        if cancelled or execution_count >= 1:
             logger.info(
                 "Host policy rejected tool proposal: %s",
-                redact_public_text(start.reason),
+                "cancelled" if cancelled else "tool_cap",
             )
             return None
         tool_name, params = command
@@ -186,18 +189,10 @@ class ToolAttemptCoordinator:
     @staticmethod
     def build_confirmation_request(
         decision: ToolAttemptDecision,
-        context: ToolAvailabilityContext | None = None,
     ) -> AgentConfirmationRequest:
-        """Build the typed request paired with one confirmation decision."""
+        """Bind the request to the same publication that admitted the decision."""
         cmd = decision.command_name
-        # Keep the prompt-time generation on the request. Resolution re-reads a
-        # fresh context and ApplicationService performs the final locked check.
-        tool_context = context
-        if tool_context is None and isinstance(
-            decision.context,
-            ToolAvailabilityContext,
-        ):
-            tool_context = decision.context
+        tool_context = decision.context
         label = tool_action_label(cmd)
         availability = tool_context.availability if tool_context is not None else None
         risk = AgentConfirmationRisk.from_policy(
@@ -339,21 +334,15 @@ class ToolAttemptCoordinator:
                 result=self.blocked_result(command_name, context),
             )
 
-        tool = self._registry.get_tool(command_name)
+        tool = self._registry.get(command_name)
         params = dict(params)
-        if self._execution_policy.needs_confirmation(
-            context.availability,
-            tool_requires_confirmation=bool(tool and tool.requires_confirmation),
-        ):
-            return ToolAttemptDecision(
-                ToolAttemptAction.CONFIRMATION_REQUIRED,
-                command_name,
-                params,
-                context=context,
-                tool=tool,
-            )
+        action = (
+            ToolAttemptAction.CONFIRMATION_REQUIRED
+            if _needs_confirmation(tool, context.availability)
+            else ToolAttemptAction.EXECUTE
+        )
         return ToolAttemptDecision(
-            ToolAttemptAction.EXECUTE,
+            action,
             command_name,
             params,
             context=context,
@@ -405,7 +394,6 @@ class ToolAttemptCoordinator:
                 command_name=(
                     mapped_command.value if mapped_command is not None else None
                 ),
-                read_only=command_name in READ_ONLY_TOOLS,
                 can_auto_execute=False,
             ),
             state=None,
@@ -439,64 +427,61 @@ class ToolAttemptCoordinator:
         )
 
     @staticmethod
-    def confirmed_params(
-        command_name: str,
-        params: dict[str, Any],
-        *,
-        requires_command_confirmation: bool = True,
-        confirmation_kind: str | None = None,
-        resource_preflight_receipt: ResourceConfirmationChallenge | None = None,
-    ) -> dict[str, Any]:
-        """Inject backend confirmation fields after explicit user approval."""
-        confirmed = dict(params)
-        if requires_command_confirmation:
+    def confirmation_context(
+        decision: ToolAttemptDecision,
+        request: AgentConfirmationRequest,
+        current: ToolAvailabilityContext,
+    ) -> ToolAvailabilityContext | None:
+        """Recheck approval against the live publication before dispatch."""
+        if decision.command_name != "stop_training":
+            return (
+                current
+                if current.generation == request.publication_generation
+                else None
+            )
+
+        # Progress can advance the publication. Stop must still address exactly
+        # the run that was reviewed, including at the final locked service check.
+        reviewed = decision.context
+        run = request.expected_training_run
+        if reviewed is None or run is None:
+            return None
+        for context in (reviewed, current):
+            if (
+                not context.availability.enabled
+                or context.policy_error is not None
+                or running_training_identity(context.state) != run
+            ):
+                return None
+        return reviewed
+
+    @staticmethod
+    def approved_params(decision: ToolAttemptDecision) -> dict[str, Any]:
+        """Inject backend confirmation fields only after explicit user approval."""
+        confirmed = dict(decision.params)
+        context = decision.context
+        availability = context.availability if context is not None else None
+        if _needs_confirmation(decision.tool, availability):
             confirmed["confirmed"] = True
-        if confirmation_kind != "resource_preflight":
+        if decision.confirmation_kind != "resource_preflight":
             return confirmed
-        if resource_preflight_receipt is None:
+        receipt = decision.resource_preflight_receipt
+        if receipt is None:
             raise ValueError("Resource confirmation requires an authoritative receipt.")
-        if command_name != "start_training":
+        if decision.command_name != "start_training":
             raise ValueError(
-                f"Tool '{command_name}' does not support receipt-bound resource "
-                "confirmation."
+                f"Tool '{decision.command_name}' does not support "
+                "receipt-bound resource confirmation."
             )
         contract_error = _resource_receipt_contract_error(
-            command_name,
-            resource_preflight_receipt,
+            decision.command_name, receipt
         )
         if contract_error is not None:
             raise ValueError(contract_error)
 
         confirmed["resource_preflight_confirmed"] = True
-        confirmed["resource_preflight_token"] = resource_preflight_receipt.challenge_id
+        confirmed["resource_preflight_token"] = receipt.challenge_id
         return confirmed
-
-    def approved_params(
-        self,
-        decision: ToolAttemptDecision,
-    ) -> dict[str, Any]:
-        """Inject approval while preserving the opaque backend receipt."""
-        receipt = decision.resource_preflight_receipt
-        if decision.confirmation_kind == "resource_preflight" and receipt is None:
-            raise ValueError("Resource confirmation requires an authoritative receipt.")
-        context = decision.context
-        requires_command_confirmation = self._execution_policy.needs_confirmation(
-            (
-                context.availability
-                if isinstance(context, ToolAvailabilityContext)
-                else None
-            ),
-            tool_requires_confirmation=bool(
-                decision.tool and decision.tool.requires_confirmation
-            ),
-        )
-        return self.confirmed_params(
-            decision.command_name,
-            decision.params,
-            requires_command_confirmation=requires_command_confirmation,
-            confirmation_kind=decision.confirmation_kind,
-            resource_preflight_receipt=receipt,
-        )
 
     @staticmethod
     def resource_confirmation(

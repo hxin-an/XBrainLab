@@ -2,6 +2,7 @@
 
 import ast
 import tokenize
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from io import StringIO
 
@@ -16,6 +17,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QPlainTextEdit, QToolButton
 
+from XBrainLab.scripting.render import FOLD_MIN_ITEMS
+
 _FILE_FIELDS = {
     "label_sources": "External label files",
     "selected_eeg_files": "EEG files",
@@ -26,9 +29,29 @@ _FILE_FIELDS = {
 }
 
 
+def _fold_size(literal: str, closing: str) -> int:
+    try:
+        items = ast.literal_eval(literal)
+    except (SyntaxError, TypeError, ValueError, RecursionError, OverflowError):
+        return 0
+    if isinstance(items, dict if closing == "}" else list) and all(
+        isinstance(item, str) for item in items
+    ):
+        return len(items)
+    return 0
+
+
 def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
     """Read standalone import literals even while another expression is unfinished."""
+    if not any(key in source for key in _FILE_FIELDS):
+        return
     lines = source.split("\n")
+    # Each unfinished header used to rescan the entire remainder of the draft.
+    endings: dict[str, deque[int]] = defaultdict(deque)
+    for index, text in enumerate(lines):
+        end = text.rstrip().removesuffix(",")
+        if end.lstrip() in ("]", "}"):
+            endings[end].append(index)
     try:
         tokens = tokenize.generate_tokens(StringIO(source).readline)
         for token in tokens:
@@ -36,8 +59,6 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
                 continue
             line, column = token.start
             header = lines[line - 1]
-            if header[column:].rstrip() != token.string:
-                continue
             prefix = header[:column].strip()
             if prefix == "label_sources=":
                 key = "label_sources"
@@ -45,25 +66,19 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
                 key = prefix[:-1].strip("'\"")
             else:
                 continue
-            if key not in _FILE_FIELDS:
+            if key not in _FILE_FIELDS or header[column:].rstrip() != token.string:
                 continue
             closing = "}" if key == "label_carrier_choices" else "]"
             end = header[: len(header) - len(header.lstrip())] + closing
-            for last in range(line, len(lines)):
-                if lines[last].rstrip() not in (end, end + ","):
-                    continue
+            candidates = endings[end]
+            while candidates and candidates[0] < line:
+                candidates.popleft()
+            if candidates:
+                last = candidates[0]
                 literal = "\n".join([token.string, *lines[line:last], closing])
-                try:
-                    items = ast.literal_eval(literal)
-                except (SyntaxError, ValueError, RecursionError):
-                    break
-                if (
-                    isinstance(items, dict if closing == "}" else list)
-                    and len(items) >= 3
-                    and all(isinstance(item, str) for item in items)
-                ):
-                    yield _FILE_FIELDS[key], line - 1, last, len(items)
-                break
+                count = _fold_size(literal, closing)
+                if count >= FOLD_MIN_ITEMS:
+                    yield _FILE_FIELDS[key], line - 1, last, count
     except (SyntaxError, tokenize.TokenError):
         # The local draft may end mid-expression while the user types.
         return
@@ -96,10 +111,11 @@ class StudyScriptEditor(QPlainTextEdit):
         if document is None:
             return
         # Track the header block across insertions and deletions above a list.
-        available = {}
-        for button, (header, _) in self._ranges.items():
-            if header.isValid():
-                available[header.blockNumber()] = button
+        available = {
+            header.blockNumber(): button
+            for button, (header, _) in self._ranges.items()
+            if header.isValid()
+        }
         previous = self._ranges
         self._ranges = {}
         hidden: set[int] = set()

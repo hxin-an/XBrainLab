@@ -4,34 +4,29 @@ import torch
 from XBrainLab.backend import model_base
 from XBrainLab.backend.model_requirements import minimum_samples_for_model
 
+MODEL_CLASSES = [
+    m
+    for m in dir(model_base)
+    if not m.startswith("_") and isinstance(getattr(model_base, m), type)
+]
+
 
 @pytest.mark.parametrize("n_classes", [2, 3])
 @pytest.mark.parametrize("channel", [1, 2, 22, 23])
 @pytest.mark.parametrize("samples", [1000, 1001, 1024])
 @pytest.mark.parametrize("sfreq", [128, 256, 501])
-@pytest.mark.parametrize(
-    "model_class_str",
-    [
-        m
-        for m in dir(model_base)
-        if not m.startswith("_") and isinstance(getattr(model_base, m), type)
-    ],
-)
-def test_model_base(n_classes, channel, samples, sfreq, model_class_str):
+@pytest.mark.parametrize("model_class_str", MODEL_CLASSES)
+def test_model_returns_one_score_per_class(
+    n_classes, channel, samples, sfreq, model_class_str
+):
     model_class = getattr(model_base, model_class_str)
     model = model_class(n_classes, channel, samples, sfreq)
-    inputX = torch.randn(1, channel, samples)
-    model(inputX)
+    scores = model(torch.randn(1, channel, samples))
+    assert scores.shape == (1, n_classes)
+    assert scores.isfinite().all()
 
 
-@pytest.mark.parametrize(
-    "model_class_str",
-    [
-        m
-        for m in dir(model_base)
-        if not m.startswith("_") and isinstance(getattr(model_base, m), type)
-    ],
-)
+@pytest.mark.parametrize("model_class_str", MODEL_CLASSES)
 def test_supported_models_run_one_optimizer_step(model_class_str):
     model_class = getattr(model_base, model_class_str)
     model = model_class(n_classes=2, channels=4, samples=512, sfreq=128)

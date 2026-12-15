@@ -1,27 +1,17 @@
 """Preprocessing panel for signal filtering, resampling, and epoching."""
 
-from typing import cast
-
-from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
-
 from XBrainLab.backend.application.owned_work import OwnedWorkKind
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
     PreprocessSignalState,
 )
 from XBrainLab.backend.application.view_publication import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     ApplicationViewPublicationPort,
-    application_ui_runtime,
-)
-from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
-    is_valid_application_view_publication,
+    resolve_application_port,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.panels.preprocess.data_query import (
@@ -47,26 +37,8 @@ class PreprocessPanel(BasePanel):
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
     ):
-        """Initialize the preprocessing panel.
-
-        Args:
-            parent: Parent widget (typically the main window).
-
-        """
         super().__init__(parent=parent)
-        runtime = application_ui_runtime(self)
-        self._publication_port = (
-            publication_port if publication_port is not None else runtime
-        )
-        self._application_view_publication: ApplicationViewPublication | None = None
-        self._last_application_revision = 0
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Preprocess",
-            render_publication=self._render_application_publication,
-            commit_publication=self._commit_application_publication,
-            parent=self,
-        )
-        self._application_refresh_timer = self._application_render_ledger.timer
+        self._publication_port = resolve_application_port(self, publication_port)
 
         self.preview_widget = PreviewWidget(self)
         self.history_widget = HistoryWidget(self)
@@ -76,66 +48,8 @@ class PreprocessPanel(BasePanel):
 
         self.preview_widget.request_plot_update.connect(self.update_plot_only)
 
-        self._setup_bridges()
+        self._subscribe_to_publications(self._publication_port)
         self.init_ui()
-
-    def _setup_bridges(self):
-        """Register the revisioned application-publication bridge."""
-        if self._publication_port is not None:
-            self._create_bridge(
-                cast(Observable, self._publication_port),
-                APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                self._on_application_view_publication_changed,
-            )
-
-    def _on_application_view_publication_changed(
-        self,
-        publication: object,
-    ) -> bool:
-        """Queue one Preprocess render for each monotonic application revision."""
-        if not is_valid_application_view_publication(publication):
-            logger.error("Ignored malformed Preprocess application publication.")
-            return False
-        typed_publication = cast(ApplicationViewPublication, publication)
-        return self._application_render_ledger.queue(typed_publication)
-
-    def _render_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._application_view_publication = publication
-        self.update_panel()
-
-    def _commit_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._last_application_revision = publication.revision
-
-    def _read_application_publication(self) -> ApplicationViewPublication | None:
-        pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision > self._last_application_revision:
-            self._application_view_publication = pending
-            return pending
-        port = self._publication_port
-        if port is None:
-            return None
-        try:
-            publication = port.get_view_publication()
-        except Exception:
-            logger.error(
-                "Preprocess application publication is unavailable.",
-                exc_info=True,
-            )
-            self._application_view_publication = None
-            return None
-        if not is_valid_application_view_publication(publication):
-            self._application_view_publication = None
-            return None
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision >= self._last_application_revision:
-            self._application_view_publication = typed_publication
-        return self._application_view_publication
 
     def _application_publication_for_controls(
         self,
@@ -168,15 +82,7 @@ class PreprocessPanel(BasePanel):
 
     def init_ui(self):
         """Build the panel layout with preview, history, and sidebar widgets."""
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # --- Left Side: Preview & History ---
-        left_widget = QWidget()
-        left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(20, 20, 20, 20)
-        left_layout.setSpacing(10)
+        main_layout, left_widget, left_layout = self._panel_columns()
 
         left_layout.addWidget(self.preview_widget, stretch=1)
         left_layout.addWidget(self.history_widget, stretch=0)
@@ -193,26 +99,17 @@ class PreprocessPanel(BasePanel):
         self.cleanup()
         super().closeEvent(event)
 
-    def cleanup(self) -> None:
-        """Cancel queued publication work and release observer bridges."""
-        self._application_render_ledger.cleanup()
-        super().cleanup()
-
     def update_panel(self, *args):
         """Refresh Preprocess and commit a direct render only after success."""
         self._update_panel_content(*args)
-        if self._application_render_ledger.render_in_progress:
-            return
-        publication = self._application_view_publication
-        if publication is not None:
-            self._application_render_ledger.record_rendered(publication)
+        self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def _update_panel_content(self, *args):
         """Refresh the sidebar, history, and preview from application truth."""
-        application_publication = self._read_application_publication()
-        # Update Sidebar
-        if hasattr(self, "sidebar"):
-            self.sidebar.update_sidebar(publication=application_publication)
+        application_publication = self._read_panel_publication(self._publication_port)
+        self.sidebar.update_sidebar(publication=application_publication)
 
         if self._publication_port is not None and (
             application_publication is None or not application_publication.usable
@@ -259,16 +156,10 @@ class PreprocessPanel(BasePanel):
             )
             return
 
-        self.preview_widget.chan_combo.blockSignals(True)
-        self.preview_widget.chan_combo.clear()
-        self.preview_widget.chan_combo.addItems(list(data.channels))
-        selected_index = data.selected_channel_index
-        if selected_index is not None:
-            self.preview_widget.chan_combo.setCurrentIndex(selected_index)
-        self.preview_widget.chan_combo.blockSignals(False)
-
-        self.preview_widget.time_spin.setRange(0.0, data.cursor_max_seconds)
-        self.preview_widget.time_slider.setRange(
+        preview = self.preview_widget
+        preview.update_channels(data.channels, data.selected_channel_index)
+        preview.time_spin.setRange(0.0, data.cursor_max_seconds)
+        preview.time_slider.setRange(
             0,
             int(data.cursor_max_seconds * 10),
         )
@@ -278,8 +169,13 @@ class PreprocessPanel(BasePanel):
         channel_index = max(0, self.preview_widget.chan_combo.currentIndex())
         start_seconds = max(0.0, float(self.preview_widget.time_spin.value()))
         try:
+            view = self._application_view_publication
+            if view is not None and not view.usable:
+                self.preview_widget.reset_view()
+                return None
             publication = query_preprocess_render(
                 self,
+                publication_generation=view.generation if view is not None else None,
                 channel_index=channel_index,
                 start_seconds=start_seconds,
             )

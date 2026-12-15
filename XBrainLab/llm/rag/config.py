@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from XBrainLab.llm.core.model_catalog import RAG_EMBEDDING_SPEC
-from XBrainLab.platform_paths import RAG_CACHE_DIR_ENV, user_rag_cache_dir
+from XBrainLab.platform_paths import RAG_CACHE_DIR_ENV, UserPaths
 
 
 class RAGConfig:
@@ -63,7 +63,7 @@ class RAGConfig:
         home: str | Path | None = None,
     ) -> Path:
         """Return the per-user RAG cache root without creating it."""
-        return user_rag_cache_dir(environ=environ, system_name=system_name, home=home)
+        return UserPaths(environ=environ, system_name=system_name, home=home).rag
 
     @classmethod
     def get_embedding_cache_path(cls) -> str:
@@ -88,13 +88,21 @@ class RAGConfig:
         return Path(__file__).resolve().parent / "data" / "gold_set.json"
 
     @classmethod
+    def verified_gold_set(cls) -> bytes:
+        """Return the same bytes checked against the reviewed digest."""
+        payload = cls.get_gold_set_path().read_bytes()
+        if hashlib.sha256(payload).hexdigest() != cls.GOLD_SET_SHA256:
+            raise ValueError("Bundled gold set failed integrity verification.")
+        return payload
+
+    @classmethod
     def gold_set_integrity_ok(cls) -> bool:
         """Return whether the bundled corpus matches its reviewed digest."""
         try:
-            digest = hashlib.sha256(cls.get_gold_set_path().read_bytes()).hexdigest()
-        except OSError:
+            cls.verified_gold_set()
+        except (OSError, ValueError):
             return False
-        return digest == cls.GOLD_SET_SHA256
+        return True
 
     @classmethod
     def expected_index_manifest(

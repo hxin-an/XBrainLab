@@ -1,0 +1,1362 @@
+"""Label-carrier planning for Data Interpretation sources."""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import io
+import math
+import re
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from itertools import islice, zip_longest
+from numbers import Real
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import numpy as np
+from scipy.io import loadmat
+
+from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.load_data.event_loader import (
+    timestamp_row_duration,
+    timestamp_row_timing,
+    timestamp_rows_from_sample_index,
+)
+from XBrainLab.backend.load_data.label_loader import (
+    INTERVAL_END_FIELDS,
+    mat_label_values,
+    resolve_label_column,
+    timestamp_duration_value,
+)
+
+from . import parsed_cache
+from .bids_resources import (
+    BidsEventsJsonReader,
+    bids_events_json_candidates,
+    bids_events_json_resource_paths,
+    is_bids_events_name,
+)
+from .choices import (
+    CARRIER_CHOICE_FIELDS,
+    VALUE_DECISION_FIELDS,
+    carrier_targets,
+    target_event_codes,
+)
+from .event_values import (
+    RESOLVED,
+    class_map_from_value_decisions,
+    is_generic_simple_class_label_series,
+    normalized_label_decisions,
+    normalized_raw_value,
+    review_event_values,
+)
+from .formats import label_carrier_format
+from .pairing import LabelPairingResult, resolve_label_file_pairing
+from .path_identity import (
+    path_basename,
+    resolve_scan_paths,
+    resolved_path_identity,
+)
+from .public_projection import (
+    PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT,
+)
+from .resource_reader import (
+    AdmittedRecordingBounds,
+    AdmittedResourceReader,
+)
+
+NEEDS_CONFIRMATION = "needs_confirmation"
+BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN = 2048
+BIDS_LABEL_RECOMMENDATION_TOTAL_ROW_LIMIT = 8192
+BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN = 1024 * 1024
+BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT = 4 * 1024 * 1024
+BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE = 1.0
+
+_GENERIC_BIDS_EVENT_ROLES = {
+    "event",
+    "events",
+    "feedback",
+    "fixation",
+    "instruction",
+    "instructions",
+    "response",
+    "responses",
+    "stimuli",
+    "stimulus",
+}
+_IDENTIFIER_DESCRIPTION_PATTERN = re.compile(
+    r"^(?:(?:stimulus|event|marker|trigger|condition|hardware)\s+)?"
+    r"(?:identifier|id|code)(?:\s+\d+)?$",
+    re.IGNORECASE,
+)
+
+
+def review_label_carriers(
+    label_carriers: list[str],
+    choices_payload: dict[str, dict[str, Any]],
+    *,
+    known_carriers: list[str] | None = None,
+    carrier_sources: dict[str, str] | None = None,
+    sidecar_reader: BidsEventsJsonReader | None = None,
+    resource_reader: AdmittedResourceReader | None = None,
+    recommend_bids_label_field: bool = False,
+    selected_recordings: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], LabelPairingResult | None, dict[str, str]]:
+    """Bind normalized, remapped choices and inspect each carrier under one guard."""
+    if not label_carriers:
+        return [], None, {}
+    choices = _bind_label_carrier_choices(
+        choices_payload,
+        known_carriers if known_carriers is not None else label_carriers,
+    )
+    targets = {
+        carrier: {
+            "path": carrier,
+            "selected_target_file": choices.get(carrier, {}).get("target_file", ""),
+            "selected_target_files": choices.get(carrier, {}).get("target_files", []),
+        }
+        for carrier in label_carriers
+    }
+    pairing = (
+        resolve_label_file_pairing(list(targets.values()), selected_recordings)
+        if selected_recordings
+        else None
+    )
+    timing_errors: dict[str, str] = {}
+    paired_bounds: dict[str, set[AdmittedRecordingBounds]] = {}
+    if pairing is not None and resource_reader is not None:
+        for recording, carrier in pairing.file_mapping.items():
+            bounds = resource_reader.recording_bounds_for(recording)
+            if bounds is not None:
+                paired_bounds.setdefault(carrier, set()).add(bounds)
+    carrier_sources = dict(carrier_sources or {})
+    carrier_recommendation, details = (
+        _bids_label_field_recommendation(
+            [
+                Path(carrier)
+                for carrier in label_carriers
+                if is_bids_events_name(Path(carrier).name)
+                and not str(choices.get(carrier, {}).get("label_field") or "").strip()
+            ],
+            sidecar_reader=sidecar_reader,
+            resource_reader=resource_reader,
+        )
+        if recommend_bids_label_field
+        else ({}, {})
+    )
+    rows: list[dict[str, Any]] = []
+    for carrier in label_carriers:
+        path = Path(carrier)
+        guard = (
+            resource_reader.guard([path], purpose="label carrier preview")
+            if resource_reader is not None
+            else contextlib.nullcontext()
+        )
+        with guard:
+            rows.append(
+                _label_carrier_plan_for_path(
+                    path,
+                    choices,
+                    target_plan=targets[carrier],
+                    bounds=paired_bounds.get(carrier, set())
+                    if pairing is not None
+                    else None,
+                    timing_errors=timing_errors,
+                    source_location=carrier_sources.get(str(carrier), ""),
+                    sidecar_reader=sidecar_reader,
+                    label_field_recommendation=carrier_recommendation,
+                )
+            )
+        # Only the first automatically recommended row carries full evidence.
+        if (
+            details
+            and rows[-1].get("label_field_recommendation") == carrier_recommendation
+        ):
+            rows[-1]["label_field_recommendation_details"] = details
+            details = {}
+    return rows, pairing, timing_errors
+
+
+def normalize_label_carrier_choices(payload: Any) -> dict[str, dict[str, Any]]:
+    """Return cleaned wizard choices keyed by carrier path or file name."""
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    allowed = CARRIER_CHOICE_FIELDS.keys() | {
+        "target_files",
+        "target_event_codes",
+        "value_decisions",
+    }
+    for carrier_key, carrier_choices in payload.items():
+        if not isinstance(carrier_choices, dict):
+            continue
+        cleaned: dict[str, Any] = {}
+        for key, value in carrier_choices.items():
+            key_text = str(key)
+            if key_text not in allowed:
+                continue
+            if key_text in {"target_event_codes", "target_files"}:
+                values = carrier_targets(value)
+                if values:
+                    cleaned[key_text] = values
+                continue
+            if key_text == "value_decisions":
+                decisions = _normalize_value_decision_choices(value)
+                if decisions:
+                    cleaned[key_text] = decisions
+                continue
+            value_text = str(value).strip()
+            if value_text:
+                cleaned[key_text] = value_text
+        if cleaned:
+            result[str(carrier_key)] = cleaned
+    return result
+
+
+def _bind_label_carrier_choices(
+    choices: dict[str, dict[str, Any]],
+    known_carriers: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Bind explicit choices to scanned identities before selected-scope review."""
+    if not choices:
+        return {}
+    known = list(dict.fromkeys(known_carriers))
+    names = [key.strip() for key in choices if key.strip() == path_basename(key)]
+    bare = {
+        match.requested: list(match.candidates)
+        for match in resolve_scan_paths(names, known)
+    }
+    # Full paths can refer to aliases but cannot match by basename.
+    paths_by_identity: dict[str, list[str]] = {}
+    if len(names) != len(choices):
+        for carrier in known:
+            paths_by_identity.setdefault(resolved_path_identity(carrier), []).append(
+                carrier
+            )
+
+    result: dict[str, dict[str, Any]] = {}
+    for raw_key, choice in choices.items():
+        key = raw_key.strip()
+        matches = bare.get(key)
+        if matches is None:
+            matches = paths_by_identity.get(resolved_path_identity(key), [])
+        code = ""
+        message = ""
+        if not matches:
+            code = "unbound_choice"
+            message = "Label carrier choices do not identify a scanned carrier."
+        elif len(matches) > 1:
+            code = "ambiguous_choice"
+            message = "Label carrier choices require an unambiguous full path."
+        elif matches[0] in result and result[matches[0]] != choice:
+            code = "conflicting_choices"
+            message = "Multiple path aliases specify conflicting label carrier choices."
+        if code:
+            raise PreconditionError(
+                message,
+                diagnostics={
+                    "label_carrier_choices": {
+                        "code": code,
+                        "path": raw_key,
+                        "matching_paths": matches,
+                    }
+                },
+            )
+        result[matches[0]] = choice
+    return result
+
+
+def _label_carrier_plan_for_path(
+    path: Path,
+    choices: dict[str, dict[str, Any]],
+    *,
+    target_plan: dict[str, Any],
+    bounds: set[AdmittedRecordingBounds] | None,
+    timing_errors: dict[str, str],
+    source_location: str = "",
+    sidecar_reader: BidsEventsJsonReader | None = None,
+    label_field_recommendation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    source_path = target_plan["path"]
+    carrier_choice = choices.get(source_path, {})
+    carrier_format = label_carrier_format(path)
+    role = carrier_choice.get("role") or "external labels"
+    value_choices = carrier_choice.get("value_decisions")
+    if not isinstance(value_choices, dict):
+        value_choices = {}
+    mat = _read_mat_preview(path) if path.suffix.lower() == ".mat" else {}
+    timing_issues: dict[str | None, str | OverflowError] = {}
+    header: tuple[str, ...] = ()
+    with contextlib.ExitStack() as inputs:
+        records = None
+        if path.suffix.lower() in {".csv", ".tsv"}:
+            # Bind field discovery and statistics to the same open stream.
+            try:
+                header, records = inputs.enter_context(_tabular_rows(path))
+            except (OSError, UnicodeDecodeError, csv.Error):
+                header, records = (), iter(())
+            fields = _tabular_fields(
+                [column.strip() for column in header if column.strip()],
+                bids=is_bids_events_name(path.name),
+            )
+        else:
+            fields = _carrier_fields(path, mat)
+        recommendation = dict(label_field_recommendation or {})
+        explicit_label = str(carrier_choice.get("label_field") or "").strip()
+        if explicit_label:
+            recommendation = _explicit_label_field_recommendation(explicit_label)
+        recommended_label = str(recommendation.get("field") or "").strip()
+        selected_label = carrier_choice.get("label_field") or (
+            recommended_label
+            if recommended_label in fields.labels
+            else next(iter(fields.labels), "")
+        )
+        time_model = carrier_choice.get("time_model") or _default_time_model(
+            path, fields.anchors
+        )
+        granularity = carrier_choice.get("granularity") or _default_granularity(path)
+        selected_duration = carrier_choice.get(
+            "duration_field"
+        ) or _default_duration_field(fields.durations)
+        placement_method = carrier_choice.get(
+            "placement_method"
+        ) or _default_placement_method(
+            fields, time_model, granularity, selected_duration
+        )
+        selected_anchor = carrier_choice.get("anchor") or _default_anchor_for_placement(
+            fields, placement_method
+        )
+        selected_target_event_codes = (
+            target_event_codes(
+                carrier_choice.get("target_event_codes"), selected_anchor
+            )
+            if placement_method == "eeg_event"
+            else []
+        )
+        if selected_target_event_codes and selected_anchor in {"", "trial order"}:
+            selected_anchor = selected_target_event_codes[0]
+        selection = {
+            "selected_label_field": selected_label,
+            "selected_anchor": selected_anchor,
+            "selected_target_event_codes": selected_target_event_codes,
+            "selected_duration_field": selected_duration,
+        }
+        timing = {
+            "time_model": time_model,
+            "sample_index_base": str(
+                carrier_choice.get("sample_index_base") or ""
+            ).strip(),
+            "sample_index_origin": str(
+                carrier_choice.get("sample_index_origin") or ""
+            ).strip(),
+        }
+        if (
+            records is not None
+            and bounds is not None
+            and placement_method in {"time_field", "interval"}
+            and (selected_duration or bounds)
+        ):
+            records = _review_tabular_timing(
+                header,
+                records,
+                selection,
+                timing,
+                bounds,
+                timing_issues,
+                choices=value_choices,
+                automatic=is_generic_simple_class_label_series(
+                    selected_field=selected_label,
+                    carrier_format=carrier_format,
+                    carrier_role=str(role),
+                ),
+            )
+        observations = _carrier_observations(
+            _carrier_rows(
+                path, mat, records, selected_label, selected_anchor, selected_duration
+            )
+        )
+    level_suggestions = (
+        _bids_event_level_labels(
+            path,
+            selected_label,
+            sidecar_reader=sidecar_reader,
+        )
+        if is_bids_events_name(path.name)
+        else {}
+    )
+    value_review = review_event_values(
+        value_counts=observations.labels["value_counts"],
+        selected_field=selected_label,
+        carrier_format=carrier_format,
+        carrier_role=str(role),
+        suggested_names=level_suggestions,
+        choices=value_choices,
+    )
+    run_class_map = class_map_from_value_decisions(value_review.decisions)
+    sidecar_present = (
+        sidecar_reader.has_candidate_for(path)
+        if sidecar_reader is not None
+        else any(candidate.exists() for candidate in bids_events_json_candidates(path))
+    )
+    warnings = _label_carrier_warnings(
+        path,
+        fields,
+        selected_label,
+        sidecar_present=sidecar_present,
+        has_levels=bool(level_suggestions),
+    )
+    warnings.extend(value_review.warnings)
+    plan = {
+        **target_plan,
+        "name": path.name,
+        "format": carrier_format,
+        "source_kind": "auto_discovered"
+        if source_location in {"", "auto"}
+        else "user_added",
+        "source_location": "" if source_location == "auto" else source_location,
+        "label_candidates": fields.labels,
+        "anchor_candidates": fields.anchors,
+        "time_field_candidates": fields.times,
+        "interval_start_candidates": list(fields.times),
+        "event_code_candidates": fields.event_codes,
+        "duration_candidates": fields.durations,
+        **selection,
+        "label_row_count": observations.labels["row_count"],
+        "label_value_counts": observations.labels["value_counts"],
+        "value_decisions": value_review.decisions,
+        "unresolved_values": value_review.unresolved_values,
+        "missing_value_decisions": value_review.missing_values,
+        "selected_anchor_stats": observations.anchor,
+        "selected_duration_stats": observations.duration,
+        "event_code_label_counts": observations.event_codes,
+        "bids_event_columns": fields.bids_columns,
+        "events_json_sidecar_present": sidecar_present,
+        "selected_label_field_levels_available": (bool(level_suggestions)),
+        "warnings": warnings,
+        **timing,
+        "granularity": granularity,
+        "placement_method": placement_method,
+        "role": role,
+        "decision": NEEDS_CONFIRMATION,
+        "reason": _label_carrier_reason(carrier_format, fields),
+    }
+    plan["time_label_preview"] = observations.preview
+    if timing_issues:
+        kept = {
+            key
+            for key, decision in value_review.decisions.items()
+            if decision.get("decision") == RESOLVED
+            and decision.get("keep_event") is True
+        }
+        for value, error in timing_issues.items():
+            if kept and (value is None or value in kept):
+                if isinstance(error, OverflowError):
+                    raise error
+                timing_errors[source_path] = error
+                break
+    if recommendation and is_bids_events_name(path.name):
+        plan["label_field_recommendation"] = recommendation
+    if run_class_map:
+        plan["run_class_map"] = run_class_map
+    return plan
+
+
+def _bids_label_field_recommendation(
+    automatic_paths: list[Path],
+    *,
+    sidecar_reader: BidsEventsJsonReader | None,
+    resource_reader: AdmittedResourceReader | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not automatic_paths:
+        return {}, {}
+    guard = (
+        resource_reader.guard(
+            automatic_paths, purpose="BIDS label-field recommendation preview"
+        )
+        if resource_reader is not None
+        else contextlib.nullcontext()
+    )
+    with guard:
+        reader = sidecar_reader or BidsEventsJsonReader.from_paths(
+            bids_events_json_resource_paths(str(path) for path in automatic_paths),
+        )
+        row_limit = min(
+            BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN,
+            BIDS_LABEL_RECOMMENDATION_TOTAL_ROW_LIMIT // len(automatic_paths),
+        )
+        byte_limit = min(
+            BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN,
+            BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT // len(automatic_paths),
+        )
+        profiles = [
+            _bids_label_field_profile(
+                path,
+                sidecar_reader=reader,
+                row_limit=row_limit,
+                byte_limit=byte_limit,
+            )
+            for path in automatic_paths
+        ]
+    evidence = _aggregate_bids_label_field_evidence(profiles)
+    if evidence["row_truncated_run_count"] or evidence["byte_truncated_run_count"]:
+        return {}, {}
+    trial_column_coverage = evidence["field_column_run_coverage"]["trial_type"]
+    value_column_coverage = evidence["field_column_run_coverage"]["value"]
+    trial_row_coverage = evidence["nonempty_row_coverage"]["trial_type"]
+    value_row_coverage = evidence["nonempty_row_coverage"]["value"]
+    value_is_strong_refinement = bool(
+        evidence["value_refines_trial_type"]
+        and evidence["nonempty_run_coverage"]["value"] == 1.0
+        and value_row_coverage >= BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE
+        and value_row_coverage >= trial_row_coverage
+        and evidence["multi_value_run_coverage"]["value"] == 1.0
+        and evidence["sidecar_level_run_coverage"]["trial_type"] == 1.0
+        and evidence["sidecar_level_run_coverage"]["value"] == 1.0
+        and evidence["sidecar_level_cross_run_consistency"]["value"] == 1.0
+        and evidence["sidecar_observed_value_run_coverage"]["value"] == 1.0
+    )
+    if value_is_strong_refinement:
+        field, reason = "value", "value_has_described_classes"
+    elif (
+        trial_column_coverage > 0
+        and value_column_coverage > 0
+        and trial_row_coverage >= BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE
+        and value_row_coverage < trial_row_coverage
+    ):
+        field, reason = "trial_type", "trial_type_has_more_complete_rows"
+    elif (
+        trial_column_coverage > 0
+        and evidence["nonempty_run_coverage"]["trial_type"] == 1.0
+        and evidence["generic_trial_role_run_coverage"] < 1.0
+    ):
+        field = "trial_type"
+        reason = (
+            "trial_type_over_numeric_value"
+            if evidence["numeric_only"]["value"] and value_column_coverage > 0
+            else "trial_type_has_task_labels"
+        )
+    elif (
+        value_column_coverage > 0
+        and evidence["nonempty_run_coverage"]["value"] == 1.0
+        and (
+            trial_column_coverage == 0
+            or evidence["nonempty_run_coverage"]["trial_type"] < 1.0
+        )
+    ):
+        field, reason = "value", "value_is_only_supported_field"
+    else:
+        return {}, {}
+
+    facts = _label_field_recommendation_facts(evidence)
+    summary = {
+        "field": field,
+        "source": "bids_multi_run_evidence",
+        "reason_code": reason,
+        "facts": facts,
+    }
+    details = {"reason_code": reason, "facts": dict(facts), "evidence": evidence}
+    return summary, details
+
+
+def _explicit_label_field_recommendation(field: str) -> dict[str, Any]:
+    return {
+        "field": str(field).strip(),
+        "source": "explicit_selection",
+        "reason_code": "explicit_selection",
+        "facts": {},
+    }
+
+
+def _label_field_recommendation_facts(
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "selected_run_count": evidence["selected_run_count"],
+        "total_sampled_row_count": evidence["total_sampled_row_count"],
+        "row_sample_limit_per_run": evidence["row_sample_limit_per_run"],
+        "total_row_sample_limit": evidence["total_row_sample_limit"],
+        "nonempty_row_coverage": dict(evidence["nonempty_row_coverage"]),
+        "minimum_refinement_row_coverage": (
+            BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE
+        ),
+    }
+
+
+def _bids_label_field_profile(
+    path: Path,
+    *,
+    sidecar_reader: BidsEventsJsonReader,
+    row_limit: int = BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN,
+    byte_limit: int = BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN,
+) -> dict[str, Any]:
+    row_limit = max(int(row_limit), 0)
+    byte_limit = max(int(byte_limit), 0)
+    counts: dict[str, Counter[str]] = {"trial_type": Counter(), "value": Counter()}
+    sampled_row_count = 0
+    sampled_byte_count = 0
+    byte_truncated = False
+    row_truncated = False
+    try:
+        file_bytes = max(int(path.stat().st_size), 0)
+        table = None
+        if file_bytes <= byte_limit:
+            with contextlib.suppress(parsed_cache.ParsedContentTooLargeError):
+                table = parsed_cache.parsed_delimited_table(path, delimiter="\t")
+        if table is not None:
+            sampled_byte_count = table.file_bytes
+            columns = {str(column).strip() for column in table.fieldnames}
+            sampled_rows = table.dict_rows(limit=row_limit)
+            row_truncated = len(table.rows) > len(sampled_rows)
+        else:
+            text, sampled_byte_count, byte_truncated = _bounded_tsv_text(
+                path,
+                byte_limit=byte_limit,
+            )
+            with io.StringIO(text, newline="") as handle:
+                reader = csv.DictReader(handle, delimiter="\t")
+                columns = {str(column).strip() for column in reader.fieldnames or []}
+                sampled_rows = list(islice(reader, row_limit))
+                row_truncated = next(reader, None) is not None
+        for row in sampled_rows:
+            sampled_row_count += 1
+            for field, frequencies in counts.items():
+                if value := normalized_raw_value(row.get(field)):
+                    frequencies[value] += 1
+    except (OSError, UnicodeDecodeError, csv.Error):
+        columns = set()
+    return {
+        "columns": columns,
+        "sampled_row_count": sampled_row_count,
+        "row_sample_limit": row_limit,
+        "sampled_byte_count": sampled_byte_count,
+        "byte_sample_limit": byte_limit,
+        "byte_truncated": byte_truncated,
+        "row_truncated": row_truncated,
+        "counts": counts,
+        "levels": {
+            field: _bids_event_level_labels(
+                path,
+                field,
+                sidecar_reader=sidecar_reader,
+            )
+            for field in ("trial_type", "value")
+        },
+    }
+
+
+def _bids_field_coverage(
+    profiles: list[dict[str, Any]], field: str, sampled_rows: int
+) -> dict[str, float | bool]:
+    """Include empty runs in coverage, but only compare populated sets."""
+    runs = len(profiles)
+    populated = [p["counts"][field] for p in profiles if p["counts"][field]]
+    levels = [p["levels"][field] for p in profiles if p["levels"][field]]
+    return {
+        "nonempty_run_coverage": _ratio(len(populated), runs),
+        "nonempty_row_coverage": _ratio(
+            sum(c.total() for c in populated), sampled_rows
+        ),
+        "field_column_run_coverage": _ratio(
+            sum(field in p["columns"] for p in profiles), runs
+        ),
+        "categorical_run_coverage": _ratio(
+            sum(_is_repeated_categorical(c) for c in populated), runs
+        ),
+        "multi_value_run_coverage": _ratio(sum(len(c) >= 2 for c in populated), runs),
+        "cross_run_consistency": _cross_run_set_consistency(populated),
+        "sidecar_level_run_coverage": _ratio(len(levels), runs),
+        "sidecar_level_cross_run_consistency": _cross_run_set_consistency(levels),
+        "sidecar_observed_value_run_coverage": _ratio(
+            sum(_sidecar_levels_cover_observed(p, field) for p in profiles), runs
+        ),
+        "numeric_only": bool(populated)
+        and all(_numeric_value(value) is not None for c in populated for value in c),
+    }
+
+
+def _aggregate_bids_label_field_evidence(
+    profiles: list[dict[str, Any]],
+) -> dict[str, Any]:
+    runs = len(profiles)
+    row_counts = [p["sampled_row_count"] for p in profiles]
+    sampled_rows = sum(row_counts)
+    sample = row_counts[:PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT]
+
+    generic = refined = 0
+    for profile in profiles:
+        levels = profile["levels"]
+        if _is_generic_event_role_taxonomy(levels["trial_type"]):
+            generic += 1
+            refined += _has_meaningful_value_refinement(
+                levels["trial_type"], levels["value"]
+            )
+    generic_coverage = _ratio(generic, runs)
+    refinement_coverage = _ratio(refined, runs)
+
+    # Public evidence is keyed by metric, with both candidate fields under it.
+    coverage: dict[str, dict[str, float | bool]] = {}
+    for field in ("trial_type", "value"):
+        for metric, value in _bids_field_coverage(
+            profiles, field, sampled_rows
+        ).items():
+            coverage.setdefault(metric, {})[field] = value
+
+    return {
+        "selected_run_count": runs,
+        "row_sample_limit_per_run": max(
+            (p["row_sample_limit"] for p in profiles), default=0
+        ),
+        "total_row_sample_limit": BIDS_LABEL_RECOMMENDATION_TOTAL_ROW_LIMIT,
+        "byte_sample_limit_per_run": max(
+            (p["byte_sample_limit"] for p in profiles), default=0
+        ),
+        "total_byte_sample_limit": BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT,
+        "total_sampled_byte_count": sum(p["sampled_byte_count"] for p in profiles),
+        "byte_truncated_run_count": sum(p["byte_truncated"] for p in profiles),
+        "row_truncated_run_count": sum(p["row_truncated"] for p in profiles),
+        "sampled_row_counts": sample,
+        "sampled_row_counts_sample_limit": PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT,
+        "sampled_row_counts_total": runs,
+        "sampled_row_counts_truncated": runs - len(sample),
+        "total_sampled_row_count": sampled_rows,
+        **coverage,
+        "generic_trial_role_run_coverage": generic_coverage,
+        "meaningful_value_refinement_run_coverage": refinement_coverage,
+        "value_refines_trial_type": generic_coverage == refinement_coverage == 1.0,
+    }
+
+
+def _is_generic_event_role_taxonomy(levels: dict[str, str]) -> bool:
+    if not levels:
+        return False
+    normalized = {
+        re.sub(r"[\s_-]+", " ", str(value).strip().casefold()) for value in levels
+    }
+    return normalized <= _GENERIC_BIDS_EVENT_ROLES
+
+
+def _has_meaningful_value_refinement(
+    trial_levels: dict[str, str],
+    value_levels: dict[str, str],
+) -> bool:
+    """Compare described values with an already verified generic role taxonomy."""
+    if len(value_levels) <= len(trial_levels):
+        return False
+    meaningful_count = sum(
+        _is_meaningful_class_level(code, description)
+        for code, description in value_levels.items()
+    )
+    return meaningful_count >= 2 and meaningful_count / len(value_levels) >= 0.75
+
+
+def _is_meaningful_class_level(code: str, description: str) -> bool:
+    code_text = str(code).strip()
+    description_text = str(description).strip()
+    if not code_text or not description_text:
+        return False
+    normalized_code = re.sub(r"[\s_-]+", " ", code_text.casefold())
+    normalized_description = re.sub(r"[\s_-]+", " ", description_text.casefold())
+    if normalized_description == normalized_code:
+        return False
+    if normalized_description in _GENERIC_BIDS_EVENT_ROLES:
+        return False
+    if _IDENTIFIER_DESCRIPTION_PATTERN.fullmatch(normalized_description):
+        return False
+    return any(character.isalpha() for character in description_text)
+
+
+def _sidecar_levels_cover_observed(
+    profile: dict[str, Any],
+    field: str,
+) -> bool:
+    observed = {str(value).strip() for value in profile["counts"][field]}
+    levels = {str(value).strip() for value in profile["levels"][field]}
+    return bool(observed and levels and observed <= levels)
+
+
+def _bounded_tsv_text(path: Path, *, byte_limit: int) -> tuple[str, int, bool]:
+    """Read complete TSV lines within a fixed byte budget."""
+    if byte_limit <= 0:
+        return "", 0, True
+    with path.open("rb") as handle:
+        payload = handle.read(byte_limit + 1)
+    truncated = len(payload) > byte_limit
+    payload = payload[:byte_limit]
+    if truncated:
+        line_end = max(payload.rfind(b"\n"), payload.rfind(b"\r"))
+        payload = payload[: line_end + 1] if line_end >= 0 else b""
+    return payload.decode("utf-8-sig"), len(payload), truncated
+
+
+def _cross_run_set_consistency(groups: list[Mapping[str, object]]) -> float:
+    """Compare observed keys without retaining another set for each recording."""
+    if not groups:
+        return 0.0
+    if len(groups) == 1:
+        return 1.0
+    common = set(groups[0])
+    union: set[str] = set()
+    for group in groups:
+        common.intersection_update(group)
+        union.update(group)
+    return _ratio(len(common), len(union))
+
+
+def _is_repeated_categorical(counts: Counter[str]) -> bool:
+    nonempty_count = counts.total()
+    cardinality = len(counts)
+    if nonempty_count < 2 or cardinality < 2:
+        return False
+    reasonable_cardinality = cardinality <= min(
+        32,
+        max(4, int(math.sqrt(nonempty_count)) * 4),
+    )
+    repeated_count = sum(count for count in counts.values() if count > 1)
+    return reasonable_cardinality and repeated_count / nonempty_count >= 0.5
+
+
+def _ratio(numerator: int, denominator: int) -> float:
+    return round(numerator / denominator, 4) if denominator else 0.0
+
+
+class _CarrierFields(NamedTuple):
+    labels: list[str]
+    anchors: list[str]
+    times: list[str]
+    event_codes: list[str]
+    durations: list[str]
+    bids_columns: list[str]
+
+
+def _carrier_fields(path: Path, mat: dict[str, Any]) -> _CarrierFields:
+    """Derive all candidate roles from one ordered header or variable list."""
+    suffix = path.suffix.lower()
+    if suffix == ".mat":
+        variables = _mat_variables(mat)
+
+        def matching(*tokens: str) -> list[str]:
+            return [
+                name
+                for name in variables
+                if any(token in name.lower() for token in tokens)
+            ]
+
+        return _CarrierFields(
+            labels=variables,
+            anchors=matching("onset", "cue", "trial", "sample", "event", "time"),
+            times=matching("onset", "cue", "trial", "sample", "time", "latency"),
+            event_codes=matching("event", "code", "marker", "trigger", "stim"),
+            durations=matching("duration", "dur", "end", "offset", "stop"),
+            bids_columns=[],
+        )
+    if suffix == ".txt":
+        return _CarrierFields(["line label sequence"], ["trial order"], [], [], [], [])
+    return _CarrierFields([], [], [], [], [], [])
+
+
+def _tabular_fields(columns: list[str], *, bids: bool) -> _CarrierFields:
+    anchors = {
+        "onset",
+        "sample",
+        "time",
+        "timestamp",
+        "latency",
+        "trial",
+        "trial_index",
+        "index",
+    }
+    preferred_labels = {
+        "trial_type",
+        "value",
+        "label",
+        "labels",
+        "class",
+        "classlabel",
+        "classlabels",
+        "class_label",
+        "class_labels",
+        "target",
+        "condition",
+        "event",
+        "marker",
+        "code",
+        "stimulus",
+        "hed",
+    }
+    event_codes = {
+        "event_code",
+        "event",
+        "code",
+        "value",
+        "marker",
+        "marker_code",
+        "trigger",
+        "trigger_code",
+        "stimulus",
+        "stimulus_code",
+    }
+    durations = {"duration", "dur"} | INTERVAL_END_FIELDS
+
+    def matching(names: set[str]) -> list[str]:
+        return [column for column in columns if column.lower() in names]
+
+    # sample_index is selectable as a time field but does not imply an anchor.
+    excluded = preferred_labels | anchors | {"duration"}
+    remaining = [column for column in columns if column.lower() not in excluded]
+    return _CarrierFields(
+        labels=matching(preferred_labels) + remaining,
+        anchors=matching(anchors),
+        times=matching(anchors | {"sample_index"}),
+        event_codes=matching(event_codes),
+        durations=matching(durations),
+        bids_columns=columns if bids else [],
+    )
+
+
+def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for raw_value, raw_decision in payload.items():
+        value = str(raw_value).strip()
+        if not value or not isinstance(raw_decision, dict):
+            continue
+        decision: dict[str, Any] = {}
+        for raw_key, raw_item in raw_decision.items():
+            key = str(raw_key)
+            if key not in VALUE_DECISION_FIELDS:
+                continue
+            if key in {"keep_event", "use_as_class"}:
+                if isinstance(raw_item, bool):
+                    decision[key] = raw_item
+                continue
+            if key == "count":
+                if isinstance(raw_item, int) and not isinstance(raw_item, bool):
+                    decision[key] = max(raw_item, 0)
+                continue
+            item = str(raw_item).strip()
+            if item:
+                decision[key] = item
+        if decision:
+            result[value] = decision
+    return result
+
+
+def _tabular_rows(path: Path):
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
+    return parsed_cache.open_delimited_rows(path, delimiter=delimiter)
+
+
+class _CarrierObservations(NamedTuple):
+    labels: dict[str, Any]
+    anchor: dict[str, Any]
+    duration: dict[str, Any]
+    event_codes: dict[str, dict[str, int]]
+    preview: list[dict[str, str]]
+
+
+def _carrier_rows(
+    path: Path,
+    mat: dict[str, Any],
+    records: Iterable[dict[str, str]] | None,
+    label: str,
+    anchor: str,
+    duration: str,
+) -> Iterable[tuple[Any, Any, Any]]:
+    """Keep all three source columns aligned, including missing values."""
+    if anchor == "trial order":
+        anchor = ""
+    if duration == "trial order":
+        duration = ""
+    suffix = path.suffix.lower()
+    if records is not None:
+        for row in records:
+            yield row.get(label), row.get(anchor), row.get(duration)
+    elif suffix == ".mat":
+        # A longer numeric column still contributes to its own statistics.
+        yield from zip_longest(
+            _mat_values(mat, label, as_labels=True),
+            _mat_values(mat, anchor),
+            _mat_values(mat, duration),
+        )
+    elif suffix == ".txt" and label:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            for line in handle:
+                yield line, None, None
+
+
+def _carrier_observations(rows: Iterable[tuple[Any, Any, Any]]) -> _CarrierObservations:
+    """Summarize every selected field and its paired evidence in one pass."""
+    labels: Counter[str] = Counter()
+    anchors: Counter[str] = Counter()
+    durations: Counter[str] = Counter()
+    pairs: dict[str, Counter[str]] = {}
+    preview: list[dict[str, str]] = []
+    try:
+        for raw_label, raw_anchor, raw_duration in rows:
+            value = normalized_raw_value(raw_label)
+            code = normalized_raw_value(raw_anchor)
+            length = normalized_raw_value(raw_duration)
+            if value:
+                labels[value] += 1
+            if code:
+                anchors[code] += 1
+            if length:
+                durations[length] += 1
+            if code and value:
+                pairs.setdefault(code, Counter())[value] += 1
+                if len(preview) < 3:
+                    preview.append({"time": code, "label": value})
+    except (OSError, UnicodeDecodeError, csv.Error):
+        # A complete three-row sample can precede a malformed streaming tail.
+        # Partial counts must never become evidence for an event decision.
+        labels.clear()
+        anchors.clear()
+        durations.clear()
+        pairs.clear()
+        if len(preview) < 3:
+            preview.clear()
+    return _CarrierObservations(
+        _label_stats_from_counts(labels),
+        _field_stats(anchors),
+        _field_stats(durations),
+        {code: _ordered_counts(pairs[code]) for code in sorted(pairs)},
+        preview,
+    )
+
+
+def _ordered_counts(counts: Counter[str]) -> dict[str, int]:
+    return {
+        key: counts[key]
+        for key in sorted(counts, key=lambda item: (item.casefold(), item))
+    }
+
+
+def _field_stats(counts: Counter[str]) -> dict[str, Any]:
+    numeric_count = 0
+    low = high = None
+    for text, count in counts.items():
+        number = _numeric_value(text)
+        if number is not None:
+            numeric_count += count
+            low = number if low is None else min(low, number)
+            high = number if high is None else max(high, number)
+    return {
+        **_label_stats_from_counts(counts),
+        "numeric_count": numeric_count,
+        "min": low,
+        "max": high,
+    }
+
+
+def _label_stats_from_counts(counts: Counter[str]) -> dict[str, Any]:
+    return {"row_count": sum(counts.values()), "value_counts": _ordered_counts(counts)}
+
+
+def _review_tabular_timing(
+    fields: tuple[str, ...],
+    rows: Iterable[dict[str, str]],
+    selection: dict[str, Any],
+    timing: dict[str, Any],
+    bounds: set[AdmittedRecordingBounds],
+    issues: dict[str | None, str | OverflowError],
+    *,
+    choices: dict[str, Any],
+    automatic: bool,
+) -> Iterable[dict[str, str]]:
+    """Keep the first issue per label in source order until decisions are known."""
+    overrides = normalized_label_decisions(choices)
+    if not automatic and not overrides:
+        yield from rows
+        return
+    label = selection["selected_label_field"]
+    try:
+        duration_key = resolve_label_column(
+            fields, selection["selected_duration_field"]
+        )
+        anchor_key = resolve_label_column(fields, selection["selected_anchor"])
+        label_key = resolve_label_column(fields, label)
+    except ValueError as exc:
+        # A missing field only blocks a table with retained events.
+        issues[None] = str(exc)
+        yield from rows
+        return
+    if not anchor_key or not label_key:
+        yield from rows
+        return
+    remaining = iter(rows)
+    for index, row in enumerate(remaining, start=1):
+        yield row
+        key = normalized_raw_value(row.get(label_key))
+        override = overrides.get(key)
+        keep = automatic if override is None else override.get("keep_event") is True
+        if key and keep and key not in issues:
+            try:
+                value = timestamp_duration_value(
+                    row, onset_field=anchor_key, duration_field=duration_key
+                )
+                _review_external_timestamp(
+                    row[anchor_key], value, index=index, plan=timing, targets=bounds
+                )
+            except (ValueError, OverflowError) as exc:
+                # Do not retain a traceback or raise before the review has
+                # discarded incomplete decisions and malformed stream tails.
+                message = str(exc)
+                issues[key] = (
+                    OverflowError(message)
+                    if isinstance(exc, OverflowError)
+                    else message
+                )
+                if label_key == label and override is None:
+                    # An implicit class observed in the exact selected column
+                    # is always kept. Finish the statistics without more timing.
+                    break
+    yield from remaining
+
+
+def _review_external_timestamp(
+    onset: Any,
+    duration: Any,
+    *,
+    index: int,
+    plan: dict[str, Any],
+    targets: set[AdmittedRecordingBounds],
+) -> None:
+    timing = {"onset": onset, "duration": timestamp_row_duration(duration, row=index)}
+    for target in targets:
+        seconds = timing
+        if plan["time_model"] == "sample_index":
+            origin = plan.get("sample_index_origin", "")
+            if origin == "absolute" and target.first_sample is None:
+                continue
+            (seconds,) = timestamp_rows_from_sample_index(
+                [timing],
+                sfreq=target.sampling_frequency_hz,
+                first_samp=target.first_sample or 0,
+                sample_index_base=plan.get("sample_index_base", ""),
+                sample_index_origin=origin,
+            )
+        timestamp_row_timing(
+            seconds,
+            row=index,
+            sfreq=target.sampling_frequency_hz,
+            n_times=target.sample_count,
+        )
+
+
+def _numeric_value(value: Any) -> float | None:
+    if isinstance(value, Real):
+        numeric = float(value)
+    else:
+        try:
+            numeric = float(str(value).strip())
+        except ValueError:
+            return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _bids_event_level_labels(
+    path: Path,
+    label_field: str,
+    *,
+    sidecar_reader: BidsEventsJsonReader | None = None,
+) -> dict[str, str]:
+    if not label_field:
+        return {}
+    reader = sidecar_reader or BidsEventsJsonReader.from_paths(
+        bids_events_json_resource_paths([str(path)]),
+    )
+    for sidecar in reader.candidate_paths_for(path):
+        if payload := reader.read_object(sidecar, field=label_field):
+            # A more local field replaces the entire inherited field object,
+            # including the absence of Levels; its nested keys are not merged.
+            return _levels_for_field(payload, label_field)
+    return {}
+
+
+def _levels_for_field(payload: dict[str, Any], label_field: str) -> dict[str, str]:
+    field_payload = _case_insensitive_mapping_value(payload, label_field)
+    if not isinstance(field_payload, dict):
+        return {}
+    levels = _case_insensitive_mapping_value(field_payload, "Levels")
+    if not isinstance(levels, dict):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in levels.items():
+        code = normalized_raw_value(key)
+        label = _clean_level_label(value)
+        if code and label:
+            result[code] = label
+    return result
+
+
+def _case_insensitive_mapping_value(
+    payload: dict[str, Any],
+    key: str,
+) -> Any | None:
+    if key in payload:
+        return payload[key]
+    normalized = key.lower()
+    for item_key, value in payload.items():
+        if str(item_key).lower() == normalized:
+            return value
+    return None
+
+
+def _clean_level_label(value: Any) -> str:
+    if isinstance(value, dict):
+        for key in ("LongName", "Description", "description", "name"):
+            text = normalized_raw_value(value.get(key))
+            if text:
+                return text
+        return ""
+    return normalized_raw_value(value)
+
+
+def _read_mat_preview(path: Path) -> dict[str, Any]:
+    """Read one carrier inside its review guard. Never reuse it for apply."""
+    try:
+        # Squeezing can turn a higher-dimensional array into a false event table.
+        payload = loadmat(str(path), struct_as_record=False)
+    except Exception:
+        return {}
+    variables = {}
+    for key, raw in payload.items():
+        if key.startswith("__"):
+            continue
+        value = raw
+        # Keep singleton cell previews without squeezing numeric dimensions.
+        while (
+            isinstance(value, np.ndarray) and value.dtype == object and value.size == 1
+        ):
+            value = value.item()
+        variables[key] = value
+    return variables
+
+
+def _mat_values(
+    mat: dict[str, Any], field: str, *, as_labels: bool = False
+) -> Iterable[Any]:
+    requested = str(field).strip()
+    if not requested:
+        return
+    value = _case_insensitive_mapping_value(mat, requested)
+    if value is None:
+        return
+    array = np.asarray(value)
+    if array.dtype.names is not None or array.dtype == object:
+        return
+    values = mat_label_values(array) if as_labels else array.reshape(-1)
+    for item in values:
+        yield item.item() if hasattr(item, "item") else item
+
+
+def _mat_variables(mat: dict[str, Any]) -> list[str]:
+    variables: list[str] = []
+    for key, value in mat.items():
+        size = getattr(value, "size", 1)
+        if isinstance(size, int | float) and size <= 0:
+            continue
+        variables.append(key)
+    return sorted(variables)
+
+
+def _default_time_model(path: Path, anchor_candidates: list[str]) -> str:
+    if is_bids_events_name(path.name):
+        return "seconds"
+    names = [candidate.lower() for candidate in anchor_candidates]
+    if any("sample" in name for name in names):
+        return "sample_index"
+    if any("time" in name or "onset" in name for name in names):
+        return "relative_time"
+    return "trial_order"
+
+
+def _default_granularity(path: Path) -> str:
+    if is_bids_events_name(path.name):
+        return "event"
+    if path.suffix.lower() in {".csv", ".tsv", ".mat", ".txt"}:
+        return "trial"
+    return "unknown"
+
+
+def _default_duration_field(duration_candidates: list[str]) -> str:
+    for candidate in duration_candidates:
+        if candidate.lower() == "duration":
+            return candidate
+    return duration_candidates[0] if duration_candidates else ""
+
+
+def _default_placement_method(
+    fields: _CarrierFields, time_model: str, granularity: str, duration_field: str
+) -> str:
+    if (granularity == "segment" or duration_field) and fields.times:
+        return "interval"
+    if fields.event_codes and not fields.times:
+        return "event_code"
+    if time_model in {"seconds", "relative_time", "sample_index"}:
+        return "time_field"
+    return "eeg_event"
+
+
+def _default_anchor_for_placement(fields: _CarrierFields, method: str) -> str:
+    if method == "event_code" and fields.event_codes:
+        return fields.event_codes[0]
+    if method in {"interval", "time_field"} and fields.times:
+        return fields.times[0]
+    if method == "eeg_event":
+        return "trial order"
+    return fields.anchors[0] if fields.anchors else ""
+
+
+def _label_carrier_reason(carrier_format: str, fields: _CarrierFields) -> str:
+    if fields.labels and fields.anchors:
+        return (
+            f"{carrier_format} carrier has candidate label fields and anchors; "
+            "review the selected alignment before applying."
+        )
+    if fields.labels:
+        return (
+            f"{carrier_format} carrier has candidate label fields; choose the "
+            "trial anchor or confirm trial-order alignment."
+        )
+    return (
+        f"{carrier_format} carrier was detected, but its label field could not "
+        "be inferred automatically."
+    )
+
+
+def _label_carrier_warnings(
+    path: Path,
+    fields: _CarrierFields,
+    selected_label_field: str,
+    *,
+    sidecar_present: bool,
+    has_levels: bool,
+) -> list[str]:
+    if not is_bids_events_name(path.name):
+        return []
+    warnings: list[str] = []
+    if not sidecar_present:
+        warnings.append(
+            f"{path.name} events.json sidecar is missing; class names and event "
+            "semantics need confirmation."
+        )
+    elif selected_label_field and not has_levels:
+        warnings.append(
+            f"{path.name} events.json does not define Levels for "
+            f"{selected_label_field}; class names need confirmation."
+        )
+    normalized_columns = {column.lower() for column in fields.bids_columns}
+    if "onset" not in normalized_columns and not fields.times:
+        warnings.append(
+            f"{path.name} onset column is missing; event timing cannot be "
+            "confirmed from BIDS-style event time."
+        )
+    if "duration" not in normalized_columns and not fields.durations:
+        warnings.append(
+            f"{path.name} duration column is missing; EEG epoch windows will need "
+            "manual review after import."
+        )
+    return warnings

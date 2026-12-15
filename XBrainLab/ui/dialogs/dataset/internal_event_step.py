@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PyQt6.QtWidgets import (
     QFrame,
@@ -11,128 +11,127 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.backend.event_semantics import (
+    EVENT_COUNT_KEYS,
+    event_code_sort_key,
+    internal_event_code_from_row,
+)
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class InternalEventStepMixin(DataImportWizardStepHostProtocol):
+def _event_count(row: dict[str, Any], keys: tuple[str, ...]) -> int | str | None:
+    """Keep a digit string's spelling for the preview, including leading zeroes."""
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, int) and value >= 0:
+            return value
+        text = str(value or "").strip()
+        if text.isdigit():
+            return text
+    return None
+
+
+class InternalEventStepMixin(WizardStepHost):
     """Render and model helpers for labels stored inside EEG files."""
 
     _NO_SOURCE_EVIDENCE = "No source evidence was provided by the import preview."
 
-    def _build_internal_event_rules_view(self) -> None:
+    def _build_internal_event_rules_view(
+        self, candidate_rows: list[dict[str, str]], not_used_rows: list[dict[str, str]]
+    ) -> None:
         self.event_group.setTitle("")
         group_title = QLabel("Labels inside EEG files")
         group_title.setObjectName("DataImportInternalGroupTitle")
         self.event_layout.insertWidget(0, group_title)
-        self._event_detail_widgets.append(group_title)
-
-        candidate_rows = self._internal_candidate_label_event_rows()
-        not_used_rows = self._internal_not_used_event_rows()
-
-        summary = QLabel(self._internal_event_summary_text())
+        summary = QLabel(self._internal_event_summary_text(bool(candidate_rows)))
         summary.setObjectName("DataImportInternalSummaryLine")
         summary.setWordWrap(True)
         self.event_layout.insertWidget(1, summary)
-        self._event_detail_widgets.append(summary)
 
-        if candidate_rows:
-            self._add_event_section_spacing(7)
-            self._add_event_section_title("Suggested training labels")
-            candidate_help = self._event_section_help(
+        # The summary describes the source. Only selected rows supply class editors.
+        self._original_class_names = {
+            row["code"]: self._original_class_names.get(row["code"], row["class_name"])
+            for row in candidate_rows
+        }
+
+        for rows, training, title, detail in (
+            (
+                candidate_rows,
+                True,
+                "Suggested training labels",
                 "Confirm which EEG events become training labels.",
-            )
-            self._ensure_class_name_items_from_event_rows(candidate_rows)
-            candidate_table = self._internal_training_labels_table(candidate_rows)
-            self.event_layout.addWidget(candidate_table)
-            self._event_detail_widgets.extend([candidate_help, candidate_table])
-            self.event_tree.setVisible(False)
-        else:
-            self.event_tree.setVisible(bool(self._event_role_items))
-
-        not_used_rows = self._internal_not_used_event_rows()
-        if not_used_rows:
-            self._add_event_section_spacing(9)
-            self._add_event_section_title("Other EEG events")
-            other_help = self._event_section_help(
+            ),
+            (
+                not_used_rows,
+                False,
+                "Other EEG events",
                 "These EEG events remain available and can be added as training "
                 "labels.",
+            ),
+        ):
+            if not rows:
+                continue
+            self._add_event_section_spacing(7 if training else 9)
+            self._add_event_section_title(title)
+            help_label = QLabel(detail)
+            help_label.setObjectName("DataImportSourceDetail")
+            help_label.setWordWrap(True)
+            self.event_layout.addWidget(help_label)
+            self.event_layout.addWidget(
+                self._internal_event_table(rows, training=training)
             )
-            not_used_table = self._internal_other_events_table(not_used_rows)
-            self.event_layout.addWidget(not_used_table)
-            self._event_detail_widgets.extend([other_help, not_used_table])
         if candidate_rows or not_used_rows:
             self._add_event_section_spacing(7)
             selection_preview = QLabel(
                 self._internal_event_selection_preview_text(
-                    candidate_rows,
-                    not_used_rows,
+                    candidate_rows, not_used_rows
                 )
             )
             selection_preview.setObjectName("DataImportInternalCheckLine")
             selection_preview.setWordWrap(True)
             self.event_layout.addWidget(selection_preview)
-            self._event_detail_widgets.append(selection_preview)
         self.event_group.setMaximumHeight(16777215)
 
-    def _add_event_section_spacing(self, height: int) -> QWidget:
+    def _add_event_section_spacing(self, height: int) -> None:
         spacer = QWidget()
         spacer.setObjectName("DataImportEventSectionSpacer")
-        spacer.setFixedHeight(max(height, 0))
+        spacer.setFixedHeight(height)
         self.event_layout.addWidget(spacer)
-        self._event_detail_widgets.append(spacer)
-        return spacer
 
-    def _add_event_section_title(self, text: str) -> QLabel:
+    def _add_event_section_title(self, text: str) -> None:
         label = QLabel(text)
         label.setObjectName("DataImportSourceTitle")
-        label.setWordWrap(False)
         self.event_layout.addWidget(label)
-        self._event_detail_widgets.append(label)
-        return label
 
-    def _event_section_help(self, text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("DataImportSourceDetail")
-        label.setWordWrap(True)
-        self.event_layout.addWidget(label)
-        return label
-
-    def _internal_training_labels_table(
-        self,
-        rows: list[dict[str, str]],
+    def _internal_event_table(
+        self, rows: list[dict[str, str]], *, training: bool
     ) -> QWidget:
         table = QFrame()
-        table.setObjectName("DataImportInternalLabelsTable")
+        table.setObjectName(
+            "DataImportInternalLabelsTable"
+            if training
+            else "DataImportInternalOtherEventsTable"
+        )
         table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        table.setMinimumHeight(42 + max(len(rows), 1) * 38)
+        table.setMinimumHeight(42 + len(rows) * (38 if training else 36))
         grid = QGridLayout(table)
         grid.setContentsMargins(10, 12, 10, 13)
         grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(11)
-        headers = [
-            "Event",
-            "Use as",
-            "Occurrences",
-            "Class name",
-            "Action",
-            "Source evidence",
-        ]
+        grid.setVerticalSpacing(11 if training else 10)
+        headers = ["Event", "Use as", "Occurrences"]
+        if training:
+            headers.append("Class name")
+        action_column = len(headers)
+        evidence_column = action_column + 1
+        headers.extend(["Action", "Source evidence"])
         for column, header in enumerate(headers):
             label = QLabel(header)
             label.setObjectName("DataImportPairingHeaderLabel")
-            label.setWordWrap(column in {1, 5})
+            label.setWordWrap(column in {1, evidence_column})
             label.setMinimumWidth(0)
             if label.wordWrap():
                 label.setSizePolicy(
@@ -140,100 +139,42 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
                     QSizePolicy.Policy.Preferred,
                 )
             grid.addWidget(label, 0, column)
-            if column == 5:
+            if column == evidence_column:
                 self._register_match_advanced_widget(label)
 
-        item_by_code = {code: item for item, code, _original in self._class_map_items}
         for row_index, row in enumerate(rows, start=1):
             code = str(row.get("code") or "").strip()
             self._grid_text(grid, row_index, 0, code, primary=True)
-            self._grid_text(grid, row_index, 1, "Training class")
-            self._grid_text(grid, row_index, 2, str(row.get("coverage") or ""))
-            item = item_by_code.get(code)
-            if item is not None:
-                selector = self._clone_class_map_selector(item, table)
+            self._grid_text(
+                grid, row_index, 1, "Training class" if training else "EEG event only"
+            )
+            self._grid_text(grid, row_index, 2, row["coverage"])
+            if training:
+                selector = self._class_name_editor(code, table)
                 selector.setMinimumHeight(28)
                 grid.addWidget(selector, row_index, 3)
-            else:
-                self._grid_text(grid, row_index, 3, "")
             button = self._internal_event_action_button(
-                "Exclude from training",
+                "Exclude from training" if training else "Use for training",
                 code,
-                "not a label",
+                "not a label" if training else "class label",
                 table,
             )
-            grid.addWidget(button, row_index, 4)
+            grid.addWidget(button, row_index, action_column)
             evidence = self._grid_text(
                 grid,
                 row_index,
-                5,
-                str(row.get("evidence") or self._NO_SOURCE_EVIDENCE),
+                evidence_column,
+                row["evidence"] or self._NO_SOURCE_EVIDENCE,
                 word_wrap=True,
             )
             self._register_match_advanced_widget(evidence)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 2)
         grid.setColumnStretch(2, 2)
-        grid.setColumnStretch(3, 3)
-        grid.setColumnStretch(4, 0)
-        grid.setColumnStretch(5, 4)
-        return table
-
-    def _internal_other_events_table(self, rows: list[dict[str, str]]) -> QWidget:
-        table = QFrame()
-        table.setObjectName("DataImportInternalOtherEventsTable")
-        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        table.setMinimumHeight(42 + max(len(rows), 1) * 36)
-        grid = QGridLayout(table)
-        grid.setContentsMargins(10, 12, 10, 13)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(10)
-        headers = [
-            "Event",
-            "Use as",
-            "Occurrences",
-            "Action",
-            "Source evidence",
-        ]
-        for column, header in enumerate(headers):
-            label = QLabel(header)
-            label.setObjectName("DataImportPairingHeaderLabel")
-            label.setWordWrap(column in {1, 4})
-            label.setMinimumWidth(0)
-            if label.wordWrap():
-                label.setSizePolicy(
-                    QSizePolicy.Policy.Ignored,
-                    QSizePolicy.Policy.Preferred,
-                )
-            grid.addWidget(label, 0, column)
-            if column == 4:
-                self._register_match_advanced_widget(label)
-
-        for row_index, row in enumerate(rows, start=1):
-            code = str(row.get("code") or "").strip()
-            self._grid_text(grid, row_index, 0, code, primary=True)
-            self._grid_text(grid, row_index, 1, "EEG event only")
-            self._grid_text(grid, row_index, 2, str(row.get("coverage") or ""))
-            button = self._internal_event_action_button(
-                "Use for training",
-                code,
-                "class label",
-                table,
-            )
-            grid.addWidget(button, row_index, 3)
-            evidence = self._grid_text(
-                grid,
-                row_index,
-                4,
-                str(row.get("reason") or self._NO_SOURCE_EVIDENCE),
-                word_wrap=True,
-            )
-            self._register_match_advanced_widget(evidence)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 2)
-        grid.setColumnStretch(2, 2)
-        grid.setColumnStretch(3, 0)
-        grid.setColumnStretch(4, 4)
+        if training:
+            grid.setColumnStretch(3, 3)
+        grid.setColumnStretch(action_column, 0)
+        grid.setColumnStretch(evidence_column, 4)
         return table
 
     def _grid_text(
@@ -291,21 +232,12 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         code = str(code).strip()
         if not code:
             return
-        self._remember_internal_class_name_edits()
         self._internal_event_user_roles[code] = role
         self._refresh_event_detail_view()
         if hasattr(self, "event_group"):
             self.event_group.setVisible(True)
-        if hasattr(self, "rule_status_label"):
-            self.rule_status_label.setText(self._label_rule_status_text())
         self._sync_apply_state()
         self._sync_scroll_policy()
-
-    def _remember_internal_class_name_edits(self) -> None:
-        for tree_item, code, _original in self._class_map_items:
-            value = self._class_map_item_text(tree_item).strip()
-            if value:
-                self._internal_class_name_edits[code] = value
 
     def _internal_event_selection_preview_text(
         self,
@@ -395,28 +327,12 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         return self._is_bids_source() and bool(self._bids_event_carriers())
 
     def _bids_event_carriers(self) -> list[dict[str, Any]]:
-        carriers: list[dict[str, Any]] = []
-        preview_carriers = self.preview.get("label_carrier_preview") or []
-        if isinstance(preview_carriers, list):
-            carriers.extend(
-                dict(item)
-                for item in preview_carriers
-                if isinstance(item, dict)
-                and str(item.get("format") or "") == "BIDS events"
-            )
-        carriers.extend(
-            dict(original)
-            for _item, original in self._label_carrier_items
-            if str(original.get("format") or "") == "BIDS events"
-        )
-        unique: dict[str, dict[str, Any]] = {}
-        for carrier in carriers:
-            key = str(carrier.get("path") or carrier.get("name") or "").strip()
-            if key and self._is_label_carrier_excluded(key):
-                continue
-            if key and key not in unique:
-                unique[key] = carrier
-        return list(unique.values())
+        return [
+            row
+            for row in self._label_sources.visible_carriers()
+            if row.get("format") == "BIDS events"
+            and (row.get("path") or row.get("name"))
+        ]
 
     def _event_rules_table(
         self,
@@ -457,22 +373,13 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         )
         layout.addWidget(self.internal_event_status_label)
 
-    @staticmethod
-    def _list_preview(values: Iterable[str], *, limit: int = 5) -> str:
-        items = [str(value).strip() for value in values if str(value).strip()]
-        if not items:
-            return ""
-        if len(items) <= limit:
-            return ", ".join(items)
-        return ", ".join(items[:limit]) + f" +{len(items) - limit} more"
-
     def _internal_event_status_text(self) -> str:
         if self._is_bids_source() and not self._internal_event_preview_payload():
             return (
                 "Use Refresh label preview to read events from the selected EEG "
                 "files, then confirm which events become training labels."
             )
-        if self._event_role_items or self._class_map_items:
+        if self._event_role_items or self._original_class_names:
             return (
                 "Detected event or class information inside the EEG import preview. "
                 "Use the confirmation rows below to keep the choices and names clear."
@@ -483,9 +390,9 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             "before creating EEG epochs."
         )
 
-    def _internal_event_summary_text(self) -> str:
+    def _internal_event_summary_text(self, has_candidates: bool) -> str:
         payload = self._internal_event_preview_payload()
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         parts = [
             f"{file_count} EEG file(s) selected"
             if file_count
@@ -494,9 +401,9 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         pattern_status = str(payload.get("pattern_status") or "").strip()
         if pattern_status:
             parts.append(pattern_status)
-        elif self._internal_candidate_label_event_rows():
+        elif has_candidates:
             parts.append("Event pattern ready for review")
-        elif self._event_role_items or self._class_map_items:
+        elif self._event_role_items or self._original_class_names:
             parts.append("Internal event information available")
         else:
             parts.append("No internal label events detected yet")
@@ -504,244 +411,161 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             parts.append("Event names need review")
         return " · ".join(parts)
 
-    def _internal_candidate_label_event_rows(self) -> list[dict[str, str]]:
+    def _internal_event_rows(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         payload = self._internal_event_preview_payload()
-        raw_rows = payload.get("candidate_label_events") or payload.get(
-            "candidate_events"
-        )
-        rows: list[dict[str, str]] = []
-        if isinstance(raw_rows, list):
-            for raw in raw_rows:
-                if not isinstance(raw, dict):
-                    continue
-                code = self._internal_event_code_from_row(raw)
-                if not code:
-                    continue
-                if self._internal_event_user_roles.get(code) == "not a label":
-                    continue
-                rows.append(
-                    {
-                        "code": code,
-                        "use_as": str(raw.get("use_as") or "Class label"),
-                        "coverage": self._event_coverage_text(raw),
-                        "class_name": self._internal_event_class_name(raw, payload),
-                        "evidence": self._event_evidence_text(raw),
-                    }
+        training: list[dict[str, str]] = []
+        other: list[dict[str, str]] = []
+        for code, raw, candidate, selected in self._internal_events(payload):
+            if selected != candidate:
+                evidence = "Changed by user"
+            elif candidate:
+                evidence = self._event_evidence_text(raw)
+            else:
+                evidence = str(raw.get("reason") or raw.get("meaning") or "")
+            row = {
+                "code": code,
+                "coverage": self._event_coverage_text(raw),
+                "evidence": evidence,
+            }
+            if selected:
+                row["class_name"] = (
+                    self._internal_event_class_name(raw, payload) if candidate else ""
                 )
-        for row in self._base_not_used_event_rows():
-            code = str(row.get("code") or "").strip()
-            if self._internal_event_user_roles.get(code) != "class label":
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "use_as": "Class label",
-                    "coverage": str(row.get("coverage") or ""),
-                    "class_name": self._internal_class_name_edits.get(code, ""),
-                    "evidence": "Changed by user",
-                }
-            )
-        if rows:
-            return sorted(rows, key=self._event_code_sort_key)
-        class_map = self._class_map_for_current_label_source()
-        if class_map:
-            return [
-                {
-                    "code": str(code),
-                    "use_as": "Class label",
-                    "coverage": self._default_event_coverage_text(),
-                    "class_name": self._internal_class_name_edits.get(
-                        str(code),
-                        str(label),
-                    ),
-                    "evidence": "Existing class map",
-                }
-                for code, label in sorted(
-                    class_map.items(),
-                    key=self._class_map_sort_key,
-                )
-            ]
-        return []
+                training.append(row)
+            else:
+                other.append(row)
+        for rows in (training, other):
+            rows.sort(key=lambda row: event_code_sort_key(row["code"]))
+        return training, other
 
-    def _internal_not_used_event_rows(self) -> list[dict[str, str]]:
-        rows = []
-        for row in self._base_not_used_event_rows():
-            code = str(row.get("code") or "").strip()
-            if self._internal_event_user_roles.get(code) == "class label":
-                continue
-            rows.append(row)
-        for row in self._base_candidate_label_event_rows():
-            code = str(row.get("code") or "").strip()
-            if self._internal_event_user_roles.get(code) != "not a label":
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "use_as": "Not used",
-                    "reason": "Changed by user",
-                    "coverage": str(row.get("coverage") or ""),
-                }
-            )
-        return sorted(rows, key=self._event_code_sort_key)
+    def _internal_events(
+        self, payload: dict[str, Any]
+    ) -> Iterable[tuple[str, dict[str, Any], bool, bool]]:
+        """Share the role decision without formatting table cells during submission."""
+        for candidate in (True, False):
+            for code, raw in self._preview_event_rows(payload, candidates=candidate):
+                role = self._internal_event_user_roles.get(code)
+                yield code, raw, candidate, role == "class label" if role else candidate
 
-    @staticmethod
-    def _event_code_sort_key(item: dict[str, str]) -> tuple[int, int | str]:
-        code = str(item.get("code") or "").strip()
-        return (0, int(code)) if code.isdigit() else (1, code.casefold())
-
-    def _base_candidate_label_event_rows(self) -> list[dict[str, str]]:
-        payload = self._internal_event_preview_payload()
-        raw_rows = payload.get("candidate_label_events") or payload.get(
-            "candidate_events"
+    def _current_internal_event_selection(self) -> dict[str, Any]:
+        """Keep the table's sort order, giving training labels priority on overlap."""
+        training: list[str] = []
+        other: list[str] = []
+        for code, _, _, selected in self._internal_events(
+            self._internal_event_preview_payload()
+        ):
+            (training if selected else other).append(code)
+        selected_codes = dict.fromkeys(
+            code.strip() for code in sorted(training, key=event_code_sort_key)
         )
-        rows: list[dict[str, str]] = []
-        if not isinstance(raw_rows, list):
-            return rows
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
-            code = self._internal_event_code_from_row(raw)
-            if not code:
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "coverage": self._event_coverage_text(raw),
-                }
-            )
-        return rows
+        excluded = dict.fromkeys(
+            code.strip()
+            for code in sorted(other, key=event_code_sort_key)
+            if code.strip() not in selected_codes
+        )
+        return {
+            "label_event_codes": list(selected_codes),
+            "not_label_event_codes": list(excluded),
+            "class_map": {
+                code: name
+                for code, name in self._current_class_names().items()
+                if code in selected_codes and name
+            },
+        }
 
-    def _base_not_used_event_rows(self) -> list[dict[str, str]]:
-        payload = self._internal_event_preview_payload()
-        raw_rows = (
+    def _preview_event_rows(
+        self, payload: dict[str, Any], *, candidates: bool
+    ) -> Iterable[tuple[str, dict[str, Any]]]:
+        """Use the same source codes for both sides of a role change."""
+        other = (
             payload.get("not_used_events")
             or payload.get("non_label_events")
             or payload.get("excluded_events")
-            or []
         )
-        rows: list[dict[str, str]] = []
-        if not isinstance(raw_rows, list):
-            return rows
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
-            code = self._internal_event_code_from_row(raw)
-            if not code:
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "use_as": str(raw.get("use_as") or raw.get("role") or "Ignore"),
-                    "reason": str(raw.get("reason") or raw.get("meaning") or ""),
-                    "coverage": self._event_coverage_text(raw),
-                }
-            )
-        return rows
+        rows = (
+            (payload.get("candidate_label_events") or payload.get("candidate_events"))
+            if candidates
+            else other
+        )
+        if isinstance(rows, list) and rows:
+            for row in rows:
+                if isinstance(row, dict):
+                    code = internal_event_code_from_row(row)
+                    if code:
+                        yield code, row
+        elif candidates and not other:
+            # A map without event evidence supplies defaults *before* user choices.
+            for code, name in self._class_map_for_current_label_source().items():
+                yield code, {"class_name": name, "evidence": "Existing class map"}
 
     def _internal_event_preview_payload(self) -> dict[str, Any]:
         payload = self.preview.get("internal_event_preview") or self.preview.get(
             "inside_eeg_events"
         )
-        return dict(payload) if isinstance(payload, dict) else {}
-
-    @staticmethod
-    def _internal_event_code_from_row(row: dict[str, Any]) -> str:
-        for key in (
-            "event_code",
-            "original_event_code",
-            "original_code",
-            "original_label",
-            "value",
-            "raw_value",
-            "code",
-            "label",
-            "event_label",
-        ):
-            value = str(row.get(key) or "").strip()
-            if value:
-                return value
-        return ""
+        return payload if isinstance(payload, dict) else {}
 
     def _event_coverage_text(self, row: dict[str, Any]) -> str:
         coverage = str(row.get("coverage") or "").strip()
-        event_count = self._event_count_text(row)
-        if coverage and event_count:
-            return f"{event_count} · {coverage}"
-        if coverage:
-            return coverage
-        file_count = len(self._selected_eeg_file_names())
-        present = row.get("present_files")
-        total = row.get("total_files")
-        if isinstance(present, int) and isinstance(total, int) and total > 0:
-            file_coverage = f"{present}/{total} files"
-            return f"{event_count} · {file_coverage}" if event_count else file_coverage
-        missing = row.get("missing_files")
-        if isinstance(missing, list) and file_count:
-            file_coverage = f"{max(file_count - len(missing), 0)}/{file_count} files"
-            return f"{event_count} · {file_coverage}" if event_count else file_coverage
-        default_coverage = self._default_event_coverage_text()
-        if event_count and default_coverage:
-            return f"{event_count} · {default_coverage}"
-        return event_count or default_coverage
+        if not coverage:
+            present = row.get("present_files")
+            total = row.get("total_files")
+            if isinstance(present, int) and isinstance(total, int) and total > 0:
+                coverage = f"{present}/{total} files"
+            elif count := len(self._recording_keys):
+                missing = row.get("missing_files")
+                seen = (
+                    max(count - len(missing), 0) if isinstance(missing, list) else count
+                )
+                coverage = f"{seen}/{count} files"
+        return " · ".join(filter(None, (self._event_count_text(row), coverage)))
 
     @staticmethod
     def _event_count_text(row: dict[str, Any]) -> str:
-        for key in (
-            "event_count",
-            "total_events",
-            "occurrence_count",
-            "occurrences",
-            "count",
-            "total_count",
-        ):
-            value = row.get(key)
-            if isinstance(value, int) and value >= 0:
-                return f"{value} events"
-            value_text = str(value or "").strip()
-            if value_text.isdigit():
-                return f"{value_text} events"
+        count = _event_count(row, EVENT_COUNT_KEYS)
+        if count is not None:
+            return f"{count} events"
         file_counts = row.get("file_counts") or row.get("per_file_counts")
-        if isinstance(file_counts, dict):
-            total = sum(
-                value for value in file_counts.values() if isinstance(value, int)
+        if isinstance(file_counts, (dict, list)):
+            counts = (
+                file_counts.values() if isinstance(file_counts, dict) else file_counts
             )
-            return f"{total} events" if total >= 0 else ""
-        if isinstance(file_counts, list):
-            total = sum(value for value in file_counts if isinstance(value, int))
+            total = sum(value for value in counts if isinstance(value, int))
             return f"{total} events" if total >= 0 else ""
         return ""
 
-    def _target_eeg_event_choices(self) -> list[tuple[str, str]]:
-        rows = self._target_eeg_event_rows()
-        choices: list[tuple[str, str]] = []
-        for row in sorted(rows, key=self._target_event_sort_key):
-            code = self._internal_event_code_from_row(row)
-            if not code:
-                continue
-            count = self._event_count_text(row)
-            use_as = str(row.get("use_as") or row.get("reason") or "").strip()
-            detail = " · ".join(part for part in [use_as, count] if part)
-            display = f"{code} · {detail}" if detail else code
-            choices.append((display, code))
-        return choices
+    @staticmethod
+    def _event_count_value(row: dict[str, Any]) -> int | None:
+        # Occurrence and per-file totals are display evidence only, not placement.
+        count = _event_count(
+            row, ("event_count", "total_events", "count", "total_count")
+        )
+        return int(count) if isinstance(count, str) else count
 
-    def _target_eeg_event_rows(self) -> list[dict[str, Any]]:
+    def _index_target_events(self) -> None:
+        """Index the fixed EEG evidence once, independently of editable roles."""
         payload = self._internal_event_preview_payload()
-        rows: list[dict[str, Any]] = []
+        self._target_rows: list[dict[str, Any]] = []
+        self._target_rows_by_code: dict[str, dict[str, Any]] = {}
         for key in ("not_used_events", "candidate_label_events", "candidate_events"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                rows.extend(item for item in value if isinstance(item, dict))
-        return rows
+            rows = payload.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    self._target_rows.append(row)
+                    # The first evidence for a code wins, before display sorting.
+                    if code := internal_event_code_from_row(row):
+                        self._target_rows_by_code.setdefault(code, row)
 
-    def _target_event_row(self, code: str) -> dict[str, Any]:
-        target = str(code or "").strip()
-        if not target:
-            return {}
-        for row in self._target_eeg_event_rows():
-            if self._internal_event_code_from_row(row) == target:
-                return row
-        return {}
+        self._target_choices: list[tuple[str, str]] = []
+        for row in sorted(self._target_rows, key=self._target_event_sort_key):
+            code = internal_event_code_from_row(row)
+            if code:
+                use_as = str(row.get("use_as") or row.get("reason") or "").strip()
+                display = " · ".join(
+                    filter(None, (code, use_as, self._event_count_text(row)))
+                )
+                self._target_choices.append((display, code))
 
     def _target_event_sort_key(self, row: dict[str, Any]) -> tuple[int, str]:
         use_as = str(row.get("use_as") or row.get("reason") or "").lower()
@@ -750,26 +574,24 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             rank = 0
         elif "class label" in use_as:
             rank = 1
-        elif any(
-            token in use_as for token in ("artifact", "boundary", "ignore", "system")
-        ):
+        elif self._event_row_is_excluded(row):
             rank = 3
         else:
             rank = 2
-        return (rank, self._internal_event_code_from_row(row).casefold())
+        return (rank, internal_event_code_from_row(row).casefold())
 
-    def _default_event_coverage_text(self) -> str:
-        file_count = len(self._selected_eeg_file_names())
-        return f"{file_count}/{file_count} files" if file_count else ""
+    @staticmethod
+    def _event_row_is_excluded(row: dict[str, Any]) -> bool:
+        use_as = str(row.get("use_as") or row.get("reason") or "").lower()
+        return any(
+            token in use_as for token in ("artifact", "boundary", "ignore", "system")
+        )
 
+    @staticmethod
     def _internal_event_class_name(
-        self,
         row: dict[str, Any],
         payload: dict[str, Any],
     ) -> str:
-        code = self._internal_event_code_from_row(row)
-        if code in self._internal_class_name_edits:
-            return self._internal_class_name_edits[code]
         if payload.get("names_reliable") is False:
             return ""
         return str(row.get("class_name") or row.get("name") or "").strip()
@@ -778,30 +600,3 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         return str(
             row.get("evidence") or row.get("reason") or self._NO_SOURCE_EVIDENCE
         ).strip()
-
-    def _ensure_class_name_items_from_event_rows(
-        self,
-        rows: list[dict[str, str]],
-    ) -> None:
-        if self._class_map_items:
-            return
-        # Replacing the event tree destroys its embedded role selectors. Clear
-        # the matching Python registries first so later review serialization
-        # cannot retain deleted Qt wrappers.
-        self._event_role_items.clear()
-        self._event_role_widgets.clear()
-        self._class_map_widgets.clear()
-        self.event_tree.clear()
-        staged_class_map = self._staged_class_map()
-        for row in rows:
-            code = str(row.get("code") or "").strip()
-            if not code:
-                continue
-            class_name = str(row.get("class_name") or "").strip()
-            tree_item = QTreeWidgetItem([code, "class name", class_name])
-            self._class_map_items.append((tree_item, code, class_name))
-            self.event_tree.addTopLevelItem(tree_item)
-            self._install_class_map_selector(
-                tree_item,
-                staged_class_map.get(code, class_name),
-            )

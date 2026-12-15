@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,28 @@ class _Occurrence:
     carrier_key: str
     carrier_name: str
     raw_value: str
-    decision: dict[str, Any]
+    role: str
+    use: str
+    class_name: str
+    suggestion: str
+    evidence: str
+    count: int
+    staged: bool
+    discarded: bool
+
+    @property
+    def editor_key(self) -> tuple[str, ...]:
+        return self.role, self.use, self.class_name, self.suggestion
+
+    def matches(self, role: str, use: str, name: str) -> bool:
+        # Legacy discarded events share the Ignore display but editing one
+        # explicitly keeps the event. Do not normalize untouched recordings.
+        return (
+            not self.discarded
+            and self.role == role
+            and self.use == use
+            and (use != "class" or self.class_name == name)
+        )
 
 
 @dataclass
@@ -56,7 +78,6 @@ class _DecisionRow:
     coverage_label: QLabel
     evidence_label: QLabel
     edited: bool = False
-    staged: bool = False
 
     @property
     def raw_value(self) -> str:
@@ -171,17 +192,6 @@ class EventValueDecisionEditor(QWidget):
             key=str.casefold,
         )
 
-    def coverage_text(self, raw_value: str) -> str:
-        matching = [
-            str(
-                row.coverage_label.property("fullCoverageText")
-                or row.coverage_label.text()
-            )
-            for row in self._rows
-            if row.raw_value == str(raw_value)
-        ]
-        return " · ".join(matching)
-
     def set_advanced_visible(self, visible: bool) -> None:
         """Show backend role and source evidence only on explicit request."""
         self._advanced_visible = bool(visible)
@@ -196,16 +206,11 @@ class EventValueDecisionEditor(QWidget):
         role: str,
         use: str,
         class_name: str = "",
-        carrier_key: str | None = None,
     ) -> None:
-        """Set one visible value decision, optionally for a single carrier."""
+        """Set all visible decisions for one raw value."""
         matched = False
         for row in self._rows:
             if row.raw_value != str(raw_value):
-                continue
-            if carrier_key is not None and not any(
-                occurrence.carrier_key == carrier_key for occurrence in row.occurrences
-            ):
                 continue
             row.edited = True
             self._set_combo_data(row.role_selector, role)
@@ -222,70 +227,46 @@ class EventValueDecisionEditor(QWidget):
             raise KeyError(f"Unknown event value decision: {raw_value}")
         self.decisions_changed.emit()
 
+    def has_edits(self) -> bool:
+        """Readiness needs only the first change, without building recipe payloads."""
+        return next(self._edits(), None) is not None
+
+    def _edits(self) -> Iterator[tuple[_Occurrence, str, str, str]]:
+        for row in self._rows:
+            role = str(row.role_selector.currentData() or "")
+            use = str(row.use_selector.currentData() or "")
+            name = row.class_name_editor.text().strip() if use == "class" else ""
+            for item in row.occurrences:
+                if item.staged or (row.edited and not item.matches(role, use, name)):
+                    yield item, role, use, name
+
     def changed_decisions_by_carrier(self) -> dict[str, dict[str, dict[str, Any]]]:
         """Return edited or reopened staged choices, keyed by carrier and value."""
         changed: dict[str, dict[str, dict[str, Any]]] = {}
-        for row in self._rows:
-            if not row.edited and not row.staged:
-                continue
-            current_semantics = self._current_semantics(row)
-            for occurrence in row.occurrences:
-                if not row.staged and current_semantics == self._initial_semantics(
-                    occurrence.decision
-                ):
-                    continue
-                changed.setdefault(occurrence.carrier_key, {})[occurrence.raw_value] = (
-                    self._choice_payload(row, occurrence)
-                )
+        for item, role, use, name in self._edits():
+            payload: dict[str, Any] = {
+                "role": role,
+                "decision_source": "user_choice",
+                "provenance": "ui_event_value_editor",
+            }
+            if use in {"class", "ignore"}:
+                payload.update(keep_event=True, use_as_class=use == "class")
+            if name:
+                payload["class_name"] = name
+            if suggestion := item.suggestion.strip():
+                payload["suggested_name"] = suggestion
+            changed.setdefault(item.carrier_key, {})[item.raw_value] = payload
         return changed
 
-    def evidence_rows(self) -> list[dict[str, Any]]:
-        """Return the semantic choices currently shown by the visible editor."""
-        evidence: list[dict[str, Any]] = []
-        for row in self._rows:
-            semantics = self._current_semantics(row)
-            evidence.append(
-                {
-                    "event_value": row.raw_value,
-                    "event_role": str(semantics["role"] or ""),
-                    "keep_event": semantics["keep_event"],
-                    "use_as_class": semantics["use_as_class"],
-                    "class_name": str(semantics["class_name"] or ""),
-                    "sources": sorted(
-                        {item.carrier_key for item in row.occurrences},
-                        key=str.casefold,
-                    ),
-                }
-            )
-        return evidence
-
     def _build_row(self, occurrences: tuple[_Occurrence, ...]) -> _DecisionRow:
-        representative = occurrences[0].decision
-        role_selector = QComboBox(self)
-        role_selector.setObjectName("EventValueRoleSelector")
-        role_selector.setMinimumWidth(100)
-        role_selector.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Fixed,
+        initial = occurrences[0]
+        role_selector = self._selector(
+            "EventValueRoleSelector", _ROLE_CHOICES, 100, initial.role
         )
-        role_selector.addItems([display for display, _value in _ROLE_CHOICES])
-        for index, (_display, value) in enumerate(_ROLE_CHOICES):
-            role_selector.setItemData(index, value)
-
-        use_selector = QComboBox(self)
-        use_selector.setObjectName("EventValueUseSelector")
-        use_selector.setMinimumWidth(110)
-        use_selector.setSizePolicy(
-            QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Fixed,
+        use_selector = self._selector(
+            "EventValueUseSelector", _USE_CHOICES, 110, initial.use
         )
-        use_selector.addItems([display for display, _value in _USE_CHOICES])
-        for index, (_display, value) in enumerate(_USE_CHOICES):
-            use_selector.setItemData(index, value)
-
-        initial = self._initial_editor_state(representative)
-        self._set_combo_data(role_selector, initial["role"])
-        self._set_combo_data(use_selector, initial["use"])
+        use_selector.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         class_name_editor = QLineEdit(self)
         class_name_editor.setObjectName("EventValueClassNameEditor")
@@ -295,19 +276,16 @@ class EventValueDecisionEditor(QWidget):
             QSizePolicy.Policy.Ignored,
             QSizePolicy.Policy.Fixed,
         )
-        class_name_editor.setText(initial["class_name"])
+        class_name_editor.setText(initial.class_name)
         class_name_editor.setCursorPosition(0)
-        class_name_editor.setToolTip(initial["class_name"])
+        class_name_editor.setToolTip(initial.class_name)
 
-        count = sum(
-            self._safe_count(item.decision.get("count")) for item in occurrences
-        )
+        count = sum(item.count for item in occurrences)
         file_count = len({item.carrier_key for item in occurrences})
         total_files = max(self._carrier_count, 1)
         full_coverage_text = f"{count} occurrences · {file_count}/{total_files} files"
         coverage_label = QLabel(f"{count} · {file_count}/{total_files}")
         coverage_label.setObjectName("DataImportValueDecisionCoverage")
-        coverage_label.setProperty("fullCoverageText", full_coverage_text)
         coverage_label.setToolTip(full_coverage_text)
         coverage_label.setWordWrap(True)
         coverage_label.setSizePolicy(
@@ -315,11 +293,7 @@ class EventValueDecisionEditor(QWidget):
             QSizePolicy.Policy.Preferred,
         )
 
-        evidence = str(
-            representative.get("provenance")
-            or representative.get("decision_source")
-            or "No source evidence"
-        ).strip()
+        evidence = initial.evidence
         evidence_label = QLabel(evidence)
         evidence_label.setObjectName("DataImportValueDecisionEvidence")
         evidence_label.setWordWrap(True)
@@ -336,10 +310,6 @@ class EventValueDecisionEditor(QWidget):
             class_name_editor=class_name_editor,
             coverage_label=coverage_label,
             evidence_label=evidence_label,
-            staged=any(
-                occurrence.decision.get("_staged_user_choice") is True
-                for occurrence in occurrences
-            ),
         )
         self._sync_class_name_editor(row)
         role_selector.currentIndexChanged.connect(
@@ -370,9 +340,6 @@ class EventValueDecisionEditor(QWidget):
 
     def _row_changed(self, row: _DecisionRow) -> None:
         row.edited = True
-        self._emit_change()
-
-    def _emit_change(self, *_args: Any) -> None:
         self.decisions_changed.emit()
 
     @staticmethod
@@ -389,83 +356,47 @@ class EventValueDecisionEditor(QWidget):
             return False
         return use != "class" or bool(row.class_name_editor.text().strip())
 
-    @staticmethod
-    def _current_semantics(row: _DecisionRow) -> dict[str, Any]:
-        role = str(row.role_selector.currentData() or "")
-        use = str(row.use_selector.currentData() or "")
-        semantics: dict[str, Any] = {
-            "role": role,
-            "keep_event": None,
-            "use_as_class": None,
-            "class_name": "",
-        }
-        if use == "class":
-            semantics.update(
-                keep_event=True,
-                use_as_class=True,
-                class_name=row.class_name_editor.text().strip(),
-            )
-        elif use == "ignore":
-            semantics.update(keep_event=True, use_as_class=False)
-        return semantics
-
-    def _choice_payload(
-        self,
-        row: _DecisionRow,
-        occurrence: _Occurrence,
-    ) -> dict[str, Any]:
-        semantics = self._current_semantics(row)
-        payload: dict[str, Any] = {"role": semantics["role"]}
-        if isinstance(semantics["keep_event"], bool):
-            payload["keep_event"] = semantics["keep_event"]
-        if isinstance(semantics["use_as_class"], bool):
-            payload["use_as_class"] = semantics["use_as_class"]
-        if semantics["class_name"]:
-            payload["class_name"] = semantics["class_name"]
-        suggestion = str(occurrence.decision.get("suggested_name") or "").strip()
-        if suggestion:
-            payload["suggested_name"] = suggestion
-        payload["decision_source"] = "user_choice"
-        payload["provenance"] = "ui_event_value_editor"
-        return payload
+    def _selector(
+        self, name: str, choices: tuple[tuple[str, str], ...], width: int, initial: str
+    ) -> QComboBox:
+        selector = QComboBox(self)
+        selector.setObjectName(name)
+        selector.setMinimumWidth(width)
+        selector.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        for display, value in choices:
+            selector.addItem(display, value)
+        self._set_combo_data(selector, initial)
+        return selector
 
     @staticmethod
-    def _initial_semantics(decision: dict[str, Any]) -> dict[str, Any]:
-        state = EventValueDecisionEditor._initial_editor_state(decision)
-        semantics: dict[str, Any] = {
-            "role": state["role"],
-            "keep_event": None,
-            "use_as_class": None,
-            "class_name": "",
-        }
-        keep_event = decision.get("keep_event")
-        use_as_class = decision.get("use_as_class")
-        if isinstance(keep_event, bool) and isinstance(use_as_class, bool):
-            semantics.update(
-                keep_event=keep_event,
-                use_as_class=use_as_class,
-            )
-            if keep_event and use_as_class:
-                semantics["class_name"] = state["class_name"]
-        return semantics
-
-    @staticmethod
-    def _initial_editor_state(decision: dict[str, Any]) -> dict[str, str]:
-        resolved = str(decision.get("decision") or "") == "resolved"
+    def _occurrence(
+        key: str, name: str, value: str, decision: dict[str, Any]
+    ) -> _Occurrence:
         source = str(decision.get("decision_source") or "")
-        explicit_incomplete = source.startswith("user_choice")
-        role = (
-            str(decision.get("role") or "") if resolved or explicit_incomplete else ""
-        )
-        keep_event = decision.get("keep_event")
-        use_as_class = decision.get("use_as_class")
+        show_role = str(
+            decision.get("decision") or ""
+        ) == "resolved" or source.startswith("user_choice")
+        keep = decision.get("keep_event")
+        training = decision.get("use_as_class")
         use = ""
-        if isinstance(keep_event, bool) and isinstance(use_as_class, bool):
-            use = "class" if keep_event and use_as_class else "ignore"
-        class_name = str(
-            decision.get("class_name") or decision.get("suggested_name") or ""
-        ).strip()
-        return {"role": role, "use": use, "class_name": class_name}
+        if isinstance(keep, bool) and isinstance(training, bool):
+            use = "class" if keep and training else "ignore"
+        suggestion = str(decision.get("suggested_name") or "")
+        return _Occurrence(
+            carrier_key=key,
+            carrier_name=name,
+            raw_value=value,
+            role=str(decision.get("role") or "") if show_role else "",
+            use=use,
+            class_name=str(decision.get("class_name") or suggestion).strip(),
+            suggestion=suggestion,
+            evidence=str(
+                decision.get("provenance") or source or "No source evidence"
+            ).strip(),
+            count=EventValueDecisionEditor._safe_count(decision.get("count")),
+            staged=decision.get("_staged_user_choice") is True,
+            discarded=bool(use) and keep is False,
+        )
 
     @staticmethod
     def _occurrences(carrier_plans: list[dict[str, Any]]) -> list[_Occurrence]:
@@ -483,11 +414,8 @@ class EventValueDecisionEditor(QWidget):
                 if not value or not isinstance(raw_decision, dict):
                     continue
                 occurrences.append(
-                    _Occurrence(
-                        carrier_key=carrier_key,
-                        carrier_name=carrier_name,
-                        raw_value=value,
-                        decision=dict(raw_decision),
+                    EventValueDecisionEditor._occurrence(
+                        carrier_key, carrier_name, value, raw_decision
                     )
                 )
         return sorted(
@@ -495,37 +423,17 @@ class EventValueDecisionEditor(QWidget):
             key=lambda item: (item.raw_value.casefold(), item.carrier_name.casefold()),
         )
 
-    @classmethod
+    @staticmethod
     def _group_occurrences(
-        cls,
         occurrences: list[_Occurrence],
     ) -> list[tuple[_Occurrence, ...]]:
-        by_value: dict[str, list[_Occurrence]] = defaultdict(list)
+        # Occurrences arrive in display order. Keep exact values separate
+        # even when their case-insensitive sorting keys coincide.
+        groups: dict[str, dict[tuple[Any, ...], list[_Occurrence]]] = {}
         for occurrence in occurrences:
-            by_value[occurrence.raw_value].append(occurrence)
-        grouped: list[tuple[_Occurrence, ...]] = []
-        for raw_value in sorted(by_value, key=str.casefold):
-            value_occurrences = by_value[raw_value]
-            by_signature: dict[tuple[Any, ...], list[_Occurrence]] = defaultdict(list)
-            for occurrence in value_occurrences:
-                by_signature[cls._decision_signature(occurrence.decision)].append(
-                    occurrence
-                )
-            if len(by_signature) == 1:
-                grouped.append(tuple(value_occurrences))
-            else:
-                grouped.extend(tuple(group) for group in by_signature.values())
-        return grouped
-
-    @staticmethod
-    def _decision_signature(decision: dict[str, Any]) -> tuple[Any, ...]:
-        state = EventValueDecisionEditor._initial_editor_state(decision)
-        return (
-            state["role"],
-            state["use"],
-            state["class_name"],
-            str(decision.get("suggested_name") or ""),
-        )
+            by_signature = groups.setdefault(occurrence.raw_value, {})
+            by_signature.setdefault(occurrence.editor_key, []).append(occurrence)
+        return [tuple(group) for values in groups.values() for group in values.values()]
 
     def _value_cell(
         self,

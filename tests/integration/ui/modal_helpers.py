@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QApplication, QDialog, QWidget
+from contextlib import contextmanager
+
+import pytest
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
+
+from XBrainLab.ui.components.modal_presentation import AlertSeverity, ModalAlertDialog
 
 
 def visible_modal_dialog() -> QWidget | None:
@@ -23,3 +29,82 @@ def visible_modal_dialog() -> QWidget | None:
         if isinstance(widget, QDialog) and widget.isVisible() and widget.isModal()
     ]
     return visible_modals[0] if len(visible_modals) == 1 else None
+
+
+@contextmanager
+def capture_modal_alerts():
+    """Report any unexpected alert and release its blocking event loop."""
+    messages = []
+
+    def dismiss_alert():
+        dialog = visible_modal_dialog()
+        if isinstance(dialog, (ModalAlertDialog, QMessageBox)):
+            text = (
+                dialog.text()
+                if isinstance(dialog, QMessageBox)
+                else dialog.message_label.text()
+            )
+            critical = (
+                dialog.icon() == QMessageBox.Icon.Critical
+                if isinstance(dialog, QMessageBox)
+                else dialog._severity is AlertSeverity.CRITICAL
+            )
+            messages.append((dialog.windowTitle(), text, critical))
+            dialog.reject()
+
+    timer = QTimer()
+    timer.timeout.connect(dismiss_alert)
+    timer.start(20)
+    try:
+        yield messages
+    finally:
+        timer.stop()
+
+
+@contextmanager
+def answer_dialogs(*steps):
+    """Drive real exec loops, including the split preview nested in step one."""
+    pending = list(steps)
+    errors = []
+    timer = QTimer()
+    timer.setSingleShot(True)
+    watchdog = QTimer()
+
+    def advance():
+        dialog = visible_modal_dialog()
+        kind, respond = pending[0]
+        if not isinstance(dialog, QDialog) or not isinstance(dialog, kind):
+            timer.start(10)
+            return
+        pending.pop(0)
+        if pending:
+            timer.start(10)
+        try:
+            result = respond(dialog)
+            assert result == QDialog.DialogCode.Accepted
+        except (Exception, pytest.fail.Exception) as exc:
+            errors.append(exc)
+            dialog.reject()
+
+    def abort():
+        dialog = visible_modal_dialog()
+        errors.append(
+            TimeoutError(
+                f"Walkthrough stalled at {type(dialog).__name__} with {len(pending)} response(s) pending"
+            )
+        )
+        if isinstance(dialog, QDialog):
+            dialog.reject()
+
+    timer.timeout.connect(advance)
+    watchdog.timeout.connect(abort)
+    timer.start(10)
+    watchdog.start(15000)
+    try:
+        yield
+    finally:
+        timer.stop()
+        watchdog.stop()
+    if errors:
+        raise errors[0]
+    assert not pending, [kind.__name__ for kind, _ in pending]

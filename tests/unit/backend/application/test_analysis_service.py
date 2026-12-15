@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import math
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.application.application_test_support import (
+    _valid_training_option,
+)
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import saliency_resource
 from XBrainLab.backend.application.analysis_service import (
     AnalysisCommandService,
@@ -33,7 +37,9 @@ from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
 )
 from XBrainLab.backend.application.resource_preflight import ResourcePreflightView
-from XBrainLab.backend.application.saliency_policy import normalize_saliency_params
+from XBrainLab.backend.application.saliency_state import (
+    VisualizationStateService,
+)
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
     ActiveTrainingSnapshot,
@@ -49,17 +55,19 @@ from XBrainLab.backend.application.state import (
     TrainingStateSnapshot,
     VisualizationStateSnapshot,
 )
-from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
-from XBrainLab.backend.services.visualization_state_service import (
-    VisualizationStateService,
+from XBrainLab.backend.application.training_runtime import (
+    TrainingProjectionReadPort,
+    TrainingRuntimeContext,
 )
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.saliency.policy import normalize_saliency_params
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
     current_post_training_saliency_target,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
@@ -68,14 +76,22 @@ from XBrainLab.backend.training_state_contract import (
     TrainingRunIdentity,
 )
 
+from .analysis_data import analysis_dataset
 
+
+@dataclass
 class _EvalRecord:
-    def __init__(self, evaluation_split: str) -> None:
-        self.evaluation_split = evaluation_split
+    evaluation_split: str
+    label: np.ndarray | None = None
+    output: np.ndarray | None = None
+    saliency_method_parameters: dict[str, object] | None = None
 
 
 class _Run:
-    def __init__(self, finished: bool, *, evaluation_split: str = "test") -> None:
+    def __init__(
+        self, finished: bool, *, evaluation_split: str = "test", dataset=None
+    ) -> None:
+        self.dataset = dataset
         self._finished = finished
         self.eval_record = _EvalRecord(evaluation_split) if finished else None
         self.evaluation_records = (
@@ -91,13 +107,18 @@ class _Run:
     def get_available_evaluation_splits(self) -> list[str]:
         return sorted(self.evaluation_records)
 
+    def get_evaluation_record_for_split(self, split):
+        return self.evaluation_records.get(split)
+
     @staticmethod
     def get_name() -> str:
         return "Repeat-0"
 
 
 class _Plan:
-    def __init__(self, name: str, runs: list[_Run]) -> None:
+    def __init__(self, name: str, runs: list[_Run], *, training_round_id=None) -> None:
+        self.training_round_id = training_round_id
+        self.dataset = runs[0].dataset if runs else None
         self._name = name
         self._runs = runs
 
@@ -108,124 +129,26 @@ class _Plan:
         return list(self._runs)
 
 
-class _ShapeOnlyArray:
-    def __init__(self, shape: tuple[int, int, int]) -> None:
-        self.shape = shape
-        self.nbytes = math.prod(shape) * np.dtype(np.float32).itemsize
-
-
-class _EpochData:
-    def __init__(self, shape: tuple[int, int, int] = (8, 2, 16)) -> None:
-        self._data: _ShapeOnlyArray | np.ndarray = _ShapeOnlyArray(shape)
-        self._labels = np.zeros(shape[0], dtype=np.int64)
-
-    def get_data(self) -> _ShapeOnlyArray | np.ndarray:
-        return self._data
-
-    def get_label_list(self) -> np.ndarray:
-        return self._labels
-
-    def get_model_args(self) -> dict[str, int]:
-        return {
-            "n_classes": 1,
-            "channels": self._data.shape[1],
-            "samples": self._data.shape[2],
-            "sfreq": 128,
-        }
-
-
-class _Dataset:
-    def __init__(self, shape: tuple[int, int, int] = (8, 2, 16)) -> None:
-        self._epoch_data = _EpochData(shape)
-        self.train_mask = np.zeros(shape[0], dtype=bool)
-        self.val_mask = np.zeros(shape[0], dtype=bool)
-        self.test_mask = np.ones(shape[0], dtype=bool)
-
-    def get_epoch_data(self) -> _EpochData:
-        return self._epoch_data
-
-
-class _TrainingOption:
-    def __init__(
-        self,
-        *,
-        batch_size: int = 2,
-        use_cpu: bool = True,
-        gpu_idx: int | None = None,
-    ) -> None:
-        self.bs = batch_size
-        self.repeat_num = 1
-        self.use_cpu = use_cpu
-        self.gpu_idx = gpu_idx
-
-
-class _ModelParameter:
-    @staticmethod
-    def numel() -> int:
-        return 1_024
-
-    @staticmethod
-    def element_size() -> int:
-        return 4
-
-
-class _Model:
-    @staticmethod
-    def parameters() -> list[_ModelParameter]:
-        return [_ModelParameter()]
-
-    def cpu(self) -> _Model:
-        return self
-
-
-class _ModelHolder:
-    @staticmethod
-    def get_model(_args: dict[str, Any]) -> _Model:
-        return _Model()
-
-
-class _TrainingRuntime:
-    def __init__(
-        self,
-        plans: list[_Plan],
-        *,
-        datasets: tuple[_Dataset, ...] | None = None,
-        training_option: _TrainingOption | None = None,
-        model_holder: Any | None = None,
-        is_training: bool = False,
-    ) -> None:
-        self._plans = plans
-        self._resource_context = TrainingRuntimeContext(
-            datasets=datasets or (_Dataset(),),
-            training_option=training_option or _TrainingOption(),
-            model_holder=model_holder or _ModelHolder(),
-        )
-        self._is_training = is_training
-
-    def training_plan_holders(self) -> tuple[_Plan, ...]:
-        return tuple(self._plans)
-
-    def resource_context(self) -> Any:
-        return self._resource_context
-
-    def is_training(self) -> bool:
-        return self._is_training
-
-    def current_training_plan_index(self) -> int | None:
-        return None
-
-    def progress_text(self) -> str:
-        return ""
-
-
-class _BrokenTrainingRuntime(_TrainingRuntime):
-    def training_plan_holders(self) -> tuple[_Plan, ...]:
-        raise RuntimeError("evaluation query failed")
-
-
-class _BrokenSaliencyResourceRuntime(_TrainingRuntime):
-    def resource_context(self) -> Any:
-        raise RuntimeError("resource snapshot failed")
+def _runtime(
+    plans=(),
+    *,
+    datasets=None,
+    training_option=None,
+    model_holder=None,
+    is_training=False,
+):
+    runtime = Mock(spec_set=TrainingProjectionReadPort)
+    runtime.training_plan_holders.side_effect = lambda: tuple(plans)
+    runtime.resource_context.return_value = TrainingRuntimeContext(
+        datasets=datasets or (analysis_dataset(),),
+        training_option=training_option or _valid_training_option(batch_size=2),
+        model_holder=model_holder
+        or ModelHolder(lambda **_: torch.nn.Linear(32, 32, bias=False), {}),
+    )
+    runtime.is_training.return_value = is_training
+    runtime.current_training_plan_index.return_value = None
+    runtime.progress_text.return_value = ""
+    return runtime
 
 
 class _VisualizationController:
@@ -233,9 +156,6 @@ class _VisualizationController:
         self.params: dict[str, Any] | None = None
         self.averaged_record_calls = 0
         self.saliency_set_calls = 0
-
-    def get_trainers(self) -> list[str]:
-        return ["trainer-a"]
 
     def get_averaged_record(self, trainer: Any) -> str:
         self.averaged_record_calls += 1
@@ -270,11 +190,6 @@ class _SchedulingVisualizationController(_VisualizationController):
                 status=status,
             )
         )
-
-
-class _BrokenVisualizationController(_VisualizationController):
-    def get_trainers(self) -> list[str]:
-        raise RuntimeError("visualization query failed")
 
 
 class _LossySaliencyController(_VisualizationController):
@@ -387,11 +302,11 @@ def _service(
     *,
     state: ApplicationStateSnapshot | None = None,
     plans: list[_Plan] | None = None,
-    training_runtime: _TrainingRuntime | None = None,
+    training_runtime: TrainingProjectionReadPort | None = None,
 ) -> tuple[AnalysisCommandService, _VisualizationController]:
     visualization = _VisualizationController()
     service = AnalysisCommandService(
-        training_runtime=training_runtime or _TrainingRuntime(plans or []),
+        training_runtime=training_runtime or _runtime(plans or []),
         visualization=visualization,
         get_state=lambda: state or _state(),
     )
@@ -400,7 +315,7 @@ def _service(
 
 def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
     assert isinstance(result, tuple)
-    return cast(tuple[str, dict[str, Any]], result)
+    return result
 
 
 def test_analysis_service_summarizes_finished_evaluation_runs() -> None:
@@ -445,49 +360,44 @@ def test_analysis_service_summarizes_finished_evaluation_runs() -> None:
     }
 
 
-def test_analysis_service_publishes_only_admitted_cross_fold_runs() -> None:
-    epoch_data = SimpleNamespace(label_map={0: "Left", 1: "Right"})
+def _fold_datasets():
+    epoch = SimpleNamespace(label_map={0: "Left", 1: "Right"})
+
     config = SimpleNamespace(is_cross_validation=True)
 
-    class Dataset:
-        def __init__(self, mask: list[bool]) -> None:
-            self.epoch_data = epoch_data
+    class Fold:
+        def __init__(self, index):
+            self.epoch_data = epoch
             self.config = config
             self.cross_validation_cohort_id = "cohort-1"
-            self.test_mask = np.asarray(mask, dtype=bool)
+            self._test_mask = np.arange(2) == index
+            self.mask_reads = 0
+
+        @property
+        def test_mask(self):
+            self.mask_reads += 1
+            return self._test_mask
 
         def get_epoch_data(self):
             return self.epoch_data
 
-    def make_plan(mask: list[bool], labels: list[int], outputs: list[list[float]]):
-        dataset = Dataset(mask)
-        record = SimpleNamespace(
-            label=np.asarray(labels),
-            output=np.asarray(outputs),
-            evaluation_split="test",
-        )
-        run = SimpleNamespace(
-            dataset=dataset,
-            eval_record=record,
-            evaluation_records={"test": record},
-            is_finished=lambda: True,
-            get_name=lambda: "Repeat-0",
-            get_eval_record=lambda: record,
-            get_available_evaluation_splits=lambda: ["test"],
-            get_evaluation_record_for_split=lambda split: record
-            if split == "test"
-            else None,
-        )
-        return SimpleNamespace(
-            dataset=dataset,
-            get_plans=lambda: [run],
-            get_name=lambda: "Fold",
-        )
+    return Fold(0), Fold(1)
 
-    plans = [
-        make_plan([True, False], [0], [[0.8, 0.2]]),
-        make_plan([False, True], [1], [[0.1, 0.9]]),
-    ]
+
+def _fold_plans(datasets, round_id=None):
+    plans = []
+    for index, dataset in enumerate(datasets):
+        run = _Run(finished=True, dataset=dataset)
+        record = run.eval_record
+        assert record is not None
+        record.label = np.asarray([index])
+        record.output = np.asarray([[0.8, 0.2] if index == 0 else [0.1, 0.9]])
+        plans.append(_Plan("Fold", [run], training_round_id=round_id))
+    return plans
+
+
+def test_analysis_service_publishes_only_admitted_cross_fold_runs() -> None:
+    plans = _fold_plans(_fold_datasets())
     service, _visualization = _service(plans=plans)
 
     _message, diagnostics = _expect_payload(
@@ -510,56 +420,33 @@ def test_analysis_service_publishes_only_admitted_cross_fold_runs() -> None:
         }
     ]
 
+    for plan in plans:
+        plan.dataset.mask_reads = 0
+    _message, visualization = _expect_payload(
+        service.handle_visualize(VisualizeCommand(view="summary"))
+    )
+    assert visualization["trainer_count"] == 2
+    assert visualization["saliency_cross_fold_choices"] == []
+    assert visualization["evaluation_cross_fold_choices"] == [
+        {
+            **diagnostics["cross_fold_choices"][0],
+            "saliency_available": False,
+            "saliency_reason": (
+                "Saliency has not been computed for this Fold Set. "
+                "Use Compute Saliency to continue."
+            ),
+        }
+    ]
+    assert [plan.dataset.mask_reads for plan in plans] == [1, 1]
+
 
 def test_analysis_service_keeps_appended_fold_round_summaries_independent() -> None:
-    epoch_data = SimpleNamespace(label_map={0: "Left", 1: "Right"})
-    config = SimpleNamespace(is_cross_validation=True)
-
-    class Dataset:
-        def __init__(self, mask: list[bool]) -> None:
-            self.epoch_data = epoch_data
-            self.config = config
-            self.cross_validation_cohort_id = "cohort-1"
-            self.test_mask = np.asarray(mask, dtype=bool)
-
-        def get_epoch_data(self):
-            return self.epoch_data
-
-    fold_datasets = (Dataset([True, False]), Dataset([False, True]))
-
-    def make_round(round_id: str):
-        plans = []
-        for fold_index, dataset in enumerate(fold_datasets):
-            label = fold_index
-            record = SimpleNamespace(
-                label=np.asarray([label]),
-                output=np.asarray([[0.8, 0.2] if label == 0 else [0.1, 0.9]]),
-                evaluation_split="test",
-            )
-            run = SimpleNamespace(
-                dataset=dataset,
-                eval_record=record,
-                evaluation_records={"test": record},
-                is_finished=lambda: True,
-                get_name=lambda: "Repeat-0",
-                get_eval_record=lambda record=record: record,
-                get_available_evaluation_splits=lambda: ["test"],
-                get_evaluation_record_for_split=lambda split, record=record: record
-                if split == "test"
-                else None,
-            )
-            plans.append(
-                SimpleNamespace(
-                    dataset=dataset,
-                    training_round_id=round_id,
-                    get_plans=lambda run=run: [run],
-                    get_name=lambda: "Fold",
-                )
-            )
-        return plans
-
+    datasets = _fold_datasets()
     service, _visualization = _service(
-        plans=[*make_round("training-round-1"), *make_round("training-round-2")]
+        plans=[
+            *_fold_plans(datasets, "training-round-1"),
+            *_fold_plans(datasets, "training-round-2"),
+        ]
     )
 
     _first_message, first_diagnostics = _expect_payload(
@@ -644,27 +531,16 @@ def test_analysis_service_reports_no_results_without_facade() -> None:
     assert diagnostics["plans"] == []
 
 
-def test_analysis_service_does_not_turn_evaluation_failure_into_empty_success() -> None:
-    service, _visualization = _service(
-        training_runtime=_BrokenTrainingRuntime([]),
-    )
-
+@pytest.mark.parametrize("command", [EvaluateCommand(), VisualizeCommand()])
+def test_catalog_propagates_training_read_failure(command) -> None:
+    runtime = _runtime()
+    runtime.training_plan_holders.side_effect = RuntimeError("evaluation query failed")
+    service, _visualization = _service(training_runtime=runtime)
     with pytest.raises(RuntimeError, match="evaluation query failed"):
-        service.handle_evaluate(EvaluateCommand(target="latest"))
-
-
-def test_analysis_service_does_not_turn_visualization_failure_into_empty_success() -> (
-    None
-):
-    visualization = _BrokenVisualizationController()
-    service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([]),
-        visualization=visualization,
-        get_state=_state,
-    )
-
-    with pytest.raises(RuntimeError, match="visualization query failed"):
-        service.handle_visualize(VisualizeCommand(view="summary"))
+        if isinstance(command, EvaluateCommand):
+            service.handle_evaluate(command)
+        else:
+            service.handle_visualize(command)
 
 
 def test_analysis_service_rejects_stale_model_summary_identity() -> None:
@@ -674,9 +550,7 @@ def test_analysis_service_rejects_stale_model_summary_identity() -> None:
     )
 
     with pytest.raises(PreconditionError, match="no longer available"):
-        service.handle_evaluate(
-            EvaluateCommand(summary_identity=stale_identity),
-        )
+        service.prepare_evaluate(stale_identity)
 
 
 @pytest.mark.parametrize("finished", [False, True], ids=["pending", "unavailable"])
@@ -686,7 +560,7 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
     run = _Run(finished=finished)
     plan = _Plan("Selected", [run])
     plans = [plan]
-    service, _visualization = _service(training_runtime=_TrainingRuntime(plans))
+    service, _visualization = _service(training_runtime=_runtime(plans))
     plan_identity = EvaluationPlanIdentity(plan_index=0)
     command = EvaluateCommand(
         summary_identity=EvaluationSummaryIdentity(
@@ -694,8 +568,8 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
             run=EvaluationRunIdentity(plan=plan_identity, run_index=0),
         )
     )
-    _, preparation = service.prepare_evaluate(command)
-    assert preparation is not None
+    assert command.summary_identity is not None
+    preparation = service.prepare_evaluate(command.summary_identity)
     assert preparation.terminal == EvaluationModelSummary(
         status="unavailable" if finished else "pending"
     )
@@ -717,7 +591,7 @@ def test_analysis_service_reports_training_active_without_facade() -> None:
     plan_b = _Plan("Plan B", [_Run(finished=True)])
     service, _visualization = _service(
         plans=[plan_a, plan_b],
-        training_runtime=_TrainingRuntime([plan_a, plan_b], is_training=True),
+        training_runtime=_runtime([plan_a, plan_b], is_training=True),
     )
 
     _message, diagnostics = _expect_payload(
@@ -736,7 +610,7 @@ def test_evaluation_catalog_does_not_rebuild_application_state_for_diagnostics()
     plan = _Plan("Plan A", [_Run(finished=True)])
     visualization = _VisualizationController()
     service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([plan], is_training=True),
+        training_runtime=_runtime([plan], is_training=True),
         visualization=visualization,
         get_state=lambda: (_ for _ in ()).throw(AssertionError("must not read state")),
     )
@@ -756,6 +630,7 @@ def test_analysis_service_never_returns_ui_evaluation_objects() -> None:
     )
 
     assert "plan_objects" not in diagnostics
+    assert "metrics" not in diagnostics["plans"][0]
     assert "pooled_eval_results" not in diagnostics
     assert "model_summaries" not in diagnostics
     assert diagnostics["plans"][0]["identity"] == {"plan_index": 0}
@@ -763,57 +638,6 @@ def test_analysis_service_never_returns_ui_evaluation_objects() -> None:
         "plan_index": 0,
         "run_index": 0,
     }
-
-
-def test_analysis_service_targets_requested_model_summary_only(monkeypatch) -> None:
-    plan_a = _Plan("Plan A", [_Run(finished=True), _Run(finished=True)])
-    plan_b = _Plan("Plan B", [_Run(finished=True)])
-    runtime = _TrainingRuntime([plan_a, plan_b])
-    service, _visualization = _service(training_runtime=runtime)
-    identity = EvaluationSummaryIdentity(
-        plan=EvaluationPlanIdentity(plan_index=1),
-        run=EvaluationRunIdentity(
-            plan=EvaluationPlanIdentity(plan_index=1),
-            run_index=0,
-        ),
-    )
-    summary_builder = MagicMock(
-        return_value=EvaluationModelSummary(
-            status="ready",
-            text="Plan B summary run",
-        )
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service.build_evaluation_model_summary_result",
-        summary_builder,
-    )
-
-    _message, diagnostics = _expect_payload(
-        service.handle_evaluate(
-            EvaluateCommand(summary_identity=identity),
-        ),
-    )
-
-    assert diagnostics["model_summary"] == {
-        "identity": {"plan_index": 1, "run_index": 0},
-        "status": "ready",
-        "text": "Plan B summary run",
-    }
-    summary_builder.assert_called_once_with(runtime, identity)
-
-
-def test_analysis_service_catalog_is_summary_only() -> None:
-    plan = _Plan("Plan A", [_Run(finished=True), _Run(finished=False)])
-    service, _visualization = _service(plans=[plan])
-
-    _message, diagnostics = _expect_payload(
-        service.handle_evaluate(EvaluateCommand()),
-    )
-
-    assert "plan_objects" not in diagnostics
-    assert "metrics" not in diagnostics["plans"][0]
-    assert "pooled_eval_results" not in diagnostics
-    assert "model_summaries" not in diagnostics
 
 
 def test_analysis_service_visualize_and_saliency_handlers() -> None:
@@ -838,153 +662,100 @@ def test_analysis_service_visualize_and_saliency_handlers() -> None:
     assert visualization.params is not None
 
 
-def test_explicit_saliency_incoming_params_resolve_prior_artifact_conflict(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runs = [_Run(finished=True), _Run(finished=True)]
-    for run, nt_samples in zip(runs, (3, 9), strict=True):
-        run.eval_record = SimpleNamespace(
-            saliency_method_parameters={
+@pytest.mark.parametrize(
+    ("prior_samples", "method", "params"),
+    [
+        (
+            (3, 9),
+            "SmoothGrad",
+            {"nt_samples": 7, "nt_samples_batch_size": 2, "stdevs": 0.25},
+        ),
+        (
+            (None,),
+            "Gradient",
+            {"profile": "recommended", "methods": ["Gradient", "Gradient * Input"]},
+        ),
+    ],
+    ids=["conflicting-prior-samples", "exclude-prior-advanced-method"],
+)
+def test_saliency_preflight_uses_requested_settings_over_artifact_defaults(
+    monkeypatch, prior_samples, method, params
+):
+    runs = []
+    coverage = []
+    for index, samples in enumerate(prior_samples):
+        run = _Run(finished=True)
+        previous: dict[str, object] = (
+            {}
+            if samples is None
+            else {
                 "SmoothGrad": {
-                    "nt_samples": nt_samples,
+                    "nt_samples": samples,
                     "nt_samples_batch_size": None,
                     "stdevs": 0.5,
                 }
             }
         )
-    coverage = [
-        SaliencyRunCoverageSnapshot(
-            plan_index=0,
-            run_index=run_index,
-            methods=[
-                SaliencyMethodCoverageSnapshot(
-                    method="SmoothGrad",
-                    available=True,
-                    complete=True,
-                )
-            ],
-        )
-        for run_index in range(2)
-    ]
-    state = _state(
-        has_trainer=True,
-        finished_runs=2,
-        saliency_available=True,
-        saliency_coverage=coverage,
-    )
-    visualization = _SchedulingVisualizationController()
-    service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([_Plan("Plan A", runs)]),
-        visualization=visualization,
-        get_state=lambda: state,
-    )
-    admitted_params: list[dict[str, Any]] = []
-
-    def safe_preflight(_datasets, _option, _model, params, **_kwargs):
-        admitted_params.append(params)
-        return _saliency_preflight("safe")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service."
-        "check_saliency_resource_preflight",
-        safe_preflight,
-    )
-    target = PostTrainingSaliencyTarget(
-        run=TrainingRunIdentity(trainer_id="trainer-a", run_id=1),
-        finished_runs_after=2,
-    )
-
-    with post_training_saliency_target(target):
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params={
-                    "nt_samples": 7,
-                    "nt_samples_batch_size": 2,
-                    "stdevs": 0.25,
-                },
-            )
-        )
-
-    assert admitted_params[0]["_methods"] == ["SmoothGrad"]
-    assert admitted_params[0]["SmoothGrad"] == {
-        "nt_samples": 7,
-        "nt_samples_batch_size": 2,
-        "stdevs": 0.25,
-    }
-
-
-def test_saliency_preflight_uses_requested_methods_without_prior_advanced_methods(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    run = _Run(finished=True)
-    run.eval_record = SimpleNamespace(saliency_method_parameters={})
-    state = _state(
-        has_trainer=True,
-        finished_runs=1,
-        saliency_available=True,
-        saliency_coverage=[
+        assert run.eval_record is not None
+        run.eval_record.saliency_method_parameters = previous
+        runs.append(run)
+        coverage.append(
             SaliencyRunCoverageSnapshot(
                 plan_index=0,
-                run_index=0,
+                run_index=index,
                 methods=[
                     SaliencyMethodCoverageSnapshot(
-                        method="SmoothGrad",
-                        available=True,
-                        complete=True,
+                        method="SmoothGrad", available=True, complete=True
                     )
                 ],
             )
-        ],
+        )
+    state = _state(
+        has_trainer=True,
+        finished_runs=len(runs),
+        saliency_available=True,
+        saliency_coverage=coverage,
     )
-    visualization = _SchedulingVisualizationController()
     service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([_Plan("Plan A", [run])]),
-        visualization=visualization,
+        training_runtime=_runtime([_Plan("Plan A", runs)]),
+        visualization=_SchedulingVisualizationController(),
         get_state=lambda: state,
     )
-    admitted_params: list[dict[str, Any]] = []
+    admitted = []
 
     def safe_preflight(_datasets, _option, _model, params, **_kwargs):
-        admitted_params.append(params)
+        from copy import deepcopy
+
+        admitted.append(deepcopy(params))
         return _saliency_preflight("safe")
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service."
-        "check_saliency_resource_preflight",
+        "XBrainLab.backend.application.analysis_service.check_saliency_resource_preflight",
         safe_preflight,
     )
     target = PostTrainingSaliencyTarget(
         run=TrainingRunIdentity(trainer_id="trainer-a", run_id=1),
-        finished_runs_after=1,
+        finished_runs_after=len(runs),
     )
-
     with post_training_saliency_target(target):
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                params={
-                    "profile": "recommended",
-                    "methods": ["Gradient", "Gradient * Input"],
-                },
-            )
-        )
-
-    assert admitted_params[0]["_methods"] == ["Gradient", "Gradient * Input"]
-    assert admitted_params[0]["_profile"] == "recommended"
+        service.handle_saliency(SaliencyCommand(method=method, params=dict(params)))
+    [actual] = admitted
+    if method == "SmoothGrad":
+        assert actual["_methods"] == ["SmoothGrad"]
+        assert actual["SmoothGrad"] == params
+    else:
+        assert actual["_methods"] == ["Gradient", "Gradient * Input"]
+        assert actual["_profile"] == "recommended"
 
 
 def test_analysis_service_rejects_oversized_saliency_before_evaluator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = _TrainingRuntime(
-        [],
-        datasets=(_Dataset((64, 128, 4096)),),
-        training_option=_TrainingOption(
-            batch_size=32,
-            use_cpu=False,
-            gpu_idx=0,
-        ),
+    option = _valid_training_option(batch_size=32)
+    option.use_cpu = False
+    option.gpu_idx = 0
+    runtime = _runtime(
+        datasets=(analysis_dataset((64, 128, 4096)),), training_option=option
     )
     visualization = _EvaluatorSentinelController()
     service = AnalysisCommandService(
@@ -992,16 +763,7 @@ def test_analysis_service_rejects_oversized_saliency_before_evaluator(
         visualization=visualization,
         get_state=lambda: _state(has_trainer=True, finished_runs=1),
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.resource_guard.ResourceChecker.get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 2 * 1024**3,
-                "total_bytes": 4 * 1024**3,
-                "used_bytes": 2 * 1024**3,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=2 * 1024**3, total=4 * 1024**3)
     monkeypatch.setattr(
         "XBrainLab.backend.application.resource_guard.ResourceChecker.get_gpu_vram_status",
         staticmethod(
@@ -1032,17 +794,10 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
 ) -> None:
     """Exercise real admission/storage without starting an attribution job."""
 
-    class TinyTorchModelHolder:
-        target_model = torch.nn.Linear
-
-        @staticmethod
-        def get_model(_args: dict[str, Any]) -> torch.nn.Linear:
-            return torch.nn.Linear(32, 2)
-
-    dataset = _Dataset((8, 2, 16))
-    dataset._epoch_data._data = np.zeros((8, 2, 16), dtype=np.float32)
-    holder = TinyTorchModelHolder()
-    option = _TrainingOption(batch_size=2)
+    dataset = analysis_dataset()
+    dataset.epoch_data.data = dataset.epoch_data.data.copy()
+    holder = ModelHolder(lambda **_: torch.nn.Linear(32, 2), {})
+    option = _valid_training_option(batch_size=2)
     command_params = {
         "nt_samples": 2,
         "nt_samples_batch_size": 1,
@@ -1076,7 +831,7 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
         "get_system_ram_status",
         staticmethod(warning_ram_status),
     )
-    runtime = _TrainingRuntime(
+    runtime = _runtime(
         [],
         datasets=(dataset,),
         training_option=option,
@@ -1102,16 +857,13 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
     assert manager.get_saliency_params() is None
     assert notifications == []
 
-    _message, diagnostics = _expect_payload(
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params=command_params,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+    approved = SaliencyCommand(
+        method="SmoothGrad",
+        params=command_params,
+        resource_preflight_confirmed=True,
+        resource_preflight_token=challenge.challenge_id,
     )
+    _message, diagnostics = _expect_payload(service.handle_saliency(approved))
 
     assert probes == [None, None]
     assert diagnostics["resource_preflight"]["risk_level"] == "warning"
@@ -1120,14 +872,7 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
     assert notifications == ["changed"]
 
     with pytest.raises(ResourceConfirmationRequiredError):
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params=command_params,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+        service.handle_saliency(replace(approved))
 
     assert probes == [None, None, None]
     assert manager.get_saliency_params() == expected_params
@@ -1155,127 +900,55 @@ def test_analysis_service_requires_matching_receipt_for_risky_saliency(
     assert challenge.command_name == "saliency"
     assert visualization.params is None
 
-    _message, diagnostics = _expect_payload(
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+    approved = SaliencyCommand(
+        method="Gradient",
+        resource_preflight_confirmed=True,
+        resource_preflight_token=challenge.challenge_id,
     )
+    _message, diagnostics = _expect_payload(service.handle_saliency(approved))
 
     assert visualization.params is not None
     assert diagnostics["resource_preflight"]["risk_level"] == risk_level
     assert diagnostics["resource_preflight"]["confirmation_receipt_reused"] is True
 
     with pytest.raises(ResourceConfirmationRequiredError) as replayed:
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+        service.handle_saliency(replace(approved))
 
     assert _resource_challenge(replayed.value).challenge_id != challenge.challenge_id
     assert visualization.saliency_set_calls == 1
 
 
-def test_analysis_service_rejects_tokenless_saliency_confirmation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, visualization = _service(
-        state=_state(has_trainer=True, finished_runs=1),
-    )
+@pytest.mark.parametrize("case", ["tokenless", "mismatched", "expired"])
+def test_analysis_service_rejects_invalid_saliency_confirmation(monkeypatch, case):
+    now = [100.0]
+    if case == "expired":
+        monkeypatch.setattr(saliency_resource.time, "monotonic", lambda: now[0])
+    service, visualization = _service(state=_state(has_trainer=True, finished_runs=1))
     monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service."
-        "check_saliency_resource_preflight",
+        "XBrainLab.backend.application.analysis_service.check_saliency_resource_preflight",
         lambda *_args, **_kwargs: _saliency_preflight("warning"),
     )
-
     with pytest.raises(ResourceConfirmationRequiredError) as initial:
         service.handle_saliency(SaliencyCommand(method="Gradient"))
-
+    first = _resource_challenge(initial.value)
+    if case == "expired":
+        now[0] += 121.0
+    command = SaliencyCommand(
+        method="SmoothGrad" if case == "mismatched" else "Gradient",
+        params={"nt_samples": 2} if case == "mismatched" else {},
+        resource_preflight_confirmed=True,
+        resource_preflight_token=None if case == "tokenless" else first.challenge_id,
+    )
     with pytest.raises(ResourceConfirmationRequiredError) as raised:
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                resource_preflight_confirmed=True,
-            )
-        )
-
-    challenge = _resource_challenge(raised.value)
-    assert challenge.command_name == "saliency"
-    assert challenge.challenge_id != _resource_challenge(initial.value).challenge_id
+        service.handle_saliency(command)
+    replacement = _resource_challenge(raised.value)
+    assert replacement.command_name == "saliency"
+    assert replacement.challenge_id != first.challenge_id
+    assert (replacement.scope_fingerprint != first.scope_fingerprint) is (
+        case == "mismatched"
+    )
     assert visualization.params is None
     assert visualization.saliency_set_calls == 0
-
-
-def test_analysis_service_rejects_mismatched_saliency_receipt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, visualization = _service(
-        state=_state(has_trainer=True, finished_runs=1),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service."
-        "check_saliency_resource_preflight",
-        lambda *_args, **_kwargs: _saliency_preflight("warning"),
-    )
-
-    with pytest.raises(ResourceConfirmationRequiredError) as raised:
-        service.handle_saliency(SaliencyCommand(method="Gradient"))
-    first = _resource_challenge(raised.value)
-
-    with pytest.raises(ResourceConfirmationRequiredError) as mismatched:
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params={"nt_samples": 2},
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first.challenge_id,
-            )
-        )
-
-    replacement = _resource_challenge(mismatched.value)
-    assert replacement.challenge_id != first.challenge_id
-    assert replacement.scope_fingerprint != first.scope_fingerprint
-    assert visualization.params is None
-
-
-def test_analysis_service_rejects_expired_saliency_receipt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = [100.0]
-    monkeypatch.setattr(saliency_resource.time, "monotonic", lambda: now[0])
-    service, visualization = _service(
-        state=_state(has_trainer=True, finished_runs=1),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service."
-        "check_saliency_resource_preflight",
-        lambda *_args, **_kwargs: _saliency_preflight("warning"),
-    )
-
-    with pytest.raises(ResourceConfirmationRequiredError) as raised:
-        service.handle_saliency(SaliencyCommand(method="Gradient"))
-    first = _resource_challenge(raised.value)
-    now[0] += 121.0
-
-    with pytest.raises(ResourceConfirmationRequiredError) as expired:
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first.challenge_id,
-            )
-        )
-
-    replacement = _resource_challenge(expired.value)
-    assert replacement.challenge_id != first.challenge_id
-    assert replacement.scope_fingerprint == first.scope_fingerprint
-    assert visualization.params is None
 
 
 def test_analysis_service_allows_safe_saliency_without_confirmation(
@@ -1304,7 +977,7 @@ def test_analysis_service_blocks_saliency_without_confirmation_challenge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([]),
+        training_runtime=_runtime([]),
         visualization=_EvaluatorSentinelController(),
         get_state=lambda: _state(has_trainer=True, finished_runs=1),
     )
@@ -1326,8 +999,10 @@ def test_analysis_service_blocks_saliency_without_confirmation_challenge(
 def test_analysis_service_blocks_when_saliency_resource_context_is_unavailable() -> (
     None
 ):
+    runtime = _runtime()
+    runtime.resource_context.side_effect = RuntimeError("resource snapshot failed")
     service = AnalysisCommandService(
-        training_runtime=_BrokenSaliencyResourceRuntime([]),
+        training_runtime=runtime,
         visualization=_EvaluatorSentinelController(),
         get_state=lambda: _state(has_trainer=True, finished_runs=1),
     )
@@ -1344,31 +1019,13 @@ def test_analysis_service_blocks_when_saliency_resource_context_is_unavailable()
     }
 
 
-def test_analysis_service_rejects_unverified_saliency_readback() -> None:
-    visualization = _LossySaliencyController()
+@pytest.mark.parametrize(
+    "controller", [_LossySaliencyController, _TypeCoercingSaliencyController]
+)
+def test_analysis_service_rejects_unverified_saliency_readback(controller) -> None:
+    visualization = controller()
     service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([]),
-        visualization=visualization,
-        get_state=lambda: _state(has_trainer=True, finished_runs=1),
-    )
-
-    with pytest.raises(ValueError, match="could not be verified"):
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params={
-                    "nt_samples": 2,
-                    "nt_samples_batch_size": 1,
-                    "stdevs": 1.0,
-                },
-            ),
-        )
-
-
-def test_analysis_service_rejects_type_coerced_saliency_readback() -> None:
-    visualization = _TypeCoercingSaliencyController()
-    service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([]),
+        training_runtime=_runtime([]),
         visualization=visualization,
         get_state=lambda: _state(has_trainer=True, finished_runs=1),
     )
@@ -1391,17 +1048,9 @@ def test_analysis_service_rejects_automatic_scheduler_noop_with_terminal_status(
 ):
     manager = TrainingManager()
 
-    class _ManagerVisualizationController(_VisualizationController):
-        def set_saliency_params(self, params: dict[str, Any]):
-            self.params = params
-            return manager.set_saliency_params(params)
-
-        def get_saliency_params(self) -> dict[str, Any] | None:
-            return manager.get_saliency_params()
-
-    visualization = _ManagerVisualizationController()
+    visualization = VisualizationStateService(manager)
     service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([]),
+        training_runtime=_runtime([]),
         visualization=visualization,
         get_state=lambda: _state(has_trainer=True, finished_runs=1),
     )
@@ -1503,55 +1152,37 @@ def test_analysis_service_reports_montage_setup_without_plot_views() -> None:
     assert visualize["plot_views_available"] is False
 
 
-def test_analysis_service_requires_channel_positions_for_3d_plot() -> None:
+@pytest.mark.parametrize("preparation", ["not_applicable", "pending"])
+def test_summary_explains_missing_channel_positions(preparation):
     state = _state(
         saliency_available=True,
         saliency_configured=True,
         finished_runs=1,
         montage_available=False,
         channel_positions_available=False,
+        montage_preparation_state=preparation,
     )
-    service, _visualization = _service(state=state)
-
-    _message, visualize = _expect_payload(
-        service.handle_visualize(VisualizeCommand(view="summary")),
+    service, _ = _service(state=state)
+    _, summary = _expect_payload(
+        service.handle_visualize(VisualizeCommand(view="summary"))
     )
-
-    assert "saliency map" in visualize["available_views"]
-    assert "3D plot" not in visualize["available_views"]
-    assert visualize["blocked_views"]["3D plot"] == [
-        "Configure a 3D Electrode Layout in Dataset before opening the 3D plot."
-    ]
-    assert "topographic map" not in visualize["available_views"]
-    assert visualize["blocked_views"]["topographic map"] == [
-        "Configure Electrode Layout in Dataset before opening the topographic map."
-    ]
-
-
-def test_analysis_service_keeps_pending_position_blocks_in_preparing_state() -> None:
-    state = _state(
-        saliency_available=True,
-        saliency_configured=True,
-        finished_runs=1,
-        montage_available=False,
-        channel_positions_available=False,
-        montage_preparation_state="pending",
-    )
-    service, _visualization = _service(state=state)
-
-    _message, visualize = _expect_payload(
-        service.handle_visualize(VisualizeCommand(view="summary")),
-    )
-
-    assert visualize["blocked_views"]["topographic map"] == [
-        "Preparing electrode positions..."
-    ]
-    assert visualize["blocked_views"]["3D plot"] == ["Preparing electrode positions..."]
+    assert "saliency map" in summary["available_views"]
+    for view, layout in [
+        ("3D plot", "a 3D Electrode Layout"),
+        ("topographic map", "Electrode Layout"),
+    ]:
+        assert view not in summary["available_views"]
+        reason = (
+            "Preparing electrode positions..."
+            if preparation == "pending"
+            else f"Configure {layout} in Dataset before opening the {view}."
+        )
+        assert summary["blocked_views"][view] == [reason]
 
 
 def test_analysis_service_returns_only_detached_visualization_summary() -> None:
     state = _state(saliency_available=True, saliency_configured=True, finished_runs=1)
-    service, visualization = _service(state=state)
+    service, visualization = _service(state=state, plans=[_Plan("Plan A", [])])
 
     _message, diagnostics = _expect_payload(
         service.handle_visualize(VisualizeCommand(view="summary")),

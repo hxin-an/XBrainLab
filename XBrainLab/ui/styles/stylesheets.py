@@ -4,16 +4,34 @@ All stylesheet constants reference ``Theme`` color tokens for
 consistent application-wide styling.
 """
 
-from pathlib import Path
-
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
-_CHECKMARK_ICON = (
-    Path(__file__).resolve().parents[2] / "resources" / "icons" / "checkmark.svg"
-).as_posix()
-_CHEVRON_DOWN_ICON = (
-    Path(__file__).resolve().parents[2] / "resources" / "icons" / "chevron-down.svg"
-).as_posix()
+_CHECKMARK_ICON = icon_path("checkmark.svg")
+_CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
+
+
+def _agent_title_button(*, size: int, weight: int) -> str:
+    return f"""
+        QPushButton {{
+            background: transparent;
+            color: {Theme.TEXT_SECONDARY};
+            border: 1px solid transparent;
+            border-radius: 4px;
+            font-size: {size}px;
+            font-weight: {weight};
+        }}
+        QPushButton:hover {{
+            color: {Theme.TEXT_PRIMARY};
+            background-color: {Theme.BACKGROUND_MID};
+            border-color: {Theme.METRICS_TABLE_GRID};
+        }}
+        QPushButton:focus {{
+            color: {Theme.TEXT_PRIMARY};
+            background-color: {Theme.BACKGROUND_MID};
+            border-color: {Theme.BLUE_FOCUS_BORDER};
+        }}
+    """
 
 
 class Stylesheets:
@@ -385,13 +403,6 @@ class Stylesheets:
         }}
     """
 
-    # List Item Height
-    LIST_ITEM_HEIGHT = """
-        QListWidget::item {
-            height: 30px;
-        }
-    """
-
     # History Table
     HISTORY_TABLE = f"""
         QTableWidget {{
@@ -496,25 +507,9 @@ class Stylesheets:
         font-weight: 700;
     """
 
-    AGENT_TITLE_BTN = f"""
-        QPushButton {{
-            background: transparent;
-            color: {Theme.TEXT_SECONDARY};
-            border: 1px solid transparent;
-            border-radius: 4px;
-            font-size: 18px;
-            font-weight: 600;
-        }}
-        QPushButton:hover {{
-            color: {Theme.TEXT_PRIMARY};
-            background-color: {Theme.BACKGROUND_MID};
-            border-color: {Theme.METRICS_TABLE_GRID};
-        }}
-        QPushButton:focus {{
-            color: {Theme.TEXT_PRIMARY};
-            background-color: {Theme.BACKGROUND_MID};
-            border-color: {Theme.BLUE_FOCUS_BORDER};
-        }}
+    AGENT_TITLE_BTN = (
+        _agent_title_button(size=18, weight=600)
+        + f"""
         QPushButton:disabled {{
             color: {Theme.BTN_DISABLED_TEXT};
             background: transparent;
@@ -525,24 +520,6 @@ class Stylesheets:
             width: 0px;
         }}
     """
+    )
 
-    AGENT_NEW_CONV_BTN = f"""
-        QPushButton {{
-            background: transparent;
-            color: {Theme.TEXT_SECONDARY};
-            border: 1px solid transparent;
-            border-radius: 4px;
-            font-size: 19px;
-            font-weight: 500;
-        }}
-        QPushButton:hover {{
-            color: {Theme.TEXT_PRIMARY};
-            background-color: {Theme.BACKGROUND_MID};
-            border-color: {Theme.METRICS_TABLE_GRID};
-        }}
-        QPushButton:focus {{
-            color: {Theme.TEXT_PRIMARY};
-            background-color: {Theme.BACKGROUND_MID};
-            border-color: {Theme.BLUE_FOCUS_BORDER};
-        }}
-    """
+    AGENT_NEW_CONV_BTN = _agent_title_button(size=19, weight=500)

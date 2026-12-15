@@ -1,7 +1,6 @@
 """Background worker utilities for Qt and Python-owned execution threads."""
 
 import logging
-import sys
 import traceback
 from threading import Thread
 from typing import Any
@@ -29,18 +28,21 @@ class WorkerSignals(QObject):
     result = pyqtSignal(object)
 
 
+def worker_error_details(error: tuple) -> tuple[object, object]:
+    """Return the diagnostic and traceback, including for incomplete signals."""
+    return (error[1] if len(error) > 1 else error, error[2] if len(error) > 2 else "")
+
+
 def _run_worker_task(worker: Any) -> None:
     """Execute one worker callback through the shared signal contract."""
     try:
         result = worker.fn(*worker.args, **worker.kwargs)
-    except OwnedOperationCancelledError:
-        logger.debug("Worker task cancelled")
-        exctype, value = sys.exc_info()[:2]
-        _safe_emit(worker, "error", (exctype, value, traceback.format_exc()))
-    except Exception:
-        logger.error("Worker task failed", exc_info=True)
-        exctype, value = sys.exc_info()[:2]
-        _safe_emit(worker, "error", (exctype, value, traceback.format_exc()))
+    except Exception as error:
+        if isinstance(error, OwnedOperationCancelledError):
+            logger.debug("Worker task cancelled")
+        else:
+            logger.error("Worker task failed", exc_info=True)
+        _safe_emit(worker, "error", (type(error), error, traceback.format_exc()))
     else:
         _safe_emit(worker, "result", result)
     finally:
@@ -61,30 +63,10 @@ def _safe_emit(worker: Any, signal_name: str, *args: Any) -> None:
 
 
 class Worker(QRunnable):
-    """Worker for lightweight callbacks dispatched through ``QThreadPool``.
-
-    Wraps a callable with arguments and emits signals for completion,
-    errors, and results.
-
-    Attributes:
-        fn: The callback function to execute.
-        args: Positional arguments for the callback.
-        kwargs: Keyword arguments for the callback.
-        signals: ``WorkerSignals`` instance for communicating results.
-
-    """
+    """Dispatch a lightweight callback through QThreadPool."""
 
     def __init__(self, fn, *args, **kwargs):
-        """Initialize the worker.
-
-        Args:
-            fn: The callable to run in the worker thread.
-            *args: Positional arguments passed to ``fn``.
-            **kwargs: Keyword arguments passed to ``fn``.
-
-        """
         super().__init__()
-
         self.fn = fn
         self.args = args
         self.kwargs = kwargs
@@ -94,7 +76,7 @@ class Worker(QRunnable):
         _run_worker_task(self)
 
 
-class PythonThreadWorker:
+class PythonThreadWorker(Thread):
     """Run native-heavy callbacks in a Python-owned thread.
 
     Qt-created pooled threads enter Python through SIP. Long scientific calls can
@@ -111,28 +93,11 @@ class PythonThreadWorker:
         daemon: bool = False,
         **kwargs,
     ):
+        super().__init__(name=name, daemon=daemon)
         self.fn = fn
         self.args = args
         self.kwargs = kwargs
         self.signals = WorkerSignals()
-        self._thread = Thread(target=self.run, name=name, daemon=daemon)
-
-    @property
-    def name(self) -> str:
-        return self._thread.name
-
-    @property
-    def daemon(self) -> bool:
-        return self._thread.daemon
-
-    def start(self) -> None:
-        self._thread.start()
 
     def run(self) -> None:
         _run_worker_task(self)
-
-    def is_alive(self) -> bool:
-        return self._thread.is_alive()
-
-    def join(self, timeout: float | None = None) -> None:
-        self._thread.join(timeout=timeout)

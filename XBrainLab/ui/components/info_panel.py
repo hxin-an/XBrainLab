@@ -1,7 +1,6 @@
 """Aggregate information panel displaying dataset summary statistics."""
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
 
 from PyQt6.QtCore import QEvent, QRect, Qt
 from PyQt6.QtGui import QShowEvent
@@ -10,6 +9,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHeaderView,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QTableWidget,
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
@@ -87,6 +88,18 @@ class SidebarScrollArea(QScrollArea):
         self.content_layout.setContentsMargins(10, 20, 10, 20)
         self.setWidget(self.content)
         self._fit_content_to_viewport()
+
+    def add_separator(self) -> None:
+        """Separate the summary from the sidebar controls."""
+        layout = self.content_layout
+        layout.addSpacing(10)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
+        line.setFixedHeight(1)
+        layout.addWidget(line)
+        layout.addSpacing(10)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Keep the single sidebar surface at the live viewport width."""
@@ -227,7 +240,7 @@ class AggregateInfoPanel(QGroupBox):
 
         # Apply GroupBox Style
         self.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        self.reset_labels()
+        self.render_summary({})
 
     def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
         """Keep metric labels readable after font or DPI-related changes."""
@@ -418,175 +431,67 @@ class AggregateInfoPanel(QGroupBox):
             )
         return heights
 
-    def update_info(
-        self,
-        loaded_data_list: Sequence[Mapping[str, Any]] | None = None,
-        preprocessed_data_list: Sequence[Mapping[str, Any]] | None = None,
-    ) -> None:
-        """Update displayed metrics from detached application publication rows.
-
-        If ``preprocessed_data_list`` is non-empty it takes precedence over
-        ``loaded_data_list``. Non-Mapping payloads fail closed to the empty
-        skeleton rather than inspecting live EEG domain objects.
-
-        Args:
-            loaded_data_list: Detached loaded-data rows, or ``None``.
-            preprocessed_data_list: Detached preprocessed-data rows, or ``None``.
-
-        """
-        rows = preprocessed_data_list if preprocessed_data_list else loaded_data_list
-
-        if not rows or not all(isinstance(row, Mapping) for row in rows):
-            self.reset_labels()
-            return
-
-        self._update_info_from_rows(rows)
-
-    def _update_info_from_rows(
-        self,
-        rows: Sequence[Mapping[str, Any]],
-    ) -> None:
-        """Render application-owned detached data rows."""
-        subject_set = {
-            text for row in rows if (text := self._available_text(row.get("subject")))
-        }
-        session_set = {
-            text for row in rows if (text := self._available_text(row.get("session")))
-        }
-        classes_set: set[str] = set()
-        total_epochs = 0
-        total_events = 0
-        event_count_available = False
-        for row in rows:
-            epochs = row.get("epochs_length")
-            if isinstance(epochs, int) and not isinstance(epochs, bool):
-                total_epochs += max(0, epochs)
-            event = row.get("event")
-            if not isinstance(event, Mapping):
-                continue
-            labels = event.get("labels")
-            if isinstance(labels, list):
-                classes_set.update(str(label) for label in labels)
-            count = event.get("count")
-            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-                total_events += count
-                event_count_available = True
-
-        first = rows[0]
-        is_raw = first.get("is_raw") is True
-        sample_rate = self._number_or_none(first.get("sampling_frequency"))
-        epoch_samples = self._number_or_none(first.get("epoch_duration_samples"))
-        duration = (
-            self._format_measurement(round(epoch_samples / sample_rate, 2), "s")
-            if not is_raw
-            and sample_rate is not None
-            and sample_rate > 0
-            and epoch_samples is not None
-            else None
-        )
-        tmin_value = self._number_or_none(first.get("tmin"))
-        highpass = self._number_or_none(first.get("highpass"))
-        lowpass = self._number_or_none(first.get("lowpass"))
-        channels = first.get("n_channels")
-        values: dict[str, str | None] = {
-            "Type": "Continuous EEG" if is_raw else "Epochs",
-            "EEG files": str(len(rows)),
-            "Subjects": str(len(subject_set)) if subject_set else None,
-            "Sessions": str(len(session_set)) if session_set else None,
-            "EEG epochs": (
-                str(total_epochs) if not is_raw and total_epochs > 0 else None
-            ),
-            "EEG events": str(total_events) if event_count_available else None,
-            "Channels": str(channels) if self._positive_number(channels) else None,
-            "Sampling rate": (
-                self._format_measurement(sample_rate, "Hz")
-                if self._positive_number(sample_rate)
-                else None
-            ),
-            "EEG epoch start": (
-                self._format_measurement(tmin_value, "s")
-                if not is_raw and tmin_value is not None
-                else None
-            ),
-            "EEG epoch duration": duration,
-            "High-pass filter": (
-                self._format_measurement(highpass, "Hz")
-                if highpass is not None
-                else None
-            ),
-            "Low-pass filter": (
-                self._format_measurement(lowpass, "Hz") if lowpass is not None else None
-            ),
-            "Training classes": str(len(classes_set)) if classes_set else None,
-        }
-        self._render_values(values)
-
-    @staticmethod
-    def _number_or_none(value: Any) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        return float(value)
-
-    def set_val(self, key, value):
-        """Set the display value for a specific metric row.
-
-        Args:
-            key: The metric name (must exist in ``row_map``).
-            value: The string value to display.
-
-        """
-        if key in self.row_map:
-            row = self.row_map[key]
+    def render_summary(self, values: Mapping[str, str | None]) -> None:
+        """Show the same detached values on every sidebar, including an empty table."""
+        for key, row in self.row_map.items():
             item = self.table.item(row, 1)
-            if item:
+            value = values.get(key) or "-"
+            if item is not None:
                 if item.text() != value:
                     item.setText(value)
                 if item.toolTip() != value:
                     item.setToolTip(value)
-
-    def _render_values(self, values: dict[str, str | None]) -> None:
-        available_count = 0
-        for key in _SUMMARY_KEYS:
-            value = values.get(key)
-            available = bool(str(value).strip()) if value is not None else False
-            self.set_val(key, str(value) if available else "-")
-            available_count += int(available)
-        self._has_data = available_count > 0
+        self._has_data = any(values.values())
         self._refresh_table_metrics()
 
-    @staticmethod
-    def _available_text(value: object) -> str:
-        text = str(value or "").strip()
-        return "" if text.casefold() in {"", "-", "none", "unknown", "n/a"} else text
 
-    @staticmethod
-    def _positive_number(value: object) -> bool:
-        try:
-            return float(str(value)) > 0
-        except (TypeError, ValueError):
-            return False
+class PanelSidebar(QWidget):
+    """Shared scrolling summary and status delivery for workflow controls."""
 
-    @staticmethod
-    def _format_number(value: object) -> str:
-        try:
-            number = float(str(value))
-        except (TypeError, ValueError):
-            return ""
-        return str(int(number)) if number.is_integer() else f"{number:g}"
+    def __init__(self, panel, parent=None):
+        super().__init__(parent)
+        self.panel = panel
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedWidth(260)
+        self.setObjectName("RightPanel")
+        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.scroll_area = SidebarScrollArea(self)
+        layout.addWidget(self.scroll_area)
+        self.info_panel = AggregateInfoPanel(self.main_window)
+        self.scroll_area.content_layout.addWidget(self.info_panel)
 
-    @classmethod
-    def _format_measurement(cls, value: object, unit: str) -> str | None:
-        number = cls._format_number(value)
-        return f"{number} {unit}" if number else None
+    @property
+    def main_window(self):
+        return self.panel.main_window
 
-    def reset_labels(self):
-        """Keep the stable table skeleton and reset unavailable values to ``-``."""
-        for i in range(self.table.rowCount()):
-            item = self.table.item(i, 1)
-            if item:
-                if item.text() != "-":
-                    item.setText("-")
-                if item.toolTip() != "-":
-                    item.setToolTip("-")
-        self._has_data = False
-        self._refresh_table_metrics()
+    def _show_status(self, message: str) -> None:
+        show_status_message(self.panel, message)
+
+
+def sidebar_group(
+    title: str, *, primary: bool = False
+) -> tuple[QGroupBox, QVBoxLayout]:
+    group = QGroupBox(title)
+    group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
+    if primary:
+        group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
+    layout = QVBoxLayout(group)
+    layout.setContentsMargins(0, 10, 0, 0)
+    layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+    return group, layout
+
+
+def add_sidebar_button(
+    layout: QVBoxLayout,
+    label: str,
+    action: Callable,
+    style: str = Stylesheets.SIDEBAR_BTN,
+) -> QPushButton:
+    button = QPushButton(label)
+    button.setStyleSheet(style)
+    button.clicked.connect(action)
+    layout.addWidget(button)
+    return button

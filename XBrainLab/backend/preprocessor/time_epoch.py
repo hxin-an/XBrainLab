@@ -10,10 +10,15 @@ from typing import Any
 import mne
 import numpy as np
 
-from ..application.owned_work import owned_work_checkpoint
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
-from ..load_data import Raw
-from .base import PreprocessBase
+from .base import PreprocessBase, checked_recordings
+from .epoch_validation import (
+    epoch_event_selection,
+    epoch_sample_offsets,
+    validate_epoch_events,
+)
 from .normalize import Normalize
 
 
@@ -58,50 +63,19 @@ def summarize_epoch_boundaries(
     selected_total = 0
     excluded_total = 0
     affected_recordings = 0
-    requested_names = (
-        set(selected_event_names)
-        if isinstance(selected_event_names, (list, dict))
-        else None
-    )
-
-    total = len(data_list)
-    for index, data in enumerate(data_list):
-        owned_work_checkpoint(
-            "Checking EEG epoch boundaries",
-            completed=index,
-            total=total,
-        )
+    for data in checked_recordings(data_list, "Checking EEG epoch boundaries"):
         events, event_id = data.get_event_list()
         event_array = np.asarray(events)
         if event_array.ndim == 2 and event_array.shape[1] >= 3:
-            selected_codes = {
-                int(code)
-                for name, code in event_id.items()
-                if requested_names is None or str(name) in requested_names
-            }
-            if selected_codes:
-                selected = event_array[
-                    np.isin(
-                        event_array[:, -1].astype(int, copy=False),
-                        list(selected_codes),
-                    )
-                ]
-                selected_total += len(selected)
-                if len(selected):
-                    raw = data.get_mne()
-                    excluded = TimeEpoch._boundary_drop_count(
-                        raw,
-                        selected,
-                        tmin=tmin,
-                        tmax=tmax,
-                    )
-                    excluded_total += excluded
-                    affected_recordings += int(excluded > 0)
-        owned_work_checkpoint(
-            "Checking EEG epoch boundaries",
-            completed=index + 1,
-            total=total,
-        )
+            mask, _ = epoch_event_selection(event_array, event_id, selected_event_names)
+            selected = event_array[mask]
+            selected_total += len(selected)
+            if len(selected):
+                excluded = TimeEpoch._boundary_drop_count(
+                    data.get_mne(), selected, tmin=tmin, tmax=tmax
+                )
+                excluded_total += excluded
+                affected_recordings += int(excluded > 0)
 
     return EpochBoundarySummary(
         selected_event_count=selected_total,
@@ -119,14 +93,10 @@ class TimeEpoch(PreprocessBase):
     (non-epoched) data that contains event markers.
     """
 
-    def check_data(self):
-        """Validates that data is raw and contains event markers.
-
-        Raises:
-            ValueError: If data is already epoched or has no event markers.
-
-        """
-        super().check_data()
+    def __init__(
+        self, preprocessed_data_list: list[Raw], *, _reuse_detached: bool = False
+    ):
+        super().__init__(preprocessed_data_list, _reuse_detached=_reuse_detached)
         sampling_frequencies = [
             float(data.get_sfreq()) for data in self.preprocessed_data_list
         ]
@@ -145,25 +115,7 @@ class TimeEpoch(PreprocessBase):
                 f"({frequencies}). Resample them to one shared rate before "
                 "creating epochs."
             )
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Validating EEG epoch recordings",
-                completed=index,
-                total=total,
-            )
-            if not preprocessed_data.is_raw():
-                raise ValueError("Only raw data can be epoched, got epochs")
-            _, event_id = preprocessed_data.get_event_list()
-            if not event_id:
-                raise ValueError(
-                    f"No event markers found for {preprocessed_data.get_filename()}",
-                )
-            owned_work_checkpoint(
-                "Validating EEG epoch recordings",
-                completed=index + 1,
-                total=total,
-            )
+        validate_epoch_events(self.preprocessed_data_list, windowed=False)
 
     def get_preprocess_desc(
         self,
@@ -207,13 +159,12 @@ class TimeEpoch(PreprocessBase):
         aliases_by_source = self._validated_aliases_by_source(
             event_label_aliases_by_source
         )
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Creating EEG epochs",
-                completed=index,
-                total=total,
-            )
+        recordings = checked_recordings(
+            self.preprocessed_data_list, "Creating EEG epochs"
+        )
+        for preprocessed_data, aliases in zip(
+            recordings, aliases_by_source, strict=True
+        ):
             self._data_preprocess(
                 preprocessed_data,
                 baseline,
@@ -221,7 +172,7 @@ class TimeEpoch(PreprocessBase):
                 tmin,
                 tmax,
                 allow_boundary_drop,
-                event_label_aliases=aliases_by_source[index],
+                event_label_aliases=aliases,
             )
             preprocessed_data.add_preprocess(
                 self.get_preprocess_desc(
@@ -232,25 +183,7 @@ class TimeEpoch(PreprocessBase):
                     allow_boundary_drop,
                 )
             )
-            owned_work_checkpoint(
-                "Creating EEG epochs",
-                completed=index + 1,
-                total=total,
-            )
-        result = self.preprocessed_data_list
-        for index, preprocessed_data in enumerate(result):
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index,
-                total=total,
-            )
-            Normalize.apply_pending_epoch_normalization(preprocessed_data)
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index + 1,
-                total=total,
-            )
-        return result
+        return Normalize.apply_pending_to_epochs(self.preprocessed_data_list)
 
     def _data_preprocess(
         self,
@@ -280,21 +213,9 @@ class TimeEpoch(PreprocessBase):
         """
         raw_events, raw_event_id = preprocessed_data.get_event_list()
 
-        selected_event_id = {}
-        if selected_event_names is None:
-            # If None, select all available events
-            selected_event_id = raw_event_id.copy()
-        else:
-            for event_name in selected_event_names:
-                if event_name in raw_event_id:
-                    selected_event_id[event_name] = raw_event_id[event_name]
-
-        selection_mask = np.zeros(raw_events.shape[0], dtype=bool)
-        for event_id in selected_event_id.values():
-            selection_mask = np.logical_or(
-                selection_mask,
-                raw_events[:, -1] == event_id,
-            )
+        selection_mask, selected_event_id = epoch_event_selection(
+            raw_events, raw_event_id, selected_event_names
+        )
         selected_events = raw_events[selection_mask]
 
         if len(selected_events) == 0:
@@ -385,24 +306,23 @@ class TimeEpoch(PreprocessBase):
             aliases[event_name] = label_name
         return aliases
 
-    @classmethod
+    @staticmethod
     def _apply_event_label_aliases(
-        cls,
         selected_events: np.ndarray,
-        selected_event_id: Mapping[str, int],
-        event_label_aliases: Mapping[str, str] | None,
+        selected_event_id: dict[str, int],
+        aliases: Mapping[str, str] | None,
     ) -> tuple[np.ndarray, dict[str, int]]:
-        aliases = cls._normalized_event_label_aliases(event_label_aliases)
         if not aliases:
-            return selected_events, dict(selected_event_id)
+            return selected_events, selected_event_id
 
-        semantic_events = selected_events.copy()
+        # Boolean indexing detached these rows from the source event table.
         semantic_event_id: dict[str, int] = {}
         for raw_name, raw_code in selected_event_id.items():
             display_name = aliases.get(str(raw_name), str(raw_name))
             semantic_code = semantic_event_id.setdefault(display_name, int(raw_code))
-            semantic_events[semantic_events[:, -1] == raw_code, -1] = semantic_code
-        return semantic_events, semantic_event_id
+            if raw_code != semantic_code:
+                selected_events[selected_events[:, -1] == raw_code, -1] = semantic_code
+        return selected_events, semantic_event_id
 
     @staticmethod
     def _boundary_drop_count(
@@ -414,8 +334,7 @@ class TimeEpoch(PreprocessBase):
     ) -> int:
         """Count selected events whose fixed window exceeds recording bounds."""
         sfreq = float(mne_raw.info["sfreq"])
-        start_offset = round(float(tmin) * sfreq)
-        stop_offset = round(float(tmax) * sfreq)
+        start_offset, stop_offset = epoch_sample_offsets(tmin, tmax, sfreq)
         first_sample = int(mne_raw.first_samp)
         last_sample = int(mne_raw.last_samp)
         event_samples = selected_events[:, 0].astype(int, copy=False)

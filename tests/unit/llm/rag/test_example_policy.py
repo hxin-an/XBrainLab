@@ -5,22 +5,15 @@ from collections import Counter
 
 import pytest
 
+from tests.unit.llm.examples import tool_proposal as _proposal
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.example_policy import (
     example_decision_name,
-    example_search_text,
-    is_primary_workflow_example,
     prompt_example_from_metadata,
     prompt_proposal_from_metadata,
 )
-
-_GOLD_SET_PATH = RAGConfig.get_gold_set_path()
-
-
-def _proposal(action, parameters=None):
-    return {"tool_name": action, "parameters": parameters or {}}
 
 
 def _metadata(proposal, text="User Input"):
@@ -34,7 +27,6 @@ def test_single_turn_examples_require_complete_current_input_only():
         "input": metadata["source_text"],
         "expected_proposal": proposal,
     }
-    assert example_search_text(metadata) == metadata["source_text"]
     assert prompt_proposal_from_metadata({**metadata, "source_text": "30 Hz"}) is None
     assert (
         prompt_proposal_from_metadata(
@@ -115,7 +107,6 @@ def test_retired_actions_cannot_be_published(action):
 def test_malformed_partial_and_retired_wire_are_rejected(proposal):
     metadata = _metadata(proposal, "4 Hz")
     assert prompt_proposal_from_metadata(metadata) is None
-    assert not is_primary_workflow_example(metadata)
     assert example_decision_name(metadata) is None
 
 
@@ -137,7 +128,7 @@ def test_response_is_not_an_executable_tool_or_partial_parameter_store():
     )
     assert prompt_proposal_from_metadata(_metadata(proposal)) == proposal
     assert example_decision_name(_metadata(proposal)) == "respond_to_user"
-    assert "respond_to_user" not in AGENT_ACTION_CONTRACTS.model_tool_names()
+    assert "respond_to_user" not in AGENT_ACTION_CONTRACTS.tool_names()
     malformed = _proposal("respond_to_user", {"message": "Upper?", "low_freq": 4})
     assert prompt_proposal_from_metadata(_metadata(malformed)) is None
 
@@ -157,57 +148,52 @@ def test_malformed_lists_are_not_silently_repaired(garbage, serialized):
     )
 
 
-def test_corpus_covers_all_actions_with_complete_schemas_and_current_sources():
-    items = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
+@pytest.fixture(scope="module")
+def gold_set():
+    rows = json.loads(RAGConfig.verified_gold_set())
+    indexed = {row["id"]: row for row in rows}
+    assert len(indexed) == len(rows)
+    return indexed
+
+
+def _answer(row):
+    proposal = prompt_proposal_from_metadata(
+        _metadata(row["expected_proposal"], row["input"])
+    )
+    assert proposal is not None
+    assert proposal["tool_name"] == "respond_to_user"
+    assert set(proposal["parameters"]) == {"message"}
+    return proposal["parameters"]["message"]
+
+
+def test_corpus_covers_all_actions_with_complete_schemas_and_current_sources(gold_set):
+    items = gold_set.values()
     assert len(items) == 161
     counts = Counter()
     for item in items:
         assert set(item) == {"id", "input", "category", "expected_proposal"}
         metadata = _metadata(item["expected_proposal"], item["input"])
-        assert is_primary_workflow_example(metadata), item["id"]
+        assert prompt_proposal_from_metadata(metadata) is not None, item["id"]
         counts[example_decision_name(metadata)] += 1
         parsed = CommandParser.parse_product(json.dumps(item["expected_proposal"]))
         assert parsed.status in (ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL)
-    assert set(counts) == AGENT_ACTION_CONTRACTS.model_tool_names() | {
-        "respond_to_user"
-    }
-    assert all(counts[name] >= 4 for name in AGENT_ACTION_CONTRACTS.model_tool_names())
+    assert set(counts) == AGENT_ACTION_CONTRACTS.tool_names() | {"respond_to_user"}
+    assert all(counts[name] >= 4 for name in AGENT_ACTION_CONTRACTS.tool_names())
     assert counts["respond_to_user"] >= 12
-    assert len({item["id"] for item in items}) == len(items)
     assert len({item["input"].strip().casefold() for item in items}) == len(items)
-    assert RAGConfig.gold_set_integrity_ok()
     assert not any(item["category"] == "contextual_parameter" for item in items)
-
-
-def test_gold_set_has_no_cjk_or_duplicate_input_proposal_pairs():
-    items = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
-    pairs = [
-        (item["input"], json.dumps(item["expected_proposal"], sort_keys=True))
-        for item in items
-    ]
     assert all(
         not any("\u3400" <= char <= "\u9fff" for char in item["input"])
         for item in items
     )
-    assert len(pairs) == len(set(pairs))
-
-
-def test_seven_missing_partial_examples_request_complete_restatement_not_saved_values():
-    items = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
-    rows = [
-        row
-        for row in items
-        if row["category"]
-        in {"response_missing_parameter", "response_partial_parameter"}
-    ]
-    assert len(rows) == 7
-    for row in rows:
-        proposal = prompt_proposal_from_metadata(
-            _metadata(row["expected_proposal"], row["input"])
+    assert (
+        sum(
+            item["category"]
+            in {"response_missing_parameter", "response_partial_parameter"}
+            for item in items
         )
-        assert proposal["tool_name"] == "respond_to_user"
-        assert set(proposal["parameters"]) == {"message"}
-        assert "complete operation" in proposal["parameters"]["message"]
+        == 7
+    )
 
 
 @pytest.mark.parametrize(
@@ -222,9 +208,16 @@ def test_seven_missing_partial_examples_request_complete_restatement_not_saved_v
         ("normalize_data_missing_01", ("method", "z-score", "min-max")),
     ],
 )
-def test_missing_parameter_answers_name_every_missing_field(example_id, missing_fields):
-    rows = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
-    row = next(row for row in rows if row["id"] == example_id)
+def test_missing_parameter_answers_name_every_missing_field(
+    gold_set, example_id, missing_fields
+):
+    row = gold_set[example_id]
+    assert row["category"] in {
+        "response_missing_parameter",
+        "response_partial_parameter",
+    }
+    answer = _answer(row)
+    assert "complete operation" in answer
     message = row["expected_proposal"]["parameters"]["message"].casefold()
     question, separator, restatement = message.partition("?")
     assert separator, example_id
@@ -242,20 +235,14 @@ def test_missing_parameter_answers_name_every_missing_field(example_id, missing_
         ("respond_prohibition_10", "normalize"),
     ],
 )
-def test_each_direct_operation_has_a_prohibition_only_response(example_id, operation):
-    rows = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
-    matches = [row for row in rows if row["id"] == example_id]
-    assert len(matches) == 1, f"Missing prohibition-only example for {operation}"
-    (row,) = matches
+def test_each_direct_operation_has_a_prohibition_only_response(
+    gold_set, example_id, operation
+):
+    row = gold_set[example_id]
     assert row["category"] == "response_prohibition"
     assert "do not" in row["input"].casefold()
     assert operation in row["input"].casefold()
-    proposal = prompt_proposal_from_metadata(
-        _metadata(row["expected_proposal"], row["input"])
-    )
-    assert proposal["tool_name"] == "respond_to_user"
-    assert set(proposal["parameters"]) == {"message"}
-    message = proposal["parameters"]["message"].casefold()
+    message = _answer(row).casefold()
     assert "will not" in message
     assert operation in message
 
@@ -263,15 +250,10 @@ def test_each_direct_operation_has_a_prohibition_only_response(example_id, opera
 @pytest.mark.parametrize(
     "topic", ["bandpass", "notch", "resample", "reference", "normalize"]
 )
-def test_fixed_definition_examples_remain_nonexecuting_explanations(topic):
-    rows = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
-    (row,) = [row for row in rows if row["id"] == f"respond_definition_{topic}_01"]
+def test_fixed_definition_examples_remain_nonexecuting_explanations(gold_set, topic):
+    row = gold_set[f"respond_definition_{topic}_01"]
     assert row["category"] == "response_definition"
-    proposal = prompt_proposal_from_metadata(
-        _metadata(row["expected_proposal"], row["input"])
-    )
-    assert proposal["tool_name"] == "respond_to_user"
-    assert proposal["parameters"]["message"].strip()
+    assert _answer(row).strip()
 
 
 @pytest.mark.parametrize(
@@ -283,13 +265,9 @@ def test_fixed_definition_examples_remain_nonexecuting_explanations(topic):
         "normalize_data_08",
     ],
 )
-def test_compound_requests_teach_choice_not_partial_execution(example_id):
-    rows = json.loads(_GOLD_SET_PATH.read_text(encoding="utf-8"))
-    row = next(row for row in rows if row["id"] == example_id)
-    proposal = prompt_proposal_from_metadata(
-        _metadata(row["expected_proposal"], row["input"])
-    )
-    assert proposal["tool_name"] == "respond_to_user"
-    assert "first" in proposal["parameters"]["message"]
-    assert "?" in proposal["parameters"]["message"]
+def test_compound_requests_teach_choice_not_partial_execution(gold_set, example_id):
+    row = gold_set[example_id]
+    message = _answer(row)
+    assert "first" in message
+    assert "?" in message
     assert row["category"] == "response_compound_request"

@@ -4,15 +4,14 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from XBrainLab.backend.training import (
+from tests.unit.backend.training.option_inputs import cpu_option_args
+from XBrainLab.backend.training.option import (
     TrainingEvaluation,
     TrainingOption,
-    parse_device_name,
-    parse_optim_name,
-)
-from XBrainLab.backend.training.option import (
     class_map_fingerprint,
     normalize_custom_class_weights,
+    parse_device_name,
+    parse_optim_name,
     resolve_class_weighting,
 )
 
@@ -30,31 +29,26 @@ def test_class_weighting_helpers_reject_invalid_custom_values_and_stabilize_map_
             normalize_custom_class_weights(bad)
 
 
-def test_early_stopping_rejects_last_epoch_and_invalid_boundaries(tmp_path) -> None:
-    common = {
-        "output_dir": str(tmp_path),
-        "optim": torch.optim.Adam,
-        "optim_params": {},
-        "use_cpu": True,
-        "gpu_idx": None,
-        "epoch": 2,
-        "bs": 2,
-        "lr": 0.01,
-        "checkpoint_epoch": 0,
-        "evaluation_option": TrainingEvaluation.LAST_EPOCH,
-        "repeat_num": 1,
-        "early_stopping_enabled": True,
-    }
-    with pytest.raises(ValueError, match="validation evaluation"):
-        TrainingOption(**common)
-    common["evaluation_option"] = TrainingEvaluation.VAL_LOSS
-    common["early_stopping_patience"] = 0
-    with pytest.raises(ValueError, match="patience"):
-        TrainingOption(**common)
-    common["early_stopping_patience"] = 1
-    common["early_stopping_min_delta"] = float("nan")
-    with pytest.raises(ValueError, match="minimum improvement"):
-        TrainingOption(**common)
+@pytest.fixture
+def option_args():
+    return cpu_option_args("ok", bs=2)
+
+
+def test_early_stopping_rejects_last_epoch_and_invalid_boundaries(
+    tmp_path,
+) -> None:
+    args = cpu_option_args(str(tmp_path), bs=2)
+    args.update(epoch=2, lr=0.01, early_stopping_enabled=True)
+    for mode, patience, delta, reason in (
+        (TrainingEvaluation.LAST_EPOCH, 3, 0.0, "validation evaluation"),
+        (TrainingEvaluation.VAL_LOSS, 0, 0.0, "patience"),
+        (TrainingEvaluation.VAL_LOSS, 1, float("nan"), "minimum improvement"),
+    ):
+        args["evaluation_option"] = mode
+        with pytest.raises(ValueError, match=reason):
+            TrainingOption(
+                **args, early_stopping_patience=patience, early_stopping_min_delta=delta
+            )
 
 
 def test_class_weighting_resolution_uses_only_the_current_training_split() -> None:
@@ -103,20 +97,13 @@ def test_custom_weights_strip_before_rejecting_duplicate_class_names() -> None:
         normalize_custom_class_weights({"left": 1.0, " left ": 2.0})
 
 
-def test_weighted_option_rejects_noncanonical_class_map_fingerprint() -> None:
+def test_weighted_option_rejects_noncanonical_class_map_fingerprint(
+    option_args,
+) -> None:
+    option_args.update(bs=1, lr=0.01, evaluation_option=TrainingEvaluation.VAL_LOSS)
     with pytest.raises(ValueError, match="class map identity"):
         TrainingOption(
-            output_dir="ok",
-            optim=torch.optim.Adam,
-            optim_params={},
-            use_cpu=True,
-            gpu_idx=None,
-            epoch=1,
-            bs=1,
-            lr=0.01,
-            checkpoint_epoch=0,
-            evaluation_option=TrainingEvaluation.VAL_LOSS,
-            repeat_num=1,
+            **option_args,
             class_weight_mode="balanced",
             class_map_fingerprint_value="g" * 64,
         )
@@ -141,21 +128,12 @@ def test_parse_device_name(use_cpu, gpu_idx, expected):
             assert parse_device_name(use_cpu, gpu_idx) == expected
 
 
-class FakeOptim:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-
-class FakeModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc = torch.nn.Linear(4, 4)
-
-
 def test_parse_optim_name():
-    target = FakeOptim
-    params_map = {"a": 1, "b": 2}
-    assert parse_optim_name(target, params_map) == "FakeOptim (a=1, b=2)"
+    class CustomOptimizer(torch.optim.SGD):
+        pass
+
+    params = {"a": 1, "b": 2}
+    assert parse_optim_name(CustomOptimizer, params) == "CustomOptimizer (a=1, b=2)"
 
 
 def test_training_evaluation_exposes_validation_only_selection() -> None:
@@ -167,6 +145,22 @@ def test_training_evaluation_exposes_validation_only_selection() -> None:
     ]
     assert TrainingEvaluation("Best testing performance") is TrainingEvaluation.VAL_ACC
     assert TrainingEvaluation("Best testing AUC") is TrainingEvaluation.VAL_AUC
+
+
+@pytest.fixture
+def gpu_args(option_args):
+    option_args.update(
+        optim_params={"weight_decay": 0.01},
+        use_cpu=False,
+        gpu_idx=0,
+        epoch=10,
+        bs=20,
+        lr=0.01,
+        checkpoint_epoch=10,
+        evaluation_option=TrainingEvaluation.VAL_LOSS,
+        repeat_num=5,
+    )
+    return option_args
 
 
 @pytest.mark.parametrize(
@@ -208,27 +202,9 @@ def test_training_evaluation_exposes_validation_only_selection() -> None:
         ({"repeat_num": 1.5}, True),
     ],
 )
-def test_option(kwargs, has_error):
-    args = {
-        "output_dir": "ok",
-        "optim": torch.optim.Adam,
-        "optim_params": {"weight_decay": 0.01},
-        "use_cpu": False,
-        "gpu_idx": 0,
-        "epoch": 10,
-        "bs": 20,
-        "lr": 0.01,
-        "checkpoint_epoch": 10,
-        "evaluation_option": TrainingEvaluation.VAL_LOSS,
-        "repeat_num": 5,
-    }
-
-    for k in kwargs:
-        args[k] = kwargs[k]
-
+def test_option(gpu_args, kwargs, has_error):
+    args = gpu_args | kwargs
     with (
-        patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.device_count", return_value=2),
         patch("torch.cuda.get_device_name", return_value="test_gpu"),
         patch(
             "XBrainLab.backend.training.option.is_cuda_device_usable",
@@ -237,58 +213,36 @@ def test_option(kwargs, has_error):
     ):
         if has_error:
             with pytest.raises(ValueError):
-                option = TrainingOption(**args)
+                TrainingOption(**args)
             return
 
         option = TrainingOption(**args)
 
         assert option.get_output_dir() == "ok"
-        if args["use_cpu"] or (not args["use_cpu"] and torch.cuda.is_available()):
-            assert option.get_device_name() == parse_device_name(
-                args["use_cpu"], args["gpu_idx"]
-            )
         if args["use_cpu"]:
-            assert option.get_device() == "cpu"
+            assert option.get_device_name() == option.get_device() == "cpu"
         else:
-            assert option.get_device() == "cuda:" + str(args["gpu_idx"])
+            assert option.get_device_name() == f"{args['gpu_idx']} - test_gpu"
+            assert option.get_device() == f"cuda:{args['gpu_idx']}"
 
-        assert option.get_optimizer_name_repr() == "Adam"
-        assert option.get_optim_desc_str() == parse_optim_name(
-            torch.optim.Adam, args["optim_params"]
-        )
+        assert option.get_optim_name() == "Adam"
 
-        model = FakeModel()
+        model = torch.nn.Linear(4, 4)
         optim_instance = option.get_optim(model)
         assert isinstance(optim_instance, torch.optim.Adam)
         assert optim_instance.param_groups[0]["lr"] == args["lr"]
         assert optim_instance.param_groups[0]["weight_decay"] == 0.01
 
 
-def test_training_option_falls_back_to_cpu_when_cuda_probe_fails():
-    args = {
-        "output_dir": "ok",
-        "optim": torch.optim.Adam,
-        "optim_params": {"weight_decay": 0.01},
-        "use_cpu": False,
-        "gpu_idx": 0,
-        "epoch": 10,
-        "bs": 20,
-        "lr": 0.01,
-        "checkpoint_epoch": 1,
-        "evaluation_option": TrainingEvaluation.VAL_LOSS,
-        "repeat_num": 1,
-    }
+def test_training_option_falls_back_to_cpu_when_cuda_probe_fails(gpu_args):
+    gpu_args.update(checkpoint_epoch=1, repeat_num=1)
+    with patch(
+        "XBrainLab.backend.training.option.is_cuda_device_usable",
+        return_value=(False, "probe failed"),
+    ) as probe:
+        option = TrainingOption(**gpu_args)
 
-    with (
-        patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.device_count", return_value=1),
-        patch("torch.cuda.get_device_name", return_value="test_gpu"),
-        patch(
-            "XBrainLab.backend.training.option.is_cuda_device_usable",
-            return_value=(False, "probe failed"),
-        ),
-    ):
-        option = TrainingOption(**args)
+    probe.assert_called_once_with(0)
 
     assert option.use_cpu is True
     assert option.gpu_idx is None
@@ -306,23 +260,11 @@ def test_training_option_falls_back_to_cpu_when_cuda_probe_fails():
     ],
 )
 def test_training_option_accepts_portable_repeat_seed_range(
+    option_args,
     seed: int | None,
     repeat_num: int,
 ) -> None:
-    option = TrainingOption(
-        output_dir="ok",
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=2,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=repeat_num,
-        seed=seed,
-    )
+    option = TrainingOption(**(option_args | {"repeat_num": repeat_num, "seed": seed}))
 
     if seed is None:
         assert type(option.seed) is int
@@ -345,21 +287,9 @@ def test_training_option_accepts_portable_repeat_seed_range(
     ],
 )
 def test_training_option_rejects_nonportable_or_overflowing_seed(
+    option_args,
     seed: Any,
     repeat_num: int,
 ) -> None:
     with pytest.raises(ValueError, match="Invalid seed"):
-        TrainingOption(
-            output_dir="ok",
-            optim=torch.optim.Adam,
-            optim_params={},
-            use_cpu=True,
-            gpu_idx=None,
-            epoch=1,
-            bs=2,
-            lr=0.001,
-            checkpoint_epoch=0,
-            evaluation_option=TrainingEvaluation.LAST_EPOCH,
-            repeat_num=repeat_num,
-            seed=seed,
-        )
+        TrainingOption(**(option_args | {"repeat_num": repeat_num, "seed": seed}))

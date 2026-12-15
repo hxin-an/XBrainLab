@@ -2,33 +2,26 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, fields
 from threading import Lock
 from typing import Any
 
 import numpy as np
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplitter,
-    DataSplittingConfig,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-    ValSplitByType,
-)
-from XBrainLab.backend.dataset.data_splitter import DEFAULT_SPLIT_SEED
-from XBrainLab.backend.dataset.option import VALIDATION_SPLIT_TYPES
-from XBrainLab.backend.dataset.split_audit import (
-    audit_dataset_splits,
-    blocking_split_audit_issues,
+from XBrainLab.backend.splitting.allocation import generated_datasets
+from XBrainLab.backend.splitting.audit import (
+    audit_generated_splits,
     materialization_digest,
     split_preview_rows,
     split_protocols_for_config,
 )
+from XBrainLab.backend.splitting.options import (
+    VALIDATION_SPLIT_TYPES,
+    TrainingType,
+    allowed_test_strategies,
+)
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 from .errors import PreconditionError
 from .view_publication import ApplicationViewPublication
@@ -73,22 +66,14 @@ class DatasetSplitContext:
     minimum_subject_trial_group_count: int = 0
     minimum_subject_session_count: int = 0
     label_choices: tuple[DatasetSplitChoice, ...] = ()
-    full_test_strategies: tuple[str, ...] = (
-        "By Trial",
-        "By Session",
-        "By Subject",
+    full_test_strategies: tuple[str, ...] = allowed_test_strategies(TrainingType.FULL)
+    individual_test_strategies: tuple[str, ...] = allowed_test_strategies(
+        TrainingType.IND
     )
-    individual_test_strategies: tuple[str, ...] = ("By Trial", "By Session")
-    full_validation_strategies: tuple[str, ...] = (
-        "Disable",
-        "By Trial",
-        "By Session",
-        "By Subject",
-    )
+    full_validation_strategies: tuple[str, ...] = ("Disable", *full_test_strategies)
     individual_validation_strategies: tuple[str, ...] = (
         "Disable",
-        "By Trial",
-        "By Session",
+        *individual_test_strategies,
     )
     non_cv_split_units: tuple[str, ...] = ("Ratio", "Number")
     cv_test_split_units: tuple[str, ...] = ("K Fold",)
@@ -163,288 +148,6 @@ class DatasetSplitContextPublication:
 
 
 @dataclass(frozen=True, slots=True)
-class DatasetSplitRule:
-    """One serializable validation or test split rule."""
-
-    split_type: str
-    split_unit: str | None
-    value: str | None
-    is_option: bool = True
-
-    def __post_init__(self) -> None:
-        split_type = str(self.split_type).strip()
-        if not split_type:
-            raise ValueError("split_type cannot be empty")
-        split_unit = (
-            None if self.split_unit is None else str(self.split_unit).strip() or None
-        )
-        value = None if self.value is None else str(self.value)
-        if type(self.is_option) is not bool:
-            raise TypeError("is_option must be a bool")
-        object.__setattr__(self, "split_type", split_type)
-        object.__setattr__(self, "split_unit", split_unit)
-        object.__setattr__(self, "value", value)
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> DatasetSplitRule:
-        """Normalize one external splitter payload."""
-        if not isinstance(payload, Mapping):
-            raise TypeError("Dataset split rules must be objects")
-        value = payload.get("value")
-        if value is None:
-            value = payload.get("value_var")
-        return cls(
-            split_type=str(payload.get("split_type") or ""),
-            split_unit=(
-                None
-                if payload.get("split_unit") is None
-                else str(payload.get("split_unit"))
-            ),
-            value=None if value is None else str(value),
-            is_option=_strict_bool(payload.get("is_option", True), "is_option"),
-        )
-
-    def to_payload(self) -> dict[str, Any]:
-        """Return a fresh payload accepted by the command service."""
-        return {
-            "split_type": self.split_type,
-            "split_unit": self.split_unit,
-            "value": self.value,
-            "is_option": self.is_option,
-        }
-
-    def to_config(
-        self,
-        split_type_enum: type[SplitByType] | type[ValSplitByType],
-    ) -> DataSplitter:
-        """Build one validated strategy using the domain's value semantics."""
-        try:
-            split_type = _enum_from_value(split_type_enum, self.split_type)
-        except ValueError as error:
-            raise ValueError(
-                "Unsupported split strategy; reconfigure data splitting."
-            ) from error
-        try:
-            split_unit = _enum_from_value(SplitUnit, self.split_unit)
-        except ValueError as error:
-            raise ValueError(
-                f"Unsupported split unit {self.split_unit!r}; "
-                "reconfigure data splitting."
-            ) from error
-        return DataSplitter(
-            split_type=split_type,
-            value_var=self.value,
-            split_unit=split_unit,
-            is_option=self.is_option,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class DatasetSplitSpecification:
-    """Immutable split configuration shared by preview and final generation."""
-
-    train_type: str
-    is_cross_validation: bool
-    val_splitters: tuple[DatasetSplitRule, ...] = ()
-    test_splitters: tuple[DatasetSplitRule, ...] = ()
-    seed: int = DEFAULT_SPLIT_SEED
-
-    def __post_init__(self) -> None:
-        if type(self.seed) is not int or not 0 <= self.seed < 2**32:
-            raise ValueError("split seed must be an unsigned 32-bit integer")
-        train_type = str(self.train_type).strip()
-        if not train_type:
-            raise ValueError("train_type cannot be empty")
-        if type(self.is_cross_validation) is not bool:
-            raise TypeError("is_cross_validation must be a bool")
-        if any(
-            not isinstance(rule, DatasetSplitRule)
-            for rule in (*self.val_splitters, *self.test_splitters)
-        ):
-            raise TypeError("splitters must contain DatasetSplitRule values")
-        object.__setattr__(self, "train_type", train_type)
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> DatasetSplitSpecification:
-        """Copy an external split payload into immutable value objects."""
-        if not isinstance(payload, Mapping):
-            raise TypeError("Dataset split configuration must be an object")
-        if "train_type" not in payload or not str(payload["train_type"] or "").strip():
-            raise ValueError("train_type is required")
-        if "is_cross_validation" not in payload:
-            raise ValueError("is_cross_validation is required")
-        return cls(
-            train_type=str(payload["train_type"]),
-            seed=payload.get("seed", DEFAULT_SPLIT_SEED),
-            is_cross_validation=_strict_bool(
-                payload["is_cross_validation"],
-                "is_cross_validation",
-            ),
-            val_splitters=_rules_from_payload(payload.get("val_splitters")),
-            test_splitters=_rules_from_payload(payload.get("test_splitters")),
-        )
-
-    def to_payload(self) -> dict[str, Any]:
-        """Return a fresh payload for the authoritative generation command."""
-        return {
-            "train_type": self.train_type,
-            "seed": self.seed,
-            "is_cross_validation": self.is_cross_validation,
-            "val_splitters": [rule.to_payload() for rule in self.val_splitters],
-            "test_splitters": [rule.to_payload() for rule in self.test_splitters],
-        }
-
-    @classmethod
-    def from_config(cls, config: DataSplittingConfig) -> DatasetSplitSpecification:
-        """Copy a domain configuration without a payload round trip."""
-
-        def rule(splitter: DataSplitter) -> DatasetSplitRule:
-            return DatasetSplitRule(
-                split_type=splitter.split_type.value,
-                split_unit=(
-                    None if splitter.split_unit is None else splitter.split_unit.value
-                ),
-                value=splitter.value_var,
-                is_option=bool(splitter.is_option),
-            )
-
-        return cls(
-            train_type=config.train_type.value,
-            seed=config.seed,
-            is_cross_validation=bool(config.is_cross_validation),
-            val_splitters=tuple(
-                rule(splitter) for splitter in config.val_splitter_list
-            ),
-            test_splitters=tuple(
-                rule(splitter) for splitter in config.test_splitter_list
-            ),
-        )
-
-    def to_config(self) -> DataSplittingConfig:
-        """Validate supported workflow rules and build a fresh domain config."""
-        config = DataSplittingConfig(
-            train_type=_enum_from_value(TrainingType, self.train_type),
-            seed=self.seed,
-            is_cross_validation=self.is_cross_validation,
-            val_splitter_list=[
-                rule.to_config(ValSplitByType) for rule in self.val_splitters
-            ],
-            test_splitter_list=[
-                rule.to_config(SplitByType) for rule in self.test_splitters
-            ],
-        )
-        self._validate_split_config(config)
-        return config
-
-    @staticmethod
-    def _validate_split_config(config: DataSplittingConfig) -> None:
-        DatasetSplitSpecification._validate_split_contract(config)
-        splitters = [
-            *list(config.val_splitter_list or []),
-            *list(config.test_splitter_list or []),
-        ]
-        for splitter in splitters:
-            if not bool(getattr(splitter, "is_option", True)):
-                continue
-            split_unit = getattr(splitter, "split_unit", None)
-            value = getattr(splitter, "value_var", None)
-            if split_unit is None or value is None or not str(value).strip():
-                raise ValueError(
-                    "Enabled dataset split rules require a unit and amount."
-                )
-            if not splitter.is_valid():
-                raise ValueError("Dataset split rule has an invalid unit or amount.")
-            if split_unit is SplitUnit.RATIO:
-                try:
-                    ratio = float(value)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "Dataset split ratios must be numeric values between 0 and 1."
-                    ) from exc
-                if not 0 < ratio < 1:
-                    raise ValueError(
-                        "Dataset split ratios must be numeric values between 0 and 1."
-                    )
-
-    @staticmethod
-    def _validate_split_contract(config: DataSplittingConfig) -> None:
-        """Reject configurations the supported workflow cannot materialize."""
-        if any(
-            not bool(rule.is_option)
-            for rule in (*config.test_splitter_list, *config.val_splitter_list)
-        ):
-            raise ValueError(
-                "Inactive split rules are not supported; reconfigure data splitting."
-            )
-        test_rules = [
-            rule for rule in config.test_splitter_list if bool(rule.is_option)
-        ]
-        val_rules = [rule for rule in config.val_splitter_list if bool(rule.is_option)]
-        if len(test_rules) != 1:
-            raise ValueError(
-                "Dataset splitting requires exactly one supported test rule."
-            )
-        if len(val_rules) > 1:
-            raise ValueError("Dataset splitting supports at most one validation rule.")
-
-        test_rule = test_rules[0]
-        allowed_test = {SplitByType.TRIAL, SplitByType.SESSION, SplitByType.SUBJECT}
-        if test_rule.split_type not in allowed_test:
-            raise ValueError("Test split strategy is not supported by this workflow.")
-        allowed_val = {
-            ValSplitByType.TRIAL,
-            ValSplitByType.SESSION,
-            ValSplitByType.SUBJECT,
-        }
-        if val_rules and val_rules[0].split_type not in allowed_val:
-            raise ValueError(
-                "Validation split strategy is not supported by this workflow."
-            )
-
-        if config.train_type is TrainingType.IND and (
-            test_rule.split_type is SplitByType.SUBJECT
-            or (val_rules and val_rules[0].split_type is ValSplitByType.SUBJECT)
-        ):
-            raise ValueError("Individual training does not support By Subject splits.")
-
-        if (
-            val_rules
-            and val_rules[0].split_type.value
-            not in VALIDATION_SPLIT_TYPES[test_rule.split_type.value]
-        ):
-            raise ValueError(
-                "Validation must use the same or a finer grouping than Test; "
-                "reconfigure data splitting."
-            )
-
-        if config.is_cross_validation:
-            if test_rule.split_unit is not SplitUnit.KFOLD:
-                raise ValueError("Cross-validation test split must use K Fold.")
-            if val_rules and val_rules[0].split_unit not in {
-                SplitUnit.RATIO,
-                SplitUnit.NUMBER,
-            }:
-                raise ValueError(
-                    "Cross-validation validation supports only Ratio or Number."
-                )
-        elif test_rule.split_unit is SplitUnit.KFOLD:
-            raise ValueError("K Fold test splits require cross-validation.")
-        if val_rules and val_rules[0].split_unit is SplitUnit.KFOLD:
-            raise ValueError("Validation split cannot use K Fold.")
-
-    @property
-    def fingerprint(self) -> str:
-        """Return a stable identity without reading EEG or generated masks."""
-        payload = json.dumps(
-            self.to_payload(),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("ascii")
-        return hashlib.sha256(payload).hexdigest()
-
-
-@dataclass(frozen=True, slots=True)
 class DatasetSplitPreviewRequest:
     """Request one speculative preview for an exact application generation."""
 
@@ -482,6 +185,18 @@ class DatasetSplitPreviewRow:
     validation_missing_class_names: tuple[str, ...] = ()
     saliency_source: str = "unavailable"
 
+    def _to_payload(self) -> dict[str, Any]:
+        """Copy only the declared review fields, detaching both name lists."""
+        payload = {
+            field.name: getattr(self, field.name)
+            for field in fields(DatasetSplitPreviewRow)
+        }
+        payload["test_missing_class_names"] = list(self.test_missing_class_names)
+        payload["validation_missing_class_names"] = list(
+            self.validation_missing_class_names
+        )
+        return payload
+
     def __post_init__(self) -> None:
         name = str(self.name).strip()
         if not name:
@@ -491,6 +206,8 @@ class DatasetSplitPreviewRow:
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field_name} must be a non-negative integer")
         object.__setattr__(self, "name", name)
+        for field in ("test_missing_class_names", "validation_missing_class_names"):
+            object.__setattr__(self, field, tuple(getattr(self, field)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,14 +230,7 @@ class DatasetSplitPreviewPublication:
             raise TypeError("request must be a DatasetSplitPreviewRequest")
         if self.generation != self.request.publication_generation:
             raise ValueError("preview generation must match its request")
-        if isinstance(self.epoch_token, bool) or not isinstance(self.epoch_token, int):
-            raise TypeError("epoch_token must be an integer")
-        if self.epoch_token < 1:
-            raise ValueError("epoch_token must be positive")
-        if not self.rows:
-            raise ValueError("A dataset split preview must contain at least one row")
-        if any(not isinstance(row, DatasetSplitPreviewRow) for row in self.rows):
-            raise TypeError("rows must contain DatasetSplitPreviewRow values")
+        _validate_epoch_token(self.epoch_token)
         _normalize_preview_totals(self)
         _validate_materialization_digest(self.materialization_digest)
 
@@ -565,46 +275,17 @@ class DatasetSplitPreviewReceipt:
         if not request_id:
             raise ValueError("request_id cannot be empty")
         _validate_generation(self.publication_generation)
-        if isinstance(self.epoch_token, bool) or not isinstance(self.epoch_token, int):
-            raise TypeError("epoch_token must be an integer")
-        if self.epoch_token < 1:
-            raise ValueError("epoch_token must be positive")
+        _validate_epoch_token(self.epoch_token)
         if not isinstance(self.specification, DatasetSplitSpecification):
             raise TypeError("specification must be DatasetSplitSpecification")
         if self.specification_fingerprint != self.specification.fingerprint:
             raise ValueError("specification_fingerprint does not match specification")
-        if not self.rows or any(
-            not isinstance(row, DatasetSplitPreviewRow) for row in self.rows
-        ):
-            raise TypeError("rows must contain DatasetSplitPreviewRow values")
         _normalize_preview_totals(self)
         _validate_materialization_digest(self.materialization_digest)
         object.__setattr__(self, "request_id", request_id)
 
     def summary_payload(self) -> dict[str, Any]:
         """Return JSON-safe aggregate counts plus detached per-dataset rows."""
-        rows = [
-            {
-                "name": row.name,
-                "train_count": row.train_count,
-                "validation_count": row.validation_count,
-                "test_count": row.test_count,
-                "test_scope_group_count": row.test_scope_group_count,
-                "test_selected_group_count": row.test_selected_group_count,
-                "test_requested_unit": row.test_requested_unit,
-                "test_requested_value": row.test_requested_value,
-                "validation_scope_group_count": row.validation_scope_group_count,
-                "validation_selected_group_count": row.validation_selected_group_count,
-                "validation_requested_unit": row.validation_requested_unit,
-                "validation_requested_value": row.validation_requested_value,
-                "test_missing_class_names": list(row.test_missing_class_names),
-                "validation_missing_class_names": list(
-                    row.validation_missing_class_names
-                ),
-                "saliency_source": row.saliency_source,
-            }
-            for row in self.rows
-        ]
         return {
             "dataset_count": self.total_count,
             "total_count": self.total_count,
@@ -614,12 +295,26 @@ class DatasetSplitPreviewReceipt:
             "test_count": self.test_count,
             "materialization_digest": self.materialization_digest,
             "split_seed": self.specification.seed,
-            "rows": rows,
+            "rows": [row._to_payload() for row in self.rows],
         }
 
 
-def _normalize_preview_totals(publication: Any) -> None:
-    rows = publication.rows
+def _validate_epoch_token(token: int) -> None:
+    if isinstance(token, bool) or not isinstance(token, int):
+        raise TypeError("epoch_token must be an integer")
+    if token < 1:
+        raise ValueError("epoch_token must be positive")
+
+
+def _normalize_preview_totals(
+    publication: DatasetSplitPreviewPublication | DatasetSplitPreviewReceipt,
+) -> None:
+    rows = tuple(publication.rows)
+    if not rows and isinstance(publication, DatasetSplitPreviewPublication):
+        raise ValueError("A dataset split preview must contain at least one row")
+    if not rows or any(not isinstance(row, DatasetSplitPreviewRow) for row in rows):
+        raise TypeError("rows must contain DatasetSplitPreviewRow values")
+    object.__setattr__(publication, "rows", rows)
     total_count = publication.total_count
     if total_count is None:
         total_count = len(rows)
@@ -633,18 +328,14 @@ def _normalize_preview_totals(publication: Any) -> None:
     if publication.truncated_count != expected_truncated:
         raise ValueError("truncated_count must equal total_count minus row count")
 
-    for field_name, row_field in (
-        ("train_count", "train_count"),
-        ("validation_count", "validation_count"),
-        ("test_count", "test_count"),
-    ):
+    for field_name in ("train_count", "validation_count", "test_count"):
         value = getattr(publication, field_name)
         if value is None:
             if expected_truncated:
                 raise ValueError(
                     f"{field_name} is required when preview rows are truncated"
                 )
-            value = sum(getattr(row, row_field) for row in rows)
+            value = sum(getattr(row, field_name) for row in rows)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{field_name} must be a non-negative integer")
         object.__setattr__(publication, field_name, value)
@@ -653,8 +344,24 @@ def _normalize_preview_totals(publication: Any) -> None:
 
 @dataclass(slots=True)
 class _ActivePreview:
+    request_id: str
     generator: Any
     cancelled: bool = False
+
+    def cancellation_error(self) -> PreconditionError:
+        return PreconditionError(
+            "Dataset split preview was cancelled.",
+            diagnostics={"request_id": self.request_id},
+        )
+
+    def checkpoint(self) -> None:
+        if self.cancelled:
+            raise self.cancellation_error()
+
+    def interrupt(self) -> None:
+        interrupt = getattr(self.generator, "set_interrupt", None)
+        if callable(interrupt):
+            interrupt()
 
 
 class DatasetSplitPreviewPublisher:
@@ -681,16 +388,13 @@ class DatasetSplitPreviewPublisher:
         """Publish detached split facts without transferring live Epochs."""
         if not isinstance(request, DatasetSplitContextRequest):
             raise TypeError("request must be a DatasetSplitContextRequest")
-        before = self._get_publication()
-        self._validate_generation(request.publication_generation, before)
+        self._validate_generation(
+            request.publication_generation, self._get_publication()
+        )
         epoch_data = self._dataset.get_epoch_data()
         context = self._copy_context(epoch_data)
         after = self._get_publication()
-        self._validate_stable_generation(
-            request.publication_generation,
-            before,
-            after,
-        )
+        self._validate_generation(request.publication_generation, after)
         return DatasetSplitContextPublication(
             request=request,
             generation=after.generation,
@@ -704,8 +408,9 @@ class DatasetSplitPreviewPublisher:
         """Generate temporary domain splits and publish detached count rows."""
         if not isinstance(request, DatasetSplitPreviewRequest):
             raise TypeError("request must be a DatasetSplitPreviewRequest")
-        before = self._get_publication()
-        self._validate_generation(request.publication_generation, before)
+        self._validate_generation(
+            request.publication_generation, self._get_publication()
+        )
         epoch_data = self._dataset.get_epoch_data()
         if epoch_data is None:
             raise PreconditionError(
@@ -719,123 +424,51 @@ class DatasetSplitPreviewPublisher:
                 f"Dataset split preview is infeasible: {exc}"
             ) from exc
         generator = self._generator_factory(config)
-        active = _ActivePreview(generator=generator)
+        active = _ActivePreview(request.request_id, generator)
         self._register(request.request_id, active)
         try:
             with self._generation_lock:
-                if active.cancelled:
-                    raise PreconditionError(
-                        "Dataset split preview was cancelled.",
-                        diagnostics={"request_id": request.request_id},
-                    )
-                dataset_sequence = int(Dataset.SEQ)
+                active.checkpoint()
                 try:
-                    try:
-                        generated = generator.generate()
-                    except ValueError as exc:
-                        if active.cancelled:
-                            raise PreconditionError(
-                                "Dataset split preview was cancelled.",
-                                diagnostics={"request_id": request.request_id},
-                            ) from exc
-                        raise PreconditionError(
-                            f"Dataset split preview is infeasible: {exc}"
-                        ) from exc
-                    datasets = (
-                        list(generated)
-                        if isinstance(generated, Sequence)
-                        else list(getattr(generator, "datasets", []) or [])
-                    )
+                    generated = generator.generate()
+                except ValueError as exc:
                     if active.cancelled:
-                        raise PreconditionError(
-                            "Dataset split preview was cancelled.",
-                            diagnostics={"request_id": request.request_id},
-                        )
-                    protocols = split_protocols_for_config(config)
-                    audit = audit_dataset_splits(
-                        datasets,
-                        protocol=protocols["test"],
-                        protocols=protocols,
-                    )
-                    required_empty_splits = {"train", "test"}
-                    if request.specification.val_splitters:
-                        required_empty_splits.add("validation")
-                    blocking_issues = blocking_split_audit_issues(
-                        audit,
-                        required_empty_splits=required_empty_splits,
-                    )
-                    if blocking_issues:
-                        raise PreconditionError(
-                            "Dataset split preview is infeasible: "
-                            + blocking_issues[0].message,
-                        )
-                    row_payloads = split_preview_rows(
-                        datasets,
-                        test_rule=request.specification.test_splitters[0],
-                        validation_rule=(
-                            request.specification.val_splitters[0]
-                            if request.specification.val_splitters
-                            else None
-                        ),
-                    )
-                    detached_rows = [
-                        DatasetSplitPreviewRow(
-                            **{
-                                **row,
-                                "test_missing_class_names": tuple(
-                                    row["test_missing_class_names"]
-                                ),
-                                "validation_missing_class_names": tuple(
-                                    row["validation_missing_class_names"]
-                                ),
-                            }
-                        )
-                        for row in row_payloads
-                    ]
-                    rows = tuple(detached_rows)
-                    total_count = len(detached_rows)
-                    train_count = sum(row.train_count for row in detached_rows)
-                    validation_count = sum(
-                        row.validation_count for row in detached_rows
-                    )
-                    test_count = sum(row.test_count for row in detached_rows)
-                    digest = materialization_digest(datasets)
-                    if active.cancelled:
-                        raise PreconditionError(
-                            "Dataset split preview was cancelled.",
-                            diagnostics={"request_id": request.request_id},
-                        )
-                finally:
-                    Dataset.SEQ = dataset_sequence
-            after = self._get_publication()
-            self._validate_stable_generation(
-                request.publication_generation,
-                before,
-                after,
-            )
-            if not self._claim_preview_completion(request.request_id, active):
-                raise PreconditionError(
-                    "Dataset split preview was cancelled.",
-                    diagnostics={"request_id": request.request_id},
+                        raise active.cancellation_error() from exc
+                    raise PreconditionError(
+                        f"Dataset split preview is infeasible: {exc}"
+                    ) from exc
+                datasets = generated_datasets(generated, preview_generator=generator)
+                active.checkpoint()
+                _, blocking_issues = audit_generated_splits(
+                    datasets, split_protocols_for_config(config)
                 )
+                if blocking_issues:
+                    raise PreconditionError(
+                        "Dataset split preview is infeasible: "
+                        + blocking_issues[0].message,
+                    )
+                row_payloads = split_preview_rows(
+                    datasets,
+                    test_rule=config.test_rule,
+                    validation_rule=config.validation_rule,
+                )
+                rows = tuple(DatasetSplitPreviewRow(**row) for row in row_payloads)
+                digest = materialization_digest(datasets)
+                active.checkpoint()
+            after = self._get_publication()
+            self._validate_generation(request.publication_generation, after)
+            if not self._claim_preview_completion(request.request_id, active):
+                raise active.cancellation_error()
             return DatasetSplitPreviewPublication(
                 request=request,
                 generation=after.generation,
                 epoch_token=id(epoch_data),
                 rows=rows,
-                total_count=total_count,
-                truncated_count=total_count - len(rows),
-                train_count=train_count,
-                validation_count=validation_count,
-                test_count=test_count,
                 materialization_digest=digest,
             )
         except KeyboardInterrupt as exc:
             if active.cancelled:
-                raise PreconditionError(
-                    "Dataset split preview was cancelled.",
-                    diagnostics={"request_id": request.request_id},
-                ) from exc
+                raise active.cancellation_error() from exc
             raise
         finally:
             self._unregister(request.request_id, active)
@@ -850,10 +483,7 @@ class DatasetSplitPreviewPublisher:
             if active is None:
                 return False
             active.cancelled = True
-            generator = active.generator
-        interrupt = getattr(generator, "set_interrupt", None)
-        if callable(interrupt):
-            interrupt()
+        active.interrupt()
         return True
 
     def cancel_all(self) -> int:
@@ -863,9 +493,7 @@ class DatasetSplitPreviewPublisher:
             for active in active_items:
                 active.cancelled = True
         for active in active_items:
-            interrupt = getattr(active.generator, "set_interrupt", None)
-            if callable(interrupt):
-                interrupt()
+            active.interrupt()
         return len(active_items)
 
     def _register(self, request_id: str, active: _ActivePreview) -> None:
@@ -934,51 +562,10 @@ class DatasetSplitPreviewPublisher:
                 },
             )
 
-    @classmethod
-    def _validate_stable_generation(
-        cls,
-        requested_generation: int,
-        before: ApplicationViewPublication,
-        after: ApplicationViewPublication,
-    ) -> None:
-        cls._validate_generation(requested_generation, after)
-        if after.generation != before.generation:
-            raise PreconditionError(
-                "The application data changed while dataset splitting was prepared.",
-                diagnostics={
-                    "requested_generation": requested_generation,
-                    "before_generation": before.generation,
-                    "after_generation": after.generation,
-                },
-            )
-
 
 def _validate_generation(value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError("publication_generation must be a positive integer")
-
-
-def _enum_from_value(enum_type: Any, value: Any) -> Any:
-    text = str(value or "").strip()
-    for item in enum_type:
-        enum_repr = f"{item.__class__.__name__}.{item.name}"
-        if text in {item.value, item.name, enum_repr}:
-            return item
-    raise ValueError(f"Unknown {enum_type.__name__} value: {value}")
-
-
-def _rules_from_payload(raw: Any) -> tuple[DatasetSplitRule, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        raise TypeError("Dataset splitters must be a list")
-    return tuple(DatasetSplitRule.from_payload(item) for item in raw)
-
-
-def _strict_bool(value: Any, field_name: str) -> bool:
-    if type(value) is not bool:
-        raise TypeError(f"{field_name} must be a bool")
-    return value
 
 
 def _safe_group_map(epoch_data: Any, method_name: str) -> Mapping[Any, Any]:

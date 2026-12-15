@@ -87,10 +87,7 @@ def test_loading_dialog_error_state_supports_retry_without_technical_traceback(q
     dialog = DataInterpretationLoadingDialog()
     qtbot.addWidget(dialog)
     dialog.show()
-    dialog.show_error(
-        "The selected source could not be reviewed.",
-        retry_available=True,
-    )
+    dialog.show_error("The selected source could not be reviewed.")
 
     assert dialog.status_title.text() == "Import review could not be prepared"
     assert dialog.status_detail.text() == "The selected source could not be reviewed."

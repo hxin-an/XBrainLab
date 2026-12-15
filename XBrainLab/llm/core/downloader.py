@@ -15,7 +15,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Protocol, cast
+from multiprocessing.process import BaseProcess
+from multiprocessing.queues import Queue as ProcessQueue
+from typing import Any, Protocol
 
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
@@ -68,46 +70,8 @@ MODEL_DOWNLOAD_TIMEOUT_DIAGNOSTIC = "model_download_deadline_exceeded"
 MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC = "model_download_inactivity_timeout"
 
 
-class _DownloadQueue(Protocol):
-    def put(self, item: tuple[str, Any]) -> None: ...
-
-    def get_nowait(self) -> tuple[str, Any]: ...
-
-    def close(self) -> None: ...
-
-    def join_thread(self) -> None: ...
-
-
-class _DownloadProcess(Protocol):
-    exitcode: int | None
-    pid: int | None
-
-    def start(self) -> None: ...
-
-    def is_alive(self) -> bool: ...
-
-    def join(self, timeout: float | None = None) -> None: ...
-
-    def terminate(self) -> None: ...
-
-    def kill(self) -> None: ...
-
-    def close(self) -> None: ...
-
-
-class _DownloadProcessContext(Protocol):
-    def Queue(self) -> _DownloadQueue: ...  # noqa: N802
-
-    def Process(  # noqa: N802
-        self,
-        group: None = None,
-        target: Callable[..., Any] | None = None,
-        name: str | None = None,
-        args: tuple[Any, ...] = (),
-        kwargs: dict[str, Any] | None = None,
-        *,
-        daemon: bool | None = None,
-    ) -> _DownloadProcess: ...
+class _DownloadMessages(Protocol):
+    def put(self, item: tuple[str, Any], /) -> None: ...
 
 
 class ModelDownloadStatus(str, Enum):
@@ -202,7 +166,7 @@ def model_download_public_failure_message(outcome: ModelDownloadOutcome) -> str:
 # -----------------------------------------------------------------------------
 # Standalone Process Function (Must be picklable)
 # -----------------------------------------------------------------------------
-def run_download_task(repo_id, cache_dir, result_queue: _DownloadQueue):
+def run_download_task(repo_id, cache_dir, result_queue: _DownloadMessages):
     """Runs a HuggingFace model download in a separate process.
 
     This function must be picklable for ``multiprocessing.Process``.
@@ -308,8 +272,8 @@ class DownloadWorker(QObject):
         self._deadline_seconds = deadline
         self._started_at = 0.0
         self._is_cancelled = False
-        self._process: _DownloadProcess | None = None
-        self._queue: _DownloadQueue | None = None
+        self._process: BaseProcess | None = None
+        self._queue: ProcessQueue[tuple[str, Any]] | None = None
         self._cleanup_attempts = 0
         self._cleanup_snapshot = ProcessCleanupSnapshot(ProcessCleanupPhase.IDLE)
         self._child_start_confirmed = False
@@ -333,10 +297,7 @@ class DownloadWorker(QObject):
         fails.
         """
         try:
-            process_context = cast(
-                _DownloadProcessContext,
-                multiprocessing.get_context(DOWNLOAD_PROCESS_START_METHOD),
-            )
+            process_context = multiprocessing.get_context(DOWNLOAD_PROCESS_START_METHOD)
             self._queue = process_context.Queue()
             process = process_context.Process(
                 target=run_download_task,
@@ -491,10 +452,9 @@ class DownloadWorker(QObject):
         self._last_reported_progress = bounded
         self.progress_update.emit(bounded, message)
 
-    def _download_deadline_exceeded(self, *, now: float | None = None) -> bool:
+    def _download_deadline_exceeded(self) -> bool:
         """Return whether this owned download exceeded its wall-clock budget."""
-        observed_at = time.monotonic() if now is None else float(now)
-        return observed_at - self._started_at >= self._deadline_seconds
+        return time.monotonic() - self._started_at >= self._deadline_seconds
 
     def _record_pending_success(self, path: str) -> None:
         if self._pending_terminal_kind is None:
@@ -507,14 +467,14 @@ class DownloadWorker(QObject):
             self._pending_terminal_payload = str(error)
 
     @staticmethod
-    def _safe_exit_code(process: _DownloadProcess) -> object:
+    def _safe_exit_code(process: BaseProcess) -> object:
         try:
             return process.exitcode
         except Exception:
             return "unknown"
 
     @staticmethod
-    def _started_child_may_exist(process: _DownloadProcess) -> bool:
+    def _started_child_may_exist(process: BaseProcess) -> bool:
         """Conservatively detect whether a failed start may own a child."""
         try:
             if bool(process.is_alive()):
@@ -568,7 +528,7 @@ class DownloadWorker(QObject):
 
         if not alive:
             if not self._child_start_confirmed:
-                return self._release_unstarted_process(process)
+                return self._close_process_handle(process)
             if not self._join_process(
                 process,
                 PROCESS_JOIN_TIMEOUT_SEC,
@@ -581,55 +541,40 @@ class DownloadWorker(QObject):
             if alive:
                 self._publish_cleanup_retry("Child process revived after join.")
                 return False
-            return self._release_reaped_process(process)
+            return self._close_process_handle(process)
 
         self._child_start_confirmed = True
-        try:
-            process.terminate()
-        except Exception as exc:
-            self._publish_cleanup_exception("terminate", exc)
-            return False
-        if not self._join_process(
-            process,
-            PROCESS_TERMINATE_JOIN_TIMEOUT_SEC,
-            operation="join after terminate",
+        for operation, timeout in (
+            ("terminate", PROCESS_TERMINATE_JOIN_TIMEOUT_SEC),
+            ("kill", PROCESS_KILL_JOIN_TIMEOUT_SEC),
         ):
-            return False
-        alive = self._query_process_alive(
-            process,
-            operation="is_alive after terminate",
-        )
-        if alive is None:
-            return False
-        if not alive:
-            return self._release_reaped_process(process)
-
-        if not hasattr(process, "kill"):
-            self._publish_cleanup_retry(
-                "Child process is still alive and kill() is unavailable."
+            if operation == "kill" and not hasattr(process, "kill"):
+                self._publish_cleanup_retry(
+                    "Child process is still alive and kill() is unavailable."
+                )
+                return False
+            try:
+                if operation == "terminate":
+                    process.terminate()
+                else:
+                    process.kill()
+            except Exception as exc:
+                self._publish_cleanup_exception(operation, exc)
+                return False
+            if not self._join_process(
+                process, timeout, operation=f"join after {operation}"
+            ):
+                return False
+            alive = self._query_process_alive(
+                process, operation=f"is_alive after {operation}"
             )
-            return False
-        try:
-            process.kill()
-        except Exception as exc:
-            self._publish_cleanup_exception("kill", exc)
-            return False
-        if not self._join_process(
-            process,
-            PROCESS_KILL_JOIN_TIMEOUT_SEC,
-            operation="join after kill",
-        ):
-            return False
-        alive = self._query_process_alive(
-            process,
-            operation="is_alive after kill",
-        )
-        if alive is None:
-            return False
-        if alive:
-            self._publish_cleanup_retry("Child process is still alive after kill().")
-            return False
-        return self._release_reaped_process(process)
+            if alive is None:
+                return False
+            if not alive:
+                return self._close_process_handle(process)
+
+        self._publish_cleanup_retry("Child process is still alive after kill().")
+        return False
 
     def _begin_cleanup_attempt(self) -> None:
         self._cleanup_attempts = int(getattr(self, "_cleanup_attempts", 0)) + 1
@@ -640,7 +585,7 @@ class DownloadWorker(QObject):
 
     def _query_process_alive(
         self,
-        process: _DownloadProcess,
+        process: BaseProcess,
         *,
         operation: str,
     ) -> bool | None:
@@ -652,7 +597,7 @@ class DownloadWorker(QObject):
 
     def _join_process(
         self,
-        process: _DownloadProcess,
+        process: BaseProcess,
         timeout_sec: float,
         *,
         operation: str,
@@ -664,35 +609,24 @@ class DownloadWorker(QObject):
             return False
         return True
 
-    def _release_reaped_process(self, process: _DownloadProcess) -> bool:
-        """Release ownership only after join and a reliable dead observation."""
+    def _close_process_handle(self, process: BaseProcess) -> bool:
+        """Close only after a verified reap or when no child was ever observed."""
         if self._process is not process:
             return self._process is None
+        reaped = self._child_start_confirmed
         try:
             process.close()
         except Exception as exc:
-            self._publish_cleanup_exception("close reaped handle", exc)
+            self._publish_cleanup_exception(
+                "close reaped handle" if reaped else "close unstarted handle", exc
+            )
             return False
         self._process = None
         self._publish_cleanup_state(
             ProcessCleanupPhase.REAPED,
-            "Model download subprocess cleanup completed.",
-        )
-        return True
-
-    def _release_unstarted_process(self, process: _DownloadProcess) -> bool:
-        """Release a Process object only when no child was ever observed."""
-        if self._process is not process:
-            return self._process is None
-        try:
-            process.close()
-        except Exception as exc:
-            self._publish_cleanup_exception("close unstarted handle", exc)
-            return False
-        self._process = None
-        self._publish_cleanup_state(
-            ProcessCleanupPhase.REAPED,
-            "Model download process handle cleanup completed.",
+            "Model download subprocess cleanup completed."
+            if reaped
+            else "Model download process handle cleanup completed.",
         )
         return True
 
@@ -736,30 +670,18 @@ class DownloadWorker(QObject):
         if callable(emit):
             emit(snapshot)
 
-    @property
-    def cleanup_snapshot(self) -> ProcessCleanupSnapshot:
-        return getattr(
-            self,
-            "_cleanup_snapshot",
-            ProcessCleanupSnapshot(ProcessCleanupPhase.IDLE),
-        )
-
-    def _reap_process(
-        self,
-        max_attempts: int = PROCESS_CLEANUP_MAX_ATTEMPTS,
-    ) -> bool:
+    def _reap_process(self) -> bool:
         """Run a bounded cleanup cycle while retaining unresolved ownership."""
         process = self._process
         if not process:
             return True
 
-        attempt_limit = max(1, int(max_attempts))
-        for attempt_index in range(attempt_limit):
+        for attempt_index in range(PROCESS_CLEANUP_MAX_ATTEMPTS):
             if self._terminate_process():
                 return True
             if self._process is not process:
                 return self._process is None
-            if attempt_index + 1 < attempt_limit:
+            if attempt_index + 1 < PROCESS_CLEANUP_MAX_ATTEMPTS:
                 time.sleep(PROCESS_CLEANUP_RETRY_DELAY_SEC)
 
         last_diagnostic = self._cleanup_snapshot.diagnostic_message

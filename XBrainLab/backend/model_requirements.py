@@ -81,6 +81,33 @@ def minimum_samples_for_model(
     )
 
 
+def require_model_samples(
+    model_name: str,
+    samples: int,
+    *,
+    sfreq: float,
+    model_params: dict[str, Any] | None = None,
+) -> None:
+    """Enforce the same sample boundary used by model readiness."""
+    requirement = minimum_samples_for_model(
+        model_name, sfreq=sfreq, model_params=model_params
+    )
+    if requirement is None:
+        return
+    if requirement.unsupported_reason:
+        raise ValueError(requirement.unsupported_reason)
+    if samples < requirement.min_samples:
+        raise ValueError(
+            f"Epoch duration is too short for {requirement.model_name}. "
+            f"Current: {samples} samples ({samples / sfreq:.3f}s at {sfreq}Hz). "
+            f"Minimum required: {requirement.min_samples} samples "
+            f"({requirement.min_duration_seconds:.3f}s). "
+            f"Please increase epoch length (tmax-tmin) to at least "
+            f"{requirement.min_duration_seconds:.2f}s or use a lower "
+            "sampling frequency."
+        )
+
+
 def _positive_int(value: Any, *, default: int) -> int:
     try:
         parsed = int(value)

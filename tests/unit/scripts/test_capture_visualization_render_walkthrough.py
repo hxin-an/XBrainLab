@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,47 +12,45 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from PIL import Image
 from PyQt6.QtCore import QTimer
+from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from scripts.dev import capture_visualization_render_walkthrough as capture_script
-from scripts.dev.capture_visualization_render_walkthrough import (
-    RENDER_TAB_SPECS,
+from scripts.validation import (
+    capture_visualization_render_walkthrough as capture_script,
+)
+from scripts.validation.capture_artifacts import (
+    source_identity_digest,
+)
+from scripts.validation.capture_visualization_render_walkthrough import (
     ROOT,
-    THREE_D_TAB_SPECS,
-    _artifact_metadata_for_runtime,
     _artifact_path,
     _capture_matplotlib_window,
-    _claim_boundary_for_runtime,
-    _command_payload,
     _compose_native_framebuffer,
     _compute_saliency_for_capture,
-    _content_addressed_screenshot_path,
     _control_label_pair_gaps,
     _explanation_context_from_panel,
     _matplotlib_layout_evidence,
-    _normalize_png_artifact,
     _prepare_tiny_trained_state,
     _provenance_context_matches,
+    _read_screenshot,
+    _runtime_claims,
+    _screenshot_record,
     _screenshot_region_evidence,
     _three_d_runtime_contract,
-    _validate_screenshot,
     _visible_label_text,
     _wait_for_3d_capture_terminal_state,
     _wait_for_saliency_render,
-    render_markdown,
     stable_artifact_payload,
     validate_visualization_render_payload,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    source_identity_digest,
 )
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
@@ -61,7 +60,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.montage_capability import (
     montage_geometry_capabilities,
 )
-from XBrainLab.backend.application.results import ErrorType
+from XBrainLab.backend.study import Study
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 
 
@@ -69,13 +68,16 @@ from XBrainLab.ui.interaction_outcome import InteractionOutcome
 def test_failed_training_preparation_releases_real_service_and_exception_hook(
     qapp, tmp_path, monkeypatch, unexpected
 ) -> None:
-    from XBrainLab.backend import study as study_module
-    from XBrainLab.backend.application import get_application_service
+    services = []
+    get_service = capture_script.get_application_service
 
-    study = study_module.Study()
-    service = get_application_service(study)
+    def observe_service(study):
+        service = get_service(study)
+        services.append(service)
+        return service
+
     original_hook = capture_script.sys.excepthook
-    monkeypatch.setattr(study_module, "Study", lambda: study)
+    monkeypatch.setattr(capture_script, "get_application_service", observe_service)
     monkeypatch.setattr(capture_script, "collect_source_identity", lambda *_a, **_k: {})
     if unexpected:
 
@@ -85,31 +87,52 @@ def test_failed_training_preparation_releases_real_service_and_exception_hook(
         monkeypatch.setattr(
             capture_script, "prepare_training_dataset_ready_state", fail_preparation
         )
+
+    def capture():
+        return capture_script.run_visualization_render_walkthrough(
+            qapp,
+            tmp_path,
+            tmp_path / "training",
+            1,
+            source_path=tmp_path / "missing.fif",
+        )
+
     try:
         if unexpected:
             with pytest.raises(OSError, match="preparation failed"):
-                capture_script.run_visualization_render_walkthrough(
-                    qapp,
-                    tmp_path,
-                    tmp_path / "training",
-                    1,
-                    source_path=tmp_path / "missing.fif",
-                )
+                capture()
         else:
-            payload = capture_script.run_visualization_render_walkthrough(
-                qapp,
-                tmp_path,
-                tmp_path / "training",
-                1,
-                source_path=tmp_path / "missing.fif",
-            )
+            payload = capture()
             assert payload["status"] == "failed"
             assert payload["failure_reason"] == "Dataset preparation failed."
-        assert service.is_closed
+        assert services and all(service.is_closed for service in services)
         assert capture_script.sys.excepthook is original_hook
     finally:
-        service.close()
+        for service in services:
+            service.close()
         capture_script.sys.excepthook = original_hook
+
+
+def test_failed_capture_leaves_subsequent_dialogs_alone(
+    qtbot, qapp, tmp_path, monkeypatch
+):
+    def fail_layout(*_args):
+        raise RuntimeError("layout failed")
+
+    monkeypatch.setattr(capture_script, "_prepare_tiny_trained_state", lambda *_: True)
+    monkeypatch.setattr(
+        capture_script, "settle_window_geometry_for_capture", fail_layout
+    )
+    source = capture_script.write_training_ready_raw_fif(tmp_path / "test_raw.fif")
+    with pytest.raises(RuntimeError, match="layout failed"):
+        capture_script.run_visualization_render_walkthrough(
+            qapp, tmp_path, tmp_path / "training", 1, source_path=source
+        )
+    dialog = QMessageBox()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.wait(200)
+    assert dialog.isVisible()
 
 
 def test_main_output_failure_preserves_exception_hook(tmp_path, monkeypatch):
@@ -186,9 +209,6 @@ def test_main_preserves_training_directory_on_rerun(
         assert capture_script.main() == exit_code
         artifact = json.loads((output_dir / capture_script.JSON_ARTIFACT).read_text())
         assert artifact["status"] == status
-        assert f"- status: `{status}`" in (
-            output_dir / capture_script.MD_ARTIFACT
-        ).read_text(encoding="utf-8")
     assert len(calls) == 2
     assert sources[0] != sources[1]
     assert all(not source.parent.exists() for source in sources)
@@ -212,26 +232,13 @@ def test_capture_saliency_uses_explicit_panel_action_and_waits_for_terminal(
             )
             return InteractionOutcome.accepted("Saliency computation started.")
 
-    class State:
-        @staticmethod
-        def to_dict():
-            return {
-                "visualization": {
-                    "saliency_available": (
-                        button.property("operationPhase") == "completed"
-                    )
-                }
-            }
+    def snapshot():
+        ready = button.property("operationPhase") == "completed"
+        return {"visualization": {"saliency_available": ready}}
 
     panel = Panel()
-    service = SimpleNamespace(get_state=lambda: State())
-
-    evidence = _compute_saliency_for_capture(
-        qapp,
-        panel,
-        service,
-        timeout_seconds=1,
-    )
+    service = SimpleNamespace(get_state=lambda: SimpleNamespace(to_dict=snapshot))
+    evidence = _compute_saliency_for_capture(qapp, panel, service, timeout_seconds=1)
 
     assert panel.compute_calls == 1
     assert evidence == {
@@ -254,140 +261,120 @@ def test_explanation_context_comes_from_information_control(qapp) -> None:
 
 def test_visualization_provenance_contract_requires_result_identity() -> None:
     aggregation = "True class · Mean over EEG epochs"
-    assert _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(aggregation, aggregation)
-    assert not _provenance_context_matches(
-        "Fold 1 · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 (Subject-0-1) · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 0 · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 () · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 (Subject-0-1) stale · Run 1 · " + aggregation,
-        aggregation,
-    )
+    for prefix, valid in (
+        ("A01T.gdf +2 files · Fold 1 · Run 1 · ", True),
+        ("A01T.gdf +2 files · Fold 1 (Subject-0-1) · Run 1 · ", True),
+        ("", False),
+        ("Fold 1 · Run 1 · ", False),
+        ("A01T.gdf +2 files · Fold 0 · Run 1 · ", False),
+        ("A01T.gdf +2 files · Fold 1 () · Run 1 · ", False),
+        ("A01T.gdf +2 files · Fold 1 (Subject-0-1) stale · Run 1 · ", False),
+    ):
+        assert (
+            _provenance_context_matches(prefix + aggregation, aggregation) is valid
+        ), prefix
 
 
-def test_wait_for_saliency_render_observes_worker_completion(qapp) -> None:
-    widget = SimpleNamespace(
-        _render_workers={1: object()},
-        error_label=QLabel("Rendering saliency..."),
-    )
+@pytest.fixture
+def render_panel(qapp):
+    view = cast(Any, QWidget())
+    view.active_render_generation = 2
+    view.canvas = QLabel(view)
+    view.canvas.show()
+    view.error_label = QLabel("Rendering saliency...", view)
+    view.error_label.hide()
+    view.native_render_work_idle = lambda: True
 
-    def finish() -> None:
-        widget._render_workers.clear()
-        widget.error_label.setText("")
+    tabs = QTabWidget()
+    tabs.addTab(view, "Saliency Map")
+    tabs.show()
+
+    def refresh(index):
+        # The panel coalesces duplicate requests until the terminal callback.
+        if tabs.widget(index) not in panel._native_render_bindings:
+            view.active_render_generation += 1
+
+    panel = SimpleNamespace(
+        tabs=tabs,
+        _native_render_bindings={},
+        on_tab_changed=refresh,
+    )
+    yield panel, view
+    tabs.close()
+
+
+def test_capture_refreshes_only_after_existing_render_finishes(qapp, render_panel):
+    panel, view = render_panel
+    panel._native_render_bindings[view] = object()
+    QTimer.singleShot(10, panel._native_render_bindings.clear)
+
+    assert _wait_for_saliency_render(qapp, panel, 0, timeout_ms=1000)
+    assert view.active_render_generation == 3
+
+
+@pytest.mark.parametrize("pending", ["previous", "worker", "stale", "hidden"])
+def test_capture_rejects_unfinished_or_stale_render(qapp, render_panel, pending):
+    panel, view = render_panel
+    if pending == "previous":
+        panel._native_render_bindings[view] = object()
+    elif pending == "worker":
+        view.native_render_work_idle = lambda: False
+    elif pending == "stale":
+        panel.on_tab_changed = lambda index: None
+    else:
+        panel.tabs.setCurrentIndex(panel.tabs.addTab(QWidget(), "Other"))
+    assert not _wait_for_saliency_render(qapp, panel, 0, timeout_ms=20)
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_capture_deadline_includes_event_delivery(render_panel, monkeypatch, busy):
+    panel, view = render_panel
+    if busy:
+        panel._native_render_bindings[view] = object()
+
+    def finish():
+        panel._native_render_bindings.clear()
+        clock.monotonic = lambda: 2.0
+
+    clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None)
+    monkeypatch.setattr(capture_script, "time", clock)
+    app = cast(Any, SimpleNamespace(processEvents=finish))
+    assert not _wait_for_saliency_render(app, panel, 0, timeout_ms=1000)
+    assert view.active_render_generation == (2 if busy else 3)
+
+
+def test_capture_waits_for_worker_despite_visible_canvas(qapp, render_panel):
+    panel, view = render_panel
+    view.native_render_work_idle = lambda: False
+
+    def finish():
+        view.native_render_work_idle = lambda: True
 
     QTimer.singleShot(10, finish)
-
-    assert _wait_for_saliency_render(qapp, widget, timeout_ms=1000)
-
-
-def test_wait_for_saliency_render_times_out_while_worker_is_pending(qapp) -> None:
-    widget = SimpleNamespace(
-        _render_workers={1: object()},
-        error_label=QLabel("Rendering saliency..."),
-    )
-
-    assert not _wait_for_saliency_render(qapp, widget, timeout_ms=1)
-
-
-def test_wait_for_saliency_render_ignores_hidden_stale_loading_text(qapp) -> None:
-    label = QLabel("Rendering saliency...")
-    label.hide()
-    widget = SimpleNamespace(
-        _render_workers={},
-        error_label=label,
-    )
-
-    started_at = time.monotonic()
-
-    assert _wait_for_saliency_render(qapp, widget, timeout_ms=1000)
-    assert time.monotonic() - started_at < 0.1
-
-
-def test_wait_for_saliency_render_requires_target_generation_and_visible_canvas(
-    qapp,
-) -> None:
-    canvas = QLabel()
-    canvas.hide()
-    error_label = QLabel()
-    error_label.hide()
-    widget = SimpleNamespace(
-        _plot_generation=2,
-        _render_workers={},
-        error_label=error_label,
-        canvas=canvas,
-    )
-
-    def publish_target_render() -> None:
-        widget._plot_generation = 3
-        canvas.show()
-
-    QTimer.singleShot(10, publish_target_render)
-
-    assert _wait_for_saliency_render(
-        qapp,
-        widget,
-        timeout_ms=1000,
-        minimum_generation=3,
-        require_visible_result=True,
-    )
+    assert _wait_for_saliency_render(qapp, panel, 0, timeout_ms=1000)
+    assert view.native_render_work_idle()
 
 
 @pytest.mark.parametrize(
     "loading_message",
     [
+        "Rendering saliency...",
         "Loading saliency visualization...",
         "Preparing the All Folds saliency summary...",
     ],
 )
-def test_wait_for_saliency_render_waits_through_backend_loading_label(
-    qapp,
-    loading_message: str,
-) -> None:
-    canvas = QLabel()
-    canvas.hide()
-    error_label = QLabel(loading_message)
-    error_label.show()
-    widget = SimpleNamespace(
-        _plot_generation=3,
-        _render_workers={},
-        error_label=error_label,
-        canvas=canvas,
-    )
-
-    def publish_visible_canvas() -> None:
-        error_label.hide()
-        canvas.show()
-
-    QTimer.singleShot(10, publish_visible_canvas)
-
-    assert _wait_for_saliency_render(
-        qapp,
-        widget,
-        timeout_ms=1000,
-        minimum_generation=3,
-        require_visible_result=True,
-    )
-    assert canvas.isVisible()
+def test_capture_waits_for_loading_text_to_be_hidden(
+    qapp, render_panel, loading_message
+):
+    panel, view = render_panel
+    view.error_label.setText(loading_message)
+    view.error_label.show()
+    QTimer.singleShot(10, view.error_label.hide)
+    assert _wait_for_saliency_render(qapp, panel, 0, timeout_ms=1000)
+    assert view.error_label.isHidden()
 
 
 def test_wait_for_3d_capture_observes_runtime_probe_terminal_state(qapp) -> None:
-    expected_reason = THREE_D_TAB_SPECS[0]["expected_reason"]
     widget = cast(Any, QWidget())
     label = QLabel("Checking 3D runtime...", widget)
     label.show()
@@ -409,8 +396,6 @@ def test_wait_for_3d_capture_observes_runtime_probe_terminal_state(qapp) -> None
     terminal = _wait_for_3d_capture_terminal_state(
         qapp,
         widget,
-        expected_outcome="blocked",
-        expected_reason=expected_reason,
         timeout_ms=2000,
     )
 
@@ -445,52 +430,60 @@ def test_three_d_runtime_contract_requires_interactive_render_on_xcb() -> None:
     assert contract["capture_method"] == "vtk_framebuffer_composite"
 
 
-def test_native_framebuffer_composite_places_render_in_plotter_geometry(
-    tmp_path,
-) -> None:
-    screenshot = tmp_path / "window.png"
-    Image.new("RGB", (200, 120), (24, 28, 32)).save(screenshot)
+def test_native_framebuffer_composite_places_render_in_plotter_geometry() -> None:
+    image = Image.new("RGB", (200, 120), (24, 28, 32))
     framebuffer = np.zeros((30, 40, 3), dtype=np.uint8)
     framebuffer[:, :, 0] = 180
     framebuffer[:, :, 1] = 70
     framebuffer[:, :, 2] = 45
 
     _compose_native_framebuffer(
-        screenshot,
+        image,
         framebuffer,
         region_geometry={"x": 20, "y": 10, "width": 80, "height": 60},
         window_size={"width": 200, "height": 120},
     )
 
-    with Image.open(screenshot) as image:
-        assert image.getpixel((10, 10)) == (24, 28, 32)
-        assert image.getpixel((60, 40)) == (180, 70, 45)
+    assert image.getpixel((10, 10)) == (24, 28, 32)
+    assert image.getpixel((60, 40)) == (180, 70, 45)
 
 
+class _FramebufferCanvas(QWidget):
+    def draw(self) -> None:
+        return None
+
+    def buffer_rgba(self) -> np.ndarray:
+        frame = np.zeros((60, 160, 4), dtype=np.uint8)
+        frame[:, :, 0] = 180
+        frame[:, :, 1] = 70
+        frame[:, :, 2] = 45
+        frame[:, :, 3] = 255
+        return frame
+
+
+@pytest.mark.parametrize("fallback", [False, True])
 def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     qapp,
     tmp_path,
+    fallback,
+    monkeypatch,
 ) -> None:
-    class FramebufferCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            frame = np.zeros((60, 160, 4), dtype=np.uint8)
-            frame[:, :, 0] = 180
-            frame[:, :, 1] = 70
-            frame[:, :, 2] = 45
-            frame[:, :, 3] = 255
-            return frame
-
     window = QMainWindow()
     content = QWidget()
     layout = QVBoxLayout(content)
     header = QLabel("Visualization shell")
     header.setStyleSheet("background: rgb(40, 45, 50); color: white;")
     header.setFixedHeight(30)
-    canvas = FramebufferCanvas()
-    canvas.setStyleSheet("background: rgb(16, 18, 20);")
+    canvas = _FramebufferCanvas()
+    if fallback:
+
+        def released():
+            raise RuntimeError("renderer was released")
+
+        monkeypatch.setattr(canvas, "buffer_rgba", released)
+        canvas.setStyleSheet("background: rgb(160, 80, 55);")
+    else:
+        canvas.setStyleSheet("background: rgb(16, 18, 20);")
     canvas.setMinimumSize(160, 160)
     footer = QLabel("Application status")
     footer.setStyleSheet("background: rgb(35, 40, 45); color: white;")
@@ -510,79 +503,27 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
         canvas,
         screenshot,
         canvas_geometry=geometry,
-        validate_complete=False,
     )
 
     assert capture_code == 0
     assert canvas.isVisible()
     with Image.open(screenshot) as image:
-        assert image.getpixel((120, 120)) == (180, 70, 45)
-        assert image.getpixel((20, 15)) != (180, 70, 45)
+        expected = (160, 80, 55) if fallback else (180, 70, 45)
+        assert image.getpixel((120, 120)) == expected
+        assert image.getpixel((20, 15)) != expected
 
 
-def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
-    qapp,
-    tmp_path,
-) -> None:
-    class QtOnlyCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            raise RuntimeError("renderer was released")
-
-    window = QMainWindow()
-    content = QWidget()
-    layout = QVBoxLayout(content)
-    canvas = QtOnlyCanvas()
-    canvas.setStyleSheet("background: rgb(180, 70, 45);")
-    canvas.setMinimumSize(160, 160)
-    layout.addWidget(canvas)
-    window.setCentralWidget(content)
-    window.resize(240, 240)
-    window.show()
-    qapp.processEvents()
-    geometry = capture_script._widget_geometry(canvas, window)
-    screenshot = tmp_path / "qt-canvas-fallback.png"
-
-    capture_code = _capture_matplotlib_window(
-        window,
-        canvas,
-        screenshot,
-        canvas_geometry=geometry,
-        validate_complete=False,
-    )
-
-    assert capture_code == 0
-    assert canvas.isVisible()
-    with Image.open(screenshot) as image:
-        red, green, blue = image.getpixel((120, 120))
-        assert red > green > blue
-
-
+@pytest.mark.parametrize("missing_scrollbar", [False, True])
 def test_matplotlib_window_capture_preserves_scroll_area_canvas(
-    qapp,
-    tmp_path,
+    qapp, tmp_path, monkeypatch, missing_scrollbar
 ) -> None:
-    class FramebufferCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            frame = np.zeros((60, 160, 4), dtype=np.uint8)
-            frame[:, :, 0] = 180
-            frame[:, :, 1] = 70
-            frame[:, :, 2] = 45
-            frame[:, :, 3] = 255
-            return frame
-
     window = QMainWindow()
     content = QWidget()
     layout = QHBoxLayout(content)
     scroll_area = QScrollArea()
     scroll_area.setWidgetResizable(False)
-    canvas = FramebufferCanvas()
-    canvas.setFixedSize(260, 180)
+    canvas = _FramebufferCanvas()
+    canvas.setFixedSize(460, 380)
     scroll_area.setWidget(canvas)
     sidebar = QLabel("Sidebar")
     sidebar.setStyleSheet("background: rgb(20, 150, 40); color: white;")
@@ -593,22 +534,45 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     window.resize(340, 240)
     window.show()
     qapp.processEvents()
+    horizontal = scroll_area.horizontalScrollBar()
+    vertical = scroll_area.verticalScrollBar()
+    assert horizontal is not None and vertical is not None
+    horizontal.setValue(33)
+    vertical.setValue(47)
+    assert (horizontal.value(), vertical.value()) == (33, 47)
     geometry = capture_script._widget_geometry(canvas, window)
     screenshot = tmp_path / "scrollable-matplotlib-window.png"
 
+    captured_scroll = []
+    capture_window = capture_script._grab_window
+
+    def observe_capture(*args, **kwargs):
+        captured_scroll.append((horizontal.value(), vertical.value()))
+        return capture_window(*args, **kwargs)
+
+    monkeypatch.setattr(capture_script, "_grab_window", observe_capture)
+    if missing_scrollbar:
+        monkeypatch.setattr(scroll_area, "horizontalScrollBar", lambda: None)
     capture_code = _capture_matplotlib_window(
         window,
         canvas,
         screenshot,
         canvas_geometry=geometry,
-        validate_complete=False,
     )
 
-    assert capture_code == 0
+    assert captured_scroll == ([] if missing_scrollbar else [(33, 47)])
+    assert capture_code == (3 if missing_scrollbar else 0)
+    assert (horizontal.value(), vertical.value()) == (33, 47)
     assert scroll_area.widget() is canvas
     assert canvas.isVisible()
+    if missing_scrollbar:
+        assert not screenshot.exists()
+        return
     with Image.open(screenshot) as image:
-        red, green, blue = image.getpixel((300, 120))
+        assert image.getpixel((geometry["x"] + 10, geometry["y"] + 10)) == (180, 70, 45)
+        pixel = image.getpixel((300, 120))
+        assert isinstance(pixel, tuple) and len(pixel) == 3
+        red, green, blue = pixel
         assert green > blue > red
 
 
@@ -623,10 +587,8 @@ def test_three_d_artifact_claims_follow_the_actual_runtime(platform_name) -> Non
         environment={"QT_QPA_PLATFORM": platform_name},
     )
 
-    blocked_metadata = _artifact_metadata_for_runtime(blocked)
-    interactive_metadata = _artifact_metadata_for_runtime(interactive)
-    blocked_boundary = _claim_boundary_for_runtime(blocked)
-    interactive_boundary = _claim_boundary_for_runtime(interactive)
+    blocked_metadata, blocked_boundary = _runtime_claims(blocked)
+    interactive_metadata, interactive_boundary = _runtime_claims(interactive)
 
     assert "offscreen" in blocked_metadata["environment"]
     assert "3D blocked state" in blocked_metadata["supports"]
@@ -643,43 +605,48 @@ def test_three_d_artifact_claims_follow_the_actual_runtime(platform_name) -> Non
     )
 
 
+class _Plotter(QWidget):
+    """Real widget geometry with a controlled VTK publication boundary."""
+
+    def __init__(self, parent: QWidget, *, rendered: bool):
+        super().__init__(parent)
+        self.rendered = rendered
+
+        def size():
+            return self.width(), self.height()
+
+        self.render_window = SimpleNamespace(
+            GetActualSize=size,
+            GetSize=size,
+            GetNeverRendered=lambda: int(not self.rendered),
+        )
+        actors = SimpleNamespace(GetNumberOfItems=lambda: 2 if self.rendered else 0)
+        self.renderer = SimpleNamespace(
+            GetActors=lambda: actors,
+            GetLastRenderTimeInSeconds=lambda: 0.01 if self.rendered else 0.0,
+        )
+
+    def overlay_viewport(self):
+        """Follow the live plotter when a delayed resize or replacement arrives."""
+        return (
+            1 - 128 / self.width(),
+            1 - 128 / self.height(),
+            1 - 16 / self.width(),
+            1 - 16 / self.height(),
+        )
+
+
 def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
     qapp,
+    qtbot,
 ) -> None:
-    class FakeRenderWindow:
-        never_rendered = 1
-
-        def GetNeverRendered(self):
-            return self.never_rendered
-
-        @staticmethod
-        def GetSize():
-            return (640, 480)
-
-    class FakeActors:
-        count = 0
-
-        def GetNumberOfItems(self):
-            return self.count
-
-    class FakeRenderer:
-        render_time = 0.0
-        actors = FakeActors()
-
-        def GetActors(self):
-            return self.actors
-
-        def GetLastRenderTimeInSeconds(self):
-            return self.render_time
-
     window = QWidget()
+    qtbot.addWidget(window)
     window.resize(800, 600)
     window.show()
-    plotter = cast(Any, QWidget(window))
+    plotter = _Plotter(window, rendered=False)
     plotter.setGeometry(20, 20, 640, 480)
     plotter.show()
-    plotter.render_window = FakeRenderWindow()
-    plotter.renderer = FakeRenderer()
     widget = cast(Any, QWidget(window))
     widget.setGeometry(0, 0, 800, 600)
     widget.show()
@@ -691,24 +658,15 @@ def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
         qapp,
         widget,
         window=window,
-        expected_outcome="rendered",
-        expected_reason="unused",
         timeout_ms=1,
     )
     assert incomplete["settled"] is False
 
-    def publish_render() -> None:
-        plotter.render_window.never_rendered = 0
-        plotter.renderer.actors.count = 2
-        plotter.renderer.render_time = 0.01
-
-    QTimer.singleShot(10, publish_render)
+    QTimer.singleShot(10, lambda: setattr(plotter, "rendered", True))
     terminal = _wait_for_3d_capture_terminal_state(
         qapp,
         widget,
         window=window,
-        expected_outcome="rendered",
-        expected_reason="unused",
         timeout_ms=1000,
     )
 
@@ -718,320 +676,53 @@ def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
     assert terminal["render_evidence"]["render_window_rendered"] is True
 
 
-def _source_identity() -> dict[str, object]:
-    identity: dict[str, object] = {
-        "version": 3,
-        "repo_root": str(ROOT),
-        "branch": "test-branch",
-        "commit_sha": "a" * 40,
-        "head_tree_sha": "b" * 40,
-        "dirty": True,
-        "dirty_digest": "c" * 64,
-        "source_content_digest": "d" * 64,
-        "untracked_source_count": 1,
-        "excluded_generated_prefixes": ["artifacts/"],
-        "excluded_local_paths": ["settings.json"],
-        "included_file_policy": "all-non-generated-tracked-and-untracked-files",
-        "error": "",
-    }
-    identity["source_digest"] = source_identity_digest(identity)
-    return identity
+@pytest.fixture(scope="module")
+def rendered_report(offscreen_capture):
+    output = offscreen_capture(capture_script, training=True)
+    report = (output / capture_script.JSON_ARTIFACT).read_bytes()
+    assert validate_visualization_render_payload(json.loads(report)) == (True, "")
+    return report
 
 
-def _transform_controls(tab: str, *, absolute_visible: bool) -> dict[str, object]:
-    return {
-        "ok": True,
-        "tab": tab,
-        "absolute": {
-            "visible": absolute_visible,
-            "enabled": absolute_visible,
-            "checked": True,
-            "grid_position": [0, 7, 1, 1] if absolute_visible else [],
-        },
-        "normalize": {
-            "visible": True,
-            "enabled": True,
-            "checked": True,
-            "grid_position": [0, 6, 1, 1],
-        },
-        "selector_geometry": {
-            "plan": [10, 12, 160, 28],
-            "run": [190, 12, 120, 28],
-            "method": [330, 12, 170, 28],
-        },
-    }
+@pytest.fixture
+def payload(rendered_report):
+    # Reparse per test. Only tests editing the file bytes need their own PNG.
+    return json.loads(rendered_report)
 
 
-def _base_payload():
-    source_identity = _source_identity()
-    return {
-        "status": "passed",
-        "failure_reason": "",
-        "source_identity_at_start": source_identity,
-        "source_identity_at_completion": source_identity.copy(),
-        "source_identity": source_identity.copy(),
-        "source_capture": {
-            "branch": "test-branch",
-            "commit_sha": "a" * 40,
-            "head_tree_sha": "b" * 40,
-            "dirty": True,
-            "dirty_digest": "c" * 64,
-            "source_content_digest": "d" * 64,
-            "source_digest_at_start": source_identity["source_digest"],
-            "source_digest_at_completion": source_identity["source_digest"],
-        },
-        "source_path": "/tmp/source.fif",
-        "training_output_dir": "/tmp/xbrainlab-viz-output",
-        "dataset_preparation": {"ok": True, "commands": []},
-        "training": {
-            "commands": [
-                {"command": "configure_training", "ok": True},
-                {"command": "train", "ok": True},
-                {"command": "saliency", "ok": True},
-            ],
-            "finished_run_count": 1,
-            "metrics_available": True,
-            "saliency_available": True,
-        },
-        "application_visualize": {
-            "ok": True,
-            "diagnostics": {
-                "available_views": [
-                    "saliency map",
-                    "spectrogram",
-                    "topographic map",
-                    "3D plot",
-                ],
-            },
-        },
-        "saliency_compute": {
-            "ok": True,
-            "action_status": "accepted",
-            "action_message": "Saliency computation started.",
-            "operation_phase": "completed",
-            "saliency_available": True,
-        },
-        "three_d_runtime": {
-            "qt_platform": "offscreen",
-            "configured_qt_platform": "offscreen",
-            "pyvista_off_screen": True,
-            "interactive_display": False,
-            "expected_outcome": "blocked",
-            "capture_method": "qt_widget_render",
-        },
-        "renders": [
-            {
-                "tab": "Saliency Map",
-                "transform_controls": _transform_controls(
-                    "Saliency Map", absolute_visible=True
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean over EEG epochs"
-                ),
-                "screenshot": "map.png",
-                "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True},
-                "screenshot_region": {"ok": True},
-            },
-            {
-                "tab": "Spectrogram",
-                "transform_controls": _transform_controls(
-                    "Spectrogram", absolute_visible=False
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean magnitude over EEG epochs and channels"
-                ),
-                "screenshot": "spectrogram.png",
-                "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True},
-                "screenshot_region": {"ok": True},
-            },
-            {
-                "tab": "Topographic Map",
-                "transform_controls": _transform_controls(
-                    "Topographic Map", absolute_visible=True
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean over EEG epochs and time"
-                ),
-                "screenshot": "topomap.png",
-                "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True, "right_margin_pixels": 12.0},
-                "screenshot_region": {"ok": True},
-            },
-        ],
-        "blocked_renders": [
-            {
-                "tab": "3D Plot",
-                "screenshot": "3d-blocked.png",
-                "ok": True,
-                "blocked_reason": (
-                    "3D rendering requires an interactive OpenGL desktop session."
-                ),
-                "message_evidence": {"ok": True},
-                "screenshot_region": {"ok": True},
-                "terminal_settled": True,
-                "plotter_created": False,
-            },
-        ],
-        "interactive_renders": [],
-        "final_state": {
-            "dataset": {"available": True},
-            "training": {
-                "has_trainer": True,
-                "is_running": False,
-                "finished_run_count": 1,
-            },
-            "evaluation": {"metrics_available": True},
-            "visualization": {
-                "saliency_configured": True,
-                "saliency_available": True,
-                "montage_available": True,
-            },
-        },
-        "shutdown": {
-            "ok": True,
-            "timed_out": False,
-            "window_visible": False,
-            "snapshot": {
-                "application_closed": True,
-                "pre_close_application_idle": True,
-                "pre_close_remaining_workers": 0,
-                "pre_close_remaining_subprocesses": 0,
-                "close_attempt_id": "capture-close-attempt",
-            },
-        },
-        "ui_state": {
-            "current_panel": "Visualization",
-            "control_layout": {
-                "ok": True,
-                "hidden_or_empty": [],
-                "overlaps": [],
-                "rects": {},
-            },
-        },
-        "uncaught_exceptions": [],
-        "elapsed_seconds": 12.0,
-    }
+@pytest.fixture
+def render_group(payload, orientation_capture_with_delayed_layout):
+    """Only capture a live 3D frame when the test edits an interactive report."""
+
+    def select(group):
+        if group != "interactive_renders":
+            return payload[group]
+        result, _, _ = orientation_capture_with_delayed_layout(
+            layout_delay_ms=10, capture=True
+        )
+        payload["three_d_runtime"] = _three_d_runtime_contract(
+            platform_name="xcb", environment={}
+        )
+        payload["blocked_renders"] = []
+        payload["interactive_renders"] = [result]
+        return payload[group]
+
+    return select
 
 
-def _payload_with_screenshots(tmp_path):
-    payload = _base_payload()
-    for index, item in enumerate(
-        [*payload["renders"], *payload["blocked_renders"]],
-        start=1,
-    ):
-        path = tmp_path / item["screenshot"]
-        image = Image.new("RGB", (160, 120), (30, 30, 30))
-        for x in range(160):
-            image.putpixel((x, 4), (50 + index, 110, 165))
-            image.putpixel((x, 5), (50 + index, 110, 165))
-        for y in range(10, 110, 8):
-            for x in range(112, 154):
-                image.putpixel((x, y), (190, 198, 206))
-        image.save(path)
-        item["screenshot"] = str(path)
-        item["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return payload
-
-
-def _interactive_payload_with_screenshots(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["three_d_runtime"] = {
-        "qt_platform": "xcb",
-        "configured_qt_platform": "xcb",
-        "pyvista_off_screen": False,
-        "interactive_display": True,
-        "expected_outcome": "rendered",
-        "capture_method": "vtk_framebuffer_composite",
-    }
-    payload["blocked_renders"] = []
-    screenshot = tmp_path / "3d-interactive.png"
-    image = Image.new("RGB", (160, 120), (24, 28, 32))
-    for x in range(160):
-        image.putpixel((x, 4), (20, 112, 174))
-        image.putpixel((x, 5), (20, 112, 174))
-    for y in range(16, 108):
-        for x in range(18, 146):
-            image.putpixel(
-                (x, y),
-                (40 + (x % 160), 35 + (y % 120), 190 - (x % 90)),
-            )
-    image.save(screenshot)
-    payload["interactive_renders"] = [
-        {
-            "tab": "3D Plot",
-            "screenshot": str(screenshot),
-            "screenshot_sha256": hashlib.sha256(screenshot.read_bytes()).hexdigest(),
-            "ok": True,
-            "outcome": "rendered",
-            "terminal_settled": True,
-            "plotter_created": True,
-            "plotter_visible": True,
-            "plotter_geometry": {"ok": True},
-            "render_evidence": {
-                "ok": True,
-                "render_window_rendered": True,
-                "render_window_size": {"width": 640, "height": 480},
-                "actor_count": 4,
-                "last_render_seconds": 0.01,
-            },
-            "orientation_bindings": {
-                stage: {
-                    "ok": True,
-                    "reason": "",
-                    "parent_renderer_matches_plotter": True,
-                    "renderer_is_overlay": True,
-                    "renderer_viewport": [0.8, 0.8, 1.0, 1.0],
-                }
-                for stage in (
-                    "initial_render",
-                    "after_resize",
-                    "after_tab_return",
-                )
-            },
-            "screenshot_region": {
-                "ok": True,
-                "unique_color_count": 200,
-                "chromatic_fraction": 0.4,
-                "sentinel_fraction": 0.0,
-            },
-            "capture_method": "vtk_framebuffer_composite",
-        }
-    ]
-    return payload
-
-
-def test_render_tab_specs_cover_matplotlib_saliency_views():
-    assert [spec["tab"] for spec in RENDER_TAB_SPECS] == [
+def test_rendered_tabs_and_commands(payload):
+    assert [render["tab"] for render in payload["renders"]] == [
         "Saliency Map",
         "Spectrogram",
         "Topographic Map",
     ]
-
-
-def test_three_d_tab_specs_cover_blocked_and_interactive_artifacts():
-    assert [spec["tab"] for spec in THREE_D_TAB_SPECS] == ["3D Plot"]
-    assert THREE_D_TAB_SPECS[0]["screenshot"].endswith("3d-blocked.png")
-    assert THREE_D_TAB_SPECS[0]["interactive_screenshot"].endswith("3d-interactive.png")
+    (blocked,) = payload["blocked_renders"]
+    assert blocked["tab"] == "3D Plot"
+    assert Path(blocked["screenshot"]).name.startswith(
+        "visualization-render-3d-blocked-"
+    )
+    assert payload["application_visualize"]["command"] == "visualize"
+    assert payload["application_visualize"]["ok"] is True
 
 
 def test_capture_script_uses_product_qt_runtime_bootstrap() -> None:
@@ -1100,27 +791,20 @@ def test_stable_artifact_payload_masks_runtime_only_values():
     assert payload["elapsed_seconds"] == 9.2
 
 
-def test_validate_visualization_payload_accepts_rendered_tabs(tmp_path):
-    ok, reason = validate_visualization_render_payload(
-        _payload_with_screenshots(tmp_path)
-    )
-
-    assert ok is True, reason
-    assert reason == ""
+def _rejection(payload):
+    ok, reason = validate_visualization_render_payload(payload)
+    assert ok is False
+    return reason
 
 
 @pytest.mark.parametrize("state_kind", ["missing", "empty", "null"])
-def test_validate_visualization_payload_requires_final_state(tmp_path, state_kind):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_final_state(payload, state_kind):
     if state_kind == "missing":
         payload.pop("final_state")
     else:
         payload["final_state"] = {} if state_kind == "empty" else None
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert reason == "Final application state is missing or invalid."
+    assert _rejection(payload) == "Final application state is missing or invalid."
 
 
 @pytest.mark.parametrize(
@@ -1165,9 +849,8 @@ def test_validate_visualization_payload_requires_final_state(tmp_path, state_kin
     ],
 )
 def test_validate_visualization_payload_requires_ready_final_state(
-    tmp_path, section, field, value, reason
+    payload, section, field, value, reason
 ):
-    payload = _payload_with_screenshots(tmp_path)
     payload["final_state"][section][field] = value
 
     assert validate_visualization_render_payload(payload) == (False, reason)
@@ -1197,18 +880,15 @@ def test_validate_visualization_payload_requires_ready_final_state(
         },
     ],
 )
-def test_validate_visualization_payload_requires_clean_shutdown(tmp_path, shutdown):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_clean_shutdown(payload, shutdown):
     payload["shutdown"] = shutdown
 
-    ok, reason = validate_visualization_render_payload(payload)
+    assert (
+        _rejection(payload) == "MainWindow did not publish a clean terminal shutdown."
+    )
 
-    assert ok is False
-    assert reason == "MainWindow did not publish a clean terminal shutdown."
 
-
-def test_validate_visualization_payload_requires_explicit_compute_terminal(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_explicit_compute_terminal(payload):
     payload["saliency_compute"] = {
         "ok": False,
         "action_status": "accepted",
@@ -1216,88 +896,62 @@ def test_validate_visualization_payload_requires_explicit_compute_terminal(tmp_p
         "saliency_available": False,
     }
 
-    ok, reason = validate_visualization_render_payload(payload)
+    assert (
+        _rejection(payload) == "The visible Compute Saliency action did not complete."
+    )
 
-    assert ok is False
-    assert reason == "The visible Compute Saliency action did not complete."
 
-
-def test_validate_visualization_payload_requires_exact_source_identity(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_exact_source_identity(payload):
     payload.pop("source_identity", None)
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "source identity" in reason.lower()
+    assert "source identity" in _rejection(payload).lower()
 
 
-def test_validate_visualization_payload_rejects_source_change_during_capture(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_visualization_rejects_forged_summary_with_matching_source_snapshots(payload):
+    payload["source_capture"]["commit_sha"] = "0" * 40
+
+    assert "source capture summary is inconsistent" in _rejection(payload)
+
+
+def test_validate_visualization_payload_rejects_source_change_during_capture(payload):
     changed = dict(payload["source_identity_at_completion"])
     changed["dirty_digest"] = "f" * 64
     changed["source_digest"] = source_identity_digest(changed)
     payload["source_identity_at_completion"] = changed
     payload["source_identity"] = changed
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+    reason = _rejection(payload)
     assert "source" in reason.lower()
     assert "changed" in reason.lower() or "stale" in reason.lower()
 
 
-def test_validate_visualization_payload_requires_tab_transform_state(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["transform_controls"]["absolute"]["visible"] = True
+@pytest.mark.parametrize(
+    ("tab", "damage", "messages"),
+    [
+        (1, {"visible": True}, ("Spectrogram", "Absolute")),
+        (2, {"visible": False}, ("Topographic Map", "restored")),
+        (1, {"grid_position": [0, 7, 1, 1]}, ("empty Absolute control slot",)),
+    ],
+)
+def test_validate_visualization_payload_requires_tab_transform_state(
+    payload, tab, damage, messages
+):
+    payload["renders"][tab]["transform_controls"]["absolute"].update(damage)
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "Absolute" in reason
-
-
-def test_validate_visualization_payload_requires_absolute_restoration(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["transform_controls"]["absolute"]["visible"] = False
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
-    assert "restored" in reason
+    reason = _rejection(payload)
+    for message in messages:
+        assert message in reason
 
 
-def test_validate_visualization_payload_rejects_hidden_absolute_layout_hole(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["transform_controls"]["absolute"]["grid_position"] = [
-        0,
-        7,
-        1,
-        1,
-    ]
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "empty Absolute control slot" in reason
-
-
-def test_validate_visualization_payload_requires_normalize_before_absolute(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_normalize_before_absolute(payload):
     for render in (payload["renders"][0], payload["renders"][2]):
         render["transform_controls"]["absolute"]["grid_position"] = [0, 6, 1, 1]
         render["transform_controls"]["normalize"]["grid_position"] = [0, 7, 1, 1]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Normalize before Absolute" in reason
+    assert "Normalize before Absolute" in _rejection(payload)
 
 
-def test_validate_visualization_payload_rejects_selector_jump(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_selector_jump(payload):
     payload["renders"][1]["transform_controls"]["selector_geometry"]["method"] = [
         345,
         12,
@@ -1305,373 +959,244 @@ def test_validate_visualization_payload_rejects_selector_jump(tmp_path):
         28,
     ]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "selector geometry" in reason.lower()
+    assert "selector geometry" in _rejection(payload).lower()
 
 
-def test_validate_visualization_payload_requires_each_render_tab(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_each_render_tab(payload):
     payload["renders"] = payload["renders"][:2]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
+    assert "Topographic Map" in _rejection(payload)
 
 
-def test_validate_visualization_payload_rejects_placeholder_canvas(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0]["image_count"] = 0
+@pytest.mark.parametrize(
+    ("tab", "field", "invalid_value", "expected_reason"),
+    [
+        ("Saliency Map", "render_settled", False, "capture timeout"),
+        ("Saliency Map", "axes_count", 0, "rendered axes"),
+        ("Saliency Map", "image_count", 0, "rendered image"),
+        ("Saliency Map", "screenshot_sha256", "0" * 64, "SHA-256"),
+        (
+            "Spectrogram",
+            "screenshot_region",
+            {
+                "ok": False,
+                "reason": "plot region is visually empty",
+                "unique_color_count": 1,
+                "dominant_color_fraction": 1.0,
+            },
+            "visually empty",
+        ),
+        (
+            "Spectrogram",
+            "explanation_context",
+            "Grouped by true class label · Mean across evaluated epochs",
+            "scientific context",
+        ),
+        (
+            "Spectrogram",
+            "artist_layout",
+            {
+                "ok": False,
+                "reason": "axes 0 extends beyond the canvas",
+                "clipped_axes": [0],
+            },
+            "extends beyond the canvas",
+        ),
+        (
+            "Topographic Map",
+            "artist_layout",
+            {"ok": True, "right_margin_pixels": 1.0},
+            "colorbar",
+        ),
+    ],
+)
+def test_validate_visualization_payload_rejects_invalid_tab_evidence(
+    payload, tab, field, invalid_value, expected_reason
+):
+    render = next(item for item in payload["renders"] if item["tab"] == tab)
+    render[field] = invalid_value
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Saliency Map" in reason
-    assert "rendered image" in reason
-
-
-def test_validate_visualization_payload_rejects_blank_render_region(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["screenshot_region"] = {
-        "ok": False,
-        "reason": "plot region is visually empty",
-        "unique_color_count": 1,
-        "dominant_color_fraction": 1.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "visually empty" in reason
-
-
-def test_validate_visualization_payload_rejects_stale_explanation_context(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["explanation_context"] = (
-        "Grouped by true class label · Mean across evaluated epochs"
-    )
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "scientific context" in reason
-
-
-def test_validate_visualization_payload_rejects_duplicate_tab_capture(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["screenshot"] = payload["renders"][1]["screenshot"]
-    payload["renders"][2]["screenshot_sha256"] = payload["renders"][1][
-        "screenshot_sha256"
-    ]
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "identical screenshot" in reason
-
-
-def test_validate_visualization_payload_rejects_clipped_matplotlib_artist(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["artist_layout"] = {
-        "ok": False,
-        "reason": "axes 0 extends beyond the canvas",
-        "clipped_axes": [0],
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "extends beyond the canvas" in reason
+    reason = _rejection(payload)
+    assert tab in reason
+    assert expected_reason in reason
 
 
-def test_validate_visualization_payload_rejects_tight_topomap_colorbar(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["artist_layout"] = {
+@pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
+def test_saved_screenshot_rejects_erased_render_with_valid_digest(
+    payload, tmp_path, group, render_group
+):
+    render = render_group(group)[0]
+    path = Path(render["screenshot"])
+    rect = render["screenshot_region"]["pixel_rect"]
+    box = (rect["x"], rect["y"], rect["x"] + rect["width"], rect["y"] + rect["height"])
+    with Image.open(path) as captured:
+        damaged = captured.copy()
+    damaged.paste((32, 32, 32), box)
+    path = tmp_path / "erased.png"
+    render["screenshot"] = str(path)
+    damaged.save(path)
+    render["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    reason = _rejection(payload)
+    assert "visually empty" in reason, reason
+
+
+@pytest.mark.parametrize(
+    ("group", "geometry"),
+    [
+        ("interactive_renders", "plotter_geometry"),
+        ("blocked_renders", "message_geometry"),
+    ],
+)
+def test_saved_3d_rejects_painted_crop_outside_widget(
+    payload, render_group, group, geometry
+):
+    render = render_group(group)[0]
+    # Leave the PNG and its correctly measured painted crop intact.
+    render[geometry] = {
         "ok": True,
-        "right_margin_pixels": 1.0,
+        "x": 1150 if group == "interactive_renders" else 2,
+        "y": 100 if group == "interactive_renders" else 20,
+        "width": 10,
+        "height": 20,
     }
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
-    assert "colorbar" in reason
+    reason = _rejection(payload)
+    assert "visually empty" in reason, reason
 
 
-def test_validate_visualization_payload_requires_3d_blocked_reason(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+@pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
+def test_failed_render_cannot_be_hidden_by_a_later_copy(payload, render_group, group):
+    records = render_group(group)
+    records.insert(0, {**records[0], "ok": False})
+    assert "duplicate" in _rejection(payload).lower()
+
+
+def test_validate_visualization_payload_rejects_duplicate_tab_capture(payload):
+    # Copy the measurements too so this exercises duplicate detection, not geometry drift.
+    source, duplicate = payload["renders"][1:]
+    for key in ("screenshot", "canvas_geometry", "screenshot_region", "window_size"):
+        duplicate[key] = source[key]
+    duplicate["screenshot_sha256"] = f" {source['screenshot_sha256'].upper()} "
+
+    assert "identical screenshot" in _rejection(payload)
+
+
+def test_old_3d_capture_uses_the_preceding_tab_window_size(payload):
+    payload["blocked_renders"][0].pop("window_size", None)
+    assert validate_visualization_render_payload(payload) == (True, "")
+
+
+def test_validate_visualization_payload_requires_3d_blocked_reason(payload):
     payload["blocked_renders"] = []
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
+    assert "3D Plot" in _rejection(payload)
 
 
-def test_validate_visualization_payload_requires_3d_terminal_state(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["blocked_renders"][0]["terminal_settled"] = False
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
-    assert "terminal" in reason
+def test_interactive_frame_requires_orientation_binding_evidence(payload, render_group):
+    (frame,) = render_group("interactive_renders")
+    assert validate_visualization_render_payload(payload) == (True, "")
+    del frame["orientation_bindings"]
+    assert "orientation" in _rejection(payload).lower()
 
 
-def test_validate_visualization_payload_accepts_xcb_interactive_3d_render(
-    tmp_path,
-) -> None:
-    ok, reason = validate_visualization_render_payload(
-        _interactive_payload_with_screenshots(tmp_path)
-    )
-
-    assert ok is True, reason
-    assert reason == ""
-
-
-def test_validate_visualization_payload_requires_orientation_binding_evidence(
-    tmp_path,
-) -> None:
-    payload = _interactive_payload_with_screenshots(tmp_path)
-    del payload["interactive_renders"][0]["orientation_bindings"]
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "orientation" in reason.lower()
-
-
-def test_interactive_capture_grabs_framebuffer_before_tab_transition(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    calls: list[str] = []
-    plotter = SimpleNamespace(
-        render=lambda: None,
-        update=lambda: None,
-        repaint=lambda: None,
-    )
-    widget = SimpleNamespace(plotter_widget=plotter)
-    panel = SimpleNamespace(
-        tabs=SimpleNamespace(
-            setCurrentIndex=lambda _index: None,
-            currentWidget=lambda: widget,
+def _orientation_scene(parent, window, viewport):
+    overlay = SimpleNamespace(GetViewport=viewport, GetRenderWindow=lambda: window)
+    representation = SimpleNamespace(GetRenderer=lambda: overlay)
+    return SimpleNamespace(
+        _orientation_widget=SimpleNamespace(
+            GetRepresentation=lambda: representation,
+            GetParentRenderer=lambda: parent,
         )
     )
-    window = SimpleNamespace(
-        visualization_panel=panel,
-        width=lambda: 1200,
-        height=lambda: 800,
-    )
-    terminal = {
-        "settled": True,
-        "outcome": "rendered",
-        "render_evidence": {
-            "ok": True,
-            "plotter_geometry": {"ok": True},
-            "plotter_created": True,
-            "plotter_visible": True,
-        },
-    }
-    monkeypatch.setattr(capture_script, "_find_tab_index", lambda *_args: 0)
-    monkeypatch.setattr(capture_script, "_process_events", lambda *_args: None)
-    monkeypatch.setattr(
-        capture_script,
-        "_wait_for_3d_capture_terminal_state",
-        lambda *_args, **_kwargs: terminal,
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_three_d_runtime_contract",
-        lambda: {"capture_method": "vtk_framebuffer_composite"},
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_capture_interactive_3d_window",
-        lambda *_args, **_kwargs: calls.append("framebuffer") or 0,
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_capture_orientation_bindings",
-        lambda *_args, **_kwargs: (
-            calls.append("transitions")
-            or {
-                stage: {"ok": True}
-                for stage in capture_script._ORIENTATION_BINDING_STAGES
-            }
+
+
+@pytest.mark.parametrize(
+    ("overlay_viewport", "expected_ok"),
+    [
+        pytest.param((0, 0, 1, 1), False, id="centered-overlay"),
+        pytest.param(
+            (622 / 750, 622 / 750, 734 / 750, 734 / 750), True, id="top-right-overlay"
         ),
+    ],
+)
+def test_orientation_binding_measures_overlay_in_parent_viewport(
+    overlay_viewport, expected_ok
+):
+    window = SimpleNamespace(GetActualSize=lambda: (750, 750))
+    parent = SimpleNamespace(
+        GetViewport=lambda: (0, 0, 1, 1), GetRenderWindow=lambda: window
     )
-    monkeypatch.setattr(
-        capture_script,
-        "_content_addressed_screenshot_path",
-        lambda path: (path, "a" * 64),
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_screenshot_region_evidence",
-        lambda *_args, **_kwargs: {"ok": True},
-    )
-
-    result = capture_script._capture_interactive_tab(
-        cast(Any, object()),
-        window,
-        tmp_path,
-        capture_script.THREE_D_TAB_SPECS[0],
-    )
-
-    assert calls == ["framebuffer", "transitions"]
-    assert result["ok"] is True
-
-
-def test_orientation_binding_evidence_rejects_centered_overlay_viewport() -> None:
-    class RenderWindow:
-        def GetActualSize(self):
-            return (750, 750)
-
-    class Renderer:
-        def __init__(self, viewport):
-            self.viewport = viewport
-
-        def GetViewport(self):
-            return self.viewport
-
-        def GetRenderWindow(self):
-            return RenderWindow()
-
-    parent_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-    overlay_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-
-    class Representation:
-        def GetRenderer(self):
-            return overlay_renderer
-
-    class OrientationWidget:
-        def GetRepresentation(self):
-            return Representation()
-
-        def GetParentRenderer(self):
-            return parent_renderer
-
     widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=OrientationWidget()),
-        plotter_widget=SimpleNamespace(
-            renderer=parent_renderer,
-        ),
+        _saliency_scene=_orientation_scene(parent, window, lambda: overlay_viewport),
+        plotter_widget=SimpleNamespace(renderer=parent),
     )
 
     evidence = capture_script._orientation_binding_evidence(widget)
-
-    assert evidence["ok"] is False
-    assert evidence["renderer_viewport"] == [0.0, 0.0, 1.0, 1.0]
-    assert "geometry is invalid" in evidence["reason"]
-
-
-def test_orientation_binding_evidence_accepts_750px_top_right_overlay() -> None:
-    class RenderWindow:
-        def GetActualSize(self):
-            return (750, 750)
-
-    class Renderer:
-        def __init__(self, viewport):
-            self.viewport = viewport
-
-        def GetViewport(self):
-            return self.viewport
-
-        def GetRenderWindow(self):
-            return RenderWindow()
-
-    parent_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-    overlay_renderer = Renderer((622 / 750, 622 / 750, 734 / 750, 734 / 750))
-
-    class Representation:
-        def GetRenderer(self):
-            return overlay_renderer
-
-    class OrientationWidget:
-        def GetRepresentation(self):
-            return Representation()
-
-        def GetParentRenderer(self):
-            return parent_renderer
-
-    widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=OrientationWidget()),
-        plotter_widget=SimpleNamespace(
-            renderer=parent_renderer,
-        ),
-    )
-
-    evidence = capture_script._orientation_binding_evidence(widget)
-
-    assert evidence["ok"] is True
-    assert evidence["overlay_size_pixels"] == [112.0, 112.0]
-    assert evidence["right_top_gap_pixels"] == [16.0, 16.0]
+    assert evidence["ok"] is expected_ok
+    assert evidence["renderer_viewport"] == list(overlay_viewport)
+    if expected_ok:
+        assert evidence["overlay_size_pixels"] == [112.0, 112.0]
+        assert evidence["right_top_gap_pixels"] == [16.0, 16.0]
+    else:
+        assert "geometry is invalid" in evidence["reason"]
 
 
 @pytest.fixture
-def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch):
+def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
     """Keep real Qt geometry and replace only the external VTK metadata."""
 
     def run(
-        *, layout_delay_ms, timeout_ms=2000, invalid_overlay=False, engine_pending=False
+        *,
+        layout_delay_ms,
+        timeout_ms=2000,
+        invalid_overlay=False,
+        engine_pending=False,
+        capture=False,
     ):
-        window = cast(Any, QMainWindow())
+        class DelayedWindow(QMainWindow):
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                if plotters:
+                    delay_layout(widget.plotter_widget)
+
+        plotters = []
+        window = cast(Any, DelayedWindow())
         tabs = QTabWidget(window)
         widget = cast(Any, QWidget())
         widget._engine_worker = object() if engine_pending else None
         tabs.addTab(QWidget(), "Other")
         tabs.addTab(widget, "3D Plot")
         window.setCentralWidget(tabs)
+        # Keep shell paint independent of the plot when the test erases it.
+        tabs.setStyleSheet("QTabWidget::pane { border: 8px solid #3f7585; }")
         window.resize(1200, 800)
         tabs.setCurrentIndex(1)
-        qtbot.addWidget(window)
+        # Restoring the original width schedules one last delayed resize.
+        # Its timer can outlive the test until Qt processes deferred deletion.
+        timers: list[QTimer] = []
+
+        def stop_layout(_window):
+            for timer in timers:
+                timer.stop()
+
+        qtbot.addWidget(window, before_close_func=stop_layout)
         window.show()
         qapp.processEvents()
-        plotters = []
-        samples = []
-        wait_budgets = []
 
         def create_plotter():
-            plotter = cast(Any, QWidget(widget))
-            plotter.setGeometry(widget.rect())
-            render_window = SimpleNamespace(
-                GetActualSize=lambda: (plotter.width(), plotter.height()),
-                GetSize=lambda: (plotter.width(), plotter.height()),
-                GetNeverRendered=lambda: 0,
-            )
-            renderer = SimpleNamespace(
-                GetActors=lambda: SimpleNamespace(GetNumberOfItems=lambda: 2),
-                GetLastRenderTimeInSeconds=lambda: 0.01,
-            )
-            overlay = SimpleNamespace(
-                GetRenderWindow=lambda: render_window,
-                GetViewport=lambda: (0.0, 0.0, 1.0, 1.0)
+            plotter = _Plotter(widget, rendered=True)
+            plotter.setGeometry(widget.rect().adjusted(20, 20, -80, -20))
+
+            widget._saliency_scene = _orientation_scene(
+                plotter.renderer,
+                plotter.render_window,
+                (lambda: (0.0, 0.0, 1.0, 1.0))
                 if invalid_overlay
-                else (
-                    1 - 128 / plotter.width(),
-                    1 - 128 / plotter.height(),
-                    1 - 16 / plotter.width(),
-                    1 - 16 / plotter.height(),
-                ),
+                else plotter.overlay_viewport,
             )
-            widget._saliency_scene = SimpleNamespace(
-                _orientation_widget=SimpleNamespace(
-                    GetRepresentation=lambda: SimpleNamespace(
-                        GetRenderer=lambda: overlay
-                    ),
-                    GetParentRenderer=lambda: renderer,
-                ),
-            )
-            plotter.renderer = renderer
-            plotter.render_window = render_window
-            plotter.render = lambda: None
+            # QWidget.render is a painter overload, unlike PyVista's no-arg render.
+            monkeypatch.setattr(plotter, "render", lambda: None)
             widget.plotter_widget = plotter
             plotter.show()
             plotters.append(plotter)
@@ -1681,16 +1206,12 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch):
             plotter.setGeometry(0, 0, 100, 30)
             if layout_delay_ms is not None:
                 timer = QTimer(plotter)
+                timers.append(timer)
                 timer.setSingleShot(True)
                 timer.timeout.connect(lambda: plotter.setGeometry(widget.rect()))
                 timer.start(layout_delay_ms)
 
         create_plotter()
-        resize = window.resize
-
-        def resize_window(width, height):
-            resize(width, height)
-            delay_layout(widget.plotter_widget)
 
         def switch_tab(index):
             if index == 1:
@@ -1698,31 +1219,38 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch):
                 delay_layout(create_plotter())
 
         tabs.currentChanged.connect(switch_tab)
-        monkeypatch.setattr(window, "resize", resize_window)
         monkeypatch.setattr(capture_script, "THREE_D_CAPTURE_TIMEOUT_MS", timeout_ms)
-        read_binding = capture_script._orientation_binding_evidence
-        wait_terminal = capture_script._wait_for_3d_capture_terminal_state
+        window.visualization_panel = SimpleNamespace(tabs=tabs)
+        if capture:
+            frames = []
 
-        def capture_binding(current_widget):
-            samples.append((window.width(), current_widget.plotter_widget))
-            return read_binding(current_widget)
+            def framebuffer(*, return_img):
+                frames.append((window.width(), widget.plotter_widget))
+                pixels = np.full((80, 80, 3), (50, 100, 180), dtype=np.uint8)
+                pixels[:, :, 0] = np.arange(80)
+                return pixels
 
-        def wait(*args, **kwargs):
-            wait_budgets.append(kwargs.get("timeout_ms"))
-            return wait_terminal(*args, **kwargs)
-
-        monkeypatch.setattr(
-            capture_script, "_orientation_binding_evidence", capture_binding
-        )
-        monkeypatch.setattr(capture_script, "_wait_for_3d_capture_terminal_state", wait)
-        evidence = capture_script._capture_orientation_bindings(
-            qapp,
-            SimpleNamespace(tabs=tabs),
-            widget,
-            window,
-            tab_index=1,
-        )
-        return evidence, samples, plotters, wait_budgets, window
+            monkeypatch.setattr(plotters[0], "screenshot", framebuffer, raising=False)
+            evidence = capture_script._capture_3d_tab(
+                qapp,
+                window,
+                tmp_path,
+                blocked=False,
+            )
+            assert evidence["ok"], evidence["failure_reason"]
+            assert Path(evidence["screenshot"]).name.startswith(
+                "visualization-render-3d-interactive-"
+            )
+            assert frames == [(1200, plotters[0])]
+        else:
+            evidence = capture_script._capture_orientation_bindings(
+                qapp,
+                window.visualization_panel,
+                widget,
+                window,
+                tab_index=1,
+            )
+        return evidence, plotters, window
 
     return run
 
@@ -1730,16 +1258,24 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch):
 def test_orientation_capture_waits_for_delayed_layout_and_replacement_plotter(
     orientation_capture_with_delayed_layout,
 ) -> None:
-    evidence, samples, plotters, _budgets, window = (
-        orientation_capture_with_delayed_layout(
-            layout_delay_ms=420,
+    samples = []
+    read_binding = capture_script._orientation_binding_evidence
+
+    def capture_binding(widget):
+        owner = widget.window()
+        samples.append((owner, owner.width(), widget.plotter_widget))
+        return read_binding(widget)
+
+    with patch.object(capture_script, "_orientation_binding_evidence", capture_binding):
+        evidence, plotters, window = orientation_capture_with_delayed_layout(
+            layout_delay_ms=420, capture=True
         )
-    )
+    evidence = evidence["orientation_bindings"]
     assert all(
         evidence[stage]["ok"] for stage in capture_script._ORIENTATION_BINDING_STAGES
     )
     assert len(plotters) == 2
-    assert samples[-1] == (1040, plotters[-1])
+    assert samples[-1] == (window, 1040, plotters[-1])
     assert evidence["after_tab_return"]["renderer_size"][0] > 100
     assert window.width() == 1200
 
@@ -1749,13 +1285,17 @@ def test_orientation_capture_never_ready_fails_with_one_shared_deadline(
     orientation_capture_with_delayed_layout,
     engine_pending,
 ) -> None:
-    evidence, _samples, _plotters, budgets, window = (
-        orientation_capture_with_delayed_layout(
+    with patch.object(
+        capture_script,
+        "_wait_for_3d_capture_terminal_state",
+        wraps=_wait_for_3d_capture_terminal_state,
+    ) as wait:
+        evidence, _, window = orientation_capture_with_delayed_layout(
             layout_delay_ms=10 if engine_pending else None,
             timeout_ms=100,
             engine_pending=engine_pending,
         )
-    )
+    budgets = [call.kwargs["timeout_ms"] for call in wait.call_args_list]
     assert evidence["after_resize"]["terminal_settled"] is False
     assert evidence["after_tab_return"]["terminal_settled"] is False
     assert evidence["after_resize"]["ok"] is False
@@ -1769,88 +1309,64 @@ def test_orientation_capture_never_ready_fails_with_one_shared_deadline(
 def test_orientation_capture_ready_layout_does_not_accept_invalid_overlay(
     orientation_capture_with_delayed_layout,
 ) -> None:
-    evidence, _samples, _plotters, _budgets, _window = (
-        orientation_capture_with_delayed_layout(
-            layout_delay_ms=10,
-            invalid_overlay=True,
-        )
+    evidence, _, _ = orientation_capture_with_delayed_layout(
+        layout_delay_ms=10, invalid_overlay=True
     )
     assert evidence["after_tab_return"]["terminal_settled"] is True
     assert evidence["after_tab_return"]["ok"] is False
     assert "geometry is invalid" in evidence["after_tab_return"]["reason"]
 
 
-def test_validate_visualization_payload_rejects_plotter_only_xcb_evidence(
-    tmp_path,
-) -> None:
-    payload = _interactive_payload_with_screenshots(tmp_path)
-    render = payload["interactive_renders"][0]
-    render["render_evidence"] = {
-        "ok": False,
-        "render_window_rendered": False,
-        "actor_count": 0,
-        "last_render_seconds": 0.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
-    assert "render" in reason.lower()
-
-
-def test_validate_visualization_payload_rejects_unpainted_xcb_frame(
-    tmp_path,
-) -> None:
-    payload = _interactive_payload_with_screenshots(tmp_path)
-    payload["interactive_renders"][0]["screenshot_region"] = {
-        "ok": False,
-        "reason": "3D plot region contains unpainted capture pixels",
-        "sentinel_fraction": 0.54,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
-    assert "unpainted" in reason
-
-
-def test_validate_visualization_payload_rejects_control_overlap(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["ui_state"]["control_layout"] = {
-        "ok": False,
-        "hidden_or_empty": [],
-        "overlaps": ["plan/run"],
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Visualization controls" in reason
-    assert "plan/run" in reason
-
-
-def test_validate_visualization_payload_rejects_distant_control_label_pair(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["ui_state"]["control_layout"] = {
-        "ok": False,
-        "hidden_or_empty": [],
-        "overlaps": [],
-        "distant_pairs": ["plan"],
-        "pair_gaps": {
-            "plan": {
-                "horizontal_gap": 320,
-                "row_delta": 0,
+@pytest.mark.parametrize(
+    ("field", "damage", "expected"),
+    [
+        (
+            "render_evidence",
+            {
+                "ok": False,
+                "render_window_rendered": False,
+                "actor_count": 0,
+                "last_render_seconds": 0.0,
             },
-        },
-    }
+            "render",
+        ),
+        (
+            "screenshot_region",
+            {
+                "ok": False,
+                "reason": "3D plot region contains unpainted capture pixels",
+                "sentinel_fraction": 0.54,
+            },
+            "unpainted",
+        ),
+    ],
+)
+def test_rejects_incomplete_xcb_frame(payload, render_group, field, damage, expected):
+    (frame,) = render_group("interactive_renders")
+    frame[field] = damage
+    reason = _rejection(payload)
+    assert "3D Plot" in reason
+    assert expected in reason.lower()
 
-    ok, reason = validate_visualization_render_payload(payload)
 
-    assert ok is False
+@pytest.mark.parametrize(
+    ("damage", "expected"),
+    [
+        ({"overlaps": ["plan/run"]}, "plan/run"),
+        (
+            {
+                "distant_pairs": ["plan"],
+                "pair_gaps": {"plan": {"horizontal_gap": 320, "row_delta": 0}},
+            },
+            "plan",
+        ),
+    ],
+)
+def test_rejects_invalid_control_layout(payload, damage, expected):
+    payload["ui_state"]["control_layout"].update(ok=False, **damage)
+    reason = _rejection(payload)
     assert "Visualization controls" in reason
-    assert "plan" in reason
+    assert expected in reason
 
 
 def test_control_label_pair_gaps_flags_split_grid_distance():
@@ -1873,170 +1389,118 @@ def test_control_label_pair_gaps_flags_split_grid_distance():
     assert distant == ["plan", "run"]
 
 
-def test_validate_visualization_payload_rejects_uncaught_qt_exception(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_uncaught_qt_exception(payload):
     payload["uncaught_exceptions"] = [
         "Traceback (most recent call last):\nTypeError: update_plot() missing token"
     ]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+    reason = _rejection(payload)
     assert "Uncaught Qt/runtime exception" in reason
     assert "missing token" in reason
 
 
-def test_validate_visualization_payload_rejects_clipped_3d_message(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["blocked_renders"][0]["message_evidence"] = {
-        "ok": False,
-        "clipped_by_hint": True,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot blocked reason" in reason
-
-
-def test_validate_visualization_payload_rejects_unpainted_3d_message_region(
-    tmp_path,
-):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["blocked_renders"][0]["screenshot_region"] = {
-        "ok": False,
-        "reason": "message region has no visible foreground",
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+@pytest.mark.parametrize(
+    ("field", "damage", "expected"),
+    [
+        ("terminal_settled", False, "terminal"),
+        (
+            "message_evidence",
+            {"ok": False, "clipped_by_hint": True},
+            "3D Plot blocked reason",
+        ),
+        (
+            "screenshot_region",
+            {"ok": False, "reason": "message region has no visible foreground"},
+            "visible foreground",
+        ),
+    ],
+)
+def test_rejects_incomplete_blocked_3d_message(payload, field, damage, expected):
+    payload["blocked_renders"][0][field] = damage
+    reason = _rejection(payload)
     assert "3D Plot" in reason
-    assert "visible foreground" in reason
+    assert expected in reason
 
 
-def test_validate_visualization_payload_rejects_missing_screenshot_file(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_missing_screenshot_file(
+    payload, tmp_path
+):
     payload["renders"][0]["screenshot"] = str(tmp_path / "missing.png")
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Saliency Map screenshot file was not found" in reason
+    assert "Saliency Map screenshot file was not found" in _rejection(payload)
 
 
-def test_validate_visualization_payload_rejects_screenshot_digest_mismatch(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0]["screenshot_sha256"] = "0" * 64
+def test_saved_render_rejects_corrupt_image_even_when_digest_matches(payload, tmp_path):
+    render = payload["renders"][0]
+    path = tmp_path / "invalid.png"
+    render["screenshot"] = str(path)
+    invalid = b"invalid screenshot bytes"
+    path.write_bytes(invalid)
+    render["screenshot_sha256"] = hashlib.sha256(invalid).hexdigest()
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Saliency Map" in reason
-    assert "SHA-256" in reason
+    assert "could not read the PNG" in _rejection(payload)
 
 
-def test_validate_screenshot_rejects_partially_black_main_window_shell(tmp_path):
-    path = tmp_path / "partially-black.png"
+@pytest.mark.parametrize("shell", ["black", "uniform", "painted"])
+def test_screenshot_requires_the_whole_shell_to_repaint(tmp_path, shell):
+    path = tmp_path / "shell.png"
     image = Image.new("RGB", (800, 800), (30, 30, 30))
-    # Reproduce the offscreen tab-switch artifact: the full top shell and
-    # right sidebar were never repainted even though the plot itself rendered.
-    for x in range(800):
-        for y in range(60):
-            image.putpixel((x, y), (0, 0, 0))
-    for x in range(540, 800):
-        for y in range(60, 760):
-            image.putpixel((x, y), (0, 0, 0))
+    if shell == "black":
+        image.paste("black", (0, 0, 800, 60))
+        image.paste("black", (540, 60, 800, 760))
+    elif shell == "painted":
+        image.paste((15, 116, 176), (0, 18, 800, 20))
+        for y in range(80, 760, 20):
+            image.paste((184, 191, 199), (570, y, 760, y + 1))
     image.save(path)
-
-    ok, reason = _validate_screenshot(path, "Visualization screenshot")
-
-    assert ok is False
-    assert "main window shell" in reason
-
-
-def test_validate_screenshot_rejects_uniform_dark_theme_shell(tmp_path):
-    path = tmp_path / "complete-shell.png"
-    Image.new("RGB", (800, 800), (30, 30, 30)).save(path)
-
-    ok, reason = _validate_screenshot(path, "Visualization screenshot")
-
-    assert ok is False
-    assert "main window shell" in reason
+    observed, _, reason = _read_screenshot(path, "Visualization screenshot")
+    if shell == "painted":
+        assert observed is not None and reason == ""
+    else:
+        assert observed is None and "main window shell" in reason
 
 
-def test_validate_screenshot_accepts_painted_dark_theme_shell(tmp_path):
-    path = tmp_path / "painted-shell.png"
-    image = Image.new("RGB", (800, 800), (30, 30, 30))
-    for x in range(800):
-        image.putpixel((x, 18), (15, 116, 176))
-        image.putpixel((x, 19), (15, 116, 176))
-    for y in range(80, 760, 20):
-        for x in range(570, 760):
-            image.putpixel((x, y), (184, 191, 199))
-    image.save(path)
-
-    ok, reason = _validate_screenshot(path, "Visualization screenshot")
-
-    assert ok is True
-    assert reason == ""
-
-
-def test_screenshot_region_evidence_rejects_flat_canvas(tmp_path):
-    path = tmp_path / "flat-canvas.png"
-    Image.new("RGB", (400, 300), (45, 45, 45)).save(path)
-
+def test_screenshot_region_fractions_count_pixels_not_distinct_colors():
+    image = Image.new("RGB", (10, 10), "white")
+    image.paste((0, 0, 0), (0, 0, 2, 10))
+    image.paste((255, 0, 255), (2, 0, 5, 10))
+    image.paste((15, 45, 92), (5, 0, 9, 10))
     evidence = _screenshot_region_evidence(
-        path,
-        {"x": 40, "y": 30, "width": 300, "height": 220},
-        window_size={"width": 400, "height": 300},
-        require_chromatic_content=True,
+        image,
+        {"ok": True, "x": 0, "y": 0, "width": 10, "height": 10},
+        window_size={"width": 10, "height": 10},
     )
+    assert evidence["near_black_fraction"] == 0.2
+    assert evidence["sentinel_fraction"] == 0.3
+    assert evidence["dominant_color_fraction"] == 0.4
+    assert evidence["chromatic_fraction"] == 0.7
+    assert evidence["unique_color_count"] == 4
 
-    assert evidence["ok"] is False
-    assert evidence["unique_color_count"] == 1
-    assert "visually empty" in evidence["reason"]
 
-
-def test_screenshot_region_evidence_accepts_rendered_canvas(tmp_path):
-    path = tmp_path / "rendered-canvas.png"
+@pytest.mark.parametrize("kind", ["flat", "rendered", "sparse"])
+def test_canvas_paint_thresholds(kind):
     image = Image.new("RGB", (400, 300), (45, 45, 45))
-    for x in range(80, 320):
-        color = (40 + (x % 180), 60 + (x % 120), 180 - (x % 100))
-        for y in range(70, 240):
-            image.putpixel((x, y), color)
-    image.save(path)
-
+    if kind == "rendered":
+        for x in range(80, 320):
+            color = (40 + (x % 180), 60 + (x % 120), 180 - (x % 100))
+            image.paste(color, (x, 70, x + 1, 240))
+    elif kind == "sparse":
+        image.paste((255, 170, 0), (160, 145, 240, 150))
     evidence = _screenshot_region_evidence(
-        path,
+        image,
         {"x": 40, "y": 30, "width": 300, "height": 220},
         window_size={"width": 400, "height": 300},
-        require_chromatic_content=True,
+        allow_sparse_foreground=kind == "sparse",
     )
-
-    assert evidence["ok"] is True
-    assert evidence["unique_color_count"] > 32
-    assert evidence["chromatic_fraction"] > 0.01
-
-
-def test_screenshot_region_evidence_accepts_sparse_blocked_message(tmp_path):
-    path = tmp_path / "blocked-message.png"
-    image = Image.new("RGB", (400, 300), (45, 45, 45))
-    for x in range(160, 240):
-        for y in range(145, 150):
-            image.putpixel((x, y), (255, 170, 0))
-    image.save(path)
-
-    evidence = _screenshot_region_evidence(
-        path,
-        {"x": 40, "y": 30, "width": 300, "height": 220},
-        window_size={"width": 400, "height": 300},
-        require_chromatic_content=True,
-        allow_sparse_foreground=True,
-    )
-
-    assert evidence["ok"] is True
-    assert evidence["dominant_color_fraction"] > 0.98
+    assert evidence["ok"] is (kind != "flat")
+    if kind == "flat":
+        assert evidence["unique_color_count"] == 1
+        assert "visually empty" in evidence["reason"]
+    elif kind == "rendered":
+        assert evidence["unique_color_count"] > 32
+        assert evidence["chromatic_fraction"] > 0.01
+    else:
+        assert evidence["dominant_color_fraction"] > 0.98
 
 
 def test_matplotlib_layout_evidence_detects_clipped_axis_label():
@@ -2057,127 +1521,107 @@ def test_matplotlib_layout_evidence_detects_clipped_axis_label():
     assert fitted["clipped_axes"] == []
 
 
-def test_normalize_png_artifact_reencodes_as_opaque_rgb(tmp_path):
+def test_qt_window_capture_writes_opaque_rgb(qapp, tmp_path):
     path = tmp_path / "qt-capture.png"
-    Image.new("RGBA", (24, 16), (45, 45, 45, 127)).save(path)
-
-    evidence = _normalize_png_artifact(path)
-
+    pixmap = QPixmap(24, 16)
+    pixmap.fill(QColor(45, 45, 45, 127))
+    window = SimpleNamespace(
+        ensurePolished=lambda: None,
+        update=lambda: None,
+        repaint=lambda: None,
+        grab=lambda: pixmap,
+    )
+    assert not capture_script._capture_qt_window(cast(Any, window), path)
     with Image.open(path) as normalized:
         assert normalized.mode == "RGB"
         assert normalized.size == (24, 16)
-        assert normalized.getpixel((0, 0)) == (45, 45, 45)
-    assert evidence == {
-        "format": "PNG",
-        "mode": "RGB",
-        "width": 24,
-        "height": 16,
-    }
+        assert (
+            normalized.getpixel((0, 0))
+            == pixmap.toImage().pixelColor(0, 0).getRgb()[:3]
+        )
 
 
-def test_content_addressed_screenshot_path_changes_when_pixels_change(tmp_path):
-    first = tmp_path / "visualization-render-spectrogram.png"
-    Image.new("RGB", (8, 8), (45, 45, 45)).save(first)
+def test_failed_capture_does_not_publish_an_older_screenshot(tmp_path):
+    path = tmp_path / "earlier.png"
+    path.write_bytes(b"previous frame")
+    record = _screenshot_record(
+        path,
+        lambda _frame: 3,
+        {"ok": True, "x": 0, "y": 0, "width": 64, "height": 64},
+        {"width": 64, "height": 64},
+    )
+    assert record["screenshot_region"]["ok"] is False
+    assert record["screenshot_sha256"] == ""
+    assert record["screenshot"] == _artifact_path(path)
+    assert path.read_bytes() == b"previous frame"
 
-    first_path, first_digest = _content_addressed_screenshot_path(first)
 
-    second = tmp_path / "visualization-render-spectrogram.png"
-    Image.new("RGB", (8, 8), (20, 80, 160)).save(second)
-    second_path, second_digest = _content_addressed_screenshot_path(second)
+def test_content_addressed_screenshot_path_changes_when_pixels_change(
+    payload, tmp_path
+):
+    sample = payload["renders"][0]
+    path = tmp_path / "capture.png"
+    path.write_bytes(Path(sample["screenshot"]).read_bytes())
 
+    def capture():
+        def write(frame):
+            frame.write_bytes(path.read_bytes())
+            return 0
+
+        record = _screenshot_record(
+            path, write, sample["canvas_geometry"], sample["window_size"]
+        )
+        assert record["screenshot_region"] == sample["screenshot_region"]
+        return ROOT / record["screenshot"], record["screenshot_sha256"]
+
+    with Image.open(path) as original:
+        changed = original.copy()
+    first_path, first_digest = capture()
+    assert capture() == (first_path, first_digest)
+    changed.putpixel((0, 0), (20, 80, 160))
+    changed.save(path)
+    second_path, second_digest = capture()
     assert first_path.is_file()
     assert second_path.is_file()
     assert first_path != second_path
     assert first_digest != second_digest
     assert first_digest[:12] in first_path.name
     assert second_digest[:12] in second_path.name
+    second_path.write_bytes(b"unrelated")
+    with pytest.raises(FileExistsError):
+        capture()
+    assert second_path.read_bytes() == b"unrelated"
 
 
-def test_render_markdown_records_render_claim_boundary():
-    markdown = render_markdown(_base_payload())
+def test_visualization_training_walkthrough_confirms_training_boundary(qapp, tmp_path):
+    study = Study()
+    service = capture_script.get_application_service(study)
+    try:
+        source = capture_script.write_training_ready_raw_fif(tmp_path / "tiny_raw.fif")
+        output = tmp_path / "training"
+        prepared = capture_script.prepare_training_dataset_ready_state(
+            study, source, output
+        )
+        assert prepared["ok"], prepared
+        payload = {"training": {"commands": []}}
+        with patch.object(service, "execute", wraps=service.execute) as execute:
+            assert _prepare_tiny_trained_state(
+                qapp, service, output, 60, time.monotonic(), payload
+            ), payload
+        commands = [call.args[0] for call in execute.call_args_list]
+    finally:
+        service.close()
 
-    assert "# Visualization Render Walkthrough" in markdown
-    assert "generator:" in markdown
-    assert "does_not_support:" in markdown
-    assert "Saliency Map" in markdown
-    assert "Topographic Map" in markdown
-    assert "3D" in markdown
-
-
-def test_command_payload_uses_command_name_contract():
-    result = SimpleNamespace(
-        command_name="visualize",
-        ok=True,
-        failed=False,
-        message="Visualization summary ready.",
-        error_type=ErrorType.NONE,
-        diagnostics={"payload_type": "visualization_summary"},
-    )
-
-    payload = _command_payload(result)
-
-    assert payload["command"] == "visualize"
-    assert payload["ok"] is True
-
-
-def test_visualization_training_walkthrough_confirms_training_boundary():
-    class FakeApp:
-        def processEvents(self):
-            pass
-
-    class FakeService:
-        def __init__(self):
-            self.commands = []
-
-        def execute(self, command):
-            self.commands.append(command)
-            return SimpleNamespace(
-                command_name=command.name,
-                ok=True,
-                failed=False,
-                message="ok",
-                error_type=ErrorType.NONE,
-                diagnostics={},
-            )
-
-        def get_state(self):
-            return SimpleNamespace(
-                to_dict=lambda: {
-                    "training": {
-                        "has_trainer": True,
-                        "is_running": False,
-                        "finished_run_count": 1,
-                    },
-                    "evaluation": {"metrics_available": True},
-                    "visualization": {"saliency_available": True},
-                },
-            )
-
-    service = FakeService()
-    payload = {"training": {"commands": []}}
-
-    ok = _prepare_tiny_trained_state(
-        cast(Any, FakeApp()),
-        service,
-        training_output_dir=Path("/tmp/xbrainlab-viz-test"),
-        timeout_seconds=1,
-        started_at=time.monotonic(),
-        payload=payload,
-    )
-
-    assert ok is True
     saliency = next(
-        command for command in service.commands if isinstance(command, SaliencyCommand)
+        command for command in commands if isinstance(command, SaliencyCommand)
     )
     assert saliency.method == "Gradient"
     assert saliency.params == {}
-    assert isinstance(service.commands[-1], TrainCommand)
-    assert service.commands[-1].confirmed is True
-    assert service.commands[-1].interactive is False
+    assert isinstance(commands[-1], TrainCommand)
+    assert commands[-1].confirmed is True
+    assert commands[-1].interactive is False
     montage = next(
-        command
-        for command in service.commands
-        if isinstance(command, ApplyMontageCommand)
+        command for command in commands if isinstance(command, ApplyMontageCommand)
     )
     supports_topographic, supports_three_dimensional = montage_geometry_capabilities(
         tuple(tuple(position) for position in montage.positions),

@@ -7,8 +7,8 @@ import numpy as np
 from .base import Visualizer
 from .saliency_semantics import (
     attribution_colormap,
-    mean_saliency_over_trials,
     saliency_color_scale,
+    select_display_classes,
     style_attribution_colorbar,
 )
 
@@ -29,44 +29,15 @@ class SaliencyMapViz(Visualizer):
         selected_label_key: object | None = None,
         display_mode: str = "all",
     ) -> Any:
-        """Render the saliency map figure.
+        """Scale across all classes even when only one tile is visible."""
+        fig = self._figure
+        display_by_label = list(self._trial_means(method, absolute=absolute))
+        if not display_by_label:
+            return self._empty_plot()
 
-        Args:
-            method: Name of the saliency method (e.g. ``"Gradient"``).
-            absolute: If ``True``, use absolute saliency values with a
-                ``"Reds"`` colour map; otherwise use signed values with
-                ``"coolwarm"``.
-
-        Returns:
-            matplotlib.figure.Figure: The rendered saliency map figure.
-
-        """
-        if self.fig is None:
-            raise RuntimeError("Visualizer figure was not initialized")
-        fig = self.fig
-        saliency_by_label = self.iter_saliency_by_label(method)
-        if not saliency_by_label:
-            ax = fig.add_subplot(111)
-            ax.text(0.5, 0.5, "No saliency data for this run.", ha="center")
-            ax.set_axis_off()
-            return fig
-        display_by_label = []
-        for label_key, label_name, raw_saliency in saliency_by_label:
-            saliency = mean_saliency_over_trials(
-                raw_saliency,
-                absolute=absolute,
-            )
-            display_by_label.append((label_key, label_name, saliency))
-
-        if display_mode not in {"all", "single"}:
-            raise ValueError("display_mode must be 'all' or 'single'")
-        plotted_by_label = display_by_label
-        if display_mode == "single":
-            plotted_by_label = [
-                item for item in display_by_label if item[0] == selected_label_key
-            ]
-            if not plotted_by_label:
-                raise ValueError("Selected saliency class is not available.")
+        plotted_by_label = select_display_classes(
+            display_by_label, display_mode, selected_label_key
+        )
 
         cmap, color_min, color_max = saliency_color_scale(
             method,

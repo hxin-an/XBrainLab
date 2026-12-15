@@ -18,8 +18,9 @@ from tests.integration.assistant_runtime.test_lifecycle import (
     _runtime_harness,
     _send_request,
 )
+from tests.integration.ui.saliency_output import has_finite_saliency
 from XBrainLab.backend.application import SaliencyCommand, get_application_service
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 from XBrainLab.ui.qt_settings import application_settings
 
@@ -29,7 +30,7 @@ _TIMEOUT_MS = 20_000
 @pytest.fixture
 def trained_runtime(qtbot, monkeypatch, tmp_path):
     with _runtime_harness(
-        qtbot, monkeypatch, use_real_workflow_router=True, use_real_main_window=True
+        qtbot, monkeypatch, tmp_path, use_real_main_window=True
     ) as harness:
         _release_initial_load(qtbot, harness)
         service = get_application_service(harness.study)
@@ -145,9 +146,7 @@ def test_visualization_navigation_distinguishes_missing_and_rendered_saliency(
                     lambda view=widget: view.property("renderStatus") == "completed",
                     timeout=_TIMEOUT_MS,
                 )
-                summary = widget.property("saliencyNumericSummary")
-                assert summary["finite_count"] > 0
-                assert summary["nonfinite_count"] == 0
+                assert has_finite_saliency(widget)
             else:
                 assert widget.property("renderStatus") != "completed"
                 assert panel.saliency_action_bar.isVisible()

@@ -530,168 +530,77 @@ _IDENTITY_ASSIGNMENT_PATTERN = re.compile(
     )
     """
 )
-_IDENTITY_COMMA_ACTION_PATTERN = re.compile(
-    r"""(?ix)
-    (?P<separator>,\s*)
-    (?P<action>
-        retry\b
-        | choose\b
-        | select\b
-        | continue\b
-        | review\b
-        | update\b
-        | open\b
-        | fix\b
-    )
-    .*\Z
-    """
+# Only the start of the action matters. Keep punctuation before bare status
+# matches so recovery instructions survive projection in the original order.
+_IDENTITY_ACTION_PATTERNS = (
+    re.compile(
+        r"(?i),\s*(?:retry|choose|select|continue|review|update|open|fix)\b.*\Z"
+    ),
+    re.compile(r"\uFF0C\s*(?:請|请|重新|選擇|选择|重試|重试|檢查|检查|繼續|继续).*\Z"),
+    re.compile(
+        r"(?i)\s+(?:failed\s+validation|was\s+rejected|loaded\s+successfully|"
+        r"is\s+(?:invalid|missing))\b.*\Z"
+    ),
 )
-_IDENTITY_STATUS_ACTION_PATTERN = re.compile(
-    r"""(?ix)
-    (?P<separator>\s+)
-    (?P<action>
-        failed\s+validation\b
-        | was\s+rejected\b
-        | loaded\s+successfully\b
-        | is\s+invalid\b
-        | is\s+missing\b
-    )
-    .*\Z
-    """
+
+# The identifier is the only span that is replaced. Prefixes and status
+# clauses establish its bounds without reconstructing any surrounding text.
+_NATURAL_IDENTITY = (
+    rf"{_IDENTITY_LABEL}"
+    r"\s+(?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{1,160}?)"
 )
-_IDENTITY_CJK_ACTION_PATTERN = re.compile(
-    r"""(?ix)
-    (?P<separator>\uFF0C\s*)
-    (?P<action>
-        \u8acb
-        | \u8bf7
-        | \u91cd\u65b0
-        | \u9078\u64c7
-        | \u9009\u62e9
-        | \u91cd\u8a66
-        | \u91cd\u8bd5
-        | \u6aa2\u67e5
-        | \u68c0\u67e5
-        | \u7e7c\u7e8c
-        | \u7ee7\u7eed
-    )
-    .*\Z
-    """
-)
+_IDENTITY_END = r"(?=$|[;.!?\u3002\uFF01\uFF1F])"
 _NATURAL_IDENTITY_STATUS_PATTERN = re.compile(
     rf"""(?ix)
-    \b(?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?P<action_separator>\s+)
-    (?P<action>
-        failed\s+(?:preprocessing|pre-processing|validation|import|loading)\b
-        |
-        was\s+rejected\b
-        |
-        was\s+accepted\b
-        |
-        was\s+completed\b
-        |
-        completed\s+(?:preprocessing|pre-processing|validation|import|loading)\b
-        |
-        (?:loaded|imported|processed)\s+successfully\b
-        |
-        was\s+successful\b
-        |
-        encountered\s+an?\s+(?:import|loading|validation)\s+error\b
-    )
+    \b{_NATURAL_IDENTITY}\s+
+    (?:
+        (?:failed|completed)\s+(?:preprocessing|pre-processing|validation|import|loading)
+        | was\s+(?:rejected|accepted|completed|successful)
+        | (?:loaded|imported|processed)\s+successfully
+        | encountered\s+an?\s+(?:import|loading|validation)\s+error
+    )\b
     """
 )
 _NATURAL_IDENTITY_FAILURE_PREFIX_PATTERN = re.compile(
     rf"""(?ix)
-    (?P<prefix>
-        could\s+not\s+(?:load|import|process)\s+
-        |
-        failed\s+to\s+(?:load|import|process)\s+
-        |
-        training\s+failed\s+for\s+
-    )
-    (?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?=$|[;.!?\u3002\uFF01\uFF1F])
+    (?:
+        (?:could\s+not|failed\s+to)\s+(?:load|import|process)
+        | training\s+failed\s+for
+    )\s+{_NATURAL_IDENTITY}{_IDENTITY_END}
     """
 )
 _NATURAL_IDENTITY_CONTEXT_PATTERN = re.compile(
-    rf"""(?ix)
-    \b(?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?P<context_separator>\s+)
-    (?P<context>at|because|from|in|during)
-    (?=\s+\S)
-    """
+    rf"(?i)\b{_NATURAL_IDENTITY}\s+(?:at|because|from|in|during)(?=\s+\S)"
 )
 _NATURAL_IDENTITY_TERMINAL_PATTERN = re.compile(
-    rf"""(?ix)
-    \b(?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?=$|[;.!?\u3002\uFF01\uFF1F])
-    """
+    rf"(?i)\b{_NATURAL_IDENTITY}{_IDENTITY_END}"
 )
+_CJK_NAME = r"[\u3400-\u9fff]{2,6}"
+_NATURAL_CJK_IDENTITY = rf"{_CJK_IDENTITY_LABEL}(?P<identifier>{_CJK_NAME}?)"
+_CJK_OPERATIONS_TRADITIONAL = r"(?:匯入|載入|前處理|預處理)"
+_CJK_OPERATIONS_SIMPLIFIED = r"(?:导入|加载|前处理|预处理)"
 _NATURAL_CJK_IDENTITY_STATUS_PATTERN = re.compile(
     rf"""(?x)
-    (?P<label>{_CJK_IDENTITY_LABEL})
-    (?P<identifier>[\u3400-\u9fff]{{2,6}}?)
-    (?P<action>
-        前處理失敗
-        |
-        前处理失败
-        |
-        預處理失敗
-        |
-        预处理失败
-        |
-        失敗
-        |
-        失败
-        |
-        已完成(?:匯入|导入|載入|加载|前處理|前处理|預處理|预处理)
-        |
-        已接受
-        |
-        匯入成功
-        |
-        导入成功
-        |
-        載入成功
-        |
-        加载成功
-        |
-        發生(?:匯入|載入|前處理|預處理)錯誤
-        |
-        发生(?:导入|加载|前处理|预处理)错误
-        |
-        無法完成(?:匯入|載入|前處理|預處理)
-        |
-        无法完成(?:导入|加载|前处理|预处理)
+    {_NATURAL_CJK_IDENTITY}
+    (?:
+        (?:前處理|預處理)?失敗
+        | (?:前处理|预处理)?失败
+        | 已完成(?:{_CJK_OPERATIONS_TRADITIONAL}|{_CJK_OPERATIONS_SIMPLIFIED})
+        | 已接受
+        | (?:匯入|导入|載入|加载)成功
+        | 發生{_CJK_OPERATIONS_TRADITIONAL}錯誤
+        | 发生{_CJK_OPERATIONS_SIMPLIFIED}错误
+        | 無法完成{_CJK_OPERATIONS_TRADITIONAL}
+        | 无法完成{_CJK_OPERATIONS_SIMPLIFIED}
     )
     """
 )
 _NATURAL_CJK_IDENTITY_FAILURE_PREFIX_PATTERN = re.compile(
-    rf"""(?x)
-    (?P<prefix>
-        無法(?:匯入|載入|完成|處理)
-        |
-        无法(?:导入|加载|完成|处理)
-    )
-    (?P<label>{_CJK_IDENTITY_LABEL})
-    (?P<identifier>[\u3400-\u9fff]{{2,6}})
-    """
+    rf"(?:無法(?:匯入|載入|完成|處理)|无法(?:导入|加载|完成|处理))"
+    rf"{_CJK_IDENTITY_LABEL}(?P<identifier>{_CJK_NAME})"
 )
 _NATURAL_CJK_IDENTITY_CONTEXT_PATTERN = re.compile(
-    rf"""(?x)
-    (?P<label>{_CJK_IDENTITY_LABEL})
-    (?P<identifier>[\u3400-\u9fff]{{2,6}}?)
-    (?P<context>因為|因为|於|于|在|從|从)
-    """
+    rf"{_NATURAL_CJK_IDENTITY}(?:因為|因为|於|于|在|從|从)"
 )
 _NON_IDENTITY_INSTRUCTION_PATTERN = re.compile(
     r"""(?ix)^
@@ -1147,8 +1056,8 @@ def _redact_paths(text: str) -> str:
     text = _UNQUOTED_PRIVATE_FILE_PATH_PATTERN.sub(_replace_path_match, text)
     text = _RELATIVE_PRIVATE_FILE_PATH_PATTERN.sub(_replace_path_match, text)
     text = _RELATIVE_FILE_PATH_PATTERN.sub(_replace_path_match, text)
-    text = _redact_unquoted_relative_private_directories(text)
-    text = _redact_unquoted_absolute_paths(text)
+    text = _redact_unquoted_paths(text, relative=True)
+    text = _redact_unquoted_paths(text, relative=False)
     for pattern in (
         _ENV_PATH_PATTERN,
         _UNC_PATH_PATTERN,
@@ -1159,41 +1068,26 @@ def _redact_paths(text: str) -> str:
     return text
 
 
-def _redact_unquoted_relative_private_directories(text: str) -> str:
-    """Redact high-confidence private relative directories without an extension."""
+def _redact_unquoted_paths(text: str, *, relative: bool) -> str:
+    """Process one path class per pass, preserving following recovery prose."""
     rendered: list[str] = []
     cursor = 0
     while True:
-        match = _RELATIVE_PRIVATE_DIRECTORY_START_PATTERN.search(text, cursor)
-        if match is None:
-            rendered.append(text[cursor:])
-            return "".join(rendered)
-        start = match.start()
-        end = _unquoted_path_end(text, start)
-        path = text[start:end].rstrip(" \t")
-        if not path:
-            rendered.append(text[cursor : match.end()])
-            cursor = match.end()
-            continue
-        rendered.append(text[cursor:start])
-        rendered.append(_path_reference(path, force=True))
-        cursor = start + len(path)
-
-
-def _redact_unquoted_absolute_paths(text: str) -> str:
-    """Redact unquoted absolute paths while retaining following recovery prose."""
-    rendered: list[str] = []
-    cursor = 0
-    while True:
-        start = _next_unquoted_path_start(text, cursor)
+        match = None
+        if relative:
+            match = _RELATIVE_PRIVATE_DIRECTORY_START_PATTERN.search(text, cursor)
+            start = match.start() if match else None
+        else:
+            start = _next_unquoted_path_start(text, cursor)
         if start is None:
             rendered.append(text[cursor:])
             return "".join(rendered)
         end = _unquoted_path_end(text, start)
         path = text[start:end].rstrip(" \t")
-        if not path or _is_public_slash_command(path):
-            rendered.append(text[cursor : start + 1])
-            cursor = start + 1
+        if not path or (not relative and _is_public_slash_command(path)):
+            skip_to = match.end() if match else start + 1
+            rendered.append(text[cursor:skip_to])
+            cursor = skip_to
             continue
         rendered.append(text[cursor:start])
         rendered.append(_path_reference(path, force=True))
@@ -1209,44 +1103,22 @@ def _next_unquoted_path_start(text: str, offset: int) -> int | None:
 
 def _is_unquoted_path_start(text: str, index: int) -> bool:
     previous = text[index - 1] if index else ""
-    remaining = text[index:]
-    uri_prefix = next(
-        (
-            prefix
-            for prefix in _PRIVATE_URI_PREFIXES
-            if remaining[: len(prefix)].casefold() == prefix
-        ),
-        None,
-    )
-    if uri_prefix is not None:
-        authority_and_path = remaining[len(uri_prefix) :]
-        separator = min(
-            (
-                position
-                for position in (
-                    authority_and_path.find("/"),
-                    authority_and_path.find("\\"),
-                )
-                if position >= 0
-            ),
-            default=-1,
-        )
-        return bool(
-            separator >= 0
-            and (not previous or not (previous.isalnum() or previous == "_"))
-        )
-    if remaining.startswith(("$HOME/", "$HOME\\", "%USERPROFILE%/", "%USERPROFILE%\\")):
-        return not previous or not (previous.isalnum() or previous == "_")
-    if (
-        remaining[:1].isalpha()
-        and len(remaining) >= 3
-        and remaining[1] == ":"
-        and remaining[2] in "\\/"
+    boundary = not previous or not (previous.isalnum() or previous == "_")
+    for prefix in _PRIVATE_URI_PREFIXES:
+        offset = index + len(prefix)
+        if text[index:offset].casefold() == prefix:
+            return boundary and (
+                text.find("/", offset) >= 0 or text.find("\\", offset) >= 0
+            )
+    if text.startswith(
+        ("$HOME/", "$HOME\\", "%USERPROFILE%/", "%USERPROFILE%\\"), index
     ):
-        return not previous or not (previous.isalnum() or previous == "_")
-    if remaining.startswith(("\\\\", "//")):
-        return not previous or previous != ":"
-    if remaining.startswith("/") and not remaining.startswith("//"):
+        return boundary
+    if text[index : index + 1].isalpha() and text.startswith((":\\", ":/"), index + 1):
+        return boundary
+    if text.startswith(("\\\\", "//"), index):
+        return previous != ":"
+    if text.startswith("/", index):
         return not previous or not (previous.isalnum() or previous in ":/")
     return False
 
@@ -1360,11 +1232,6 @@ def _looks_like_private_path(value: str) -> bool:
     )
 
 
-def _looks_like_relative_file_path(value: str) -> bool:
-    candidate = value.strip()
-    return bool(_RELATIVE_FILE_PATH_PATTERN.fullmatch(candidate))
-
-
 def _looks_like_file_basename(value: str) -> bool:
     return bool(_PRIVATE_FILE_BASENAME_PATTERN.fullmatch(value))
 
@@ -1396,111 +1263,51 @@ def _path_subject_reference(value: str) -> str | None:
 
 
 def _redact_subject_identifiers(text: str) -> str:
-    text = _NATURAL_IDENTITY_FAILURE_PREFIX_PATTERN.sub(
-        _replace_natural_identity_failure_prefix,
-        text,
-    )
-    text = _NATURAL_CJK_IDENTITY_FAILURE_PREFIX_PATTERN.sub(
-        _replace_natural_cjk_identity_failure_prefix,
-        text,
-    )
-    text = _NATURAL_IDENTITY_CONTEXT_PATTERN.sub(
-        _replace_natural_identity_context,
-        text,
-    )
-    text = _NATURAL_CJK_IDENTITY_CONTEXT_PATTERN.sub(
-        _replace_natural_cjk_identity_context,
-        text,
-    )
-    text = _NATURAL_IDENTITY_STATUS_PATTERN.sub(
-        _replace_natural_identity_status,
-        text,
-    )
-    text = _NATURAL_IDENTITY_TERMINAL_PATTERN.sub(
-        _replace_natural_identity_terminal,
-        text,
-    )
-    text = _NATURAL_CJK_IDENTITY_STATUS_PATTERN.sub(
-        _replace_natural_cjk_identity_status,
-        text,
-    )
-    text = _QUOTED_IDENTITY_ASSIGNMENT_PATTERN.sub(
-        _replace_quoted_identity,
-        text,
-    )
-    text = _IDENTITY_ASSIGNMENT_PATTERN.sub(_replace_assigned_identity, text)
-    text = _BIDS_SUBJECT_PATTERN.sub(_replace_bids_subject, text)
-    return _PREFIXED_IDENTITY_PATTERN.sub(_replace_prefixed_identity, text)
+    for pattern, replace in (
+        (_NATURAL_IDENTITY_FAILURE_PREFIX_PATTERN, _replace_natural_identity),
+        (_NATURAL_CJK_IDENTITY_FAILURE_PREFIX_PATTERN, _replace_cjk_identity),
+        (_NATURAL_IDENTITY_CONTEXT_PATTERN, _replace_natural_identity),
+        (_NATURAL_CJK_IDENTITY_CONTEXT_PATTERN, _replace_cjk_identity),
+        (_NATURAL_IDENTITY_STATUS_PATTERN, _replace_natural_identity),
+        (_NATURAL_IDENTITY_TERMINAL_PATTERN, _replace_natural_identity),
+        (_NATURAL_CJK_IDENTITY_STATUS_PATTERN, _replace_cjk_identity),
+        (_QUOTED_IDENTITY_ASSIGNMENT_PATTERN, _replace_quoted_identity),
+        (_IDENTITY_ASSIGNMENT_PATTERN, _replace_assigned_identity),
+        (_BIDS_SUBJECT_PATTERN, _replace_bids_subject),
+        (_PREFIXED_IDENTITY_PATTERN, _replace_prefixed_identity),
+    ):
+        text = pattern.sub(replace, text)
+    return text
 
 
-def _replace_natural_identity_failure_prefix(match: re.Match[str]) -> str:
+def _replace_natural_identity(match: re.Match[str]) -> str:
     identifier = match.group("identifier").strip()
     if not _is_narrow_natural_identity(identifier):
         return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return (
-        f"{match.group('prefix')}{match.group('label')}"
-        f"{match.group('label_separator')}[SUBJECT_REF:{reference}]"
-    )
+    if match.re in (
+        _NATURAL_IDENTITY_CONTEXT_PATTERN,
+        _NATURAL_IDENTITY_TERMINAL_PATTERN,
+    ) and _is_subject_reference(identifier):
+        return match.group(0)
+    return _replace_identifier_span(match, identifier)
 
 
-def _replace_natural_cjk_identity_failure_prefix(match: re.Match[str]) -> str:
+def _replace_cjk_identity(match: re.Match[str]) -> str:
     identifier = match.group("identifier")
     if identifier in _NON_IDENTITY_NATURAL_CJK_TOKENS:
         return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return f"{match.group('prefix')}{match.group('label')}[SUBJECT_REF:{reference}]"
+    return _replace_identifier_span(match, identifier)
 
 
-def _replace_natural_identity_context(match: re.Match[str]) -> str:
-    identifier = match.group("identifier").strip()
-    if not _is_narrow_natural_identity(identifier) or _is_subject_reference(identifier):
-        return match.group(0)
+def _replace_identifier_span(match: re.Match[str], identifier: str) -> str:
+    """Keep the original label, spacing and action around a recognized subject."""
+    start, end = match.span("identifier")
     reference = _private_reference(identifier, namespace="subject")
     return (
-        f"{match.group('label')}{match.group('label_separator')}"
-        f"[SUBJECT_REF:{reference}]{match.group('context_separator')}"
-        f"{match.group('context')}"
+        match.string[match.start() : start]
+        + f"[SUBJECT_REF:{reference}]"
+        + match.string[end : match.end()]
     )
-
-
-def _replace_natural_cjk_identity_context(match: re.Match[str]) -> str:
-    identifier = match.group("identifier")
-    if identifier in _NON_IDENTITY_NATURAL_CJK_TOKENS:
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return f"{match.group('label')}[SUBJECT_REF:{reference}]{match.group('context')}"
-
-
-def _replace_natural_identity_status(match: re.Match[str]) -> str:
-    identifier = match.group("identifier").strip()
-    if not _is_narrow_natural_identity(identifier):
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return (
-        f"{match.group('label')}{match.group('label_separator')}"
-        f"[SUBJECT_REF:{reference}]{match.group('action_separator')}"
-        f"{match.group('action')}"
-    )
-
-
-def _replace_natural_identity_terminal(match: re.Match[str]) -> str:
-    identifier = match.group("identifier").strip()
-    if not _is_narrow_natural_identity(identifier) or _is_subject_reference(identifier):
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return (
-        f"{match.group('label')}{match.group('label_separator')}"
-        f"[SUBJECT_REF:{reference}]"
-    )
-
-
-def _replace_natural_cjk_identity_status(match: re.Match[str]) -> str:
-    identifier = match.group("identifier")
-    if identifier in _NON_IDENTITY_NATURAL_CJK_TOKENS:
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return f"{match.group('label')}[SUBJECT_REF:{reference}]{match.group('action')}"
 
 
 def _is_narrow_natural_identity(value: str) -> bool:
@@ -1633,11 +1440,7 @@ def _is_high_confidence_prefixed_identity(
 
 
 def _split_identity_action(value: str) -> tuple[str, str]:
-    for pattern in (
-        _IDENTITY_COMMA_ACTION_PATTERN,
-        _IDENTITY_CJK_ACTION_PATTERN,
-        _IDENTITY_STATUS_ACTION_PATTERN,
-    ):
+    for pattern in _IDENTITY_ACTION_PATTERNS:
         match = pattern.search(value)
         if match is not None:
             return value[: match.start()], value[match.start() :]
@@ -1841,7 +1644,7 @@ def _safe_primitive_text(
 ) -> str | None:
     if max_bytes <= 0:
         return None
-    if type(value) is int and _estimated_int_text_bytes(value) > max_bytes:
+    if type(value) is int and estimated_int_text_bytes(value) > max_bytes:
         return None
     try:
         rendered = str(value)
@@ -1852,7 +1655,8 @@ def _safe_primitive_text(
     return rendered
 
 
-def _estimated_int_text_bytes(value: int) -> int:
+def estimated_int_text_bytes(value: int) -> int:
+    """Bound decimal rendering size before converting a diagnostic integer to text."""
     if value == 0:
         return 1
     digits = (abs(value).bit_length() * 30_103) // 100_000 + 1

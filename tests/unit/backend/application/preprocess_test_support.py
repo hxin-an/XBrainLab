@@ -14,7 +14,12 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.application.bids_montage_preparation import (
+    MontagePreparationSnapshot,
+)
+from XBrainLab.backend.application.state import PreparedCommandBoundary
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
+from XBrainLab.backend.dataset.recording import Raw
 
 
 def _minimal_raw(
@@ -22,13 +27,14 @@ def _minimal_raw(
     *,
     sfreq: float = 100.0,
     duration_seconds: float = 5.0,
+    channel_names: tuple[str, ...] = ("Cz",),
 ) -> Raw:
     sample_count = max(1, round(sfreq * duration_seconds))
     return Raw(
         str(filepath),
         mne.io.RawArray(
-            np.zeros((1, sample_count)),
-            mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg"),
+            np.zeros((len(channel_names), sample_count)),
+            mne.create_info(list(channel_names), sfreq=sfreq, ch_types="eeg"),
             verbose="ERROR",
         ),
     )
@@ -102,3 +108,35 @@ def _apply_reviewed_epoch_fixture(
     ).ok
     assert service.execute(ValidateInterpretationCommand()).ok
     assert service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+
+
+def _reviewed_boundary(reviewed) -> PreparedCommandBoundary:
+    return PreparedCommandBoundary(
+        publication_generation=reviewed.generation,
+        publication_revision=reviewed.revision,
+        state=reviewed.state,
+    )
+
+
+def settle_montage_after_capture(
+    service: ApplicationService,
+) -> ApplicationViewPublication:
+    """Capture the pending layout, then advance only the montage publication."""
+    montage_status = [
+        MontagePreparationSnapshot.pending(
+            generation=1,
+            recording_paths=("channels.fif",),
+        )
+    ]
+    service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
+    service._view_coordinator.refresh_opportunistic()
+    reviewed = service._view_coordinator.committed()
+    montage_status[0] = MontagePreparationSnapshot(
+        state="ready",
+        generation=1,
+        requested_recording_paths=("channels.fif",),
+    )
+    service._view_coordinator.refresh_opportunistic()
+    current = service._view_coordinator.committed()
+    assert current.generation > reviewed.generation
+    return reviewed

@@ -8,25 +8,22 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
-from types import SimpleNamespace
 from typing import Any
 
 import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
+    _paused_command,
+    _review_replacement,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     ChangedState,
     ErrorType,
-    PreviewInterpretationCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
-    data_interpretation_content_identity,
-)
-from XBrainLab.backend.application.data_interpretation_content_identity import (
-    build_review_content_identity,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -35,10 +32,15 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkRegistry,
     current_owned_operation_id,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    content_identity as data_interpretation_content_identity,
+)
+from XBrainLab.backend.load_data.content_identity import (
+    build_review_content_identity,
+)
 from XBrainLab.backend.study import Study
 
-_THREAD_WATCHDOG_SECONDS = 5.0
 _HASH_STAGE = "Hashing reviewed import content"
 _VERIFY_STAGE = "Verifying reviewed import content"
 _FINALIZE_STAGE = "Finalizing reviewed import content"
@@ -93,7 +95,7 @@ class _BlockingDigest:
             self._updates.append(len(payload))
             if len(self._updates) >= 2:
                 self._started.set()
-        assert self._release.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert self._release.wait(timeout=THREAD_WATCHDOG_SECONDS)
         self._delegate.update(payload)
 
     def hexdigest(self) -> str:
@@ -142,35 +144,32 @@ def _minimal_raw(filepath: Path) -> Raw:
     )
 
 
+_CHUNK_BYTES = 8
+
+
+def _use_small_hash_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        data_interpretation_content_identity,
+        "CONTENT_HASH_CHUNK_BYTES",
+        _CHUNK_BYTES,
+    )
+
+
 def _prepare_apply(
     tmp_path: Path,
 ) -> tuple[ApplicationService, ApplyInterpretationCommand, int]:
     source_dir = tmp_path / "reviewed"
     source_dir.mkdir()
-    chunk_bytes = 8
     recording_paths = [
         source_dir / "subject01_run1.fif",
         source_dir / "subject01_run2.fif",
     ]
     for index, path in enumerate(recording_paths):
-        path.write_bytes(bytes([index + 1]) * (chunk_bytes * 8))
+        path.write_bytes(bytes([index + 1]) * (_CHUNK_BYTES * 8))
 
     service = ApplicationService(Study())
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(
-        load=lambda path: _minimal_raw(Path(path))
-    )
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path) for path in recording_paths],
-                "skip_labels": True,
-            },
-        )
-    )
-    assert preview.ok
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    service.dataset._read_recording = lambda path: _minimal_raw(Path(path))
+    candidate_id = _review_replacement(service, *recording_paths)
     return (
         service,
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
@@ -183,15 +182,10 @@ def test_parallel_content_hash_workers_inherit_only_the_owned_operation_and_canc
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A worker checkpoint must observe cancellation from the parent operation."""
-    chunk_bytes = 8
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "CONTENT_HASH_CHUNK_BYTES",
-        chunk_bytes,
-    )
+    _use_small_hash_chunks(monkeypatch)
     paths = [tmp_path / "run-1.set", tmp_path / "run-2.set"]
     for index, path in enumerate(paths):
-        path.write_bytes(bytes([index + 1]) * (chunk_bytes * 8))
+        path.write_bytes(bytes([index + 1]) * (_CHUNK_BYTES * 8))
     started, release, updates = _block_content_worker_digests(monkeypatch)
     registry = OwnedWorkRegistry()
     operation = registry.begin(
@@ -214,14 +208,14 @@ def test_parallel_content_hash_workers_inherit_only_the_owned_operation_and_canc
 
     worker = Thread(target=fingerprint, name="apply-content-hash-owner")
     worker.start()
-    assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    assert started.wait(timeout=THREAD_WATCHDOG_SECONDS)
     hashing = registry.snapshot(operation.operation_id)
 
     started_at = monotonic()
     assert registry.cancel(operation.operation_id) is True
     cancel_elapsed = monotonic() - started_at
     release.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
+    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
 
     assert cancel_elapsed < 0.1
     assert not worker.is_alive()
@@ -235,6 +229,8 @@ def test_parallel_content_hash_workers_inherit_only_the_owned_operation_and_canc
     assert cancelled.phase is OwnedWorkPhase.CANCELLED
     assert cancelled.stage == _HASH_STAGE
     assert cancelled.completed is not None
+    assert cancelled.total is not None
+    assert cancelled.total == hashing.total
     assert 0 < cancelled.completed < cancelled.total
 
 
@@ -242,13 +238,8 @@ def test_parallel_hash_progress_is_monotonic_and_preserves_exact_content_identit
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    chunk_bytes = 8
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "CONTENT_HASH_CHUNK_BYTES",
-        chunk_bytes,
-    )
-    payloads = [b"a" * (chunk_bytes * 5), b"b" * (chunk_bytes * 3)]
+    _use_small_hash_chunks(monkeypatch)
+    payloads = [b"a" * (_CHUNK_BYTES * 5), b"b" * (_CHUNK_BYTES * 3)]
     paths = [tmp_path / "run-1.set", tmp_path / "run-2.set"]
     for path, payload in zip(paths, payloads, strict=True):
         path.write_bytes(payload)
@@ -321,17 +312,19 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
     release_finalization = Event()
     real_checkpoint = data_interpretation_content_identity.owned_work_checkpoint
 
-    def blocking_checkpoint(stage: str, **kwargs: object) -> None:
-        real_checkpoint(stage, **kwargs)
+    def blocking_checkpoint(
+        stage: str, *, completed: int | None = None, total: int | None = None
+    ) -> None:
+        real_checkpoint(stage, completed=completed, total=total)
         if stage == _VERIFY_STAGE:
             verification_started.set()
-            assert release_verification.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+            assert release_verification.wait(timeout=THREAD_WATCHDOG_SECONDS)
 
     real_files_payload = data_interpretation_content_identity._files_identity_payload
 
     def blocking_files_payload(*args, **kwargs):
         finalization_started.set()
-        assert release_finalization.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_finalization.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return real_files_payload(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -362,7 +355,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
     worker = Thread(target=fingerprint, name="apply-content-hash-owner")
     worker.start()
     try:
-        assert verification_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert verification_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
         verifying = registry.snapshot(operation.operation_id)
         assert verifying.stage == _VERIFY_STAGE
         assert verifying.indeterminate is True
@@ -370,7 +363,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
         assert verifying.total is None
 
         release_verification.set()
-        assert finalization_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert finalization_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
         finalizing = registry.snapshot(operation.operation_id)
         assert finalizing.stage == _FINALIZE_STAGE
         assert finalizing.indeterminate is True
@@ -379,7 +372,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
     finally:
         release_verification.set()
         release_finalization.set()
-        worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
+        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
 
     assert not worker.is_alive()
     assert failures == []
@@ -391,33 +384,24 @@ def test_apply_hash_close_fence_is_immediate_preserves_state_and_allows_retry(
 ) -> None:
     service, command, total_bytes = _prepare_apply(tmp_path)
     before = service.get_view_publication()
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "CONTENT_HASH_CHUNK_BYTES",
-        8,
-    )
+    _use_small_hash_chunks(monkeypatch)
     started, release, updates = _block_content_worker_digests(monkeypatch)
     operation = service.begin_owned_operation(command)
-    results = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=started,
+        release=release,
         name="apply-content-hash-command",
-    )
+    ) as results:
+        hashing = service.get_owned_operation(operation.operation_id)
 
-    worker.start()
-    assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    hashing = service.get_owned_operation(operation.operation_id)
-
-    started_at = monotonic()
-    service.request_shutdown_fence()
-    fence_elapsed = monotonic() - started_at
-    release.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
+        started_at = monotonic()
+        service.request_shutdown_fence()
+        fence_elapsed = monotonic() - started_at
 
     assert fence_elapsed < 0.1
-    assert not worker.is_alive()
     assert hashing.stage == _HASH_STAGE
     assert hashing.completed == 0
     assert hashing.total == total_bytes
@@ -432,6 +416,7 @@ def test_apply_hash_close_fence_is_immediate_preserves_state_and_allows_retry(
     cancelled = service.get_owned_operation(operation.operation_id)
     assert cancelled.phase is OwnedWorkPhase.CANCELLED
     assert cancelled.stage == _HASH_STAGE
+    assert cancelled.total == hashing.total
     assert 0 < cancelled.completed < cancelled.total
 
     assert service.release_shutdown_fence() is True

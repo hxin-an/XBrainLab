@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -13,6 +14,7 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationContext,
     TrainingRecommendationField,
     TrainingRecommendationService,
+    TrainingRecommendationValues,
     TrainingSettingProvenance,
 )
 from XBrainLab.backend.application.training_submission import (
@@ -22,7 +24,6 @@ from XBrainLab.backend.study import Study
 
 
 def test_command_preserves_all_five_explicit_manual_training_values() -> None:
-    service = ApplicationService(Study())
     command = attach_training_submission_provenance(
         ConfigureTrainingCommand(
             epoch=17,
@@ -35,8 +36,9 @@ def test_command_preserves_all_five_explicit_manual_training_values() -> None:
         frozenset(TrainingRecommendationField),
     )
 
-    result = service.execute(command)
-    recommendation = service.get_training_recommendation()
+    with closing(ApplicationService(Study())) as service:
+        result = service.execute(command)
+        recommendation = service.get_training_recommendation()
 
     assert result.ok is True
     assert recommendation.values.to_mapping() == {
@@ -59,6 +61,16 @@ class _Option:
     use_cpu: bool = False
     gpu_idx: int | None = 0
     repeat_num: int = 1
+
+    @classmethod
+    def from_values(cls, values: TrainingRecommendationValues) -> _Option:
+        return cls(
+            epoch=values.epochs,
+            bs=values.batch_size,
+            lr=values.learning_rate,
+            optim=values.optimizer,
+            evaluation_option=values.evaluation_strategy,
+        )
 
 
 def _context(
@@ -133,35 +145,29 @@ def test_dataset_count_and_epoch_shape_apply_conservative_batch_caps():
     )
 
 
-def test_gpu_uses_fixed_metadata_cap_without_resource_query_claim():
-    recommendation = TrainingRecommendationService().recommend(
-        _context(device="cuda:0")
-    )
-
-    assert recommendation.recommended_values.batch_size == SAFE_UNKNOWN_VRAM_BATCH_SIZE
+@pytest.mark.parametrize(
+    ("device", "batch_size"),
+    [
+        ("cpu", 32),
+        ("auto", SAFE_UNKNOWN_VRAM_BATCH_SIZE),
+        ("cuda:0", SAFE_UNKNOWN_VRAM_BATCH_SIZE),
+    ],
+)
+def test_device_cap_uses_metadata_without_hardware_query_claim(
+    device: str, batch_size: int
+):
+    recommendation = TrainingRecommendationService().recommend(_context(device=device))
+    assert recommendation.recommended_values.batch_size == batch_size
     assert not any("GPU memory" in item for item in recommendation.warnings)
-    assert any(
-        "metadata-only device cap" in item.message for item in recommendation.reasons
-    )
-    assert any(
-        "final resource preflight" in item.lower() for item in recommendation.warnings
-    )
-
-
-def test_cpu_profile_uses_metadata_cap_without_vram_warning():
-    recommendation = TrainingRecommendationService().recommend(_context(device="cpu"))
-
-    assert recommendation.recommended_values.batch_size == 32
-    assert not any("GPU memory" in item for item in recommendation.warnings)
-
-
-def test_auto_device_uses_safe_unknown_cap_without_hardware_query_claim():
-    recommendation = TrainingRecommendationService().recommend(_context(device="auto"))
-
-    assert recommendation.recommended_values.batch_size == (
-        SAFE_UNKNOWN_VRAM_BATCH_SIZE
-    )
-    assert not any("GPU memory" in item for item in recommendation.warnings)
+    if device == "cuda:0":
+        assert any(
+            "metadata-only device cap" in item.message
+            for item in recommendation.reasons
+        )
+        assert any(
+            "final resource preflight" in item.lower()
+            for item in recommendation.warnings
+        )
 
 
 def test_no_validation_split_uses_last_epoch_with_warning():
@@ -176,18 +182,11 @@ def test_no_validation_split_uses_last_epoch_with_warning():
 def test_context_refresh_preserves_explicit_edits_even_at_recommended_value():
     service = TrainingRecommendationService()
     initial = service.recommend(_context())
-    submitted = _Option(
-        epoch=99,
-        bs=initial.values.batch_size,
-        lr=initial.values.learning_rate,
-        optim="SGD",
-        evaluation_option=initial.values.evaluation_strategy,
-    )
+    submitted = _Option.from_values(initial.values)
+    submitted.epoch = 99
+    submitted.optim = "SGD"
     service.note_configuration_submitted(
-        {
-            TrainingRecommendationField.EPOCHS,
-            TrainingRecommendationField.OPTIMIZER,
-        }
+        {TrainingRecommendationField.EPOCHS, TrainingRecommendationField.OPTIMIZER}
     )
 
     manual = service.recommend(_context(), current_option=submitted)
@@ -206,13 +205,9 @@ def test_context_refresh_preserves_explicit_edits_even_at_recommended_value():
     assert refreshed.values.learning_rate == 0.0003
     assert refreshed.context_fingerprint != initial.context_fingerprint
 
-    reverted = _Option(
-        epoch=refreshed.recommended_values.epochs,
-        bs=refreshed.values.batch_size,
-        lr=refreshed.values.learning_rate,
-        optim="SGD",
-        evaluation_option=refreshed.values.evaluation_strategy,
-    )
+    reverted = _Option.from_values(refreshed.values)
+    reverted.epoch = refreshed.recommended_values.epochs
+    reverted.optim = "SGD"
     service.note_configuration_submitted({TrainingRecommendationField.EPOCHS})
     after_revert = service.recommend(changed_context, current_option=reverted)
 
@@ -264,12 +259,8 @@ def test_submission_publishes_complete_saved_values_with_coherent_provenance():
     service.note_configuration_submitted({TrainingRecommendationField.LEARNING_RATE})
     updated = service.recommend(_context(), current_option=saved)
 
-    assert updated.values.epochs == baseline.recommended_values.epochs
-    assert updated.values.batch_size == baseline.recommended_values.batch_size
-    assert updated.values.learning_rate == saved.lr
-    assert updated.values.optimizer == baseline.recommended_values.optimizer
-    assert updated.values.evaluation_strategy == (
-        baseline.recommended_values.evaluation_strategy
+    assert updated.values == replace(
+        baseline.recommended_values, learning_rate=saved.lr
     )
     assert updated.recommended_values == baseline.recommended_values
     assert updated.manual_fields == (TrainingRecommendationField.LEARNING_RATE,)
@@ -280,8 +271,9 @@ def test_training_state_snapshot_publishes_typed_recommendation_as_json():
 
     payload = serialize_json_value(TrainingStateSnapshot(recommendation=recommendation))
 
-    assert payload["recommendation"]["context_fingerprint"] == (
-        recommendation.context_fingerprint
+    assert (
+        payload["recommendation"]["context_fingerprint"]
+        == recommendation.context_fingerprint
     )
     assert payload["recommendation"]["values"] == {
         "epochs": 50,
@@ -305,13 +297,8 @@ def test_resource_refinement_is_preserved_in_saved_and_reopened_recommendation()
     service = TrainingRecommendationService()
     context = _context()
     baseline = service.recommend(context)
-    saved = _Option(
-        epoch=baseline.values.epochs,
-        bs=4,
-        lr=baseline.values.learning_rate,
-        optim=baseline.values.optimizer,
-        evaluation_option=baseline.values.evaluation_strategy,
-    )
+    saved = _Option.from_values(baseline.values)
+    saved.bs = 4
     refinement = TrainingResourceRefinement.batch_size(
         requested=baseline.values.batch_size,
         refined=4,
@@ -339,13 +326,9 @@ def test_advisory_preview_does_not_consume_submitted_provenance():
     service = TrainingRecommendationService()
     context = _context()
     baseline = service.recommend(context)
-    saved = _Option(
-        epoch=99,
-        bs=4,
-        lr=baseline.values.learning_rate,
-        optim=baseline.values.optimizer,
-        evaluation_option=baseline.values.evaluation_strategy,
-    )
+    saved = _Option.from_values(baseline.values)
+    saved.epoch = 99
+    saved.bs = 4
     service.note_configuration_submitted(
         {TrainingRecommendationField.EPOCHS},
         refinements=(
@@ -372,13 +355,34 @@ def test_advisory_preview_does_not_consume_submitted_provenance():
     assert service.preview(context) == committed
 
 
-def test_service_has_no_resource_checker_or_resource_cache_state():
-    service = TrainingRecommendationService()
+def test_transfer_rollback_restores_pending_edits_and_source_recommendation():
+    source = TrainingRecommendationService()
+    destination = TrainingRecommendationService()
+    original = source.recommend(_context(device="cuda:0"))
+    context = _context()
+    saved = _Option(99, 32, 0.001, "Adam", "Best validation loss")
+    destination.note_configuration_submitted({TrainingRecommendationField.EPOCHS})
 
+    with (
+        pytest.raises(RuntimeError, match="cancelled"),
+        destination.adopt_for_new_session(source),
+    ):
+        assert destination.preview(_context(device="cuda:0")) is original
+        raise RuntimeError("cancelled")
+
+    assert (
+        source.for_state_snapshot(_context(device="cuda:0"), current_option=None)
+        is original
+    )
+    restored = destination.for_state_snapshot(context, current_option=saved)
+    assert restored is not None
+    assert restored.values.epochs == 99
+    assert restored.manual_fields == (TrainingRecommendationField.EPOCHS,)
+
+
+def test_repeated_gpu_recommendation_reuses_the_metadata_cap():
+    service = TrainingRecommendationService()
     first = service.recommend(_context(device="cuda:0"))
     second = service.recommend(_context(device="cuda:0"))
-
     assert first is second
     assert first.values.batch_size == SAFE_UNKNOWN_VRAM_BATCH_SIZE
-    assert not hasattr(service, "_resource_checker")
-    assert not hasattr(service, "_resource_evaluated")

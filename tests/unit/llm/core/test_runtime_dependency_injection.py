@@ -2,14 +2,15 @@
 
 from dataclasses import replace
 from functools import partial
-from unittest.mock import MagicMock
 
 import pytest
 
+from tests.assistant_runtime import local_launch_spec
 from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.engine import LLMEngine
 from XBrainLab.llm.core.model_catalog import LOCAL_MODEL_SPECS
+from XBrainLab.llm.core.runtime_process import LocalRuntimeProcessOwner
 
 
 def _config():
@@ -26,16 +27,21 @@ def test_default_backend_rejects_unsupported_model():
 
 
 def test_engine_uses_explicit_backend_without_changing_default_catalog():
-    backend = MagicMock()
-    backend.unload.return_value = True
-    factory = MagicMock(return_value=backend)
+    created = []
+
+    def factory(config):
+        backend = _FiniteBackend(config, spec=_spec())
+        created.append(backend)
+        return backend
+
     engine = LLMEngine(_config(), backend_factory=factory)
     engine.load_model()
+    [backend] = created
     assert engine.active_backend is backend
-    factory.assert_called_once_with(engine.config)
-    backend.load.assert_called_once()
+    assert backend.config is engine.config
+    assert backend.events == ["load"]
     assert engine.close()
-    backend.unload.assert_called_once()
+    assert backend.events == ["load", "unload"]
     test_default_backend_rejects_unsupported_model()
 
 
@@ -49,9 +55,10 @@ def test_worker_frozen_settings_loader_never_reads_daily_settings(qtbot, monkeyp
     frozen = _config()
     frozen.max_new_tokens = 123
     worker = AgentWorker(generation_config_loader=lambda: frozen)
-    worker.engine = MagicMock(config=_config())
+    worker.engine = LocalRuntimeProcessOwner(_config())
     worker._reload_generation_settings()
     assert worker.engine.config.max_new_tokens == 123
+    assert worker.engine.close()
     worker.engine = None
     worker.deleteLater()
     qtbot.wait(0)
@@ -63,9 +70,11 @@ class _FiniteBackend:
     def __init__(self, config, *, spec):
         self.config = config
         self.spec = spec
+        self.events = []
 
     def load(self):
         assert self.config.model_name == self.spec.repo_id
+        self.events.append("load")
 
     def generate_stream(self, messages, *, options):
         del messages
@@ -73,6 +82,7 @@ class _FiniteBackend:
         yield str(options.max_new_tokens)
 
     def unload(self):
+        self.events.append("unload")
         return True
 
 
@@ -87,25 +97,12 @@ def test_worker_injection_spawns_real_process_and_closes(qtbot):
     from XBrainLab.llm.agent.runtime_state import AssistantRuntimePhase
     from XBrainLab.llm.agent.worker import AgentWorker
     from XBrainLab.llm.core.generation import GenerationProfile
-    from XBrainLab.llm.core.runtime_selection import (
-        AssistantRuntimeBackend,
-        AssistantRuntimeLaunchSpec,
-        AssistantRuntimeSelectionOutcome,
-        AssistantRuntimeSettingsSnapshot,
-    )
 
     config = _config()
     spec = _spec()
     worker = AgentWorker(engine_factory=partial(_test_engine, spec=spec))
-    launch = AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=spec.repo_id,
-        model_id=spec.repo_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Local runtime ready.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    assert config.model_name == spec.repo_id
+    launch = local_launch_spec(config, "Local runtime ready.")
     snapshots = []
     worker.runtime_snapshot_changed.connect(snapshots.append)
     try:
@@ -145,6 +142,7 @@ def test_controller_factory_keeps_real_worker_thread_lifecycle(qtbot):
 
     controller = LLMController(Study(), worker_factory=factory)
     try:
+        assert isinstance(controller.worker, AgentWorker)
         assert created == [controller.worker]
         assert controller.worker.thread() is controller.worker_thread
         assert controller.worker_thread.isRunning()

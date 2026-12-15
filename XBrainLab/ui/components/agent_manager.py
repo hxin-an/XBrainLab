@@ -1,10 +1,14 @@
 """Qt composition and presentation adapter for the in-app assistant."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from weakref import ref
 
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QObject,
+    QSignalBlocker,
     Qt,
     pyqtSignal,
     pyqtSlot,
@@ -14,9 +18,6 @@ from PyQt6.QtWidgets import QDockWidget
 from XBrainLab.backend.application import (
     ApplicationService,
     get_application_service,
-)
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
@@ -59,6 +60,9 @@ from XBrainLab.llm.tools.result_contract import (
     safe_unexpected_failure,
 )
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+)
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.chat.presentation import (
     ChatTurnPresentation,
@@ -67,6 +71,7 @@ from XBrainLab.ui.chat.presentation import (
 from XBrainLab.ui.chat.turn_state import (
     AssistantUiTurnPhase,
     AssistantUiTurnStateMachine,
+    AssistantUiTurnSubmission,
 )
 from XBrainLab.ui.components.agent_presentation_service import (
     AgentPresentationService,
@@ -129,23 +134,18 @@ _ASSISTANT_CONTROLLER_UI_SIGNALS = (
     "turn_finished",
 )
 
+_REJECTED_TURN_MESSAGE = (
+    "The assistant did not accept this request. Retry the request. "
+    "If it happens again, restart the assistant from Settings."
+)
 _DELIVERY_TERMINAL_MESSAGES = {
     "delivery_error": (
         "The assistant could not receive this request. Retry the request. "
         "If it happens again, restart the assistant from Settings."
     ),
-    "delivery_rejected": (
-        "The assistant did not accept this request. Retry the request. "
-        "If it happens again, restart the assistant from Settings."
-    ),
-    "rejected_busy": (
-        "The assistant did not accept this request. Retry the request. "
-        "If it happens again, restart the assistant from Settings."
-    ),
-    "rejected_closing": (
-        "The assistant did not accept this request. Retry the request. "
-        "If it happens again, restart the assistant from Settings."
-    ),
+    "delivery_rejected": _REJECTED_TURN_MESSAGE,
+    "rejected_busy": _REJECTED_TURN_MESSAGE,
+    "rejected_closing": _REJECTED_TURN_MESSAGE,
     "delivery_timeout": (
         "The assistant did not acknowledge this request. Retry the request. "
         "If it happens again, restart the assistant from Settings."
@@ -331,16 +331,10 @@ class AgentManager(QObject):
         self.refresh_backend_status()
 
     def update_ai_btn_state(self, visible):
-        """Sync the AI toggle button checked state with dock visibility.
-
-        Args:
-            visible: Whether the dock is currently visible.
-
-        """
+        """Reflect dock visibility without triggering another toggle."""
         if hasattr(self.main_window, "ai_btn"):
-            self.main_window.ai_btn.blockSignals(True)
-            self.main_window.ai_btn.setChecked(visible)
-            self.main_window.ai_btn.blockSignals(False)
+            with QSignalBlocker(self.main_window.ai_btn):
+                self.main_window.ai_btn.setChecked(visible)
 
     def toggle(self):
         """Toggle the Agent dock visibility, initializing on first open."""
@@ -530,19 +524,7 @@ class AgentManager(QObject):
         self.assistant_deactivation_finished.emit(bool(ok), str(message or ""))
 
     def prepare_model_deletion(self, model_name: str) -> bool:
-        """Return whether runtime ownership allows model file deletion.
-
-        Called by ``ModelSettingsDialog`` before deleting a model. If the
-        model is currently loaded in local mode, block deletion until the
-        assistant is switched away from that active local backend.
-
-        Args:
-            model_name: The name of the model being deleted.
-
-        Returns:
-            ``True`` if it is safe to proceed with deletion.
-
-        """
+        """Block deletion while an active or loading local runtime owns a model."""
         if self._assistant_runtime.active_local_runtime_blocks_model_deletion():
             logger.info(
                 "Blocking deletion of active local model: %s",
@@ -590,58 +572,7 @@ class AgentManager(QObject):
     def _wire_assistant_controller(self, controller) -> None:
         """Connect one newly created runtime controller to product UI slots."""
         self._validate_assistant_controller_contract(controller)
-        controller.response_presentation_ready.connect(self._on_controller_response)
-        controller.status_update.connect(self._on_controller_status)
-        controller.activity_changed.connect(self._on_controller_activity)
-        controller.confirmation_requested.connect(self._on_controller_confirmation)
-        controller.panel_navigation_requested.connect(self._on_controller_navigation)
-        controller.workflow_ui_handoff_requested.connect(self._on_controller_handoff)
-        controller.application_command_completed.connect(
-            self._on_controller_command_completed
-        )
-        controller.application_command_started.connect(
-            self._on_controller_command_started
-        )
-
-    @pyqtSlot(object)
-    def _on_controller_response(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._handle_response_presentation(payload)
-
-    @pyqtSlot(str)
-    def _on_controller_status(self, message: str) -> None:
-        if self._controller_signal_is_current():
-            self.on_agent_status_update(message)
-
-    @pyqtSlot(object)
-    def _on_controller_activity(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.on_assistant_activity_changed(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_confirmation(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._show_action_confirmation(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_navigation(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.handle_panel_navigation(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_handoff(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.handle_workflow_ui_handoff(payload)
-
-    @pyqtSlot()
-    def _on_controller_command_started(self) -> None:
-        if self._controller_signal_is_current():
-            self._on_application_command_started()
-
-    @pyqtSlot(object)
-    def _on_controller_command_completed(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._on_application_command_completed(payload)
+        _ControllerUiBinding(self, controller)
 
     def _on_application_command_started(self) -> None:
         """Mark one Assistant command as in flight and render its activity."""
@@ -668,15 +599,6 @@ class AgentManager(QObject):
         self._application_command_in_flight = False
         self._begin_assistant_training_watch(result)
 
-    def _controller_signal_is_current(self) -> bool:
-        """Reject retired or destroyed Qt senders; direct helpers remain separate."""
-        sender = self.sender()
-        return sender is not None and (
-            sender is self.agent_controller
-            and self._assistant_runtime.initialized
-            and not self.assistant_restart_in_progress
-        )
-
     def _begin_assistant_training_watch(self, result: object) -> None:
         """Track only an asynchronous training run started by this Assistant."""
         correlation = self._assistant_turn_state.lease
@@ -687,15 +609,7 @@ class AgentManager(QObject):
         )
 
     def handle_user_input(self, text: str) -> AssistantTurnAdmissionResult:
-        """Handle text input from ChatPanel.
-
-        Adds the message to ``ChatController`` history and forwards it
-        to the ``LLMController`` for processing.
-
-        Args:
-            text: The user's message text.
-
-        """
+        """Commit the user message only after correlated runtime admission."""
         text = text.strip()
         if not text:
             return AssistantTurnAdmissionResult()
@@ -718,39 +632,15 @@ class AgentManager(QObject):
             text,
             generation=submission.generation,
         )
-        if not isinstance(admission, RuntimeCommandAdmissionResult):
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant runtime returned an invalid admission result")
-            self._reject_user_submission(
-                text,
-                "The assistant could not accept this request. Try again.",
-            )
-            return AssistantTurnAdmissionResult()
-        if not admission.accepted:
-            self._assistant_turn_state.reject_admission(submission)
-            self._reject_user_submission(text, admission.message)
-            return AssistantTurnAdmissionResult()
-
-        correlation = admission.correlation
-        if correlation is None:
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant admission is missing exact turn correlation")
-            self._reject_user_submission(
-                text,
-                "The assistant could not correlate this request. Try again.",
-            )
-            return AssistantTurnAdmissionResult()
-
-        if not self._assistant_turn_state.complete_admission(
+        correlation = self._finish_submission(
             submission,
-            correlation,
-        ):
-            self._reject_user_submission(
-                text,
-                "The assistant could not correlate this request. Try again.",
-            )
+            admission,
+            lambda message: self._reject_user_submission(text, message),
+            invalid="The assistant could not accept this request. Try again.",
+            mismatched="The assistant could not correlate this request. Try again.",
+        )
+        if correlation is None:
             return AssistantTurnAdmissionResult()
-        self._prepare_admitted_transcript_turn()
         self.chat_controller.add_user_message(text)
         if self.chat_panel is not None:
             self.chat_panel.accept_composer_submission(text)
@@ -765,11 +655,7 @@ class AgentManager(QObject):
     ) -> None:
         """Admit one debug-script action through the normal correlated turn lease."""
         if self.agent_controller is None:
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The assistant runtime must be ready before running diagnostics."
-                )
-            self._show_low_priority_notice(
+            self._reject_debug_step(
                 "The assistant runtime must be ready before running diagnostics."
             )
             return
@@ -784,48 +670,48 @@ class AgentManager(QObject):
             dict(params),
             **debug_options,
         )
-        if not isinstance(admission, RuntimeCommandAdmissionResult):
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant debug runtime returned an invalid admission result")
-            self._show_low_priority_notice(
-                "The diagnostic action could not be started. Try again."
-            )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be started. Try again."
-                )
-            return
-        if not admission.accepted:
-            self._assistant_turn_state.reject_admission(submission)
-            self._show_low_priority_notice(admission.message)
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(admission.message)
-            return
-        correlation = admission.correlation
-        if correlation is None:
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant debug admission is missing exact turn correlation")
-            self._show_low_priority_notice(
-                "The diagnostic action could not be correlated. Try again."
-            )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be correlated. Try again."
-                )
-            return
-        if not self._assistant_turn_state.complete_admission(
+        self._finish_submission(
             submission,
-            correlation,
-        ):
-            self._show_low_priority_notice(
-                "The diagnostic action could not be correlated. Try again."
+            admission,
+            self._reject_debug_step,
+            invalid="The diagnostic action could not be started. Try again.",
+            mismatched="The diagnostic action could not be correlated. Try again.",
+        )
+
+    def _reject_debug_step(self, message: str) -> None:
+        self._show_low_priority_notice(message)
+        if self.chat_panel:
+            self.chat_panel.reject_debug_step(message)
+
+    def _finish_submission(
+        self,
+        submission: AssistantUiTurnSubmission,
+        admission: object,
+        reject: Callable[[str], None],
+        *,
+        invalid: str,
+        mismatched: str,
+    ) -> AssistantTurnCorrelation | None:
+        if not isinstance(admission, RuntimeCommandAdmissionResult):
+            logger.error("Assistant runtime returned an invalid admission result")
+            message = invalid
+        elif not admission.accepted:
+            message = admission.message
+        elif (
+            admission.correlation is None
+            or not self._assistant_turn_state.complete_admission(
+                submission, admission.correlation
             )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be correlated. Try again."
-                )
-            return
-        self._prepare_admitted_transcript_turn()
+        ):
+            logger.error("Assistant admission does not match the submitted turn")
+            message = mismatched
+        else:
+            self._prepare_admitted_transcript_turn()
+            return admission.correlation
+        # Rejecting an obsolete submission preserves a newer in-flight request.
+        self._assistant_turn_state.reject_admission(submission)
+        reject(message)
+        return None
 
     def _prepare_admitted_transcript_turn(self) -> None:
         """Establish one bounded transcript budget after runtime admission."""
@@ -1292,6 +1178,11 @@ class AgentManager(QObject):
         self.status_message_received.emit(projection.footer_hint)
         return True
 
+    def assistant_owned_subprocess_count(self) -> int:
+        """Report runtime ownership even while command admission is closed."""
+        controller = self.agent_controller
+        return controller.owned_subprocess_count() if controller is not None else 0
+
     def close(self) -> bool:
         """Clean up the agent controller resources."""
         self._application_publication_coordinator.close()
@@ -1498,29 +1389,17 @@ class AgentManager(QObject):
         return self._presentation.confirmation_context_changed(request, publication)
 
     def _switch_sub_view(self, panel_index, view_mode):
-        """Switch to a specific tab or view within a panel.
-
-        Args:
-            panel_index: Index of the panel in the stacked widget.
-            view_mode: String identifier for the target sub-view
-                (e.g., ``"saliency_map"``, ``"3d_plot"``).
-
-        """
-        # Map panel index to view mode mapping
-        view_map = {
-            PANEL_VISUALIZATION: {
-                "saliency_map": VISUALIZATION_TAB_SALIENCY_MAP,
-                "spectrogram": VISUALIZATION_TAB_SPECTROGRAM,
-                "topographic_map": VISUALIZATION_TAB_TOPOGRAPHIC_MAP,
-                "3d_plot": VISUALIZATION_TAB_3D_PLOT,
-            },
-            # Future: Add Preprocess or Evaluation panels if they have tabs
-        }
-
-        if panel_index in view_map and view_mode in view_map[panel_index]:
+        """Open the requested Visualization tab once the panel is materialized."""
+        if panel_index != PANEL_VISUALIZATION:
+            return
+        target_tab_index = {
+            "saliency_map": VISUALIZATION_TAB_SALIENCY_MAP,
+            "spectrogram": VISUALIZATION_TAB_SPECTROGRAM,
+            "topographic_map": VISUALIZATION_TAB_TOPOGRAPHIC_MAP,
+            "3d_plot": VISUALIZATION_TAB_3D_PLOT,
+        }.get(view_mode)
+        if target_tab_index is not None:
             target_panel = self.main_window.stack.widget(panel_index)
-            target_tab_index = view_map[panel_index][view_mode]
-
             if hasattr(target_panel, "tabs"):
                 target_panel.tabs.setCurrentIndex(target_tab_index)
                 logger.info(
@@ -1528,3 +1407,75 @@ class AgentManager(QObject):
                     redact_public_text(view_mode),
                     target_tab_index,
                 )
+
+
+class _ControllerUiBinding(QObject):
+    """GUI-thread slots bound to one controller for its native Qt lifetime."""
+
+    def __init__(self, manager: AgentManager, controller: LLMController) -> None:
+        super().__init__(manager)
+        self._controller = ref(controller)
+        controller.response_presentation_ready.connect(self.response)
+        controller.status_update.connect(self.status)
+        controller.activity_changed.connect(self.activity)
+        controller.confirmation_requested.connect(self.confirmation)
+        controller.panel_navigation_requested.connect(self.navigation)
+        controller.workflow_ui_handoff_requested.connect(self.handoff)
+        controller.application_command_completed.connect(self.command_completed)
+        controller.application_command_started.connect(self.command_started)
+        controller.destroyed.connect(self.deleteLater)
+
+    def _current_manager(self) -> AgentManager | None:
+        # A queued event can outlive its native sender. Check the bound Python
+        # identity without asking Qt to reconstruct the destroyed QObject.
+        manager = cast(AgentManager, self.parent())
+        controller = self._controller()
+        if (
+            controller is not None
+            and controller is manager.agent_controller
+            and not sip.isdeleted(controller)
+            and manager.agent_initialized
+            and not manager.assistant_restart_in_progress
+        ):
+            return manager
+        return None
+
+    @pyqtSlot(object)
+    def response(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._handle_response_presentation(payload)
+
+    @pyqtSlot(str)
+    def status(self, message: str) -> None:
+        if manager := self._current_manager():
+            manager.on_agent_status_update(message)
+
+    @pyqtSlot(object)
+    def activity(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.on_assistant_activity_changed(payload)
+
+    @pyqtSlot(object)
+    def confirmation(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._show_action_confirmation(payload)
+
+    @pyqtSlot(object)
+    def navigation(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.handle_panel_navigation(payload)
+
+    @pyqtSlot(object)
+    def handoff(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.handle_workflow_ui_handoff(payload)
+
+    @pyqtSlot(object)
+    def command_completed(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._on_application_command_completed(payload)
+
+    @pyqtSlot()
+    def command_started(self) -> None:
+        if manager := self._current_manager():
+            manager._on_application_command_started()

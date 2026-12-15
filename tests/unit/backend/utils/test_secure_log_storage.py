@@ -1,10 +1,30 @@
 import ast
+import errno
 import os
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from XBrainLab.backend.utils import secure_log_storage, windows_private_acl
+
+_USER_SID = b"current-user-sid"
+_USER_ACCESS = windows_private_acl.AceSnapshot(
+    ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
+    flags=0,
+    mask=windows_private_acl.FILE_ALL_ACCESS,
+    sid=_USER_SID,
+)
+_PRIVATE_ACL = windows_private_acl.AclSnapshot(
+    owner_sid=_USER_SID, dacl_protected=True, aces=(_USER_ACCESS,)
+)
+
+
+def _single_entry_acl(
+    entry: windows_private_acl.AceSnapshot,
+) -> windows_private_acl.AclSnapshot:
+    return replace(_PRIVATE_ACL, aces=(entry,))
 
 
 class _FakeWindowsAclApi:
@@ -14,20 +34,8 @@ class _FakeWindowsAclApi:
         snapshot: windows_private_acl.AclSnapshot | None = None,
         reparse_point: bool = False,
     ) -> None:
-        current_sid = b"current-user-sid"
-        self.current_sid = current_sid
-        self.snapshot = snapshot or windows_private_acl.AclSnapshot(
-            owner_sid=current_sid,
-            dacl_protected=True,
-            aces=(
-                windows_private_acl.AceSnapshot(
-                    ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                    flags=0,
-                    mask=windows_private_acl.FILE_ALL_ACCESS,
-                    sid=current_sid,
-                ),
-            ),
-        )
+        self.current_sid = _USER_SID
+        self.snapshot = snapshot or _PRIVATE_ACL
         self.reparse_point = reparse_point
         self.calls: list[tuple[object, ...]] = []
 
@@ -96,18 +104,7 @@ def test_windows_directory_acl_is_private_protected_and_inheritable() -> None:
         | windows_private_acl.CONTAINER_INHERIT_ACE
     )
     api = _FakeWindowsAclApi(
-        snapshot=windows_private_acl.AclSnapshot(
-            owner_sid=b"current-user-sid",
-            dacl_protected=True,
-            aces=(
-                windows_private_acl.AceSnapshot(
-                    ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                    flags=directory_flags,
-                    mask=windows_private_acl.FILE_ALL_ACCESS,
-                    sid=b"current-user-sid",
-                ),
-            ),
-        )
+        snapshot=_single_entry_acl(replace(_USER_ACCESS, flags=directory_flags))
     )
 
     windows_private_acl._secure_directory_with_api(r"C:\Users\me\logs", api=api)
@@ -146,115 +143,25 @@ def test_windows_directory_reparse_point_fails_before_acl_mutation() -> None:
 @pytest.mark.parametrize(
     ("snapshot", "message"),
     [
+        (replace(_PRIVATE_ACL, owner_sid=b"another-user"), "owner"),
+        (replace(_PRIVATE_ACL, dacl_protected=False), "protected"),
         (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"another-user",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "owner",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=False,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "protected",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"another-principal",
-                    ),
-                ),
+            replace(
+                _PRIVATE_ACL,
+                aces=(_USER_ACCESS, replace(_USER_ACCESS, sid=b"another-principal")),
             ),
             "exactly one",
         ),
+        (_single_entry_acl(replace(_USER_ACCESS, ace_type=1)), "allow entry"),
         (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=1,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "allow entry",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=windows_private_acl.OBJECT_INHERIT_ACE,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
+            _single_entry_acl(
+                replace(_USER_ACCESS, flags=windows_private_acl.OBJECT_INHERIT_ACE)
             ),
             "inheritance",
         ),
+        (_single_entry_acl(replace(_USER_ACCESS, mask=0x1)), "full file access"),
         (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=0x1,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "full file access",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"another-principal",
-                    ),
-                ),
-            ),
+            _single_entry_acl(replace(_USER_ACCESS, sid=b"another-principal")),
             "current user",
         ),
     ],
@@ -271,69 +178,52 @@ def test_windows_acl_verifier_rejects_non_private_state(
         )
 
 
-def test_prepare_secure_log_directory_requires_windows_acl_admission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(secure_log_storage.os, "name", "nt")
+@pytest.fixture
+def windows_log_directories(monkeypatch):
+    # Keep pathlib and pytest on the host OS while exercising both ACL entrypoints.
     monkeypatch.setattr(
-        secure_log_storage,
-        "_require_directory_chain_without_links",
-        lambda _path: None,
+        secure_log_storage, "os", SimpleNamespace(**(vars(os) | {"name": "nt"}))
     )
+    directories: list[str] = []
     monkeypatch.setattr(
-        secure_log_storage,
-        "secure_private_windows_directory",
-        calls.append,
+        secure_log_storage, "secure_private_windows_directory", directories.append
     )
+    return directories
 
+
+def test_prepare_secure_log_directory_requires_windows_acl_admission(
+    tmp_path: Path, windows_log_directories
+) -> None:
     secure_log_storage.prepare_secure_log_directory(str(tmp_path))
 
-    assert calls == [str(tmp_path)]
+    assert windows_log_directories == [str(tmp_path)]
 
 
 def test_windows_log_descriptor_is_closed_when_acl_admission_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path, windows_log_directories
 ) -> None:
-    closed: list[int] = []
-    monkeypatch.setattr(secure_log_storage.os, "name", "nt")
-    monkeypatch.setattr(
-        secure_log_storage,
-        "_require_directory_chain_without_links",
-        lambda _path: None,
-    )
-    monkeypatch.setattr(secure_log_storage.os.path, "lexists", lambda _path: False)
-    monkeypatch.setattr(secure_log_storage.os, "open", lambda *_args: 41)
-    monkeypatch.setattr(secure_log_storage.os, "close", closed.append)
-    monkeypatch.setattr(
-        secure_log_storage,
-        "secure_private_windows_directory",
-        lambda _path: None,
-    )
-    monkeypatch.setattr(
-        secure_log_storage,
-        "secure_private_windows_file_descriptor",
-        lambda _descriptor: (_ for _ in ()).throw(
-            windows_private_acl.WindowsAclError("Windows ACL verification failed")
-        ),
-    )
-    monkeypatch.setattr(
-        secure_log_storage,
-        "_require_regular_descriptor",
-        lambda _descriptor: None,
-    )
+    path = tmp_path / "private.log"
+    descriptors = []
 
+    def fail_admission(descriptor):
+        assert os.fstat(descriptor).st_size == 0
+        descriptors.append(descriptor)
+        raise windows_private_acl.WindowsAclError("Windows ACL verification failed")
+
+    monkeypatch.setattr(
+        secure_log_storage, "secure_private_windows_file_descriptor", fail_admission
+    )
     with pytest.raises(
-        windows_private_acl.WindowsAclError,
-        match="verification failed",
+        windows_private_acl.WindowsAclError, match="verification failed"
     ):
         secure_log_storage.open_regular_log_descriptor(
-            "private.log",
-            os.O_WRONLY,
+            str(path), os.O_WRONLY | os.O_CREAT
         )
-
-    assert closed == [41]
+    assert windows_log_directories == [str(tmp_path)]
+    [descriptor] = descriptors
+    with pytest.raises(OSError) as closed:
+        os.fstat(descriptor)
+    assert closed.value.errno == errno.EBADF
 
 
 def test_windows_acl_implementation_has_no_shell_command_surface() -> None:

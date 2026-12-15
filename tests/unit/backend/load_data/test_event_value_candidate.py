@@ -1,0 +1,244 @@
+"""Candidate-level tests for external event value decisions."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import mne
+import numpy as np
+
+from tests.interpretation_choices import event_value_choice, mixed_bids_recording
+from XBrainLab.backend.load_data.candidate import (
+    build_interpretation_candidate,
+)
+from XBrainLab.backend.load_data.label_carriers import (
+    review_label_carriers,
+)
+from XBrainLab.backend.load_data.review import (
+    validate_interpretation_candidate,
+)
+from XBrainLab.backend.load_data.scan import scan_source_path
+
+CHANNELS = (
+    "name\ttype\tunits\tstatus\tstatus_description\n"
+    "C3\tEEG\tuV\tgood\tn/a\n"
+    "C4\tEEG\tuV\tbad\tflat\n"
+)
+
+
+def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
+    tmp_path: Path,
+) -> None:
+    labels = tmp_path / "subject_labels.csv"
+    labels.write_text(
+        "trial,classlabel\n1,left\n2,right\n3,left\n",
+        encoding="utf-8",
+    )
+
+    (plan,), _, _ = review_label_carriers(
+        [str(labels)],
+        {
+            str(labels): {
+                "label_field": "classlabel",
+                "role": "class labels",
+                "time_model": "trial_order",
+                "granularity": "trial",
+            }
+        },
+    )
+
+    assert plan["value_decisions"]["left"]["count"] == 2
+    assert plan["value_decisions"]["left"]["decision_source"] == ("format_domain_rule")
+    assert plan["run_class_map"] == {"left": "left", "right": "right"}
+    assert plan["unresolved_values"] == []
+
+
+def _scan_mixed_events(tmp_path):
+    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
+    scan = scan_source_path(
+        scan_id="scan-1", source_path=str(bids_root), source_hint="bids"
+    )
+    return scan, eeg, events
+
+
+def _mixed_candidate(scan, eeg, events, candidate_id, *, include_nonclass=True):
+    decisions = {
+        "left": event_value_choice("stimulus", True, "Left class"),
+        "right": event_value_choice("stimulus", True, "Right class"),
+    }
+    if include_nonclass:
+        decisions.update(
+            button_press=event_value_choice("response", False),
+            bad_segment=event_value_choice("artifact", False, keep_event=False),
+            boundary=event_value_choice("boundary", False),
+        )
+    return build_interpretation_candidate(
+        candidate_id=candidate_id,
+        scan=scan,
+        choices={
+            "selected_eeg_files": [str(eeg)],
+            "label_carrier_choices": {
+                str(events): {
+                    **_carrier_placement_choices(),
+                    "value_decisions": decisions,
+                }
+            },
+        },
+    )
+
+
+def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
+    tmp_path: Path,
+) -> None:
+    scan, eeg, events = _scan_mixed_events(tmp_path)
+    incomplete = _mixed_candidate(
+        scan, eeg, events, "candidate-incomplete", include_nonclass=False
+    )
+
+    incomplete_plan = incomplete.label_carrier_plan[0]
+    assert incomplete.class_map == {
+        "left": "Left class",
+        "right": "Right class",
+    }
+    assert incomplete_plan["value_decisions"]["left"]["suggested_name"] == ("Left hand")
+    assert incomplete_plan["value_decisions"]["button_press"]["suggested_name"] == (
+        "Button press"
+    )
+    assert incomplete_plan["value_decisions"]["button_press"]["use_as_class"] is None
+    run = incomplete.bids["event_validation"]["runs"][0]
+    assert "unresolved_event_value_decisions" in {
+        issue["code"] for issue in run["issues"]
+    }
+    assert {
+        row["selected_label"]
+        for row in run["row_evidence"]
+        if row["placement_code"] == "value_decision_unresolved"
+    } == {"button_press", "bad_segment", "boundary"}
+    assert validate_interpretation_candidate(incomplete).decision == "blocked"
+    assert any(
+        "button_press" in reason and "boundary" in reason
+        for reason in incomplete.blocked_reasons
+    )
+
+    complete = _mixed_candidate(scan, eeg, events, "candidate-complete")
+
+    complete_plan = complete.label_carrier_plan[0]
+    assert complete.blocked_reasons == []
+    assert complete.class_map == {
+        "left": "Left class",
+        "right": "Right class",
+    }
+    assert complete_plan["run_class_map"] == complete.class_map
+    assert complete_plan["bids_event_review"]["placement"]["usable_event_count"] == 4
+    assert complete_plan["bids_event_review"]["placement"]["excluded_event_count"] == 1
+    channel_review = complete.bids["channel_review"]
+    assert channel_review["status"] == "ready"
+    assert channel_review["scope"] == "exact_local_sidecar_only"
+    assert channel_review["runs"][0]["bad_channels"] == ["C4"]
+    assert {
+        (row["role"], Path(row["path"]).name)
+        for row in complete.content_identity["files"]
+    } >= {
+        ("label_carrier", events.name),
+        ("bids_channels", "sub-01_task-mi_channels.tsv"),
+    }
+
+
+def test_channels_sidecar_change_after_preview_blocks_validation(
+    tmp_path: Path,
+) -> None:
+    scan, eeg, events = _scan_mixed_events(tmp_path)
+    channels = events.with_name("sub-01_task-mi_channels.tsv")
+    candidate = _mixed_candidate(scan, eeg, events, "candidate-1")
+    channels.write_text(
+        "name\tstatus\nC3\tbad\nC4\tbad\n",
+        encoding="utf-8",
+    )
+
+    decision = validate_interpretation_candidate(candidate)
+
+    assert decision.decision == "blocked"
+    assert any("changed after preview" in reason for reason in decision.blocked_reasons)
+
+
+def test_multi_run_same_raw_value_keeps_distinct_confirmed_semantics(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "bids"
+    eeg_dir = root / "sub-01" / "eeg"
+    eeg_dir.mkdir(parents=True)
+    (root / "dataset_description.json").write_text(
+        json.dumps({"Name": "runs", "BIDSVersion": "1.9.0"}),
+        encoding="utf-8",
+    )
+    eeg_files: list[Path] = []
+    event_files: list[Path] = []
+    for run in ("1", "2"):
+        eeg = eeg_dir / f"sub-01_task-mi_run-{run}_eeg.fif"
+        raw = mne.io.RawArray(
+            np.zeros((1, 500)),
+            mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
+            verbose=False,
+        )
+        raw.save(eeg, overwrite=True, verbose=False)
+        events = eeg_dir / f"sub-01_task-mi_run-{run}_events.tsv"
+        events.write_text(
+            "onset\tduration\ttrial_type\n0.5\t0\tT1\n",
+            encoding="utf-8",
+        )
+        eeg_files.append(eeg.resolve())
+        event_files.append(events.resolve())
+    scan = scan_source_path(
+        scan_id="scan-runs",
+        source_path=str(root),
+        source_hint="bids",
+    )
+    candidate = build_interpretation_candidate(
+        candidate_id="candidate-runs",
+        scan=scan,
+        choices={
+            "selected_eeg_files": [str(path) for path in eeg_files],
+            "label_carrier_choices": {
+                str(event_files[0]): {
+                    **_carrier_placement_choices(),
+                    "target_file": str(eeg_files[0]),
+                    "value_decisions": {
+                        "T1": event_value_choice("stimulus", True, "left")
+                    },
+                },
+                str(event_files[1]): {
+                    **_carrier_placement_choices(),
+                    "target_file": str(eeg_files[1]),
+                    "value_decisions": {
+                        "T1": event_value_choice("stimulus", True, "right")
+                    },
+                },
+            },
+        },
+    )
+
+    assert candidate.class_map == {}
+    assert candidate.class_map_source == "value_decisions"
+    assert {
+        plan["selected_target_file"]: plan["run_class_map"]
+        for plan in candidate.label_carrier_plan
+    } == {
+        str(eeg_files[0]): {"T1": "left"},
+        str(eeg_files[1]): {"T1": "right"},
+    }
+    assert candidate.bids["event_validation"]["mapping_conflicts"] == []
+    assert not any(
+        "Confirm per-run mapping" in item for item in candidate.confirmation_items
+    )
+
+
+def _carrier_placement_choices() -> dict[str, object]:
+    return {
+        "label_field": "trial_type",
+        "anchor": "onset",
+        "duration_field": "duration",
+        "time_model": "seconds",
+        "placement_method": "interval",
+        "granularity": "event",
+    }

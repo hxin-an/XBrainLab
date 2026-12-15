@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from threading import current_thread
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
-from transformers import StoppingCriteria, StoppingCriteriaList
 
 from XBrainLab.llm.core.backends.local import LocalBackend
+from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.generation import ResolvedGenerationOptions
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID, local_model_spec
 
@@ -42,27 +43,23 @@ class _Streamer:
         return None
 
 
-class _ImmediateThread:
-    def __init__(self, target, **_kwargs):
-        self._target = target
-
-    def start(self):
-        self._target()
-
-    def join(self):
-        return None
-
-
-def _backend() -> LocalBackend:
-    backend = LocalBackend(
-        SimpleNamespace(model_name=PRIMARY_LOCAL_MODEL_ID, device="cpu")
+@pytest.fixture
+def backend(monkeypatch):
+    """Run the native generation thread with a CPU-only stand-in for inference."""
+    monkeypatch.setattr(
+        "transformers.TextIteratorStreamer", lambda *a, **kw: _Streamer()
     )
-    model = MagicMock()
-    model.device = "cpu"
+    backend = LocalBackend(LLMConfig(model_name=PRIMARY_LOCAL_MODEL_ID, device="cpu"))
     backend.is_loaded = True
-    backend.model = model
+    backend.model = SimpleNamespace(device="cpu", generate=lambda **_kwargs: None)
     backend.tokenizer = _Tokenizer()
     return backend
+
+
+@pytest.fixture
+def capture_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
+    return tmp_path
 
 
 @pytest.mark.parametrize(
@@ -77,37 +74,15 @@ def _backend() -> LocalBackend:
 def test_enabled_capture_persists_exact_fitted_prompt_raw_output_and_metadata(
     tmp_path: Path,
     monkeypatch,
+    backend,
     user_text: str,
     chunks: tuple[str, ...],
 ) -> None:
     capture_dir = tmp_path / "assistant-runtime-prompts"
     monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_dir))
     monkeypatch.setattr(_Streamer, "__iter__", lambda _self: iter(chunks))
-    backend = _backend()
-    options = ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-
-    with (
-        patch.dict(
-            "sys.modules",
-            {
-                "transformers": MagicMock(
-                    StoppingCriteria=StoppingCriteria,
-                    StoppingCriteriaList=StoppingCriteriaList,
-                    TextIteratorStreamer=MagicMock(return_value=_Streamer()),
-                )
-            },
-        ),
-        patch("XBrainLab.llm.core.backends.local.Thread", _ImmediateThread),
-    ):
-        assert list(
-            backend.generate_stream(
-                [{"role": "user", "content": user_text}], options=options
-            )
-        ) == list(chunks)
-
-    captures = list(capture_dir.glob("*/*"))
-    assert len(captures) == 1
-    artifact_dir = captures[0]
+    assert list(_stream(backend, user_text)) == list(chunks)
+    (artifact_dir,) = capture_dir.glob("*/*")
     prompt = f"<user>{user_text}<assistant>"
     raw_output = "".join(chunks)
     assert (artifact_dir / "prompt.txt").read_bytes() == prompt.encode("utf-8")
@@ -133,47 +108,29 @@ def test_enabled_capture_persists_exact_fitted_prompt_raw_output_and_metadata(
     }
 
 
-def _generate(backend: LocalBackend, options: ResolvedGenerationOptions) -> list[str]:
-    with (
-        patch.dict(
-            "sys.modules",
-            {
-                "transformers": MagicMock(
-                    StoppingCriteria=StoppingCriteria,
-                    StoppingCriteriaList=StoppingCriteriaList,
-                    TextIteratorStreamer=MagicMock(return_value=_Streamer()),
-                )
-            },
-        ),
-        patch("XBrainLab.llm.core.backends.local.Thread", _ImmediateThread),
-    ):
-        return list(
-            backend.generate_stream(
-                [{"role": "user", "content": "hello"}], options=options
-            )
-        )
+def _stream(backend, user_text="hello"):
+    return backend.generate_stream(
+        [{"role": "user", "content": user_text}],
+        options=ResolvedGenerationOptions(max_new_tokens=128, do_sample=False),
+    )
 
 
-def test_disabled_capture_performs_no_capture_filesystem_work(monkeypatch) -> None:
+def test_disabled_capture_performs_no_capture_filesystem_work(
+    monkeypatch, backend
+) -> None:
     monkeypatch.delenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", raising=False)
-    backend = _backend()
     with patch(
         "XBrainLab.llm.core.backends.local.Path.mkdir", side_effect=AssertionError
     ):
-        assert _generate(
-            backend, ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-        ) == ["raw ", "output"]
+        assert list(_stream(backend)) == ["raw ", "output"]
 
 
 def test_capture_uses_one_child_session_and_monotonic_sequence(
-    tmp_path: Path, monkeypatch
+    capture_dir, backend
 ) -> None:
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
-    backend = _backend()
-    options = ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-    assert _generate(backend, options) == ["raw ", "output"]
-    assert _generate(backend, options) == ["raw ", "output"]
-    captures = sorted(tmp_path.glob("*/*"), key=lambda path: int(path.name))
+    assert list(_stream(backend)) == ["raw ", "output"]
+    assert list(_stream(backend)) == ["raw ", "output"]
+    captures = sorted(capture_dir.glob("*/*"), key=lambda path: int(path.name))
     assert [
         json.loads((item / "metadata.json").read_text())["sequence"]
         for item in captures
@@ -182,89 +139,79 @@ def test_capture_uses_one_child_session_and_monotonic_sequence(
 
 
 def test_capture_writes_prepared_metadata_before_model_generation(
-    tmp_path: Path, monkeypatch
+    capture_dir, backend
 ) -> None:
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
-    backend = _backend()
-    observed_statuses: list[str] = []
+    observed = []
 
     def _observe_prepared(**_kwargs) -> None:
-        artifact = next(tmp_path.glob("*/*"))
-        observed_statuses.append(
-            json.loads((artifact / "metadata.json").read_text())["status"]
-        )
+        artifact = next(capture_dir.glob("*/*"))
+        status = json.loads((artifact / "metadata.json").read_text())["status"]
+        observed.append((current_thread(), status))
 
-    backend.model.generate.side_effect = _observe_prepared
-    assert _generate(
-        backend, ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-    ) == ["raw ", "output"]
-    assert observed_statuses == ["prepared"]
+    backend.model.generate = _observe_prepared
+    assert list(_stream(backend)) == ["raw ", "output"]
+    [(thread, status)] = observed
+    assert status == "prepared"
+    assert thread is not current_thread()
+    assert not thread.is_alive()
 
 
 def test_capture_marks_consumer_close_cancelled_and_keeps_yielded_raw_output(
-    tmp_path: Path, monkeypatch
+    capture_dir, backend
 ) -> None:
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
-    backend = _backend()
-    with (
-        patch.dict(
-            "sys.modules",
-            {
-                "transformers": MagicMock(
-                    StoppingCriteria=StoppingCriteria,
-                    StoppingCriteriaList=StoppingCriteriaList,
-                    TextIteratorStreamer=MagicMock(return_value=_Streamer()),
-                )
-            },
-        ),
-        patch("XBrainLab.llm.core.backends.local.Thread", _ImmediateThread),
-    ):
-        stream = backend.generate_stream(
-            [{"role": "user", "content": "hello"}],
-            options=ResolvedGenerationOptions(max_new_tokens=128, do_sample=False),
-        )
-        assert next(stream) == "raw "
-        stream.close()
-    artifact = next(tmp_path.glob("*/*"))
+    stream = _stream(backend)
+    assert next(stream) == "raw "
+    stream.close()
+    artifact = next(capture_dir.glob("*/*"))
     assert (artifact / "raw-output.txt").read_text() == "raw "
     assert json.loads((artifact / "metadata.json").read_text())["status"] == "cancelled"
 
 
 def test_capture_marks_model_failure_without_swallowing_inference_error(
-    tmp_path: Path, monkeypatch
+    capture_dir, backend
 ) -> None:
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
-    backend = _backend()
-    backend.model.generate.side_effect = ValueError("private failure")
+    def fail(**_kwargs):
+        raise ValueError("private failure")
+
+    backend.model.generate = fail
     with pytest.raises(RuntimeError, match="Local generation failed"):
-        _generate(
-            backend, ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-        )
-    artifact = next(tmp_path.glob("*/*"))
+        list(_stream(backend))
+    artifact = next(capture_dir.glob("*/*"))
     assert json.loads((artifact / "metadata.json").read_text())["status"] == "failed"
 
 
 def test_capture_finalizes_failed_when_tokenization_fails_after_preparation(
-    tmp_path: Path, monkeypatch
+    capture_dir, backend
 ) -> None:
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
-    backend = _backend()
-    tokenizer = MagicMock(wraps=backend.tokenizer)
-    tokenizer.side_effect = OSError("private tokenizer path")
-    backend.tokenizer = tokenizer
+    class FailingTokenizer(_Tokenizer):
+        def __call__(self, prompt, *, return_tensors, add_special_tokens):
+            raise OSError("private tokenizer path")
+
+    backend.tokenizer = FailingTokenizer()
     with pytest.raises(OSError, match="private tokenizer path"):
-        _generate(
-            backend, ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-        )
-    artifact = next(tmp_path.glob("*/*"))
+        list(_stream(backend))
+    artifact = next(capture_dir.glob("*/*"))
     assert json.loads((artifact / "metadata.json").read_text())["status"] == "failed"
 
 
+def test_thread_start_failure_releases_generation_for_retry(capture_dir, backend):
+    with (
+        patch(
+            "XBrainLab.llm.core.backends.local.Thread.start",
+            side_effect=RuntimeError("cannot start"),
+        ),
+        pytest.raises(RuntimeError, match="cannot start"),
+    ):
+        list(_stream(backend))
+    failed = next(capture_dir.glob("*/*"))
+    assert json.loads((failed / "metadata.json").read_text())["status"] == "failed"
+    assert (failed / "raw-output.txt").read_bytes() == b""
+    assert list(_stream(backend)) == ["raw ", "output"]
+
+
 def test_capture_finalizes_cancelled_before_generation_thread_starts(
-    tmp_path: Path, monkeypatch
+    capture_dir, backend
 ) -> None:
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path))
-    backend = _backend()
     original_start = backend._start_prompt_capture
 
     def _capture_then_cancel(*args, **kwargs):
@@ -276,42 +223,34 @@ def test_capture_finalizes_cancelled_before_generation_thread_starts(
     with patch.object(
         backend, "_start_prompt_capture", side_effect=_capture_then_cancel
     ):
-        assert (
-            _generate(
-                backend, ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-            )
-            == []
-        )
-    artifact = next(tmp_path.glob("*/*"))
+        assert list(_stream(backend)) == []
+    artifact = next(capture_dir.glob("*/*"))
     assert json.loads((artifact / "metadata.json").read_text())["status"] == "cancelled"
 
 
 def test_invalid_or_writer_failure_capture_is_nonblocking_and_redacted(
-    tmp_path: Path, monkeypatch, caplog
+    tmp_path: Path, monkeypatch, caplog, backend
 ) -> None:
-    backend = _backend()
-    options = ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
     monkeypatch.setenv(
         "XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", "relative/private/path"
     )
-    assert _generate(backend, options) == ["raw ", "output"]
+    assert list(_stream(backend)) == ["raw ", "output"]
     monkeypatch.setenv(
         "XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(tmp_path / "private")
     )
     with patch.object(
         backend, "_write_capture_file", side_effect=OSError("secret path")
     ):
-        assert _generate(backend, options) == ["raw ", "output"]
+        assert list(_stream(backend)) == ["raw ", "output"]
     assert "relative/private/path" not in caplog.text
     assert "secret path" not in caplog.text
 
 
 def test_capture_finalization_writer_failure_is_nonblocking_and_redacted(
-    tmp_path: Path, monkeypatch, caplog
+    tmp_path: Path, monkeypatch, caplog, backend
 ) -> None:
     capture_dir = tmp_path / "private-capture-root"
     monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_dir))
-    backend = _backend()
     original_writer = backend._write_capture_file
     written_paths: list[Path] = []
 
@@ -324,9 +263,7 @@ def test_capture_finalization_writer_failure_is_nonblocking_and_redacted(
     with patch.object(
         backend, "_write_capture_file", side_effect=_fail_only_after_prepared
     ):
-        assert _generate(
-            backend, ResolvedGenerationOptions(max_new_tokens=128, do_sample=False)
-        ) == ["raw ", "output"]
+        assert list(_stream(backend)) == ["raw ", "output"]
 
     assert [path.name for path in written_paths] == [
         "prompt.txt",

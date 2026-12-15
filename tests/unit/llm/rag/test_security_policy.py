@@ -3,7 +3,8 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -11,18 +12,7 @@ import XBrainLab.llm.rag.config as rag_config_module
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.retriever import RAGRetriever
 
-
-def _write_embedding_snapshot(cache_dir: Path) -> Path:
-    snapshot = RAGConfig.embedding_snapshot_path(cache_dir)
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "modules.json").write_text("[]", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(b"weights")
-    pooling = snapshot / "1_Pooling"
-    pooling.mkdir()
-    (pooling / "config.json").write_text("{}", encoding="utf-8")
-    return snapshot
+from .support import DeterministicEmbeddings, write_embedding_snapshot
 
 
 def test_embedding_identity_is_exact_pinned_and_auditable() -> None:
@@ -75,13 +65,13 @@ def test_rag_paths_use_the_explicit_per_user_cache_boundary(tmp_path: Path) -> N
 def test_runtime_embedding_constructor_uses_verified_local_snapshot(
     tmp_path: Path,
 ) -> None:
-    _write_embedding_snapshot(tmp_path)
+    write_embedding_snapshot(tmp_path)
 
     with (
         patch.object(RAGConfig, "get_embedding_cache_path", return_value=str(tmp_path)),
         patch(
             "langchain_huggingface.HuggingFaceEmbeddings",
-            return_value=MagicMock(),
+            return_value=DeterministicEmbeddings(),
         ) as embeddings,
     ):
         RAGRetriever._create_embeddings()
@@ -138,8 +128,9 @@ def test_missing_embedding_cache_disables_rag_without_loading_or_raising(
 def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
     malicious_text: str,
     expected_drop: bool,
+    monkeypatch,
 ) -> None:
-    point = MagicMock(
+    point = SimpleNamespace(
         id="candidate",
         score=0.9,
         payload={
@@ -156,25 +147,41 @@ def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
         },
     )
     retriever = RAGRetriever(dense_only=True)
-    retriever.embeddings = MagicMock(embed_query=MagicMock(return_value=[0.1]))
-    retriever.client = MagicMock()
-    retriever.client.query_points.return_value.points = [point]
+    queries = []
 
+    def query_points(*, query, **_options):
+        queries.append(query)
+        return SimpleNamespace(points=[point])
+
+    def embed_query(text):
+        assert text == "show dataset information"
+        return [0.1]
+
+    monkeypatch.setattr(
+        retriever, "embeddings", SimpleNamespace(embed_query=embed_query)
+    )
+    monkeypatch.setattr(retriever, "client", SimpleNamespace(query_points=query_points))
     result = retriever.get_similar_examples(
         "show dataset information",
         allowed_tool_names=frozenset({"import_eeg_data"}),
     )
-
+    assert queries == [[0.1]]
     if expected_drop:
         assert result == ""
         return
     payload = json.loads(result)
     assert payload["schema"] == "xbrainlab.untrusted_context.v1"
     assert payload["trust"] == "untrusted"
-    assert payload["items"][0]["source"] == {
+    [example] = payload["items"]
+    assert example["source"] == {
         "kind": "xbrainlab_bundled_gold_set",
         "id": "gold-17",
         "category": "dataset",
     }
-    assert len(result) <= RAGConfig.MAX_CONTEXT_CHARS
+    assert example["type"] == "rag_example"
+    assert example["data"] == {
+        "input": malicious_text,
+        "expected_proposal": {"tool_name": "import_eeg_data", "parameters": {}},
+    }
+    assert len(result.encode("utf-8")) <= RAGConfig.MAX_CONTEXT_CHARS
     assert payload["bounds"]["max_chars"] == RAGConfig.MAX_CONTEXT_CHARS

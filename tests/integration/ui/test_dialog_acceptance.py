@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,13 +12,16 @@ from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QFrame, QGroupBox, QLabel
 from XBrainLab.backend.application import ApplicationService, SaveDatasetSplitCommand
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
-    DatasetSplitSpecification,
 )
-from XBrainLab.backend.application.epoch_context import build_epoching_context
+from XBrainLab.backend.application.epoch_context import (
+    EPOCH_HINT_KEY,
+    build_epoching_context,
+)
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.dataset import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.ui.dialogs.preprocess.epoching_dialog import (
     EpochingDialog,
     EpochSubmissionIssue,
@@ -29,8 +33,8 @@ from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettin
 
 def _show_dialog(qtbot, dialog: QDialog) -> None:
     qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
 
 
 def _click_ok(qtbot, dialog: QDialog) -> None:
@@ -42,31 +46,27 @@ def _click_ok(qtbot, dialog: QDialog) -> None:
     qtbot.wait(50)
 
 
-def _admitted_epoch_context(data: MagicMock) -> dict[str, object]:
-    """Build a dialog context from the same import handoff used in production."""
-    hint = data.get_runtime_detail.return_value
-    if not isinstance(hint, dict):
+def _visible_text(dialog):
+    return "\n".join(
+        label.text()
+        for label in dialog.findChildren(QLabel)
+        if label.text().strip() and label.isVisibleTo(dialog)
+    )
+
+
+def _admitted_epoch_context(events, hint=None, *, sfreq=None):
+    if hint is None:
         hint = {
             "source": "Labels inside EEG files",
             "placement_method": "internal_events",
             "class_map": {"left": "left", "right": "right"},
             "recommended_events": ["left", "right"],
         }
-        data.get_runtime_detail.return_value = hint
-    else:
-        hint = dict(hint)
-        if "bids" in str(hint.get("source") or "").casefold():
-            stats = hint.get("duration_stats")
-            if isinstance(stats, dict):
-                numeric_count = int(stats.get("numeric_count") or 0)
-                if numeric_count > 0:
-                    hint.setdefault("placement_event_count", numeric_count)
-                    hint.setdefault("unknown_duration_count", 0)
-                else:
-                    unknown_count = max(len(hint.get("class_map") or {}), 1)
-                    hint.setdefault("placement_event_count", unknown_count)
-                    hint.setdefault("unknown_duration_count", unknown_count)
-        data.get_runtime_detail.return_value = hint
+    data = SimpleNamespace(
+        get_event_list=lambda: (None, events),
+        get_sfreq=lambda: sfreq,
+        get_runtime_detail=lambda key: hint if key == EPOCH_HINT_KEY else None,
+    )
     placement = str(hint.get("placement_method") or "internal_events")
     source = str(hint.get("source") or "").casefold()
     label_source = (
@@ -90,11 +90,9 @@ def _admitted_epoch_context(data: MagicMock) -> dict[str, object]:
 
 
 def test_epoching_dialog_accepts_selected_event_and_baseline_toggle(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"left": 1, "right": 2})
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context({"left": 1, "right": 2}),
     )
 
     _show_dialog(qtbot, dialog)
@@ -124,32 +122,27 @@ def test_epoching_dialog_accepts_selected_event_and_baseline_toggle(qtbot):
 
 
 def test_epoching_dialog_uses_import_interval_defaults(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (
-        None,
-        {"Left hand": 1, "Right hand": 2, "Artifact": 99},
-    )
-    data.get_runtime_detail.return_value = {
-        "source": "BIDS events.tsv",
-        "placement_method": "interval",
-        "label_field": "trial_type",
-        "time_field": "onset",
-        "duration_field": "duration",
-        "duration_stats": {"numeric_count": 288, "min": 0.5, "max": 1.25},
-        "class_map": {"left": "Left hand", "right": "Right hand"},
-    }
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context(
+            {"Left hand": 1, "Right hand": 2, "Artifact": 99},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "trial_type",
+                "time_field": "onset",
+                "duration_field": "duration",
+                "duration_stats": {"numeric_count": 288, "min": 0.5, "max": 1.25},
+                "class_map": {"left": "Left hand", "right": "Right hand"},
+                "placement_event_count": 288,
+                "unknown_duration_count": 0,
+            },
+        ),
     )
 
     _show_dialog(qtbot, dialog)
 
-    visible_text = "\n".join(
-        label.text()
-        for label in dialog.findChildren(QLabel)
-        if label.text().strip() and label.isVisibleTo(dialog)
-    )
+    visible_text = _visible_text(dialog)
     assert "BIDS events from import" in visible_text
     assert "Label field" in visible_text
     assert "trial_type" in visible_text
@@ -177,29 +170,27 @@ def test_epoching_dialog_uses_import_interval_defaults(qtbot):
 def test_epoching_dialog_shows_effective_event_locked_timing_and_separate_baseline(
     qtbot,
 ):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"TARGET": 1, "NON TARGET": 2})
-    data.get_runtime_detail.return_value = {
-        "source": "BIDS events.tsv",
-        "placement_method": "interval",
-        "label_field": "value",
-        "time_field": "onset",
-        "duration_field": "duration",
-        "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-        "class_map": {"target": "TARGET", "standard": "NON TARGET"},
-    }
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context(
+            {"TARGET": 1, "NON TARGET": 2},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "value",
+                "time_field": "onset",
+                "duration_field": "duration",
+                "duration_stats": {"numeric_count": 0, "min": None, "max": None},
+                "class_map": {"target": "TARGET", "standard": "NON TARGET"},
+                "placement_event_count": 2,
+                "unknown_duration_count": 2,
+            },
+        ),
     )
 
     _show_dialog(qtbot, dialog)
 
-    visible_text = "\n".join(
-        label.text()
-        for label in dialog.findChildren(QLabel)
-        if label.text().strip() and label.isVisibleTo(dialog)
-    )
+    visible_text = _visible_text(dialog)
     import_card = dialog.findChild(QFrame, "EpochImportHintCard")
     baseline_card = dialog.findChild(QFrame, "EpochBaselineSection")
 
@@ -274,26 +265,25 @@ def test_epoching_dialog_names_import_timing_fields_by_placement(
     unexpected_labels,
 ):
     """Only actionable imported timing fields belong in the epoch setup card."""
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"Left hand": 1, "Right hand": 2})
-    data.get_runtime_detail.return_value = {
-        "source": "Loaded label files",
-        "placement_method": placement_method,
-        "label_field": "classlabel",
-        "time_field": time_field,
-        "duration_field": duration_field,
-        "duration_stats": {"numeric_count": 2, "min": 0.5, "max": 1.0},
-        "class_map": {"left": "Left hand", "right": "Right hand"},
-    }
-    dialog = EpochingDialog(None, epoch_context=_admitted_epoch_context(data))
+    dialog = EpochingDialog(
+        None,
+        epoch_context=_admitted_epoch_context(
+            {"Left hand": 1, "Right hand": 2},
+            {
+                "source": "Loaded label files",
+                "placement_method": placement_method,
+                "label_field": "classlabel",
+                "time_field": time_field,
+                "duration_field": duration_field,
+                "duration_stats": {"numeric_count": 2, "min": 0.5, "max": 1.0},
+                "class_map": {"left": "Left hand", "right": "Right hand"},
+            },
+        ),
+    )
 
     _show_dialog(qtbot, dialog)
 
-    visible_text = "\n".join(
-        label.text()
-        for label in dialog.findChildren(QLabel)
-        if label.text().strip() and label.isVisibleTo(dialog)
-    )
+    visible_text = _visible_text(dialog)
     assert "Imported event setup" in visible_text
     assert dialog.handoff_label is None
     assert "Timing" not in visible_text
@@ -304,19 +294,19 @@ def test_epoching_dialog_names_import_timing_fields_by_placement(
 
 
 def test_epoching_baseline_validation_reacts_without_waiting_for_accept(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"left": 1})
-    data.get_runtime_detail.return_value = {
-        "source": "Labels inside EEG files",
-        "placement_method": "internal_events",
-        "suggested_t_min": -0.2,
-        "suggested_t_max": 1.0,
-        "suggested_baseline": (-0.2, 0.0),
-        "class_map": {"left": "left"},
-    }
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context(
+            {"left": 1},
+            {
+                "source": "Labels inside EEG files",
+                "placement_method": "internal_events",
+                "suggested_t_min": -0.2,
+                "suggested_t_max": 1.0,
+                "suggested_baseline": (-0.2, 0.0),
+                "class_map": {"left": "left"},
+            },
+        ),
     )
     _show_dialog(qtbot, dialog)
 
@@ -362,11 +352,9 @@ def test_epoching_baseline_boundaries_match_live_and_accept_validation(
     baseline_max,
     expected_error,
 ):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"left": 1})
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context({"left": 1}),
     )
     _show_dialog(qtbot, dialog)
 
@@ -397,11 +385,11 @@ def test_epoching_baseline_boundaries_match_live_and_accept_validation(
 
     if expected_error is not None:
         warning.assert_called_once_with(dialog, "Invalid Input", expected_error)
-        assert dialog.get_params() is None
+        assert dialog.get_result() is None
     else:
         warning.assert_not_called()
         assert dialog.result() == QDialog.DialogCode.Accepted
-        assert dialog.get_params() == (
+        assert dialog.get_result() == (
             (baseline_min, baseline_max),
             ["left"],
             -0.2,
@@ -428,11 +416,7 @@ def test_epoching_dialog_unknown_window_mode_needs_review_and_blocks_submit(qtbo
     )
     _show_dialog(qtbot, dialog)
 
-    visible_text = "\n".join(
-        label.text()
-        for label in dialog.findChildren(QLabel)
-        if label.text().strip() and label.isVisibleTo(dialog)
-    )
+    visible_text = _visible_text(dialog)
     assert "Window mode" in visible_text
     assert "Needs review" in visible_text
     assert "Event-locked" not in visible_text
@@ -449,7 +433,7 @@ def test_epoching_dialog_unknown_window_mode_needs_review_and_blocks_submit(qtbo
     warning.assert_called_once()
     assert warning.call_args.args[1] == "Review epoch window"
     assert "window mode needs review" in warning.call_args.args[2]
-    assert dialog.get_params() is None
+    assert dialog.get_result() is None
 
 
 def test_epoch_submission_validator_includes_confirmation_requirement():
@@ -493,23 +477,13 @@ def test_epoching_live_and_accept_share_event_and_window_validation(
     expected_title,
     expected_message,
 ):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"left": 1})
-    data.get_runtime_detail.return_value = {
-        "source": "Labels inside EEG files",
-        "placement_method": "internal_events",
-        "class_map": {"left": "left"},
-        "recommended_events": ["left"],
-    }
-    context = build_epoching_context(
-        [data],
-        epoch_handoff={
-            "ready": True,
-            "supervised_ready": True,
-            "default_epoch_events": ["left"],
-            "selected_event_names": ["left"],
-            "label_source": "internal_events",
-            "placement_modes": ["internal_events"],
+    context = _admitted_epoch_context(
+        {"left": 1},
+        {
+            "source": "Labels inside EEG files",
+            "placement_method": "internal_events",
+            "class_map": {"left": "left"},
+            "recommended_events": ["left"],
         },
     )
     dialog = EpochingDialog(None, epoch_context=context)
@@ -520,7 +494,9 @@ def test_epoching_live_and_accept_share_event_and_window_validation(
     assert dialog.tmax_spin is not None
     assert dialog.create_button is not None
     if case == "events":
-        dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        event = dialog.event_list.item(0, 0)
+        assert event is not None
+        event.setCheckState(Qt.CheckState.Unchecked)
     elif case == "order":
         dialog.tmin_spin.setValue(0.5)
         dialog.tmax_spin.setValue(0.5)
@@ -539,20 +515,11 @@ def test_epoching_live_and_accept_share_event_and_window_validation(
         dialog.accept()
 
     warning.assert_called_once_with(dialog, expected_title, expected_message)
-    assert dialog.get_params() is None
+    assert dialog.get_result() is None
 
 
 def test_epoching_dialog_rejects_handoff_from_another_context(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"left": 1, "right": 2})
-    data.get_runtime_detail.return_value = {
-        "source": "Labels inside EEG files",
-        "placement_method": "internal_events",
-        "class_map": {"left": "left", "right": "right"},
-        "recommended_events": ["left", "right"],
-    }
-    context = _admitted_epoch_context(data)
-
+    context = _admitted_epoch_context({"left": 1, "right": 2})
     dialog = EpochingDialog(
         None,
         epoch_context=context,
@@ -605,11 +572,9 @@ def test_epoching_internal_event_hint_does_not_clip_dialog_at_compact_width(qtbo
 
 
 def test_epoching_short_window_note_is_model_neutral(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"left": 1})
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context({"left": 1}),
     )
     _show_dialog(qtbot, dialog)
 
@@ -631,24 +596,23 @@ def test_epoching_short_window_note_is_model_neutral(qtbot):
 def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
     qtbot,
 ):
-    data = MagicMock()
-    data.get_event_list.return_value = (
-        None,
-        {"left": 1, "right": 2},
-    )
-    data.get_sfreq.return_value = 100.0
-    data.get_runtime_detail.return_value = {
-        "source": "BIDS events.tsv",
-        "placement_method": "interval",
-        "label_field": "trial_type",
-        "time_field": "onset",
-        "duration_field": "duration",
-        "duration_stats": {"numeric_count": 2, "min": 0.25, "max": 12.0},
-        "class_map": {"left": "left", "right": "right"},
-    }
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context(
+            {"left": 1, "right": 2},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "trial_type",
+                "time_field": "onset",
+                "duration_field": "duration",
+                "duration_stats": {"numeric_count": 2, "min": 0.25, "max": 12.0},
+                "class_map": {"left": "left", "right": "right"},
+                "placement_event_count": 2,
+                "unknown_duration_count": 0,
+            },
+            sfreq=100.0,
+        ),
     )
     _show_dialog(qtbot, dialog)
 
@@ -670,7 +634,7 @@ def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
         requirement["title"],
         requirement["message"],
     )
-    assert dialog.get_params() is None
+    assert dialog.get_result() is None
     assert dialog.get_confirmation_receipt() is None
 
     dialog.confirmation_check.setChecked(True)
@@ -709,20 +673,21 @@ def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
 
 
 def test_epoching_dialog_preserves_sample_aligned_bids_tmax_precision(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"late_event": 1})
-    data.get_sfreq.return_value = 250.0
-    data.get_runtime_detail.return_value = {
-        "source": "BIDS events.tsv",
-        "placement_method": "interval",
-        "label_field": "trial_type",
-        "time_field": "onset",
-        "duration_field": "duration",
-        "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
-        "class_map": {"late_event": "late_event"},
-    }
-    context = _admitted_epoch_context(data)
-
+    context = _admitted_epoch_context(
+        {"late_event": 1},
+        {
+            "source": "BIDS events.tsv",
+            "placement_method": "interval",
+            "label_field": "trial_type",
+            "time_field": "onset",
+            "duration_field": "duration",
+            "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
+            "class_map": {"late_event": "late_event"},
+            "placement_event_count": 1,
+            "unknown_duration_count": 0,
+        },
+        sfreq=250.0,
+    )
     dialog = EpochingDialog(None, epoch_context=context)
     _show_dialog(qtbot, dialog)
 
@@ -734,16 +699,16 @@ def test_epoching_dialog_preserves_sample_aligned_bids_tmax_precision(qtbot):
 
 
 def test_epoching_dialog_uses_card_sections_not_groupbox_legends(qtbot):
-    data = MagicMock()
-    data.get_event_list.return_value = (None, {"Left hand": 1, "Right hand": 2})
-    data.get_runtime_detail.return_value = {
-        "source": "Labels inside EEG files",
-        "placement_method": "internal_events",
-        "class_map": {"769": "Left hand", "770": "Right hand"},
-    }
     dialog = EpochingDialog(
         None,
-        epoch_context=_admitted_epoch_context(data),
+        epoch_context=_admitted_epoch_context(
+            {"Left hand": 1, "Right hand": 2},
+            {
+                "source": "Labels inside EEG files",
+                "placement_method": "internal_events",
+                "class_map": {"769": "Left hand", "770": "Right hand"},
+            },
+        ),
     )
 
     _show_dialog(qtbot, dialog)
@@ -819,8 +784,8 @@ def test_training_setting_dialog_uses_real_saved_split_recommendation(qtbot):
 
     study = Study()
     study.data_manager.epoch_data = epoch_data
-    study.set_training_option(
-        TrainingOption(
+    study.training_manager.apply_configuration(
+        training_option=TrainingOption(
             output_dir="/tmp/training-recommendation-output",
             optim=torch.optim.Adam,
             optim_params={},

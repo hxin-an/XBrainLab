@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingStateToken,

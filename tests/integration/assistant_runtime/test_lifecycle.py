@@ -2,8 +2,8 @@
 
 These tests keep the production ``AgentManager`` -> ``LLMController`` ->
 ``AgentWorker`` thread topology intact.  The model engine is replaced by an
-event-controlled fake so loading and generation races are deterministic; the
-unrelated workflow-surface router is isolated while its parallel slice changes.
+event-controlled fake so loading and generation races are deterministic.
+Workflow handoffs retain the production surface router.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event, Lock
 from types import SimpleNamespace
 from typing import Any, cast
@@ -27,6 +28,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.assistant_runtime import ready_local_runtime
+from tests.model_cache import create_hf_cache
+from tests.qt_lifecycle import EmptyRagLifecycle, latest_visible_bubble
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -54,14 +58,7 @@ from XBrainLab.llm.agent.worker import (
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.generation import GenerationProfile
-from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
-    AssistantRuntimeLaunchResolution,
-    AssistantRuntimeLaunchResolver,
-    AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
-)
+from XBrainLab.llm.core.model_catalog import LOWER_MEMORY_LOCAL_MODEL_ID
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,
@@ -76,38 +73,6 @@ if sys.platform.startswith("linux"):
 
 WATCHDOG_MS = 5_000
 WATCHDOG_SECONDS = WATCHDOG_MS / 1_000
-TEST_TARGET_MODEL_ID = "test/runtime-target"
-
-
-class _TestLaunchResolver(AssistantRuntimeLaunchResolver):
-    """Resolve fake model IDs for lifecycle races without changing product policy."""
-
-    def resolve(
-        self,
-        config: LLMConfig,
-        *,
-        requested_backend_id: str | None = None,
-        requested_model_id: str | None = None,
-    ) -> AssistantRuntimeLaunchResolution:
-        backend_id = str(
-            config.inference_mode
-            if requested_backend_id is None
-            else requested_backend_id
-        ).strip()
-        model_id = str(
-            config.model_name if requested_model_id is None else requested_model_id
-        ).strip()
-        return AssistantRuntimeLaunchResolution(
-            launch_spec=AssistantRuntimeLaunchSpec(
-                backend=AssistantRuntimeBackend.LOCAL,
-                requested_backend_id=backend_id,
-                requested_model_id=model_id,
-                model_id=model_id,
-                outcome=AssistantRuntimeSelectionOutcome.EXACT,
-                selection_detail=config.local_backend_status_message(model_id),
-                settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-            )
-        )
 
 
 class _ControlledEngine:
@@ -199,54 +164,6 @@ class _ControlledEngine:
         self.generation_release.set()
 
 
-class _NoopRagRetriever:
-    """Retriever diagnostic surface for the process-free lifecycle test double."""
-
-    def initialize(self) -> None:
-        return None
-
-    def get_similar_examples(
-        self,
-        query: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        del query, allowed_tool_names
-        return ""
-
-    def close(self) -> None:
-        return None
-
-
-class _NoopRagLifecycle:
-    """Keep runtime lifecycle tests deterministic without a RAG child process."""
-
-    def __init__(self) -> None:
-        self.retriever = _NoopRagRetriever()
-
-    def start(self) -> bool:
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback: Any,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        del turn_id
-        return False
-
-    def close(self) -> bool:
-        return True
-
-
 class _WorkerErrorProbe(QObject):
     """Publish an error from the real worker thread via a queued slot."""
 
@@ -304,19 +221,6 @@ class _QueuedSnapshotPublisher(QObject):
         self.delivery_threads.append(current_thread)
         self.snapshot_ready.emit(snapshot)
         self.snapshot_sent.set()
-
-
-class _UnusedWorkflowUiHandoffHost:
-    """Keep unrelated in-flight workflow routing out of lifecycle evidence."""
-
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-        pass
-
-    def open(self, _request: object, *, on_terminal: Any = None) -> Any:
-        raise AssertionError("Runtime lifecycle tests must not open workflow surfaces.")
-
-    def abandon_active(self) -> None:
-        pass
 
 
 @dataclass
@@ -418,66 +322,42 @@ def _stale_snapshot_publisher(
 def _runtime_harness(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
     *,
-    use_real_workflow_router: bool = False,
+    expect_handoff: bool = False,
     use_real_main_window: bool = False,
-    resolver: AssistantRuntimeLaunchResolver | None = None,
 ) -> Iterator[_RuntimeHarness]:
     """Build the real Qt runtime while replacing only external model work."""
     from XBrainLab.llm.agent import controller as controller_module
     from XBrainLab.llm.agent import worker as worker_module
-    from XBrainLab.ui.components import agent_manager as agent_manager_module
 
-    config = LLMConfig()
-    config.timeout = 30
-    engine = _ControlledEngine(config)
-    engines = [engine]
-    engine_created = False
+    settings = tmp_path / "configuration" / "settings.json"
+    models = tmp_path / "models"
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(settings.parent))
+    monkeypatch.setenv("XBRAINLAB_MODEL_CACHE_DIR", str(models))
+    config = LLMConfig(local_runtime_notice_acknowledged=True, device="cpu")
+    assert Path(config._default_settings_path()) == settings
+    assert Path(config.cache_dir) == models
+    # The teardown test reopens the same cache in a second runtime.
+    if not models.exists():
+        create_hf_cache(models, config.model_name, monkeypatch)
+    status = config.inspect_local_backend()
+    assert status.ready, status.message
+    assert config.save_to_file(str(settings))
 
-    config.local_model_enabled = True
-    config.local_runtime_notice_acknowledged = True
+    engines: list[_ControlledEngine] = []
 
     def _engine_factory(runtime_config: LLMConfig) -> _ControlledEngine:
-        nonlocal engine_created
-        if engine_created:
-            engines.append(_ControlledEngine(runtime_config))
-        engine_created = True
-        engines[-1].config = runtime_config
-        return engines[-1]
+        engine = _ControlledEngine(runtime_config)
+        engines.append(engine)
+        return engine
 
     monkeypatch.setattr(worker_module, "LocalRuntimeProcessOwner", _engine_factory)
     monkeypatch.setattr(
-        LLMConfig,
-        "load_from_file",
-        classmethod(lambda cls, filepath=None: config),
-    )
-    monkeypatch.setattr(
-        LLMConfig,
-        "local_backend_ready",
-        lambda self, model_id=None: True,
-    )
-    monkeypatch.setattr(
-        LLMConfig,
-        "local_backend_status_message",
-        lambda self, model_id=None: "Local runtime ready.",
-    )
-    monkeypatch.setattr(
-        LLMConfig,
-        "local_backend_cpu_fallback_reason",
-        lambda self: None,
-    )
-    monkeypatch.setattr(LLMConfig, "save_to_file", lambda self, filepath=None: True)
-    monkeypatch.setattr(
         controller_module,
         "ProcessRAGRetrieverLifecycle",
-        _NoopRagLifecycle,
+        EmptyRagLifecycle,
     )
-    if not use_real_workflow_router:
-        monkeypatch.setattr(
-            agent_manager_module,
-            "WorkflowUiHandoffHost",
-            _UnusedWorkflowUiHandoffHost,
-        )
 
     study = Study()
     if use_real_main_window:
@@ -495,15 +375,17 @@ def _runtime_harness(
         main_window.study = study
         manager = AgentManager(main_window, study)
         manager.init_ui()
-    if resolver is not None:
-        cast(Any, manager.assistant_runtime)._resolver = resolver
     main_window.show()
     assert manager.chat_dock is not None
 
     harness = _RuntimeHarness(manager, main_window, study, engines, config)
     try:
         manager.toggle()
+        handoffs = QSignalSpy(harness.controller.workflow_ui_handoff_requested)
+        qtbot.waitUntil(lambda: bool(engines), timeout=WATCHDOG_MS)
         yield harness
+        if not expect_handoff and not use_real_main_window:
+            assert len(handoffs) == 0
     finally:
         for owned_engine in engines:
             owned_engine.release_all()
@@ -550,6 +432,38 @@ def _send_request(harness: _RuntimeHarness, text: str) -> None:
     harness.panel.send_btn.click()
 
 
+def _run_preprocess_command(
+    qtbot: Any, harness: _RuntimeHarness, text: str, expected_tool: str
+) -> None:
+    terminals = QSignalSpy(harness.runtime.turn_finished)
+    submissions = QSignalSpy(harness.runtime.dispatcher.input_requested)
+    requests = []
+    harness.controller.sig_generate.connect(requests.append)
+    events = QSignalSpy(harness.controller.generation_event)
+    results = QSignalSpy(harness.controller.application_command_completed)
+    _send_request(harness, text)
+    _wait_for_event(qtbot, harness.engine.generation_started)
+    harness.engine.generation_release.set()
+    qtbot.waitUntil(lambda: len(terminals) == 1, timeout=WATCHDOG_MS)
+    assert harness.engine.generation_calls == 1
+    assert len(requests) == 1
+    assert [dict(message) for message in requests[0].messages] == (
+        harness.engine.generated_messages[0]
+    )
+    assert [event[0].phase.value for event in events] == [
+        "started",
+        "chunk",
+        "finished",
+    ]
+    assert events[1][0].text == harness.engine.generation_output
+    assert len(results) == 1
+    assert results[0][0].ok is True
+    assert results[0][0].tool_name == expected_tool
+    assert len(submissions) == 1
+    assert terminals[0][0].correlation == submissions[0][0].correlation
+    assert terminals[0][0].outcome == "completed"
+
+
 def test_real_runtime_resample_has_one_correlated_command_and_terminal(
     qtbot, monkeypatch, tmp_path
 ):
@@ -563,7 +477,7 @@ def test_real_runtime_resample_has_one_correlated_command_and_terminal(
     from XBrainLab.backend.application import get_application_service
 
     with _runtime_harness(
-        qtbot, monkeypatch, use_real_workflow_router=True, use_real_main_window=True
+        qtbot, monkeypatch, tmp_path, use_real_main_window=True
     ) as harness:
         _release_initial_load(qtbot, harness)
         path = tmp_path / "observer_raw.fif"
@@ -579,34 +493,8 @@ def test_real_runtime_resample_has_one_correlated_command_and_terminal(
         harness.engine.generation_output = (
             '{"tool_name":"resample_data","parameters":{"rate":64}}'
         )
-        terminals = QSignalSpy(harness.runtime.turn_finished)
-        submissions = QSignalSpy(harness.runtime.dispatcher.input_requested)
-        requests = []
-        harness.controller.sig_generate.connect(requests.append)
-        events = QSignalSpy(harness.controller.generation_event)
-        results = QSignalSpy(harness.controller.application_command_completed)
-        _send_request(harness, "Resample to 64 Hz")
-        _wait_for_event(qtbot, harness.engine.generation_started)
-        harness.engine.generation_release.set()
-        qtbot.waitUntil(lambda: len(terminals) == 1, timeout=WATCHDOG_MS)
-        assert harness.engine.generation_calls == 1
-        assert len(requests) == 1
-        assert [dict(message) for message in requests[0].messages] == (
-            harness.engine.generated_messages[0]
-        )
-        assert [event[0].phase.value for event in events] == [
-            "started",
-            "chunk",
-            "finished",
-        ]
-        assert events[1][0].text == harness.engine.generation_output
-        assert len(results) == 1
-        assert results[0][0].ok is True
-        assert results[0][0].tool_name == "resample_data"
+        _run_preprocess_command(qtbot, harness, "Resample to 64 Hz", "resample_data")
         assert harness.study.preprocessed_data_list[0].get_mne().info["sfreq"] == 64
-        assert len(submissions) == 1
-        assert terminals[0][0].correlation == submissions[0][0].correlation
-        assert terminals[0][0].outcome == "completed"
 
 
 @pytest.mark.parametrize("cutoffs", ["four to eighteen", "4 to 18"])
@@ -617,38 +505,34 @@ def test_real_runtime_bandpass_accepts_numeric_proposal_without_literal_matching
     import mne
     import numpy as np
 
-    from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
+    from scripts.validation.training_evidence_fixture import (
+        write_training_ready_raw_fif,
+    )
     from tests.integration.data_interpretation_support import (
         import_recording_through_interpretation,
     )
     from XBrainLab.backend.application import get_application_service
 
     with _runtime_harness(
-        qtbot, monkeypatch, use_real_workflow_router=True, use_real_main_window=True
+        qtbot, monkeypatch, tmp_path, use_real_main_window=True
     ) as harness:
         _release_initial_load(qtbot, harness)
         source = write_training_ready_raw_fif(tmp_path / "bandpass_raw.fif")
         service = get_application_service(harness.study)
         assert import_recording_through_interpretation(service, source).ok
         original = mne.io.read_raw_fif(source, preload=True, verbose=False)
-        expected = original.copy().filter(l_freq=4, h_freq=18, verbose=False)
+        expected = original.copy()
+        expected.filter(l_freq=4, h_freq=18, verbose=False)
         harness.engine.generation_output = (
             '{"tool_name":"apply_bandpass_filter",'
             '"parameters":{"low_freq":4,"high_freq":18}}'
         )
-        terminals = QSignalSpy(harness.runtime.turn_finished)
-        submissions = QSignalSpy(harness.runtime.dispatcher.input_requested)
-        commands = QSignalSpy(harness.controller.application_command_completed)
-        _send_request(harness, f"Apply a bandpass filter from {cutoffs} Hz.")
-        _wait_for_event(qtbot, harness.engine.generation_started)
-        harness.engine.generation_release.set()
-        qtbot.waitUntil(lambda: len(terminals) == 1, timeout=WATCHDOG_MS)
-        assert harness.engine.generation_calls == 1
-        assert len(commands) == len(submissions) == 1
-        assert commands[0][0].tool_name == "apply_bandpass_filter"
-        assert commands[0][0].ok is True
-        assert terminals[0][0].outcome == "completed"
-        assert terminals[0][0].correlation == submissions[0][0].correlation
+        _run_preprocess_command(
+            qtbot,
+            harness,
+            f"Apply a bandpass filter from {cutoffs} Hz.",
+            "apply_bandpass_filter",
+        )
         assert service.get_state().pipeline_stage == "preprocessed"
         actual = harness.study.preprocessed_data_list[0].get_mne()
         assert actual.info["highpass"] == 4
@@ -675,16 +559,16 @@ def _install_host_turn_lease(harness: _RuntimeHarness) -> AssistantTurnCorrelati
         is True
     )
     harness.runtime._active_turn = correlation
-    harness.controller._turn_orchestrator.host_turn_generation = correlation.generation
-    harness.controller._turn_orchestrator.host_turn_id = correlation.turn_id
+    harness.controller._turn_orchestrator.correlation = correlation
     return correlation
 
 
 def test_loading_composer_blocks_dispatch_then_ready_dispatches_once(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _wait_for_event(qtbot, harness.engine.load_started)
         _wait_for_phase(qtbot, harness, AssistantRuntimePhase.LOADING)
         assert harness.engine.load_calls == 1
@@ -721,8 +605,9 @@ def test_loading_composer_blocks_dispatch_then_ready_dispatches_once(
 def test_runtime_unavailable_presentation_preserves_activation_identity(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _wait_for_event(qtbot, harness.engine.load_started)
         _wait_for_phase(qtbot, harness, AssistantRuntimePhase.LOADING)
         activation_id = harness.runtime.expected_activation_id
@@ -738,8 +623,9 @@ def test_runtime_unavailable_presentation_preserves_activation_identity(
 def test_rapid_product_submissions_admit_only_first_turn(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         harness.engine.generation_release.set()
 
@@ -766,6 +652,7 @@ def test_rapid_product_submissions_admit_only_first_turn(
 def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
     timeout_response = (
         "The assistant could not complete the request. Try again. Technical "
@@ -775,7 +662,7 @@ def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
     blocked_request = "This request must be rejected while generation is alive"
     retry_request = "Explain EEG epochs after the timeout"
 
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         harness.engine.cancel_releases_generation = False
         controller = harness.controller
@@ -885,8 +772,9 @@ def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
 def test_real_product_submission_uses_model_without_host_intent_preemption(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         harness.engine.generation_release.set()
 
@@ -913,8 +801,9 @@ def test_real_product_submission_uses_model_without_host_intent_preemption(
 def test_real_product_stop_has_one_terminal_response_and_no_late_model_text(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         request = "Load EEG data from /tmp/cancel-this-request.edf"
 
@@ -959,14 +848,23 @@ def test_real_product_stop_has_one_terminal_response_and_no_late_model_text(
         assert harness.engine.generation_calls == 1
 
 
-def test_worker_error_releases_runtime_turn_and_allows_next_submission(
+@pytest.mark.parametrize("fault", ["empty_output", "worker_error"])
+def test_generation_failure_is_visible_releases_turn_and_allows_next_submission(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
+    fault: str,
 ) -> None:
     retry_request = "Explain EEG epochs after the worker error"
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
-        harness.engine.generation_failure = RuntimeError("deterministic failure")
+        normal_output = harness.engine.generation_output
+        terminals = []
+        harness.runtime.turn_finished.connect(terminals.append)
+        if fault == "empty_output":
+            harness.engine.generation_output = ""
+        else:
+            harness.engine.generation_failure = RuntimeError("deterministic failure")
 
         _send_request(harness, "request that fails in the worker")
         _wait_for_event(qtbot, harness.engine.generation_started)
@@ -983,6 +881,23 @@ def test_worker_error_releases_runtime_turn_and_allows_next_submission(
         )
         assert harness.engine.generation_calls == 1
 
+        [terminal] = terminals
+        assert terminal.outcome == (
+            "empty_response" if fault == "empty_output" else "generation_error"
+        )
+        [visible] = [
+            row["content"]
+            for row in harness.manager.chat_controller.messages
+            if row["role"] == "assistant"
+        ]
+        assert visible.strip() and "deterministic failure" not in visible
+        qtbot.waitUntil(
+            lambda: (bubble := latest_visible_bubble(harness.panel.transcript_view))
+            is not None
+            and bubble.get_text() == visible,
+            timeout=WATCHDOG_MS,
+        )
+        harness.engine.generation_output = normal_output
         harness.engine.generation_failure = None
         harness.manager.handle_user_input(retry_request)
         qtbot.waitUntil(
@@ -1006,11 +921,13 @@ def test_worker_error_releases_runtime_turn_and_allows_next_submission(
 def test_pending_agent_decision_resolves_through_real_ui_handoff_signal(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
     with _runtime_harness(
         qtbot,
         monkeypatch,
-        use_real_workflow_router=True,
+        tmp_path,
+        expect_handoff=True,
     ) as harness:
         _release_initial_load(qtbot, harness)
         opened = Event()
@@ -1101,8 +1018,9 @@ def test_pending_agent_decision_resolves_through_real_ui_handoff_signal(
 def test_cancelled_confirmation_has_one_terminal_manager_presentation(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         controller = harness.controller
         correlation = _install_host_turn_lease(harness)
@@ -1161,26 +1079,34 @@ def test_cancelled_confirmation_has_one_terminal_manager_presentation(
         assert controller._tool_attempt_session.execution_count == 0
 
 
+@contextmanager
+def _model_switch_harness(
+    qtbot: Any, monkeypatch: Any, tmp_path: Path
+) -> Iterator[_RuntimeHarness]:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
+        _release_initial_load(qtbot, harness)
+        create_hf_cache(
+            Path(harness.config.cache_dir), LOWER_MEMORY_LOCAL_MODEL_ID, monkeypatch
+        )
+        assert harness.config.has_local_model_cache(LOWER_MEMORY_LOCAL_MODEL_ID)
+        yield harness
+
+
 def test_model_switch_ignores_stale_ready_until_target_is_ready(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(
-        qtbot,
-        monkeypatch,
-        resolver=_TestLaunchResolver(),
-    ) as harness:
-        _release_initial_load(qtbot, harness)
+    with _model_switch_harness(qtbot, monkeypatch, tmp_path) as harness:
         controller = harness.controller
         runtime_spy = QSignalSpy(controller.runtime_state_changed)
         old_model = LLMConfig.default_local_model_id()
-        target_model = TEST_TARGET_MODEL_ID
+        target_model = LOWER_MEMORY_LOCAL_MODEL_ID
         assert old_model != target_model
 
         with _stale_snapshot_publisher(controller) as (publisher, stale_thread):
             model_request_spy = QSignalSpy(harness.runtime.dispatcher.model_requested)
-            config = harness.runtime.load_config()
-            config.model_name = target_model
+            config = harness.runtime.load_config().for_local_model(target_model)
             activation = harness.runtime.activate(config)
             assert activation.status is RuntimeActivationStatus.SWITCHING
             requested_spec = model_request_spy[-1][0]
@@ -1193,12 +1119,7 @@ def test_model_switch_ignores_stale_ready_until_target_is_ready(
             assert harness.engine.load_calls == 1
             baseline = len(runtime_spy)
 
-            stale_ready = AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode="local",
-                model_id=old_model,
-            )
+            stale_ready = ready_local_runtime(old_model)
             publisher.request_snapshot.emit(stale_ready)
             _wait_for_event(qtbot, publisher.snapshot_sent)
             qtbot.waitUntil(lambda: len(runtime_spy) > baseline, timeout=WATCHDOG_MS)
@@ -1211,6 +1132,7 @@ def test_model_switch_ignores_stale_ready_until_target_is_ready(
 
             harness.engine.load_release.set()
             _wait_for_phase(qtbot, harness, AssistantRuntimePhase.READY)
+            assert harness.engine.config.model_name == target_model
             assert harness.runtime.current.model_id == target_model
             assert harness.panel.input_field.isEnabled()
 
@@ -1218,14 +1140,10 @@ def test_model_switch_ignores_stale_ready_until_target_is_ready(
 def test_retry_loading_replaces_only_stale_runtime_failure_presentation(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
     """FAILED -> LOADING must replace only runtime-owned presentation."""
-    with _runtime_harness(
-        qtbot,
-        monkeypatch,
-        resolver=_TestLaunchResolver(),
-    ) as harness:
-        _release_initial_load(qtbot, harness)
+    with _model_switch_harness(qtbot, monkeypatch, tmp_path) as harness:
         original_controller = harness.controller
         original_worker_thread = original_controller.worker_thread
         original_command_thread = harness.runtime.dispatcher.command_thread
@@ -1252,9 +1170,9 @@ def test_retry_loading_replaces_only_stale_runtime_failure_presentation(
             message["content"] for message in harness.manager.chat_controller.messages
         ] == ["Keep this question", "Keep this answer"]
 
-        target_model = TEST_TARGET_MODEL_ID
-        config = harness.runtime.load_config()
-        config.model_name = target_model
+        config = harness.runtime.load_config().for_local_model(
+            LOWER_MEMORY_LOCAL_MODEL_ID
+        )
         activation = harness.runtime.activate(config)
         assert activation.status is RuntimeActivationStatus.SWITCHING
         qtbot.waitUntil(lambda: len(harness.engines) == 2, timeout=WATCHDOG_MS)
@@ -1277,19 +1195,15 @@ def test_retry_loading_replaces_only_stale_runtime_failure_presentation(
 def test_model_switch_is_rejected_without_disturbing_active_generation(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(
-        qtbot,
-        monkeypatch,
-        resolver=_TestLaunchResolver(),
-    ) as harness:
-        _release_initial_load(qtbot, harness)
+    with _model_switch_harness(qtbot, monkeypatch, tmp_path) as harness:
         _send_request(harness, "Explain how EEG artifacts are reviewed")
         _wait_for_event(qtbot, harness.engine.generation_started)
 
-        target_model = TEST_TARGET_MODEL_ID
-        config = harness.runtime.load_config()
-        config.model_name = target_model
+        config = harness.runtime.load_config().for_local_model(
+            LOWER_MEMORY_LOCAL_MODEL_ID
+        )
         activation = harness.runtime.activate(config)
         assert activation.status is RuntimeActivationStatus.BUSY
 
@@ -1308,8 +1222,9 @@ def test_model_switch_is_rejected_without_disturbing_active_generation(
 def test_close_during_model_load_stops_both_runtime_threads(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _wait_for_event(qtbot, harness.engine.load_started)
         controller = harness.controller
         worker_thread = controller.worker_thread
@@ -1330,8 +1245,9 @@ def test_close_during_model_load_stops_both_runtime_threads(
 def test_close_during_generation_cancels_job_and_stops_threads(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         _send_request(harness, "Load EEG data from /tmp/close-during-generation.edf")
         _wait_for_event(qtbot, harness.engine.generation_started)
@@ -1361,12 +1277,13 @@ def test_close_during_generation_cancels_job_and_stops_threads(
 def test_teardown_drains_owned_threads_before_recreating_runtime_in_process(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
     assert not ACTIVE_GENERATION_THREADS
     assert not ACTIVE_RUNTIME_LOAD_THREADS
 
     for cycle in range(2):
-        with _runtime_harness(qtbot, monkeypatch) as harness:
+        with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
             _wait_for_event(qtbot, harness.engine.load_started)
             worker = harness.controller.worker
             assert worker is not None
@@ -1401,8 +1318,9 @@ def test_teardown_drains_owned_threads_before_recreating_runtime_in_process(
 def test_worker_traceback_is_sanitized_before_visible_bubble(
     qtbot: Any,
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
-    with _runtime_harness(qtbot, monkeypatch) as harness:
+    with _runtime_harness(qtbot, monkeypatch, tmp_path) as harness:
         _release_initial_load(qtbot, harness)
         controller = harness.controller
         error_spy = QSignalSpy(controller.error_occurred)
@@ -1444,12 +1362,12 @@ def test_worker_traceback_is_sanitized_before_visible_bubble(
         assert "secret-token-123" not in visible_message
         qtbot.waitUntil(
             lambda: (
-                (bubble := harness.panel.transcript_view.latest_message_bubble())
+                (bubble := latest_visible_bubble(harness.panel.transcript_view))
                 is not None
                 and bubble.get_text() == visible_message
             ),
             timeout=WATCHDOG_MS,
         )
-        bubble = harness.panel.transcript_view.latest_message_bubble()
+        bubble = latest_visible_bubble(harness.panel.transcript_view)
         assert bubble is not None
         assert bubble.get_text() == visible_message

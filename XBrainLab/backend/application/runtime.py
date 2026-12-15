@@ -3,81 +3,38 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from threading import RLock
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 from XBrainLab.backend.study import Study
 
 if TYPE_CHECKING:
     from .service import ApplicationService
 
-_SERVICE_LOCK_INITIALIZATION_LOCK = RLock()
-_ServiceT = TypeVar("_ServiceT")
-
-
-def _application_service_is_open(service: object) -> bool:
-    """Read the service's public lifetime state without owning its internals."""
-    return getattr(service, "is_closed", True) is False
-
-
-def _service_lifecycle_lock(study: Study) -> RLock:
-    """Return the lock that owns one Study's service-cache lifecycle."""
-    lock = getattr(study, "_application_service_lock", None)
-    if lock is not None:
-        return lock
-    with _SERVICE_LOCK_INITIALIZATION_LOCK:
-        lock = getattr(study, "_application_service_lock", None)
-        if lock is None:
-            lock = RLock()
-            study._application_service_lock = lock
-        return lock
-
-
-def resolve_application_service(
-    study: Study,
-    service_type: type[_ServiceT],
-    factory: Callable[[], _ServiceT],
-) -> _ServiceT:
-    """Return or atomically publish one open service for a Study."""
-    with _service_lifecycle_lock(study):
-        cached_service = getattr(study, "_application_service", None)
-        if isinstance(cached_service, service_type) and _application_service_is_open(
-            cached_service
-        ):
-            return cached_service
-        service = factory()
-        study._application_service = service
-        return service
-
 
 def application_service_initialized(study: Study) -> bool:
-    """Return whether the runtime cache owns a fully initialized service."""
-    with _service_lifecycle_lock(study):
-        service = getattr(study, "_application_service", None)
-        return service is not None and _application_service_is_open(service)
+    """Read runtime readiness without constructing the service."""
+    return get_initialized_application_service(study) is not None
 
 
-def get_initialized_application_service(
-    study: Study,
-) -> ApplicationService | None:
+def get_initialized_application_service(study: Study) -> ApplicationService | None:
     """Return the existing open service without constructing a new runtime."""
-    with _service_lifecycle_lock(study):
-        service = getattr(study, "_application_service", None)
-        if service is None or not _application_service_is_open(service):
-            return None
-        return service
+    with study._application_service_lock:
+        service = study._application_service
+        return service if service is not None and not service.is_closed else None
 
 
 def get_application_service(study: Study | None = None) -> ApplicationService:
-    """Return the cached ApplicationService for a Study, creating it if needed."""
+    """Publish a service only once construction succeeds, under the Study lock."""
     from .service import ApplicationService  # noqa: PLC0415
 
-    target_study = study if study is not None else Study()
-    return resolve_application_service(
-        target_study,
-        ApplicationService,
-        lambda: ApplicationService(target_study),
-    )
+    if study is None:
+        study = Study()
+    with study._application_service_lock:
+        service = study._application_service
+        if service is None or service.is_closed:
+            service = ApplicationService(study)
+            study._application_service = service
+        return service
 
 
 def begin_application_service_close(
@@ -91,9 +48,9 @@ def begin_application_service_close(
     ``begin_close``. Runtime lookup never acquires that service lock independently,
     which keeps this ordering deadlock-free.
     """
-    with _service_lifecycle_lock(study):
+    with study._application_service_lock:
         if not begin_close():
             return False
-        if getattr(study, "_application_service", None) is service:
+        if study._application_service is service:
             study._application_service = None
         return True

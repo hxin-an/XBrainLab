@@ -1,16 +1,12 @@
 """Sidebar widget for the training panel with configuration and execution controls."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any
 
-from PyQt6.QtCore import QEvent, Qt, QTimer
+from PyQt6.QtCore import QEvent, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
-    QFrame,
-    QGroupBox,
-    QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -26,16 +22,12 @@ from XBrainLab.backend.application import (
     StopTrainingCommand,
     TrainCommand,
 )
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitSpecification,
-)
 from XBrainLab.backend.application.resource_guard import (
     RISK_BLOCKING,
     RISK_SAFE,
     RISK_UNKNOWN,
     RISK_WARNING,
     ResourceChecker,
-    TrainingResourcePreviewReceipt,
     TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
 )
@@ -45,32 +37,34 @@ from XBrainLab.backend.application.resource_preflight import (
 )
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
-    TrainingRecommendationField,
 )
 from XBrainLab.backend.application.training_resource_preview_coordinator import (
     TrainingResourcePreviewTicket,
 )
 from XBrainLab.backend.application.training_submission import (
-    attach_training_submission_provenance,
+    model_configuration,
+    training_configuration,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-    ApplicationUiRuntime,
     DatasetSplitDialogBinding,
     blocked_reason,
-    cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
-    get_application_operation,
     get_application_view_publication,
-    get_command_capability,
     get_command_review_context,
     get_dataset_split_dialog_binding,
     is_stale_publication_result,
+    published_capability,
 )
-from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
+from XBrainLab.ui.components.info_panel import (
+    PanelSidebar,
+    add_sidebar_button,
+    sidebar_group,
+)
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
@@ -110,21 +104,12 @@ _PUBLICATION_UNSET = object()
 
 
 @dataclass(frozen=True, slots=True)
-class _TrainingSettingSelection:
-    option: Any
-    device: str
-    edited_recommendation_fields: frozenset[TrainingRecommendationField]
-    resource_preview_receipt: TrainingResourcePreviewReceipt | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class _TrainingResourcePreviewTask:
-    request: TrainingResourcePreviewRequest
+    ticket: TrainingResourcePreviewTicket
     callback: Callable[[TrainingResourcePreviewResult], object]
-    token: int
 
 
-class TrainingSidebar(QWidget):
+class TrainingSidebar(PanelSidebar):
     """Sidebar for ``TrainingPanel`` providing configuration and execution controls.
 
     Hosts data-splitting, model-selection, training-setting dialogs,
@@ -144,18 +129,7 @@ class TrainingSidebar(QWidget):
     """
 
     def __init__(self, panel, parent=None):
-        """Initialize the training sidebar.
-
-        Args:
-            panel: The parent ``TrainingPanel``.
-            parent: Optional parent widget.
-
-        """
-        super().__init__()
-        self.panel = panel
-        self._training_resource_preview_ticket: TrainingResourcePreviewTicket | None = (
-            None
-        )
+        super().__init__(panel)
         self._training_resource_preview_active_task: (
             _TrainingResourcePreviewTask | None
         ) = None
@@ -173,7 +147,6 @@ class TrainingSidebar(QWidget):
             application.aboutToQuit.connect(
                 self._shutdown_training_resource_previews,
             )
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.init_ui()
 
     def eventFilter(self, watched, event):  # noqa: N802
@@ -191,11 +164,6 @@ class TrainingSidebar(QWidget):
         self._shutdown_training_resource_previews()
         super().closeEvent(event)
 
-    @property
-    def main_window(self):
-        """QMainWindow: The application main window reference."""
-        return self.panel.main_window
-
     def _panel_port(self, name: str):
         panel_state = getattr(self.panel, "__dict__", {})
         return panel_state.get(name) if isinstance(panel_state, dict) else None
@@ -206,17 +174,7 @@ class TrainingSidebar(QWidget):
             return None
         return get_application_view_publication(
             self,
-            runtime=cast(ApplicationUiRuntime, publication_port),
-        )
-
-    def _command_capability(self, command_name: CommandName | str):
-        publication_port = self._panel_port("_publication_port")
-        if publication_port is None:
-            return None
-        return get_command_capability(
-            self,
-            command_name,
-            runtime=cast(ApplicationUiRuntime, publication_port),
+            runtime=publication_port,
         )
 
     def _command_review_context(self, command_name: CommandName | str):
@@ -226,27 +184,8 @@ class TrainingSidebar(QWidget):
         return get_command_review_context(
             self,
             command_name,
-            runtime=cast(ApplicationUiRuntime, publication_port),
+            runtime=publication_port,
         )
-
-    @staticmethod
-    def _published_capability(
-        publication: Any,
-        command_name: CommandName,
-    ) -> CommandCapability | None:
-        """Read an optional capability without trusting a partial policy."""
-        capabilities = getattr(publication, "effective_capabilities", None)
-        lookup = getattr(capabilities, "get", None)
-        if not callable(lookup):
-            return None
-        for key in (command_name, command_name.value):
-            try:
-                candidate = lookup(key)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if isinstance(candidate, CommandCapability):
-                return candidate
-        return None
 
     def _execute_action(self, command, **kwargs):
         action_port = self._panel_port("_action_port")
@@ -255,7 +194,7 @@ class TrainingSidebar(QWidget):
         return execute_application_command(
             self,
             command,
-            runtime=cast(ApplicationUiRuntime, action_port),
+            runtime=action_port,
             **kwargs,
         )
 
@@ -266,102 +205,59 @@ class TrainingSidebar(QWidget):
         return execute_application_command_async(
             self,
             command,
-            runtime=cast(ApplicationUiRuntime, action_port),
+            runtime=action_port,
             **kwargs,
         )
 
     def init_ui(self):
         """Build the sidebar layout with info, configuration, and execution groups."""
-        self.setFixedWidth(260)
-        self.setObjectName("RightPanel")
-        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        self.scroll_area = SidebarScrollArea(self)
-        root_layout.addWidget(self.scroll_area)
         layout = self.scroll_area.content_layout
 
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        layout.addWidget(self.info_panel)
-
-        layout.addSpacing(10)
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFrameShadow(QFrame.Shadow.Sunken)
-        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        layout.addSpacing(10)
+        self.scroll_area.add_separator()
 
         # Group 1: Configuration
-        config_group = QGroupBox("CONFIGURATION")
-        config_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        config_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
-        config_layout = QVBoxLayout(config_group)
-        config_layout.setContentsMargins(0, 10, 0, 0)
-        config_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        config_group, config_layout = sidebar_group("CONFIGURATION", primary=True)
 
-        self.btn_split = QPushButton("Dataset Splitting")
-        self.btn_split.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_split.clicked.connect(self.split_data)
-        config_layout.addWidget(self.btn_split)
-
-        self.btn_model = QPushButton("Model Selection")
-        self.btn_model.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_model.clicked.connect(self.select_model)
-        config_layout.addWidget(self.btn_model)
-
-        self.btn_setting = QPushButton("Training Settings")
-        self.btn_setting.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_setting.clicked.connect(self.training_setting)
-        config_layout.addWidget(self.btn_setting)
+        self.btn_split = add_sidebar_button(
+            config_layout, "Dataset Splitting", self.split_data
+        )
+        self.btn_model = add_sidebar_button(
+            config_layout, "Model Selection", self.select_model
+        )
+        self.btn_setting = add_sidebar_button(
+            config_layout, "Training Settings", self.training_setting
+        )
 
         layout.addWidget(config_group)
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
 
         # Group 2: Execution
-        exec_group = QGroupBox("EXECUTION")
-        exec_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        exec_layout = QVBoxLayout(exec_group)
-        exec_layout.setContentsMargins(0, 10, 0, 0)
-        exec_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        exec_group, exec_layout = sidebar_group("EXECUTION")
 
-        self.btn_start = QPushButton("Start Training")
+        self.btn_start = add_sidebar_button(
+            exec_layout,
+            "Start Training",
+            self.start_training_ui_action,
+            Stylesheets.BTN_PRIMARY,
+        )
         self.btn_start.setObjectName("TrainingStartButton")
-        self.btn_start.setStyleSheet(Stylesheets.BTN_PRIMARY)
-        self.btn_start.clicked.connect(self.start_training_ui_action)
         self.btn_start.setEnabled(False)
-        exec_layout.addWidget(self.btn_start)
-
-        self.btn_stop = QPushButton("Stop Training")
+        self.btn_stop = add_sidebar_button(
+            exec_layout, "Stop Training", self.stop_training, Stylesheets.BTN_WARNING
+        )
         self.btn_stop.setObjectName("TrainingStopButton")
-        self.btn_stop.setStyleSheet(Stylesheets.BTN_WARNING)
         self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop_training)
-        exec_layout.addWidget(self.btn_stop)
 
         self._training_operation_presenter = OwnedOperationPresenter(
             self,
             cancel_button=self.btn_stop,
-            snapshot_getter=lambda operation_id: get_application_operation(
-                self,
-                operation_id,
-            ),
-            canceller=lambda operation_id: cancel_application_operation(
-                self,
-                operation_id,
-            ),
             connect_button=False,
             hide_when_idle=False,
         )
 
-        self.btn_clear = QPushButton("Clear History")
-        self.btn_clear.setStyleSheet(Stylesheets.BTN_DANGER)
-        self.btn_clear.clicked.connect(self.clear_history)
-        exec_layout.addWidget(self.btn_clear)
+        self.btn_clear = add_sidebar_button(
+            exec_layout, "Clear History", self.clear_history, Stylesheets.BTN_DANGER
+        )
 
         layout.addWidget(exec_group)
         layout.addStretch()
@@ -385,55 +281,36 @@ class TrainingSidebar(QWidget):
         """Check if all configurations are set and enable/disable start button."""
         if publication is _PUBLICATION_UNSET:
             publication = self._application_publication()
-        self._sync_clear_history_presentation(publication)
-        train_capability: CommandCapability | None = None
-        if publication is not None and bool(getattr(publication, "usable", False)):
-            train_capability = self._published_capability(
-                publication,
-                CommandName.TRAIN,
-            )
-        if train_capability is None:
-            self.btn_start.setEnabled(False)
-            self.btn_start.setToolTip("Training state is unavailable right now.")
+        unavailable = "Training state is unavailable right now."
+        if not getattr(publication, "usable", False):
+            for button in (self.btn_clear, self.btn_start):
+                button.setEnabled(False)
+                button.setToolTip(unavailable)
             return
-        ready = train_capability.enabled
-        self.btn_start.setEnabled(ready)
 
-        if not ready:
+        clear = published_capability(publication, CommandName.CLEAR_TRAINING_HISTORY)
+        self.btn_clear.setEnabled(clear is not None and clear.enabled)
+        if clear is None:
+            self.btn_clear.setToolTip("Training history state is unavailable.")
+        elif clear.enabled:
+            self.btn_clear.setToolTip("Clear training history")
+        else:
+            self.btn_clear.setToolTip(
+                blocked_reason(clear, "Training history cannot be cleared right now.")
+            )
+
+        train = published_capability(publication, CommandName.TRAIN)
+        self.btn_start.setEnabled(train is not None and train.enabled)
+        if train is None:
+            self.btn_start.setToolTip(unavailable)
+        elif train.enabled:
+            self.btn_start.setToolTip("Start Training")
+        else:
             self.btn_start.setToolTip(
                 blocked_reason(
-                    train_capability,
-                    "Training is not ready. Check dataset, model, and settings.",
+                    train, "Training is not ready. Check dataset, model, and settings."
                 )
             )
-        else:
-            self.btn_start.setToolTip("Start Training")
-
-    def _sync_clear_history_presentation(self, publication: Any) -> None:
-        """Project the published clear-history capability onto its button."""
-        if publication is None:
-            return
-        if not bool(getattr(publication, "usable", False)):
-            self.btn_clear.setEnabled(False)
-            self.btn_clear.setToolTip("Training state is unavailable right now.")
-            return
-        clear_capability = self._published_capability(
-            publication,
-            CommandName.CLEAR_TRAINING_HISTORY,
-        )
-        if clear_capability is None:
-            self.btn_clear.setEnabled(False)
-            self.btn_clear.setToolTip("Training history state is unavailable.")
-            return
-        self.btn_clear.setEnabled(clear_capability.enabled)
-        self.btn_clear.setToolTip(
-            "Clear training history"
-            if clear_capability.enabled
-            else blocked_reason(
-                clear_capability,
-                "Training history cannot be cleared right now.",
-            )
-        )
 
     @staticmethod
     def _resource_preflight_from_command_result(
@@ -556,34 +433,24 @@ class TrainingSidebar(QWidget):
 
     # --- Actions ---
 
-    def _configuration_blocked(
-        self,
-        fallback_message: str,
-        *,
-        review_context: Any | None = None,
-        context_resolved: bool = False,
-    ) -> bool:
-        """Return whether training configuration edits should be blocked."""
-        configure_capability = (
-            getattr(review_context, "capability", None)
-            if context_resolved
-            else self._command_capability(CommandName.CONFIGURE_TRAINING)
+    def _configuration_generation(self, target: str) -> int | InteractionOutcome:
+        """Capture one reviewed generation before opening any configuration dialog."""
+        context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
+        capability = getattr(context, "capability", None)
+        if context is not None and capability is not None and capability.enabled:
+            return context.publication_generation
+        message = (
+            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+            if capability is None
+            else blocked_reason(
+                capability, f"Cannot change {target} while training is running."
+            )
         )
-        if configure_capability is not None and not configure_capability.enabled:
-            show_warning(
-                self,
-                "Training Configuration Blocked",
-                blocked_reason(configure_capability, fallback_message),
-            )
-            return True
-        if configure_capability is None:
-            show_warning(
-                self,
-                "Training Configuration Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return True
-        return False
+        show_warning(self, "Training Configuration Blocked", message)
+        subject = "The model" if target == "model" else target.capitalize()
+        return InteractionOutcome.blocked(
+            f"{subject} cannot be changed while training is running."
+        )
 
     def split_data(
         self,
@@ -596,10 +463,8 @@ class TrainingSidebar(QWidget):
         Saves the reviewed specification; datasets are built when training starts.
         """
         publication = self._application_publication()
-        generate_capability = (
-            self._published_capability(publication, CommandName.CONFIGURE_DATASET_SPLIT)
-            if publication is not None
-            else None
+        generate_capability = published_capability(
+            publication, CommandName.CONFIGURE_DATASET_SPLIT
         )
         if self._data_splitting_blocked(generate_capability):
             return InteractionOutcome.blocked("Data splitting is not available.")
@@ -755,7 +620,7 @@ class TrainingSidebar(QWidget):
                 binding_kwargs["initial_specification"] = initial_specification
             binding = get_dataset_split_dialog_binding(
                 self,
-                runtime=cast(ApplicationUiRuntime, query_port),
+                runtime=query_port,
                 **binding_kwargs,
             )
         except ApplicationError as exc:
@@ -830,32 +695,19 @@ class TrainingSidebar(QWidget):
 
         Blocked while training is running.
         """
-        if not isinstance(suggested_model, str):
-            suggested_model = None
-        review_context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
-        if self._configuration_blocked(
-            "Cannot change model while training is running.",
-            review_context=review_context,
-            context_resolved=True,
-        ):
-            return InteractionOutcome.blocked(
-                "The model cannot be changed while training is running."
-            )
-
+        generation = self._configuration_generation("model")
+        if isinstance(generation, InteractionOutcome):
+            return generation
         model_holder = self._collect_model_selection(suggested_model)
         if isinstance(model_holder, InteractionOutcome):
             return model_holder
-        command = self._configure_training_command(model_holder=model_holder)
+        command = model_configuration(model_holder)
         return self._apply_training_configuration(
             command,
             blocked_title="Model Selection Blocked",
             failed_title="Model Selection Failed",
             success_status=f"Model selected: {command.model_name}.",
-            expected_publication_generation=(
-                review_context.publication_generation
-                if review_context is not None
-                else None
-            ),
+            expected_publication_generation=generation,
         )
 
     def configure_training(
@@ -865,59 +717,49 @@ class TrainingSidebar(QWidget):
         suggested_values: dict[str, str] | None = None,
     ) -> InteractionOutcome:
         """Collect model and option choices, then commit one atomic command."""
-        if not isinstance(suggested_model, str):
-            suggested_model = None
+        return self._edit_training(
+            suggested_values, select_model=True, suggested_model=suggested_model
+        )
+
+    def training_setting(
+        self, suggested_values: dict[str, str] | None = None
+    ) -> InteractionOutcome:
+        return self._edit_training(suggested_values, select_model=False)
+
+    def _edit_training(
+        self, suggested_values, *, select_model: bool, suggested_model=None
+    ) -> InteractionOutcome:
+        target = "training configuration" if select_model else "training settings"
+        generation = self._configuration_generation(target)
+        if isinstance(generation, InteractionOutcome):
+            return generation
         if not isinstance(suggested_values, dict):
             suggested_values = None
-        review_context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
-        expected_generation = (
-            review_context.publication_generation
-            if review_context is not None
-            else None
-        )
-        if self._configuration_blocked(
-            "Cannot change training configuration while training is running.",
-            review_context=review_context,
-            context_resolved=True,
-        ):
-            return InteractionOutcome.blocked(
-                "Training configuration cannot be changed while training is running."
-            )
-
         initial_option = self._training_setting_initial_option(
-            suggested_values,
-            expected_publication_generation=expected_generation,
+            suggested_values, expected_publication_generation=generation
         )
         if isinstance(initial_option, InteractionOutcome):
             return initial_option
-        model_holder = self._collect_model_selection(suggested_model)
-        if isinstance(model_holder, InteractionOutcome):
-            return model_holder
-        prospective_model = self._configure_training_command(
-            model_holder=model_holder,
-        )
-        selection = self._collect_training_draft(
+        model = None
+        if select_model:
+            holder = self._collect_model_selection(suggested_model)
+            if isinstance(holder, InteractionOutcome):
+                return holder
+            model = model_configuration(holder)
+        command = self._collect_training_draft(
             initial_option,
             suggested_values=suggested_values,
-            expected_publication_generation=expected_generation,
-            prospective_model_name=prospective_model.model_name,
-            prospective_model_params=dict(prospective_model.model_params),
+            expected_publication_generation=generation,
+            model=model,
         )
-        if isinstance(selection, InteractionOutcome):
-            return selection
-
+        if isinstance(command, InteractionOutcome):
+            return command
         return self._apply_training_configuration(
-            self._configure_training_command(
-                model_holder=model_holder,
-                training_option=selection.option,
-                device=selection.device,
-                edited_recommendation_fields=(selection.edited_recommendation_fields),
-                resource_preview_receipt=selection.resource_preview_receipt,
-            ),
-            blocked_title="Training Configuration Blocked",
-            failed_title="Training Configuration Failed",
-            success_status="Training configuration saved",
-            expected_publication_generation=expected_generation,
+            command,
+            blocked_title=f"{target.title()} Blocked",
+            failed_title=f"{target.title()} Failed",
+            success_status=f"{target.capitalize()} saved",
+            expected_publication_generation=generation,
         )
 
     def _collect_model_selection(
@@ -926,7 +768,9 @@ class TrainingSidebar(QWidget):
     ) -> Any | InteractionOutcome:
         query_port = self._panel_port("_query_port")
         dialog_kwargs: dict[str, Any] = {
-            "initial_model_name": suggested_model,
+            "initial_model_name": suggested_model
+            if isinstance(suggested_model, str)
+            else None,
         }
         if query_port is not None:
             dialog_kwargs["query_port"] = query_port
@@ -944,73 +788,19 @@ class TrainingSidebar(QWidget):
             return InteractionOutcome.failed(message)
         return model_holder
 
-    def training_setting(
-        self,
-        suggested_values: dict[str, str] | None = None,
-    ) -> InteractionOutcome:
-        """Open the training-settings dialog and store the configuration.
-
-        Blocked while training is running.
-        """
-        if not isinstance(suggested_values, dict):
-            suggested_values = None
-        review_context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
-        expected_generation = (
-            review_context.publication_generation
-            if review_context is not None
-            else None
-        )
-        if self._configuration_blocked(
-            "Cannot change training settings while training is running.",
-            review_context=review_context,
-            context_resolved=True,
-        ):
-            return InteractionOutcome.blocked(
-                "Training settings cannot be changed while training is running."
-            )
-
-        initial_option = self._training_setting_initial_option(
-            suggested_values,
-            expected_publication_generation=expected_generation,
-        )
-        if isinstance(initial_option, InteractionOutcome):
-            return initial_option
-        selection = self._collect_training_draft(
-            initial_option,
-            suggested_values=suggested_values,
-            expected_publication_generation=expected_generation,
-            prospective_model_name=None,
-            prospective_model_params=None,
-        )
-        if isinstance(selection, InteractionOutcome):
-            return selection
-        return self._apply_training_configuration(
-            self._configure_training_command(
-                training_option=selection.option,
-                device=selection.device,
-                edited_recommendation_fields=(selection.edited_recommendation_fields),
-                resource_preview_receipt=selection.resource_preview_receipt,
-            ),
-            blocked_title="Training Settings Blocked",
-            failed_title="Training Settings Failed",
-            success_status="Training settings saved",
-            expected_publication_generation=expected_generation,
-        )
-
     def _collect_training_draft(
         self,
         initial_option: dict[str, Any],
         *,
         suggested_values: dict[str, str] | None,
         expected_publication_generation: int | None,
-        prospective_model_name: str | None,
-        prospective_model_params: dict[str, Any] | None,
-    ) -> _TrainingSettingSelection | InteractionOutcome:
-        """Keep recommendation, resource preview and device edits on one draft."""
+        model: ConfigureTrainingCommand | None = None,
+    ) -> ConfigureTrainingCommand | InteractionOutcome:
+        """Use the same model for preview, recommendations and final submission."""
         context: dict[str, Any] = {
             "expected_publication_generation": expected_publication_generation,
-            "prospective_model_name": prospective_model_name,
-            "prospective_model_params": prospective_model_params,
+            "prospective_model_name": model.model_name if model else None,
+            "prospective_model_params": dict(model.model_params) if model else None,
         }
         recommendation = self._training_setting_recommendation(**context)
         resource_preview_request = self._training_resource_preview_request(
@@ -1019,14 +809,36 @@ class TrainingSidebar(QWidget):
             proposed_values=suggested_values,
             **context,
         )
-        return self._collect_training_option(
-            initial_option,
+        win = TrainingSettingDialog(
+            self,
+            initial_option=initial_option,
             recommendation=recommendation,
             proposed_values=suggested_values,
-            device_recommendation_provider=lambda device: (
-                self._training_device_recommendation(device, **context)
+            device_recommendation_provider=(
+                lambda device: self._training_setting_recommendation(
+                    prospective_device=device, **context
+                )
             ),
             resource_preview_request=resource_preview_request,
+            resource_preview_dispatcher=(
+                self._dispatch_training_resource_preview
+                if resource_preview_request is not None
+                else None
+            ),
+        )
+        if not win.exec():
+            return InteractionOutcome.cancelled("Training settings were cancelled.")
+        option = win.get_result()
+        if option is None:
+            message = "No training settings were selected."
+            show_warning(self, "Training Settings", message)
+            return InteractionOutcome.failed(message)
+        return training_configuration(
+            option,
+            model=model,
+            device=win.get_device_value(),
+            edited_fields=win.get_edited_recommendation_fields(),
+            resource_preview_receipt=win.get_applied_resource_preview_receipt(),
         )
 
     def _training_setting_initial_option(
@@ -1094,70 +906,6 @@ class TrainingSidebar(QWidget):
             )
         return initial_option
 
-    def _collect_training_option(
-        self,
-        initial_option: dict[str, Any],
-        *,
-        recommendation: TrainingRecommendation | None = None,
-        proposed_values: dict[str, str] | None = None,
-        device_recommendation_provider: (
-            Callable[[str], TrainingRecommendation | None] | None
-        ) = None,
-        resource_preview_request: TrainingResourcePreviewRequest | None = None,
-    ) -> _TrainingSettingSelection | InteractionOutcome:
-        win = TrainingSettingDialog(
-            self,
-            initial_option=initial_option,
-            recommendation=recommendation,
-            proposed_values=proposed_values,
-            device_recommendation_provider=(device_recommendation_provider),
-            resource_preview_request=resource_preview_request,
-            resource_preview_dispatcher=(
-                self._dispatch_training_resource_preview
-                if resource_preview_request is not None
-                else None
-            ),
-        )
-        if not win.exec():
-            return InteractionOutcome.cancelled("Training settings were cancelled.")
-        option = win.get_result()
-        if option is None:
-            message = "No training settings were selected."
-            show_warning(self, "Training Settings", message)
-            return InteractionOutcome.failed(message)
-        device_getter = getattr(win, "get_device_value", None)
-        device = device_getter() if callable(device_getter) else None
-        if not isinstance(device, str) or not device.strip():
-            use_cpu = bool(getattr(option, "use_cpu", True))
-            gpu_idx = getattr(option, "gpu_idx", None)
-            device = "cpu" if use_cpu else f"cuda:{gpu_idx or 0}"
-
-        edited_getter = getattr(win, "get_edited_recommendation_fields", None)
-        raw_edited = edited_getter() if callable(edited_getter) else ()
-        if isinstance(raw_edited, (str, bytes)) or not isinstance(raw_edited, Iterable):
-            raw_edited = ()
-        try:
-            edited_fields = frozenset(
-                field
-                if isinstance(field, TrainingRecommendationField)
-                else TrainingRecommendationField(str(field))
-                for field in raw_edited
-            )
-        except (TypeError, ValueError):
-            edited_fields = frozenset()
-        receipt_getter = getattr(win, "get_applied_resource_preview_receipt", None)
-        resource_preview_receipt = (
-            receipt_getter() if callable(receipt_getter) else None
-        )
-        if not isinstance(resource_preview_receipt, TrainingResourcePreviewReceipt):
-            resource_preview_receipt = None
-        return _TrainingSettingSelection(
-            option=option,
-            device=device,
-            edited_recommendation_fields=edited_fields,
-            resource_preview_receipt=resource_preview_receipt,
-        )
-
     def _training_setting_recommendation(
         self,
         *,
@@ -1194,22 +942,6 @@ class TrainingSidebar(QWidget):
             logger.info("Training recommendation returned an invalid contract.")
             return None
         return recommendation
-
-    def _training_device_recommendation(
-        self,
-        device: str,
-        *,
-        expected_publication_generation: int | None,
-        prospective_model_name: str | None = None,
-        prospective_model_params: dict[str, Any] | None = None,
-    ) -> TrainingRecommendation | None:
-        """Query backend-owned device-sensitive defaults for the active context."""
-        return self._training_setting_recommendation(
-            expected_publication_generation=expected_publication_generation,
-            prospective_model_name=prospective_model_name,
-            prospective_model_params=prospective_model_params,
-            prospective_device=device,
-        )
 
     def _training_resource_preview_request(
         self,
@@ -1284,92 +1016,51 @@ class TrainingSidebar(QWidget):
         if query_port is None or self._training_resource_preview_shutdown_requested:
             return False
 
+        # Supersede the prior draft even if submitting this one fails.
+        self._training_resource_preview_timer.stop()
+        self._training_resource_preview_active_task = None
         self._training_resource_preview_token += 1
-        task = _TrainingResourcePreviewTask(
-            request=request,
-            callback=callback,
-            token=self._training_resource_preview_token,
-        )
-        return self._start_training_resource_preview(query_port, task)
-
-    def _start_training_resource_preview(
-        self,
-        query_port: Any,
-        task: _TrainingResourcePreviewTask,
-    ) -> bool:
-        """Start one detached advisory query and retain terminal ownership."""
-        if (
-            self._training_resource_preview_shutdown_requested
-            or task.token != self._training_resource_preview_token
-        ):
-            return False
-
+        token = self._training_resource_preview_token
         submit = getattr(query_port, "begin_training_resource_preview", None)
         if not callable(submit):
             logger.info("Training resource preview query is unavailable.")
             return False
         try:
-            ticket = submit(task.request)
+            ticket = submit(request)
         except Exception as exc:
             logger.info("Training resource preview could not start: %s", exc)
             return False
         if not isinstance(ticket, TrainingResourcePreviewTicket):
             logger.info("Training resource preview returned an invalid ticket.")
             return False
-        self._training_resource_preview_ticket = ticket
-        self._training_resource_preview_active_task = task
+        if token != self._training_resource_preview_token:
+            return False
+        self._training_resource_preview_active_task = _TrainingResourcePreviewTask(
+            ticket, callback
+        )
         self._training_resource_preview_timer.start()
         return True
 
     def _poll_training_resource_preview(self) -> None:
-        """Observe backend completion without introducing a second UI worker."""
-        ticket = self._training_resource_preview_ticket
+        """Deliver only the latest backend ticket on the GUI thread."""
         task = self._training_resource_preview_active_task
-        if ticket is None or task is None:
-            self._training_resource_preview_timer.stop()
-            return
-        if not ticket.done:
+        if task is None or not task.ticket.done:
             return
         self._training_resource_preview_timer.stop()
-        self._training_resource_preview_ticket = None
         self._training_resource_preview_active_task = None
+        token = self._training_resource_preview_token
         try:
-            result = ticket.result(timeout=0.0)
+            result = task.ticket.result(timeout=0.0)
         except Exception as exc:
-            self._report_training_resource_preview_error(task, exc)
+            if token == self._training_resource_preview_token:
+                logger.info("Training resource preview unavailable: %s", exc)
             return
-        self._deliver_training_resource_preview(task, result)
-
-    def _deliver_training_resource_preview(
-        self,
-        task: _TrainingResourcePreviewTask,
-        result: TrainingResourcePreviewResult,
-    ) -> None:
-        """Deliver a result only while its task is still the newest draft."""
-        if (
-            self._training_resource_preview_shutdown_requested
-            or task.token != self._training_resource_preview_token
-        ):
+        if token != self._training_resource_preview_token:
             return
         try:
             task.callback(result)
         except RuntimeError:
             logger.info("Training resource preview receiver is no longer available.")
-
-    def _report_training_resource_preview_error(
-        self,
-        task: _TrainingResourcePreviewTask,
-        error: BaseException,
-    ) -> None:
-        if (
-            self._training_resource_preview_shutdown_requested
-            or task.token != self._training_resource_preview_token
-        ):
-            return
-        logger.info(
-            "Training resource preview unavailable: %s",
-            error,
-        )
 
     def _shutdown_training_resource_previews(self, *_args: Any) -> None:
         """Fence backend previews and invalidate callback delivery during close."""
@@ -1378,7 +1069,6 @@ class TrainingSidebar(QWidget):
         self._training_resource_preview_shutdown_requested = True
         self._training_resource_preview_token += 1
         self._training_resource_preview_timer.stop()
-        self._training_resource_preview_ticket = None
         self._training_resource_preview_active_task = None
         query_port = self._panel_port("_query_port")
         begin_shutdown = getattr(
@@ -1402,82 +1092,29 @@ class TrainingSidebar(QWidget):
         if callable(cancel_shutdown) and cancel_shutdown():
             self._training_resource_preview_shutdown_requested = False
 
-    @staticmethod
-    def _configure_training_command(
-        *,
-        model_holder: Any | None = None,
-        training_option: Any | None = None,
-        device: str | None = None,
-        edited_recommendation_fields: frozenset[
-            TrainingRecommendationField
-        ] = frozenset(),
-        resource_preview_receipt: TrainingResourcePreviewReceipt | None = None,
-    ) -> ConfigureTrainingCommand:
-        fields: dict[str, Any] = {}
-        if model_holder is not None:
-            stable_model_id = getattr(model_holder, "model_id", None)
-            model_name = (
-                stable_model_id.strip()
-                if isinstance(stable_model_id, str) and stable_model_id.strip()
-                else model_holder.target_model.__name__
-            )
-            fields.update(
-                model_name=model_name,
-                model_params=dict(model_holder.model_params_map),
-                pretrained_weight_path=model_holder.pretrained_weight_path,
-            )
-        if training_option is not None:
-            option = training_option
-            optimizer_name = getattr(
-                getattr(option, "optim", None),
-                "__name__",
-                "adam",
-            )
-            use_cpu = bool(getattr(option, "use_cpu", True))
-            gpu_idx = getattr(option, "gpu_idx", None)
-            fields.update(
-                epoch=getattr(option, "epoch", None),
-                batch_size=getattr(option, "bs", None),
-                learning_rate=getattr(option, "lr", None),
-                repeat=getattr(option, "repeat_num", 1),
-                seed=getattr(option, "seed", None),
-                device=(
-                    device
-                    if isinstance(device, str) and device.strip()
-                    else ("cpu" if use_cpu else f"cuda:{gpu_idx or 0}")
-                ),
-                optimizer=optimizer_name,
-                optimizer_params=dict(getattr(option, "optim_params", {}) or {}),
-                save_checkpoints_every=getattr(option, "checkpoint_epoch", 0),
-                output_dir=getattr(
-                    option,
-                    "output_dir",
-                    ConfigureTrainingCommand().output_dir,
-                ),
-                evaluation_option=getattr(
-                    getattr(option, "evaluation_option", None),
-                    "value",
-                    None,
-                ),
-                class_weight_mode=getattr(
-                    getattr(option, "class_weight_mode", None), "value", "off"
-                ),
-                custom_class_weights=dict(
-                    getattr(option, "custom_class_weights", {}) or {}
-                ),
-                early_stopping_enabled=bool(
-                    getattr(option, "early_stopping_enabled", False)
-                ),
-                early_stopping_patience=getattr(option, "early_stopping_patience", 3),
-                early_stopping_min_delta=getattr(
-                    option, "early_stopping_min_delta", 0.0
-                ),
-            )
-        return attach_training_submission_provenance(
-            ConfigureTrainingCommand(**fields),
-            edited_recommendation_fields,
-            resource_preview_receipt=resource_preview_receipt,
-        )
+    def _configuration_blocker(
+        self, result, title: str, *, submission_error: str | None = None
+    ) -> InteractionOutcome | None:
+        """Use one publication check on opening settings and on submitting them."""
+        if result is None:
+            message = CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+        elif is_stale_publication_result(result):
+            title = "Review Training Configuration Again"
+            message = result.message
+        elif result.failed:
+            if submission_error is not None:
+                show_error(self, submission_error, result.message)
+            else:
+                show_warning(
+                    self,
+                    title if result.recoverable else "Training Settings Failed",
+                    result.message,
+                )
+            return self._interaction_failure_outcome(result)
+        else:
+            return None
+        show_warning(self, title, message)
+        return InteractionOutcome.blocked(message)
 
     def _apply_training_configuration(
         self,
@@ -1488,38 +1125,14 @@ class TrainingSidebar(QWidget):
         success_status: str,
         expected_publication_generation: int | None = None,
     ) -> InteractionOutcome:
-        command_kwargs: dict[str, Any] = {}
-        if expected_publication_generation is not None:
-            command_kwargs["expected_publication_generation"] = (
-                expected_publication_generation
-            )
         result = self._execute_action(
-            command,
-            **command_kwargs,
+            command, expected_publication_generation=expected_publication_generation
         )
-        if result is None:
-            show_warning(
-                self,
-                blocked_title,
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return InteractionOutcome.blocked(
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            )
-        if is_stale_publication_result(result):
-            show_warning(
-                self,
-                "Review Training Configuration Again",
-                result.message,
-            )
-            return InteractionOutcome.blocked(result.message)
-        if result.failed:
-            show_error(
-                self,
-                failed_title,
-                result.message,
-            )
-            return self._interaction_failure_outcome(result)
+        blocked = self._configuration_blocker(
+            result, blocked_title, submission_error=failed_title
+        )
+        if blocked is not None:
+            return blocked
         self._show_status(success_status)
         return InteractionOutcome.completed(success_status)
 
@@ -1541,34 +1154,9 @@ class TrainingSidebar(QWidget):
             result = query_port.query_training_state(
                 expected_publication_generation=expected_publication_generation,
             )
-        if result is None:
-            show_warning(
-                self,
-                "Training Settings Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return InteractionOutcome.blocked(
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            )
-        if is_stale_publication_result(result):
-            show_warning(
-                self,
-                "Review Training Configuration Again",
-                result.message,
-            )
-            return InteractionOutcome.blocked(result.message)
-        if result.failed:
-            title = (
-                "Training Settings Blocked"
-                if result.recoverable
-                else "Training Settings Failed"
-            )
-            show_warning(
-                self,
-                title,
-                result.message,
-            )
-            return self._interaction_failure_outcome(result)
+        blocked = self._configuration_blocker(result, "Training Settings Blocked")
+        if blocked is not None:
+            return blocked
         diagnostics = getattr(result, "diagnostics", {}) or {}
         state = diagnostics.get("state")
         training = state.get("training") if isinstance(state, dict) else {}
@@ -1579,15 +1167,8 @@ class TrainingSidebar(QWidget):
         """Schedule resource validation and plan construction off the GUI thread."""
         try:
             review_context = self._command_review_context(CommandName.TRAIN)
-            if review_context is None:
-                show_warning(
-                    self,
-                    "Start Training Blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                return
             train_capability = getattr(review_context, "capability", None)
-            if train_capability is None:
+            if review_context is None or train_capability is None:
                 show_warning(
                     self,
                     "Start Training Blocked",
@@ -1651,23 +1232,14 @@ class TrainingSidebar(QWidget):
                 stage="Preparing training",
             )
 
-        if expected_publication_generation is None:
-            started = self._execute_action_async(
-                command,
-                on_result=_handle_result,
-                on_error=_handle_error,
-                busy_target=self,
-                on_operation_started=operation_callback,
-            )
-        else:
-            started = self._execute_action_async(
-                command,
-                on_result=_handle_result,
-                on_error=_handle_error,
-                busy_target=self,
-                expected_publication_generation=expected_publication_generation,
-                on_operation_started=operation_callback,
-            )
+        started = self._execute_action_async(
+            command,
+            on_result=_handle_result,
+            on_error=_handle_error,
+            busy_target=self,
+            expected_publication_generation=expected_publication_generation,
+            on_operation_started=operation_callback,
+        )
         if started:
             return True
         show_warning(
@@ -1796,7 +1368,9 @@ class TrainingSidebar(QWidget):
         ):
             self._show_status("Training stop requested")
             return
-        stop_capability = self._command_capability(CommandName.STOP_TRAINING)
+        stop_capability = published_capability(
+            self._application_publication(), CommandName.STOP_TRAINING
+        )
         if stop_capability is not None and not stop_capability.enabled:
             show_warning(
                 self,
@@ -1805,15 +1379,11 @@ class TrainingSidebar(QWidget):
             )
             return
 
-        if stop_capability is None:
-            show_warning(
-                self,
-                "Stop Training Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return
-
-        result = self._execute_action(StopTrainingCommand())
+        result = (
+            self._execute_action(StopTrainingCommand())
+            if stop_capability is not None
+            else None
+        )
         if result is None:
             show_warning(
                 self,
@@ -1821,7 +1391,7 @@ class TrainingSidebar(QWidget):
                 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
             return
-        elif result.failed:
+        if result.failed:
             show_warning(
                 self,
                 "Warning",
@@ -1844,7 +1414,7 @@ class TrainingSidebar(QWidget):
                     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
                 )
                 return
-            clear_capability = self._published_capability(
+            clear_capability = published_capability(
                 publication,
                 CommandName.CLEAR_TRAINING_HISTORY,
             )

@@ -9,34 +9,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.analysis_data import partial_saliency_record
+from tests.unit.backend.training.plan_fixtures import saliency_context
 from XBrainLab.backend.application.saliency_coverage import (
     SaliencyCoverageProjector,
 )
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_provenance import (
-    SaliencyArtifactContext,
-    SaliencyProducerIdentity,
-)
 
-
-def _saliency_context() -> SaliencyArtifactContext:
-    producer = SaliencyProducerIdentity.from_components(
-        dataset={"identity": "dataset"},
-        split={"identity": "test"},
-        run={"identity": "run-1"},
-        model={"identity": "model-1"},
-    )
-    return SaliencyArtifactContext(
-        class_map=((769, "Left hand"), (770, "Right hand")),
-        channel_names=("C3", "C4"),
-        sampling_frequency_hz=100.0,
-        epoch_start_seconds=0.0,
-        epoch_end_seconds=0.01,
-        epoch_sample_count=2,
-        montage_fingerprint=None,
-        epoch_data_fingerprint=producer.dataset_fingerprint,
-        producer_identity=producer,
-    )
+_HAND_CLASSES = ((769, "Left hand"), (770, "Right hand"))
 
 
 def _eval_record(
@@ -56,31 +36,13 @@ def _eval_record(
         smoothgrad={},
         smoothgrad_sq={},
         vargrad={},
-        saliency_context=_saliency_context(),
+        saliency_context=saliency_context(class_map=_HAND_CLASSES),
     )
 
 
 def test_projector_preserves_method_class_and_run_coverage_contract() -> None:
     projector = SaliencyCoverageProjector()
-    eval_record = SimpleNamespace(
-        saliency_context=SimpleNamespace(
-            class_map=((769, "Left hand"), (770, "Right hand")),
-            channel_names=("C3", "C4"),
-            epoch_sample_count=2,
-        ),
-        saliency_context_status="verified",
-        gradient={
-            0: np.ones((1, 2, 2), dtype=np.float32),
-            1: np.empty((0, 2, 2), dtype=np.float32),
-        },
-        gradient_input={
-            0: np.full((1, 2, 2), 0.5, dtype=np.float32),
-            1: np.full((1, 2, 2), 0.25, dtype=np.float32),
-        },
-        smoothgrad={},
-        smoothgrad_sq={},
-        vargrad={},
-    )
+    eval_record = partial_saliency_record()
 
     coverage = projector.project_run(
         eval_record,
@@ -103,48 +65,53 @@ def test_projector_preserves_method_class_and_run_coverage_contract() -> None:
     assert "Recompute" in str(methods["Gradient"].classes[1].reason)
 
 
-def test_projector_does_not_guess_partial_normalized_class_keys() -> None:
-    projector = SaliencyCoverageProjector()
-    eval_record = SimpleNamespace(
+def _gradient_coverage(gradient):
+    record = SimpleNamespace(
         saliency_context=SimpleNamespace(
-            class_map=((769, "Left hand"), (770, "Right hand")),
+            class_map=_HAND_CLASSES,
             channel_names=("C3", "C4"),
             epoch_sample_count=2,
         ),
         saliency_context_status="verified",
-        gradient={0: np.ones((1, 2, 2), dtype=np.float32)},
+        gradient=gradient,
     )
-
-    coverage = next(
+    return next(
         item
-        for item in projector.project_eval_record(eval_record)
+        for item in SaliencyCoverageProjector().project_eval_record(record)
         if item.method == "Gradient"
     )
+
+
+def test_projector_does_not_guess_partial_normalized_class_keys() -> None:
+    coverage = _gradient_coverage({0: np.ones((1, 2, 2), dtype=np.float32)})
 
     assert coverage.available is False
     assert [item.available for item in coverage.classes] == [False, False]
     assert [item.store_key for item in coverage.classes] == [None, None]
 
 
-def test_projector_matches_partial_explicit_event_code_and_class_name() -> None:
-    projector = SaliencyCoverageProjector()
-    eval_record = SimpleNamespace(
+def test_partial_key_cannot_identify_both_event_and_another_class_name():
+    record = SimpleNamespace(
         saliency_context=SimpleNamespace(
-            class_map=((769, "Left hand"), (770, "Right hand")),
+            class_map=((769, "770"), (770, "Right")),
             channel_names=("C3", "C4"),
             epoch_sample_count=2,
         ),
         saliency_context_status="verified",
-        gradient={
+        gradient={770: np.ones((1, 2, 2), dtype=np.float32)},
+    )
+    gradient = SaliencyCoverageProjector().project_eval_record(record)[0]
+    assert not gradient.available
+    assert not gradient.complete
+    assert all(item.store_key is None for item in gradient.classes)
+
+
+def test_projector_matches_partial_explicit_event_code_and_class_name() -> None:
+    coverage = _gradient_coverage(
+        {
             769: np.ones((1, 2, 2), dtype=np.float32),
             "Right hand": np.full((1, 2, 2), 2.0, dtype=np.float32),
-        },
-    )
-
-    coverage = next(
-        item
-        for item in projector.project_eval_record(eval_record)
-        if item.method == "Gradient"
+        }
     )
 
     assert coverage.complete is True
@@ -201,7 +168,7 @@ def test_projector_fails_closed_for_incompatible_context_with_arrays() -> None:
 
 def test_projector_rejects_explicit_integrity_failure_with_arrays() -> None:
     record = SimpleNamespace(
-        saliency_context=_saliency_context(),
+        saliency_context=saliency_context(class_map=_HAND_CLASSES),
         saliency_context_status="verified",
         saliency_integrity_reason="manifest_tampered",
         gradient={
@@ -264,7 +231,7 @@ def test_projector_fails_closed_for_invalid_saliency_payload_contract(
     reason_fragment: str,
 ) -> None:
     record = SimpleNamespace(
-        saliency_context=_saliency_context(),
+        saliency_context=saliency_context(class_map=_HAND_CLASSES),
         saliency_context_status="verified",
         gradient=gradient,
         gradient_input={},

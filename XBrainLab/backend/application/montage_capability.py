@@ -10,55 +10,88 @@ from typing import Any, Literal
 import numpy as np
 
 MontageCoordinateDimension = Literal[2, 3]
+_Position = tuple[float, float, float]
+_Issues = tuple[tuple[str | None, str], ...]
 
 
-def montage_layout_issues(
+def _position(row: Any) -> _Position | None:
+    if isinstance(row, (str, bytes)) or not isinstance(row, Iterable):
+        return None
+    try:
+        coordinates = tuple(float(value) for value in row)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(coordinates) != 3 or not all(map(math.isfinite, coordinates)):
+        return None
+    return coordinates
+
+
+def review_montage_layout(
     selected_channels: Iterable[str],
     mapped_channels: Iterable[str],
     electrode_names: Iterable[str],
     positions: Iterable[Any],
     *,
     valid_electrodes: Iterable[str] | None = None,
-) -> tuple[tuple[str | None, str], ...]:
-    """Return row/global issues for one complete topographic channel layout.
-
-    ``Select Channels`` owns which channels are retained.  A montage therefore
-    has to cover that exact selection; it must not silently turn a partial map
-    into a different dataset geometry.
-    """
+) -> tuple[tuple[_Position, ...], _Issues]:
+    """Return the exact rows used for rank validation or the problems to correct."""
     selected = tuple(str(channel) for channel in selected_channels)
     mapped = tuple(str(channel) for channel in mapped_channels)
     electrodes = tuple(str(electrode) for electrode in electrode_names)
     coordinate_rows = tuple(positions)
-    issues: dict[str | None, str] = {}
-
     if (
         not selected
         or len(set(selected)) != len(selected)
         or any(not channel for channel in selected)
     ):
-        return ((None, "Selected channels must be non-empty and unique."),)
+        return (), ((None, "Selected channels must be non-empty and unique."),)
     if len(mapped) != len(electrodes) or len(mapped) != len(coordinate_rows):
-        return ((None, "Each selected channel needs one electrode position."),)
+        return (), ((None, "Each selected channel needs one electrode position."),)
 
+    issues = _mapping_issues(selected, mapped, electrodes, valid_electrodes)
+    if issues:
+        return (), issues
+    rows = []
+    invalid = []
+    for channel, row in zip(mapped, coordinate_rows, strict=True):
+        position = _position(row)
+        if position is None:
+            invalid.append((channel, "This electrode position is not usable."))
+        else:
+            rows.append(position)
+    if invalid:
+        return (), tuple(invalid)
+    validated = tuple(rows)
+    topographic, _ = montage_geometry_capabilities(validated, coordinate_dimension=2)
+    if not topographic:
+        return (), ((None, "Mapped positions do not support a topographic map."),)
+    return validated, ()
+
+
+def _mapping_issues(
+    selected: tuple[str, ...],
+    mapped: tuple[str, ...],
+    electrodes: tuple[str, ...],
+    valid_electrodes: Iterable[str] | None,
+) -> _Issues:
+    """Keep the first mapping per channel and preserve the feedback order."""
+    issues: dict[str | None, str] = {}
     selected_set = set(selected)
-    mapped_indices: dict[str, int] = {}
-    for index, channel in enumerate(mapped):
+    mapping = {}
+    for channel, electrode in zip(mapped, electrodes, strict=True):
         if channel not in selected_set:
             issues[None] = "Mapped channels must match the selected channels."
-            continue
-        if channel in mapped_indices:
+        elif channel in mapping:
             issues[channel] = "Each selected channel can be mapped once."
-            continue
-        mapped_indices[channel] = index
+        else:
+            mapping[channel] = electrode
     for channel in selected:
-        if channel not in mapped_indices:
+        if channel not in mapping:
             issues[channel] = "Choose an electrode."
 
     allowed = None if valid_electrodes is None else set(valid_electrodes)
     electrode_rows: dict[str, list[str]] = {}
-    for channel, index in mapped_indices.items():
-        electrode = electrodes[index]
+    for channel, electrode in mapping.items():
         if not electrode:
             issues[channel] = "Choose an electrode."
         elif allowed is not None and electrode not in allowed:
@@ -69,24 +102,7 @@ def montage_layout_issues(
         if len(channels) > 1:
             for channel in channels:
                 issues[channel] = "Each electrode can be used once."
-
-    if issues:
-        return tuple(issues.items())
-    for channel, index in mapped_indices.items():
-        if not project_montage_geometry(
-            (coordinate_rows[index],),
-            coordinate_dimension=3,
-        ).positions:
-            issues[channel] = "This electrode position is not usable."
-    if issues:
-        return tuple(issues.items())
-    projected = project_montage_geometry(
-        coordinate_rows,
-        coordinate_dimension=3,
-    )
-    if not projected.supports_topographic:
-        return ((None, "Mapped positions do not support a topographic map."),)
-    return ()
+    return tuple(issues.items())
 
 
 def montage_geometry_capabilities(
@@ -100,11 +116,10 @@ def montage_geometry_capabilities(
     values = np.asarray(positions, dtype=float)
     centered_xy = values[:, :2] - values[:, :2].mean(axis=0, keepdims=True)
     topographic = len(values) >= 3 and np.linalg.matrix_rank(centered_xy) >= 2
-    centered_xyz = values - values.mean(axis=0, keepdims=True)
     three_dimensional = (
         coordinate_dimension == 3
         and len(values) >= 4
-        and np.linalg.matrix_rank(centered_xyz) >= 3
+        and np.linalg.matrix_rank(values - values.mean(axis=0)) >= 3
     )
     return bool(topographic), bool(three_dimensional)
 
@@ -138,13 +153,8 @@ def project_montage_geometry(
     except TypeError:
         rows = ()
     for row in rows:
-        if isinstance(row, (str, bytes)) or not isinstance(row, Iterable):
-            return MontageGeometryProjection((), False, False)
-        try:
-            coordinates = tuple(float(value) for value in row)
-        except (TypeError, ValueError):
-            return MontageGeometryProjection((), False, False)
-        if len(coordinates) != 3 or not all(map(math.isfinite, coordinates)):
+        coordinates = _position(row)
+        if coordinates is None:
             return MontageGeometryProjection((), False, False)
         normalized.append(coordinates)
 
@@ -164,6 +174,6 @@ __all__ = [
     "MontageCoordinateDimension",
     "MontageGeometryProjection",
     "montage_geometry_capabilities",
-    "montage_layout_issues",
     "project_montage_geometry",
+    "review_montage_layout",
 ]

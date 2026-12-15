@@ -4,8 +4,8 @@ import mne
 import numpy as np
 import pytest
 
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data.event_loader import EventLoader
-from XBrainLab.backend.load_data.raw import Raw
 
 
 @pytest.fixture

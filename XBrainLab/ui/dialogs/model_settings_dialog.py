@@ -4,12 +4,13 @@ Provides UI for managing approved local model downloads and generation
 parameters. Remote assistant runtimes are not part of the product path.
 """
 
-import contextlib
 import math
 import weakref
+from itertools import count
 
 from PyQt6.QtCore import (
     QCoreApplication,
+    QMetaObject,
     QObject,
     QSignalBlocker,
     QSize,
@@ -59,6 +60,7 @@ from XBrainLab.llm.core.model_download_lifecycle import (
 )
 from XBrainLab.ui.chat.segmented_control import AssistantSegmentedControl
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
+    AssistantRuntimeLifecycleState,
     RuntimeCommandAdmissionResult,
     RuntimeCommandAdmissionStatus,
 )
@@ -313,7 +315,7 @@ class ModelSettingsDialog(BaseDialog):
         # Load config or create default
         self._persisted_config_pending = config is None
         self.config = config or LLMConfig(device="cpu")
-        self.config._force_local_runtime_selection()
+        self.config.normalize_local_runtime()
         self.local_downloaded = False
 
         # Product composition injects the AgentManager-owned lifecycle. The
@@ -331,14 +333,15 @@ class ModelSettingsDialog(BaseDialog):
             )
         self.download_lifecycle = download_lifecycle
         self.is_downloading = self.download_lifecycle.active_target is not None
-        self._inspection_request_id = 0
+        assistant_runtime = getattr(agent_manager, "assistant_runtime", None)
+        self._disabling = (
+            getattr(assistant_runtime, "state", None)
+            is AssistantRuntimeLifecycleState.DEACTIVATING
+            and not self._assistant_is_restarting()
+        )
         self._pending_inspection_request_id: int | None = None
         self._current_local_model_state: ModelStatusInspectionResult | None = None
-        self._updating_response_presets = False
-        self._download_observers_attached = False
-        self._deactivation_observer_attached = False
-        self._runtime_observer_attached = False
-        self._restart_observers_attached = False
+        self._subscriptions: list[QMetaObject.Connection] = []
         self._assistant_runtime_snapshot: AssistantRuntimeSnapshot | None = None
 
         super().__init__(
@@ -352,45 +355,34 @@ class ModelSettingsDialog(BaseDialog):
         self._fit_timer.setSingleShot(True)
         self._fit_timer.timeout.connect(self._fit_initial_content)
 
-        self.download_lifecycle.progress.connect(self.on_download_progress)
-        self.download_lifecycle.finished.connect(self.on_download_finished)
-        self.download_lifecycle.failed.connect(self.on_download_failed)
-        self.download_lifecycle.cache_cleanup_finished.connect(
-            self.on_cache_cleanup_finished
-        )
-        self.download_lifecycle.inspection_finished.connect(
-            self._on_model_inspection_finished
-        )
-        self._download_observers_attached = True
-        deactivation_signal = getattr(
-            self.agent_manager,
-            "assistant_deactivation_finished",
-            None,
-        )
-        connect_deactivation = getattr(deactivation_signal, "connect", None)
-        if callable(connect_deactivation):
-            connect_deactivation(self.on_assistant_deactivation_finished)
-            self._deactivation_observer_attached = True
-        restart_progress = getattr(
-            self.agent_manager, "assistant_restart_progress", None
-        )
-        restart_finished = getattr(
-            self.agent_manager, "assistant_restart_finished", None
-        )
-        if restart_progress is not None and restart_finished is not None:
-            restart_progress.connect(self._on_assistant_restart_progress)
-            restart_finished.connect(self._on_assistant_restart_finished)
-            self._restart_observers_attached = True
-        assistant_runtime = getattr(self.agent_manager, "assistant_runtime", None)
-        runtime_signal = getattr(
-            assistant_runtime,
-            "runtime_snapshot_changed",
-            None,
-        )
-        connect_runtime = getattr(runtime_signal, "connect", None)
-        if callable(connect_runtime):
-            connect_runtime(self._on_assistant_runtime_snapshot_changed)
-            self._runtime_observer_attached = True
+        for signal, slot in (
+            (download_lifecycle.progress, self.on_download_progress),
+            (download_lifecycle.finished, self.on_download_finished),
+            (download_lifecycle.failed, self.on_download_failed),
+            (download_lifecycle.cache_cleanup_finished, self.on_cache_cleanup_finished),
+            (
+                download_lifecycle.inspection_finished,
+                self._on_model_inspection_finished,
+            ),
+            (
+                getattr(agent_manager, "assistant_deactivation_finished", None),
+                self.on_assistant_deactivation_finished,
+            ),
+            (
+                getattr(agent_manager, "assistant_restart_progress", None),
+                self._on_assistant_restart_progress,
+            ),
+            (
+                getattr(agent_manager, "assistant_restart_finished", None),
+                self._on_assistant_restart_finished,
+            ),
+            (
+                getattr(assistant_runtime, "runtime_snapshot_changed", None),
+                self._on_assistant_runtime_snapshot_changed,
+            ),
+        ):
+            if signal is not None:
+                self._subscriptions.append(signal.connect(slot))
         current_runtime = getattr(assistant_runtime, "current", None)
         if isinstance(current_runtime, AssistantRuntimeSnapshot):
             self._assistant_runtime_snapshot = current_runtime
@@ -603,13 +595,10 @@ class ModelSettingsDialog(BaseDialog):
         exact_form.setFormAlignment(Qt.AlignmentFlag.AlignLeft)
 
         self.temperature_spin = QDoubleSpinBox()
-        self.temperature_spin.setObjectName("AssistantExactValue")
         self.temperature_spin.setRange(0.0, 2.0)
         self.temperature_spin.setSingleStep(0.1)
         self.temperature_spin.setDecimals(2)
         self.temperature_spin.setValue(self.config.temperature)
-        self.temperature_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.temperature_spin.setFixedWidth(160)
         self.temperature_spin.setToolTip(
             "Controls variety in explanatory answers. Workflow actions always "
             "use deterministic decoding."
@@ -617,28 +606,26 @@ class ModelSettingsDialog(BaseDialog):
         exact_form.addRow("Temperature", self.temperature_spin)
 
         self.top_p_spin = QDoubleSpinBox()
-        self.top_p_spin.setObjectName("AssistantExactValue")
         self.top_p_spin.setRange(0.0, 1.0)
         self.top_p_spin.setSingleStep(0.05)
         self.top_p_spin.setDecimals(2)
         self.top_p_spin.setValue(self.config.top_p)
-        self.top_p_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.top_p_spin.setFixedWidth(160)
         self.top_p_spin.setToolTip("Nucleus sampling cutoff for explanatory answers.")
         exact_form.addRow("Top-p", self.top_p_spin)
 
         self.max_tokens_spin = QSpinBox()
-        self.max_tokens_spin.setObjectName("AssistantExactValue")
         self.max_tokens_spin.setRange(64, 8192)
         self.max_tokens_spin.setSingleStep(64)
         self.max_tokens_spin.setValue(self.config.max_new_tokens)
-        self.max_tokens_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.max_tokens_spin.setFixedWidth(160)
         self.max_tokens_spin.setToolTip(
             "Maximum length of explanatory answers. Workflow actions use a "
             "separate safety limit."
         )
         exact_form.addRow("Maximum tokens", self.max_tokens_spin)
+        for spin in (self.temperature_spin, self.top_p_spin, self.max_tokens_spin):
+            spin.setObjectName("AssistantExactValue")
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setFixedWidth(160)
         advanced_layout.addLayout(exact_form)
 
         self.assistant_group_label = self._section_label("Assistant")
@@ -743,33 +730,20 @@ class ModelSettingsDialog(BaseDialog):
         values = _RESPONSE_STYLE_PRESETS.get(key)
         if values is None:
             return
-        self._updating_response_presets = True
-        try:
-            with (
-                QSignalBlocker(self.temperature_spin),
-                QSignalBlocker(self.top_p_spin),
-            ):
-                self.temperature_spin.setValue(values[0])
-                self.top_p_spin.setValue(values[1])
-        finally:
-            self._updating_response_presets = False
+        with QSignalBlocker(self.temperature_spin), QSignalBlocker(self.top_p_spin):
+            self.temperature_spin.setValue(values[0])
+            self.top_p_spin.setValue(values[1])
         self._sync_response_presets_from_exact_values()
 
     def _apply_response_length_preset(self, key: str) -> None:
         value = _RESPONSE_LENGTH_PRESETS.get(key)
         if value is None:
             return
-        self._updating_response_presets = True
-        try:
-            with QSignalBlocker(self.max_tokens_spin):
-                self.max_tokens_spin.setValue(value)
-        finally:
-            self._updating_response_presets = False
+        with QSignalBlocker(self.max_tokens_spin):
+            self.max_tokens_spin.setValue(value)
         self._sync_response_presets_from_exact_values()
 
     def _sync_response_presets_from_exact_values(self, *_args) -> None:
-        if self._updating_response_presets:
-            return
         style_key = next(
             (
                 key
@@ -855,16 +829,11 @@ class ModelSettingsDialog(BaseDialog):
 
     def load_state(self):
         """Load lightweight config state and defer cache/runtime inspection."""
-        selection = self.config.assistant_runtime_selection()
-
         with QSignalBlocker(self.local_model_combo):
             index = self.local_model_combo.findData(self.config.model_name)
             if index >= 0:
                 self.local_model_combo.setCurrentIndex(index)
         self._update_model_migration_notice()
-
-        self.config.active_mode = selection.ui_active_mode
-        self.config.inference_mode = selection.backend_mode
 
         self._show_model_status_checking()
         self.update_validation_state()
@@ -907,13 +876,6 @@ class ModelSettingsDialog(BaseDialog):
         """Render a coherent model state without re-querying the filesystem."""
         self._current_local_model_state = state
         self.local_downloaded = state.installed
-        if not state.installed:
-            self.local_status_label.setText("Not installed")
-            self._set_status_text_color(
-                self.local_status_label,
-                Theme.TEXT_SECONDARY,
-            )
-            self._set_model_status_tone("neutral")
         self._render_local_model_action(state)
 
         if state.installed:
@@ -928,45 +890,24 @@ class ModelSettingsDialog(BaseDialog):
             )
 
         if state.runtime_ready:
-            self.local_status_label.setText("Ready")
-            self._set_status_text_color(self.local_status_label, Theme.LOG_INFO)
-            self._set_model_status_tone("ready")
+            status, color, tone = "Ready", Theme.LOG_INFO, "ready"
             detail = state.runtime_message.removeprefix("Local runtime ready.").strip()
-            if not detail:
-                self.local_runtime_label.setText("Environment check: Ready")
-                self._set_status_text_color(
-                    self.local_runtime_label,
-                    Theme.LOG_INFO,
-                )
-            else:
-                self.local_runtime_label.setText(
-                    f"Environment check: Ready with notes — {detail}"
-                )
-                self._set_status_text_color(
-                    self.local_runtime_label,
-                    Theme.LOG_WARNING,
-                )
-            return
-
-        if state.installed:
-            self.local_status_label.setText("Runtime unavailable")
-            self._set_status_text_color(self.local_status_label, Theme.LOG_ERROR)
-            self._set_model_status_tone("error")
-        detail = state.runtime_message.removeprefix("Local runtime unavailable. ")
-        self.local_runtime_label.setText(f"Environment check: Not ready — {detail}")
-        if "Missing optional packages" in state.runtime_message:
-            self._set_status_text_color(
-                self.local_runtime_label,
-                Theme.LOG_ERROR,
-            )
-            self._set_model_status_tone("error")
+            runtime = f"Ready with notes — {detail}" if detail else "Ready"
+            runtime_color = Theme.LOG_WARNING if detail else Theme.LOG_INFO
         else:
-            self._set_status_text_color(
-                self.local_runtime_label,
-                Theme.LOG_WARNING,
-            )
-            if not state.installed:
-                self._set_model_status_tone("neutral")
+            missing = "Missing optional packages" in state.runtime_message
+            status = "Runtime unavailable" if state.installed else "Not installed"
+            color = Theme.LOG_ERROR if state.installed else Theme.TEXT_SECONDARY
+            tone = "error" if state.installed or missing else "neutral"
+            detail = state.runtime_message.removeprefix("Local runtime unavailable. ")
+            runtime = f"Not ready — {detail}"
+            runtime_color = Theme.LOG_ERROR if missing else Theme.LOG_WARNING
+
+        self.local_status_label.setText(status)
+        self._set_status_text_color(self.local_status_label, color)
+        self._set_model_status_tone(tone)
+        self.local_runtime_label.setText(f"Environment check: {runtime}")
+        self._set_status_text_color(self.local_runtime_label, runtime_color)
 
     def _render_local_model_action(
         self,
@@ -998,7 +939,7 @@ class ModelSettingsDialog(BaseDialog):
 
     def _on_assistant_runtime_snapshot_changed(self, snapshot: object) -> None:
         """Refresh the cache action from the existing runtime owner."""
-        if not self._runtime_observer_attached:
+        if not self._subscriptions:
             return
         if not isinstance(snapshot, AssistantRuntimeSnapshot):
             return
@@ -1007,13 +948,15 @@ class ModelSettingsDialog(BaseDialog):
         if state is not None and state.request.model_name == self._selected_model_id():
             self._render_local_model_action(state)
 
+    # One inspection queue is shared by successive dialogs.
+    _inspection_ids = count(1)
+
     def check_local_model_status(self, *_args):
         """Request one coherent status snapshot without blocking the GUI."""
-        if not self._download_observers_attached:
+        if not self._subscriptions or self._disabling:
             return
-        self._inspection_request_id += 1
         request = ModelStatusInspectionRequest(
-            request_id=self._inspection_request_id,
+            request_id=next(self._inspection_ids),
             model_name=self._selected_model_id(),
             cache_dir=self.config.cache_dir,
             device=str(self.config.device),
@@ -1036,17 +979,16 @@ class ModelSettingsDialog(BaseDialog):
 
     def _on_model_inspection_finished(self, result: object) -> None:
         """Render only the latest selected-model inspection result."""
-        if not self._download_observers_attached:
+        if not self._subscriptions:
             return
         if not isinstance(result, ModelStatusInspectionResult):
             return
         if result.request.request_id != self._pending_inspection_request_id:
             return
-        if self._persisted_config_pending:
-            if result.resolved_config is not None:
-                self.config = result.resolved_config
-                self.config._force_local_runtime_selection()
-                self._apply_config_to_controls()
+        if self._persisted_config_pending and result.resolved_config is not None:
+            self.config = result.resolved_config
+            self.config.normalize_local_runtime()
+            self._apply_config_to_controls()
             self._persisted_config_pending = False
         if result.request.model_name != self._selected_model_id():
             return
@@ -1062,9 +1004,14 @@ class ModelSettingsDialog(BaseDialog):
             if index >= 0:
                 self.local_model_combo.setCurrentIndex(index)
         self._update_model_migration_notice()
-        self.temperature_spin.setValue(self.config.temperature)
-        self.top_p_spin.setValue(self.config.top_p)
-        self.max_tokens_spin.setValue(self.config.max_new_tokens)
+        with (
+            QSignalBlocker(self.temperature_spin),
+            QSignalBlocker(self.top_p_spin),
+            QSignalBlocker(self.max_tokens_spin),
+        ):
+            self.temperature_spin.setValue(self.config.temperature)
+            self.top_p_spin.setValue(self.config.top_p)
+            self.max_tokens_spin.setValue(self.config.max_new_tokens)
         self._sync_response_presets_from_exact_values()
 
     def _update_model_migration_notice(self) -> None:
@@ -1361,18 +1308,20 @@ class ModelSettingsDialog(BaseDialog):
             else "Assistant is disabled"
         )
         restarting = self._assistant_is_restarting()
-        self.btn_activate.setEnabled(
-            not self.is_downloading and not restarting and runtime_ready
+        available = not (
+            self.is_downloading
+            or restarting
+            or self._disabling
+            or self._persisted_config_pending
         )
-        self.disable_assistant_btn.setEnabled(
-            bool(self.config.local_model_enabled)
-            and not self.is_downloading
-            and not restarting
+        enabled = available and bool(self.config.local_model_enabled)
+        self.btn_activate.setEnabled(available and runtime_ready)
+        self.disable_assistant_btn.setEnabled(enabled)
+        self.disable_assistant_btn.setText(
+            "Disabling…" if self._disabling else "Disable"
         )
         self.restart_assistant_btn.setEnabled(
-            bool(self.config.local_model_enabled)
-            and not self.is_downloading
-            and not restarting
+            enabled
             and callable(getattr(self.agent_manager, "request_assistant_restart", None))
         )
         self.restart_assistant_btn.setText(
@@ -1417,7 +1366,7 @@ class ModelSettingsDialog(BaseDialog):
             self.update_validation_state()
 
     def _on_assistant_restart_progress(self, message: str) -> None:
-        if not self._restart_observers_attached:
+        if not self._subscriptions:
             return
         self.restart_status_label.setText(message)
         self._set_status_text_color(self.restart_status_label, Theme.TEXT_SECONDARY)
@@ -1426,7 +1375,7 @@ class ModelSettingsDialog(BaseDialog):
         self._schedule_fit()
 
     def _on_assistant_restart_finished(self, ok: bool, message: str) -> None:
-        if not self._restart_observers_attached:
+        if not self._subscriptions:
             return
         self.restart_status_label.setText(message)
         self._set_status_text_color(
@@ -1440,19 +1389,11 @@ class ModelSettingsDialog(BaseDialog):
 
     def on_activate_clicked(self):
         """Save settings, persist configuration, and accept the dialog."""
-        # Save to config object
-        self.config.local_model_enabled = True
-        self.config.local_runtime_notice_acknowledged = True
-        self.config.model_name = self._selected_model_id()
-        # Generation parameters
-        self.config.temperature = self.temperature_spin.value()
-        self.config.top_p = self.top_p_spin.value()
-        self.config.max_new_tokens = self.max_tokens_spin.value()
-
+        if self._disabling or self._persisted_config_pending:
+            return
+        model_id = self._selected_model_id()
         state = self._current_local_model_state
-        if self.config.local_model_enabled and (
-            state is None or state.request.model_name != self.config.model_name
-        ):
+        if state is None or state.request.model_name != model_id:
             show_alert(
                 self,
                 severity=AlertSeverity.WARNING,
@@ -1465,33 +1406,22 @@ class ModelSettingsDialog(BaseDialog):
             self.check_local_model_status()
             return
 
-        local_ready = bool(
-            self.config.local_model_enabled
-            and state is not None
-            and state.installed
-            and state.runtime_ready
-        )
-
-        if self.config.local_model_enabled and not local_ready:
+        if not state.installed or not state.runtime_ready:
             show_alert(
                 self,
                 severity=AlertSeverity.CRITICAL,
                 title="Local Runtime Unavailable",
-                message=(
-                    state.runtime_message
-                    if state is not None
-                    else "Local runtime status is unavailable. Try again."
-                ),
+                message=state.runtime_message,
             )
             return
 
-        self.config.apply_runtime_selection(
-            "local",
-            model_id=self.config.model_name if local_ready else None,
-            ui_active_mode="local",
-        )
-
-        if not self.config.save_to_file():
+        candidate = self.config.for_local_model(model_id)
+        candidate.local_model_enabled = True
+        candidate.local_runtime_notice_acknowledged = True
+        candidate.temperature = self.temperature_spin.value()
+        candidate.top_p = self.top_p_spin.value()
+        candidate.max_new_tokens = self.max_tokens_spin.value()
+        if not candidate.save_to_file():
             logger.error("Assistant settings could not be persisted")
             self.save_error_label.setText(
                 "Settings could not be saved. Check that your XBrainLab settings "
@@ -1501,13 +1431,14 @@ class ModelSettingsDialog(BaseDialog):
             self._schedule_fit()
             return
 
+        self.config = candidate
         self.save_error_label.clear()
         self.save_error_label.setVisible(False)
         self.accept()
 
     def on_disable_assistant_clicked(self) -> None:
         """Confirm and request true runtime deactivation from the existing owner."""
-        if not self.config.local_model_enabled:
+        if not self.disable_assistant_btn.isEnabled():
             return
         if not self._confirm_destructive_action(
             title="Disable Assistant",
@@ -1532,7 +1463,14 @@ class ModelSettingsDialog(BaseDialog):
                 message="Assistant cannot be disabled safely from this dialog.",
             )
             return
+        # The owner can publish the terminal result inside the request.
+        self._disabling = True
+        self.update_validation_state()
         result = request(self.config)
+        if isinstance(result, RuntimeCommandAdmissionResult) and result.accepted:
+            return
+        self._disabling = False
+        self.update_validation_state()
         if not isinstance(result, RuntimeCommandAdmissionResult):
             show_alert(
                 self,
@@ -1557,16 +1495,12 @@ class ModelSettingsDialog(BaseDialog):
                 message=result.message or "Assistant could not be disabled safely.",
             )
             return
-        if self.config.local_model_enabled:
-            self.disable_assistant_btn.setText("Disabling…")
-            self.disable_assistant_btn.setEnabled(False)
-            self.btn_activate.setEnabled(False)
-        else:
-            self.update_validation_state()
 
     def on_assistant_deactivation_finished(self, ok: bool, message: str) -> None:
         """Render only the terminal result published by the runtime owner."""
-        self.disable_assistant_btn.setText("Disable")
+        if not self._subscriptions:
+            return
+        self._disabling = False
         if ok:
             self.config.local_model_enabled = False
             self.save_error_label.clear()
@@ -1577,23 +1511,17 @@ class ModelSettingsDialog(BaseDialog):
             )
             self.save_error_label.setVisible(True)
             self._schedule_fit()
-        self.update_validation_state()
+        if self._persisted_config_pending or self._current_local_model_state is None:
+            self.check_local_model_status()
+        else:
+            self.update_validation_state()
 
-    def accept(self) -> None:
-        """Accept without retaining this dialog through lifecycle signals."""
-        self._shutdown_active_download()
+    def done(self, result: int) -> None:
+        """Release dialog connections on both accept and reject."""
         self._detach_download_observers()
-        super().accept()
-
-    def reject(self):
-        """Cancel any active download and reject the dialog."""
-        self._shutdown_active_download()
-        self._detach_download_observers()
-        super().reject()
+        super().done(result)
 
     def closeEvent(self, event):  # noqa: N802
-        """Ensure threads stop on close."""
-        self._shutdown_active_download()
         self._detach_download_observers()
         super().closeEvent(event)
 
@@ -1602,61 +1530,16 @@ class ModelSettingsDialog(BaseDialog):
         super().showEvent(event)
         self._schedule_fit()
 
-    def _shutdown_active_download(self):
-        """Request cancellation without releasing application ownership."""
-        if self.is_downloading:
-            return self.download_lifecycle.request_cancel()
-        return True
-
     def _detach_download_observers(self) -> None:
-        """Stop hidden-dialog callbacks without affecting app ownership."""
-        connections = (
-            (self.download_lifecycle.progress, self.on_download_progress),
-            (self.download_lifecycle.finished, self.on_download_finished),
-            (self.download_lifecycle.failed, self.on_download_failed),
-            (
-                self.download_lifecycle.cache_cleanup_finished,
-                self.on_cache_cleanup_finished,
-            ),
-            (
-                self.download_lifecycle.inspection_finished,
-                self._on_model_inspection_finished,
-            ),
-        )
-        for signal, slot in connections:
-            with contextlib.suppress(RuntimeError, TypeError):
-                signal.disconnect(slot)
-        self._download_observers_attached = False
+        """Disconnect exactly the signals this dialog subscribed to."""
+        if not self._subscriptions:
+            return
+        for connection in self._subscriptions:
+            QObject.disconnect(connection)
+        self._subscriptions.clear()
         self._pending_inspection_request_id = None
-        if self._restart_observers_attached:
-            for name, slot in (
-                ("assistant_restart_progress", self._on_assistant_restart_progress),
-                ("assistant_restart_finished", self._on_assistant_restart_finished),
-            ):
-                with contextlib.suppress(AttributeError, RuntimeError, TypeError):
-                    getattr(self.agent_manager, name).disconnect(slot)
-            self._restart_observers_attached = False
-        if self._deactivation_observer_attached:
-            signal = getattr(
-                self.agent_manager,
-                "assistant_deactivation_finished",
-                None,
-            )
-            disconnect_deactivation = getattr(signal, "disconnect", None)
-            with contextlib.suppress(AttributeError, RuntimeError, TypeError):
-                if callable(disconnect_deactivation):
-                    disconnect_deactivation(
-                        self.on_assistant_deactivation_finished,
-                    )
-            self._deactivation_observer_attached = False
-        if self._runtime_observer_attached:
-            assistant_runtime = getattr(self.agent_manager, "assistant_runtime", None)
-            signal = getattr(assistant_runtime, "runtime_snapshot_changed", None)
-            disconnect_runtime = getattr(signal, "disconnect", None)
-            with contextlib.suppress(AttributeError, RuntimeError, TypeError):
-                if callable(disconnect_runtime):
-                    disconnect_runtime(self._on_assistant_runtime_snapshot_changed)
-            self._runtime_observer_attached = False
+        if self.is_downloading:
+            self.download_lifecycle.request_cancel()
 
     def get_result(self):
         """Return the configured local assistant settings."""

@@ -5,17 +5,17 @@ import threading
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain, islice
 from types import ModuleType
 from typing import Any, cast
 
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backend_bases import Event, MouseEvent
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, Qt, QThread, QThreadPool, pyqtSignal, pyqtSlot
@@ -28,7 +28,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.application.saliency_render import (
+    SaliencyRenderData,
+    SaliencyRenderPublication,
+)
 from XBrainLab.backend.application.state import SaliencyMethodCoverageSnapshot
+from XBrainLab.backend.visualization.base import Visualizer
+from XBrainLab.ui.core.figure_canvas import OwnedDrawFigureCanvas as FigureCanvas
 from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.styles.theme import Theme
 
@@ -44,8 +50,33 @@ SALIENCY_PREPARATION_FAILED_TEXT = (
 )
 
 
+def _checked_saliency_coverage(
+    coverage: SaliencyMethodCoverageSnapshot | None,
+) -> SaliencyMethodCoverageSnapshot | None:
+    if coverage is not None and not isinstance(
+        coverage, SaliencyMethodCoverageSnapshot
+    ):
+        raise TypeError("saliency coverage publication is invalid")
+    return coverage
+
+
 class SaliencyViewUnavailableError(ValueError):
     """Controlled, user-facing saliency readiness message."""
+
+
+def _dispose_canvas(canvas: QWidget) -> None:
+    """Stop queued draws before the figure is unlinked and Qt deletes the widget."""
+    cancel = getattr(canvas, "cancel_pending_draw", None)
+    if callable(cancel):
+        cancel()
+    elif hasattr(canvas, "_draw_pending"):
+        cast(Any, canvas)._draw_pending = False
+    with suppress(RuntimeError):
+        canvas.hide()
+        canvas.close()
+        canvas.setParent(None)
+    with suppress(RuntimeError):
+        canvas.deleteLater()
 
 
 def _dispose_figure(figure: Figure | None) -> None:
@@ -54,14 +85,7 @@ def _dispose_figure(figure: Figure | None) -> None:
         return
     canvas = getattr(figure, "canvas", None)
     if isinstance(canvas, QWidget):
-        widget_canvas = cast(QWidget, canvas)
-        if hasattr(widget_canvas, "_draw_pending"):
-            cast(Any, widget_canvas)._draw_pending = False
-        with suppress(RuntimeError):
-            widget_canvas.hide()
-            widget_canvas.close()
-            widget_canvas.setParent(None)
-            widget_canvas.deleteLater()
+        _dispose_canvas(cast(QWidget, canvas))
     with suppress(Exception):
         plt.close(figure)
     with suppress(Exception):
@@ -78,130 +102,104 @@ def _disconnect_figure_canvas(figure: Figure | None, canvas: object) -> None:
             cast(Any, canvas).figure = None
 
 
+def _callable_captures_widget(
+    value: object, visit: Callable[[object], bool], limit: int
+) -> bool:
+    """Keep recursive reads inside the guard for empty cells and deleted Qt objects."""
+    bound_self = getattr(value, "__self__", None)
+    if bound_self is not None and visit(bound_self):
+        return True
+    for cell in getattr(value, "__closure__", None) or ():
+        with suppress(ValueError):
+            if visit(cell.cell_contents):
+                return True
+    for field in ("__defaults__", "__kwdefaults__"):
+        defaults = getattr(value, field, None)
+        if defaults is not None and visit(defaults):
+            return True
+    if not callable(value):
+        return False
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, dict) and any(
+        visit(child) for child in islice(attributes.values(), limit)
+    ):
+        return True
+    return _slots_capture_widget(value, visit, limit)
+
+
+def _slots_capture_widget(
+    value: object, visit: Callable[[object], bool], limit: int
+) -> bool:
+    for cls in getattr(type(value), "__mro__", ())[:8]:
+        declared = getattr(cls, "__slots__", ())
+        if isinstance(declared, str):
+            declared = (declared,)
+        for slot in declared:
+            if slot in {"__dict__", "__weakref__"}:
+                continue
+            with suppress(AttributeError, RuntimeError):
+                if visit(getattr(value, str(slot))):
+                    return True
+            limit -= 1
+            if not limit:
+                return False
+    return False
+
+
 def _render_callable_captures_qwidget(render_fn: Callable[[], object]) -> bool:
-    """Return whether a bounded callable graph captures a QWidget."""
+    """Reject QWidget captures before sending rendering to a worker thread."""
     seen: set[int] = set()
-    max_nodes = 512
-    max_depth = 10
     max_attributes = 128
 
-    def captures(value: object, *, depth: int = 0) -> bool:
-        if depth > max_depth or len(seen) >= max_nodes:
+    def captures(value: object, depth: int) -> bool:
+        if depth > 10 or len(seen) >= 512 or id(value) in seen:
             return False
-        value_id = id(value)
-        if value_id in seen:
-            return False
-        seen.add(value_id)
+        seen.add(id(value))
         if isinstance(value, QWidget):
             return True
         if isinstance(value, (ModuleType, type)):
             return False
+        children: Iterator[object]
         if isinstance(value, partial):
-            return (
-                captures(value.func, depth=depth + 1)
-                or any(captures(item, depth=depth + 1) for item in value.args)
-                or any(
-                    captures(item, depth=depth + 1)
-                    for item in (value.keywords or {}).values()
-                )
+            children = chain((value.func,), value.args, (value.keywords or {}).values())
+        elif isinstance(value, dict):
+            children = (
+                item for pair in islice(value.items(), max_attributes) for item in pair
             )
-        if isinstance(value, dict):
-            items = list(value.items())[:max_attributes]
-            return any(
-                captures(item, depth=depth + 1) for pair in items for item in pair
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            children = islice(value, max_attributes)
+        else:
+            return _callable_captures_widget(
+                value, lambda child: captures(child, depth + 1), max_attributes
             )
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return any(
-                captures(item, depth=depth + 1) for item in list(value)[:max_attributes]
-            )
-        bound_self = getattr(value, "__self__", None)
-        if bound_self is not None and captures(bound_self, depth=depth + 1):
-            return True
-        closure = getattr(value, "__closure__", None)
-        if closure is not None:
-            for cell in closure:
-                with suppress(ValueError):
-                    if captures(cell.cell_contents, depth=depth + 1):
-                        return True
-        defaults = getattr(value, "__defaults__", None)
-        if defaults is not None and captures(defaults, depth=depth + 1):
-            return True
-        keyword_defaults = getattr(value, "__kwdefaults__", None)
-        if keyword_defaults is not None and captures(
-            keyword_defaults,
-            depth=depth + 1,
-        ):
-            return True
-        attributes = getattr(value, "__dict__", None)
-        if not callable(value):
-            return False
-        if isinstance(attributes, dict) and any(
-            captures(attribute, depth=depth + 1)
-            for attribute in list(attributes.values())[:max_attributes]
-        ):
-            return True
-        slot_names: list[str] = []
-        for cls in getattr(type(value), "__mro__", ())[:8]:
-            declared_slots = getattr(cls, "__slots__", ())
-            if isinstance(declared_slots, str):
-                declared_slots = (declared_slots,)
-            slot_names.extend(
-                str(slot)
-                for slot in declared_slots
-                if slot not in {"__dict__", "__weakref__"}
-            )
-            if len(slot_names) >= max_attributes:
-                break
-        for slot_name in slot_names[:max_attributes]:
-            with suppress(AttributeError, RuntimeError):
-                if captures(
-                    getattr(value, slot_name),
-                    depth=depth + 1,
-                ):
-                    return True
-        return False
+        return any(captures(child, depth + 1) for child in children)
 
-    return captures(render_fn)
+    return captures(render_fn, 0)
 
 
 def _start_worker_atomically(
     *,
     worker_factory: Callable[[], Worker],
     configure_worker: Callable[[Worker], object],
-    thread_pool_factory: Callable[[], QThreadPool | None],
+    thread_pool_factory: Callable[[], QThreadPool],
     retain_worker: Callable[[Worker], None],
     release_worker: Callable[[Worker], object],
-) -> Exception | None:
+) -> bool:
     """Start a worker only after all setup succeeds, rolling ownership back on error."""
     worker: Worker | None = None
     try:
         worker = worker_factory()
         configure_worker(worker)
         thread_pool = thread_pool_factory()
-        if thread_pool is None:
-            error = RuntimeError("Qt thread pool is unavailable.")
-            release_worker(worker)
-            logger.error("Could not start saliency background worker: %s", error)
-            return error
         retain_worker(worker)
         thread_pool.start(worker)
-    except Exception as exc:
+    except Exception:
         if worker is not None:
             with suppress(Exception):
                 release_worker(worker)
         logger.exception("Could not start saliency background worker.")
-        return exc
-    return None
-
-
-def _worker_start_failure_message(
-    worker_name: str,
-    error: Exception,
-    recovery: str,
-) -> str:
-    """Return product copy while the caller keeps technical detail in the log."""
-    del error
-    return f"{worker_name} failed to start. {recovery}"
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -217,24 +215,12 @@ class _RenderRequest:
 @dataclass(frozen=True)
 class _QueuedRenderStart:
     view_ref: weakref.ReferenceType[BaseSaliencyView]
-    view_identity: int
     request: _RenderRequest
 
 
 @dataclass(frozen=True)
-class _QueuedGuiOperation:
+class _QueuedResize:
     view_ref: weakref.ReferenceType[BaseSaliencyView]
-    view_identity: int
-    key: str
-    operation: Callable[[], object]
-
-
-@dataclass(frozen=True)
-class _QueuedOwnedGuiOperation:
-    owner: _NativePlotCleanupOwner
-    owner_identity: int
-    key: str
-    operation: Callable[[], object]
 
 
 @dataclass
@@ -242,6 +228,9 @@ class _ActiveRenderLease:
     view_identity: int
     generation: int
     phase: str = "preparing"
+
+    def matches(self, view_identity: int, generation: int) -> bool:
+        return self.view_identity == view_identity and self.generation == generation
 
 
 @dataclass
@@ -286,13 +275,7 @@ class _NativePlotCleanupOwner(QObject):
         if figure is not None:
             _dispose_figure(figure)
         elif canvas is not None:
-            if hasattr(canvas, "_draw_pending"):
-                cast(Any, canvas)._draw_pending = False
-            with suppress(RuntimeError):
-                canvas.hide()
-                canvas.close()
-                canvas.setParent(None)
-                canvas.deleteLater()
+            _dispose_canvas(canvas)
         self._state.finalized = True
         self._on_finalized(self)
         _ACTIVE_NATIVE_PLOT_CLEANUP_OWNERS.discard(self)
@@ -309,126 +292,59 @@ class _MatplotlibRenderCoordinator:
 
     def __init__(self) -> None:
         self._queue: deque[
-            _QueuedRenderStart | _QueuedGuiOperation | _QueuedOwnedGuiOperation
+            _QueuedRenderStart | _QueuedResize | _NativePlotCleanupOwner
         ] = deque()
         self._active: _ActiveRenderLease | None = None
         self._draining = False
-        self._drain_requested = False
 
     def submit_render(
         self,
         view: BaseSaliencyView,
         request: _RenderRequest,
     ) -> None:
-        identity = id(view)
-        self._queue = deque(
-            item
-            for item in self._queue
-            if not (
-                isinstance(item, _QueuedRenderStart) and item.view_identity == identity
-            )
-        )
-        self._queue.append(
-            _QueuedRenderStart(
-                view_ref=weakref.ref(view),
-                view_identity=identity,
-                request=request,
-            )
-        )
+        self.cancel_render_requests(view)
+        self._queue.append(_QueuedRenderStart(weakref.ref(view), request))
         self._drain()
 
-    def run_gui_operation(
-        self,
-        view: BaseSaliencyView,
-        operation: Callable[[], object],
-        *,
-        key: str,
-    ) -> bool:
-        identity = id(view)
+    def resize(self, view: BaseSaliencyView) -> None:
+        """Coalesce resizes without retaining views behind an active render."""
         active = self._active
         if active is None or (
-            active.view_identity == identity and active.phase == "gui"
+            active.view_identity == id(view) and active.phase == "gui"
         ):
-            operation()
-            return True
+            view._fit_current_figure()
+            return
         self._queue = deque(
             item
             for item in self._queue
-            if not (
-                isinstance(item, _QueuedGuiOperation)
-                and item.view_identity == identity
-                and item.key == key
-            )
+            if not (isinstance(item, _QueuedResize) and item.view_ref() is view)
         )
-        self._queue.append(
-            _QueuedGuiOperation(
-                view_ref=weakref.ref(view),
-                view_identity=identity,
-                key=key,
-                operation=operation,
-            )
-        )
-        return False
+        self._queue.append(_QueuedResize(weakref.ref(view)))
 
-    def run_owned_gui_operation(
-        self,
-        owner: _NativePlotCleanupOwner,
-        operation: Callable[[], object],
-        *,
-        key: str,
-    ) -> bool:
-        """Queue cleanup by its independent owner, not a disposable view."""
-        identity = id(owner)
+    def finalize_plot(self, owner: _NativePlotCleanupOwner) -> None:
+        """Keep detached resources alive until GUI cleanup can run safely."""
         if self._active is None:
-            operation()
-            return True
-        self._queue = deque(
-            item
-            for item in self._queue
-            if not (
-                isinstance(item, _QueuedOwnedGuiOperation)
-                and item.owner_identity == identity
-                and item.key == key
-            )
-        )
-        self._queue.append(
-            _QueuedOwnedGuiOperation(
-                owner=owner,
-                owner_identity=identity,
-                key=key,
-                operation=operation,
-            )
-        )
-        return False
+            owner.finalize()
+        elif not any(item is owner for item in self._queue):
+            self._queue.append(owner)
 
     def cancel_render_requests(self, view: BaseSaliencyView) -> None:
-        identity = id(view)
         self._queue = deque(
             item
             for item in self._queue
-            if not (
-                isinstance(item, _QueuedRenderStart) and item.view_identity == identity
-            )
+            if not (isinstance(item, _QueuedRenderStart) and item.view_ref() is view)
         )
 
     def enter_gui_phase(self, view_identity: int, generation: int) -> bool:
         active = self._active
-        if (
-            active is None
-            or active.view_identity != view_identity
-            or active.generation != generation
-        ):
+        if active is None or not active.matches(view_identity, generation):
             return False
         active.phase = "gui"
         return True
 
     def complete(self, view_identity: int, generation: int) -> None:
         active = self._active
-        if (
-            active is None
-            or active.view_identity != view_identity
-            or active.generation != generation
-        ):
+        if active is None or not active.matches(view_identity, generation):
             return
         self._active = None
         self._drain()
@@ -439,46 +355,40 @@ class _MatplotlibRenderCoordinator:
         if active is not None and active.view_identity == identity:
             return True
         return any(
-            isinstance(item, (_QueuedRenderStart, _QueuedGuiOperation))
-            and item.view_identity == identity
+            isinstance(item, (_QueuedRenderStart, _QueuedResize))
+            and item.view_ref() is view
             for item in self._queue
         )
 
     def _drain(self) -> None:
-        if self._draining:
-            self._drain_requested = True
-            return
-        if self._active is not None:
+        # The outer loop observes synchronous completion and newly queued work.
+        if self._draining or self._active is not None:
             return
         self._draining = True
         try:
             while self._active is None and self._queue:
                 item = self._queue.popleft()
-                if isinstance(item, _QueuedOwnedGuiOperation):
+                if isinstance(item, _NativePlotCleanupOwner):
                     try:
-                        item.operation()
+                        item.finalize()
                     except Exception:
                         logger.exception(
-                            "Queued owned Matplotlib GUI cleanup failed: %s",
-                            item.key,
+                            "Queued owned Matplotlib GUI cleanup failed: teardown"
                         )
                     continue
                 view = item.view_ref()
                 if view is None or sip.isdeleted(view):
                     continue
-                if isinstance(item, _QueuedGuiOperation):
+                if isinstance(item, _QueuedResize):
                     try:
-                        item.operation()
+                        view._fit_current_figure()
                     except Exception:
-                        logger.exception(
-                            "Queued Matplotlib GUI cleanup failed: %s",
-                            item.key,
-                        )
+                        logger.exception("Queued saliency figure resize failed.")
                     continue
                 if not view._is_current_render_request(item.request):
                     continue
                 lease = _ActiveRenderLease(
-                    view_identity=item.view_identity,
+                    view_identity=id(view),
                     generation=item.request.generation,
                 )
                 self._active = lease
@@ -495,9 +405,6 @@ class _MatplotlibRenderCoordinator:
                     return
         finally:
             self._draining = False
-        if self._drain_requested:
-            self._drain_requested = False
-            self._drain()
 
 
 _MATPLOTLIB_RENDER_COORDINATOR = _MatplotlibRenderCoordinator()
@@ -526,55 +433,31 @@ class _RenderOutcome:
         _dispose_figure(figure)
 
 
-def _cancelled_render_outcome(
-    request: _RenderRequest,
-    figure: Figure | None = None,
-) -> _RenderOutcome:
-    return _RenderOutcome(
-        generation=request.generation,
-        context=request.context,
-        publication_generation=request.publication_generation,
-        figure=figure,
-        cancelled=True,
-    )
-
-
 def _execute_render_request(
     request: _RenderRequest,
     cancellation: threading.Event,
 ) -> _RenderOutcome:
-    """Execute one request without constructing a QWidget or QTAgg canvas."""
+    """Return the request identity and any figure, including on late cancellation."""
+    outcome = partial(
+        _RenderOutcome,
+        generation=request.generation,
+        context=request.context,
+        publication_generation=request.publication_generation,
+    )
     if cancellation.is_set():
-        return _cancelled_render_outcome(request)
+        return outcome(cancelled=True)
     try:
         figure = request.render_fn()
     except Exception as exc:
         if cancellation.is_set():
-            return _cancelled_render_outcome(request)
-        return _RenderOutcome(
-            generation=request.generation,
-            context=request.context,
-            publication_generation=request.publication_generation,
-            error=(type(exc), exc, traceback.format_exc()),
-        )
+            return outcome(cancelled=True)
+        return outcome(error=(type(exc), exc, traceback.format_exc()))
     if cancellation.is_set():
-        return _cancelled_render_outcome(request, figure)
-    canvas = getattr(figure, "canvas", None) if figure is not None else None
-    if isinstance(canvas, QWidget):
+        return outcome(figure=figure, cancelled=True)
+    if isinstance(getattr(figure, "canvas", None), QWidget):
         error = RuntimeError("Saliency worker returned a Qt-backed Matplotlib figure.")
-        return _RenderOutcome(
-            generation=request.generation,
-            context=request.context,
-            publication_generation=request.publication_generation,
-            figure=figure,
-            error=(type(error), error, ""),
-        )
-    return _RenderOutcome(
-        generation=request.generation,
-        context=request.context,
-        publication_generation=request.publication_generation,
-        figure=figure,
-    )
+        return outcome(figure=figure, error=(type(error), error, ""))
+    return outcome(figure=figure)
 
 
 @dataclass(frozen=True)
@@ -592,9 +475,8 @@ class _RenderCleanupOwner(QObject):
         super().__init__(app)
         self._view_ref: Callable[[], BaseSaliencyView | None] = weakref.ref(view)
         self._view_identity = id(view)
-        self._jobs: dict[int, _OwnedRenderJob] = {}
-        self.workers: dict[int, Worker] = {}
-        self._signal_generations: dict[int, int] = {}
+        # The coordinator grants a single lease through the queued finished slot.
+        self._job: _OwnedRenderJob | None = None
         self._view_detached = False
         self._thread_pool = QThreadPool(self)
         self._thread_pool.setMaxThreadCount(1)
@@ -602,7 +484,11 @@ class _RenderCleanupOwner(QObject):
 
     @property
     def active_worker_count(self) -> int:
-        return len(self._jobs)
+        return int(self._job is not None)
+
+    @property
+    def active_worker(self) -> Worker | None:
+        return self._job.worker if self._job is not None else None
 
     @property
     def thread_pool(self) -> QThreadPool:
@@ -619,36 +505,25 @@ class _RenderCleanupOwner(QObject):
         worker: Worker,
         cancellation: threading.Event,
     ) -> None:
-        job = _OwnedRenderJob(
-            request=request,
-            worker=worker,
-            cancellation=cancellation,
-        )
-        self._jobs[request.generation] = job
-        self.workers[request.generation] = worker
-        self._signal_generations[id(worker.signals)] = request.generation
+        if self._job is not None:
+            raise RuntimeError("A saliency worker already owns this view.")
+        self._job = _OwnedRenderJob(request, worker, cancellation)
         _ACTIVE_RENDER_CLEANUP_OWNERS.add(self)
 
-    def release_start_failure(
-        self,
-        generation: int,
-        worker: Worker,
-    ) -> bool:
-        job = self._jobs.get(generation)
-        if job is not None and job.worker is not worker:
-            return False
-        self._jobs.pop(generation, None)
-        self.workers.pop(generation, None)
-        self._signal_generations.pop(id(worker.signals), None)
+    def release_start_failure(self, worker: Worker) -> None:
+        if worker is self.active_worker:
+            self._job = None
         self._disconnect_worker(worker)
         self._release_owner_if_idle()
-        return job is not None
+
+    def cancel_active(self) -> None:
+        if self._job is not None:
+            self._job.cancellation.set()
 
     def detach_view(self) -> None:
         self._view_detached = True
         self._view_ref = lambda: None
-        for job in self._jobs.values():
-            job.cancellation.set()
+        self.cancel_active()
         self._release_owner_if_idle()
 
     def _live_view(self) -> BaseSaliencyView | None:
@@ -657,18 +532,17 @@ class _RenderCleanupOwner(QObject):
             return None
         return view
 
-    def _generation_for_sender(self) -> int | None:
-        sender = self.sender()
-        if sender is None:
-            return None
-        return self._signal_generations.get(id(sender))
+    def _sender_job(self) -> _OwnedRenderJob | None:
+        job = self._job
+        return job if job is not None and self.sender() is job.worker.signals else None
 
     @pyqtSlot(object)
     def _on_result(self, outcome: object) -> None:
         if not isinstance(outcome, _RenderOutcome):
             logger.error("Saliency renderer returned an invalid result.")
             return
-        if outcome.generation not in self._jobs:
+        job = self._sender_job()
+        if job is None or outcome.generation != job.request.generation:
             outcome.close_figure()
             return
         _MATPLOTLIB_RENDER_COORDINATOR.enter_gui_phase(
@@ -683,40 +557,25 @@ class _RenderCleanupOwner(QObject):
 
     @pyqtSlot(tuple)
     def _on_error(self, error: tuple[Any, Any, str]) -> None:
-        generation = self._generation_for_sender()
-        if generation is None:
-            return
-        job = self._jobs.get(generation)
-        if job is None:
-            return
-        _MATPLOTLIB_RENDER_COORDINATOR.enter_gui_phase(
-            self._view_identity,
-            generation,
-        )
-        outcome = _RenderOutcome(
-            generation=generation,
-            context=job.request.context,
-            publication_generation=job.request.publication_generation,
-            error=error,
-        )
-        view = self._live_view()
-        if view is not None:
-            view._consume_render_outcome(outcome)
+        job = self._sender_job()
+        if job is not None:
+            self._on_result(
+                _RenderOutcome(
+                    generation=job.request.generation,
+                    context=job.request.context,
+                    publication_generation=job.request.publication_generation,
+                    error=error,
+                )
+            )
 
     @pyqtSlot()
     def _on_finished(self) -> None:
-        generation = self._generation_for_sender()
-        if generation is None:
-            return
-        job = self._jobs.pop(generation, None)
+        job = self._sender_job()
         if job is None:
             return
-        self.workers.pop(generation, None)
-        self._signal_generations.pop(id(job.worker.signals), None)
+        self._job = None
         self._disconnect_worker(job.worker)
-        view = self._live_view()
-        if view is not None:
-            view._render_worker_finished(generation, job.worker)
+        generation = job.request.generation
         _MATPLOTLIB_RENDER_COORDINATOR.complete(
             self._view_identity,
             generation,
@@ -734,7 +593,7 @@ class _RenderCleanupOwner(QObject):
                 signal.disconnect(slot)
 
     def _release_owner_if_idle(self) -> None:
-        if self._jobs:
+        if self._job is not None:
             return
         _ACTIVE_RENDER_CLEANUP_OWNERS.discard(self)
         if self._view_detached:
@@ -742,13 +601,7 @@ class _RenderCleanupOwner(QObject):
             self.deleteLater()
 
 
-def fit_figure_subplots_to_canvas(
-    figure: Figure,
-    canvas,
-    *,
-    padding_px: float = 6.0,
-    max_iterations: int = 2,
-) -> bool:
+def fit_figure_subplots_to_canvas(figure: Figure, canvas) -> bool:
     """Move subplot contents inside the canvas after a Qt resize.
 
     Matplotlib layout is initially calculated for the visualizer's default
@@ -764,8 +617,9 @@ def fit_figure_subplots_to_canvas(
         left, right, bottom, top = authored_margins
         figure.subplots_adjust(left=left, right=right, bottom=bottom, top=top)
 
+    padding_px = 6.0
     changed = False
-    for _ in range(max_iterations):
+    for _ in range(2):
         canvas.draw()
         renderer = canvas.get_renderer()
         # Tight bounding boxes use renderer pixels, including the Qt DPI scale.
@@ -822,11 +676,8 @@ class BaseSaliencyView(QWidget):
         self._plot_generation = 0
         self._render_publication_generation: int | None = None
         self._render_cleanup_owner = _RenderCleanupOwner(self)
-        self._render_workers = self._render_cleanup_owner.workers
-        self._active_render_cancellation: threading.Event | None = None
         self._render_shutdown_requested = False
         self._closed = False
-        self._native_resources_finalized = False
         self._native_plot_cleanup_owner: _NativePlotCleanupOwner | None = None
         self._native_plot_cleanup_state: _NativePlotCleanupState | None = None
         self._saliency_coverage: SaliencyMethodCoverageSnapshot | None = None
@@ -848,11 +699,23 @@ class BaseSaliencyView(QWidget):
         self.main_layout.setContentsMargins(0, 0, 0, 0)
 
         # 1. Matplotlib Canvas (Default, subclasses can override)
-        self.fig: Figure | None = Figure(figsize=(5, 4), dpi=100)
-        self.canvas: FigureCanvas | None = FigureCanvas(self.fig)
+        figure = Figure(figsize=(5, 4), dpi=100)
+        self.fig: Figure | None = figure
+        self.canvas: FigureCanvas | None = FigureCanvas(figure)
 
         # Apply Theme
-        Theme.apply_matplotlib_dark_theme(self.fig)
+        Theme.apply_matplotlib_dark_theme(figure)
+        axis = figure.add_subplot(111)
+        Theme.apply_matplotlib_dark_theme(figure, ax=axis)
+        axis.text(
+            0.5,
+            0.5,
+            "Select a fold and method to visualize",
+            color=Theme.WARNING,
+            ha="center",
+            va="center",
+        )
+        axis.axis("off")
 
         if getattr(self, "_scrollable_canvas", False):
             scroll_area = QScrollArea(self)
@@ -885,49 +748,21 @@ class BaseSaliencyView(QWidget):
     def show_error(self, message):
         """Display an error message overlaid on the view."""
         self._cancel_pending_render()
-        self._display_error(message)
-
-    def _display_error(self, message):
-        self._set_plot_surface_visible(False)
-        self.error_label.setStyleSheet(
-            f"color: {Theme.ACCENT_ERROR}; font-size: 14px; font-weight: bold;",
-        )
-        self.error_label.setText(f"Error: {message}")
-        self.error_label.show()
+        self._display_message(message, error=True)
 
     def show_message(self, message):
         """Display a neutral placeholder message over the view."""
         self._cancel_pending_render()
         self._display_message(message)
 
-    def _display_message(self, message):
+    def _display_message(self, message, *, error: bool = False):
         self._set_plot_surface_visible(False)
+        color = Theme.ACCENT_ERROR if error else Theme.WARNING
         self.error_label.setStyleSheet(
-            f"color: {Theme.WARNING}; font-size: 14px; font-weight: bold;",
+            f"color: {color}; font-size: 14px; font-weight: bold;",
         )
-        self.error_label.setText(message)
+        self.error_label.setText(f"Error: {message}" if error else message)
         self.error_label.show()
-
-    def clear_plot(self):
-        """Clear the plot and reset error state."""
-        self._cancel_pending_render()
-        _MATPLOTLIB_RENDER_COORDINATOR.run_gui_operation(
-            self,
-            self._clear_plot_now,
-            key="clear-plot",
-        )
-
-    def _clear_plot_now(self) -> None:
-        """Clear native Matplotlib state while holding the GUI render phase."""
-        self.error_label.hide()
-        self.error_label.setStyleSheet(
-            f"color: {Theme.ACCENT_ERROR}; font-size: 14px; font-weight: bold;",
-        )
-        self._set_plot_surface_visible(True)
-        if self.fig is None or self.canvas is None:
-            return
-        self.fig.clear()
-        self._draw_canvas_now()
 
     def _set_plot_surface_visible(self, visible: bool) -> None:
         """Toggle the widget which actually reserves plot layout space."""
@@ -948,12 +783,72 @@ class BaseSaliencyView(QWidget):
         coverage: SaliencyMethodCoverageSnapshot | None,
     ) -> None:
         """Receive coverage from the parent Application publication."""
-        if coverage is not None and not isinstance(
-            coverage,
-            SaliencyMethodCoverageSnapshot,
-        ):
-            raise TypeError("saliency coverage publication is invalid")
-        self._saliency_coverage = coverage
+        self._saliency_coverage = _checked_saliency_coverage(coverage)
+
+    def update_plot(
+        self,
+        publication: SaliencyRenderPublication,
+        absolute: bool,
+        *,
+        selected_label_key: object | None = None,
+        display_mode: str = "all",
+        display_normalized: bool | None = None,
+    ) -> None:
+        """Dispatch only a complete, detached publication to the figure worker."""
+        if not isinstance(publication, SaliencyRenderPublication):
+            message = "saliency render publication is invalid"
+            logger.error("Error preparing %s: %s", self._plot_context, message)
+            self.show_error(message)
+            return
+        try:
+            self.require_complete_saliency_coverage(publication.data.method)
+            options = self._plot_options(publication, display_normalized)
+            if options is not None:
+                self._render_figure_async(
+                    partial(
+                        self._render_plot,
+                        publication.data,
+                        absolute,
+                        selected_label_key,
+                        display_mode,
+                        **options,
+                    ),
+                    error_context=self._plot_context,
+                    publication_generation=publication.generation,
+                )
+        except SaliencyViewUnavailableError as exc:
+            self.show_error(str(exc))
+        except Exception:
+            logger.exception("Error preparing %s", self._plot_context)
+            self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
+
+    _plot_context: str
+
+    _visualizer: type[Visualizer]
+
+    def _plot_options(
+        self, publication: SaliencyRenderPublication, display_normalized: bool | None
+    ) -> dict[str, object] | None:
+        """Collect view-specific options on the GUI thread, or decline the render."""
+        return {}
+
+    @classmethod
+    def _render_plot(
+        cls,
+        data: SaliencyRenderData,
+        absolute: bool,
+        selected_label_key: object | None = None,
+        display_mode: str = "all",
+        **options,
+    ) -> Figure:
+        """Only detached inputs and the renderer class cross to the worker."""
+        return cls._visualizer(data).get_plt(
+            method=data.method,
+            absolute=absolute,
+            selected_label_key=selected_label_key,
+            display_mode=display_mode,
+            **options,
+        )
 
     def require_complete_saliency_coverage(
         self,
@@ -981,31 +876,17 @@ class BaseSaliencyView(QWidget):
             "Recompute saliency before opening a multi-class view."
         )
 
-    def _close_current_figure(self) -> None:
-        figure = self.fig
-        self.fig = None
+    def _release_plot(self, canvas: FigureCanvas | None, figure: Figure | None) -> None:
+        if canvas is not None:
+            with suppress(RuntimeError):
+                area = self._canvas_scroll_area
+                if area is None:
+                    self.main_layout.removeWidget(canvas)
+                elif area.widget() is canvas:
+                    area.takeWidget()
+            _dispose_canvas(canvas)
+            _disconnect_figure_canvas(figure, canvas)
         _dispose_figure(figure)
-
-    def _release_canvas(self) -> None:
-        if self.canvas is None:
-            return
-        canvas = self.canvas
-        figure = self.fig
-        self.canvas = None
-        if hasattr(canvas, "_draw_pending"):
-            canvas._draw_pending = False
-        with suppress(RuntimeError):
-            if self._canvas_scroll_area is not None:
-                self._canvas_scroll_area.takeWidget()
-            else:
-                self.main_layout.removeWidget(canvas)
-        with suppress(RuntimeError):
-            canvas.hide()
-            canvas.close()
-            canvas.setParent(None)
-        _disconnect_figure_canvas(figure, canvas)
-        with suppress(RuntimeError):
-            canvas.deleteLater()
 
     def _replace_figure(self, figure: Figure) -> bool:
         """Install one worker Figure transactionally on the GUI thread."""
@@ -1013,22 +894,17 @@ class BaseSaliencyView(QWidget):
             _dispose_figure(figure)
             return False
 
-        candidate_canvas: FigureCanvas | None = None
         try:
             Theme.apply_matplotlib_dark_theme(figure)
-            candidate_canvas = FigureCanvas(figure)
+            installed_canvas = FigureCanvas(figure)
         except Exception as exc:
             logger.error("Could not create the saliency Qt canvas: %s", exc)
-            if candidate_canvas is not None:
-                self._dispose_candidate_canvas(candidate_canvas, figure)
-            else:
-                _dispose_figure(figure)
-            self._display_error(SALIENCY_RENDER_FAILED_TEXT)
+            _dispose_figure(figure)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
             return False
 
         old_figure = self.fig
         old_canvas = self.canvas
-        installed_canvas = cast(FigureCanvas, candidate_canvas)
         self.fig = figure
         self.canvas = installed_canvas
         try:
@@ -1036,7 +912,7 @@ class BaseSaliencyView(QWidget):
             if min_height > 0:
                 installed_canvas.setMinimumHeight(min_height)
             if self._canvas_scroll_area is not None:
-                old_canvas = self._canvas_scroll_area.takeWidget()
+                self._canvas_scroll_area.takeWidget()
                 self._canvas_scroll_area.setWidget(installed_canvas)
             else:
                 self.main_layout.insertWidget(0, installed_canvas)
@@ -1048,13 +924,13 @@ class BaseSaliencyView(QWidget):
             logger.error("Could not install the saliency Qt canvas: %s", exc)
             self.fig = old_figure
             self.canvas = old_canvas
-            self._dispose_candidate_canvas(installed_canvas, figure)
+            self._release_plot(installed_canvas, figure)
             if self._canvas_scroll_area is not None and old_canvas is not None:
                 self._canvas_scroll_area.setWidget(old_canvas)
-            self._display_error(SALIENCY_RENDER_FAILED_TEXT)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
             return False
 
-        self._release_previous_plot(old_canvas, old_figure)
+        self._release_plot(old_canvas, old_figure)
         self._install_canvas_interactions(installed_canvas)
         self.error_label.hide()
         return True
@@ -1151,43 +1027,6 @@ class BaseSaliencyView(QWidget):
     def _on_canvas_release(self, _event: Event) -> None:
         self._pan_state = None
 
-    def _dispose_candidate_canvas(
-        self,
-        canvas: FigureCanvas,
-        figure: Figure,
-    ) -> None:
-        with suppress(RuntimeError):
-            if self._canvas_scroll_area is not None:
-                self._canvas_scroll_area.takeWidget()
-            else:
-                self.main_layout.removeWidget(canvas)
-            canvas.hide()
-            canvas.close()
-            canvas.setParent(None)
-        _disconnect_figure_canvas(figure, canvas)
-        with suppress(RuntimeError):
-            canvas.deleteLater()
-        _dispose_figure(figure)
-
-    def _release_previous_plot(
-        self,
-        canvas: FigureCanvas | None,
-        figure: Figure | None,
-    ) -> None:
-        if canvas is not None:
-            if hasattr(canvas, "_draw_pending"):
-                canvas._draw_pending = False
-            if self._canvas_scroll_area is None:
-                self.main_layout.removeWidget(canvas)
-            with suppress(RuntimeError):
-                canvas.hide()
-                canvas.close()
-                canvas.setParent(None)
-            _disconnect_figure_canvas(figure, canvas)
-            with suppress(RuntimeError):
-                canvas.deleteLater()
-        _dispose_figure(figure)
-
     def _fit_current_figure(self) -> None:
         if self.fig is None or self.canvas is None:
             return
@@ -1197,11 +1036,7 @@ class BaseSaliencyView(QWidget):
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self.main_layout.activate()
-        _MATPLOTLIB_RENDER_COORDINATOR.run_gui_operation(
-            self,
-            self._fit_current_figure,
-            key="fit-current-figure",
-        )
+        _MATPLOTLIB_RENDER_COORDINATOR.resize(self)
 
     def _render_figure_async(
         self,
@@ -1218,7 +1053,7 @@ class BaseSaliencyView(QWidget):
                 "Rejected saliency render callable because it captures a QWidget."
             )
             self._cancel_pending_render()
-            self._display_error(SALIENCY_RENDER_FAILED_TEXT)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
             return
         self._plot_generation += 1
         generation = self._plot_generation
@@ -1232,8 +1067,7 @@ class BaseSaliencyView(QWidget):
             publication_generation=publication_generation,
             render_fn=render_fn,
         )
-        if self._render_workers:
-            self._cancel_active_render()
+        self._render_cleanup_owner.cancel_active()
         _MATPLOTLIB_RENDER_COORDINATOR.submit_render(self, request)
 
     def _prepare_for_render_request(self, request: _RenderRequest) -> None:
@@ -1241,15 +1075,17 @@ class BaseSaliencyView(QWidget):
         if not self._is_current_render_request(request):
             return
         if request.publication_generation is None:
-            self._release_canvas()
-            self._close_current_figure()
+            canvas, figure = self.canvas, self.fig
+            self.canvas = None
+            self.fig = None
+            self._release_plot(canvas, figure)
         if self.canvas is None:
             self._display_message("Rendering saliency...")
 
     def _start_render_request(self, request: _RenderRequest) -> bool:
         cancellation = threading.Event()
 
-        start_error = _start_worker_atomically(
+        started = _start_worker_atomically(
             worker_factory=lambda: Worker(
                 _execute_render_request,
                 request,
@@ -1257,31 +1093,21 @@ class BaseSaliencyView(QWidget):
             ),
             configure_worker=self._render_cleanup_owner.connect_worker,
             thread_pool_factory=lambda: self._render_cleanup_owner.thread_pool,
-            retain_worker=lambda worker: self._retain_render_worker(
+            retain_worker=lambda worker: self._render_cleanup_owner.retain(
                 request,
                 worker,
                 cancellation,
             ),
-            release_worker=lambda worker: (
-                self._render_cleanup_owner.release_start_failure(
-                    request.generation,
-                    worker,
-                )
-            ),
+            release_worker=self._render_cleanup_owner.release_start_failure,
         )
-        if start_error is not None:
-            self._active_render_cancellation = None
-            if self._is_current_render_request(request):
-                self._display_error(
-                    _worker_start_failure_message(
-                        "Saliency renderer",
-                        start_error,
-                        "Try again or switch to another saliency view.",
-                    ),
-                )
-                self._emit_render_terminal(request.generation, "failed")
-            return False
-        return True
+        if not started and self._is_current_render_request(request):
+            self._display_message(
+                "Saliency renderer failed to start. "
+                "Try again or switch to another saliency view.",
+                error=True,
+            )
+            self._emit_render_terminal(request.generation, "failed")
+        return started
 
     def _is_current_render_request(self, request: _RenderRequest) -> bool:
         return (
@@ -1290,31 +1116,6 @@ class BaseSaliencyView(QWidget):
             and request.generation == self._plot_generation
             and request.publication_generation == self._render_publication_generation
         )
-
-    def _cancel_active_render(self) -> None:
-        if self._active_render_cancellation is not None:
-            self._active_render_cancellation.set()
-
-    def _retain_render_worker(
-        self,
-        request: _RenderRequest,
-        worker: Worker,
-        cancellation: threading.Event,
-    ) -> None:
-        self._render_cleanup_owner.retain(
-            request,
-            worker,
-            cancellation,
-        )
-        self._active_render_cancellation = cancellation
-
-    def _render_worker_finished(
-        self,
-        generation: int,
-        worker: Worker,
-    ) -> None:
-        del generation, worker
-        self._active_render_cancellation = None
 
     @pyqtSlot(object)
     def _consume_render_outcome(self, outcome: object) -> None:
@@ -1330,33 +1131,34 @@ class BaseSaliencyView(QWidget):
         ):
             outcome.close_figure()
             return
+        generation = outcome.generation
         if outcome.error is not None:
             outcome.close_figure()
-            self._handle_plot_error(
-                outcome.generation,
+            # Disposing a figure can re-enter Qt and advance the generation.
+            if generation != self._plot_generation:
+                return
+            _, value, formatted_traceback = outcome.error
+            logger.error(
+                "Error rendering %s: %s\n%s",
                 outcome.context,
-                outcome.error,
+                value,
+                formatted_traceback,
             )
-        else:
-            self._handle_plot_result(
-                outcome.generation,
-                outcome.take_figure(),
-            )
-
-    def _handle_plot_result(self, generation: int, figure: Figure | None) -> None:
-        if generation != self._plot_generation:
-            _dispose_figure(figure)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
+            self._emit_render_terminal(generation, "failed")
             return
+
+        figure = outcome.take_figure()
         if figure is None:
-            self._display_error("No Data Available")
+            self._display_message("No Data Available", error=True)
             self._emit_render_terminal(generation, "failed")
             return
         publication_generation = self._render_publication_generation
         guard = self._render_commit_guard
-        if publication_generation is None and guard is not None:
-            _dispose_figure(figure)
-            return
-        if guard is not None and publication_generation is not None:
+        if guard is not None:
+            if publication_generation is None:
+                _dispose_figure(figure)
+                return
             try:
                 admitted = bool(guard(generation, publication_generation))
             except Exception:
@@ -1368,14 +1170,6 @@ class BaseSaliencyView(QWidget):
                 return
         phase = "completed" if self._replace_figure(figure) else "failed"
         self._emit_render_terminal(generation, phase)
-
-    def _handle_plot_error(self, generation: int, context: str, error: tuple) -> None:
-        if generation != self._plot_generation:
-            return
-        _, value, formatted_traceback = error
-        logger.error("Error rendering %s: %s\n%s", context, value, formatted_traceback)
-        self._display_error(SALIENCY_RENDER_FAILED_TEXT)
-        self._emit_render_terminal(generation, "failed")
 
     def _emit_render_terminal(self, generation: int, phase: str) -> None:
         publication_generation = self._render_publication_generation
@@ -1406,7 +1200,7 @@ class BaseSaliencyView(QWidget):
         self._plot_generation += 1
         self._render_publication_generation = None
         _MATPLOTLIB_RENDER_COORDINATOR.cancel_render_requests(self)
-        self._cancel_active_render()
+        self._render_cleanup_owner.cancel_active()
 
     def invalidate_render_publication(self) -> None:
         """Reject every callback owned by an older application publication."""
@@ -1436,9 +1230,7 @@ class BaseSaliencyView(QWidget):
     def native_render_resources_finalized(self) -> bool:
         """Return whether detached QTAgg resources reached terminal cleanup."""
         state = self._native_plot_cleanup_state
-        return bool(
-            self._native_resources_finalized and state is not None and state.finalized
-        )
+        return state is not None and state.finalized
 
     def _detach_native_plot_resources(self) -> _NativePlotCleanupOwner:
         owner = self._native_plot_cleanup_owner
@@ -1462,10 +1254,8 @@ class BaseSaliencyView(QWidget):
 
         def mark_view_finalized(finalized_owner: _NativePlotCleanupOwner) -> None:
             view = view_ref()
-            if view is not None:
-                view._native_resources_finalized = True
-                if view._native_plot_cleanup_owner is finalized_owner:
-                    view._native_plot_cleanup_owner = None
+            if view is not None and view._native_plot_cleanup_owner is finalized_owner:
+                view._native_plot_cleanup_owner = None
 
         owner = _NativePlotCleanupOwner(
             canvas,
@@ -1479,10 +1269,7 @@ class BaseSaliencyView(QWidget):
 
     def finalize_native_render_resources(self) -> bool:
         """Release QTAgg resources once on the owning GUI thread."""
-        state = self._native_plot_cleanup_state
-        if self._native_resources_finalized or (state is not None and state.finalized):
-            self._native_resources_finalized = True
-            self._native_plot_cleanup_owner = None
+        if self.native_render_resources_finalized():
             return True
         if QThread.currentThread() is not self.thread():
             logger.error(
@@ -1494,19 +1281,9 @@ class BaseSaliencyView(QWidget):
             self._render_shutdown_requested = True
             self._cancel_pending_render()
             self._render_cleanup_owner.detach_view()
-            self._active_render_cancellation = None
         owner = self._detach_native_plot_resources()
-        _MATPLOTLIB_RENDER_COORDINATOR.run_owned_gui_operation(
-            owner,
-            owner.finalize,
-            key="teardown",
-        )
-        state = self._native_plot_cleanup_state
-        finalized = bool(state is not None and state.finalized)
-        self._native_resources_finalized = finalized
-        if finalized:
-            self._native_plot_cleanup_owner = None
-        return finalized
+        _MATPLOTLIB_RENDER_COORDINATOR.finalize_plot(owner)
+        return self.native_render_resources_finalized()
 
     def event(self, event):
         """Release render ownership before Qt destroys this widget."""

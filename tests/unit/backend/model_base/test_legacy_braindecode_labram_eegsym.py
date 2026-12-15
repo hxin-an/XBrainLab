@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-import importlib
-from pathlib import Path
-
 import pytest
 import torch
+
+from .model_parity import (
+    assert_finite_backward,
+    assert_offline,
+    assert_parity,
+    inputs_for,
+    resolve_model_class,
+)
 
 _LABRAM_EEGSYM_MODELS = (
     ("labram", "Labram", False),
@@ -17,7 +22,6 @@ def _model_case(
     class_name: str,
     upstream_class: type,
 ) -> tuple[dict[str, object], torch.Tensor]:
-    generator = torch.Generator().manual_seed(419)
     if class_name in {"Labram", "InterpolatedLaBraM"}:
         kwargs: dict[str, object] = {
             "n_times": 200,
@@ -38,7 +42,7 @@ def _model_case(
         else:
             n_chans = 128
             kwargs["n_chans"] = n_chans
-        return kwargs, torch.randn(2, n_chans, 200, generator=generator)
+        return kwargs, inputs_for(419, 2, n_chans, 200)
     if class_name == "EEGSym":
         names = ["C3", "C4", "F3", "F4", "CZ", "FZ"]
         return (
@@ -54,7 +58,7 @@ def _model_case(
                 "left_right_chs": [("C3", "C4"), ("F3", "F4")],
                 "middle_chs": ["CZ", "FZ"],
             },
-            torch.randn(2, 6, 256, generator=generator),
+            inputs_for(419, 2, 6, 256),
         )
     raise AssertionError(f"Unknown model case: {class_name}")
 
@@ -68,35 +72,10 @@ def test_local_labram_eegsym_strictly_loads_upstream_state_and_matches_output(
     interpolated: bool,
 ) -> None:
     del interpolated
-    upstream_class = getattr(
-        importlib.import_module(f"braindecode.models.{module_name}"), class_name
+    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
+    assert_parity(
+        module_name, class_name, *_model_case(class_name, upstream_class), seed=401
     )
-    legacy_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
-    kwargs, inputs = _model_case(class_name, upstream_class)
-
-    torch.manual_seed(401)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
-
-    with torch.inference_mode():
-        expected = upstream(inputs)
-        actual = legacy(inputs)
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
 
 
 @pytest.mark.parametrize(
@@ -105,48 +84,12 @@ def test_local_labram_eegsym_strictly_loads_upstream_state_and_matches_output(
 def test_local_labram_eegsym_supports_finite_backward(
     module_name: str, class_name: str
 ) -> None:
-    upstream_class = getattr(
-        importlib.import_module(
-            "braindecode.models.labram"
-            if class_name == "Labram"
-            else "braindecode.models.eegsym"
-        ),
-        class_name,
+    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
+    assert_finite_backward(
+        module_name, class_name, *_model_case(class_name, upstream_class)
     )
-    kwargs, inputs = _model_case(class_name, upstream_class)
-    model = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )(**kwargs).train()
-
-    model(inputs).square().mean().backward()
-
-    gradients = [
-        parameter.grad for parameter in model.parameters() if parameter.requires_grad
-    ]
-    finite_gradients = [gradient for gradient in gradients if gradient is not None]
-    assert finite_gradients
-    assert all(torch.isfinite(gradient).all() for gradient in finite_gradients)
 
 
 def test_local_labram_eegsym_has_no_remote_loader_surface() -> None:
-    for module_name in ("labram", "eegsym"):
-        source = Path(
-            importlib.import_module(
-                f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-            ).__file__
-        ).read_text(encoding="utf-8")
-        for forbidden_surface in (
-            "Hugging Face Hub",
-            "HuggingFace",
-            "from_pretrained",
-            "push_to_hub",
-            "torch.hub",
-            "load_state_dict_from_url",
-            "hf_hub_download",
-            "huggingface_hub",
-            "requests.get",
-        ):
-            assert forbidden_surface not in source
+    for name in ("labram", "eegsym"):
+        assert_offline(name)

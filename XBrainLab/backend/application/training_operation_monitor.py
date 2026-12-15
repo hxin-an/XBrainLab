@@ -6,9 +6,10 @@ from collections.abc import Callable
 from threading import Lock, Thread, current_thread
 from time import monotonic
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
+    TrainingRunIdentity,
 )
 from XBrainLab.backend.utils.public_diagnostics import public_exception_message
 
@@ -58,7 +59,7 @@ class TrainingOperationMonitor:
     def start_training(
         self,
         operation_id: str,
-        trainer_identity: str,
+        run: TrainingRunIdentity | None,
         handoff_generation: object,
     ) -> OwnedOperationSnapshot:
         """Keep interactive training owned until its exact run terminates."""
@@ -70,7 +71,7 @@ class TrainingOperationMonitor:
         return self._start(
             operation_id,
             target=self._monitor_training,
-            args=(operation_id, trainer_identity),
+            args=(operation_id, run),
             name=f"xbrainlab-owned-training-{operation_id[:8]}",
         )
 
@@ -105,13 +106,11 @@ class TrainingOperationMonitor:
         name: str,
     ) -> OwnedOperationSnapshot:
         thread = Thread(target=target, args=args, name=name, daemon=True)
-        with self._lock:
-            self._threads[operation_id] = thread
         try:
-            thread.start()
-        except BaseException as exc:
             with self._lock:
-                self._threads.pop(operation_id, None)
+                thread.start()
+                self._threads[operation_id] = thread
+        except BaseException as exc:
             return self._registry.fail(
                 operation_id,
                 message=public_exception_message(exc),
@@ -119,106 +118,91 @@ class TrainingOperationMonitor:
         return self._registry.snapshot(operation_id)
 
     def _monitor_saliency(self, operation_id: str, generation: object) -> None:
-        terminal_phase = OwnedWorkPhase.FAILED
-        terminal_message = "Saliency computation failed."
-        try:
+        def wait_for_result() -> tuple[OwnedWorkPhase, str]:
+            stale = "Saliency generation identity could not be verified."
             if (
                 isinstance(generation, bool)
                 or not isinstance(generation, int)
                 or generation < 0
             ):
-                terminal_message = "Saliency generation identity could not be verified."
-            else:
-                generation_matches = True
-                while not self._training_runtime.wait_for_saliency_job(timeout=0.25):
-                    status = self._training_runtime.saliency_status()
-                    if status.generation != generation:
-                        generation_matches = False
-                        break
-                    phase = status.phase
-                    self._registry.update(
-                        operation_id,
-                        stage=(
-                            "Cancelling saliency"
-                            if self._registry.snapshot(operation_id).cancel_requested
-                            else "Computing saliency"
-                            if phase is PostTrainingSaliencyPhase.RUNNING
-                            else "Preparing saliency"
-                        ),
-                        message=f"Saliency generation {generation}",
-                    )
-                if generation_matches:
-                    while True:
-                        shutdown = self._shutdown_snapshot()
-                        if shutdown.fenced or shutdown.closing or shutdown.closed:
-                            break
-                        if self._training_runtime.wait_for_saliency_delivery(
-                            timeout=0.25
-                        ):
-                            break
-                    status = self._training_runtime.saliency_status()
-                    generation_matches = status.generation == generation
-                if not generation_matches:
-                    terminal_message = (
-                        "Saliency generation identity could not be verified."
-                    )
-                elif status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
-                    terminal_phase = OwnedWorkPhase.COMPLETED
-                    terminal_message = ""
-                elif status.phase is PostTrainingSaliencyPhase.CANCELLED:
-                    terminal_phase = OwnedWorkPhase.CANCELLED
-                    terminal_message = ""
-                else:
-                    terminal_message = status.message or "Saliency computation failed."
-        except BaseException as exc:
-            terminal_phase = OwnedWorkPhase.FAILED
-            terminal_message = public_exception_message(exc)
-        self._publish_terminal(
-            operation_id,
-            phase=terminal_phase,
-            message=terminal_message,
-        )
+                return OwnedWorkPhase.FAILED, stale
+            while not self._training_runtime.wait_for_saliency_job(timeout=0.25):
+                status = self._training_runtime.saliency_status()
+                if status.generation != generation:
+                    return OwnedWorkPhase.FAILED, stale
+                self._registry.update(
+                    operation_id,
+                    stage=(
+                        "Cancelling saliency"
+                        if self._registry.snapshot(operation_id).cancel_requested
+                        else "Computing saliency"
+                        if status.phase is PostTrainingSaliencyPhase.RUNNING
+                        else "Preparing saliency"
+                    ),
+                    message=f"Saliency generation {generation}",
+                )
+            while True:
+                shutdown = self._shutdown_snapshot()
+                if shutdown.fenced or shutdown.closing or shutdown.closed:
+                    break
+                if self._training_runtime.wait_for_saliency_delivery(timeout=0.25):
+                    break
+            status = self._training_runtime.saliency_status()
+            if status.generation != generation:
+                return OwnedWorkPhase.FAILED, stale
+            if status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
+                return OwnedWorkPhase.COMPLETED, ""
+            if status.phase is PostTrainingSaliencyPhase.CANCELLED:
+                return OwnedWorkPhase.CANCELLED, ""
+            return (
+                OwnedWorkPhase.FAILED,
+                status.message or "Saliency computation failed.",
+            )
 
-    def _monitor_training(self, operation_id: str, trainer_identity: str) -> None:
-        terminal_phase = OwnedWorkPhase.FAILED
-        terminal_message = "Training did not complete successfully."
-        try:
-            self._training_runtime.wait_for_training_completion(
-                expected_trainer_identity=trainer_identity,
-                timeout=None,
+        self._finish_monitor(operation_id, wait_for_result)
+
+    def _monitor_training(
+        self, operation_id: str, run: TrainingRunIdentity | None
+    ) -> None:
+        def wait_for_result() -> tuple[OwnedWorkPhase, str]:
+            finished = (
+                run is not None
+                and self._training_runtime.wait_for_training_completion(
+                    expected_run=run,
+                    timeout=None,
+                )
             )
             outcome = self._training_runtime.terminal_outcome()
-            run = outcome.run
-            if run is None or run.trainer_id != trainer_identity:
-                terminal_message = "Training terminal identity could not be verified."
-            elif outcome.state is TrainingOutcomeState.COMPLETED:
-                terminal_phase = OwnedWorkPhase.COMPLETED
-                terminal_message = ""
-            elif outcome.state is TrainingOutcomeState.CANCELLED:
-                terminal_phase = OwnedWorkPhase.CANCELLED
-                terminal_message = ""
-            else:
-                terminal_message = (
-                    outcome.detail or "Training did not complete successfully."
+            if not finished or outcome.run != run:
+                return (
+                    OwnedWorkPhase.FAILED,
+                    "Training terminal identity could not be verified.",
                 )
-        except BaseException as exc:
-            terminal_phase = OwnedWorkPhase.FAILED
-            terminal_message = public_exception_message(exc)
-        self._publish_terminal(
-            operation_id,
-            phase=terminal_phase,
-            message=terminal_message,
-        )
+            if outcome.state is TrainingOutcomeState.COMPLETED:
+                return OwnedWorkPhase.COMPLETED, ""
+            if outcome.state is TrainingOutcomeState.CANCELLED:
+                return OwnedWorkPhase.CANCELLED, ""
+            return (
+                OwnedWorkPhase.FAILED,
+                outcome.detail or "Training did not complete successfully.",
+            )
 
-    def _publish_terminal(
+        self._finish_monitor(operation_id, wait_for_result)
+
+    def _finish_monitor(
         self,
         operation_id: str,
-        *,
-        phase: OwnedWorkPhase,
-        message: str,
-    ) -> OwnedOperationSnapshot:
+        wait_for_result: Callable[[], tuple[OwnedWorkPhase, str]],
+    ) -> None:
+        """Resolve a monitor once, keeping publication outside the wait failure path."""
+        try:
+            phase, message = wait_for_result()
+        except BaseException as exc:
+            phase = OwnedWorkPhase.FAILED
+            message = public_exception_message(exc)
         if phase is OwnedWorkPhase.COMPLETED:
-            return self._registry.complete(operation_id)
-        if phase is OwnedWorkPhase.CANCELLED:
-            return self._registry.finish_cancelled(operation_id)
-        return self._registry.fail(operation_id, message=message)
+            self._registry.complete(operation_id)
+        elif phase is OwnedWorkPhase.CANCELLED:
+            self._registry.finish_cancelled(operation_id)
+        else:
+            self._registry.fail(operation_id, message=message)

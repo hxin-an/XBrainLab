@@ -2,11 +2,11 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.recording_fixtures import _generate_mne, _set_event
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import DataMismatchError
-from XBrainLab.backend.load_data import Raw, RawDataLoader
+from XBrainLab.backend.load_data.data_loader import RawDataLoader
 from XBrainLab.backend.study import Study
-
-from .test_raw import _generate_mne, _set_event
 
 
 def test_raw_data_loader():
@@ -39,24 +39,16 @@ def _generate_epoch(name, raw_mne, duration):
     )
 
 
-def test_raw_data_loader_append():
-    raw_mne = _generate_mne(500, ["Fp1", "Fp2", "F3", "F4"], "eeg")
-    raw_1 = _generate_epoch("1", raw_mne, 0.1)
-    raw_2 = _generate_epoch(
-        "2", _generate_mne(500, ["Fp1", "Fp2", "F3", "F4"], "eeg"), 0.1
-    )
-
-    _set_event(raw_1)
-    _set_event(raw_2)
-
-    raw_data_loader = RawDataLoader()
-
-    raw_data_loader.append(raw_1)
-    assert len(raw_data_loader) == 1
-    raw_data_loader.append(raw_2)
-    assert len(raw_data_loader) == 2
-    assert raw_data_loader[0] is raw_1
-    assert raw_data_loader[1] is raw_2
+def test_apply_rechecks_all_recordings_before_replacing_study():
+    raw = Raw("original.fif", _generate_mne(500, ["C3", "C4"], "eeg"))
+    study = Study()
+    loader = RawDataLoader([raw])
+    loader.apply(study)
+    loader.extend([Raw("swapped.fif", _generate_mne(500, ["C4", "C3"], "eeg"))])
+    with pytest.raises(DataMismatchError, match="channel names or order"):
+        loader.apply(study, force_update=True)
+    assert study.loaded_data_list == [raw]
+    assert study.preprocessed_data_list == [raw]
 
 
 def test_raw_data_loader_allows_mixed_sampling_rates_before_resampling() -> None:
@@ -142,12 +134,26 @@ def test_raw_data_loader_rejects_changed_channel_types() -> None:
         loader.append(changed_type)
 
 
-def test_apply():
+def test_apply_detaches_study_membership_from_the_loader():
     raw_mne = _generate_mne(500, ["Fp1", "Fp2", "F3", "F4"], "eeg")
     raw = Raw("test/mt.fif", raw_mne)
     _set_event(raw)
 
     lab = Study()
-    RawDataLoader([raw]).apply(lab)
+    loader = RawDataLoader([raw])
+    loader.apply(lab)
+    loader.clear()
     assert len(lab.loaded_data_list) == 1
     assert lab.loaded_data_list[0] is raw
+
+
+def test_epoch_validation_does_not_materialize_waveforms(monkeypatch):
+    raw_mne = _generate_mne(500, ["C3", "C4"], "eeg")
+    pair = [_generate_epoch(name, raw_mne, 0.1) for name in ("a", "b")]
+
+    def reject_read(*args, **kwargs):
+        pytest.fail("Loading EEG samples to read epoch length")
+
+    monkeypatch.setattr(mne.BaseEpochs, "get_data", reject_read)
+    assert len(RawDataLoader(pair)) == 2
+    assert pair[0].get_epoch_duration() == 51

@@ -5,6 +5,7 @@ from threading import Thread, current_thread
 from unittest.mock import MagicMock
 from weakref import ref
 
+import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject
 
@@ -13,7 +14,7 @@ from XBrainLab.backend.application.view_event_publisher import (
     ApplicationViewEventPublisher,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable, ObserverDeliveryStatus
 from XBrainLab.ui.core.observer_bridge import QtObserverBridge
 
@@ -23,63 +24,45 @@ def test_observer_bridge_has_no_blocking_queued_connection() -> None:
 
 
 def test_observer_bridge_emission(qtbot):
-    """
-    Test that QtObserverBridge correctly connects to an Observable
-    and emits a Qt signal when the Observable notifies.
-    """
     observable = Observable()
     bridge = QtObserverBridge(observable, "test_event")
+    received = []
+    bridge.triggered.connect(lambda args, kwargs: received.append((args, kwargs)))
 
-    # Mock slot to verify signal emission
-    mock_slot = MagicMock()
-    bridge.triggered.connect(lambda args, kwargs: mock_slot(*args, **kwargs))
-
-    # Trigger event
     observable.notify("test_event", "arg1", key="value")
 
-    # Process events
-    qtbot.wait(50)
-
-    # Verify slot was called with correct args
-    mock_slot.assert_called_once()
-    args, kwargs = mock_slot.call_args
-    assert args[0] == "arg1"
-    assert kwargs["key"] == "value"
+    assert received == [(("arg1",), {"key": "value"})]
 
 
-def test_observer_bridge_connect_to(qtbot):
-    """Test the connect_to helper method."""
-    observable = Observable()
-    bridge = QtObserverBridge(observable, "test_event")
-
-    received_args = []
-
-    def my_slot(*args, **kwargs):
-        received_args.append((args, kwargs))
-
-    bridge.connect_to(my_slot)
-
-    observable.notify("test_event", 123)
-
-    qtbot.wait(50)
-
-    assert len(received_args) == 1
-    assert received_args[0][0] == (123,)
-
-
-def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbot):
+def publication_delivery(**bridge_options):
     observable = Observable()
     bridge = QtObserverBridge(
         observable,
         "view_publication_changed",
-        require_slot_acknowledgement=True,
+        **bridge_options,
     )
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
-    publication = store.publish(
+    store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
+    )
+    publication = store.read()
+    publisher = ApplicationViewEventPublisher(
+        initial_revision=initial.revision,
+        deliver=lambda candidate: observable.notify_delivery(
+            "view_publication_changed",
+            candidate,
+        ),
+    )
+
+    return bridge, publisher, publication
+
+
+def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbot):
+    bridge, publisher, publication = publication_delivery(
+        require_slot_acknowledgement=True
     )
     attempts: list[int] = []
 
@@ -90,13 +73,6 @@ def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbo
         return True
 
     bridge.connect_to(render)
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
-    )
 
     assert publisher.publish(publication) is False
     assert publisher.publish(publication) is True
@@ -106,21 +82,10 @@ def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbo
 
 
 def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
-    observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    publication = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
+    bridge, publisher, publication = publication_delivery(
+        require_slot_acknowledgement=True
     )
     attempts: list[int] = []
-    publisher: ApplicationViewEventPublisher
 
     def render(candidate) -> bool:
         attempts.append(candidate.revision)
@@ -128,13 +93,6 @@ def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
         return True
 
     bridge.connect_to(render)
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
-    )
     results: list[bool] = []
     worker = Thread(target=lambda: results.append(publisher.publish(publication)))
 
@@ -149,25 +107,8 @@ def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
 
 
 def test_background_publication_without_render_consumer_stays_unacknowledged(qtbot):
-    observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    publication = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
+    bridge, publisher, publication = publication_delivery(
+        require_slot_acknowledgement=True
     )
     results: list[bool] = []
     worker = Thread(target=lambda: results.append(publisher.publish(publication)))
@@ -242,24 +183,8 @@ def test_acknowledgement_bridge_preserves_explicit_deferred_delivery() -> None:
 
 
 def test_ordinary_bridge_does_not_acknowledge_view_publication() -> None:
-    observable = Observable()
-    bridge = QtObserverBridge(observable, "view_publication_changed")
+    bridge, publisher, publication = publication_delivery()
     bridge.connect_to(lambda _publication: True)
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    publication = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
-    )
-
     assert publisher.publish(publication) is False
     assert publisher.has_delivered_revision(publication.revision) is False
 
@@ -282,30 +207,27 @@ def test_observer_bridge_connect_to_dispatches_background_event_on_qt_thread(qtb
     assert received == [("committed", gui_thread)]
 
 
-def test_observer_bridge_cleanup():
-    """Test that cleanup unsubscribes from the observable."""
+@pytest.mark.parametrize("teardown", ["cleanup", "delete"])
+def test_observer_bridge_ignores_late_backend_events(qtbot, teardown):
     observable = Observable()
     bridge = QtObserverBridge(observable, "test_event")
-
-    assert "test_event" in observable._observers
+    received = []
+    bridge.connect_to(received.append)
     assert len(observable._observers["test_event"]) == 1
+    observable.notify("test_event", 123)
+    assert received == [123]
 
-    bridge.cleanup()
+    if teardown == "cleanup":
+        bridge.cleanup()
+    else:
+        bridge.deleteLater()
+        qtbot.waitUntil(lambda: sip.isdeleted(bridge), timeout=1_000)
 
-    assert len(observable._observers["test_event"]) == 0
-
-
-def test_observer_bridge_cleanup_ignores_late_backend_events(qtbot):
-    observable = Observable()
-    bridge = QtObserverBridge(observable, "test_event")
-    slot = MagicMock()
-    bridge.connect_to(slot)
-
-    bridge.cleanup()
-    bridge._on_event("late")
-    qtbot.wait(50)
-
-    slot.assert_not_called()
+    assert observable._observers["test_event"] == []
+    observable.notify("test_event", 456)
+    # A backend delivery may already have captured the callback before teardown.
+    assert bridge._on_event(789) is False
+    assert received == [123]
 
 
 def test_observer_bridge_cleanup_and_qobject_destruction_unsubscribe_once(qtbot):
@@ -323,20 +245,7 @@ def test_observer_bridge_cleanup_and_qobject_destruction_unsubscribe_once(qtbot)
     gc.collect()
 
     observable.unsubscribe.assert_called_once()
-
-
-def test_observer_bridge_deleted_object_ignores_late_backend_events(qtbot):
-    observable = Observable()
-    bridge = QtObserverBridge(observable, "test_event")
-    slot = MagicMock()
-    bridge.connect_to(slot)
-
-    bridge.deleteLater()
-    qtbot.waitUntil(lambda: sip.isdeleted(bridge), timeout=1_000)
-    bridge._on_event("late")
-    qtbot.wait(50)
-
-    slot.assert_not_called()
+    assert observable._observers["test_event"] == []
 
 
 def test_observer_bridge_parent_destruction_unsubscribes_and_releases_bridge(

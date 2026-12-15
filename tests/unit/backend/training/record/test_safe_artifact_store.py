@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,15 +13,11 @@ import numpy as np
 import pytest
 import torch
 
-from tests.unit.backend.training.test_training_plan import (
-    dataset,  # noqa: F401
-    epochs,  # noqa: F401
-    model_holder,  # noqa: F401
-    preprocessed_data_list,  # noqa: F401
-    training_option,  # noqa: F401
-    y,  # noqa: F401
+from tests.unit.backend.training import plan_fixtures
+from XBrainLab.backend.training.option import (
+    class_map_fingerprint,
+    resolve_class_weighting,
 )
-from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecord
 from XBrainLab.backend.training.record import artifact_store as artifact_store_module
 from XBrainLab.backend.training.record.artifact_store import (
@@ -38,6 +33,19 @@ from XBrainLab.backend.utils.filesystem_identity import (
     StableDirectoryIdentity,
 )
 
+epoch_template = plan_fixtures.epoch_template
+epochs = plan_fixtures.epochs
+dataset = plan_fixtures.dataset
+model_holder = plan_fixtures.model_holder
+training_option = plan_fixtures.training_option
+
+
+MODEL_IDENTITY = {
+    "model_id": "braindecode.eegnet",
+    "provider": "braindecode",
+    "source_revision": "braindecode==1.6.1",
+}
+
 
 class _ReplacingDirectoryIdentity:
     def __init__(self) -> None:
@@ -51,39 +59,14 @@ class _ReplacingDirectoryIdentity:
             )
 
 
-def _read_manifest(path: Path) -> dict[str, object]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def test_failed_manifest_publication_preserves_previous_artifact(tmp_path, monkeypatch):
-    manifest = tmp_path / "record"
-    write_json_npz_artifact(
-        manifest,
-        artifact_type="test.record",
-        payload={"epoch": 1},
-        arrays={"loss": np.array([1.0])},
-    )
-    original_replace = StableDirectoryIdentity.replace_entry
-
-    def fail_manifest_replace(identity, source, target):
-        if Path(target) == manifest:
-            raise OSError("manifest publication failed")
-        original_replace(identity, source, target)
-
-    monkeypatch.setattr(StableDirectoryIdentity, "replace_entry", fail_manifest_replace)
-    with pytest.raises(OSError, match="manifest publication failed"):
-        write_json_npz_artifact(
-            manifest,
-            artifact_type="test.record",
-            payload={"epoch": 2},
-            arrays={"loss": np.array([1.0, 0.5])},
-        )
-
-    payload, arrays = read_json_npz_artifact(
-        manifest, expected_artifact_type="test.record"
-    )
-    assert payload == {"epoch": 1}
-    np.testing.assert_array_equal(arrays["loss"], [1.0])
+def _read_manifest(
+    path: Path, section: str
+) -> tuple[dict[str, object], dict[str, object]]:
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(manifest, dict)
+    contents = manifest[section]
+    assert isinstance(contents, dict)
+    return manifest, contents
 
 
 def _write_publication_fixture(manifest: Path, epoch: int) -> None:
@@ -95,8 +78,7 @@ def _write_publication_fixture(manifest: Path, epoch: int) -> None:
     )
 
 
-def test_first_manifest_failure_leaves_no_public_artifact(tmp_path, monkeypatch):
-    manifest = tmp_path / "record"
+def _fail_manifest_replacement(monkeypatch, manifest):
     original_replace = StableDirectoryIdentity.replace_entry
 
     def fail_manifest(identity, source, target):
@@ -106,8 +88,25 @@ def test_first_manifest_failure_leaves_no_public_artifact(tmp_path, monkeypatch)
 
     monkeypatch.setattr(StableDirectoryIdentity, "replace_entry", fail_manifest)
     with pytest.raises(OSError, match="manifest failed"):
+        _write_publication_fixture(manifest, 2)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_manifest_publication_preserves_previous_artifact(
+    tmp_path, monkeypatch, existing
+):
+    manifest = tmp_path / "record"
+    if existing:
         _write_publication_fixture(manifest, 1)
-    assert list(tmp_path.iterdir()) == []
+    previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    _fail_manifest_replacement(monkeypatch, manifest)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == previous
+    if existing:
+        payload, arrays = read_json_npz_artifact(
+            manifest, expected_artifact_type="test.record"
+        )
+        assert payload == {"epoch": 1}
+        np.testing.assert_array_equal(arrays["loss"], [0.0])
 
 
 @pytest.mark.parametrize("failure_stage", ["backup", "backup-missing", "arrays"])
@@ -297,16 +296,7 @@ def test_artifact_backup_and_restore_support_native_long_paths(tmp_path, monkeyp
     directory.mkdir()
     manifest = directory / "record"
     _write_publication_fixture(manifest, 1)
-    original_replace = StableDirectoryIdentity.replace_entry
-
-    def fail_manifest(identity, source, target):
-        if Path(target) == manifest:
-            raise OSError("manifest failed")
-        original_replace(identity, source, target)
-
-    monkeypatch.setattr(StableDirectoryIdentity, "replace_entry", fail_manifest)
-    with pytest.raises(OSError, match="manifest failed"):
-        _write_publication_fixture(manifest, 2)
+    _fail_manifest_replacement(monkeypatch, manifest)
     payload, _arrays = read_json_npz_artifact(
         manifest, expected_artifact_type="test.record"
     )
@@ -331,12 +321,12 @@ def test_checkpoint_round_trip_when_atomic_temporary_crosses_windows_max_path(
         target = target.relative_to(tmp_path)
     assert len(str(target.absolute())) < 260
     assert len(str(artifact_store_module._temporary_path(target).absolute())) > 260
-    state = {"weight": torch.tensor([1.0, 2.0])}
+    state = {"weight": torch.Tensor([1.0, 2.0])}
 
     save_model_state_dict(state, target)
     loaded = load_model_state_dict(target)
 
-    assert torch.equal(loaded["weight"], state["weight"])
+    assert loaded["weight"].equal(state["weight"])
     assert {entry.name for entry in directory.iterdir()} == {target.name}
 
     # A longer published leaf also exercises the native read path, not just
@@ -344,7 +334,7 @@ def test_checkpoint_round_trip_when_atomic_temporary_crosses_windows_max_path(
     long_target = target.with_name("model-" + "x" * 48)
     assert len(str(long_target.absolute())) > 260
     save_model_state_dict(state, long_target)
-    assert torch.equal(load_model_state_dict(long_target)["weight"], state["weight"])
+    assert load_model_state_dict(long_target)["weight"].equal(state["weight"])
 
     # Failed serialization must clean up the long private temporary and keep
     # the previously published checkpoint unchanged.
@@ -354,8 +344,8 @@ def test_checkpoint_round_trip_when_atomic_temporary_crosses_windows_max_path(
         ),
         pytest.raises(OSError, match="write failed"),
     ):
-        save_model_state_dict({"weight": torch.tensor([3.0])}, target)
-    assert torch.equal(load_model_state_dict(target)["weight"], state["weight"])
+        save_model_state_dict({"weight": torch.Tensor([3.0])}, target)
+    assert load_model_state_dict(target)["weight"].equal(state["weight"])
     assert {entry.name for entry in directory.iterdir()} == {
         target.name,
         long_target.name,
@@ -379,9 +369,35 @@ def test_artifact_write_revalidates_before_opening_replaced_directory(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_artifact_writer_rejects_numpy_allow_pickle_control_key(
-    tmp_path: Path,
+@pytest.mark.parametrize("supports_option", [True, False])
+def test_numeric_archive_contains_only_reviewed_arrays(
+    tmp_path: Path, monkeypatch, supports_option: bool
 ) -> None:
+    save = np.savez_compressed
+
+    def modern(file, *, allow_pickle, **arrays):
+        assert allow_pickle is False
+        save(file, **arrays)
+
+    def old(file, **arrays):
+        # NumPy 2.0 and 2.1 interpret every keyword as an array name.
+        assert set(arrays) == {"values"}
+        save(file, **arrays)
+
+    monkeypatch.setattr(np, "savez_compressed", modern if supports_option else old)
+    write_json_npz_artifact(
+        tmp_path / "record",
+        artifact_type="test.artifact",
+        payload={},
+        arrays={"values": np.array([2.0])},
+    )
+    with np.load(tmp_path / "record.npz", allow_pickle=False) as restored:
+        assert restored.files == ["values"]
+        np.testing.assert_array_equal(restored["values"], [2.0])
+
+
+@pytest.mark.parametrize("key", ["allow_pickle", "file"])
+def test_artifact_writer_rejects_numpy_control_key(tmp_path: Path, key: str) -> None:
     manifest = tmp_path / "record"
 
     with pytest.raises(ArtifactStoreError, match="Invalid artifact array name"):
@@ -390,7 +406,7 @@ def test_artifact_writer_rejects_numpy_allow_pickle_control_key(
             artifact_type="test.artifact",
             payload={},
             arrays={
-                "allow_pickle": np.array([1.0]),
+                key: np.array([1.0]),
                 "values": np.array([2.0]),
             },
         )
@@ -400,91 +416,37 @@ def test_artifact_writer_rejects_numpy_allow_pickle_control_key(
 
 
 @pytest.mark.platform_contract
-@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow artifact contract")
-def test_artifact_manifest_symlink_is_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize("filename", ["record", "record.npz"])
+@pytest.mark.parametrize(
+    "link_kind",
+    [
+        "hardlink",
+        pytest.param(
+            "symlink",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX no-follow artifact contract"
+            ),
+        ),
+    ],
+)
+def test_artifact_rejects_linked_manifest_or_numeric_payload(
+    tmp_path, filename, link_kind
+):
     store = tmp_path / "store"
     store.mkdir()
     manifest = store / "record"
-    write_json_npz_artifact(
-        manifest,
-        artifact_type="test.artifact",
-        payload={"value": 1},
-        arrays={"values": np.array([1.0])},
-    )
-    outside_manifest = tmp_path / "outside-manifest.json"
-    manifest.replace(outside_manifest)
-    manifest.symlink_to(outside_manifest)
-
-    with pytest.raises(FilesystemIdentityError, match="regular artifact file"):
-        read_json_npz_artifact(
-            manifest,
-            expected_artifact_type="test.artifact",
-        )
-
-
-@pytest.mark.platform_contract
-@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow artifact contract")
-def test_artifact_numeric_payload_symlink_is_rejected(tmp_path: Path) -> None:
-    store = tmp_path / "store"
-    store.mkdir()
-    manifest = store / "record"
-    arrays_path = store / "record.npz"
-    write_json_npz_artifact(
-        manifest,
-        artifact_type="test.artifact",
-        payload={"value": 1},
-        arrays={"values": np.array([1.0])},
-        arrays_filename=arrays_path.name,
-    )
-    outside_arrays = tmp_path / "outside-arrays.npz"
-    arrays_path.replace(outside_arrays)
-    arrays_path.symlink_to(outside_arrays)
-
-    with pytest.raises(FilesystemIdentityError, match="regular artifact file"):
-        read_json_npz_artifact(
-            manifest,
-            expected_artifact_type="test.artifact",
-        )
-
-
-@pytest.mark.platform_contract
-@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow artifact contract")
-def test_artifact_manifest_hardlink_is_rejected(tmp_path: Path) -> None:
-    manifest = tmp_path / "record"
-    write_json_npz_artifact(
-        manifest,
-        artifact_type="test.artifact",
-        payload={"value": 1},
-        arrays={"values": np.array([1.0])},
-    )
-    os.link(manifest, tmp_path / "manifest-alias")
-
-    with pytest.raises(FilesystemIdentityError, match="multiple hard links"):
-        read_json_npz_artifact(
-            manifest,
-            expected_artifact_type="test.artifact",
-        )
-
-
-@pytest.mark.platform_contract
-@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow artifact contract")
-def test_artifact_numeric_payload_hardlink_is_rejected(tmp_path: Path) -> None:
-    manifest = tmp_path / "record"
-    arrays_path = tmp_path / "record.npz"
-    write_json_npz_artifact(
-        manifest,
-        artifact_type="test.artifact",
-        payload={"value": 1},
-        arrays={"values": np.array([1.0])},
-        arrays_filename=arrays_path.name,
-    )
-    os.link(arrays_path, tmp_path / "arrays-alias.npz")
-
-    with pytest.raises(FilesystemIdentityError, match="multiple hard links"):
-        read_json_npz_artifact(
-            manifest,
-            expected_artifact_type="test.artifact",
-        )
+    _write_publication_fixture(manifest, 1)
+    target = store / filename
+    outside = tmp_path / "outside"
+    if link_kind == "symlink":
+        target.replace(outside)
+        target.symlink_to(outside)
+        message = "regular artifact file"
+    else:
+        os.link(target, outside)
+        message = "multiple hard links"
+    with pytest.raises(FilesystemIdentityError, match=message):
+        read_json_npz_artifact(manifest, expected_artifact_type="test.record")
 
 
 @pytest.mark.platform_contract
@@ -546,6 +508,7 @@ def test_model_checkpoint_hardlink_is_rejected(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow artifact contract")
 def test_model_checkpoint_non_regular_file_is_rejected(tmp_path: Path) -> None:
     checkpoint = tmp_path / "model"
+    assert hasattr(os, "mkfifo")
     os.mkfifo(checkpoint)
 
     with pytest.raises(FilesystemIdentityError, match="regular artifact file"):
@@ -559,11 +522,9 @@ def test_eval_record_uses_versioned_json_and_non_pickle_npz(tmp_path: Path) -> N
 
     record.export(str(tmp_path))
 
-    manifest = _read_manifest(tmp_path / "eval")
+    manifest, arrays = _read_manifest(tmp_path / "eval", "arrays")
     assert manifest["artifact_store_schema_version"] == 1
     assert manifest["artifact_type"] == "xbrainlab.evaluation_record"
-    arrays = manifest["arrays"]
-    assert isinstance(arrays, dict)
     assert arrays["file"] == "eval.npz"
     with np.load(tmp_path / "eval.npz", allow_pickle=False) as archive:
         assert set(archive.files) == {"label", "output"}
@@ -594,9 +555,7 @@ def test_eval_record_rejects_object_array_npz_without_pickle(
         label=np.array([object()], dtype=object),
         output=np.array([[1.0]], dtype=np.float32),
     )
-    manifest = _read_manifest(tmp_path / "eval")
-    arrays = manifest["arrays"]
-    assert isinstance(arrays, dict)
+    manifest, arrays = _read_manifest(tmp_path / "eval", "arrays")
     arrays["sha256"] = hashlib.sha256(arrays_path.read_bytes()).hexdigest()
     (tmp_path / "eval").write_text(
         json.dumps(manifest),
@@ -628,40 +587,39 @@ def test_legacy_eval_artifact_is_rejected_without_deserialization(
         EvalRecord.load(str(tmp_path))
 
 
+@pytest.fixture()
+def make_record(tmp_path, dataset, training_option, model_holder):
+    """Bind fresh writers and readers to the same existing artifact directory."""
+
+    def create(seed=0, *, directory=tmp_path, **kwargs):
+        with patch.object(TrainRecord, "init_dir"):
+            record = TrainRecord(
+                0, dataset, model_holder.get_model({}), training_option, seed, **kwargs
+            )
+        record.target_path = record._artifact_io_path = str(directory)
+        return record
+
+    return create
+
+
 def test_training_record_round_trip_uses_safe_store_and_state_dicts(
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    make_record,
 ) -> None:
     seed = set_seed(42)
-    model = model_holder.get_model({})
-    model_identity = {
-        "model_id": "braindecode.eegnet",
-        "provider": "braindecode",
-        "source_revision": "braindecode==1.6.1",
-    }
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model,
-            training_option,
-            seed,
-            model_identity=model_identity,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
+    model_identity = dict(MODEL_IDENTITY)
+    record = make_record(seed=seed, model_identity=model_identity)
     record.update_train({RecordKey.LOSS: 0.5, RecordKey.ACC: 75.0})
     record.update_validation({RecordKey.LOSS: 0.6, RecordKey.ACC: 70.0})
+    record._legacy_test_history[RecordKey.ACC] = [None, 55.0]
     record.step()
 
     record.export_checkpoint()
 
-    manifest = _read_manifest(tmp_path / "record")
+    manifest, payload = _read_manifest(tmp_path / "record", "payload")
     assert manifest["artifact_store_schema_version"] == 1
     assert manifest["artifact_type"] == "xbrainlab.training_record"
-    assert manifest["payload"]["model_identity"] == model_identity
+    assert payload["model_identity"] == model_identity
     with np.load(tmp_path / "record.npz", allow_pickle=False) as archive:
         assert archive.files
         assert all(not archive[name].dtype.hasobject for name in archive.files)
@@ -675,95 +633,59 @@ def test_training_record_round_trip_uses_safe_store_and_state_dicts(
         assert state
         assert all(isinstance(value, torch.Tensor) for value in state.values())
 
-    with patch.object(TrainRecord, "init_dir"):
-        loaded = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-            model_identity=model_identity,
-        )
-    loaded.target_path = str(tmp_path)
-    loaded._artifact_io_path = str(tmp_path)
+    loaded = make_record(model_identity=model_identity)
     loaded.load()
     assert loaded.seed == 42
     assert loaded.epoch == 1
     assert loaded.train[RecordKey.LOSS] == [0.5]
     assert loaded.val[RecordKey.ACC] == [70.0]
     assert loaded.model_identity == model_identity
+    assert loaded._legacy_test_history[RecordKey.ACC] == [None, 55.0]
+    assert loaded.get_saved_evaluation_record("test") is None
 
 
-def _class_weighting_payload(
-    epoch_dataset,
-    *,
-    mode: str,
-) -> tuple[dict[str, object], dict[str, object]]:
+def _export_weighted_record(make_record, epoch_dataset, mode):
+    """Persist a real fold-local resolution with deliberately unequal class counts."""
     class_map = epoch_dataset.get_epoch_data().get_label_map()
-    class_order = sorted(class_map)
-    class_names = [class_map[index] for index in class_order]
-    counts = [5] * len(class_order)
+    labels = np.repeat(sorted(class_map), np.arange(1, len(class_map) + 1))
+    custom = (
+        {name: index + 1.0 for index, name in enumerate(class_map.values())}
+        if mode == "custom"
+        else {}
+    )
     fingerprint = class_map_fingerprint(class_map)
-    if mode == "off":
-        requested = {
-            "mode": "off",
-            "custom_class_weights": {},
-            "class_map_fingerprint": fingerprint,
-        }
-        weights = [1.0] * len(class_order)
-    elif mode == "balanced":
-        requested = {
-            "mode": "balanced",
-            "custom_class_weights": {},
-            "class_map_fingerprint": fingerprint,
-        }
-        weights = [1.0] * len(class_order)
-    else:
-        custom = {name: index + 1.0 for index, name in enumerate(class_names)}
-        requested = {
-            "mode": "custom",
-            "custom_class_weights": custom,
-            "class_map_fingerprint": fingerprint,
-        }
-        weights = [custom[name] for name in class_names]
-    return requested, {
-        "class_names": class_names,
-        "class_order": class_order,
-        "class_counts": counts,
-        "weights": weights,
+    requested = {
+        "mode": mode,
+        "custom_class_weights": custom,
+        "class_map_fingerprint": fingerprint,
     }
+    resolved = resolve_class_weighting(
+        mode=mode,
+        custom_class_weights=custom,
+        class_map_fingerprint_value=fingerprint,
+        class_map=class_map,
+        labels=labels,
+        train_mask=np.ones(labels.size, dtype=bool),
+    )
+    record = make_record(
+        seed=1, class_weighting_requested=requested, class_weighting_resolution=resolved
+    )
+    record.export_checkpoint()
+    return {"requested": requested, "resolved": resolved}
 
 
 @pytest.mark.parametrize("mode", ["off", "balanced", "custom"])
 def test_training_record_v3_weighting_round_trip_is_lossless(
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    make_record,
     mode: str,
 ) -> None:
-    requested, resolved = _class_weighting_payload(dataset, mode=mode)
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            1,
-            class_weighting_requested=requested,
-            class_weighting_resolution=resolved,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
-    record.export_checkpoint()
+    weighting = _export_weighted_record(make_record, dataset, mode)
 
-    manifest = _read_manifest(tmp_path / "record")
-    payload = manifest["payload"]
+    _manifest, payload = _read_manifest(tmp_path / "record", "payload")
     assert payload["record_schema_version"] == 3
-    assert payload["class_weighting"] == {
-        "requested": requested,
-        "resolved": resolved,
-    }
+    assert payload["class_weighting"] == weighting
     assert payload["early_stopping"] == {
         "enabled": False,
         "patience": 3,
@@ -775,33 +697,25 @@ def test_training_record_v3_weighting_round_trip_is_lossless(
         "stop_epoch": None,
     }
 
-    with patch.object(TrainRecord, "init_dir"):
-        loaded = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-        )
-    loaded.target_path = str(tmp_path)
-    loaded._artifact_io_path = str(tmp_path)
+    loaded = make_record()
     loaded.load()
 
-    assert loaded.class_weighting == {
-        "requested": requested,
-        "resolved": resolved,
-    }
+    assert loaded.class_weighting == weighting
     if mode == "off":
         assert loaded.criterion.weight is None
     else:
-        assert loaded.criterion.weight.tolist() == pytest.approx(resolved["weights"])
+        assert loaded.criterion.weight is not None
+        assert loaded.criterion.weight.tolist() == pytest.approx(
+            weighting["resolved"]["weights"]
+        )
 
 
 @pytest.mark.parametrize("patience,min_delta", [(7, 0.25), (1, 0.0)])
 def test_disabled_early_stopping_retains_custom_settings_through_artifact_reload(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    make_record,
+    dataset,
+    training_option,
+    model_holder,
     patience,
     min_delta,
 ):
@@ -813,12 +727,7 @@ def test_disabled_early_stopping_retains_custom_settings_through_artifact_reload
     record.step()
     record.export_checkpoint()
 
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0, dataset, model_holder.get_model({}), training_option, 0
-        )
-    restored.target_path = record.target_path
-    restored._artifact_io_path = record._artifact_io_path
+    restored = make_record(directory=record._artifact_io_path)
     restored.load()
 
     assert restored.epoch == 1
@@ -844,9 +753,10 @@ def test_disabled_early_stopping_retains_custom_settings_through_artifact_reload
     ],
 )
 def test_disabled_early_stopping_rejects_invalid_settings_and_active_state(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    make_record,
+    dataset,
+    training_option,
+    model_holder,
     field,
     value,
 ):
@@ -854,17 +764,15 @@ def test_disabled_early_stopping_rejects_invalid_settings_and_active_state(
     record.update_train({RecordKey.LOSS: 0.75})
     record.step()
     record.export_checkpoint()
+    assert record.target_path is not None
     manifest_path = Path(record.target_path) / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["early_stopping"][field] = value
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    early_stopping = payload["early_stopping"]
+    assert isinstance(early_stopping, dict)
+    early_stopping[field] = value
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0, dataset, model_holder.get_model({}), training_option, 0
-        )
-    restored.target_path = record.target_path
-    restored._artifact_io_path = record._artifact_io_path
+    restored = make_record(directory=record._artifact_io_path)
     restored.load()
 
     assert restored.epoch == 0
@@ -876,33 +784,22 @@ def test_disabled_early_stopping_rejects_invalid_settings_and_active_state(
 
 def test_training_record_v2_migrates_early_stopping_to_disabled(
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    make_record,
 ) -> None:
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(0, dataset, model_holder.get_model({}), training_option, 1)
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
+    record = make_record(seed=1)
     record.export_checkpoint()
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["record_schema_version"] = 2
-    del manifest["payload"]["early_stopping"]
-    manifest_path.write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0, dataset, model_holder.get_model({}), training_option, 1
-        )
-    restored.target_path = str(tmp_path)
-    restored._artifact_io_path = str(tmp_path)
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["record_schema_version"] = 2
+    del payload["early_stopping"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    restored = make_record()
+    restored.early_stopping["enabled"] = True
     restored.load()
 
     assert restored.early_stopping["enabled"] is False
     assert restored.early_stopping["stopped_early"] is False
+    assert restored.seed == 1
 
 
 @pytest.mark.parametrize(
@@ -923,95 +820,67 @@ def test_training_record_v2_migrates_early_stopping_to_disabled(
         ),
     ],
 )
-def test_training_record_v2_rejects_weighting_mutations_without_partial_load(
+@pytest.mark.parametrize("version", [2, 3])
+def test_training_record_rejects_weighting_mutations_without_partial_load(
+    version,
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    make_record,
     mutate,
 ) -> None:
-    requested, resolved = _class_weighting_payload(dataset, mode="custom")
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            1,
-            class_weighting_requested=requested,
-            class_weighting_resolution=resolved,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
-    record.export_checkpoint()
+    _export_weighted_record(make_record, dataset, "custom")
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    mutate(manifest["payload"]["class_weighting"])
-    manifest_path.write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    if version == 2:
+        payload["record_schema_version"] = 2
+        del payload["early_stopping"]
+    class_weighting = payload["class_weighting"]
+    assert isinstance(class_weighting, dict)
+    mutate(class_weighting)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-        )
-    restored.target_path = str(tmp_path)
-    restored._artifact_io_path = str(tmp_path)
+    restored = make_record()
     before = copy.deepcopy(restored.class_weighting)
     # Non-standard JSON NaN is rejected by the safe store before the v2 schema
     # parser; all other mutations reach its fail-closed validator.
-    with suppress(RuntimeError):
+    if any(
+        isinstance(value, float) and np.isnan(value)
+        for value in class_weighting["resolved"].get("weights", [])
+    ):
+        with pytest.raises(artifact_store_module.UnsupportedArtifactError):
+            restored.load()
+    else:
         restored.load()
+    assert restored.seed == 0
 
     assert restored.class_weighting == before
 
 
-def test_training_record_v1_migrates_to_explicit_off_weighting(
+@pytest.mark.parametrize("downgrade", [True, False])
+def test_training_record_v1_requires_absent_class_weighting(
+    downgrade,
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    make_record,
 ) -> None:
-    requested, resolved = _class_weighting_payload(dataset, mode="custom")
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            1,
-            class_weighting_requested=requested,
-            class_weighting_resolution=resolved,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
-    record.export_checkpoint()
+    _export_weighted_record(make_record, dataset, "custom")
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["record_schema_version"] = 1
-    del manifest["payload"]["class_weighting"]
-    manifest_path.write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["record_schema_version"] = 1
+    if not downgrade:
+        del payload["class_weighting"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-        )
-    restored.target_path = str(tmp_path)
-    restored._artifact_io_path = str(tmp_path)
+    restored = make_record()
+    if downgrade:
+        before = copy.deepcopy(restored.class_weighting)
+        with pytest.raises(ArtifactStoreError, match=r"v1.*class-weighting"):
+            restored.load()
+        assert restored.class_weighting == before
+        assert restored.seed == 0
+        return
     restored.load()
-
+    assert restored.seed == 1
     assert restored.class_weighting == {
         "requested": {
             "mode": "off",
@@ -1027,177 +896,41 @@ def test_training_record_v1_migrates_to_explicit_off_weighting(
     }
 
 
-def test_training_record_rejects_v2_weighting_downgraded_only_by_schema_number(
-    tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
-) -> None:
-    requested, resolved = _class_weighting_payload(dataset, mode="custom")
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            1,
-            class_weighting_requested=requested,
-            class_weighting_resolution=resolved,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
+@pytest.mark.parametrize(
+    ("saved", "message"),
+    [
+        (MODEL_IDENTITY, "model identity does not match"),
+        (None, "no model provider identity"),
+    ],
+)
+def test_training_record_requires_matching_provider(make_record, saved, message):
+    record = make_record(seed=11, model_identity=saved)
     record.export_checkpoint()
-
-    manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["record_schema_version"] = 1
-    manifest_path.write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
+    recovery = make_record(
+        model_identity={
+            "model_id": "legacy.braindecode.eegnet",
+            "provider": "legacy-braindecode",
+            "source_revision": "braindecode==1.6.1+xbrainlab-reviewed",
+        }
     )
-
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-        )
-    restored.target_path = str(tmp_path)
-    restored._artifact_io_path = str(tmp_path)
-    before = copy.deepcopy(restored.class_weighting)
-
-    with pytest.raises(ArtifactStoreError, match=r"v1.*class-weighting"):
-        restored.load()
-
-    assert restored.class_weighting == before
-
-
-def test_training_record_rejects_different_provider_identity(
-    tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
-) -> None:
-    upstream_identity = {
-        "model_id": "braindecode.eegnet",
-        "provider": "braindecode",
-        "source_revision": "braindecode==1.6.1",
-    }
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-            model_identity=upstream_identity,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
-    record.export_checkpoint()
-
-    with patch.object(TrainRecord, "init_dir"):
-        recovery = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-            model_identity={
-                "model_id": "legacy.braindecode.eegnet",
-                "provider": "legacy-braindecode",
-                "source_revision": "braindecode==1.6.1+xbrainlab-reviewed",
-            },
-        )
-    recovery.target_path = str(tmp_path)
-    recovery._artifact_io_path = str(tmp_path)
-
-    with pytest.raises(RuntimeError, match="model identity does not match"):
+    with pytest.raises(artifact_store_module.UnsupportedArtifactError, match=message):
         recovery.load()
-
-
-def test_training_record_does_not_assign_provider_to_identityless_artifact(
-    tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
-) -> None:
-    with patch.object(TrainRecord, "init_dir"):
-        unknown = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-        )
-    unknown.target_path = str(tmp_path)
-    unknown._artifact_io_path = str(tmp_path)
-    unknown.export_checkpoint()
-
-    with patch.object(TrainRecord, "init_dir"):
-        recovery = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-            model_identity={
-                "model_id": "legacy.braindecode.eegnet",
-                "provider": "legacy-braindecode",
-                "source_revision": "braindecode==1.6.1+xbrainlab-reviewed",
-            },
-        )
-    recovery.target_path = str(tmp_path)
-    recovery._artifact_io_path = str(tmp_path)
-
-    with pytest.raises(RuntimeError, match="no model provider identity"):
-        recovery.load()
+    assert recovery.seed == 0
 
 
 def test_training_record_rejects_malformed_provider_identity(
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    make_record,
 ) -> None:
-    model_identity = {
-        "model_id": "braindecode.eegnet",
-        "provider": "braindecode",
-        "source_revision": "braindecode==1.6.1",
-    }
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-            model_identity=model_identity,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
+    model_identity = dict(MODEL_IDENTITY)
+    record = make_record(model_identity=model_identity)
     record.export_checkpoint()
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["model_identity"] = {"provider": "braindecode"}
-    manifest_path.write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["model_identity"] = {"provider": "braindecode"}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    with patch.object(TrainRecord, "init_dir"):
-        restored = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-            model_identity=model_identity,
-        )
-    restored.target_path = str(tmp_path)
-    restored._artifact_io_path = str(tmp_path)
+    restored = make_record(model_identity=model_identity)
 
     with pytest.raises(RuntimeError, match="model identity is malformed"):
         restored.load()
@@ -1205,9 +938,7 @@ def test_training_record_rejects_malformed_provider_identity(
 
 def test_legacy_training_record_is_rejected_without_deserialization(
     tmp_path: Path,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    make_record,
 ) -> None:
     torch.save(
         {
@@ -1218,16 +949,7 @@ def test_legacy_training_record_is_rejected_without_deserialization(
         },
         tmp_path / "record",
     )
-    with patch.object(TrainRecord, "init_dir"):
-        record = TrainRecord(
-            0,
-            dataset,
-            model_holder.get_model({}),
-            training_option,
-            0,
-        )
-    record.target_path = str(tmp_path)
-    record._artifact_io_path = str(tmp_path)
+    record = make_record()
 
     with (
         patch("torch.load", side_effect=AssertionError("must not deserialize")),

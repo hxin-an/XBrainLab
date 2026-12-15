@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -18,16 +18,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.integration.agent.runtime_workflow_support import OfflineWorker
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
-from tests.qt_lifecycle import close_controller_and_wait
+from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     get_application_service,
 )
-from XBrainLab.backend.controller.chat_controller import ChatController
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import PromptToolPublication
 from XBrainLab.llm.agent.controller import LLMController
@@ -36,107 +36,13 @@ from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelTarget,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
     AssistantGenerationDispatchPhase,
     AssistantGenerationEvent,
     AssistantGenerationEventPhase,
-    AssistantGenerationRequest,
-    AssistantGenerationStopAcknowledgement,
-    AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
     AssistantTurnRequest,
 )
-from XBrainLab.llm.agent.worker import AgentWorker
-
-
-class _NoopWorker(AgentWorker):
-    """Real worker contract with inference suppressed for product-language tests."""
-
-    def initialize_agent(self) -> None:
-        return None
-
-    def generate_from_messages(self, _request: AssistantGenerationRequest) -> None:
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=_request.generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=_request.generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
-
-    def reinitialize_agent(self, _mode: str) -> None:
-        return None
-
-    def cancel_generation(self, request: AssistantGenerationStopRequest) -> None:
-        self.generation_stop_finished.emit(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=request.generation_id,
-                stopped=True,
-            )
-        )
-
-    def shutdown(self, wait_ms: int = 0) -> bool:
-        del wait_ms
-        self.shutdown_finished.emit(True)
-        return True
-
-
-class _NoopRag:
-    def initialize(self) -> None:
-        return None
-
-    def get_similar_examples(
-        self,
-        _text: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        del allowed_tool_names
-        return ""
-
-    def close(self) -> None:
-        return None
-
-
-class _ImmediateRagLifecycle:
-    """Deterministic lifecycle seam without bypassing controller RAG behavior."""
-
-    def __init__(self, retriever: _NoopRag | None = None) -> None:
-        self.retriever = retriever or _NoopRag()
-        self.retrieve_calls: list[tuple[int, str]] = []
-
-    def start(self) -> bool:
-        self.retriever.initialize()
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        self.retrieve_calls.append((turn_id, query))
-        callback(
-            turn_id,
-            query,
-            self.retriever.get_similar_examples(
-                query,
-                allowed_tool_names=allowed_tool_names,
-            ),
-            "",
-        )
-        return True
-
-    def close(self) -> bool:
-        self.retriever.close()
-        return True
+from XBrainLab.ui.chat.controller import ChatController
 
 
 @dataclass
@@ -145,7 +51,6 @@ class ProductHarness:
     chat: ChatController
     statuses: list[str]
     generation_events: list[AssistantGenerationEvent]
-    rag_lifecycle: _ImmediateRagLifecycle
     wait_for_generation_start: Callable[[], None]
     turn_sequence: int = 0
 
@@ -184,43 +89,41 @@ class ProductHarness:
 
 
 @pytest.fixture
-def product_harness(qtbot) -> Iterator[ProductHarness]:
+def product_harness(request, qtbot) -> ProductHarness:
     statuses: list[str] = []
     generation_events: list[AssistantGenerationEvent] = []
-    with patch("XBrainLab.llm.agent.controller.AgentWorker", _NoopWorker):
-        rag_lifecycle = _ImmediateRagLifecycle()
-        controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)
-        chat = ChatController()
+    controller = LLMController(
+        Study(), worker_factory=OfflineWorker, rag_lifecycle=EmptyRagLifecycle()
+    )
+    request.addfinalizer(lambda: close_controller_and_wait(controller, qtbot))
+    chat = ChatController()
 
-        controller.response_presentation_ready.connect(
-            lambda presentation: chat.add_agent_message(presentation.text)
-        )
-        controller.generation_event.connect(generation_events.append)
-        controller.generation_event.connect(
-            lambda event: chat.set_processing(True)
-            if isinstance(event, AssistantGenerationEvent)
-            and event.phase is AssistantGenerationEventPhase.STARTED
-            else None
-        )
-        controller.processing_finished.connect(lambda: chat.set_processing(False))
-        controller.status_update.connect(statuses.append)
+    controller.response_presentation_ready.connect(
+        lambda presentation: chat.add_agent_message(presentation.text)
+    )
+    controller.generation_event.connect(generation_events.append)
+    controller.generation_event.connect(
+        lambda event: chat.set_processing(True)
+        if isinstance(event, AssistantGenerationEvent)
+        and event.phase is AssistantGenerationEventPhase.STARTED
+        else None
+    )
+    controller.processing_finished.connect(lambda: chat.set_processing(False))
+    controller.status_update.connect(statuses.append)
 
-        yield ProductHarness(
-            controller=controller,
-            chat=chat,
-            statuses=statuses,
-            generation_events=generation_events,
-            rag_lifecycle=rag_lifecycle,
-            wait_for_generation_start=lambda: qtbot.waitUntil(
-                lambda: (
-                    controller._turn_orchestrator.dispatch_phase
-                    is AssistantGenerationDispatchPhase.STARTED
-                ),
-                timeout=2_000,
+    return ProductHarness(
+        controller=controller,
+        chat=chat,
+        statuses=statuses,
+        generation_events=generation_events,
+        wait_for_generation_start=lambda: qtbot.waitUntil(
+            lambda: (
+                controller._turn_orchestrator.dispatch_phase
+                is AssistantGenerationDispatchPhase.STARTED
             ),
-        )
-
-        close_controller_and_wait(controller, qtbot)
+            timeout=2_000,
+        ),
+    )
 
 
 def _tool_json(name: str, parameters: dict) -> str:
@@ -357,6 +260,7 @@ def test_two_field_action_cannot_execute_after_same_stage_publication_changes(
     starts = []
     controller.application_command_started.connect(lambda: starts.append(True))
 
+    prior = service.get_view_publication()
     product_harness.send("Resample to 64 Hz.")
     product_harness.wait_for_generation_start()
     publication = controller._turn_orchestrator.active_publication
@@ -367,7 +271,7 @@ def test_two_field_action_cannot_execute_after_same_stage_publication_changes(
         PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=96)
     ).success
     changed = service.get_view_publication()
-    assert changed.state.pipeline_stage == publication.workflow_stage
+    assert changed.state.pipeline_stage == prior.state.pipeline_stage
     assert changed.generation != publication.backend_generation
 
     controller.current_response = _tool_json("resample_data", {"rate": 64})
@@ -447,7 +351,6 @@ def test_training_wizard_schema_boundary_has_no_backend_side_effect(
     controller._turn_orchestrator.set_active_publication(
         PromptToolPublication(
             tool_names=frozenset({"configure_training"}),
-            workflow_stage="empty",
             backend_generation=context.generation,
         )
     )
@@ -498,115 +401,91 @@ def test_product_controller_cancel_then_close_publishes_one_terminal(
 
 
 def test_qt_chat_wiring_rejects_prose_prefixed_target_action_without_execution(
-    qtbot,
-    tmp_path: Path,
+    qtbot, product_harness
 ):
     from XBrainLab.ui.chat.message_bubble import MessageBubble
     from XBrainLab.ui.chat.panel import ChatPanel
 
-    with (
-        patch("XBrainLab.llm.agent.controller.AgentWorker", _NoopWorker),
-        patch(
-            "XBrainLab.llm.agent.controller.ProcessRAGRetrieverLifecycle",
-            _ImmediateRagLifecycle,
+    controller = product_harness.controller
+    generation_events = product_harness.generation_events
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.connect_controller(product_harness.chat)
+    product_harness.send("Import EEG data.")
+    product_harness.wait_for_generation_start()
+    controller._generate_response = MagicMock()
+    controller._process_tool_call = MagicMock()
+    generation_id = controller._turn_orchestrator.active_generation_id
+    assert isinstance(generation_id, int)
+    assert not isinstance(generation_id, bool)
+    assert generation_id > 0
+    controller._on_chunk_received(generation_id, "Sure, I will check.\n")
+    controller._on_chunk_received(
+        generation_id,
+        '{"tool_name":"import_',
+    )
+    controller._on_chunk_received(
+        generation_id,
+        'eeg_data","parameters":{}}',
+    )
+
+    assert [
+        (bubble.is_user, bubble.get_text())
+        for bubble in panel.findChildren(MessageBubble)
+        if not bubble.isHidden()
+    ] == [(True, "Import EEG data.")]
+
+    controller._on_generation_finished(generation_id, [])
+    assert generation_events == [
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.STARTED,
         ),
-    ):
-        controller = LLMController(Study())
-        panel = ChatPanel()
-        qtbot.addWidget(panel)
-        history = ChatController()
-        panel.connect_controller(history)
-        controller.response_presentation_ready.connect(
-            lambda presentation: history.add_agent_message(presentation.text)
-        )
-        generation_events: list[AssistantGenerationEvent] = []
-        controller.generation_event.connect(generation_events.append)
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.CHUNK,
+            text="Sure, I will check.\n",
+        ),
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.CHUNK,
+            text='{"tool_name":"import_',
+        ),
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.CHUNK,
+            text='eeg_data","parameters":{}}',
+        ),
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.FINISHED,
+        ),
+    ]
+    response_after_finish = controller.current_response
+    controller._on_chunk_received(generation_id, "stale chunk")
+    controller._on_generation_finished(generation_id, [])
+    controller._on_generation_error(generation_id, "stale error")
+    assert controller.current_response == response_after_finish
+    assert len(generation_events) == 5
+    bubbles = panel.findChildren(MessageBubble)
+    visible_text = "\n".join(
+        bubble.get_text() for bubble in bubbles if not bubble.isHidden()
+    )
 
-        controller.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-                text="Import EEG data.",
-            )
-        )
-        qtbot.waitUntil(
-            lambda: (
-                controller._turn_orchestrator.dispatch_phase
-                is AssistantGenerationDispatchPhase.STARTED
-            ),
-            timeout=2_000,
-        )
-        controller._generate_response = MagicMock()
-        controller._process_tool_call = MagicMock()
-        generation_id = controller._turn_orchestrator.active_generation_id
-        assert isinstance(generation_id, int)
-        assert not isinstance(generation_id, bool)
-        assert generation_id > 0
-        controller._on_chunk_received(generation_id, "Sure, I will check.\n")
-        controller._on_chunk_received(
-            generation_id,
-            '{"tool_name":"import_',
-        )
-        controller._on_chunk_received(
-            generation_id,
-            'eeg_data","parameters":{}}',
-        )
-
-        assert not any(
-            bubble.isVisible() for bubble in panel.findChildren(MessageBubble)
-        )
-
-        controller._on_generation_finished(generation_id, [])
-        assert generation_events == [
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.STARTED,
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text="Sure, I will check.\n",
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text='{"tool_name":"import_',
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text='eeg_data","parameters":{}}',
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.FINISHED,
-            ),
-        ]
-        response_after_finish = controller.current_response
-        controller._on_chunk_received(generation_id, "stale chunk")
-        controller._on_generation_finished(generation_id, [])
-        controller._on_generation_error(generation_id, "stale error")
-        assert controller.current_response == response_after_finish
-        assert len(generation_events) == 5
-        bubbles = panel.findChildren(MessageBubble)
-        visible_text = "\n".join(
-            bubble.get_text() for bubble in bubbles if not bubble.isHidden()
-        )
-
-        controller._process_tool_call.assert_not_called()
-        controller._generate_response.assert_called_once_with()
-        assert "Sure, I will check" not in visible_text
-        _assert_no_raw_tool_language(visible_text)
-        close_controller_and_wait(controller, qtbot)
+    controller._process_tool_call.assert_not_called()
+    controller._generate_response.assert_called_once_with()
+    assert "Sure, I will check" not in visible_text
+    _assert_no_raw_tool_language(visible_text)
 
 
 def test_local_runtime_disabled_flow_is_user_visible(qtbot):
-    from PyQt6.QtWidgets import QMainWindow
+    from PyQt6.QtWidgets import QMainWindow, QPushButton
 
     from XBrainLab.llm.core.config import LLMConfig
     from XBrainLab.ui.components.agent_manager import AgentManager
 
     main_window = QMainWindow()
-    cast(Any, main_window).ai_btn = MagicMock()
+    cast(Any, main_window).ai_btn = QPushButton(main_window)
     qtbot.addWidget(main_window)
 
     manager = AgentManager(main_window, Study())

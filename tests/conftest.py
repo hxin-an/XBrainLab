@@ -14,6 +14,7 @@ from scripts.dev.test_runtime_paths import (
     configure_test_temp_root,
     matplotlib_cache_root,
 )
+from scripts.validation.capture_config import configure_offscreen_fonts
 
 # --- PYTEST COLLECTION FIX ---
 # Prevent pytest from scanning XBrainLab source directory as tests
@@ -31,13 +32,7 @@ repo_root = Path(__file__).resolve().parents[1]
 test_temp_root = configure_test_temp_root(repo_root)
 matplotlib_cache_dir = matplotlib_cache_root(test_temp_root)
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-if (
-    sys.platform == "win32"
-    and os.environ["QT_QPA_PLATFORM"].strip().lower() == "offscreen"
-):
-    windows_fonts = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "Fonts"
-    if windows_fonts.is_dir():
-        os.environ.setdefault("QT_QPA_FONTDIR", str(windows_fonts))
+configure_offscreen_fonts()
 os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ["MPLCONFIGDIR"] = str(matplotlib_cache_dir)
 os.makedirs(matplotlib_cache_dir, exist_ok=True)
@@ -54,7 +49,18 @@ import pytest
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
-from XBrainLab.platform_paths import user_config_dir
+from XBrainLab.platform_paths import UserPaths
+
+
+@pytest.fixture(scope="session")
+def qapp_cls():
+    """Use the same Qt file dialogs as the standalone desktop in pytest-qt."""
+    from PyQt6.QtWidgets import QApplication
+
+    from XBrainLab.ui.session_window import configure_qt_application_attributes
+
+    configure_qt_application_attributes()
+    return QApplication
 
 
 @pytest.fixture(autouse=True)
@@ -79,7 +85,7 @@ def isolate_product_qt_settings(request, monkeypatch):
         ):
             candidate = Path(args[0])
             if (
-                candidate.parent == user_config_dir() / "qt-settings"
+                candidate.parent == UserPaths().config / "qt-settings"
                 and candidate.name
                 in {"XBrainLab.ini", "MontagePicker.ini", "SmartParser.ini"}
                 and not candidate.is_relative_to(request.getfixturevalue("tmp_path"))
@@ -103,8 +109,8 @@ def isolate_product_qt_settings(request, monkeypatch):
 
 def _unexpected_modal(*_args: Any, **_kwargs: Any) -> NoReturn:
     raise AssertionError(
-        "Unexpected blocking Qt modal. Request auto_accept_modals for a bounded "
-        "component test or allow_real_modals for a qtbot-driven modal test."
+        "Unexpected blocking Qt modal. Request allow_real_modals for a "
+        "qtbot-driven modal test."
     )
 
 
@@ -119,45 +125,6 @@ def guard_unexpected_modal_interactions(
     for method_name in ("information", "warning", "critical", "question", "exec"):
         monkeypatch.setattr(QMessageBox, method_name, _unexpected_modal)
     monkeypatch.setattr(QDialog, "exec", _unexpected_modal)
-
-
-@pytest.fixture
-def auto_accept_modals(
-    guard_unexpected_modal_interactions: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Opt into the former non-blocking accepted result for component tests."""
-    del guard_unexpected_modal_interactions
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "warning",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "critical",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "exec",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QDialog,
-        "exec",
-        lambda *_args, **_kwargs: QDialog.DialogCode.Accepted,
-    )
 
 
 @pytest.fixture
@@ -191,26 +158,14 @@ def test_app(qtbot):
         MainWindow: The fully initialised and visible main window
         instance.  The window is automatically closed during teardown.
     """
-    # Import locally to avoid circular imports or early init issues
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.main_window import MainWindow
 
-    # 1. Create Study (Backend)
-    study = Study()
-
-    # 2. Create Window (UI)
-    window = MainWindow(study)
-
-    # 3. Register widget with qtbot
+    window = MainWindow(Study())
     qtbot.addWidget(window)
-
-    # 4. Wait for exposure
-    window.show()
-    qtbot.waitExposed(window)
-
+    with qtbot.waitExposed(window):
+        window.show()
     yield window
-
-    # 5. Cleanup
     window.close()
 
 

@@ -67,10 +67,6 @@ class AssistantSegmentedControl(QWidget):
             self._group.addButton(button)
             layout.addWidget(button, 1)
 
-    def button(self, key: str) -> QPushButton:
-        """Return one segment button by stable key."""
-        return self._buttons[key]
-
     def selected_key(self) -> str | None:
         """Return the selected stable key, if any."""
         for key, button in self._buttons.items():

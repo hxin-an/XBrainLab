@@ -7,13 +7,14 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.analysis_data import render_publication
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublisher,
     PreprocessRenderRequest,
     PreprocessSignalState,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 
 class _Signal:
@@ -87,10 +88,6 @@ class _Dataset:
         return list(self.original)
 
 
-def _publication(generation: int = 3, *, usable: bool = True) -> Any:
-    return SimpleNamespace(generation=generation, usable=usable)
-
-
 def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
     current_values = np.arange(2000, dtype=np.float64).reshape(2, 1000)
     original_values = np.arange(1000, dtype=np.float64).reshape(2, 500)
@@ -110,7 +107,7 @@ def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
     )
     publisher = PreprocessRenderPublisher(
         dataset=dataset,
-        get_publication=lambda: _publication(),
+        get_publication=render_publication,
     )
     request = PreprocessRenderRequest(
         publication_generation=3,
@@ -162,7 +159,7 @@ def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
 def test_no_data_publication_has_no_signal_payload() -> None:
     publisher = PreprocessRenderPublisher(
         dataset=_Dataset(),
-        get_publication=lambda: _publication(),
+        get_publication=render_publication,
     )
 
     publication = publisher.publish(PreprocessRenderRequest(publication_generation=3))
@@ -189,7 +186,7 @@ def test_real_recording_event_markers_share_signal_relative_timeline(first_samp)
             get_preprocessed_data_list=lambda: [wrapped],
             get_loaded_data_list=list,
         ),
-        get_publication=lambda: _publication(),
+        get_publication=render_publication,
     )
     data = publisher.publish(
         PreprocessRenderRequest(
@@ -210,7 +207,7 @@ def test_epoched_data_publishes_locked_state_without_reading_samples() -> None:
     data = _Data(signal, raw=False, history=("Epoching",))
     publisher = PreprocessRenderPublisher(
         dataset=_Dataset(current=[data], original=[data]),
-        get_publication=lambda: _publication(),
+        get_publication=render_publication,
     )
 
     publication = publisher.publish(PreprocessRenderRequest(publication_generation=3))
@@ -226,7 +223,7 @@ def test_outdated_channel_index_falls_back_to_first_channel() -> None:
     signal = _Signal(np.ones((2, 100)), sfreq=100.0)
     publisher = PreprocessRenderPublisher(
         dataset=_Dataset(current=[_Data(signal)]),
-        get_publication=lambda: _publication(),
+        get_publication=render_publication,
     )
 
     publication = publisher.publish(
@@ -245,7 +242,7 @@ def test_stale_generation_fails_before_reading_domain_data() -> None:
     dataset = _Dataset(current=[_Data(_Signal(np.ones((1, 10)), sfreq=10.0))])
     publisher = PreprocessRenderPublisher(
         dataset=dataset,
-        get_publication=lambda: _publication(generation=4),
+        get_publication=lambda: render_publication(4),
     )
 
     with pytest.raises(PreconditionError) as exc_info:
@@ -258,7 +255,7 @@ def test_stale_generation_fails_before_reading_domain_data() -> None:
 
 def test_publication_change_discards_copied_signal() -> None:
     signal = _Signal(np.ones((1, 10)), sfreq=10.0)
-    publications = iter((_publication(3), _publication(4)))
+    publications = iter((render_publication(3), render_publication(4)))
     publisher = PreprocessRenderPublisher(
         dataset=_Dataset(current=[_Data(signal)]),
         get_publication=lambda: next(publications),
@@ -271,6 +268,15 @@ def test_publication_change_discards_copied_signal() -> None:
     assert exc_info.value.diagnostics["preprocess_render_stale"] is True
     assert exc_info.value.diagnostics["publication_generation_before"] == 3
     assert exc_info.value.diagnostics["publication_generation_after"] == 4
+
+
+def _raw_publisher(wrapped: Raw) -> PreprocessRenderPublisher:
+    return PreprocessRenderPublisher(
+        dataset=SimpleNamespace(
+            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
+        ),
+        get_publication=render_publication,
+    )
 
 
 @pytest.mark.parametrize(
@@ -289,12 +295,7 @@ def test_real_preview_window_clips_to_recording_without_padding(
     wrapped = Raw(
         "bounds.fif", mne.io.RawArray(values, mne.create_info(["Cz"], 100, "eeg"))
     )
-    publisher = PreprocessRenderPublisher(
-        dataset=SimpleNamespace(
-            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
-        ),
-        get_publication=lambda: _publication(),
-    )
+    publisher = _raw_publisher(wrapped)
     data = publisher.publish(
         PreprocessRenderRequest(
             publication_generation=3, start_seconds=start, duration_seconds=duration
@@ -340,12 +341,7 @@ def test_preview_final_cursor_uses_final_sample_despite_float_roundoff(rate, n_t
         "final-sample.fif",
         mne.io.RawArray(values, mne.create_info(["Cz"], rate, "eeg")),
     )
-    publisher = PreprocessRenderPublisher(
-        dataset=SimpleNamespace(
-            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
-        ),
-        get_publication=lambda: _publication(),
-    )
+    publisher = _raw_publisher(wrapped)
     data = publisher.publish(
         PreprocessRenderRequest(publication_generation=3, start_seconds=100.0)
     ).data

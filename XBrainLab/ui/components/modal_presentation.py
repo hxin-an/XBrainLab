@@ -183,6 +183,7 @@ class ModalAlertDialog(BaseDialog):
             if confirm_button is None:
                 raise RuntimeError("Confirmation button could not be created")
             self.confirm_button = confirm_button
+            self.acknowledge_button = confirm_button
             confirm_button.setObjectName(
                 "ModalDestructiveConfirmButton"
                 if self._destructive
@@ -211,10 +212,6 @@ class ModalAlertDialog(BaseDialog):
             self.acknowledge_button = acknowledge_button
             acknowledge_button.setObjectName("PrimaryConfirmButton")
             button_box.accepted.connect(self.accept)
-        if self.is_confirmation:
-            if self.confirm_button is None:
-                raise RuntimeError("Confirmation button was not created")
-            self.acknowledge_button = self.confirm_button
         if self._opt_out_text is not None:
             layout.addSpacing(8)
             footer = QHBoxLayout()

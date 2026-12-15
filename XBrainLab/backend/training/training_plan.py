@@ -7,7 +7,6 @@ import os
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -22,176 +21,42 @@ from XBrainLab.backend.utils.cuda_errors import (
 )
 from XBrainLab.backend.utils.logger import logger
 
-# ... (Previous imports remain, but remove captum/sklearn if unused locally)
-# Actually, maintain clean imports:
-from ..dataset import Dataset
+from ..dataset.dataset import Dataset
 from ..exceptions import StaleSaliencyUpdateError
-from ..utils import set_seed, validate_type
-from .evaluator import Evaluator
-from .model_holder import ModelHolder
-from .option import (
-    TrainingEvaluation,
-    TrainingOption,
-    class_weighting_request,
-    resolve_class_weighting,
-)
-from .record import EvalRecord, RecordKey, TrainRecord
-from .saliency_provenance import (
+from ..saliency.provenance import (
     SaliencyContextError,
     SaliencyProducerIdentity,
     fingerprint_saliency_epoch_data,
     fingerprint_saliency_model_state,
     fingerprint_saliency_split_mask,
 )
+from ..utils import set_seed, validate_type
+from .evaluator import Evaluator
+from .model_holder import ModelHolder
+from .option import (
+    TrainingOption,
+    class_weighting_request,
+    resolve_class_weighting,
+)
+from .record import EvalRecord, TrainRecord
+from .saliency_update import PreparedSaliencyUpdate, SaliencySource, SaliencyUpdatePlan
 
 if TYPE_CHECKING:
     from .state_tracker import TrainingStateTracker
 
 
-@dataclass(frozen=True, slots=True)
-class SaliencyUpdatePlan:
-    """Stable record selection captured before expensive saliency computation."""
-
-    holder: TrainingPlanHolder
-    saliency_params: dict
-    tracker_generation: int | None
-    records: tuple[tuple[TrainRecord, EvalRecord], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedSaliencyUpdate:
-    """Fully computed saliency state that is ready for atomic publication."""
-
-    plan: SaliencyUpdatePlan
-    eval_records: tuple[tuple[TrainRecord, EvalRecord, EvalRecord], ...]
-
-    @property
-    def holder(self) -> TrainingPlanHolder:
-        """Return the holder captured by the immutable computation plan."""
-        return self.plan.holder
-
-    @property
-    def saliency_params(self) -> dict:
-        """Return the parameters captured by the immutable computation plan."""
-        return self.plan.saliency_params
-
-    @property
-    def tracker_generation(self) -> int | None:
-        """Return the stable generation captured before computation."""
-        return self.plan.tracker_generation
-
-
-def _raise_if_prepared_saliency_records_stale(
-    updates: list[PreparedSaliencyUpdate],
-) -> None:
-    """Verify every record captured by each plan still has the same identity."""
-    for update in updates:
-        holder_records = update.holder.train_record_list
-        if any(
-            not any(record is candidate for candidate in holder_records)
-            or record.eval_record is not previous_eval_record
-            for record, previous_eval_record in update.plan.records
-        ):
-            raise StaleSaliencyUpdateError
-
-
-def publish_prepared_saliency_updates(
-    updates: list[PreparedSaliencyUpdate],
-    *,
-    manager_params: dict | None = None,
-    publish_manager_params: Callable[[dict], None] | None = None,
-) -> None:
-    """Publish prepared holder and manager state in one tracked mutation."""
-    manager_params_copy = dict(manager_params or {})
-    if not updates:
-        if publish_manager_params is not None:
-            publish_manager_params(manager_params_copy)
-        return
-
-    tracker = updates[0].holder._state_tracker
-    if any(update.holder._state_tracker is not tracker for update in updates[1:]):
-        raise RuntimeError("Saliency updates do not share one state tracker")
-
-    holder_params = [dict(update.saliency_params) for update in updates]
-    _raise_if_prepared_saliency_records_stale(updates)
-
-    if tracker is not None:
-        token = tracker.token()
-        if not token.stable or any(
-            update.tracker_generation != token.generation for update in updates
-        ):
-            raise StaleSaliencyUpdateError
-        mutation = tracker.mutation_if_current(token.generation)
-    else:
-        mutation = updates[0].holder._state_mutation()
-
-    with mutation as current:
-        if current is False:
-            raise StaleSaliencyUpdateError
-        _raise_if_prepared_saliency_records_stale(updates)
-        if publish_manager_params is not None:
-            publish_manager_params(manager_params_copy)
-        for update, params in zip(updates, holder_params, strict=True):
-            update.holder.saliency_params = params
-            for record, _previous_eval_record, eval_record in update.eval_records:
-                record._replace_saliency_evaluation_record(eval_record)
-
-
 class SharedMemoryDataset(torch_data.Dataset):
-    """A PyTorch Dataset that references shared numpy arrays to save RAM/VRAM.
+    """Index shared CPU arrays. Only the runner transfers full batches to GPU."""
 
-    Data is transferred to the target device only when accessed via
-    ``__getitem__``, avoiding upfront copies of the full dataset.
-
-    Attributes:
-        data: Full data array shared across all splits.
-        labels: Full label array shared across all splits.
-        indices: Array of indices into ``data`` and ``labels`` for this split.
-        device: Preferred training device string. Samples stay on CPU here;
-            full batches are moved by the trainer to avoid many tiny GPU copies.
-
-    """
-
-    def __init__(
-        self,
-        data: np.ndarray,
-        labels: np.ndarray,
-        indices: np.ndarray,
-        device: str,
-    ):
-        """Initialize the shared memory dataset.
-
-        Args:
-            data: Full data array of shape ``(N, ...)``, shared across splits.
-            labels: Full label array of shape ``(N,)``.
-            indices: Integer array of sample indices for this split.
-            device: Target PyTorch device string.
-
-        """
+    def __init__(self, data: np.ndarray, labels: np.ndarray, indices: np.ndarray):
         self.data = data
         self.labels = labels
         self.indices = indices
-        self.device = device
 
     def __len__(self):
-        """Return the number of samples in this split.
-
-        Returns:
-            The number of indices in this dataset split.
-
-        """
         return len(self.indices)
 
     def __getitem__(self, idx):
-        """Retrieve a single sample and transfer it to the target device.
-
-        Args:
-            idx: Index into :attr:`indices`.
-
-        Returns:
-            A tuple of ``(input_tensor, label_tensor)`` on the target device.
-
-        """
         real_idx = self.indices[idx]
         x = torch.from_numpy(self.data[real_idx]).float()  # pyright: ignore[reportPrivateImportUsage]
         y = torch.tensor(self.labels[real_idx]).long()  # pyright: ignore[reportPrivateImportUsage]
@@ -231,16 +96,15 @@ def to_holder(
 
     # Use SharedMemoryDataset to avoid copying numpy arrays (saves RAM)
     # and to load to GPU on-the-fly (saves VRAM).
-    dataset = SharedMemoryDataset(data, labels, indices, dev)
+    dataset = SharedMemoryDataset(data, labels, indices)
 
-    dataloader = torch_data.DataLoader(
+    return torch_data.DataLoader(
         dataset,
         batch_size=bs,
         shuffle=shuffle,
         pin_memory=dev.startswith("cuda"),
         generator=torch.Generator().manual_seed(seed),  # pyright: ignore[reportPrivateImportUsage]
     )
-    return dataloader
 
 
 def _read_model_args_for_identity(
@@ -353,7 +217,17 @@ class TrainingPlanHolder:
             self.dataset.val_mask
         ):
             raise ValueError("Early stopping requires a validation split")
-        self._weighting_resolution = self._resolve_class_weighting()
+        epochs = self.dataset.get_epoch_data()
+        class_map = dict(epochs.get_label_map())
+        weighting = resolve_class_weighting(
+            mode=self.option.class_weight_mode,
+            custom_class_weights=self.option.custom_class_weights,
+            class_map_fingerprint_value=self.option.class_map_fingerprint,
+            class_map=class_map,
+            labels=epochs.get_label_list(),
+            train_mask=self.dataset.train_mask,
+        )
+        requested = class_weighting_request(self.option, class_map=class_map)
 
         # Human-readable time plus random identity prevents concurrent collisions.
         timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -365,11 +239,10 @@ class TrainingPlanHolder:
         self.error: str | None = None
         self.status = Status.PENDING.value
         for i in range(self.option.repeat_num):
-            seed = self._resolve_and_apply_repeat_seed(i)
+            seed = self.option.get_seed_for_repeat(i)
+            self._apply_repeat_seed(seed)
             try:
-                model = self.model_holder.get_model(
-                    self.dataset.get_epoch_data().get_model_args(),
-                )
+                model = self.model_holder.get_model(epochs.get_model_args())
             except (RuntimeError, ValueError) as e:
                 # Catch both RuntimeError (from PyTorch) and ValueError (from our
                 # validation)
@@ -390,80 +263,37 @@ class TrainingPlanHolder:
                     seed=seed,
                     plan_id=self.plan_id,
                     model_identity=self.model_holder.catalog_identity,
-                    class_weighting_resolution=self._weighting_resolution,
-                    class_weighting_requested=class_weighting_request(
-                        self.option,
-                        class_map=dict(self.dataset.get_epoch_data().get_label_map()),
-                    ),
+                    class_weighting_resolution=weighting,
+                    class_weighting_requested=requested,
                 ),
             )
 
-    def _resolve_class_weighting(self) -> dict[str, object]:
-        """Resolve one fold-local loss policy before records or trainer mutate."""
-        epoch_data = self.dataset.get_epoch_data()
-        return resolve_class_weighting(
-            mode=self.option.class_weight_mode,
-            custom_class_weights=self.option.custom_class_weights,
-            class_map_fingerprint_value=self.option.class_map_fingerprint,
-            class_map=dict(epoch_data.get_label_map()),
-            labels=epoch_data.get_label_list(),
-            train_mask=self.dataset.train_mask,
-        )
-
-    def _verified_repeat_seed(
-        self,
-        repeat_index: int,
-        *,
-        train_record: TrainRecord | None = None,
-    ) -> int:
-        """Return the configured repeat seed after validating persisted truth."""
-        configured_seed = self.option.get_seed_for_repeat(repeat_index)
-        if type(configured_seed) is not int or not 0 <= configured_seed <= 0xFFFF_FFFF:
+    @staticmethod
+    def _apply_repeat_seed(seed: int) -> None:
+        if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
             raise RuntimeError("Configured repeat seed is not a valid 32-bit integer")
-        if train_record is not None:
-            recorded_seed = train_record.seed
-            if (
-                train_record.repeat != repeat_index
-                or type(recorded_seed) is not int
-                or not 0 <= recorded_seed <= 0xFFFF_FFFF
-                or recorded_seed != configured_seed
-            ):
-                raise RuntimeError(
-                    "Training record seed does not match the configured repeat seed"
-                )
-        return configured_seed
-
-    def _resolve_and_apply_repeat_seed(
-        self,
-        repeat_index: int,
-        *,
-        train_record: TrainRecord | None = None,
-    ) -> int:
-        """Apply and return the one effective seed owned by this repeat."""
-        configured_seed = self._verified_repeat_seed(
-            repeat_index,
-            train_record=train_record,
-        )
-        effective_seed = set_seed(seed=configured_seed)
-        if (
-            type(effective_seed) is not int
-            or not 0 <= effective_seed <= 0xFFFF_FFFF
-            or effective_seed != configured_seed
-        ):
+        applied = set_seed(seed=seed)
+        if type(applied) is not int or applied != seed:
             raise RuntimeError(
                 "Training seed application did not return the configured repeat seed"
             )
-        return effective_seed
+
+    def _record_seed(self, record: TrainRecord) -> int:
+        """Both direct loader access and training require a verified repeat."""
+        if not any(record is item for item in self.train_record_list):
+            raise ValueError("Training record belongs to another training plan")
+        seed = self.option.get_seed_for_repeat(record.repeat)
+        if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
+            raise RuntimeError("Configured repeat seed is not a valid 32-bit integer")
+        if type(record.seed) is not int or record.seed != seed:
+            raise RuntimeError(
+                "Training record seed does not match the configured repeat seed"
+            )
+        return seed
 
     def _prepare_repeat_for_training(self, train_record: TrainRecord) -> None:
         """Establish the only supported RNG state at a repeat training boundary."""
-        if not any(train_record is record for record in self.train_record_list):
-            raise ValueError("Training record belongs to another training plan")
-        self._verified_repeat_seed(
-            train_record.repeat,
-            train_record=train_record,
-        )
-
+        seed = self._record_seed(train_record)
         fresh_repeat = (
             train_record.epoch == 0
             and train_record.start_timestamp is None
@@ -484,10 +314,7 @@ class TrainingPlanHolder:
 
         train_record.resume()
         if fresh_repeat:
-            self._resolve_and_apply_repeat_seed(
-                train_record.repeat,
-                train_record=train_record,
-            )
+            self._apply_repeat_seed(seed)
 
     def bind_state_tracker(self, tracker: TrainingStateTracker) -> None:
         """Bind this holder and all records to one trainer mutation token."""
@@ -645,50 +472,27 @@ class TrainingPlanHolder:
             may be ``None`` if the corresponding split has no samples.
 
         """
-        if not any(train_record is record for record in self.train_record_list):
-            raise ValueError("Training record belongs to another training plan")
-        effective_seed = self._verified_repeat_seed(
-            train_record.repeat,
-            train_record=train_record,
-        )
-        bs = self.option.bs
-        dev = self.option.get_device()
+        effective_seed = self._record_seed(train_record)
+        epochs = self.dataset.get_epoch_data()
+        data, labels = epochs.get_data(), epochs.get_label_list()
+        device = self.option.get_device()
 
-        # Access full data once (Reference)
-        full_data = self.dataset.get_epoch_data().get_data()
-        full_labels = self.dataset.get_epoch_data().get_label_list()
+        def loader(mask: np.ndarray, *, shuffle: bool = False):
+            return to_holder(
+                data,
+                labels,
+                np.flatnonzero(mask),
+                device,
+                self.option.bs,
+                shuffle=shuffle,
+                seed=effective_seed,
+            )
 
-        # Get indices from masks
-        train_idx = np.where(self.dataset.train_mask)[0]
-        val_idx = np.where(self.dataset.val_mask)[0]
-        test_idx = np.where(self.dataset.test_mask)[0]
-
-        train_holder: torch_data.DataLoader | None = to_holder(
-            full_data,
-            full_labels,
-            train_idx,
-            dev,
-            bs,
-            True,
-            seed=effective_seed,
+        return (
+            loader(self.dataset.train_mask, shuffle=True),
+            loader(self.dataset.val_mask),
+            loader(self.dataset.test_mask),
         )
-        val_holder: torch_data.DataLoader | None = to_holder(
-            full_data,
-            full_labels,
-            val_idx,
-            dev,
-            bs,
-            seed=effective_seed,
-        )
-        test_holder: torch_data.DataLoader | None = to_holder(
-            full_data,
-            full_labels,
-            test_idx,
-            dev,
-            bs,
-            seed=effective_seed,
-        )
-        return train_holder, val_holder, test_holder
 
     def get_eval_pair(
         self,
@@ -696,28 +500,10 @@ class TrainingPlanHolder:
         val_loader: torch_data.DataLoader | None,
         test_loader: torch_data.DataLoader | None,
     ) -> tuple[torch.nn.Module, torch_data.DataLoader]:
-        """Select the best model and data loader for final evaluation.
-
-        The model selection depends on the configured
-        :attr:`option.evaluation_option` strategy.
-
-        Args:
-            train_record: The training record containing best model state dicts.
-            val_loader: Validation data loader, or ``None``.
-            test_loader: Test data loader, or ``None``.
-
-        Returns:
-            A tuple of ``(model, data_loader)`` for held-out evaluation.
-
-        Raises:
-            FinalEvaluationUnavailableError: If the selected checkpoint or a
-                validation/test loader is unavailable.
-            NotImplementedError: If the evaluation option is not recognized.
-
-        """
+        """Load the selected weights into a separate held-out evaluation model."""
         target_loader = test_loader if test_loader is not None else val_loader
 
-        state = self._selected_evaluation_state(train_record)
+        state = train_record.selected_evaluation_state()
         if state is None:
             raise FinalEvaluationUnavailableError(
                 "Final evaluation unavailable: the selected validation "
@@ -737,32 +523,11 @@ class TrainingPlanHolder:
         target_model = target_model.eval()
         return target_model, target_loader
 
-    def _selected_evaluation_state(self, train_record: TrainRecord) -> dict | None:
-        """Return the configured model state without substituting another epoch."""
-        if self.option.evaluation_option == TrainingEvaluation.VAL_LOSS:
-            state = getattr(train_record, f"best_val_{RecordKey.LOSS}_model")
-        elif self.option.evaluation_option == TrainingEvaluation.VAL_ACC:
-            state = getattr(train_record, f"best_val_{RecordKey.ACC}_model")
-        elif self.option.evaluation_option == TrainingEvaluation.VAL_AUC:
-            state = getattr(train_record, f"best_val_{RecordKey.AUC}_model")
-        elif self.option.evaluation_option == TrainingEvaluation.LAST_EPOCH:
-            state = train_record.model.state_dict()
-        else:
-            raise NotImplementedError
-
-        return state
-
     def train_one_repeat(self, train_record: TrainRecord) -> None:
-        """Train one repetition of the training plan
-
-        Args:
-            train_record: Training record for storing training result
-
-        """
+        """Train one repeat and evaluate all splits only after checkpoint selection."""
         if train_record.is_finished():
             return
         self._prepare_repeat_for_training(train_record)
-        # init
         model = train_record.get_training_model(device=self.option.get_device())
         train_loader, val_loader, test_loader = self.get_loader(train_record)
         if self.option.epoch > 0 and not train_loader:
@@ -774,7 +539,6 @@ class TrainingPlanHolder:
         criterion = train_record.criterion
         with self._state_mutation():
             self.status = Status.TRAIN.value.format(train_record.get_name())
-        # train one epoch
         while train_record.epoch < self.option.epoch:
             if self._interrupt.is_set():
                 break
@@ -794,53 +558,41 @@ class TrainingPlanHolder:
                 break
 
         if (
-            train_record.epoch == self.option.epoch
-            or train_record.early_stopping["stopped_early"]
+            train_record.epoch != self.option.epoch
+            and not train_record.early_stopping["stopped_early"]
         ):
-            with self._state_mutation():
-                self.status = Status.EVAL.value.format(train_record.get_name())
-            try:
-                target, target_loader = self.get_eval_pair(
-                    train_record,
-                    val_loader,
-                    test_loader,
-                )
-            except FinalEvaluationUnavailableError:
-                train_record.export_checkpoint()
-                raise
-
-            evaluation_split = self._evaluation_split_name(
-                target_loader,
-                train_loader=train_loader,
-                val_loader=val_loader,
-                test_loader=test_loader,
-            )
-            if evaluation_split not in {"test", "validation"}:
-                train_record.export_checkpoint()
-                raise FinalEvaluationUnavailableError(
-                    "Final evaluation unavailable: the evaluation loader is not "
-                    "a validation or test split."
-                )
-            evaluation_records = {}
-            for split, loader in (
-                ("training", train_loader),
-                ("validation", val_loader),
-                ("test", test_loader),
-            ):
-                if loader is None or len(loader) == 0:
-                    continue
-                evaluation_records[split] = Evaluator.evaluate(
-                    target,
-                    loader,
-                    evaluation_split=split,
-                )
-            train_record.complete_evaluation(
-                evaluation_records,
-                primary_split=evaluation_split,
-            )
+            train_record.export_checkpoint()
             return
 
-        train_record.export_checkpoint()
+        with self._state_mutation():
+            self.status = Status.EVAL.value.format(train_record.get_name())
+        try:
+            target, held_out = self.get_eval_pair(train_record, val_loader, test_loader)
+        except FinalEvaluationUnavailableError:
+            train_record.export_checkpoint()
+            raise
+        if held_out is test_loader and test_loader is not None:
+            primary = "test"
+        elif held_out is val_loader and val_loader is not None:
+            primary = "validation"
+        else:
+            train_record.export_checkpoint()
+            raise FinalEvaluationUnavailableError(
+                "Final evaluation unavailable: the evaluation loader is not "
+                "a validation or test split."
+            )
+
+        loaders = {
+            "training": train_loader,
+            "validation": val_loader,
+            "test": test_loader,
+        }
+        predictions = {
+            split: Evaluator.evaluate(target, loader, evaluation_split=split)
+            for split, loader in loaders.items()
+            if loader is not None and len(loader)
+        }
+        train_record.complete_evaluation(predictions, primary_split=primary)
 
     def train_one_epoch(
         self,
@@ -851,21 +603,7 @@ class TrainingPlanHolder:
         criterion: torch.nn.Module,
         train_record: TrainRecord,
     ) -> None:
-        """Train one epoch of the training plan.
-
-        Delegates to :class:`~.epoch_runner.EpochRunner` which
-        encapsulates the batch-loop → metrics → eval → checkpoint
-        sequence.
-
-        Args:
-            model (torch.nn.Module): The model to train.
-            train_loader (torch_data.DataLoader): Data loader for training set.
-            val_loader (torch_data.DataLoader | None): Data loader for validation set.
-            optimizer (torch.optim.Optimizer): Optimizer for backpropagation.
-            criterion (torch.nn.Module): Loss function.
-            train_record (TrainRecord): Record to store training statistics.
-
-        """
+        """Use an independent unweighted criterion for validation."""
         from .epoch_runner import EpochRunner
 
         runner = EpochRunner(
@@ -929,7 +667,7 @@ class TrainingPlanHolder:
             List of :class:`TrainRecord` instances.
 
         """
-        return self.train_record_list
+        return list(self.train_record_list)
 
     @staticmethod
     def _qualified_type_name(value: object) -> str:
@@ -1015,7 +753,7 @@ class TrainingPlanHolder:
                 self.model_holder,
             ),
             "selected_state_fingerprint": fingerprint_saliency_model_state(
-                self._selected_evaluation_state(train_record)
+                train_record.selected_evaluation_state()
             ),
             "pretrained_weight_path": (
                 os.path.normcase(os.path.normpath(os.fspath(pretrained_path)))
@@ -1046,29 +784,28 @@ class TrainingPlanHolder:
                 raise StaleSaliencyUpdateError
             tracker_generation = token.generation
 
-        selected_records = (
-            tuple(records)
-            if records is not None
-            else tuple(
-                record for record in self.train_record_list if record.is_finished()
-            )
-        )
-        if any(
-            not any(record is candidate for candidate in self.train_record_list)
-            or not record.is_finished()
-            or record.eval_record is None
-            for record in selected_records
-        ):
-            raise StaleSaliencyUpdateError
+        captured = []
+        owned = {id(record) for record in self.train_record_list}
+        candidates = self.train_record_list if records is None else records
+        for record in candidates:
+            if id(record) not in owned:
+                raise StaleSaliencyUpdateError
+            if not record.is_finished():
+                if records is None:
+                    continue
+                raise StaleSaliencyUpdateError
+            previous = record.eval_record
+            if previous is None:
+                raise StaleSaliencyUpdateError
+            split = self.get_saliency_evaluation_split(record)
+            sidecar = record.get_evaluation_record_for_split(split) if split else None
+            captured.append(SaliencySource(record, previous, split, sidecar))
         return SaliencyUpdatePlan(
             holder=self,
             saliency_params=prepared_params,
+            tracker=tracker,
             tracker_generation=tracker_generation,
-            records=tuple(
-                (record, record.eval_record)
-                for record in selected_records
-                if record.eval_record is not None
-            ),
+            records=tuple(captured),
         )
 
     def compute_saliency_update(
@@ -1081,8 +818,8 @@ class TrainingPlanHolder:
         """Compute replacement records without mutating shared training state."""
         if plan.holder is not self:
             raise ValueError("Saliency update plan belongs to another holder")
-        self._raise_if_saliency_plan_stale(plan, should_cancel=should_cancel)
-        if not plan.records:
+        plan.require_current(should_cancel)
+        if not plan.records or any(source.split is None for source in plan.records):
             return PreparedSaliencyUpdate(plan=plan, eval_records=())
 
         epoch_data = self.dataset.get_epoch_data()
@@ -1096,92 +833,13 @@ class TrainingPlanHolder:
                 fingerprints[epoch_key] = fingerprint_saliency_epoch_data(epoch_data)
             epoch_fingerprint = fingerprints[epoch_key]
         prepared_eval_records: list[tuple[TrainRecord, EvalRecord, EvalRecord]] = []
-        for train_record, previous_eval_record in plan.records:
-            self._raise_if_saliency_plan_stale(plan, should_cancel=should_cancel)
-            train_loader, val_loader, test_loader = self.get_loader(train_record)
-            saliency_split = self.get_saliency_evaluation_split(train_record)
-            if saliency_split is None:
-                continue
-            if saliency_split == "validation":
-                target, target_loader = self.get_eval_pair(
-                    train_record,
-                    val_loader,
-                    None,
-                )
-            else:
-                target, target_loader = self.get_eval_pair(
-                    train_record,
-                    val_loader,
-                    test_loader,
-                )
-            try:
-                # Target selection may call backend code that observes mutable
-                # training records. Revalidate the captured identity before
-                # interpreting or using the returned target.
-                self._raise_if_saliency_plan_stale(
-                    plan,
-                    should_cancel=should_cancel,
-                )
-                evaluation_split = self._evaluation_split_name(
-                    target_loader,
-                    train_loader=train_loader,
-                    val_loader=val_loader,
-                    test_loader=test_loader,
-                )
-                if evaluation_split not in {"test", "validation"}:
-                    raise FinalEvaluationUnavailableError(
-                        "Evaluation recomputation unavailable: the evaluation "
-                        "loader is not a validation or test split."
-                    )
-                self._raise_if_saliency_plan_stale(
-                    plan,
-                    should_cancel=should_cancel,
-                )
-                if plan.saliency_params:
-                    producer_identity = self.build_saliency_producer_identity(
-                        train_record,
-                        evaluation_split=evaluation_split,
-                        sealed_epoch_data_fingerprint=epoch_fingerprint,
-                    )
-                    eval_record = Evaluator.evaluate_with_saliency(
-                        target,
-                        target_loader,
-                        plan.saliency_params,
-                        evaluation_split=evaluation_split,
-                        should_cancel=should_cancel,
-                    )
-                    self._raise_if_saliency_plan_stale(
-                        plan,
-                        should_cancel=should_cancel,
-                    )
-                    eval_record.bind_saliency_context(
-                        epoch_data,
-                        producer_identity=producer_identity,
-                        _sealed_epoch_data_fingerprint=epoch_fingerprint,
-                    )
-                    recomputed_methods = Evaluator._selected_saliency_methods(
-                        plan.saliency_params
-                    )
-                    eval_record.retain_compatible_saliency_methods(
-                        previous_eval_record,
-                        recomputed_methods=recomputed_methods,
-                    )
-                else:
-                    eval_record = Evaluator.evaluate(
-                        target,
-                        target_loader,
-                        evaluation_split=evaluation_split,
-                    )
-                self._raise_if_saliency_plan_stale(
-                    plan,
-                    should_cancel=should_cancel,
-                )
-                prepared_eval_records.append(
-                    (train_record, previous_eval_record, eval_record)
-                )
-            finally:
-                self._release_evaluation_model(target, train_record)
-        self._raise_if_saliency_plan_stale(plan, should_cancel=should_cancel)
+        for source in plan.records:
+            plan.require_current(should_cancel)
+            evaluation = plan.evaluate_record(
+                source, epoch_data, epoch_fingerprint, should_cancel
+            )
+            prepared_eval_records.append((source.record, source.primary, evaluation))
+        plan.require_current(should_cancel)
         return PreparedSaliencyUpdate(
             plan=plan,
             eval_records=tuple(prepared_eval_records),
@@ -1265,59 +923,6 @@ class TrainingPlanHolder:
         )
         return self.compute_saliency_update(plan, should_cancel=should_cancel)
 
-    def _raise_if_saliency_plan_stale(
-        self,
-        plan: SaliencyUpdatePlan,
-        *,
-        should_cancel: Callable[[], bool] | None,
-    ) -> None:
-        """Reject computed results once their captured training state is obsolete."""
-        if should_cancel is not None and should_cancel():
-            raise StaleSaliencyUpdateError
-
-        tracker = self._state_tracker
-        if tracker is not None:
-            token = tracker.token()
-            if not token.stable or plan.tracker_generation != token.generation:
-                raise StaleSaliencyUpdateError
-
-        holder_records = self.train_record_list
-        if any(
-            not any(record is candidate for candidate in holder_records)
-            or record.eval_record is not previous_eval_record
-            for record, previous_eval_record in plan.records
-        ):
-            raise StaleSaliencyUpdateError
-
-    @staticmethod
-    def _release_evaluation_model(target, train_record: TrainRecord) -> None:
-        """Return temporary evaluation models to CPU after saliency computation."""
-        if target is None or target is getattr(train_record, "model", None):
-            return
-        move_to_cpu = getattr(target, "cpu", None)
-        if callable(move_to_cpu):
-            try:
-                move_to_cpu()
-            except RuntimeError:
-                logger.debug("Failed to move saliency model to CPU", exc_info=True)
-
-    @staticmethod
-    def _evaluation_split_name(
-        target_loader: torch_data.DataLoader | None,
-        *,
-        train_loader: torch_data.DataLoader | None,
-        val_loader: torch_data.DataLoader | None,
-        test_loader: torch_data.DataLoader | None,
-    ) -> str:
-        if target_loader is test_loader and test_loader is not None:
-            return "test"
-        if target_loader is val_loader and val_loader is not None:
-            return "validation"
-        if target_loader is train_loader and train_loader is not None:
-            return "training"
-        return "unknown"
-
-    # status
     def get_training_status(self) -> str:
         """Return the current training status or error message.
 
@@ -1341,15 +946,6 @@ class TrainingPlanHolder:
                 return i
         return max(self.option.repeat_num - 1, 0)
 
-    def get_training_epoch(self) -> int:
-        """Return the current epoch of the active training repetition.
-
-        Returns:
-            The epoch count for the current repetition.
-
-        """
-        return self.train_record_list[self.get_training_repeat()].get_epoch()
-
     def is_finished(self) -> bool:
         """Check whether all training repetitions have completed.
 
@@ -1358,15 +954,3 @@ class TrainingPlanHolder:
 
         """
         return self.train_record_list[-1].is_finished()
-
-    def get_epoch_progress_text(self) -> str:
-        """Return a progress string showing completed vs. total epochs.
-
-        Returns:
-            A string formatted as ``'completed / total'``.
-
-        """
-        total = 0
-        for train_record in self.train_record_list:
-            total += train_record.get_epoch()
-        return f"{total} / {self.option.epoch * self.option.repeat_num}"

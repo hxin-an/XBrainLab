@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import math
 
+import pytest
+
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.llm.agent.tool_feedback import (
     compact_state_summary,
+    execution_feedback,
     format_tool_output,
     summarize_tool_result,
 )
@@ -152,12 +155,13 @@ def test_live_feedback_projects_hostile_cyclic_and_nonfinite_values() -> None:
     assert "raw_result" not in payload
 
 
-def test_live_feedback_retains_bounded_multibyte_result_fields() -> None:
+@pytest.mark.parametrize("invalid_marker", [1, "true"])
+def test_live_feedback_retains_bounded_multibyte_result_fields(invalid_marker) -> None:
     result = ToolCommandResult(
         ok=True,
         tool_name="界" * 2_000,
         message="界" * 30_000,
-        changed_state={"preprocessed_changed": True, "invalid": 1},
+        changed_state={"preprocessed_changed": True, "invalid": invalid_marker},
     )
 
     payload = json.loads(format_tool_output("resample_data", True, result))
@@ -231,8 +235,9 @@ def test_success_summary_keeps_public_message_with_large_untrusted_payload() -> 
         },
     )
 
-    summary = summarize_tool_result("resample_data", True, result)
-    trace = format_tool_output("resample_data", True, result)
+    summary, trace = execution_feedback("resample_data", True, result)
+    assert summary == summarize_tool_result("resample_data", True, result)
+    assert trace == format_tool_output("resample_data", True, result)
 
     assert summary.startswith("Resampled to 128 Hz:")
     assert "[REDACTED_PATH]" in summary
@@ -243,54 +248,57 @@ def test_success_summary_keeps_public_message_with_large_untrusted_payload() -> 
     assert json.loads(trace)["state_summary"] == {"preprocessed": {"count": 1}}
 
 
-def test_training_precondition_shows_more_setup_and_the_first_requirement() -> None:
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (
+            "Load raw data before training.",
+            "Save a valid data splitting specification before training.",
+            "Import EEG data.",
+        ),
+        (
+            "Select a model before training.",
+            "Configure training options before training.",
+            "Select a model.",
+        ),
+    ],
+)
+def test_training_precondition_shows_only_the_first_requirement(
+    first, second, expected
+):
     result = ToolCommandResult.failure(
         "start_training",
-        (
-            "Load raw data before training.; Save a valid data splitting "
-            "specification before training."
-        ),
+        f"{first}; {second}",
         command_name="train",
-        capability={
-            "reasons": [
-                "Load raw data before training.",
-                "Save a valid data splitting specification before training.",
-            ]
-        },
+        capability={"reasons": [first, second]},
         error_type="precondition",
     )
-
     summary = summarize_tool_result("start_training", False, result)
-
-    assert summary == (
-        "Training can't start yet.\n\n**Required first:** Import EEG data."
-    )
-    assert "data splitting specification" not in summary
+    assert summary == f"Training can't start yet.\n\n**Required first:** {expected}"
 
 
-def test_training_precondition_keeps_only_the_next_backend_requirement() -> None:
-    result = ToolCommandResult.failure(
+def test_public_feedback_honors_shared_budget_even_for_omitted_raw_data():
+    result = ToolCommandResult(
+        False,
         "start_training",
-        (
-            "Select a model before training.; Configure training options before "
-            "training."
-        ),
-        command_name="train",
-        capability={
-            "reasons": [
-                "Select a model before training.",
-                "Configure training options before training.",
-            ]
-        },
+        "Start training cannot run",
         error_type="precondition",
+        raw_result=[[str(i)] * 256 for i in range(12)],
+        capability={"enabled": False, "reasons": ["Headset disconnected."]},
+        state={"raw": {"count": 17}},
+        diagnostics={"view_verified": True},
     )
-
-    summary = summarize_tool_result("start_training", False, result)
-
-    assert summary == (
-        "Training can't start yet.\n\n**Required first:** Select a model."
+    summary, trace = execution_feedback("start_training", False, result)
+    assert (
+        summary
+        == "Training can't start yet.\n\n**Required first:** Start training cannot run"
     )
-    assert "Configure training options" not in summary
+    assert not {
+        "raw_result",
+        "capability",
+        "state_summary",
+        "diagnostics",
+    }.intersection(json.loads(trace))
 
 
 def test_direct_preprocess_precondition_uses_a_two_part_product_message() -> None:
@@ -307,61 +315,54 @@ def test_direct_preprocess_precondition_uses_a_two_part_product_message() -> Non
     )
 
 
-def test_notch_nyquist_precondition_preserves_actionable_backend_values() -> None:
-    result = ToolCommandResult.failure(
-        "apply_notch_filter",
+@pytest.mark.parametrize(
+    "tool, message, code, frequency, sample_rate, limit",
+    [
         (
+            "apply_notch_filter",
             "Notch filtering at 60 Hz cannot run because the lowest sampling rate "
             "is 100 Hz (Nyquist limit 50 Hz). Use a notch frequency below 50 Hz. "
             "If this data was resampled, reset preprocessing, apply notch filtering "
-            "before resampling, then resample again."
+            "before resampling, then resample again.",
+            "notch_frequency_at_or_above_nyquist",
+            60,
+            100,
+            50,
         ),
-        command_name="preprocess",
-        error_type="precondition",
-        diagnostics={
-            "code": "notch_frequency_at_or_above_nyquist",
-            "requested_frequency": 60.0,
-            "sampling_rate": 100.0,
-            "nyquist": 50.0,
-            "state_preserved": True,
-        },
-    )
-
-    summary = summarize_tool_result("apply_notch_filter", False, result)
-
-    assert "60 Hz" in summary
-    assert "100 Hz" in summary
-    assert "Nyquist limit 50 Hz" in summary
-    assert "reset preprocessing" in summary.lower()
-    assert "status bar" not in summary.lower()
-    assert "try again" not in summary.lower()
-
-
-def test_bandpass_nyquist_precondition_preserves_actionable_backend_values() -> None:
-    result = ToolCommandResult.failure(
-        "apply_bandpass_filter",
         (
+            "apply_bandpass_filter",
             "Band-pass filtering up to 100 Hz cannot run because the lowest "
             "sampling rate is 160 Hz (Nyquist limit 80 Hz). Use a high cutoff "
             "below 80 Hz. If this data was resampled, reset preprocessing, apply "
-            "band-pass filtering before resampling, then resample again."
+            "band-pass filtering before resampling, then resample again.",
+            "bandpass_high_frequency_at_or_above_nyquist",
+            100,
+            160,
+            80,
         ),
+    ],
+)
+def test_filter_nyquist_precondition_preserves_actionable_backend_values(
+    tool, message, code, frequency, sample_rate, limit
+) -> None:
+    result = ToolCommandResult.failure(
+        tool,
+        message,
         command_name="preprocess",
         error_type="precondition",
         diagnostics={
-            "code": "bandpass_high_frequency_at_or_above_nyquist",
-            "requested_frequency": 100.0,
-            "sampling_rate": 160.0,
-            "nyquist": 80.0,
+            "code": code,
+            "requested_frequency": float(frequency),
+            "sampling_rate": float(sample_rate),
+            "nyquist": float(limit),
             "state_preserved": True,
         },
     )
 
-    summary = summarize_tool_result("apply_bandpass_filter", False, result)
-
-    assert "100 Hz" in summary
-    assert "160 Hz" in summary
-    assert "Nyquist limit 80 Hz" in summary
+    summary = summarize_tool_result(tool, False, result)
+    assert f"{frequency} Hz" in summary
+    assert f"{sample_rate} Hz" in summary
+    assert f"Nyquist limit {limit} Hz" in summary
     assert "reset preprocessing" in summary.lower()
     assert "status bar" not in summary.lower()
     assert "try again" not in summary.lower()

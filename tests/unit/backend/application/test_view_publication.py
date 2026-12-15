@@ -3,28 +3,31 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event, Thread
 from unittest.mock import MagicMock
 
 import pytest
 
+from tests.summary_data import raw_summary_row
 from XBrainLab.backend.application.commands import QueryStateCommand
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewCoordinator,
+    ApplicationViewPublication,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
     TrainingRunIdentity,
     TrainingStateToken,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 THREAD_WATCHDOG_SECONDS = 2.0
 
@@ -66,7 +69,7 @@ def test_live_training_updates_do_not_starve_a_stable_publication_capture(
     try:
         for _ in range(3):
             state = service.get_state()
-            publication = service._committed_view_publication()
+            publication = service._view_coordinator.committed()
             assert state.state_reliable is True
             assert publication.usable is True
             assert publication.state == state
@@ -102,13 +105,13 @@ def test_publication_during_active_training_mutation_still_fails_closed() -> Non
         state = service.get_state()
         assert time.monotonic() - before < 1.0
         assert state.state_reliable is False
-        assert service._committed_view_publication().usable is False
+        assert service._view_coordinator.committed().usable is False
     finally:
         finish.set()
         writer.join(THREAD_WATCHDOG_SECONDS)
     assert not writer.is_alive()
     assert service.get_state().state_reliable is True
-    assert service._committed_view_publication().usable is True
+    assert service._view_coordinator.committed().usable is True
 
 
 def test_publication_waits_for_an_already_active_short_training_update(
@@ -163,7 +166,7 @@ def test_publication_waits_for_an_already_active_short_training_update(
     assert not reader.is_alive()
     assert len(states) == 1
     assert states[0].state_reliable is True
-    assert service._committed_view_publication().usable is True
+    assert service._view_coordinator.committed().usable is True
 
 
 def test_failed_snapshot_releases_training_and_saliency_publication_locks(
@@ -185,7 +188,7 @@ def test_failed_snapshot_releases_training_and_saliency_publication_locks(
     monkeypatch.setattr(service.state_snapshot, "build", broken_build)
     with pytest.raises(RuntimeError, match="read failed inside snapshot"):
         service.get_state()
-    assert service._committed_view_publication().usable is False
+    assert service._view_coordinator.committed().usable is False
 
     completed = Event()
 
@@ -216,27 +219,49 @@ def _boundary(
     )
 
 
+@pytest.mark.parametrize("drift", [None, "generation", "trainer"])
+def test_refresh_samples_one_boundary_per_attempt(monkeypatch, drift):
+    service = ApplicationService(Study())
+    count = 0
+
+    def boundary():
+        nonlocal count
+        count += 1
+        return _boundary(
+            str(count) if drift == "trainer" else None,
+            generation=count if drift == "generation" else 0,
+        )
+
+    monkeypatch.setattr(service.training_runtime, "capture_read_boundary", boundary)
+    try:
+        state = service.get_state()
+        assert state.state_reliable is (drift is None)
+        assert count == (6 if drift else 2)
+    finally:
+        service.close()
+
+
 def test_opportunistic_failure_fails_closed_then_publishes_a_new_generation() -> None:
     initial = ApplicationStateSnapshot.empty()
     build_state = MagicMock(
-        side_effect=[RuntimeError("transient snapshot failure"), initial]
+        side_effect=[initial, RuntimeError("transient snapshot failure"), initial]
     )
     boundary = _boundary()
     coordinator = ApplicationViewCoordinator(
-        initial,
-        initial_training_boundary=boundary,
         build_state=build_state,
         capture_training_boundary=lambda: boundary,
     )
 
-    failed = coordinator.refresh_opportunistic()
+    coordinator.refresh_opportunistic()
+    failed = coordinator.committed()
 
     assert failed.usable is False
     assert failed.state.state_reliable is False
     assert failed.generation == 1
     assert failed.refresh_error == "transient snapshot failure"
 
-    recovered = coordinator.refresh_opportunistic()
+    coordinator.refresh_opportunistic()
+    recovered = coordinator.committed()
 
     assert recovered.usable is True
     assert recovered.state == initial
@@ -248,12 +273,12 @@ def test_strict_failure_self_heals_on_the_next_safe_publication_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = ApplicationService(Study())
-    delivered = []
+    delivered: list[ApplicationViewPublication] = []
     service.subscribe(
         APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         delivered.append,
     )
-    initial = service._committed_view_publication()
+    initial = service._view_coordinator.committed()
     recovered_state = replace(initial.state, pipeline_stage="data_loaded")
     build_state = MagicMock(
         side_effect=[RuntimeError("transient strict read failure"), recovered_state]
@@ -263,7 +288,7 @@ def test_strict_failure_self_heals_on_the_next_safe_publication_read(
     with pytest.raises(RuntimeError, match="transient strict read failure"):
         service.get_state()
 
-    failed = service._committed_view_publication()
+    failed = service._view_coordinator.committed()
     assert failed.usable is False
     assert failed.generation == initial.generation
 
@@ -280,7 +305,7 @@ def test_safe_read_does_not_recover_publication_during_a_mutation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = ApplicationService(Study())
-    initial = service._committed_view_publication()
+    initial = service._view_coordinator.committed()
     recovered_state = replace(initial.state, pipeline_stage="data_loaded")
     build_state = MagicMock(return_value=recovered_state)
     monkeypatch.setattr(service.state_snapshot, "build", build_state)
@@ -356,8 +381,15 @@ def test_stale_publication_read_does_not_wait_for_the_command_lock(
     build_state.assert_not_called()
 
 
-def test_published_state_query_does_not_wait_to_reconcile_pending_saliency() -> None:
+@pytest.mark.parametrize("stale", [False, True])
+def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
+    stale,
+) -> None:
     service = ApplicationService(Study())
+    if stale:
+        service._view_coordinator.mark_stale("pending saliency delivery")
+    publication = service._view_coordinator.committed()
+    results = []
     service.training_publications.remember_saliency_terminal(
         PostTrainingSaliencyStatus(
             phase=PostTrainingSaliencyPhase.CANCELLED,
@@ -377,12 +409,19 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency() -> 
             lock_acquired.set()
             release_lock.wait(timeout=THREAD_WATCHDOG_SECONDS)
 
-    def query_published_state() -> None:
-        service.query_published_state()
+    def read_state() -> None:
+        results.append(
+            service.execute(
+                QueryStateCommand(query="state"),
+                expected_publication_generation=None
+                if stale
+                else publication.generation,
+            )
+        )
         query_finished.set()
 
     holder = Thread(target=hold_command_lock)
-    query = Thread(target=query_published_state)
+    query = Thread(target=read_state)
     holder.start()
     assert lock_acquired.wait(timeout=THREAD_WATCHDOG_SECONDS)
     query.start()
@@ -395,6 +434,12 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency() -> 
     assert completed_without_unlock is True
     assert holder.is_alive() is False
     assert query.is_alive() is False
+    (result,) = results
+    assert result.failed is stale
+    assert result.state == publication.state
+    assert result.diagnostics["publication_revision"] == publication.revision
+    assert result.diagnostics["view_stale"] is stale
+    service.close()
 
 
 def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
@@ -406,13 +451,12 @@ def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
         read_errors=["training snapshot changed"],
     )
     coordinator = ApplicationViewCoordinator(
-        initial,
-        initial_training_boundary=_boundary(),
-        build_state=MagicMock(return_value=unreliable),
+        build_state=MagicMock(side_effect=[initial, unreliable]),
         capture_training_boundary=lambda: _boundary(),
     )
 
-    publication = coordinator.refresh_opportunistic()
+    coordinator.refresh_opportunistic()
+    publication = coordinator.committed()
 
     assert publication.usable is False
     assert publication.verified is False
@@ -423,23 +467,35 @@ def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
     assert publication.refresh_error == "training snapshot changed"
 
 
+@pytest.mark.parametrize("query", ["state", "data_summary"])
 def test_published_state_query_reads_only_the_committed_fail_closed_view(
     monkeypatch: pytest.MonkeyPatch,
+    query: str,
 ) -> None:
     service = ApplicationService(Study())
-    initial = service._committed_view_publication()
+    initial = service._view_coordinator.committed()
     recovered_state = replace(initial.state, pipeline_stage="data_loaded")
     build_state = MagicMock(return_value=recovered_state)
     monkeypatch.setattr(service.state_snapshot, "build", build_state)
     service._view_coordinator.mark_stale("transient query read failure")
 
-    result = service.execute(QueryStateCommand(query="state"))
+    result = service.execute(QueryStateCommand(query=query))
 
     assert result.failed is True
     assert result.state.state_reliable is False
     assert result.diagnostics["view_verified"] is False
     assert result.diagnostics["view_stale"] is True
     assert result.diagnostics["publication_generation"] == initial.generation
+    if query == "state":
+        assert result.diagnostics["state_reliable"] is False
+        # Larger studies exhaust the serializer budget in this order.
+        assert list(result.to_public_dict()["diagnostics"])[:2] == [
+            "state",
+            "capabilities",
+        ]
+    else:
+        assert result.diagnostics["query"] == "data_summary"
+        assert "state" not in result.diagnostics
     build_state.assert_not_called()
 
 
@@ -447,11 +503,9 @@ def test_publication_generation_changes_when_only_training_identity_changes() ->
     state = ApplicationStateSnapshot.empty()
     first = _boundary("trainer-a", generation=2)
     second = _boundary("trainer-b", generation=2)
-    boundaries = iter((second, second))
+    boundaries = iter((first, first, second, second))
     coordinator = ApplicationViewCoordinator(
-        state,
-        initial_training_boundary=first,
-        build_state=lambda: state,
+        build_state=lambda _: state,
         capture_training_boundary=lambda: next(boundaries),
     )
 
@@ -465,57 +519,90 @@ def test_publication_generation_changes_when_only_training_identity_changes() ->
     assert publication.generation > initial.generation
 
 
-def test_strict_refresh_retries_one_transient_training_boundary_change() -> None:
-    state = ApplicationStateSnapshot.empty()
+@pytest.mark.parametrize(
+    "refresh", [False, True], ids=["initial-drift", "refresh-drift"]
+)
+def test_publication_keeps_history_and_state_inside_one_boundary(refresh: bool) -> None:
     first = _boundary("trainer-a", generation=1)
     second = _boundary("trainer-a", generation=2)
-    boundaries = iter((first, second, second, second))
-    build_state = MagicMock(return_value=state)
+    boundaries = iter(
+        ([first, first] if refresh else []) + [first, second, second, second]
+    )
+    sequence = ([-1] if refresh else []) + [0, 1]
+    epochs = iter(sequence)
+    states = iter(sequence)
+    empty = ApplicationStateSnapshot.empty()
+
+    def build_state(_boundary: TrainingReadBoundary) -> ApplicationStateSnapshot:
+        return replace(empty, training=replace(empty.training, run_count=next(states)))
+
     coordinator = ApplicationViewCoordinator(
-        state,
-        initial_training_boundary=first,
         build_state=build_state,
+        build_training_history=lambda: [
+            {"identity": {"plan_index": 0, "run_index": 0}, "epoch": next(epochs)}
+        ],
         capture_training_boundary=lambda: next(boundaries),
     )
-
-    refreshed = coordinator.refresh_strict()
+    initial = coordinator.committed()
+    assert initial.usable is refresh
+    if not refresh:
+        assert (
+            initial.refresh_error
+            == "Training state changed during application initialization."
+        )
+    assert coordinator.refresh_strict().training.run_count == 1
     publication = coordinator.committed()
-
-    assert refreshed == state
-    assert publication.usable is True
-    assert publication.training_boundary == second
-    assert build_state.call_count == 2
-
-
-def test_strict_refresh_captures_training_history_inside_the_same_boundary() -> None:
-    state = ApplicationStateSnapshot.empty()
-    first = _boundary("trainer-a", generation=2)
-    second = _boundary("trainer-a", generation=4)
-    boundaries = iter((first, second, second, second))
-    build_state = MagicMock(return_value=state)
-    build_history = MagicMock(
-        side_effect=[
-            [{"identity": {"plan_index": 0, "run_index": 0}, "epoch": 0}],
-            [{"identity": {"plan_index": 0, "run_index": 0}, "epoch": 1}],
-        ]
-    )
-    coordinator = ApplicationViewCoordinator(
-        state,
-        initial_training_boundary=first,
-        build_state=build_state,
-        build_training_history=build_history,
-        capture_training_boundary=lambda: next(boundaries),
-    )
-
-    coordinator.refresh_strict()
-    publication = coordinator.committed()
-
+    assert publication.usable
     assert publication.training_boundary == second
     assert publication.training_history == (
         {"identity": {"plan_index": 0, "run_index": 0}, "epoch": 1},
     )
-    assert build_state.call_count == 2
-    assert build_history.call_count == 2
+
+
+def test_initial_unstable_training_does_not_read_live_history() -> None:
+    coordinator = ApplicationViewCoordinator(
+        build_state=lambda _: ApplicationStateSnapshot.empty(),
+        build_training_history=lambda: pytest.fail("read unverified history"),
+        capture_training_boundary=lambda: _boundary(stable=False),
+    )
+    initial = coordinator.committed()
+    assert not initial.usable
+    assert initial.training_history == ()
+    assert initial.data_summary_rows is None
+
+
+def test_publication_detaches_rows_before_unlock_and_isolates_each_reader():
+    values = [1]
+
+    @contextmanager
+    def snapshot_read():
+        yield
+        values.clear()
+
+    coordinator = ApplicationViewCoordinator(
+        build_state=lambda _: ApplicationStateSnapshot.empty(),
+        capture_training_boundary=lambda: _boundary(),
+        training_snapshot_read=snapshot_read,
+        build_training_history=lambda: [{"epochs": values}],
+        build_data_summary_rows=lambda: [{"event": {"labels": values}}],
+    )
+    for epoch in (1, 2):
+        if epoch == 1:
+            publication = coordinator.committed()
+        else:
+            values.append(epoch)
+            coordinator.refresh_opportunistic()
+            publication = coordinator.committed()
+        assert not values
+        assert publication.training_history is not None
+        assert publication.data_summary_rows is not None
+        assert publication.training_history == ({"epochs": [epoch]},)
+        assert publication.data_summary_rows == ({"event": {"labels": [epoch]}},)
+        publication.training_history[0]["epochs"].clear()
+        publication.data_summary_rows[0]["event"]["labels"].clear()
+        committed = coordinator.committed()
+        assert committed.training_history == ({"epochs": [epoch]},)
+        assert committed.data_summary_rows == ({"event": {"labels": [epoch]}},)
 
 
 def test_application_service_publication_captures_detached_data_summary_rows(
@@ -523,37 +610,46 @@ def test_application_service_publication_captures_detached_data_summary_rows(
 ) -> None:
     """Visible aggregate summaries must share the committed view revision."""
     service = ApplicationService(Study())
-    raw_rows = [
-        {
-            "filepath": "/data/sub-01.edf",
-            "filename": "sub-01.edf",
-            "subject": "01",
-            "session": "baseline",
-            "n_channels": 22,
-            "sampling_frequency": 250.0,
-            "epochs_length": 0,
-            "is_raw": True,
-            "event": {"count": 48, "labels": ["left", "right"]},
-            "highpass": 1.0,
-            "lowpass": 40.0,
-        }
-    ]
-    monkeypatch.setattr(
-        service.dataset,
-        "get_loaded_data_rows",
-        MagicMock(return_value=raw_rows),
-    )
-    monkeypatch.setattr(
-        service.dataset,
-        "get_preprocessed_data_rows",
-        MagicMock(return_value=[]),
-    )
+    raw_rows = [raw_summary_row()]
+    monkeypatch.setattr(service.dataset, "get_loaded_data_rows", lambda: raw_rows)
+    monkeypatch.setattr(service.dataset, "get_preprocessed_data_rows", list)
 
     try:
         service.get_state()
         publication = service.get_view_publication()
 
+        assert publication.data_summary_rows is not None
         assert publication.data_summary_rows == tuple(raw_rows)
+        raw_rows[0]["event"]["labels"].append("unexpected")
+        assert publication.data_summary_rows[0]["event"]["labels"] == ["left", "right"]
         assert publication.usable is True
     finally:
         service.close()
+
+
+def test_state_only_refresh_does_not_copy_history_for_an_unused_view():
+    copies = []
+
+    class HistoryRow(dict):
+        def __deepcopy__(self, memo):
+            copies.append(self["epoch"])
+            return HistoryRow(self)
+
+    source = HistoryRow(epoch=1)
+    coordinator = ApplicationViewCoordinator(
+        build_state=lambda _: ApplicationStateSnapshot.empty(),
+        capture_training_boundary=lambda: _boundary(),
+        build_training_history=lambda: [source],
+    )
+    assert copies == [1]
+    coordinator.mark_stale("loading")
+    source["epoch"] = 2
+    state = coordinator.refresh_strict()
+    assert coordinator.generation == 2
+    assert copies == [1, 2]
+    state.read_errors.append("reader")
+    source.clear()
+    committed = coordinator.committed()
+    assert committed.training_history == ({"epoch": 2},)
+    assert committed.state.read_errors == []
+    assert copies == [1, 2, 2]

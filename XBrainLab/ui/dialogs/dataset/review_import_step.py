@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
 from os.path import commonprefix
 from pathlib import Path
 from posixpath import splitext
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtWidgets import (
@@ -21,180 +22,135 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from XBrainLab.backend.application.data_interpretation_pairing import (
+from XBrainLab.backend.application.resource_guard import ResourceChecker
+from XBrainLab.backend.load_data.pairing import (
     LabelPairingResult,
     resolve_label_file_pairing,
 )
-from XBrainLab.backend.application.data_interpretation_path_identity import (
+from XBrainLab.backend.load_data.path_identity import (
     normalized_path_identity,
     path_basename,
 )
-from XBrainLab.backend.application.data_interpretation_review import (
+from XBrainLab.backend.load_data.review import (
     target_step_for_interpretation_text,
 )
 from XBrainLab.ui.components.presentation import ElidingLabel
 from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     SubmissionFacts,
     SubmissionProjection,
-    ValidationActionItem,
-    ValidationReviewContract,
-    adapt_serialized_validation_decision,
     eeg_data_summary,
     internal_label_placement_summary,
     label_source_summary,
     project_submission,
     recipe_note,
 )
-from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
-    metadata_summary as metadata_review_summary_text,
-)
 from XBrainLab.ui.dialogs.dataset.review_presenter import (
     ReviewRow,
     compact_review_rows,
     format_capability_notes,
     merge_review_rows,
-    recipe_reload_rows,
+    recipe_change_notes,
 )
-
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
+@dataclass(frozen=True)
+class _ReviewRender:
+    """Inputs shared by the review controls during one synchronous update."""
+
+    submission: SubmissionProjection
+    placement_needs_review: bool
+    pairing: LabelPairingResult | None
+    resolved_targets: set[str]
+
+
+class ReviewImportStepMixin(WizardStepHost):
     """Render helpers for final review, action items, and recipe trace."""
 
     def _build_review_import_summary(self, layout: QVBoxLayout) -> None:
-        self._review_import_rows_layout = QGridLayout()
-        self._review_import_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self._review_import_rows_layout.setHorizontalSpacing(10)
-        self._review_import_rows_layout.setVerticalSpacing(6)
-        # Parent the rows before rendering can show their controls. Otherwise Qt
-        # briefly creates independent native windows for these labels/buttons.
-        layout.addLayout(self._review_import_rows_layout)
+        grid = self._review_import_rows_layout = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        grid.setColumnMinimumWidth(0, 118)
+        grid.setColumnMinimumWidth(1, 132)
+        grid.setColumnStretch(2, 1)
+        layout.addLayout(grid)
+        self._review_controls: dict[str, tuple[QLabel, QPushButton | None]] = {}
         self._build_recipe_replacements(layout)
-        self._render_review_import_rows()
 
-    def _render_review_import_rows(self) -> None:
-        self._clear_review_import_rows()
-        self._review_summary_value_labels.clear()
-        for row_index, row in enumerate(self._review_import_status_rows()):
-            item_label = QLabel(row["item"])
-            item_label.setObjectName("DataImportReviewItem")
-            status_label = QLabel(row["status"])
-            status_label.setObjectName(self._review_status_object_name(row["status"]))
-            status_label.setAlignment(
-                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
-            )
-            status_label.setSizePolicy(
-                QSizePolicy.Policy.Fixed,
-                QSizePolicy.Policy.Fixed,
-            )
-            status_label.setFixedWidth(132)
-            status_height = max(status_label.fontMetrics().height() + 14, 30)
-            status_label.setFixedHeight(status_height)
-            summary_label = QLabel(row["summary"])
-            summary_label.setObjectName("DataImportReviewSummary")
-            summary_label.setWordWrap(True)
-            summary_label.setToolTip(row.get("detail", ""))
-            summary_label.setAccessibleDescription(row.get("detail", ""))
-            summary_label.setSizePolicy(
-                QSizePolicy.Policy.Ignored,
-                QSizePolicy.Policy.Minimum,
-            )
-            summary_label.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            )
-            summary_width_floor = 220
-            text_bounds = summary_label.fontMetrics().boundingRect(
-                QRect(0, 0, summary_width_floor, 10_000),
-                int(
-                    Qt.AlignmentFlag.AlignLeft
-                    | Qt.AlignmentFlag.AlignVCenter
-                    | Qt.TextFlag.TextWordWrap
-                ),
-                summary_label.text(),
-            )
-            summary_minimum_height = max(
-                status_height,
-                text_bounds.height() + 10,
-            )
-            summary_label.setMinimumHeight(summary_minimum_height)
-            summary_label.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
-            self._review_summary_value_labels[row["item"]] = summary_label
+    def _mount_review_row(self, index: int, row: dict[str, str]) -> None:
+        """Mount the fixed rows once, after the grid has a parent widget."""
+        grid = self._review_import_rows_layout
+        item = row["item"]
+        center = Qt.AlignmentFlag.AlignVCenter
+        left = Qt.AlignmentFlag.AlignLeft | center
+        name = QLabel(item)
+        name.setObjectName("DataImportReviewItem")
+        name.setAlignment(left)
+        grid.addWidget(name, index, 0, alignment=center)
 
-            item_label.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        badge = QLabel()
+        badge.setObjectName(self._review_status_object_name(row["status"]))
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(132, max(badge.fontMetrics().height() + 14, 30))
+        grid.addWidget(badge, index, 1, alignment=left)
+
+        summary = QLabel()
+        summary.setObjectName("DataImportReviewSummary")
+        summary.setWordWrap(True)
+        summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        summary.setAlignment(left)
+        summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        grid.addWidget(summary, index, 2)
+        self._review_summary_value_labels[item] = summary
+
+        button = None
+        if item == "Recipe":
+            button = self.save_recipe_check
+        elif target := row.get("target_step"):
+            button = QPushButton()
+            button.setObjectName("DataImportReviewAction")
+            button.clicked.connect(
+                lambda _checked=False: self._go_to_review_target(target)
             )
-            self._review_import_rows_layout.addWidget(
-                item_label,
-                row_index,
-                0,
-                alignment=Qt.AlignmentFlag.AlignVCenter,
+        if button is not None:
+            grid.addWidget(
+                button, index, 3, alignment=Qt.AlignmentFlag.AlignRight | center
             )
-            self._review_import_rows_layout.addWidget(
-                status_label,
-                row_index,
-                1,
-                alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            )
-            self._review_import_rows_layout.addWidget(summary_label, row_index, 2)
-            action = row.get("action", "")
-            if action:
-                self._review_import_rows_layout.addWidget(
-                    self._review_import_action(row),
-                    row_index,
-                    3,
-                    alignment=(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    ),
-                )
-            self._review_import_rows_layout.setRowMinimumHeight(
-                row_index,
-                summary_minimum_height,
-            )
-        self._review_import_rows_layout.setColumnMinimumWidth(0, 118)
-        self._review_import_rows_layout.setColumnMinimumWidth(1, 132)
-        self._review_import_rows_layout.setColumnStretch(2, 1)
-        self.save_recipe_check.setVisible(True)
-        self._review_import_rows_layout.invalidate()
+        self._review_controls[item] = badge, button
+
+    def _render_review_import_rows(self, render: _ReviewRender) -> None:
+        for index, row in enumerate(self._review_import_status_rows(render)):
+            item = row["item"]
+            if item not in self._review_controls:
+                self._mount_review_row(index, row)
+            badge, button = self._review_controls[item]
+            badge.setText(row["status"])
+            name = self._review_status_object_name(row["status"])
+            if badge.objectName() != name:
+                badge.setObjectName(name)
+                if style := badge.style():
+                    style.unpolish(badge)
+                    style.polish(badge)
+            summary = self._review_summary_value_labels[item]
+            summary.setText(row["summary"])
+            summary.setToolTip(row.get("detail", ""))
+            summary.setAccessibleDescription(summary.toolTip())
+            height = max(badge.height(), self._wrapped_review_height(summary, 220) + 10)
+            summary.setMinimumHeight(height)
+            self._review_import_rows_layout.setRowMinimumHeight(index, height)
+            if button is not None:
+                button.setText(row.get("action", ""))
+                button.setVisible(bool(button.text()))
         self._review_import_rows_layout.activate()
-        for index in range(self._review_import_rows_layout.count()):
-            item = self._review_import_rows_layout.itemAt(index)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                widget.show()
-        parent = self._review_import_rows_layout.parentWidget()
-        if parent is not None:
-            parent.updateGeometry()
 
-    def _sync_review_import_row_heights(self) -> None:
-        """Fit wrapped review summaries without inflating compact final steps."""
-        layout = getattr(self, "_review_import_rows_layout", None)
-        if layout is None:
-            return
-        layout.activate()
-        for index in range(layout.count()):
-            item = layout.itemAt(index)
-            if item is None:
-                continue
-            row, column, _row_span, _column_span = layout.getItemPosition(index)
-            if column != 2:
-                continue
-            summary = item.widget()
-            if not isinstance(summary, QLabel) or summary.width() <= 0:
-                continue
-            summary.setMinimumHeight(0)
-            wrapped_height = summary.heightForWidth(summary.width())
-            text_bounds = summary.fontMetrics().boundingRect(
-                QRect(0, 0, summary.width(), 10_000),
+    @staticmethod
+    def _wrapped_review_height(summary: QLabel, width: int) -> int:
+        return (
+            summary.fontMetrics()
+            .boundingRect(
+                QRect(0, 0, width, 10_000),
                 int(
                     Qt.AlignmentFlag.AlignLeft
                     | Qt.AlignmentFlag.AlignVCenter
@@ -202,15 +158,27 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                 ),
                 summary.text(),
             )
-            required_height = max(
-                wrapped_height,
-                text_bounds.height(),
+            .height()
+        )
+
+    def _sync_review_import_row_heights(self) -> None:
+        """Fit wrapped review summaries without inflating compact final steps."""
+        layout = getattr(self, "_review_import_rows_layout", None)
+        if layout is None:
+            return
+        layout.activate()
+        for row, summary in enumerate(self._review_summary_value_labels.values()):
+            width = summary.width()
+            if width <= 0:
+                continue
+            summary.setMinimumHeight(0)
+            height = max(
+                summary.heightForWidth(width),
+                self._wrapped_review_height(summary, width),
                 summary.fontMetrics().height() + 14,
             )
-            if required_height > 0:
-                if summary.minimumHeight() != required_height:
-                    summary.setMinimumHeight(required_height)
-                layout.setRowMinimumHeight(row, required_height)
+            summary.setMinimumHeight(height)
+            layout.setRowMinimumHeight(row, height)
         layout.activate()
 
     @staticmethod
@@ -235,97 +203,34 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             "Not saved": "DataImportReviewStatusNeutral",
         }.get(status, "DataImportReviewStatus")
 
-    def _clear_review_import_rows(self) -> None:
-        if not hasattr(self, "_review_import_rows_layout"):
-            return
-        while self._review_import_rows_layout.count():
-            item = self._review_import_rows_layout.takeAt(0)
-            if item is None:
-                continue
-            widget = item.widget()
-            if widget is not None:
-                widget.hide()
-                widget.setParent(None)
-                if widget is self.save_recipe_check:
-                    continue
-                widget.deleteLater()
-
-    def _review_import_action(self, row: dict[str, str]) -> QPushButton:
-        action = row.get("action", "")
-        if action in {
-            "Save recipe",
-            "Cancel save",
-        }:
-            self.save_recipe_check.setText(action)
-            return self.save_recipe_check
-        button = QPushButton(action)
-        button.setObjectName("DataImportReviewAction")
-        target_step = row.get("target_step", "")
-        if target_step:
-            button.clicked.connect(
-                lambda _checked=False, step=target_step: self._go_to_review_target(step)
+    def _review_import_status_rows(
+        self, render: _ReviewRender | None = None
+    ) -> list[dict[str, str]]:
+        render = render or self._review_render()
+        metadata_status, metadata_row_summary, metadata_action = (
+            self.file_tree.review_status(
+                bids=self._is_bids_source(),
             )
-        return button
-
-    def _review_import_status_rows(self) -> list[dict[str, str]]:
-        complete_count, missing_fields = self._metadata_completion_counts()
-        missing_required = self._metadata_required_missing_fields(missing_fields)
-        missing_notes = set(missing_fields) & {"session", "task", "run"}
-        metadata_file_count = self.file_tree.topLevelItemCount()
-        if missing_required:
-            metadata_status = "Needs review"
-            metadata_row_summary = self._metadata_missing_text(missing_required)
-            if metadata_file_count:
-                file_word = "file" if metadata_file_count == 1 else "files"
-                metadata_row_summary = (
-                    f"{metadata_row_summary} · "
-                    f"{metadata_file_count} {file_word} affected"
-                )
-            metadata_action = "Edit Metadata"
-        elif missing_notes:
-            metadata_status = "Ready with notes"
-            field_word = "field" if len(missing_notes) == 1 else "fields"
-            ordered_notes = [
-                field for field in ("session", "task", "run") if field in missing_notes
-            ]
-            metadata_row_summary = (
-                f"Optional {field_word} missing: {', '.join(ordered_notes)}"
-            )
-            affected_count = self._metadata_affected_file_count(missing_notes)
-            if affected_count > 1:
-                file_word = "file" if affected_count == 1 else "files"
-                metadata_row_summary = (
-                    f"{metadata_row_summary} · {affected_count} {file_word} affected"
-                )
-            metadata_action = "Edit Metadata"
-        else:
-            metadata_status = "Ready"
-            metadata_row_summary = metadata_review_summary_text(
-                row_count=metadata_file_count,
-                complete_count=complete_count,
-                missing_fields=missing_required,
-                is_bids_source=self._is_bids_source(),
-                fallback_summary=self._metadata_review_summary(
-                    complete_count,
-                    missing_required,
-                ),
-            )
-            metadata_action = ""
-
+        )
         label_source_status = "Ready"
         if (
-            not self._skip_labels
+            not self._label_sources.skip_labels
             and self._label_source_mode() == "loaded_label_files"
-            and self._active_label_carrier_count() <= 0
+            and not self._carrier_plans
         ):
             label_source_status = "Missing"
-        label_placement_status = "Skipped" if self._skip_labels else "Ready"
-        label_placement_summary = self._review_label_placement_text()
-        if not self._skip_labels and self._should_show_label_table_fallback():
+        label_placement_status = (
+            "Skipped" if self._label_sources.skip_labels else "Ready"
+        )
+        label_placement_summary = self._review_label_placement_text(render.pairing)
+        if (
+            not self._label_sources.skip_labels
+            and self._should_show_label_table_fallback()
+        ):
             label_placement_status = "Action required"
-        elif self._label_placement_needs_review() or (
-            self._has_review_action_for_step("Match Labels")
-            and self._submission_projection().recheck_kind
+        elif render.placement_needs_review or (
+            self._validation_review.requires_action_at("Match Labels")
+            and render.submission.recheck_kind
             not in {"event_values", "interpretation_choices"}
         ):
             label_placement_status = "Needs review"
@@ -335,13 +240,13 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             recipe_status = "Will save"
             recipe_summary = "After successful import"
             recipe_action = "Cancel save"
-        elif self._has_loaded_import_recipe() and not self._recipe_choices_changed():
+        elif self._has_loaded_import_recipe() and not self._recipe_remaps:
             recipe_status = "Loaded"
             recipe_summary = "Saved settings applied"
             recipe_action = "Save recipe"
         else:
             recipe_status = "Not saved"
-            recipe_summary = self._review_recipe_note_text()
+            recipe_summary = recipe_note()
             recipe_action = "Save recipe"
 
         rows = [
@@ -382,7 +287,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             },
         ]
 
-        notes_by_row = self._review_notes_by_row()
+        notes_by_row = self._review_notes_by_row(render)
         for row in rows:
             notes = notes_by_row.get(row["item"], [])
             if notes:
@@ -395,17 +300,17 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                 row["detail"] = "\n".join(dict.fromkeys(detail for _, detail in notes))
         return rows
 
-    def _review_notes_by_row(self) -> dict[str, list[tuple[str, str]]]:
+    def _review_notes_by_row(
+        self, render: _ReviewRender
+    ) -> dict[str, list[tuple[str, str]]]:
         notes: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for item, title, detail in self._validation_review_notes():
+        for item, title, detail in self._validation_review_notes(render):
             notes[item].append((title, detail))
         for item, title, detail in self._format_review_notes():
             notes[item].append((title, detail))
-        for _step, issue, detail, status in recipe_reload_rows(
-            self.preview.get("recipe_reload_summary")
-        ):
-            if status.casefold() == "changed":
-                notes["Recipe"].append((f"{issue} changed", f"{issue}: {detail}"))
+        notes["Recipe"].extend(
+            recipe_change_notes(self.preview.get("recipe_reload_summary"))
+        )
         return notes
 
     def _format_review_notes(self) -> Iterator[tuple[str, str, str]]:
@@ -424,14 +329,12 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             {normalized_path_identity(str(path)) for path in scanned} - eeg_paths
         )
         use_label_files = (
-            not self._skip_labels and self._label_source_mode() == "loaded_label_files"
+            not self._label_sources.skip_labels
+            and self._label_source_mode() == "loaded_label_files"
         )
         label_paths = set()
         if use_label_files:
-            for tree_item, carrier in self._label_carrier_items:
-                key = self._label_carrier_key(tree_item, carrier)
-                if key and not self._is_label_carrier_excluded(key):
-                    label_paths.add(normalized_path_identity(key))
+            label_paths = {normalized_path_identity(key) for key in self._carrier_plans}
         associated_paths = eeg_paths | label_paths
         associated_stems = associated_paths | {
             splitext(path)[0] for path in associated_paths
@@ -467,8 +370,8 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                 "metadata": "Metadata",
             }.get(role, "EEG data")
             if item == "Label source" and (
-                self._skip_labels
-                or self._is_label_carrier_excluded(str(capability.get("path") or ""))
+                self._label_sources.skip_labels
+                or self._label_sources.is_excluded(str(capability.get("path") or ""))
             ):
                 continue
             by_item[item].append(capability)
@@ -476,11 +379,14 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             for title, detail in format_capability_notes(group):
                 yield item, title, detail
 
-    def _validation_review_notes(self) -> Iterator[tuple[str, str, str]]:
-        review = self._validation_review_contract()
+    def _validation_review_notes(
+        self, render: _ReviewRender
+    ) -> Iterator[tuple[str, str, str]]:
+        review = self._validation_review
         notes: list[ReviewRow] = []
         if review.is_valid:
             notes = self._unresolved_review_rows(
+                render,
                 [
                     item.to_review_row()
                     for item in review.action_items
@@ -491,7 +397,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                             and item.severity == "needs_confirmation"
                         )
                     )
-                ]
+                ],
             )
         known_issues = {row[1] for row in notes}
         for issue in self._bids_carrier_notes():
@@ -514,7 +420,10 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             item = target_items.get(
                 target, "Recipe" if "recipe" in issue.casefold() else "EEG data"
             )
-            if self._skip_labels and item in {"Label source", "Label placement"}:
+            if self._label_sources.skip_labels and item in {
+                "Label source",
+                "Label placement",
+            }:
                 continue
             details = [issue]
             for text in (impact, action):
@@ -534,14 +443,12 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         if not (
             self._is_bids_source()
             and self._label_source_mode() == "loaded_label_files"
-            and not self._skip_labels
+            and not self._label_sources.skip_labels
         ):
             return
-        for tree_item, carrier in self._label_carrier_items:
+        for path, draft in self._carrier_plans.items():
+            carrier = draft.original
             if carrier.get("format") != "BIDS events":
-                continue
-            path = self._label_carrier_key(tree_item, carrier)
-            if self._is_label_carrier_excluded(path):
                 continue
             name = str(carrier.get("name") or Path(path).name)
             sidecar = carrier.get("events_json_sidecar_present")
@@ -575,55 +482,36 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         summary = self.preview.get("recipe_reload_summary")
         return isinstance(summary, dict) and bool(summary)
 
-    def _recipe_choices_changed(self) -> bool:
-        """Return whether the loaded recipe required current-scan substitutions."""
-        return bool(
-            self._eeg_file_remap_options() or self._label_carrier_remap_options()
-        )
-
     def _pending_recipe_action_text(self, checked: bool) -> str:
         return "Cancel save" if checked else "Save recipe"
 
-    def _metadata_affected_file_count(self, fields: set[str]) -> int:
-        """Count rows missing at least one requested metadata field."""
-        field_columns = {
-            "subject": 1,
-            "session": 2,
-            "task": 3,
-            "run": 4,
-        }
-        columns = [field_columns[field] for field in fields if field in field_columns]
-        return sum(
-            1
-            for item, _original in self._metadata_items
-            if any(not item.text(column).strip() for column in columns)
-        )
-
-    def _has_review_action_for_step(self, target_step: str) -> bool:
-        return self._validation_review_contract().requires_action_at(target_step)
-
-    def _label_placement_needs_review(self) -> bool:
-        if self._skip_labels:
+    def _label_placement_needs_review(
+        self,
+        pairing: LabelPairingResult | None = None,
+        selection: dict[str, Any] | None = None,
+    ) -> bool:
+        if self._label_sources.skip_labels:
             return False
-        if self._label_source_mode() == "internal_events":
+        mode = self._label_source_mode()
+        if mode == "internal_events":
             if not self._internal_event_preview_payload():
-                return not bool(self._class_map_items or self._event_role_items)
-            selection = self._current_internal_event_selection()
-            selected = set(selection["label_event_codes"])
-            not_selected = set(selection["not_label_event_codes"])
-            observed = selected | not_selected
-            class_map = selection["class_map"]
-            return (
-                not observed
-                or bool(selected & not_selected)
-                or not all(str(class_map.get(code) or "").strip() for code in selected)
+                return not bool(self._original_class_names or self._event_role_items)
+            current = (
+                selection
+                if selection is not None
+                else self._current_internal_event_selection()
             )
-        if self._label_source_mode() == "loaded_label_files":
-            if self._active_label_carrier_count() <= 0:
-                return True
-            if self._should_show_label_table_fallback():
-                return True
-            if self._loaded_label_pairing_needs_review():
+            # The selection builder has already removed overlaps.
+            selected = current["label_event_codes"]
+            return not (selected or current["not_label_event_codes"]) or not all(
+                str(current["class_map"].get(code) or "").strip() for code in selected
+            )
+        if mode == "loaded_label_files":
+            if (
+                not self._carrier_plans
+                or self._should_show_label_table_fallback()
+                or self._incomplete_label_pairing(pairing) is not None
+            ):
                 return True
             editor = self.event_value_editor
             if editor is not None and editor.has_rows():
@@ -631,91 +519,105 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                     return True
                 if self._is_bids_source():
                     return False
-        if not hasattr(self, "rule_placement_method_combo"):
-            return False
         label_field = self._combo_current_data(self.rule_label_field_combo)
         use_as = self._combo_current_data(self.rule_use_as_combo)
-        granularity = self._combo_current_data(self.rule_label_unit_combo)
-        placement_method = self._combo_current_data(self.rule_placement_method_combo)
+        granularity = self._label_granularity
+        placement_method = self._placement_method
         if not all((label_field, use_as, granularity, placement_method)):
             return True
         if placement_method == "eeg_event":
             return not bool(self._event_order_target_codes())
-        anchor = self._combo_current_data(self.rule_alignment_combo)
+        anchor = self._placement_alignment()
         if not anchor:
             return True
         if placement_method == "interval":
-            return not bool(self._combo_current_data(self.rule_duration_field_combo))
+            return not bool(self._combo_current_data(self.interval_duration_combo))
         if placement_method == "time_field":
             return not bool(self._combo_current_data(self.rule_time_model_combo))
         return placement_method not in {"event_code"}
 
-    def _loaded_label_pairing_needs_review(self) -> bool:
-        result = self._loaded_label_pairing_result()
-        return bool(self._selected_eeg_file_names()) and not result.complete
+    def _incomplete_label_pairing(
+        self, pairing: LabelPairingResult | None
+    ) -> LabelPairingResult | None:
+        result = pairing or self._loaded_label_pairing_result()
+        return result if self._recording_keys and not result.complete else None
 
     def _loaded_label_pairing_result(self) -> LabelPairingResult:
-        plans: list[dict[str, Any]] = []
-        for item, original in self._label_carrier_items:
-            carrier_key = self._label_carrier_key(item, original)
-            if self._is_label_carrier_excluded(carrier_key):
-                continue
-            plan = dict(original)
-            plan["path"] = carrier_key
-            plan["selected_target_file"] = self._label_carrier_choice_text(
-                "target_file",
-                self._label_carrier_item_text(item, 1),
-            )
-            plans.append(plan)
-        return resolve_label_file_pairing(plans, self._selected_eeg_file_names())
+        plans = [
+            {**draft.original, "path": key, "selected_target_file": draft.target}
+            for key, draft in self._carrier_plans.items()
+        ]
+        return resolve_label_file_pairing(plans, list(self._recording_keys))
 
-    def _has_unresolved_required_decisions(self) -> bool:
-        _complete_count, missing_fields = self._metadata_completion_counts()
-        if self._metadata_required_missing_fields(missing_fields):
-            return True
-        if self._file_count() <= 0:
-            return True
-        return self._label_placement_needs_review()
-
-    def _validation_review_contract(self) -> ValidationReviewContract:
-        """Adapt the serialized backend decision at the UI boundary."""
-        return adapt_serialized_validation_decision(self.validation_decision)
-
-    def _submission_facts(self) -> SubmissionFacts:
-        return SubmissionFacts(
-            validation=self._validation_review_contract(),
-            resource_blocked=self._resource_check_blocks_import(),
-            has_unresolved_required_decisions=(
-                self._has_unresolved_required_decisions()
-            ),
-            has_remap_options=self._has_remap_options(),
-            has_complete_remap_choices=self._has_complete_remap_choices(),
-            event_values_ready_for_recheck=(
-                self._event_value_decisions_ready_for_recheck()
-            ),
-            interpretation_choices_ready_for_recheck=(
-                self._edited_choices_can_resolve_blocker()
-            ),
+    def _has_unresolved_required_decisions(self, placement_needs_review: bool) -> bool:
+        return (
+            self.file_tree.has_missing_subject()
+            or self._file_count() <= 0
+            or placement_needs_review
         )
 
-    def _edited_choices_can_resolve_blocker(self) -> bool:
-        """Only recheck edits that target at least one current blocker."""
-        edited_targets = self._edited_action_targets()
-        if not edited_targets:
-            return False
+    def _review_render(self, choices: dict[str, Any] | None = None) -> _ReviewRender:
+        review = self._validation_review
+        pairing = None
+        if (
+            self._carrier_plans
+            and not self._label_sources.skip_labels
+            and self._label_source_mode() == "loaded_label_files"
+        ):
+            pairing = self._loaded_label_pairing_result()
+        edited: set[str] = set()
+        blocked = review.is_valid and review.decision == "blocked"
+        if blocked:
+            if choices is None:
+                choices = self._edited_choices()
+            edited = self._edited_action_targets(choices)
+        selection = choices.get("internal_event_selection") if choices else None
+        needs_review = self._label_placement_needs_review(pairing, selection)
+        complete, resolved = self._remap_progress()
+        blockers = review.blocking_action_targets if blocked else frozenset()
+        facts = SubmissionFacts(
+            validation=review,
+            resource_blocked=self._resource_check_blocks_import(),
+            has_unresolved_required_decisions=self._has_unresolved_required_decisions(
+                needs_review
+            ),
+            has_complete_remap_choices=complete,
+            event_values_ready_for_recheck=blocked
+            and self._event_value_decisions_ready_for_recheck(),
+            interpretation_choices_ready_for_recheck=bool(blockers)
+            and blockers <= edited,
+        )
+        submission = project_submission(facts)
+        if submission.recheck_kind:
+            resolved.update(edited)
+        return _ReviewRender(submission, needs_review, pairing, resolved)
 
-        review = self._validation_review_contract()
-        if not review.is_valid:
-            return False
-        blocking_targets = review.blocking_action_targets
-        return bool(blocking_targets) and blocking_targets.issubset(edited_targets)
+    def _remap_progress(self) -> tuple[bool, set[str]]:
+        """Partial remaps suppress only their own review items."""
+        resolved: set[str] = set()
+        required = selected = 0
+        for kind, widgets, targets in (
+            ("eeg_file", self._eeg_file_remap_widgets, ("Choose EEG Data",)),
+            (
+                "label_carrier",
+                self._label_carrier_remap_widgets,
+                ("Load Labels", "Match Labels"),
+            ),
+        ):
+            count = len(self._recipe_remaps.get(kind, ()))
+            if count:
+                filled = len(self._remap_choices(widgets))
+                required += count
+                selected += filled
+                if filled == count:
+                    resolved.update(targets)
+        return required > 0 and selected == required, resolved
 
-    def _edited_action_targets(self) -> set[str]:
-        choices = self._edited_choices()
+    def _edited_action_targets(self, choices: dict[str, Any]) -> set[str]:
         edited_targets: set[str] = set()
         if (
             self._is_bids_source()
-            and self._skip_labels
+            and self._label_sources.skip_labels
             and not self._initial_choices.get("skip_labels")
         ):
             edited_targets.update({"Load Labels", "Match Labels"})
@@ -745,38 +647,15 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             edited_targets.add("Match Labels")
         return edited_targets
 
-    def _submission_projection(self) -> SubmissionProjection:
-        return project_submission(self._submission_facts())
-
-    def can_submit_for_backend_review(self) -> bool:
-        """Return whether current choices may be sent back to the backend."""
-        return self._submission_projection().can_submit_for_backend_review
-
-    def _refresh_review_import_summary(self) -> None:
+    def _refresh_review_import_summary(
+        self, render: _ReviewRender | None = None
+    ) -> None:
         if hasattr(self, "_review_import_rows_layout"):
-            self._render_review_import_rows()
+            self._render_review_import_rows(render or self._review_render())
             self._settle_review_step_layout()
 
-    def _default_review_action_row(self) -> tuple[str, str, str, str]:
-        review = self._validation_review_contract()
-        if (not review.is_valid or review.decision == "blocked") and not (
-            self._review_ready_for_recheck()
-        ):
-            return (
-                "Review and Import",
-                "Import requirements are incomplete",
-                "Blocking items must be resolved before the data can be imported.",
-                "Resolve the action items below, then import.",
-            )
-        return (
-            "Review and Import",
-            "Ready to import",
-            "No blocking review items.",
-            "Confirm and apply when the summary matches your data.",
-        )
-
     def _review_eeg_data_text(self) -> str:
-        names = self._selected_eeg_file_names()
+        names = list(self._recording_keys.values())
         return eeg_data_summary(
             selected_names=names,
             file_count=self._file_count() or len(names),
@@ -784,76 +663,81 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         )
 
     def _review_label_source_text(self) -> str:
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return "Labels explicitly skipped"
         return label_source_summary(
             source_mode=self._label_source_mode(),
-            internal_candidate_count=len(self._class_map_items)
+            internal_candidate_count=len(self._original_class_names)
             or len(self._event_role_items),
-            active_carrier_count=self._active_label_carrier_count(),
+            active_carrier_count=len(self._carrier_plans),
             has_bids_events=self._has_bids_events(),
-            has_extra_sources=bool(self._extra_label_sources),
+            has_extra_sources=bool(self._label_sources.extra_sources),
         )
 
-    def _review_label_placement_text(self) -> str:
-        if self._skip_labels:
+    def _review_label_placement_text(
+        self, pairing: LabelPairingResult | None = None
+    ) -> str:
+        if self._label_sources.skip_labels:
             return (
                 "Supervised epoching and training are unavailable "
                 "without reviewed labels"
             )
         if self._label_source_mode() == "internal_events":
             return internal_label_placement_summary(
-                selected_class_count=len(self._class_map_items),
+                selected_class_count=len(self._original_class_names),
                 event_role_count=len(self._event_role_items),
             )
-        if self._active_label_carrier_count() <= 0:
+        if not self._carrier_plans:
             return "No external labels selected"
         if self._should_show_label_table_fallback():
             return "Label format needs conversion before matching labels to EEG"
-        if self._loaded_label_pairing_needs_review():
-            pairing = self._loaded_label_pairing_result()
-            total = len(self._selected_eeg_file_names())
+        if pairing := self._incomplete_label_pairing(pairing):
+            total = len(self._recording_keys)
             return (
                 f"{pairing.matched_count}/{total} EEG files paired · "
                 f"{len(pairing.unmatched_eeg_files)} need label"
             )
         editor = self.event_value_editor
+        field = self.rule_label_field_combo.currentText().strip() or "Label field"
+        method_text = self._placement_method_text().strip()
         if editor is not None and editor.has_rows() and self._is_bids_source():
-            field = self.rule_label_field_combo.currentText().strip() or "Label field"
-            method = (
-                self.rule_placement_method_combo.currentText().strip()
-                or "Placement needs review"
-            )
+            method = method_text or "Placement needs review"
             unresolved = editor.unresolved_values()
             if unresolved:
                 return f"{len(unresolved)} event values need review"
             return f"{field} · {method} · {editor.row_count()} event values reviewed"
-        if not hasattr(self, "rule_placement_method_combo"):
-            return self._label_rule_status_text()
-
-        field = self.rule_label_field_combo.currentText().strip() or "Label field"
-        method = self._combo_current_data(self.rule_placement_method_combo)
-        method_text = self.rule_placement_method_combo.currentText().strip()
+        method = self._placement_method
         if method == "eeg_event":
             targets = self._event_code_list_text(self._event_order_target_codes())
             if targets:
                 return f"{field} · {method_text} · target EEG events {targets}"
             return f"{field} · {method_text} · target EEG events need review"
         if method == "time_field":
-            time_field = self.rule_alignment_combo.currentText().strip()
+            time_field = self._placement_alignment_text().strip()
             time_model = self.rule_time_model_combo.currentText().strip()
             return f"{field} · {method_text} · {time_field} · {time_model}"
         if method == "interval":
-            start = self.rule_alignment_combo.currentText().strip()
-            duration = self.rule_duration_field_combo.currentText().strip()
+            start = self._placement_alignment_text().strip()
+            duration = self.interval_duration_combo.currentText().strip()
             return f"{field} · {method_text} · start {start} · duration/end {duration}"
         if method == "event_code":
-            code_field = self.rule_alignment_combo.currentText().strip()
+            code_field = self._placement_alignment_text().strip()
             return f"{field} · {method_text} · event code field {code_field}"
-        return self._label_rule_status_text()
-
-    def _review_recipe_note_text(self) -> str:
-        return recipe_note()
+        # An unrecognized saved method still needs its original review wording.
+        total = len(self._recording_keys)
+        matched = self._matched_eeg_pair_count()
+        missing = max(total - matched, 0)
+        suffix = f"{missing} need review" if missing else "all covered"
+        return " · ".join(
+            (
+                f"{matched}/{total} paired",
+                self.rule_label_field_combo.currentText(),
+                f"{self._placement_method_text()} · time field "
+                f"{self._placement_alignment_text()}",
+                self.rule_use_as_combo.currentText(),
+                suffix,
+            )
+        )
 
     def _resource_check_status_row(self) -> dict[str, str]:
         preflight = self._current_resource_preflight()
@@ -915,95 +799,42 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
     def _format_resource_memory_size(value: Any) -> str:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             return "Unknown"
-        number = float(value)
-        units = ("B", "KB", "MB", "GB", "TB")
-        unit = units[0]
-        for unit in units:
-            if number < 1024 or unit == units[-1]:
-                break
-            number /= 1024
-        if unit == "B":
-            return f"{int(number)} {unit}"
-        return f"{number:.1f} {unit}"
+        return ResourceChecker.format_memory_size(value)
 
-    def _active_label_carrier_count(self) -> int:
-        return sum(
-            1
-            for item, original in self._label_carrier_items
-            if not self._is_label_carrier_excluded(
-                self._label_carrier_key(item, original)
-            )
-        )
-
-    def _populate_review_action_cards(self) -> None:
-        rows = self._merged_review_rows(self._primary_review_rows())
-        if not rows:
-            if self.decision == "blocked" and not self._review_ready_for_recheck():
-                rows = [self._default_review_action_row()]
-            else:
-                self.review_actions_panel.setVisible(False)
-                return
-        self.review_actions_panel.setVisible(True)
-        grouped: dict[str, list[tuple[str, str, str, str]]] = {}
-        for target_step, issue, impact, next_action in rows:
-            group_title = self._review_action_group_title(
-                target_step,
-                issue,
-                impact,
-                next_action,
-            )
-            if not group_title:
-                continue
-            grouped.setdefault(group_title, []).append(
-                (target_step, issue, impact, next_action)
-            )
-        if not grouped:
-            self.review_actions_panel.setVisible(False)
+    def _populate_review_action_cards(self, render: _ReviewRender) -> None:
+        """The validated decision determines one heading for all primary actions."""
+        review = self._validation_review
+        blocked = not review.is_valid or review.decision == "blocked"
+        if (
+            not blocked and review.decision != "needs_confirmation"
+        ) or render.submission.recheck_kind is not None:
+            self.review_actions_panel.hide()
             return
-        for group_title in (
-            "Cannot import yet",
-            "Needs your decision",
-        ):
-            items = grouped.get(group_title)
-            if not items:
-                continue
-            group_card, group_layout = self._card(group_title)
-            for target_step, issue, impact, next_action in items:
-                group_layout.addWidget(
-                    self._action_item_card(target_step, issue, impact, next_action)
+        rows: list[ReviewRow] = []
+        if review.is_valid:
+            severity = "blocked" if blocked else "needs_confirmation"
+            actions = [
+                item.to_review_row() for item in review.items_with_severity(severity)
+            ]
+            rows = merge_review_rows(
+                self._unresolved_review_rows(render, compact_review_rows(actions))
+            )
+        if not rows and (not review.is_valid or self.decision == "blocked"):
+            rows = [
+                (
+                    "Review and Import",
+                    "Import requirements are incomplete",
+                    "Blocking items must be resolved before the data can be imported.",
+                    "Resolve the action items below, then import.",
                 )
-            self.review_actions_layout.addWidget(group_card)
-
-    def _refresh_review_action_cards(self) -> None:
-        """Rebuild first-layer actions from the current visible wizard choices."""
-        while self.review_actions_layout.count():
-            item = self.review_actions_layout.takeAt(0)
-            if item is None:
-                continue
-            widget = item.widget()
-            if widget is None:
-                continue
-            widget.hide()
-            widget.setParent(None)
-            widget.deleteLater()
-        self._populate_review_action_cards()
-
-    def _review_action_group_title(
-        self,
-        _target_step: str,
-        _issue: str,
-        _impact: str,
-        _next_action: str,
-    ) -> str:
-        submission = self._submission_projection()
-        if submission.recheck_kind is not None:
-            return ""
-        review = self._validation_review_contract()
-        if not review.is_valid or review.decision == "blocked":
-            return "Cannot import yet"
-        if review.decision == "needs_confirmation":
-            return "Needs your decision"
-        return ""
+            ]
+        self.review_actions_panel.setVisible(bool(rows))
+        if rows:
+            title = "Cannot import yet" if blocked else "Needs your decision"
+            card, layout = self._card(title)
+            for row in rows:
+                layout.addWidget(self._action_item_card(*row))
+            self.review_actions_layout.addWidget(card)
 
     def _action_item_card(
         self,
@@ -1050,7 +881,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             detail_label.setObjectName("DataImportActionMeta")
             detail_label.setWordWrap(True)
             layout.addWidget(detail_label)
-        if not is_local_review_item and target_step in self._step_titles:
+        if not is_local_review_item and target_step in self._review_target_indices:
             action_row = QHBoxLayout()
             action_row.setContentsMargins(0, 2, 0, 0)
             action_row.addStretch()
@@ -1138,9 +969,10 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         }.get(target_step, target_step)
 
     def _go_to_review_target(self, target_step: str) -> None:
-        if target_step not in self._step_titles:
+        index = self._review_target_indices.get(target_step)
+        if index is None:
             return
-        self._go_to_step(self._step_titles.index(target_step))
+        self._go_to_step(index)
         self._focus_review_target(target_step)
 
     def _focus_review_target(self, target_step: str) -> None:
@@ -1153,16 +985,20 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         if target_step == "Match Labels" and hasattr(self, "placement_card"):
             self.placement_card.setFocus(Qt.FocusReason.OtherFocusReason)
             return
-        if target_step == "Load Labels" and hasattr(self, "label_carrier_tree"):
-            self.label_carrier_tree.setFocus(Qt.FocusReason.OtherFocusReason)
+        if target_step == "Load Labels":
+            self.add_label_file_btn.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _build_recipe_replacements(self, layout: QVBoxLayout) -> None:
         """Keep selectors mounted below Recipe while the six status rows refresh."""
         groups = (
-            ("EEG", self._eeg_file_remap_options(), self._eeg_file_remap_widgets),
+            (
+                "EEG",
+                self._recipe_remaps.get("eeg_file", []),
+                self._eeg_file_remap_widgets,
+            ),
             (
                 "label",
-                self._label_carrier_remap_options(),
+                self._recipe_remaps.get("label_carrier", []),
                 self._label_carrier_remap_widgets,
             ),
         )
@@ -1202,7 +1038,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                 if selector.count() == 2:
                     selector.setCurrentIndex(1)
                 widgets[saved] = selector
-                selector.currentIndexChanged.connect(self._on_remap_selection_changed)
+                selector.currentIndexChanged.connect(self._sync_edited_review)
                 line.addWidget(label, 1)
                 line.addWidget(selector, 1)
 
@@ -1230,57 +1066,27 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                     labels[path] = path[start:]
         return labels
 
-    def _review_ready_for_recheck(self) -> bool:
-        return self._submission_projection().recheck_kind is not None
-
-    def _on_remap_selection_changed(self) -> None:
-        self._sync_apply_state()
-        self._sync_review_status_copy()
-        self._refresh_review_action_cards()
-        self._refresh_review_import_summary()
-
-    def _sync_review_status_copy(self) -> None:
-        if not hasattr(self, "decision_label"):
-            return
-        recheck_kind = self._submission_projection().recheck_kind
+    def _refresh_review(self, render: _ReviewRender) -> None:
+        final_step = self.step_stack.currentIndex() == self.step_stack.count() - 1
+        recheck_kind = render.submission.recheck_kind if final_step else None
         if recheck_kind == "remap":
-            self.decision_label.setText("Ready to apply remap.")
             self.confirmation_label.setText(
                 "Replacement files selected. Apply remap to recheck this recipe."
             )
         elif recheck_kind in {"event_values", "interpretation_choices"}:
-            self.decision_label.setText("Ready to recheck and import.")
             self.confirmation_label.clear()
         else:
-            self.decision_label.setText(self._decision_text())
             self.confirmation_label.setText(self._confirmation_text())
-        if hasattr(self, "step_stack"):
-            final_step = self.step_stack.currentIndex() == len(self._step_titles) - 1
-            self.confirmation_label.setVisible(
-                final_step and bool(self.confirmation_label.text())
-            )
+        self.confirmation_label.setVisible(
+            final_step and bool(self.confirmation_label.text())
+        )
+        self._clear_layout(self.review_actions_layout)
+        self._populate_review_action_cards(render)
+        self._refresh_review_import_summary(render)
 
-    def _primary_review_rows(self) -> list[ReviewRow]:
-        review = self._validation_review_contract()
-        if not review.is_valid:
-            rows = [self._default_review_action_row()]
-        elif review.decision == "blocked":
-            rows = self._action_item_review_rows(review.items_with_severity("blocked"))
-        elif review.decision == "needs_confirmation":
-            rows = self._action_item_review_rows(
-                review.items_with_severity("needs_confirmation")
-            )
-        else:
-            rows = []
-        return self._unresolved_review_rows(compact_review_rows(rows))
-
-    @staticmethod
-    def _action_item_review_rows(
-        action_items: tuple[ValidationActionItem, ...],
-    ) -> list[ReviewRow]:
-        return [item.to_review_row() for item in action_items]
-
-    def _current_review_row(self, row: ReviewRow) -> ReviewRow:
+    def _current_review_row(
+        self, row: ReviewRow, pairing: LabelPairingResult | None
+    ) -> ReviewRow:
         """Replace stale backend pairing counts with the user's current mapping."""
         target_step, issue, impact, next_action = row
         if target_step != "Match Labels":
@@ -1288,7 +1094,9 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         pairing_marker = "label carrier pairing is incomplete"
         if pairing_marker not in " ".join((issue, impact)).casefold():
             return row
-        current_reason = self._loaded_label_pairing_result().blocking_reason()
+        current_reason = (
+            pairing or self._loaded_label_pairing_result()
+        ).blocking_reason()
         if not current_reason:
             return row
         if pairing_marker in issue.casefold():
@@ -1297,48 +1105,27 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             impact = current_reason
         return target_step, issue, impact, next_action
 
-    def _unresolved_review_rows(self, rows: list[ReviewRow]) -> list[ReviewRow]:
-        if not rows:
-            return []
-        resolved = (
-            self._edited_action_targets() if self._review_ready_for_recheck() else set()
-        )
-        eeg_options = self._eeg_file_remap_options()
-        label_options = self._label_carrier_remap_options()
-        if eeg_options and len(self._eeg_file_remap_choices()) == len(eeg_options):
-            resolved.add("Choose EEG Data")
-        if label_options and len(self._label_carrier_remap_choices()) == len(
-            label_options
-        ):
-            resolved.update({"Load Labels", "Match Labels"})
-        return [self._current_review_row(row) for row in rows if row[0] not in resolved]
-
-    @staticmethod
-    def _merged_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
-        return merge_review_rows(rows)
+    def _unresolved_review_rows(
+        self, render: _ReviewRender, rows: list[ReviewRow]
+    ) -> list[ReviewRow]:
+        return [
+            self._current_review_row(row, render.pairing)
+            for row in rows
+            if row[0] not in render.resolved_targets
+        ]
 
     def _confirmation_text(self) -> str:
-        if self.decision == "blocked":
-            has_eeg_remap = self._has_eeg_file_remap_options()
-            has_label_remap = self._has_label_carrier_remap_options()
-            if has_eeg_remap and has_label_remap:
-                return (
-                    "Choose replacement EEG files and label/event carriers, then "
-                    "apply the remap to recheck this saved recipe."
-                )
-            if has_eeg_remap:
-                return (
-                    "Choose a replacement EEG file, then apply the remap "
-                    "to recheck this saved recipe."
-                )
-            if has_label_remap:
-                return (
-                    "Choose a replacement label/event carrier, then apply the remap "
-                    "to recheck this saved recipe."
-                )
+        if self.decision != "blocked" or not self._recipe_remaps:
             return ""
-        if self.decision == "needs_confirmation":
-            return ""
-        if self.decision == "safe":
-            return ""
-        return ""
+        if len(self._recipe_remaps) == 2:
+            return (
+                "Choose replacement EEG files and label/event carriers, then "
+                "apply the remap to recheck this saved recipe."
+            )
+        target = (
+            "EEG file" if "eeg_file" in self._recipe_remaps else "label/event carrier"
+        )
+        return (
+            f"Choose a replacement {target}, then apply the remap "
+            "to recheck this saved recipe."
+        )

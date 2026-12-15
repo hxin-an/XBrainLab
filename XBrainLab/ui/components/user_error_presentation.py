@@ -10,17 +10,12 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, show_alert
 
 
-class _UnexpectedErrorSeverity(Enum):
-    CRITICAL = "critical"
-    WARNING = "warning"
-
-
 @dataclass(frozen=True)
 class _UnexpectedErrorPresentation:
     title: str
     message: str
     log_message: str
-    severity: _UnexpectedErrorSeverity = _UnexpectedErrorSeverity.CRITICAL
+    severity: AlertSeverity = AlertSeverity.CRITICAL
 
 
 class UnexpectedErrorContext(Enum):
@@ -82,22 +77,6 @@ class UnexpectedErrorContext(Enum):
         ),
         log_message="Unexpected failure while preparing a Data Import review",
     )
-    DATA_INTERPRETATION_PREVIEW = _UnexpectedErrorPresentation(
-        title="Interpretation preview failed",
-        message=(
-            "XBrainLab could not update the Data Import preview. "
-            "Review the selected files and try again."
-        ),
-        log_message="Unexpected failure while updating a Data Import preview",
-    )
-    DATA_INTERPRETATION_VALIDATION = _UnexpectedErrorPresentation(
-        title="Interpretation validation failed",
-        message=(
-            "XBrainLab could not validate the Data Import choices. "
-            "Review the selections and try again."
-        ),
-        log_message="Unexpected failure while validating Data Import choices",
-    )
     DATA_INTERPRETATION_APPLY = _UnexpectedErrorPresentation(
         title="Interpretation apply failed",
         message=(
@@ -122,22 +101,6 @@ class UnexpectedErrorContext(Enum):
         ),
         log_message="Unexpected failure while saving a Data Import recipe",
     )
-    LABEL_IMPORT = _UnexpectedErrorPresentation(
-        title="Label Import Failed",
-        message=(
-            "XBrainLab could not apply the selected labels. "
-            "Review the label files and mapping, then try again."
-        ),
-        log_message="Unexpected failure while importing labels",
-    )
-    LABEL_IMPORT_PREVIEW = _UnexpectedErrorPresentation(
-        title="Label preview failed",
-        message=(
-            "XBrainLab could not inspect the selected label files. "
-            "Review the files and try again."
-        ),
-        log_message="Unexpected failure while previewing label files",
-    )
     PREPROCESS_EXECUTION = _UnexpectedErrorPresentation(
         title="Preprocessing could not be applied",
         message=(
@@ -161,7 +124,7 @@ class UnexpectedErrorContext(Enum):
             "problem. Review the model parameters and selected weights, then try again."
         ),
         log_message="Unexpected failure while applying model settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     TRAINING_OPTIMIZER_SETTINGS = _UnexpectedErrorPresentation(
         title="Optimizer settings could not be applied",
@@ -170,7 +133,7 @@ class UnexpectedErrorContext(Enum):
             "unexpected problem. Review the optimizer parameters and try again."
         ),
         log_message="Unexpected failure while applying optimizer settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     TRAINING_SETTINGS = _UnexpectedErrorPresentation(
         title="Training settings could not be applied",
@@ -179,7 +142,7 @@ class UnexpectedErrorContext(Enum):
             "unexpected problem. Review the training configuration and try again."
         ),
         log_message="Unexpected failure while applying training settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     MONTAGE_MAPPING_PREPARE = _UnexpectedErrorPresentation(
         title="Montage mapping could not be prepared",
@@ -188,15 +151,7 @@ class UnexpectedErrorContext(Enum):
             "unexpected problem. Reopen the montage setup and try again."
         ),
         log_message="Unexpected failure while preparing a montage mapping",
-        severity=_UnexpectedErrorSeverity.WARNING,
-    )
-    MONTAGE_MAPPING_APPLY = _UnexpectedErrorPresentation(
-        title="Montage mapping could not be applied",
-        message=(
-            "XBrainLab could not apply the montage channel mapping because of an "
-            "unexpected problem. Review the mapped channels and try again."
-        ),
-        log_message="Unexpected failure while applying a montage mapping",
+        severity=AlertSeverity.WARNING,
     )
     SALIENCY_SETTINGS = _UnexpectedErrorPresentation(
         title="Saliency settings could not be applied",
@@ -205,7 +160,7 @@ class UnexpectedErrorContext(Enum):
             "problem. Review the selected methods and parameters, then try again."
         ),
         log_message="Unexpected failure while applying saliency settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     MONTAGE_SETUP = _UnexpectedErrorPresentation(
         title="Montage setup could not be applied",
@@ -215,14 +170,6 @@ class UnexpectedErrorContext(Enum):
         ),
         log_message="Unexpected failure while applying montage setup",
     )
-    DATASET_LOADER_APPLY = _UnexpectedErrorPresentation(
-        title="Dataset could not be updated",
-        message=(
-            "XBrainLab could not apply the loaded EEG data because of an unexpected "
-            "problem. Reopen the data source and try again."
-        ),
-        log_message="Unexpected failure while applying loaded EEG data",
-    )
     DATASET_CHANNEL_SELECTION = _UnexpectedErrorPresentation(
         title="Channel selection could not be applied",
         message=(
@@ -230,14 +177,6 @@ class UnexpectedErrorContext(Enum):
             "problem. Reopen channel selection and try again."
         ),
         log_message="Unexpected failure while applying channel selection",
-    )
-    DATASET_SESSION_RESET = _UnexpectedErrorPresentation(
-        title="Session could not be reset",
-        message=(
-            "XBrainLab could not reset the current session because of an unexpected "
-            "problem. Review the workflow state and try again."
-        ),
-        log_message="Unexpected failure while resetting the current session",
     )
 
 
@@ -256,11 +195,7 @@ def present_unexpected_error(
         _log_worker_error(presentation.log_message, error_info)
     show_alert(
         parent,
-        severity=(
-            AlertSeverity.WARNING
-            if presentation.severity is _UnexpectedErrorSeverity.WARNING
-            else AlertSeverity.CRITICAL
-        ),
+        severity=presentation.severity,
         title=title or presentation.title,
         message=presentation.message,
     )

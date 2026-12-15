@@ -46,12 +46,8 @@ class BaseDialog(QDialog):
         self.setWindowTitle(title)
         self.setStyleSheet(dark_dialog_stylesheet())
 
-        if width and height:
-            self.resize(width, height)
-        elif width:
-            self.resize(width, self.height())
-        elif height:
-            self.resize(self.width(), height)
+        if width or height:
+            self.resize(width or self.width(), height or self.height())
         self.init_ui()
         self._normalize_dialog_buttons()
         self._fit_to_available_screen()
@@ -59,9 +55,10 @@ class BaseDialog(QDialog):
             # A newly shown HWND can expose white pixels before Qt flushes its
             # first backing-store paint. Reveal after that paint, not a delay.
             self.setWindowOpacity(0)
-            self._first_frame_reveal = QTimer(self)
-            self._first_frame_reveal.setSingleShot(True)
-            self._first_frame_reveal.timeout.connect(self._reveal_first_frame)
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._reveal_first_frame)
+            self._first_frame_reveal = timer
 
     def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
         super().paintEvent(event)
@@ -93,22 +90,14 @@ class BaseDialog(QDialog):
         screen = self.screen()
         if screen is None:
             return
-        available = screen.availableGeometry()
-        max_width = max(available.width() - (_DIALOG_SCREEN_MARGIN * 2), 1)
-        max_height = max(available.height() - (_DIALOG_SCREEN_MARGIN * 2), 1)
-        minimum = self.minimumSize()
-        if minimum.width() > max_width or minimum.height() > max_height:
-            self.setMinimumSize(
-                QSize(
-                    min(minimum.width(), max_width),
-                    min(minimum.height(), max_height),
-                ),
-            )
-        target = QSize(
-            min(max(self.width(), 1), max_width),
-            min(max(self.height(), 1), max_height),
+        margin = 2 * _DIALOG_SCREEN_MARGIN
+        limit = (screen.availableGeometry().size() - QSize(margin, margin)).expandedTo(
+            QSize(1, 1)
         )
-        self.resize(target)
+        minimum = self.minimumSize()
+        if minimum != minimum.boundedTo(limit):
+            self.setMinimumSize(minimum.boundedTo(limit))
+        self.resize(self.size().expandedTo(QSize(1, 1)).boundedTo(limit))
         center_widget_on_screen(self, screen)
 
     def resize_preserving_center(self, target_size: QSize) -> None:
@@ -127,21 +116,12 @@ class BaseDialog(QDialog):
         if available.width() <= 0 or available.height() <= 0:
             available = screen.availableGeometry()
 
-        minimum = self.minimumSize()
-        maximum = self.maximumSize()
-        maximum_width = min(maximum.width(), available.width())
-        maximum_height = min(maximum.height(), available.height())
-        minimum_width = min(minimum.width(), available.width())
-        minimum_height = min(minimum.height(), available.height())
-        width = min(
-            max(target_size.width(), minimum_width, 1),
-            maximum_width,
+        size = (
+            target_size.expandedTo(self.minimumSize())
+            .expandedTo(QSize(1, 1))
+            .boundedTo(self.maximumSize())
+            .boundedTo(available.size())
         )
-        height = min(
-            max(target_size.height(), minimum_height, 1),
-            maximum_height,
-        )
-
         current_geometry = self.geometry()
         center = self._content_anchor_center
         if center is None:
@@ -150,7 +130,7 @@ class BaseDialog(QDialog):
                 if current_geometry.isValid()
                 else available.center()
             )
-        target = QRect(0, 0, width, height)
+        target = QRect(QPoint(), size)
         target.moveCenter(center)
         if target.left() < available.left():
             target.moveLeft(available.left())
@@ -209,26 +189,9 @@ class BaseDialog(QDialog):
                     standard_widget.setIcon(QIcon())
 
     def init_ui(self) -> None:
-        """Initialize dialog UI components.
-
-        Must be implemented by subclasses.
-
-        Raises:
-            NotImplementedError: Always, unless overridden.
-
-        """
+        """Build the dialog contents before button and screen normalization."""
         raise NotImplementedError
 
     def get_result(self):
-        """Return the result data from the dialog after acceptance.
-
-        Must be implemented by subclasses.
-
-        Returns:
-            Dialog-specific result data.
-
-        Raises:
-            NotImplementedError: Always, unless overridden.
-
-        """
+        """Return the dialog-specific result after acceptance."""
         raise NotImplementedError

@@ -2,23 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
-from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationRequest,
-    AgentConfirmationResolution,
-    AgentConfirmationResolutionStatus,
-)
+from XBrainLab.llm.agent import confirmation
 from XBrainLab.llm.agent.pending_interaction import (
     PendingConfirmationDecision,
     PendingInteractionCoordinator,
 )
-from XBrainLab.llm.agent.tool_attempt_coordinator import (
-    ToolAttemptAction,
-    ToolAttemptDecision,
-)
+
+from .controller_support import confirmation_decision
 
 _TARGET_CONFIRMATIONS = (
     ("reset_preprocessing", {}),
@@ -44,12 +39,8 @@ def test_confirmation_resolution_is_correlated_for_target_lifecycle_action(
     expected: PendingConfirmationDecision,
     consumed: bool,
 ) -> None:
-    decision = ToolAttemptDecision(
-        action=ToolAttemptAction.CONFIRMATION_REQUIRED,
-        command_name=tool_name,
-        params=params,
-    )
-    request = AgentConfirmationRequest.for_action(
+    decision = confirmation_decision(tool_name, params)
+    request = confirmation.AgentConfirmationRequest.for_action(
         command_name=tool_name,
         params=params,
         action_label="Apply change",
@@ -62,28 +53,17 @@ def test_confirmation_resolution_is_correlated_for_target_lifecycle_action(
     session.begin_confirmation(decision, request)
 
     status = (
-        AgentConfirmationResolutionStatus.CANCELLED
+        confirmation.AgentConfirmationResolutionStatus.CANCELLED
         if resolution_case == "cancel"
-        else AgentConfirmationResolutionStatus.APPROVED
+        else confirmation.AgentConfirmationResolutionStatus.APPROVED
+    )
+    resolution = confirmation.AgentConfirmationResolution.for_request(
+        request, status=status
     )
     if resolution_case == "stale":
-        resolution = AgentConfirmationResolution(
-            request_id=f"{tool_name}-stale",
-            command_name=tool_name,
-            params_fingerprint=request.params_fingerprint,
-            publication_generation=41,
-            status=status,
-        )
+        resolution = replace(resolution, request_id=f"{tool_name}-stale")
     elif resolution_case == "mismatched_fingerprint":
-        resolution = AgentConfirmationResolution(
-            request_id=request.request_id,
-            command_name=tool_name,
-            params_fingerprint="0" * 64,
-            publication_generation=41,
-            status=status,
-        )
-    else:
-        resolution = AgentConfirmationResolution.for_request(request, status=status)
+        resolution = replace(resolution, params_fingerprint="0" * 64)
 
     result = session.resolve_confirmation(resolution)
 

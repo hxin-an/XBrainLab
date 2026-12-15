@@ -297,6 +297,15 @@ def _public_text_field(
     )
 
 
+def public_tool_name(value: object) -> str:
+    """Apply the same tool identifier policy to execution and its result."""
+    return _public_text_field(
+        value,
+        max_bytes=_PUBLIC_TOOL_IDENTIFIER_MAX_BYTES,
+        fallback=PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
+    )
+
+
 def _public_optional_text_field(
     value: object,
     *,
@@ -341,15 +350,7 @@ class ToolCommandResult:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ok", self.ok if type(self.ok) is bool else False)
-        object.__setattr__(
-            self,
-            "tool_name",
-            _public_text_field(
-                self.tool_name,
-                max_bytes=_PUBLIC_TOOL_IDENTIFIER_MAX_BYTES,
-                fallback=PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
-            ),
-        )
+        object.__setattr__(self, "tool_name", public_tool_name(self.tool_name))
         object.__setattr__(
             self,
             "command_name",

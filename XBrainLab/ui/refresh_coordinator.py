@@ -7,27 +7,17 @@ from typing import Any
 from XBrainLab.backend.utils.logger import logger
 
 _REFRESHING_MAIN_WINDOWS: set[int] = set()
-_PANEL_NAMES_BY_INDEX = (
-    "dataset_panel",
-    "preprocess_panel",
-    "training_panel",
-    "evaluation_panel",
-    "visualization_panel",
-)
 
 
 def refresh_after_navigation(main_window: Any, index: int) -> bool:
     """Refresh the visible workflow panel selected by top-level navigation."""
-    if index < 0 or index >= len(_PANEL_NAMES_BY_INDEX):
-        return False
-
     main_window_id = id(main_window)
     if main_window_id in _REFRESHING_MAIN_WINDOWS:
         return False
 
     _REFRESHING_MAIN_WINDOWS.add(main_window_id)
     try:
-        panel = getattr(main_window, _PANEL_NAMES_BY_INDEX[index], None)
+        panel = main_window._materialized_panel(index)
         return refresh_panel(panel)
     finally:
         _REFRESHING_MAIN_WINDOWS.discard(main_window_id)

@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -29,16 +28,25 @@ from XBrainLab.ui.components.vram_checker import VRAMConflictChecker
 from XBrainLab.ui.qt_settings import application_settings
 
 
+class _VisualizationPanel(QWidget):
+    tabs: QTabWidget
+
+
+class _MainWindow(QMainWindow):
+    stack: QStackedWidget
+    visualization_panel: QWidget
+
+
 @pytest.fixture()
 def widget_main_window(qtbot):
-    main_window = QMainWindow()
+    main_window = _MainWindow()
     stack = QStackedWidget(main_window)
     # The visible workspace order is intentionally fixed here rather than
     # derived from the implementation constants being consolidated.
     for _ in range(4):
         stack.addWidget(QWidget(stack))
 
-    visualization_panel = QWidget(stack)
+    visualization_panel = _VisualizationPanel(stack)
     tabs = QTabWidget(visualization_panel)
     for label in (
         "Saliency Map",
@@ -69,11 +77,6 @@ def local_runtime_snapshot():
 
 
 @pytest.fixture()
-def widget_checker(widget_main_window, local_runtime_snapshot):
-    return VRAMConflictChecker(widget_main_window, lambda: local_runtime_snapshot)
-
-
-@pytest.fixture()
 def acknowledge_warning(allow_real_modals):
     del allow_real_modals
 
@@ -82,28 +85,38 @@ def acknowledge_warning(allow_real_modals):
 
         def acknowledge():
             dialog = QApplication.activeModalWidget()
+            assert isinstance(dialog, ModalAlertDialog)
             dialogs.append(dialog)
             dialog.acknowledge_button.click()
 
         QTimer.singleShot(0, acknowledge)
         action()
         assert len(dialogs) == 1
-        assert isinstance(dialogs[0], ModalAlertDialog)
         return dialogs[0]
 
     return run
 
 
-def test_real_widgets_warn_for_initialized_local_mode_with_active_3d(
-    widget_main_window,
-    widget_checker,
-    acknowledge_warning,
+@pytest.mark.parametrize("entry", ["active", "switch_local", "switch_3d"])
+def test_active_local_3d_warns_on_either_entry(
+    widget_main_window, acknowledge_warning, local_runtime_snapshot, entry
 ):
-    widget_main_window.visualization_panel.tabs.setCurrentIndex(3)
-    assert not widget_main_window.visualization_panel.isHidden()
-    assert widget_main_window.stack.currentIndex() == 4
-
-    dialog = acknowledge_warning(widget_checker.check)
+    window = widget_main_window
+    window.visualization_panel.tabs.setCurrentIndex(0 if entry == "switch_3d" else 3)
+    assert not window.visualization_panel.isHidden()
+    assert window.stack.currentIndex() == 4
+    snapshot = local_runtime_snapshot
+    if entry == "switch_local":
+        snapshot = AssistantRuntimeSnapshot(
+            phase=AssistantRuntimePhase.READY, initialized=True, backend_mode="remote"
+        )
+    checker = VRAMConflictChecker(window, lambda: snapshot)
+    if entry == "switch_3d":
+        dialog = acknowledge_warning(lambda: checker.on_viz_tab_changed(3))
+    elif entry == "switch_local":
+        dialog = acknowledge_warning(lambda: checker.check(switching_to_local=True))
+    else:
+        dialog = acknowledge_warning(checker.check)
     assert dialog.windowTitle() == "GPU Memory Usage"
     assert dialog.message_label.text() == (
         "Using the local Assistant with 3D Plot may increase GPU memory use."
@@ -145,37 +158,13 @@ def test_real_widgets_skip_warning_outside_active_local_3d_conditions(
     checker = VRAMConflictChecker(widget_main_window, lambda: snapshot)
 
     checker.check()
+    if tab_index != 3:
+        checker.on_viz_tab_changed(tab_index)
 
     assert widget_main_window.visualization_panel.isHidden() is (
         panel_hidden or stack_index != 4
     )
     assert widget_main_window.stack.currentIndex() == stack_index
-
-
-def test_real_widgets_warn_when_switching_to_local_with_3d_visible(
-    widget_main_window,
-    acknowledge_warning,
-):
-    widget_main_window.visualization_panel.tabs.setCurrentIndex(3)
-    remote_snapshot = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="remote",
-    )
-    checker = VRAMConflictChecker(widget_main_window, lambda: remote_snapshot)
-
-    acknowledge_warning(lambda: checker.check(switching_to_local=True))
-
-
-def test_real_widgets_warn_when_switching_to_3d_with_local_mode(
-    widget_main_window,
-    widget_checker,
-    acknowledge_warning,
-):
-    widget_main_window.visualization_panel.tabs.setCurrentIndex(0)
-
-    widget_checker.on_viz_tab_changed(0)
-    acknowledge_warning(lambda: widget_checker.on_viz_tab_changed(3))
 
 
 def test_real_widgets_skip_warning_when_runtime_snapshot_is_unavailable(
@@ -194,10 +183,16 @@ def test_real_widgets_skip_warning_for_lazy_visualization_placeholder(
     widget_main_window,
     local_runtime_snapshot,
 ):
-    lazy_placeholder = QWidget(widget_main_window)
+    stack = widget_main_window.stack
+    stack.removeWidget(widget_main_window.visualization_panel)
+    lazy_placeholder = QWidget(stack)
+    stack.addWidget(lazy_placeholder)
+    stack.setCurrentWidget(lazy_placeholder)
     widget_main_window.visualization_panel = lazy_placeholder
     checker = VRAMConflictChecker(widget_main_window, lambda: local_runtime_snapshot)
 
+    assert stack.currentIndex() == 4
+    assert lazy_placeholder.isVisible()
     checker.check()
 
 
@@ -214,6 +209,7 @@ def test_checked_acknowledgement_persists_advisory_opt_out(
     widget_main_window,
     local_runtime_snapshot,
     allow_real_modals,
+    qtbot,
     checked,
     dismiss,
     persisted,
@@ -223,10 +219,11 @@ def test_checked_acknowledgement_persists_advisory_opt_out(
 
     def acknowledge():
         dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, ModalAlertDialog)
         checkbox = dialog.findChild(QCheckBox)
         observed.append(checkbox is not None)
         if checkbox is not None and checked:
-            QTest.mouseClick(
+            qtbot.mouseClick(
                 checkbox,
                 Qt.MouseButton.LeftButton,
                 pos=QPoint(8, checkbox.height() // 2),
@@ -236,7 +233,7 @@ def test_checked_acknowledgement_persists_advisory_opt_out(
         if dismiss == "ok":
             dialog.acknowledge_button.click()
         elif dismiss == "escape":
-            QTest.keyClick(dialog, Qt.Key.Key_Escape)
+            qtbot.keyClick(dialog, Qt.Key.Key_Escape)
         else:
             dialog.close()
 

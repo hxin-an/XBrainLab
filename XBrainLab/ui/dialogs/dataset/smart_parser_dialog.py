@@ -7,7 +7,6 @@ position) with a live preview table showing extracted metadata for each file.
 import os
 import re
 import sys
-from typing import cast
 
 if sys.version_info >= (3, 12):
     from typing import override
@@ -38,8 +37,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.load_data.metadata import RECORDING_ENTITIES
 from XBrainLab.backend.utils.filename_parser import FilenameParser
-from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.qt_settings import application_settings
 from XBrainLab.ui.styles.theme import Theme
@@ -74,31 +73,7 @@ class SmartParserDialog(BaseDialog):
         self.filenames = filenames
         self.parsed_data: dict[str, tuple[str, str, str, str]] = {}
 
-        # UI Elements
-        self.mode_group: QButtonGroup = cast(QButtonGroup, None)
-        self.radio_split: QRadioButton = cast(QRadioButton, None)
-        self.radio_regex: QRadioButton = cast(QRadioButton, None)
-        self.radio_folder: QRadioButton = cast(QRadioButton, None)
-        self.radio_fixed: QRadioButton = cast(QRadioButton, None)
-        self.settings_stack: QStackedWidget = cast(QStackedWidget, None)
-        self.table: QTableWidget = cast(QTableWidget, None)
-        self.apply_btn: QPushButton = cast(QPushButton, None)
-        self.cancel_btn: QPushButton = cast(QPushButton, None)
         self._centered_on_show = False
-
-        # Settings Widgets
-        self.split_sep_combo: QComboBox = cast(QComboBox, None)
-        self.split_sub_idx: QSpinBox = cast(QSpinBox, None)
-        self.split_sess_idx: QSpinBox = cast(QSpinBox, None)
-        self.regex_preset_combo: QComboBox = cast(QComboBox, None)
-        self.regex_input: QLineEdit = cast(QLineEdit, None)
-        self.regex_sub_idx: QSpinBox = cast(QSpinBox, None)
-        self.regex_sess_idx: QSpinBox = cast(QSpinBox, None)
-        self.fixed_sub_start: QSpinBox = cast(QSpinBox, None)
-        self.fixed_sub_len: QSpinBox = cast(QSpinBox, None)
-        self.fixed_sess_start: QSpinBox = cast(QSpinBox, None)
-        self.fixed_sess_len: QSpinBox = cast(QSpinBox, None)
-
         super().__init__(parent, title="Smart Metadata Parser")
         self.setMinimumWidth(720)
 
@@ -186,17 +161,12 @@ class SmartParserDialog(BaseDialog):
         self.radio_folder = QRadioButton("Folder Names")
         self.radio_fixed = QRadioButton("Fixed Position")
 
-        self.mode_group.addButton(self.radio_split, 0)
-        self.mode_group.addButton(self.radio_regex, 1)
-        self.mode_group.addButton(self.radio_folder, 2)
-        self.mode_group.addButton(self.radio_fixed, 3)
-
+        # Persisted IDs follow page order, independent of the visual order.
+        for page, radio in enumerate(
+            (self.radio_split, self.radio_regex, self.radio_folder, self.radio_fixed)
+        ):
+            self.mode_group.addButton(radio, page)
         self.radio_split.setChecked(True)
-        self.radio_split.toggled.connect(self.toggle_mode)
-        self.radio_regex.toggled.connect(self.toggle_mode)
-        self.radio_folder.toggled.connect(self.toggle_mode)
-        self.radio_fixed.toggled.connect(self.toggle_mode)
-
         mode_radios = (
             self.radio_split,
             self.radio_regex,
@@ -205,6 +175,7 @@ class SmartParserDialog(BaseDialog):
         )
         self._configure_mode_radios(mode_radios)
         for radio in mode_radios:
+            radio.toggled.connect(self.toggle_mode)
             mode_layout.addWidget(radio)
         mode_layout.addStretch()
         config_layout.addLayout(mode_layout)
@@ -228,21 +199,8 @@ class SmartParserDialog(BaseDialog):
         self._fit_control_width(self.split_sep_combo, minimum=150, maximum=220)
         self.split_sep_combo.currentIndexChanged.connect(self.update_preview)
 
-        self.split_sub_idx = QSpinBox()
-        self.split_sub_idx.setRange(1, 10)
-        self.split_sub_idx.setValue(1)
-        self.split_sub_idx.setPrefix("Part ")
-        self.split_sub_idx.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._fit_control_width(self.split_sub_idx, minimum=82, maximum=120)
-        self.split_sub_idx.valueChanged.connect(self.update_preview)
-
-        self.split_sess_idx = QSpinBox()
-        self.split_sess_idx.setRange(1, 10)
-        self.split_sess_idx.setValue(2)
-        self.split_sess_idx.setPrefix("Part ")
-        self.split_sess_idx.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._fit_control_width(self.split_sess_idx, minimum=82, maximum=120)
-        self.split_sess_idx.valueChanged.connect(self.update_preview)
+        self.split_sub_idx = self._position_control(1, "Part ")
+        self.split_sess_idx = self._position_control(2, "Part ")
 
         self._add_settings_row(layout_split, 0, "Separator", self.split_sep_combo)
         self._add_settings_row(layout_split, 1, "Subject is", self.split_sub_idx)
@@ -273,20 +231,8 @@ class SmartParserDialog(BaseDialog):
         self.regex_input.setMaximumWidth(460)
         self.regex_input.textChanged.connect(self.update_preview)
 
-        self.regex_sub_idx = QSpinBox()
-        self.regex_sub_idx.setRange(1, 10)
-        self.regex_sub_idx.setPrefix("Group ")
-        self.regex_sub_idx.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._fit_control_width(self.regex_sub_idx, minimum=82, maximum=120)
-        self.regex_sub_idx.valueChanged.connect(self.update_preview)
-
-        self.regex_sess_idx = QSpinBox()
-        self.regex_sess_idx.setRange(1, 10)
-        self.regex_sess_idx.setValue(2)
-        self.regex_sess_idx.setPrefix("Group ")
-        self.regex_sess_idx.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._fit_control_width(self.regex_sess_idx, minimum=82, maximum=120)
-        self.regex_sess_idx.valueChanged.connect(self.update_preview)
+        self.regex_sub_idx = self._position_control(1, "Group ")
+        self.regex_sess_idx = self._position_control(2, "Group ")
 
         group_widget = QWidget()
         group_row = QHBoxLayout()
@@ -327,33 +273,10 @@ class SmartParserDialog(BaseDialog):
         page_fixed = QWidget()
         layout_fixed = self._parser_grid_layout(page_fixed)
 
-        self.fixed_sub_start = QSpinBox()
-        self.fixed_sub_start.setRange(1, 50)
-        self.fixed_sub_start.setValue(1)
-        self.fixed_sub_start.setMaximumWidth(90)
-        self.fixed_sub_start.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.fixed_sub_start.valueChanged.connect(self.update_preview)
-
-        self.fixed_sub_len = QSpinBox()
-        self.fixed_sub_len.setRange(1, 50)
-        self.fixed_sub_len.setValue(3)
-        self.fixed_sub_len.setMaximumWidth(90)
-        self.fixed_sub_len.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.fixed_sub_len.valueChanged.connect(self.update_preview)
-
-        self.fixed_sess_start = QSpinBox()
-        self.fixed_sess_start.setRange(1, 50)
-        self.fixed_sess_start.setValue(4)
-        self.fixed_sess_start.setMaximumWidth(90)
-        self.fixed_sess_start.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.fixed_sess_start.valueChanged.connect(self.update_preview)
-
-        self.fixed_sess_len = QSpinBox()
-        self.fixed_sess_len.setRange(1, 50)
-        self.fixed_sess_len.setValue(1)
-        self.fixed_sess_len.setMaximumWidth(90)
-        self.fixed_sess_len.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.fixed_sess_len.valueChanged.connect(self.update_preview)
+        self.fixed_sub_start = self._position_control(1)
+        self.fixed_sub_len = self._position_control(3)
+        self.fixed_sess_start = self._position_control(4)
+        self.fixed_sess_len = self._position_control(1)
 
         fixed_grid = self._fixed_position_widget()
         layout_fixed.addWidget(
@@ -381,7 +304,7 @@ class SmartParserDialog(BaseDialog):
         self.table.setObjectName("SmartParserPreviewTable")
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels(
-            ["File", "Subject", "Session", "Task", "Run"],
+            ["File", *(key.title() for key in RECORDING_ENTITIES)],
         )
         self.table.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -418,6 +341,17 @@ class SmartParserDialog(BaseDialog):
         layout.addLayout(btn_layout)
 
         self.toggle_mode()  # Init visibility
+
+    def _position_control(self, value: int, prefix: str = "") -> QSpinBox:
+        control = QSpinBox()
+        control.setRange(1, 10 if prefix else 50)
+        control.setValue(value)
+        control.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        if prefix:
+            control.setPrefix(prefix)
+            self._fit_control_width(control, minimum=82, maximum=120)
+        control.valueChanged.connect(self.update_preview)
+        return control
 
     @staticmethod
     def _parser_grid_layout(parent: QWidget) -> QGridLayout:
@@ -572,18 +506,9 @@ class SmartParserDialog(BaseDialog):
 
     def toggle_mode(self):
         """Switch the settings stack page based on the selected parsing mode."""
-        if not self.mode_group or not self.settings_stack:
-            return
-
-        if self.radio_split and self.radio_split.isChecked():
-            self.settings_stack.setCurrentIndex(0)
-        elif self.radio_regex and self.radio_regex.isChecked():
-            self.settings_stack.setCurrentIndex(1)
-        elif self.radio_folder and self.radio_folder.isChecked():
-            self.settings_stack.setCurrentIndex(2)
-        elif self.radio_fixed and self.radio_fixed.isChecked():
-            self.settings_stack.setCurrentIndex(3)
-
+        mode = self.mode_group.checkedId()
+        if mode >= 0:
+            self.settings_stack.setCurrentIndex(mode)
         self.update_preview()
 
     def _fit_settings_stack(self, index: int) -> None:
@@ -627,31 +552,58 @@ class SmartParserDialog(BaseDialog):
             index: Index of the selected preset in the combo box.
 
         """
-        if not self.regex_input:
-            return
-
         if index == 1:  # Subject_Session
             self.regex_input.setText(r"([^_]+)_([^_]+)")
         elif index == 2:  # BIDS
             self.regex_input.setText(r"sub-([^_]+)(?:_ses-([^_]+))?")
 
+    def _parse_recording(
+        self, filepath: str, filename: str
+    ) -> tuple[str, str, str, str]:
+        bids = self._bids_metadata_from_filename(filename)
+        if any(value != "-" for value in bids):
+            return bids
+
+        if self.radio_split.isChecked():
+            subject, session = FilenameParser.parse_by_split(
+                filename,
+                {0: "_", 1: "-", 2: " ", 3: "."}.get(
+                    self.split_sep_combo.currentIndex(), "_"
+                ),
+                self.split_sub_idx.value(),
+                self.split_sess_idx.value(),
+            )
+        elif self.radio_regex.isChecked():
+            subject, session = FilenameParser.parse_by_regex(
+                filename,
+                self.regex_input.text(),
+                self.regex_sub_idx.value(),
+                self.regex_sess_idx.value(),
+            )
+        elif self.radio_folder.isChecked():
+            subject, session = FilenameParser.parse_by_folder(filepath)
+        elif self.radio_fixed.isChecked():
+            subject, session = FilenameParser.parse_by_fixed_position(
+                filename,
+                self.fixed_sub_start.value(),
+                self.fixed_sub_len.value(),
+                self.fixed_sess_start.value(),
+                self.fixed_sess_len.value(),
+            )
+        else:
+            subject = session = "-"
+        return (
+            self._clean_metadata_value(subject),
+            self._clean_metadata_value(session),
+            "-",
+            "-",
+        )
+
     def update_preview(self):
         """Re-parse all filenames and refresh the preview table."""
-        if not self.table or not self.split_sep_combo:
-            return
-
         self.table.setRowCount(len(self.filenames))
         self.parsed_data = {}
-
-        sep_map = {0: "_", 1: "-", 2: " ", 3: "."}
-        sep = sep_map.get(self.split_sep_combo.currentIndex(), "_")
-
-        if self.radio_regex and self.radio_regex.isChecked() and self.regex_input:
-            try:
-                re.compile(self.regex_input.text())
-            except re.error:
-                logger.debug("Invalid regex pattern: %s", self.regex_input.text())
-
+        colors = {"subject": "#1f5e3a", "session": "#214c7a"}
         for row, filepath in enumerate(self.filenames):
             filename = os.path.basename(filepath)
 
@@ -659,83 +611,17 @@ class SmartParserDialog(BaseDialog):
             file_item.setToolTip(filepath)
             self.table.setItem(row, 0, file_item)
 
-            sub = "-"
-            sess = "-"
-            task = "-"
-            run = "-"
-
-            # Ensure widgets are valid before accessing .value() / .text()
-            if self.radio_split and self.radio_split.isChecked():
-                if self.split_sub_idx and self.split_sess_idx:
-                    sub, sess = FilenameParser.parse_by_split(
-                        filename,
-                        sep,
-                        self.split_sub_idx.value(),
-                        self.split_sess_idx.value(),
-                    )
-
-            elif self.radio_regex and self.radio_regex.isChecked():
-                if self.regex_input and self.regex_sub_idx and self.regex_sess_idx:
-                    sub, sess = FilenameParser.parse_by_regex(
-                        filename,
-                        self.regex_input.text(),
-                        self.regex_sub_idx.value(),
-                        self.regex_sess_idx.value(),
-                    )
-
-            elif self.radio_folder and self.radio_folder.isChecked():
-                sub, sess = FilenameParser.parse_by_folder(filepath)
-
-            elif (
-                self.radio_fixed
-                and self.radio_fixed.isChecked()
-                and self.fixed_sub_start
-                and self.fixed_sub_len
-                and self.fixed_sess_start
-                and self.fixed_sess_len
+            values = self._parse_recording(filepath, filename)
+            for column, (field, value) in enumerate(
+                zip(RECORDING_ENTITIES, values, strict=True), 1
             ):
-                sub, sess = FilenameParser.parse_by_fixed_position(
-                    filename,
-                    self.fixed_sub_start.value(),
-                    self.fixed_sub_len.value(),
-                    self.fixed_sess_start.value(),
-                    self.fixed_sess_len.value(),
-                )
-
-            bids_values = self._bids_metadata_from_filename(filename)
-            if any(value != "-" for value in bids_values):
-                sub, sess, task, run = bids_values
-            else:
-                sub = self._clean_metadata_value(sub)
-                sess = self._clean_metadata_value(sess)
-
-            # Update Table
-            sub_item = QTableWidgetItem(sub)
-            sess_item = QTableWidgetItem(sess)
-            task_item = QTableWidgetItem(task)
-            run_item = QTableWidgetItem(run)
-
-            # Highlight if found
-            if sub != "-":
-                sub_item.setBackground(QColor("#1f5e3a"))
-                sub_item.setForeground(QColor("#ffffff"))
-            if sess != "-":
-                sess_item.setBackground(QColor("#214c7a"))
-                sess_item.setForeground(QColor("#ffffff"))
-            if task != "-":
-                task_item.setBackground(QColor("#3d4154"))
-                task_item.setForeground(QColor("#ffffff"))
-            if run != "-":
-                run_item.setBackground(QColor("#3d4154"))
-                run_item.setForeground(QColor("#ffffff"))
-
-            self.table.setItem(row, 1, sub_item)
-            self.table.setItem(row, 2, sess_item)
-            self.table.setItem(row, 3, task_item)
-            self.table.setItem(row, 4, run_item)
-
-            if any(value != "-" for value in (sub, sess, task, run)):
-                self.parsed_data[filepath] = (sub, sess, task, run)
+                item = QTableWidgetItem(value)
+                if value != "-":
+                    item.setBackground(QColor(colors.get(field, "#3d4154")))
+                    item.setForeground(QColor("#ffffff"))
+                self.table.setItem(row, column, item)
+            if any(value != "-" for value in values):
+                self.parsed_data[filepath] = values
 
         self._sync_preview_table_height()
 
@@ -776,7 +662,7 @@ class SmartParserDialog(BaseDialog):
     @staticmethod
     def _bids_metadata_from_filename(filename: str) -> tuple[str, str, str, str]:
         fields = []
-        for key in ("sub", "ses", "task", "run"):
+        for key in RECORDING_ENTITIES.values():
             match = re.search(rf"(?:^|_){key}-([^_]+)", filename)
             fields.append(match.group(1) if match else "-")
         return (fields[0], fields[1], fields[2], fields[3])
@@ -952,85 +838,38 @@ class SmartParserDialog(BaseDialog):
         self.save_settings()  # Save settings on apply
         super().accept()
 
+    def _position_settings(self) -> tuple[tuple[str, QSpinBox, int], ...]:
+        return (
+            ("split_sub_idx", self.split_sub_idx, 1),
+            ("split_sess_idx", self.split_sess_idx, 2),
+            ("regex_sub_idx", self.regex_sub_idx, 1),
+            ("regex_sess_idx", self.regex_sess_idx, 2),
+            ("fixed_sub_start", self.fixed_sub_start, 1),
+            ("fixed_sub_len", self.fixed_sub_len, 3),
+            ("fixed_sess_start", self.fixed_sess_start, 4),
+            ("fixed_sess_len", self.fixed_sess_len, 1),
+        )
+
     def save_settings(self):
         """Persist current parsing settings to QSettings."""
         settings = application_settings("SmartParser")
-
-        # Save Mode
-        if self.mode_group:
-            settings.setValue("mode", self.mode_group.checkedId())
-
-        # Save Split Settings
-        if self.split_sep_combo:
-            settings.setValue("split_sep", self.split_sep_combo.currentIndex())
-        if self.split_sub_idx:
-            settings.setValue("split_sub_idx", self.split_sub_idx.value())
-        if self.split_sess_idx:
-            settings.setValue("split_sess_idx", self.split_sess_idx.value())
-
-        # Save Regex Settings
-        if self.regex_preset_combo:
-            settings.setValue("regex_preset", self.regex_preset_combo.currentIndex())
-        if self.regex_input:
-            settings.setValue("regex_pattern", self.regex_input.text())
-        if self.regex_sub_idx:
-            settings.setValue("regex_sub_idx", self.regex_sub_idx.value())
-        if self.regex_sess_idx:
-            settings.setValue("regex_sess_idx", self.regex_sess_idx.value())
-
-        # Save Fixed Settings
-        if self.fixed_sub_start:
-            settings.setValue("fixed_sub_start", self.fixed_sub_start.value())
-        if self.fixed_sub_len:
-            settings.setValue("fixed_sub_len", self.fixed_sub_len.value())
-        if self.fixed_sess_start:
-            settings.setValue("fixed_sess_start", self.fixed_sess_start.value())
-        if self.fixed_sess_len:
-            settings.setValue("fixed_sess_len", self.fixed_sess_len.value())
+        settings.setValue("mode", self.mode_group.checkedId())
+        settings.setValue("split_sep", self.split_sep_combo.currentIndex())
+        settings.setValue("regex_preset", self.regex_preset_combo.currentIndex())
+        settings.setValue("regex_pattern", self.regex_input.text())
+        for key, control, _default in self._position_settings():
+            settings.setValue(key, control.value())
 
     def load_settings(self):
         """Restore parsing settings from QSettings."""
         settings = application_settings("SmartParser")
-
-        # Load Mode
-        mode_id = settings.value("mode", 0, type=int)
-        if self.mode_group:
-            button = self.mode_group.button(mode_id)
-            if button:
-                button.setChecked(True)
-
-        # Load Split Settings
-        if self.split_sep_combo:
-            self.split_sep_combo.setCurrentIndex(
-                settings.value("split_sep", 0, type=int),
-            )
-        if self.split_sub_idx:
-            self.split_sub_idx.setValue(settings.value("split_sub_idx", 1, type=int))
-        if self.split_sess_idx:
-            self.split_sess_idx.setValue(settings.value("split_sess_idx", 2, type=int))
-
-        # Load Regex Settings
-        if self.regex_preset_combo:
-            self.regex_preset_combo.setCurrentIndex(
-                settings.value("regex_preset", 0, type=int),
-            )
-        if self.regex_input:
-            self.regex_input.setText(settings.value("regex_pattern", "", type=str))
-        if self.regex_sub_idx:
-            self.regex_sub_idx.setValue(settings.value("regex_sub_idx", 1, type=int))
-        if self.regex_sess_idx:
-            self.regex_sess_idx.setValue(settings.value("regex_sess_idx", 2, type=int))
-
-        # Load Fixed Settings
-        if self.fixed_sub_start:
-            self.fixed_sub_start.setValue(
-                settings.value("fixed_sub_start", 1, type=int),
-            )
-        if self.fixed_sub_len:
-            self.fixed_sub_len.setValue(settings.value("fixed_sub_len", 3, type=int))
-        if self.fixed_sess_start:
-            self.fixed_sess_start.setValue(
-                settings.value("fixed_sess_start", 4, type=int),
-            )
-        if self.fixed_sess_len:
-            self.fixed_sess_len.setValue(settings.value("fixed_sess_len", 1, type=int))
+        button = self.mode_group.button(settings.value("mode", 0, type=int))
+        if button is not None:
+            button.setChecked(True)
+        self.split_sep_combo.setCurrentIndex(settings.value("split_sep", 0, type=int))
+        self.regex_preset_combo.setCurrentIndex(
+            settings.value("regex_preset", 0, type=int)
+        )
+        self.regex_input.setText(settings.value("regex_pattern", "", type=str))
+        for key, control, default in self._position_settings():
+            control.setValue(settings.value(key, default, type=int))

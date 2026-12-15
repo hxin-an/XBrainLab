@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,8 +12,13 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+from tests.eeg_annotations import annotation_rows
 from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    execute_ok,
     import_recording_through_interpretation,
+    interval_choices,
+    preview_bids,
 )
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -24,7 +30,7 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_resource_reader import (
+from XBrainLab.backend.load_data.resource_reader import (
     AdmittedResourceReader,
 )
 
@@ -50,8 +56,7 @@ def test_unlabelled_import_preprocesses_but_cannot_create_supervised_epochs(
         raw.set_annotations(mne.Annotations([1.0, 3.0], [0.0, 0.0], ["A", "B"]))
     raw.save(path, overwrite=True, verbose=False)
     original_bytes = path.read_bytes()
-    service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as service:
         applied = import_recording_through_interpretation(service, path)
         assert applied.state.raw.count == 1
         assert applied.state.interpretation.class_map == {}
@@ -66,10 +71,10 @@ def test_unlabelled_import_preprocesses_but_cannot_create_supervised_epochs(
             ["A", "B"] if has_events else []
         )
 
-        preprocessed = service.execute(
-            PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=50.0)
+        execute_ok(
+            service,
+            PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=50.0),
         )
-        assert preprocessed.ok, preprocessed.message
         before_epoch = (
             service.study.preprocessed_data_list[0].get_mne().get_data().copy()
         )
@@ -88,8 +93,6 @@ def test_unlabelled_import_preprocesses_but_cannot_create_supervised_epochs(
             service.study.preprocessed_data_list[0].get_mne().get_data(), before_epoch
         )
         assert path.read_bytes() == original_bytes
-    finally:
-        service.close()
 
 
 def _decision(
@@ -109,16 +112,13 @@ def _decision(
 
 
 def _write_raw(
-    path: Path,
-    *,
-    first_samp: int = 0,
-    duration_seconds: int = 5,
+    path: Path, *, first_samp: int = 0
 ) -> tuple[object, list[tuple[float, float, str, tuple[str, ...]]]]:
     path.parent.mkdir(parents=True, exist_ok=True)
     info = mne.create_info(["Cz", "Pz"], sfreq=100.0, ch_types="eeg")
     info.set_meas_date(datetime(2024, 1, 2, tzinfo=UTC))
     raw = mne.io.RawArray(
-        np.zeros((2, duration_seconds * 100)),
+        np.zeros((2, 5 * 100)),
         info,
         first_samp=first_samp,
         verbose=False,
@@ -133,28 +133,7 @@ def _write_raw(
     )
     raw.save(path, overwrite=True, verbose=False)
     persisted = mne.io.read_raw_fif(path, preload=False, verbose=False)
-    return persisted.annotations.orig_time, _annotation_rows(persisted.annotations)
-
-
-def _annotation_rows(
-    annotations: mne.Annotations,
-) -> list[tuple[float, float, str, tuple[str, ...]]]:
-    return [
-        (
-            float(onset),
-            float(duration),
-            str(description),
-            tuple(str(name) for name in annotations.ch_names[index]),
-        )
-        for index, (onset, duration, description) in enumerate(
-            zip(
-                annotations.onset,
-                annotations.duration,
-                annotations.description,
-                strict=True,
-            )
-        )
-    ]
+    return persisted.annotations.orig_time, annotation_rows(persisted.annotations)
 
 
 def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
@@ -181,53 +160,40 @@ def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
         "4.1\t0.2\tocular\t2\n",
         encoding="utf-8",
     )
-    choices = {
-        "selected_eeg_files": [str(eeg_path.resolve())],
-        "label_carrier_choices": {
-            str(events_path.resolve()): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "granularity": "event",
-                "value_decisions": {
-                    "left": _decision(
-                        "stimulus",
-                        use_as_class=True,
-                        class_name="Left hand",
-                    ),
-                    "right": _decision(
-                        "stimulus",
-                        use_as_class=True,
-                        class_name="Right hand",
-                    ),
-                    "ocular": _decision("artifact", use_as_class=False),
-                    "run_break": _decision("boundary", use_as_class=False),
-                },
-            }
+    choices = interval_choices(
+        eeg_path.resolve(),
+        events_path.resolve(),
+        {
+            "left": _decision(
+                "stimulus",
+                use_as_class=True,
+                class_name="Left hand",
+            ),
+            "right": _decision(
+                "stimulus",
+                use_as_class=True,
+                class_name="Right hand",
+            ),
+            "ocular": _decision("artifact", use_as_class=False),
+            "run_break": _decision("boundary", use_as_class=False),
         },
-    }
+        granularity="event",
+    )
     service = ApplicationService()
     request.addfinalizer(service.close)
 
-    scan = service.execute(ScanSourceCommand(str(root), source_hint="bids"))
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    preview_bids(service, root, choices)
+    validation = execute_ok(service, ValidateInterpretationCommand())
+    execute_ok(service, ApplyInterpretationCommand(confirmed=True))
 
-    assert scan.ok is True
-    assert preview.ok is True
-    assert validation.ok is True
     assert validation.diagnostics["validation_decision"]["decision"] == "safe"
-    assert applied.ok is True
     loaded = service.study.preprocessed_data_list[0]
     events, event_id = loaded.get_event_list()
     assert events[:, 0].tolist() == [100, 400]
     assert event_id == {"Left hand": 1, "Right hand": 2}
     annotations = loaded.get_mne().annotations
     assert annotations.orig_time == acquisition_orig_time
-    merged_rows = _annotation_rows(annotations)
+    merged_rows = annotation_rows(annotations)
     assert all(row in merged_rows for row in acquisition_rows), (
         acquisition_rows,
         merged_rows,
@@ -335,26 +301,21 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
     service = ApplicationService()
     request.addfinalizer(service.close)
 
-    scan = service.execute(ScanSourceCommand(str(root)))
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    execute_ok(service, ScanSourceCommand(str(root)))
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    apply_reviewed(service)
 
-    assert scan.ok is True
-    assert preview.ok is True
     plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
     assert plan["placement_review"]["status"] == "ready"
     assert plan["sample_index_base"] == index_base
     assert plan["sample_index_origin"] == index_origin
-    assert validation.ok is True
-    assert applied.ok is True
     loaded = service.study.preprocessed_data_list[0]
     events, event_id = loaded.get_event_list()
     assert events[:, 0].tolist() == [600, 700]
     assert event_id == {"Left": 1, "Right": 2}
     annotations = loaded.get_mne().annotations
     assert annotations.orig_time == acquisition_orig_time
-    merged_rows = _annotation_rows(annotations)
+    merged_rows = annotation_rows(annotations)
     assert all(row in merged_rows for row in acquisition_rows), (
         acquisition_rows,
         merged_rows,
@@ -362,15 +323,15 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
     assert annotations.description.tolist().count("Left") == 1
     assert annotations.description.tolist().count("Right") == 1
 
-    epoch_result = service.execute(
+    epoch_result = execute_ok(
+        service,
         CreateEpochCommand(
             t_min=0.0,
             t_max=0.1,
             event_ids=["Left", "Right"],
-        )
+        ),
     )
 
-    assert epoch_result.ok is True
     assert epoch_result.state.epoch.epoch_count == 2
 
 
@@ -393,7 +354,8 @@ def test_generic_timestamp_apply_rolls_back_when_any_row_is_out_of_range(
     service = ApplicationService()
     request.addfinalizer(service.close)
     service.execute(ScanSourceCommand(str(root)))
-    preview = service.execute(
+    execute_ok(
+        service,
         PreviewInterpretationCommand(
             choices={
                 "selected_eeg_files": [str(eeg_path.resolve())],
@@ -420,12 +382,11 @@ def test_generic_timestamp_apply_rolls_back_when_any_row_is_out_of_range(
                     }
                 },
             }
-        )
+        ),
     )
     validation = service.execute(ValidateInterpretationCommand())
     applied = service.execute(ApplyInterpretationCommand(confirmed=True))
 
-    assert preview.ok is True
     assert validation.diagnostics["validation_decision"]["decision"] in {
         "safe",
         "needs_confirmation",

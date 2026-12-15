@@ -12,10 +12,15 @@ from PyQt6 import sip
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QWidget
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.integration.data_interpretation_support import (
+    MNE_BIDS_EEG,
+    MNE_BIDS_ROOT,
+    mne_bids_choices,
+)
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
+    CommandName,
     ErrorType,
     ReviewInterpretationCommand,
     get_application_service,
@@ -44,12 +49,6 @@ from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _InterpretationReviewState,
 )
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
-
-PUBLIC_DATA_DIR = resolve_public_fixture_dir()
-MNE_BIDS_ROOT = PUBLIC_DATA_DIR / "mne-bids-tiny-eeg"
-MNE_BIDS_EEG_DIR = MNE_BIDS_ROOT / "sub-01" / "ses-eeg" / "eeg"
-MNE_BIDS_EEG = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-MNE_BIDS_EVENTS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_events.tsv"
 
 pytestmark = [
     pytest.mark.optional_public_fixture,
@@ -83,40 +82,11 @@ class _ImportRuntime:
     candidate_id: str
 
 
-def _bids_choices() -> dict[str, Any]:
-    return {
-        "selected_eeg_files": [str(MNE_BIDS_EEG)],
-        "label_carrier_choices": {
-            str(MNE_BIDS_EVENTS): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": {
-                    "show_stimulus": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "show_stimulus",
-                    },
-                    "start_experiment": {
-                        "role": "system",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "start_experiment",
-                    },
-                },
-            }
-        },
-    }
-
-
 def _build_runtime(qtbot) -> _ImportRuntime:
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     study = Study()
@@ -127,7 +97,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
         ReviewInterpretationCommand(
             source_path=str(MNE_BIDS_ROOT),
             source_hint="bids",
-            choices=_bids_choices(),
+            choices=mne_bids_choices(),
         )
     )
     assert review_result.ok, review_result.message
@@ -140,7 +110,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
     review_state = handler._data_interpretation._review_state_from_review_result(
         review_result
     )
-    candidate_id = review_state.candidate_id
+    candidate_id = review_state.identity.candidate_id
     assert candidate_id
 
     host.resize(640, 480)
@@ -211,13 +181,15 @@ def _pending_receipt(
     runtime: _ImportRuntime,
     challenge: ResourceConfirmationChallenge,
 ) -> Any | None:
-    interpretation = runtime.service.interpretation
-    return interpretation._import_preflight_receipts.peek(
-        challenge.challenge_id,
-        scope_fingerprint=challenge.scope_fingerprint,
-        candidate_id=challenge.candidate_id,
-        preflight_fingerprint=challenge.preflight_fingerprint,
-    )
+    # Read after the UI operation settles. Never consume or invalidate a challenge from an assertion.
+    authority = runtime.service.interpretation._receipts[
+        CommandName.APPLY_INTERPRETATION
+    ]
+    record = authority._records.get(challenge.challenge_id)
+    if record is not None:
+        assert record.challenge == challenge
+        assert authority._clock() - record.created_at < challenge.ttl_seconds
+    return record
 
 
 def _answer_next_confirmation(
@@ -310,7 +282,8 @@ def test_warning_confirmation_retries_exact_receipt_and_mutates_once(
     assert publication_after.generation > publication_before.generation
     assert publication_after.state.active_dataset.has_raw_data is True
     qtbot.waitUntil(lambda: runtime.panel.table.rowCount() == 1)
-    assert runtime.panel.table.item(0, 0).text() == MNE_BIDS_EEG.name
+    item = runtime.panel.table.item(0, 0)
+    assert item is not None and item.text() == MNE_BIDS_EEG.name
     assert Path(runtime.study.loaded_data_list[0].get_filepath()).resolve() == (
         MNE_BIDS_EEG.resolve()
     )

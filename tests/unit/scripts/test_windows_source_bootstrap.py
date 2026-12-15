@@ -186,13 +186,7 @@ def test_poetry_sync_uses_one_explicit_windows_variant() -> None:
         poetry_sync_argv(executable, "cpu,cuda")
 
 
-@pytest.mark.parametrize(("ok", "expected"), [(True, 0), (False, 1)])
-def test_model_adapter_waits_for_lifecycle_terminal(
-    ok: bool,
-    expected: int,
-) -> None:
-    app = _Application()
-    lifecycle = _Lifecycle(ok=ok)
+def _run_download(app: _Application, lifecycle: _Lifecycle):
     progress: list[str] = []
 
     result = run_model_download(
@@ -202,6 +196,17 @@ def test_model_adapter_waits_for_lifecycle_terminal(
         application=app,
         emit=progress.append,
     )
+    return result, progress
+
+
+@pytest.mark.parametrize(("ok", "expected"), [(True, 0), (False, 1)])
+def test_model_adapter_waits_for_lifecycle_terminal(
+    ok: bool,
+    expected: int,
+) -> None:
+    app = _Application()
+    lifecycle = _Lifecycle(ok=ok)
+    result, progress = _run_download(app, lifecycle)
 
     assert result == expected
     assert lifecycle.requests == [(PRIMARY_LOCAL_MODEL_ID, r"C:\cache\models")]
@@ -215,125 +220,77 @@ def test_model_adapter_fails_when_lifecycle_rejects_admission() -> None:
     app = _Application()
     lifecycle = _Lifecycle(admitted=False)
 
-    result = run_model_download(
-        PRIMARY_LOCAL_MODEL_ID,
-        r"C:\cache\models",
-        lifecycle_factory=lambda: lifecycle,
-        application=app,
-        emit=lambda _message: None,
-    )
+    result, _ = _run_download(app, lifecycle)
 
     assert result == 2
     assert app.exec_calls == 0
 
 
-def test_model_adapter_runs_event_loop_until_async_terminal() -> None:
-    lifecycle = _Lifecycle(synchronous=False)
-    app = _Application(on_exec=lifecycle.finish)
-    progress: list[str] = []
+@pytest.mark.parametrize(
+    ("outcome", "expected", "messages"),
+    [
+        ("success", 0, ["25% Downloading", "done"]),
+        ("failure", 1, ["25% Downloading", "failed"]),
+        ("cancel", 1, ["Cancelling model download...", "cancelled"]),
+        ("no-terminal", 3, ["Model download stopped without a terminal result."]),
+    ],
+)
+def test_model_adapter_observes_async_terminal_and_restores_sigint(
+    outcome, expected, messages
+):
+    lifecycle = _Lifecycle(synchronous=False, ok=outcome != "failure")
+    previous = signal.getsignal(signal.SIGINT)
 
-    result = run_model_download(
-        PRIMARY_LOCAL_MODEL_ID,
-        r"C:\cache\models",
-        lifecycle_factory=lambda: lifecycle,
-        application=app,
-        emit=progress.append,
-    )
+    def on_exec():
+        if outcome == "cancel":
+            handler = signal.getsignal(signal.SIGINT)
+            assert callable(handler)
+            handler(signal.SIGINT, None)
+        elif outcome != "no-terminal":
+            lifecycle.finish()
 
-    assert result == 0
+    app = _Application(on_exec=on_exec)
+    result, progress = _run_download(app, lifecycle)
+    assert signal.getsignal(signal.SIGINT) == previous
+    assert result == expected
     assert app.exec_calls == 1
-    assert app.quit_calls == 1
-    assert progress == ["25% Downloading", "done"]
-
-
-def test_model_adapter_ctrl_c_requests_owned_cancellation() -> None:
-    lifecycle = _Lifecycle(synchronous=False)
-    app = _Application(
-        on_exec=lambda: signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-    )
-    progress: list[str] = []
-
-    result = run_model_download(
-        PRIMARY_LOCAL_MODEL_ID,
-        r"C:\cache\models",
-        lifecycle_factory=lambda: lifecycle,
-        application=app,
-        emit=progress.append,
-    )
-
-    assert result == 1
-    assert lifecycle.cancel_calls == 1
-    assert app.quit_calls == 1
-    assert progress == ["Cancelling model download...", "cancelled"]
+    assert app.quit_calls == int(outcome != "no-terminal")
+    assert lifecycle.cancel_calls == int(outcome == "cancel")
+    assert progress == messages
 
 
 def test_declining_plan_does_not_start_mutating_setup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    environment = EnvironmentState(tmp_path / ".venv", "missing", "create")
-    plan = {
-        "source_checkout": str(tmp_path),
-        "python": "python.exe",
-        "compute": {"extra": "cpu", "reason": "test"},
-        "poetry": {"action": "install", "version": POETRY_VERSION},
-        "environment": {"path": str(environment.path), "action": "create"},
-        "model": {
-            "id": PRIMARY_LOCAL_MODEL_ID,
-            "revision": "revision",
-            "provider": "IBM",
-            "license": "Apache-2.0",
-            "estimated_download_gb": 6.82,
-            "download_required": True,
-            "cache": str(tmp_path / "models"),
-        },
-        "rag": {
-            "id": "sentence-transformers/all-MiniLM-L6-v2",
-            "revision": "pinned",
-            "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
-            "license": "Apache-2.0",
-            "estimated_download_gb": 0.10,
-            "download_required": True,
-            "cache": str(tmp_path / "rag" / "models"),
-        },
-    }
+    for name in ("pyproject.toml", "poetry.lock", "run.py"):
+        (tmp_path / name).touch()
+    for kind in ("DATA", "CACHE", "CONFIG", "LOG", "MODEL_CACHE", "RAG_CACHE"):
+        monkeypatch.setenv(f"XBRAINLAB_{kind}_DIR", str(tmp_path / kind))
+    monkeypatch.setattr(windows_setup, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(windows_setup, "_validate_bootstrap_python", lambda: None)
-    monkeypatch.setattr(windows_setup, "_validate_checkout", lambda _root: None)
-    monkeypatch.setattr(windows_setup, "_nvidia_smi_output", lambda _root: "")
-    monkeypatch.setattr(
-        windows_setup,
-        "_inspect_environment",
-        lambda _path: environment,
-    )
-    monkeypatch.setattr(windows_setup, "user_data_dir", lambda: tmp_path / "data")
-    monkeypatch.setattr(windows_setup, "user_cache_dir", lambda: tmp_path / "cache")
-    monkeypatch.setattr(
-        windows_setup,
-        "user_model_cache_dir",
-        lambda: tmp_path / "models",
-    )
-    monkeypatch.setattr(
-        windows_setup,
-        "user_settings_path",
-        lambda: tmp_path / "settings.json",
-    )
-    monkeypatch.setattr(windows_setup, "_resolve_poetry", lambda *_args: None)
-    monkeypatch.setattr(windows_setup, "_build_plan", lambda **_kwargs: plan)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "no")
-    monkeypatch.setattr(
-        windows_setup,
-        "_start_log",
-        lambda _path: pytest.fail("decline must not create a setup log"),
-    )
+    # Exercise both native executable searches with no host tools in scope.
+    monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    usage = windows_setup.shutil.disk_usage(tmp_path)._replace(free=32 * 1024**3)
+    monkeypatch.setattr(windows_setup.shutil, "disk_usage", lambda _path: usage)
+    monkeypatch.setattr("sys.stdin", io.StringIO("no\n"))
     monkeypatch.setattr(
         windows_setup,
         "_setup_environment",
         lambda **_kwargs: pytest.fail("decline must not start setup"),
     )
 
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     assert windows_setup.main([]) == 10
-    assert not environment.path.exists()
-    assert not (tmp_path / "models").exists()
+    output = capsys.readouterr().out
+    assert "Continue with these changes?" in output
+    assert "Setup cancelled" in output
+    assert PRIMARY_LOCAL_MODEL_ID in output
+    assert windows_setup.RAG_EMBEDDING_SPEC.repo_id in output
+    assert set(tmp_path.rglob("*")) == before.keys()
+    assert all(path.read_bytes() == content for path, content in before.items())
 
 
 def test_invalid_environment_is_preserved_by_rename(tmp_path: Path) -> None:
@@ -350,6 +307,34 @@ def test_invalid_environment_is_preserved_by_rename(tmp_path: Path) -> None:
     assert not environment.exists()
     assert len(backups) == 1
     assert (backups[0] / "owned.txt").read_text(encoding="utf-8") == "keep"
+
+
+class _InstallerResponse(io.BytesIO):
+    def __init__(self, payload: bytes, url: str, timeout: int):
+        super().__init__(payload)
+        self.url = url
+        self.timeout = timeout
+        self.read_sizes: list[int] = []
+
+    def geturl(self):
+        return self.url
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
+def _serve_installer(monkeypatch, payload, final_url):
+    responses: list[_InstallerResponse] = []
+
+    def urlopen(request, timeout):
+        assert request.full_url == POETRY_INSTALLER_URL
+        response = _InstallerResponse(payload, final_url, timeout)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(windows_setup.urllib.request, "urlopen", urlopen)
+    return responses
 
 
 @pytest.mark.parametrize(
@@ -384,33 +369,7 @@ def test_poetry_installer_rejection_never_writes_or_executes(
     error: str,
     expected_read_sizes: list[int],
 ) -> None:
-    class FakeInstallerResponse(io.BytesIO):
-        def __init__(self, body: bytes, url: str) -> None:
-            super().__init__(body)
-            self.url = url
-            self.read_sizes: list[int] = []
-
-        def geturl(self) -> str:
-            return self.url
-
-        def read(self, size: int = -1) -> bytes:
-            self.read_sizes.append(size)
-            return super().read(size)
-
-    responses: list[FakeInstallerResponse] = []
-    calls: list[tuple[object, int]] = []
-
-    def fake_urlopen(request: object, timeout: int) -> FakeInstallerResponse:
-        calls.append((request, timeout))
-        response = FakeInstallerResponse(payload, final_url)
-        responses.append(response)
-        return response
-
-    monkeypatch.setattr(
-        windows_setup.urllib.request,
-        "urlopen",
-        fake_urlopen,
-    )
+    responses = _serve_installer(monkeypatch, payload, final_url)
     monkeypatch.setattr(
         windows_setup,
         "_run",
@@ -429,8 +388,8 @@ def test_poetry_installer_rejection_never_writes_or_executes(
             tmp_path,
         )
 
-    assert len(calls) == 2
-    assert [timeout for _request, timeout in calls] == [60, 60]
+    assert [response.timeout for response in responses] == [60, 60]
+    assert all(response.closed for response in responses)
     assert [response.read_sizes for response in responses] == [
         expected_read_sizes,
         expected_read_sizes,
@@ -444,24 +403,17 @@ def test_verified_poetry_installer_fixture_writes_exact_bytes(
     fixture = b"verified installer fixture\n"
     fixture_digest = "c78518d18e57979ae32c87d35c08ee20eb388d98b488c568162e57734dcfab79"  # pragma: allowlist secret - SHA256 of public test bytes
 
-    class FakeInstallerResponse(io.BytesIO):
-        def geturl(self) -> str:
-            return "https://example.invalid/install-poetry.py"
-
-    response = FakeInstallerResponse(fixture)
-    timeouts: list[int] = []
-
-    def fake_urlopen(_request: object, timeout: int) -> FakeInstallerResponse:
-        timeouts.append(timeout)
-        return response
-
-    monkeypatch.setattr(windows_setup.urllib.request, "urlopen", fake_urlopen)
+    responses = _serve_installer(
+        monkeypatch, fixture, "https://example.invalid/install-poetry.py"
+    )
     monkeypatch.setattr(windows_setup, "POETRY_INSTALLER_SHA256", fixture_digest)
     destination = tmp_path / "install-poetry.py"
 
     windows_setup._download_poetry_installer(destination)
 
-    assert timeouts == [60]
+    [response] = responses
+    assert response.timeout == 60 and response.closed
+    assert response.read_sizes == [MAXIMUM_INSTALLER_BYTES + 1]
     assert destination.read_bytes() == fixture
 
 
@@ -473,13 +425,8 @@ def test_existing_environment_no_launch_prepares_both_models(
     python = environment / "Scripts" / "python.exe"
     poetry = tmp_path / "poetry.exe"
     commands: list[list[str]] = []
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: tmp_path / "rag")
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(tmp_path / "rag"))
 
-    monkeypatch.setattr(
-        windows_setup,
-        "_recover_invalid_environment",
-        lambda _state: None,
-    )
     monkeypatch.setattr(
         windows_setup,
         "_inspect_environment",
@@ -510,8 +457,14 @@ def test_existing_environment_no_launch_prepares_both_models(
     )
 
     assert any(command[:2] == [str(poetry), "sync"] for command in commands)
-    assert any("--download-model" in command for command in commands)
-    assert any("--prepare-rag" in command for command in commands)
+    [download] = [command for command in commands if "--download-model" in command]
+    assert download[0] == str(python)
+    assert download[-4:] == [
+        "--download-model",
+        PRIMARY_LOCAL_MODEL_ID,
+        "--cache-dir",
+        str(tmp_path / "models"),
+    ]
     assert commands[-1][-1] == "--prepare-rag"
     assert not any(str(tmp_path / "run.py") in command for command in commands)
     assert commands[-1][0] == str(python)
@@ -522,7 +475,7 @@ def test_setup_plan_exposes_pinned_embedding_without_creating_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rag_root = tmp_path / "RAG 新機 cache"
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: rag_root)
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(rag_root))
     plan = windows_setup._build_plan(
         repo_root=tmp_path,
         compute=ComputePlan("cpu", True, None, None, "test"),
@@ -548,7 +501,7 @@ def test_combined_cache_budget_rechecks_actual_growth_across_roots(
 ) -> None:
     rag_root = tmp_path / "rag"
     model_root = tmp_path / "generation"
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: rag_root)
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(rag_root))
     sizes = {
         str(model_root.resolve()): 19_950_000_000,
         str((rag_root / "models").resolve()): 90_000_000,
@@ -569,7 +522,7 @@ def test_rag_setup_verifies_offline_after_successful_preparation(
 ) -> None:
     requests = []
     verification = []
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: tmp_path / "RAG")
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(tmp_path / "RAG"))
 
     def download(model_id, cache):
         requests.append((model_id, cache))

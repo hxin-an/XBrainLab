@@ -37,13 +37,13 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationField,
 )
-from XBrainLab.backend.training import (
+from XBrainLab.backend.training.input_contract import DEFAULT_TRAINING_OUTPUT_DIR
+from XBrainLab.backend.training.option import (
+    ClassWeightMode,
     TrainingEvaluation,
     TrainingOption,
     parse_optim_name,
 )
-from XBrainLab.backend.training.input_contract import DEFAULT_TRAINING_OUTPUT_DIR
-from XBrainLab.backend.training.option import ClassWeightMode
 from XBrainLab.backend.training.utils import (
     get_device_count,
     get_device_name,
@@ -156,8 +156,6 @@ class TrainingSettingDialog(BaseDialog):
         self.optim = self.optim_classes.get("Adam")
         self.optim_params: dict[str, Any] = {}
         self.device = "auto"
-        self.use_cpu = True
-        self.gpu_idx: int | None = None
         self._recommendation: TrainingRecommendation | None = None
         self._recommendation_invalid_fields: set[TrainingRecommendationField] = set()
         self._edited_recommendation_fields: set[TrainingRecommendationField] = set()
@@ -175,27 +173,9 @@ class TrainingSettingDialog(BaseDialog):
             TrainingResourcePreviewReceipt | None
         ) = None
 
-        # UI Elements (Init them to None)
-        self.epoch_entry: QLineEdit | None = None
-        self.bs_entry: QLineEdit | None = None
-        self.lr_entry: QLineEdit | None = None
-        self.checkpoint_entry: QLineEdit | None = None
-        self.repeat_entry: QLineEdit | None = None
-        self.early_stopping_check: QCheckBox | None = None
-        self.early_stopping_patience_entry: QLineEdit | None = None
-        self.early_stopping_min_delta_entry: QLineEdit | None = None
         self._validation_samples_available: bool | None = None
-        self.validation_status_label: QLabel | None = None
-        self.opt_label: QLineEdit | None = None
-        self.device_combo: QComboBox | None = None
-        self.output_dir_label: QLineEdit | None = None
-        self.evaluation_combo: QComboBox | None = None
-        self.class_weight_combo: QComboBox | None = None
         self.class_weight_entries: dict[str, QLineEdit] = {}
         self._class_weight_row_widgets: list[QWidget] = []
-        self.resource_preview_note: QLabel | None = None
-        self.content_scroll: QScrollArea | None = None
-        self.content_widget: QWidget | None = None
         self.section_layouts: dict[str, QGridLayout] = {}
 
         super().__init__(parent, title="Training Settings")
@@ -208,15 +188,13 @@ class TrainingSettingDialog(BaseDialog):
             }}
             """
         )
+        # Establish native widget geometry before filling the draft.
         self._fit_dialog_to_content()
-
-        # Set default values in UI
-        if self.optim and self.opt_label:
+        if self.optim:
             self.opt_label.setText(
                 self._optimizer_summary(self.optim, self.optim_params)
             )
-        if self.output_dir_label:
-            self.output_dir_label.setText(self.output_dir)
+        self.output_dir_label.setText(self.output_dir)
 
         if initial_option is not None:
             self._load_settings_snapshot(initial_option)
@@ -231,10 +209,15 @@ class TrainingSettingDialog(BaseDialog):
     def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
         """Keep the form readable after application font or DPI changes."""
         super().changeEvent(event)
-        if event is not None and event.type() in {
-            QEvent.Type.FontChange,
-            QEvent.Type.ApplicationFontChange,
-        }:
+        if (
+            self.section_layouts
+            and event is not None
+            and event.type()
+            in {
+                QEvent.Type.FontChange,
+                QEvent.Type.ApplicationFontChange,
+            }
+        ):
             self._fit_dialog_to_content()
 
     def _fit_dialog_to_content(self) -> None:
@@ -250,8 +233,7 @@ class TrainingSettingDialog(BaseDialog):
         label_column_width = min(max(label_text_width + 24, 160), 200)
         for label in labels:
             label.setWordWrap(True)
-            label.setMinimumWidth(label_column_width)
-            label.setMaximumWidth(label_column_width)
+            label.setFixedWidth(label_column_width)
             label.setSizePolicy(
                 QSizePolicy.Policy.Fixed,
                 QSizePolicy.Policy.Preferred,
@@ -262,70 +244,8 @@ class TrainingSettingDialog(BaseDialog):
                     label.heightForWidth(label_column_width) + 4,
                 )
             )
-        input_column_width = 240
-        if self.evaluation_combo is not None:
-            self.evaluation_combo.ensurePolished()
-            metrics = self.evaluation_combo.fontMetrics()
-            widest_item = max(
-                (
-                    metrics.horizontalAdvance(self.evaluation_combo.itemText(index))
-                    for index in range(self.evaluation_combo.count())
-                ),
-                default=0,
-            )
-            fixed_dialog_width = 36 + label_column_width + 12 + 12 + 72
-            screen = self.screen()
-            available_dialog_width = (
-                max(screen.availableGeometry().width() - 48, 1)
-                if screen is not None
-                else 800
-            )
-            input_width_ceiling = max(
-                min(available_dialog_width - fixed_dialog_width, 440),
-                240,
-            )
-            probe_width = max(
-                self.evaluation_combo.width(),
-                self.evaluation_combo.sizeHint().width(),
-                240,
-            )
-            option = QStyleOptionComboBox()
-            option.initFrom(self.evaluation_combo)
-            option.rect = QRect(
-                0,
-                0,
-                probe_width,
-                max(self.evaluation_combo.sizeHint().height(), 1),
-            )
-            option.currentText = self.evaluation_combo.currentText()
-            style = self.evaluation_combo.style()
-            native_chrome_width = 0
-            native_content_width = 0
-            if style is not None:
-                edit_rect = style.subControlRect(
-                    QStyle.ComplexControl.CC_ComboBox,
-                    option,
-                    QStyle.SubControl.SC_ComboBoxEditField,
-                    self.evaluation_combo,
-                )
-                native_chrome_width = max(probe_width - edit_rect.width(), 0)
-                native_content_width = style.sizeFromContents(
-                    QStyle.ContentsType.CT_ComboBox,
-                    option,
-                    QSize(widest_item, metrics.height()),
-                    self.evaluation_combo,
-                ).width()
-            evaluation_width = max(
-                self.evaluation_combo.sizeHint().width(),
-                widest_item + native_chrome_width + 8,
-                native_content_width,
-                widest_item + self._COMBO_HORIZONTAL_CHROME_FALLBACK,
-            )
-            input_column_width = min(
-                max(input_column_width, evaluation_width),
-                input_width_ceiling,
-            )
-            self.evaluation_combo.setMinimumWidth(input_column_width)
+        input_column_width = self._evaluation_width(label_column_width)
+        self.evaluation_combo.setMinimumWidth(input_column_width)
         for section_layout in self.section_layouts.values():
             section_layout.setColumnMinimumWidth(0, label_column_width)
             section_layout.setColumnMinimumWidth(1, input_column_width)
@@ -334,7 +254,7 @@ class TrainingSettingDialog(BaseDialog):
             48 + label_column_width + 12 + input_column_width + 12 + 72,
         )
         resource_preview_note = self.resource_preview_note
-        if resource_preview_note is not None and not resource_preview_note.isHidden():
+        if not resource_preview_note.isHidden():
             resource_preview_note.ensurePolished()
             note_width = max(target_width - 48, 1)
             wrapped_height = resource_preview_note.heightForWidth(note_width)
@@ -349,25 +269,84 @@ class TrainingSettingDialog(BaseDialog):
         layout = self.layout()
         if layout is not None:
             layout.activate()
-        content_hint = (
-            self.content_widget.sizeHint().height()
-            if self.content_widget is not None
-            else self.sizeHint().height()
-        )
+        content_hint = self.content_widget.sizeHint().height()
         target_height = max(390, min(content_hint + 92, 620))
         needs_vertical_scroll = content_hint + 92 > target_height
         content_scroll = self.content_scroll
-        if needs_vertical_scroll and content_scroll is not None:
+        if needs_vertical_scroll:
             scroll_bar = content_scroll.verticalScrollBar()
             if scroll_bar is not None:
                 target_width += scroll_bar.sizeHint().width()
         self.setMinimumSize(target_width, 390)
         self.resize(max(self.width(), target_width), max(self.height(), target_height))
 
+    def _evaluation_width(self, label_column_width: int) -> int:
+        combo = self.evaluation_combo
+        combo.ensurePolished()
+        metrics = combo.fontMetrics()
+        widest_item = max(
+            (
+                metrics.horizontalAdvance(combo.itemText(index))
+                for index in range(combo.count())
+            ),
+            default=0,
+        )
+        fixed_dialog_width = 36 + label_column_width + 12 + 12 + 72
+        screen = self.screen()
+        available_dialog_width = (
+            max(screen.availableGeometry().width() - 48, 1)
+            if screen is not None
+            else 800
+        )
+        input_width_ceiling = max(
+            min(available_dialog_width - fixed_dialog_width, 440),
+            240,
+        )
+        probe_width = max(
+            combo.width(),
+            combo.sizeHint().width(),
+            240,
+        )
+        option = QStyleOptionComboBox()
+        option.initFrom(combo)
+        option.rect = QRect(
+            0,
+            0,
+            probe_width,
+            max(combo.sizeHint().height(), 1),
+        )
+        option.currentText = combo.currentText()
+        style = combo.style()
+        native_chrome_width = 0
+        native_content_width = 0
+        if style is not None:
+            edit_rect = style.subControlRect(
+                QStyle.ComplexControl.CC_ComboBox,
+                option,
+                QStyle.SubControl.SC_ComboBoxEditField,
+                combo,
+            )
+            native_chrome_width = max(probe_width - edit_rect.width(), 0)
+            native_content_width = style.sizeFromContents(
+                QStyle.ContentsType.CT_ComboBox,
+                option,
+                QSize(widest_item, metrics.height()),
+                combo,
+            ).width()
+        evaluation_width = max(
+            combo.sizeHint().width(),
+            widest_item + native_chrome_width + 8,
+            native_content_width,
+            widest_item + self._COMBO_HORIZONTAL_CHROME_FALLBACK,
+        )
+        input_column_width = min(
+            max(240, evaluation_width),
+            input_width_ceiling,
+        )
+        return input_column_width
+
     def _set_evaluation_option(self, option: Any) -> None:
         """Select one backend strategy through its compact UI label."""
-        if self.evaluation_combo is None:
-            return
         normalized = option
         if not isinstance(normalized, TrainingEvaluation):
             normalized = getattr(normalized, "value", normalized)
@@ -387,76 +366,49 @@ class TrainingSettingDialog(BaseDialog):
                 validation_available if isinstance(validation_available, bool) else None
             )
         evaluation = option.get("evaluation_option")
-        if evaluation and self.evaluation_combo:
+        if evaluation:
             self._set_evaluation_option(evaluation)
-        if self.epoch_entry and option.get("epoch") is not None:
-            self.epoch_entry.setText(str(option["epoch"]))
-        if self.bs_entry and option.get("batch_size") is not None:
-            self.bs_entry.setText(str(option["batch_size"]))
-        if self.lr_entry and option.get("learning_rate") is not None:
-            self.lr_entry.setText(str(option["learning_rate"]))
-        if self.checkpoint_entry and option.get("checkpoint_epoch") is not None:
-            self.checkpoint_entry.setText(str(option["checkpoint_epoch"]))
-        if self.repeat_entry and option.get("repeat") is not None:
-            self.repeat_entry.setText(str(option["repeat"]))
-        if self.early_stopping_check is not None and "early_stopping_enabled" in option:
+        for key, entry in (
+            ("epoch", self.epoch_entry),
+            ("batch_size", self.bs_entry),
+            ("learning_rate", self.lr_entry),
+            ("checkpoint_epoch", self.checkpoint_entry),
+            ("repeat", self.repeat_entry),
+        ):
+            if option.get(key) is not None:
+                entry.setText(str(option[key]))
+        if "early_stopping_enabled" in option:
             self.early_stopping_check.setChecked(bool(option["early_stopping_enabled"]))
-        if (
-            self.early_stopping_patience_entry is not None
-            and "early_stopping_patience" in option
+        for key, entry in (
+            ("early_stopping_patience", self.early_stopping_patience_entry),
+            ("early_stopping_min_delta", self.early_stopping_min_delta_entry),
         ):
-            self.early_stopping_patience_entry.setText(
-                str(option["early_stopping_patience"])
-            )
-        if (
-            self.early_stopping_min_delta_entry is not None
-            and "early_stopping_min_delta" in option
-        ):
-            self.early_stopping_min_delta_entry.setText(
-                str(option["early_stopping_min_delta"])
-            )
+            if key in option:
+                entry.setText(str(option[key]))
 
         optimizer_name = option.get("optimizer")
         if optimizer_name:
-            optimizer_key = str(optimizer_name).lower()
-            self.optim = next(
-                (
-                    klass
-                    for name, klass in self.optim_classes.items()
-                    if name.lower() == optimizer_key
-                ),
-                self.optim,
-            )
+            self.optim = self._find_optimizer(str(optimizer_name)) or self.optim
             self.optim_params = dict(option.get("optimizer_params", {}) or {})
-            if self.optim and self.opt_label:
+            if self.optim:
                 self.opt_label.setText(
                     self._optimizer_summary(self.optim, self.optim_params)
                 )
 
-        device = str(option.get("device") or "")
-        if device:
-            self.device = self._normalize_device_value(device)
-            self.use_cpu = not self.device.startswith("cuda")
-            self.gpu_idx = self._gpu_index_from_device(self.device)
-            if self.device_combo is not None:
-                with QSignalBlocker(self.device_combo):
-                    index = self.device_combo.findData(self.device)
-                    if index < 0:
-                        self.device_combo.addItem(
-                            self._device_display_name(self.device), self.device
-                        )
-                        index = self.device_combo.count() - 1
-                    self.device_combo.setCurrentIndex(index)
-                self.device_combo.setToolTip(self.device_combo.currentText())
+        if device := str(option.get("device") or ""):
+            self._restore_device(device)
 
         output_dir = option.get("output_dir")
         if output_dir:
             self.output_dir = str(output_dir)
-            if self.output_dir_label:
-                self.output_dir_label.setText(self.output_dir)
+            self.output_dir_label.setText(self.output_dir)
 
+        self._restore_class_weights(option)
+        self._sync_early_stopping_inputs()
+
+    def _restore_class_weights(self, option: dict[str, Any]) -> None:
         mode = option.get("class_weight_mode")
-        if self.class_weight_combo is not None and mode is not None:
+        if mode is not None:
             index = self.class_weight_combo.findData(str(mode))
             if index >= 0:
                 self.class_weight_combo.setCurrentIndex(index)
@@ -465,7 +417,6 @@ class TrainingSettingDialog(BaseDialog):
             for name, entry in self.class_weight_entries.items():
                 if name in custom:
                     entry.setText(str(custom[name]))
-        self._sync_early_stopping_inputs()
 
     def apply_recommendation(
         self,
@@ -496,6 +447,15 @@ class TrainingSettingDialog(BaseDialog):
         """Return recommendation fields explicitly edited in this dialog."""
         return frozenset(self._edited_recommendation_fields)
 
+    @property
+    def use_cpu(self) -> bool:
+        # Auto stays unresolved until the application handles the command.
+        return not self.device.startswith("cuda")
+
+    @property
+    def gpu_idx(self) -> int | None:
+        return self._gpu_index_from_device(self.device)
+
     def get_device_value(self) -> str:
         """Return the detached device choice without resolving local hardware."""
         return self.device
@@ -508,24 +468,16 @@ class TrainingSettingDialog(BaseDialog):
 
     def apply_proposed_values(self, values: dict[str, Any]) -> None:
         """Apply an explicit user/agent proposal after recommendation defaults."""
-        snapshot_values = dict(values)
-        if (
-            "evaluation_strategy" in snapshot_values
-            and "evaluation_option" not in snapshot_values
+        if "evaluation_strategy" in values and "evaluation_option" not in values:
+            values = {**values, "evaluation_option": values["evaluation_strategy"]}
+        self._load_settings_snapshot(values)
+        for key, field in (
+            ("epoch", TrainingRecommendationField.EPOCHS),
+            ("batch_size", TrainingRecommendationField.BATCH_SIZE),
+            ("learning_rate", TrainingRecommendationField.LEARNING_RATE),
+            ("optimizer", TrainingRecommendationField.OPTIMIZER),
+            ("evaluation_option", TrainingRecommendationField.EVALUATION_STRATEGY),
         ):
-            snapshot_values["evaluation_option"] = snapshot_values[
-                "evaluation_strategy"
-            ]
-        self._load_settings_snapshot(snapshot_values)
-        proposed_fields = {
-            "epoch": TrainingRecommendationField.EPOCHS,
-            "batch_size": TrainingRecommendationField.BATCH_SIZE,
-            "learning_rate": TrainingRecommendationField.LEARNING_RATE,
-            "optimizer": TrainingRecommendationField.OPTIMIZER,
-            "evaluation_option": TrainingRecommendationField.EVALUATION_STRATEGY,
-            "evaluation_strategy": TrainingRecommendationField.EVALUATION_STRATEGY,
-        }
-        for key, field in proposed_fields.items():
             if key in values:
                 self._track_recommendation_edit(field)
         if "device" in values:
@@ -533,21 +485,15 @@ class TrainingSettingDialog(BaseDialog):
 
     def _connect_recommendation_tracking(self) -> None:
         """Track actual user edits without treating programmatic fills as manual."""
-        for entry, field in (
-            (self.epoch_entry, TrainingRecommendationField.EPOCHS),
-            (self.bs_entry, TrainingRecommendationField.BATCH_SIZE),
-            (self.lr_entry, TrainingRecommendationField.LEARNING_RATE),
-        ):
-            if entry is not None:
-                entry.textEdited.connect(
-                    lambda _text, target=field: self._track_recommendation_edit(target)
-                )
-        if self.evaluation_combo is not None:
-            self.evaluation_combo.activated.connect(
-                lambda _index: self._track_recommendation_edit(
-                    TrainingRecommendationField.EVALUATION_STRATEGY
-                )
+        for field, entry in self._recommendation_entries.items():
+            entry.textEdited.connect(
+                lambda _text, target=field: self._track_recommendation_edit(target)
             )
+        self.evaluation_combo.activated.connect(
+            lambda _index: self._track_recommendation_edit(
+                TrainingRecommendationField.EVALUATION_STRATEGY
+            )
+        )
 
     def _track_recommendation_edit(
         self,
@@ -562,9 +508,8 @@ class TrainingSettingDialog(BaseDialog):
             self._accepted_resource_preview_receipt = None
         if field is TrainingRecommendationField.BATCH_SIZE:
             self._resource_preview_generation += 1
-            if self.resource_preview_note is not None:
-                self.resource_preview_note.clear()
-                self.resource_preview_note.hide()
+            self.resource_preview_note.clear()
+            self.resource_preview_note.hide()
         if value is None:
             self._recommendation_invalid_fields.add(field)
             return
@@ -578,62 +523,44 @@ class TrainingSettingDialog(BaseDialog):
         self,
         field: TrainingRecommendationField,
     ) -> int | float | str | None:
-        try:
-            if field is TrainingRecommendationField.EPOCHS:
-                return int(self.epoch_entry.text()) if self.epoch_entry else None
-            if field is TrainingRecommendationField.BATCH_SIZE:
-                return int(self.bs_entry.text()) if self.bs_entry else None
-            if field is TrainingRecommendationField.LEARNING_RATE:
-                return float(self.lr_entry.text()) if self.lr_entry else None
-        except ValueError:
-            return None
         if field is TrainingRecommendationField.OPTIMIZER:
             return str(getattr(self.optim, "__name__", self.optim) or "")
         if field is TrainingRecommendationField.EVALUATION_STRATEGY:
-            if self.evaluation_combo is None:
-                return None
             option = self.evaluation_combo.currentData()
             return str(getattr(option, "value", option) or "")
-        return None
+        text = self._recommendation_entries[field].text()
+        try:
+            return (
+                float(text)
+                if field is TrainingRecommendationField.LEARNING_RATE
+                else int(text)
+            )
+        except ValueError:
+            return None
 
     def _set_recommendation_field(
         self,
         field: TrainingRecommendationField,
         value: int | float | str,
     ) -> None:
-        if field is TrainingRecommendationField.EPOCHS and self.epoch_entry:
-            self.epoch_entry.setText(str(int(value)))
-            return
-        if field is TrainingRecommendationField.BATCH_SIZE and self.bs_entry:
-            self.bs_entry.setText(str(int(value)))
-            return
-        if field is TrainingRecommendationField.LEARNING_RATE and self.lr_entry:
-            self.lr_entry.setText(format(float(value), ".12g"))
-            return
         if field is TrainingRecommendationField.OPTIMIZER:
-            optimizer_name = str(value).strip().casefold()
-            selected = next(
-                (
-                    optimizer
-                    for name, optimizer in self.optim_classes.items()
-                    if name.casefold() == optimizer_name
-                ),
-                None,
-            )
+            selected = self._find_optimizer(str(value).strip())
             if selected is not None:
-                current_name = str(
-                    getattr(self.optim, "__name__", self.optim) or ""
-                ).casefold()
-                if current_name != optimizer_name:
+                if selected is not self.optim:
                     self.optim_params = {}
                 self.optim = selected
-                if self.opt_label is not None:
-                    self.opt_label.setText(
-                        self._optimizer_summary(selected, self.optim_params)
-                    )
-            return
-        if field is TrainingRecommendationField.EVALUATION_STRATEGY:
+                self.opt_label.setText(
+                    self._optimizer_summary(selected, self.optim_params)
+                )
+        elif field is TrainingRecommendationField.EVALUATION_STRATEGY:
             self._set_evaluation_option(value)
+        else:
+            text = (
+                format(float(value), ".12g")
+                if field is TrainingRecommendationField.LEARNING_RATE
+                else str(int(value))
+            )
+            self._recommendation_entries[field].setText(text)
 
     @staticmethod
     def _gpu_index_from_device(device: str) -> int | None:
@@ -652,8 +579,6 @@ class TrainingSettingDialog(BaseDialog):
         normalized = str(device or "auto").strip().lower()
         if normalized == "cpu":
             return "cpu"
-        if normalized == "auto":
-            return "auto"
         if normalized == "cuda":
             return "cuda:0"
         if normalized.startswith("cuda:"):
@@ -668,6 +593,17 @@ class TrainingSettingDialog(BaseDialog):
         if normalized == "cpu":
             return "CPU"
         return f"GPU {TrainingSettingDialog._gpu_index_from_device(normalized) or 0}"
+
+    def _find_optimizer(self, name: str):
+        key = name.casefold()
+        return next(
+            (
+                cls
+                for label, cls in self.optim_classes.items()
+                if label.casefold() == key
+            ),
+            None,
+        )
 
     @staticmethod
     def _optimizer_summary(optim: Any, optim_params: dict[str, Any]) -> str:
@@ -827,7 +763,6 @@ class TrainingSettingDialog(BaseDialog):
             layout.addWidget(lbl, row, 0)
             layout.addWidget(field, row, 1)
 
-        # Entries with default values for easier testing
         epoch_entry = QLineEdit("10")
         self.epoch_entry = epoch_entry
         epoch_entry.setObjectName("TrainingEpochsInput")
@@ -842,6 +777,12 @@ class TrainingSettingDialog(BaseDialog):
         self.lr_entry = lr_entry
         lr_entry.setObjectName("TrainingLearningRateInput")
         add_simple_row(optimization_layout, 0, "Learning rate", lr_entry)
+
+        self._recommendation_entries = {
+            TrainingRecommendationField.EPOCHS: epoch_entry,
+            TrainingRecommendationField.BATCH_SIZE: bs_entry,
+            TrainingRecommendationField.LEARNING_RATE: lr_entry,
+        }
 
         # Optimizer
         opt_label = QLineEdit()
@@ -900,10 +841,13 @@ class TrainingSettingDialog(BaseDialog):
         early_stopping.toggled.connect(self._sync_early_stopping_inputs)
         patience = QLineEdit("3")
         self.early_stopping_patience_entry = patience
-        add_simple_row(early_stopping_layout, 1, "Patience", patience)
+        patience_label = add_simple_row(early_stopping_layout, 1, "Patience", patience)
         min_delta = QLineEdit("0")
         self.early_stopping_min_delta_entry = min_delta
-        add_simple_row(early_stopping_layout, 2, "Minimum improvement", min_delta)
+        delta_label = add_simple_row(
+            early_stopping_layout, 2, "Minimum improvement", min_delta
+        )
+        self._early_stopping_inputs = (patience, min_delta, patience_label, delta_label)
         validation_status = QLabel("")
         validation_status.setObjectName("TrainingValidationStatus")
         validation_status.setWordWrap(True)
@@ -925,11 +869,7 @@ class TrainingSettingDialog(BaseDialog):
             optimization_layout, 2, "Class loss weighting", class_weight_combo
         )
         class_weight_combo.currentIndexChanged.connect(self._sync_class_weight_rows)
-        class_map = (
-            self.initial_option.get("class_map", {})
-            if isinstance(self.initial_option, dict)
-            else {}
-        )
+        class_map = (self.initial_option or {}).get("class_map", {})
         row = 3
         if isinstance(class_map, dict):
             for _, name in sorted(class_map.items()):
@@ -985,63 +925,33 @@ class TrainingSettingDialog(BaseDialog):
 
     def _sync_class_weight_rows(self, _index: int | None = None) -> None:
         """Show class multipliers only when their Custom policy uses them."""
-        custom = (
-            self.class_weight_combo is not None
-            and self.class_weight_combo.currentData() == ClassWeightMode.CUSTOM.value
-        )
+        custom = self.class_weight_combo.currentData() == ClassWeightMode.CUSTOM.value
         for widget in self._class_weight_row_widgets:
             widget.setVisible(custom)
 
     def _sync_early_stopping_inputs(self, _value: object = None) -> None:
         """Keep an invalid Last epoch combination out of the visible form."""
-        validation_available = self._validation_samples_available is True
-        valid_evaluation = bool(
-            self.evaluation_combo is not None
-            and self.evaluation_combo.currentData() is not TrainingEvaluation.LAST_EPOCH
-        )
-        enabled = bool(
-            self.early_stopping_check is not None
-            and self.early_stopping_check.isChecked()
-            and validation_available
-            and valid_evaluation
-        )
-        unavailable = not validation_available
-        if (
-            self.evaluation_combo is not None
-            and self.evaluation_combo.currentData() is TrainingEvaluation.LAST_EPOCH
-            and self.early_stopping_check is not None
-        ):
-            self.early_stopping_check.setChecked(False)
-        if unavailable and self.early_stopping_check is not None:
-            self.early_stopping_check.setChecked(False)
-        if self.early_stopping_check is not None:
-            self.early_stopping_check.setEnabled(valid_evaluation and not unavailable)
-        if self.validation_status_label is not None:
-            if not valid_evaluation:
-                self.validation_status_label.setText(
-                    "Select a validation-based Evaluation option to enable early "
-                    "stopping."
-                )
-            elif validation_available:
-                self.validation_status_label.clear()
-            else:
-                self.validation_status_label.setText(
-                    "Close this dialog and configure a validation split in Data "
-                    "Splitting to enable early stopping."
-                )
-            self.validation_status_label.setVisible(
-                bool(self.validation_status_label.text())
+        if self.evaluation_combo.currentData() is TrainingEvaluation.LAST_EPOCH:
+            message = (
+                "Select a validation-based Evaluation option to enable early stopping."
             )
-        entries = (
-            self.early_stopping_patience_entry,
-            self.early_stopping_min_delta_entry,
-        )
-        for entry in entries:
-            if entry is not None:
-                entry.setEnabled(enabled)
-        for label in self.findChildren(QLabel, "TrainingSettingLabel"):
-            if label.buddy() is not None and label.buddy() in entries:
-                label.setEnabled(enabled)
+        elif not self._validation_samples_available:
+            message = (
+                "Close this dialog and configure a validation split in Data "
+                "Splitting to enable early stopping."
+            )
+        else:
+            message = ""
+        check = self.early_stopping_check
+        if message and check.isChecked():
+            # Unchecking emits toggled and completes this update.
+            check.setChecked(False)
+            return
+        check.setEnabled(not message)
+        self.validation_status_label.setText(message)
+        self.validation_status_label.setVisible(bool(message))
+        for widget in self._early_stopping_inputs:
+            widget.setEnabled(check.isChecked())
 
     def set_optimizer(self):
         """Open the optimizer setting dialog and apply the result."""
@@ -1056,23 +966,30 @@ class TrainingSettingDialog(BaseDialog):
                 self._resource_preview_generation += 1
                 self.optim = optim
                 self.optim_params = dict(optim_params or {})
-                if self.opt_label:
-                    self.opt_label.setText(
-                        self._optimizer_summary(optim, self.optim_params)
-                    )
+                self.opt_label.setText(
+                    self._optimizer_summary(optim, self.optim_params)
+                )
                 self._track_recommendation_edit(TrainingRecommendationField.OPTIMIZER)
                 self._schedule_resource_preview()
 
+    def _restore_device(self, device: str) -> None:
+        """Restore a saved choice without querying hardware or triggering user edits."""
+        self.device = self._normalize_device_value(device)
+        combo = self.device_combo
+        with QSignalBlocker(combo):
+            index = combo.findData(self.device)
+            if index < 0:
+                combo.addItem(self._device_display_name(self.device), self.device)
+                index = combo.count() - 1
+            combo.setCurrentIndex(index)
+        combo.setToolTip(combo.currentText())
+
     def _on_device_changed(self, _index: int) -> None:
         """Update only this dialog's draft and invalidate device-sensitive advice."""
-        if self.device_combo is None:
-            return
         device = self.device_combo.currentData()
         if device == self.device:
             return
         self.device = device
-        self.use_cpu = not device.startswith("cuda")
-        self.gpu_idx = self._gpu_index_from_device(device)
         self._accepted_resource_preview_receipt = None
         self._resource_preview_generation += 1
         self._refresh_recommendation_for_device()
@@ -1082,11 +999,8 @@ class TrainingSettingDialog(BaseDialog):
         if self._recommendation is None:
             return
         provider = self._device_recommendation_provider
-        if provider is None:
-            self._device_recommendation_refresh_failed = True
-            return
         try:
-            recommendation = provider(self.device)
+            recommendation = provider(self.device) if provider is not None else None
         except Exception:
             recommendation = None
         if not isinstance(recommendation, TrainingRecommendation):
@@ -1098,32 +1012,28 @@ class TrainingSettingDialog(BaseDialog):
 
     def _initialize_resource_preview(self) -> None:
         """Start advisory refinement after deterministic fields are visible."""
+        if (
+            self._resource_preview_request_template is None
+            or self._resource_preview_dispatcher is None
+        ):
+            return
         preview_timer = QTimer(self)
         self._resource_preview_timer = preview_timer
         preview_timer.setSingleShot(True)
         preview_timer.setInterval(150)
         preview_timer.timeout.connect(self._dispatch_resource_preview)
-        if (
-            self._resource_preview_request_template is not None
-            and self._resource_preview_dispatcher is not None
-        ):
-            preview_timer.start(0)
+        preview_timer.start(0)
 
     def _schedule_resource_preview(self) -> None:
-        timer = self._resource_preview_timer
-        if (
-            timer is not None
-            and self._resource_preview_request_template is not None
-            and self._resource_preview_dispatcher is not None
-        ):
-            timer.start()
+        if self._resource_preview_timer is not None:
+            self._resource_preview_timer.start()
 
     def build_training_resource_preview_request(
         self,
     ) -> TrainingResourcePreviewRequest | None:
         """Snapshot current draft fields and advance the dialog generation."""
         template = self._resource_preview_request_template
-        if template is None or self.bs_entry is None:
+        if template is None:
             return None
         try:
             batch_size = int(self.bs_entry.text())
@@ -1163,7 +1073,6 @@ class TrainingSettingDialog(BaseDialog):
             or result.publication_generation != template.publication_generation
             or TrainingRecommendationField.BATCH_SIZE
             in self._edited_recommendation_fields
-            or self.bs_entry is None
         ):
             return False
         try:
@@ -1177,17 +1086,16 @@ class TrainingSettingDialog(BaseDialog):
             return False
         self.bs_entry.setText(str(result.suggested_batch_size))
         self._accepted_resource_preview_receipt = result.receipt
-        if self.resource_preview_note is not None:
-            self.resource_preview_note.setText(
-                result.warning
-                or (
-                    f"Batch size was adjusted to {result.suggested_batch_size} "
-                    "for the available GPU memory."
-                )
+        self.resource_preview_note.setText(
+            result.warning
+            or (
+                f"Batch size was adjusted to {result.suggested_batch_size} "
+                "for the available GPU memory."
             )
-            self.resource_preview_note.show()
-            self.resource_preview_note.updateGeometry()
-            self._fit_dialog_to_content()
+        )
+        self.resource_preview_note.show()
+        self.resource_preview_note.updateGeometry()
+        self._fit_dialog_to_content()
         return True
 
     def set_output_dir(self):
@@ -1195,8 +1103,7 @@ class TrainingSettingDialog(BaseDialog):
         filepath = QFileDialog.getExistingDirectory(self, "Select Output Directory")
         if filepath:
             self.output_dir = filepath
-            if self.output_dir_label:
-                self.output_dir_label.setText(filepath)
+            self.output_dir_label.setText(filepath)
 
     def accept(self):
         """Validate all inputs, build TrainingOption, and accept the dialog.
@@ -1214,72 +1121,28 @@ class TrainingSettingDialog(BaseDialog):
             )
             return
 
-        if (
-            not self.evaluation_combo
-            or not self.epoch_entry
-            or not self.bs_entry
-            or not self.lr_entry
-            or not self.checkpoint_entry
-            or not self.repeat_entry
-            or not self.early_stopping_check
-            or not self.early_stopping_patience_entry
-            or not self.early_stopping_min_delta_entry
-        ):
-            return
-
         selected_evaluation = self.evaluation_combo.currentData()
         evaluation_option = (
             selected_evaluation
             if isinstance(selected_evaluation, TrainingEvaluation)
             else TrainingEvaluation.VAL_LOSS
         )
-        class_weight_mode = (
-            self.class_weight_combo.currentData()
-            if self.class_weight_combo is not None
-            else ClassWeightMode.OFF.value
-        )
-
+        class_weight_mode = self.class_weight_combo.currentData()
+        initial = self.initial_option or {}
         try:
-            # Validate inputs
-            try:
-                epoch = int(self.epoch_entry.text())
-                bs = int(self.bs_entry.text())
-                ckpt = int(self.checkpoint_entry.text())
-                repeat = int(self.repeat_entry.text())
-                early_patience = int(self.early_stopping_patience_entry.text())
-                lr = float(self.lr_entry.text())
-                early_min_delta = float(self.early_stopping_min_delta_entry.text())
-            except ValueError as e:
-                msg = (
-                    "Training epochs, Batch Size, Checkpoint, Repeat must be "
-                    "integers.\n"
-                    "Learning Rate must be Float."
-                )
-                raise ValueError(msg) from e
-
-            if epoch <= 0 or bs <= 0:
-                # Reuse this dialog's validation handler, without a one-call helper.
-                raise ValueError(  # noqa: TRY301
-                    "Training epochs and Batch Size must be positive."
-                )
-
             self.training_option = TrainingOption(
                 self.output_dir,
                 self.optim,
                 self.optim_params,
                 self.use_cpu,
                 self.gpu_idx,
-                epoch,
-                bs,
-                lr,
-                ckpt,
-                evaluation_option,
-                repeat,
-                seed=(
-                    self.initial_option.get("seed")
-                    if isinstance(self.initial_option, dict)
-                    else None
-                ),
+                epoch=int(self.epoch_entry.text()),
+                bs=int(self.bs_entry.text()),
+                lr=float(self.lr_entry.text()),
+                checkpoint_epoch=int(self.checkpoint_entry.text()),
+                evaluation_option=evaluation_option,
+                repeat_num=int(self.repeat_entry.text()),
+                seed=initial.get("seed"),
                 class_weight_mode=class_weight_mode,
                 custom_class_weights=(
                     {
@@ -1289,14 +1152,12 @@ class TrainingSettingDialog(BaseDialog):
                     if class_weight_mode == ClassWeightMode.CUSTOM.value
                     else {}
                 ),
-                class_map_fingerprint_value=(
-                    self.initial_option.get("class_map_fingerprint")
-                    if isinstance(self.initial_option, dict)
-                    else None
-                ),
+                class_map_fingerprint_value=initial.get("class_map_fingerprint"),
                 early_stopping_enabled=self.early_stopping_check.isChecked(),
-                early_stopping_patience=early_patience,
-                early_stopping_min_delta=early_min_delta,
+                early_stopping_patience=int(self.early_stopping_patience_entry.text()),
+                early_stopping_min_delta=float(
+                    self.early_stopping_min_delta_entry.text()
+                ),
             )
             super().accept()
         except ValueError:

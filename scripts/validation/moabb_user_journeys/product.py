@@ -1,0 +1,652 @@
+"""ApplicationService-backed review and user-journey execution."""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from scripts.validation.training_evidence_fixture import training_record_manifests
+
+from .evidence import (
+    artifact_record,
+    empty_dataset_evidence,
+    evaluate_quality_acceptance,
+    persist_training_curves,
+    showcase_quality_complete,
+)
+
+if TYPE_CHECKING:
+    from XBrainLab.backend.application import ApplicationService, Command, CommandResult
+
+
+APPROVED_IMPORT_DECISIONS = ("safe", "needs_confirmation")
+
+
+class ProductCommandError(RuntimeError):
+    """A structured product command failed."""
+
+    def __init__(self, stage: str, result: Any):
+        self.stage = stage
+        self.result = result
+        super().__init__(f"{stage}: {result.message}")
+
+
+def run_import_review(
+    execute: Callable[[str, Command], CommandResult], dataset: Mapping[str, Any]
+) -> tuple[CommandResult, CommandResult, CommandResult]:
+    """Use the same read-only commands for Qt review and training admission."""
+    from XBrainLab.backend import application as app
+
+    source = dataset["import"]
+    scan = execute(
+        "scan",
+        app.ScanSourceCommand(
+            source_path=source["source_path"], source_hint=source["source_hint"]
+        ),
+    )
+    preview = execute(
+        "preview", app.PreviewInterpretationCommand(choices=source["choices"])
+    )
+    validation = execute("validate", app.ValidateInterpretationCommand())
+    return scan, preview, validation
+
+
+def run_dataset_journey(
+    dataset: dict[str, Any],
+    *,
+    run_root: Path,
+    source_artifacts: list[dict[str, Any]],
+    execution_profile: str,
+    confirm_resource_plan: bool,
+    service: ApplicationService,
+) -> dict[str, Any]:
+    """Replay the command spine on the live service owned by the capture."""
+    if execution_profile not in {"smoke", "showcase"}:
+        raise ValueError("execution_profile must be smoke or showcase")
+    from XBrainLab.backend import application as app
+    from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
+
+    dataset_dir = run_root / dataset["id"]
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    evidence = empty_dataset_evidence(
+        dataset,
+        source_artifacts=source_artifacts,
+        execution_profile=execution_profile,
+    )
+    trace = evidence["command_trace"]
+    total_started = time.perf_counter()
+    current_stage = "initialize"
+    execute = partial(
+        execute_product_command,
+        service,
+        trace=trace,
+        confirm_resource_plan=confirm_resource_plan,
+    )
+    try:
+        _set_reproducible_seed(int(evidence["seed"]))
+
+        current_stage = "import"
+        stage_started = time.perf_counter()
+        _, _, validation = run_import_review(execute, dataset)
+        decision = validation.diagnostics.get("validation_decision")
+        evidence["import"]["validation_decision"] = decision
+        verdict = decision.get("decision") if isinstance(decision, dict) else None
+        if verdict not in APPROVED_IMPORT_DECISIONS:
+            evidence["failures"].append(
+                {
+                    "stage": "validate",
+                    "type": "validation_decision",
+                    "message": f"Dataset import did not pass review (decision={verdict!r}).",
+                    "recoverable": True,
+                }
+            )
+            return evidence
+        applied = execute("apply", app.ApplyInterpretationCommand(confirmed=True))
+        evidence["import"]["applied"] = True
+        evidence["import"]["applied_state"] = _state_section(applied, "interpretation")
+        recipe_path = dataset_dir / "import-recipe.json"
+        execute(
+            "save_recipe",
+            app.SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+        )
+        evidence["import"]["recipe_artifact"] = artifact_record(
+            recipe_path, kind="import_recipe"
+        )
+        evidence["timings"]["import"] = time.perf_counter() - stage_started
+
+        current_stage = "preprocess"
+        stage_started = time.perf_counter()
+        for operation in dataset["workflow"]["preprocessing"]:
+            command_args = dict(operation)
+            result = execute(
+                f"preprocess:{command_args['operation']}",
+                app.PreprocessCommand(**command_args),
+            )
+            evidence["preprocessing"].append(
+                {
+                    "command": command_args,
+                    "state": _state_section(result, "preprocessed"),
+                }
+            )
+        evidence["timings"]["preprocess"] = time.perf_counter() - stage_started
+
+        for current_stage, command, section in (
+            ("epoch", app.CreateEpochCommand, "epoch"),
+            ("split", app.SaveDatasetSplitCommand, "dataset"),
+        ):
+            stage_started = time.perf_counter()
+            result = execute(
+                current_stage, command(**dataset["workflow"][current_stage])
+            )
+            evidence[current_stage]["state"] = _state_section(result, section)
+            evidence[current_stage]["diagnostics"] = dict(result.diagnostics)
+            evidence["timings"][current_stage] = time.perf_counter() - stage_started
+
+        current_stage = "training"
+        stage_started = time.perf_counter()
+        model = evidence["model"]
+        training_output = dataset_dir / "training"
+        repeat_count = int(model.get("repeat", 1))
+        base_seed = int(evidence["seed"])
+        expected_repeat_seeds = [
+            base_seed + repeat_index for repeat_index in range(repeat_count)
+        ]
+        configured = execute(
+            "configure_training",
+            app.ConfigureTrainingCommand(
+                model_name=model["name"],
+                device=model["device"],
+                epoch=model["epochs"],
+                batch_size=model["batch_size"],
+                learning_rate=model["learning_rate"],
+                optimizer=model["optimizer"],
+                evaluation_option=model["evaluation_option"],
+                output_dir=str(training_output),
+                save_checkpoints_every=0,
+                repeat=repeat_count,
+                seed=base_seed,
+            ),
+        )
+        model["resolved_training_state"] = _state_section(configured, "training")
+        model["actual_device"] = (
+            model["resolved_training_state"].get("training_option", {}).get("device")
+            if isinstance(model["resolved_training_state"], dict)
+            else None
+        )
+        _verify_configured_training_seeds(
+            model["resolved_training_state"],
+            expected_seeds=expected_repeat_seeds,
+        )
+        existing_training_records = set(training_record_manifests(training_output))
+        execute(
+            "configure_saliency",
+            app.SaliencyCommand(params=dict(evidence["saliency"]["params"])),
+        )
+        trained = execute("train", app.TrainCommand(confirmed=True, interactive=False))
+        model["terminal_training_state"] = _state_section(trained, "training")
+        wait_for_background_tasks(service, timeout=1800.0)
+        persisted_repeat_seeds = _verify_persisted_training_seeds(
+            training_output,
+            expected_seeds=expected_repeat_seeds,
+            ignored_record_paths=existing_training_records,
+        )
+        model["reproducibility"] = {
+            "base_seed": base_seed,
+            "derivation": "base_seed + zero_based_repeat_index",
+            "configured_training_state_verified": True,
+            "persisted_train_records_verified": True,
+            "repeat_seeds": persisted_repeat_seeds,
+        }
+        evidence["timings"]["training"] = time.perf_counter() - stage_started
+
+        current_stage = "saliency"
+        stage_started = time.perf_counter()
+        execute(
+            "compute_saliency",
+            app.SaliencyCommand(params=dict(evidence["saliency"]["params"])),
+        )
+        wait_for_background_tasks(service, timeout=1800.0)
+        saliency_status = (
+            service.get_view_publication().state.visualization.post_training_saliency
+        )
+        if saliency_status.phase is not PostTrainingSaliencyPhase.SUCCEEDED:
+            raise RuntimeError(  # noqa: TRY301 - recorded by the journey stage boundary
+                f"Saliency computation did not succeed: {saliency_status.phase.value}."
+            )
+        evidence["timings"]["saliency"] = time.perf_counter() - stage_started
+
+        current_stage = "evaluation"
+        stage_started = time.perf_counter()
+        history = execute("training_history", app.QueryStateCommand("training_history"))
+        evaluation = execute("evaluate", app.EvaluateCommand())
+        saliency = execute("saliency_query", app.SaliencyCommand())
+        held_out_evaluations = _held_out_evaluations(
+            service,
+            evaluation.diagnostics,
+        )
+        evidence["metrics"] = {
+            "training_history": dict(history.diagnostics),
+            "evaluation_summary": dict(evaluation.diagnostics),
+            "held_out_evaluations": held_out_evaluations,
+        }
+        evidence["quality_acceptance"] = evaluate_quality_acceptance(
+            dataset["workflow"]["quality_acceptance"],
+            held_out_evaluations,
+        )
+        curve_artifact = persist_training_curves(
+            dataset_dir / "training-curves.json",
+            training_history=history.diagnostics,
+        )
+        if curve_artifact is not None:
+            evidence["training_curves"].append(curve_artifact)
+        evidence["saliency"]["query"] = dict(saliency.diagnostics)
+        saliency_artifacts, saliency_export = _persist_saliency_artifacts(
+            service,
+            dataset_dir / "saliency",
+            requested_methods=evidence["saliency"]["methods"],
+            max_artifact_bytes=int(
+                dataset["workflow"]["saliency"]["max_artifact_bytes"]
+            ),
+        )
+        evidence["saliency"]["artifacts"] = saliency_artifacts
+        evidence["saliency"]["artifact_export"] = saliency_export
+        evidence["timings"]["evaluation"] = time.perf_counter() - stage_started
+        if execution_profile == "showcase" and showcase_quality_complete(evidence):
+            evidence["quality_evidence_status"] = "complete"
+    except ProductCommandError as exc:
+        evidence["failures"].append(_failure_from_result(exc.stage, exc.result))
+    except Exception as exc:
+        evidence["failures"].append(_failure_from_exception(current_stage, exc))
+    finally:
+        try:
+            wait_for_background_tasks(service, timeout=30.0)
+        except Exception as exc:
+            evidence["failures"].append(_failure_from_exception("cleanup", exc))
+        evidence["timings"]["total"] = time.perf_counter() - total_started
+        if evidence["failures"] and execution_profile == "showcase":
+            evidence["quality_evidence_status"] = "failed"
+    return evidence
+
+
+def execute_product_command(
+    service: Any,
+    stage: str,
+    command: Any,
+    *,
+    trace: list[dict[str, Any]],
+    confirm_resource_plan: bool,
+) -> Any:
+    def dispatch(name: str, request: Any) -> Any:
+        started = time.perf_counter()
+        result = service.execute(request)
+        trace.append(_trace_result(name, result, time.perf_counter() - started))
+        return result
+
+    result = dispatch(stage, command)
+    error_type = getattr(getattr(result, "error_type", None), "value", "")
+    if not result.ok and error_type == "confirmation_required":
+        challenge = (
+            result.diagnostics.get("resource_preflight", {})
+            .get("confirmation_challenge", {})
+            .get("challenge_id")
+        )
+        if (
+            challenge
+            and confirm_resource_plan
+            and hasattr(command, "resource_preflight_confirmed")
+        ):
+            approved = replace(
+                command,
+                resource_preflight_confirmed=True,
+                resource_preflight_token=challenge,
+            )
+            result = dispatch(f"{stage}:resource_confirmed", approved)
+    if not result.ok:
+        raise ProductCommandError(stage, result)
+    return result
+
+
+def _trace_result(stage: str, result: Any, duration: float) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "command": result.command_name,
+        "status": getattr(result.status, "value", str(result.status)),
+        "message": result.message,
+        "error_type": getattr(result.error_type, "value", str(result.error_type)),
+        "recoverable": result.recoverable,
+        "duration_seconds": duration,
+        "diagnostics": dict(result.diagnostics),
+    }
+
+
+def _state_section(result: Any, section: str) -> dict[str, Any]:
+    state = result.to_internal_dict().get("state", {})
+    value = state.get(section, {}) if isinstance(state, dict) else {}
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _failure_from_result(stage: str, result: Any) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "type": getattr(result.error_type, "value", str(result.error_type)),
+        "message": str(result.error_message or result.message),
+        "recoverable": bool(result.recoverable),
+        "diagnostics": dict(result.diagnostics),
+    }
+
+
+def _failure_from_exception(stage: str, exc: Exception) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "type": type(exc).__name__,
+        "message": str(exc),
+        "recoverable": True,
+    }
+
+
+def _set_reproducible_seed(seed: int) -> None:
+    random.seed(seed)
+    import numpy as np
+    import torch
+
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+def _verify_persisted_training_seeds(
+    training_output: Path,
+    *,
+    expected_seeds: list[int],
+    ignored_record_paths: set[Path] | None = None,
+) -> list[int]:
+    """Read safe TrainRecord artifacts and verify every derived repeat seed."""
+    from scripts.validation.capture_artifacts import publication_io_path
+    from XBrainLab.backend.training.record.artifact_store import (
+        TRAINING_RECORD_ARTIFACT_TYPE,
+        read_json_npz_artifact,
+    )
+
+    ignored = {publication_io_path(path) for path in ignored_record_paths or ()}
+    observed_by_repeat: dict[int, list[int]] = {}
+    for record_path in training_record_manifests(training_output):
+        if record_path in ignored:
+            continue
+        match = re.fullmatch(r"Repeat-(\d+)", record_path.parent.name)
+        if match is None:
+            continue
+        repeat_index = int(match.group(1))
+        payload, _arrays = read_json_npz_artifact(
+            record_path,
+            expected_artifact_type=TRAINING_RECORD_ARTIFACT_TYPE,
+        )
+        seed = payload.get("seed")
+        if type(seed) is not int:
+            raise RuntimeError(
+                f"Persisted TrainRecord seed is invalid for repeat {repeat_index}."
+            )
+        observed_by_repeat.setdefault(repeat_index, []).append(seed)
+
+    expected_repeats = set(range(len(expected_seeds)))
+    observed_seeds = [
+        observed_by_repeat[index][0]
+        for index in range(len(expected_seeds))
+        if index in observed_by_repeat
+    ]
+    seeds_match = all(
+        index in observed_by_repeat
+        and all(seed == expected_seed for seed in observed_by_repeat[index])
+        for index, expected_seed in enumerate(expected_seeds)
+    )
+    if set(observed_by_repeat) != expected_repeats or not seeds_match:
+        raise RuntimeError(
+            "Persisted TrainRecord seeds do not match the configured repeat seeds: "
+            f"expected {expected_seeds}, observed {observed_by_repeat}."
+        )
+    return observed_seeds
+
+
+def _verify_configured_training_seeds(
+    training_state: dict[str, Any],
+    *,
+    expected_seeds: list[int],
+) -> None:
+    """Require the application state to confirm the exact requested seed plan."""
+    training_option = training_state.get("training_option")
+    observed_seeds = (
+        training_option.get("repeat_seeds")
+        if isinstance(training_option, dict)
+        else None
+    )
+    observed_base_seed = (
+        training_option.get("seed") if isinstance(training_option, dict) else None
+    )
+    expected_base_seed = expected_seeds[0] if expected_seeds else None
+    if observed_base_seed != expected_base_seed or observed_seeds != expected_seeds:
+        raise RuntimeError(
+            "Configured training state does not verify the requested repeat seeds: "
+            f"expected {expected_seeds}, observed {observed_seeds}."
+        )
+
+
+def _held_out_evaluations(
+    service: Any,
+    evaluation_summary: dict[str, Any],
+) -> list[dict[str, Any]]:
+    import numpy as np
+    from sklearn.metrics import (
+        accuracy_score,
+        balanced_accuracy_score,
+        precision_recall_fscore_support,
+        roc_auc_score,
+    )
+
+    from XBrainLab.backend import application as app
+
+    publication = service.get_view_publication()
+    plans = evaluation_summary.get("plans")
+    if not isinstance(plans, list):
+        return []
+    evaluations: list[dict[str, Any]] = []
+    for fallback_index, plan in enumerate(plans):
+        if not isinstance(plan, dict) or int(plan.get("finished_run_count", 0)) < 1:
+            continue
+        identity = plan.get("identity")
+        plan_index = (
+            int(identity["plan_index"])
+            if isinstance(identity, dict) and "plan_index" in identity
+            else fallback_index
+        )
+        request = app.EvaluationRenderRequest(
+            publication_generation=publication.generation,
+            selection=app.EvaluationPlanIdentity(plan_index=plan_index),
+            trainer_identity=publication.training_boundary.trainer_identity,
+            split_specification_fingerprint=(
+                publication.state.dataset.split_specification_fingerprint
+            ),
+            split_epoch_revision=publication.state.dataset.split_epoch_revision,
+            split="test",
+        )
+        render = service.get_evaluation_render(request)
+        labels = np.asarray(render.data.labels)
+        outputs = np.asarray(render.data.outputs)
+        predicted = outputs.argmax(axis=1)
+        class_count = int(outputs.shape[1])
+        observed_classes, observed_counts = np.unique(labels, return_counts=True)
+        probabilities = _softmax(outputs)
+        auc: float | None
+        try:
+            if class_count == 2:
+                auc = float(roc_auc_score(labels, probabilities[:, 1]))
+            else:
+                auc = float(
+                    roc_auc_score(
+                        labels,
+                        probabilities,
+                        labels=np.arange(class_count),
+                        multi_class="ovr",
+                    )
+                )
+        except ValueError:
+            auc = None
+        evaluations.append(
+            {
+                "plan_index": plan_index,
+                "split": render.data.evaluation_split,
+                "test_prediction_read_count": 1,
+                "sample_count": int(labels.size),
+                "model_class_count": class_count,
+                "observed_class_count": int(observed_classes.size),
+                "class_distribution": {
+                    str(int(label)): int(count)
+                    for label, count in zip(
+                        observed_classes,
+                        observed_counts,
+                        strict=True,
+                    )
+                },
+                "baselines": {
+                    "chance_baseline": 1.0 / class_count,
+                    "majority_baseline": float(observed_counts.max() / labels.size),
+                    "auc_chance_baseline": 0.5,
+                },
+                "metrics": {
+                    "accuracy": float(accuracy_score(labels, predicted)),
+                    "balanced_accuracy": float(
+                        balanced_accuracy_score(labels, predicted)
+                    ),
+                    # Keep absent classes in the macro mean with a silent zero.
+                    "macro_f1": float(
+                        precision_recall_fscore_support(
+                            labels,
+                            predicted,
+                            labels=np.arange(class_count),
+                            average="macro",
+                            warn_for=(),
+                        )[2]
+                    ),
+                    "roc_auc_ovr": auc,
+                },
+                "per_class_metrics": {
+                    str(key): dict(value) for key, value in render.data.metrics.items()
+                },
+                "class_labels": {
+                    str(key): value for key, value in render.data.class_labels.items()
+                },
+                "valid": (
+                    render.data.evaluation_split == "test"
+                    and labels.size > 0
+                    and observed_classes.size == class_count
+                ),
+            }
+        )
+    return evaluations
+
+
+def _softmax(outputs: Any) -> Any:
+    import numpy as np
+
+    shifted = outputs - np.max(outputs, axis=1, keepdims=True)
+    exponentials = np.exp(shifted)
+    return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+
+def _persist_saliency_artifacts(
+    service: Any,
+    output_dir: Path,
+    *,
+    requested_methods: list[str],
+    max_artifact_bytes: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    import numpy as np
+
+    from XBrainLab.backend import application as app
+    from XBrainLab.backend.training.record.artifact_store import _write_numeric_archive
+
+    publication = service.get_view_publication()
+    coverage = publication.state.visualization.saliency_coverage
+    requested = set(requested_methods)
+    artifacts: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    estimated_bytes = 0
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for run in coverage:
+        for method in run.methods:
+            if method.method not in requested or not method.complete:
+                continue
+            request = app.SaliencyRenderRequest(
+                publication_generation=publication.generation,
+                run=app.SaliencyRunIdentity(
+                    plan=app.SaliencyPlanIdentity(plan_index=run.plan_index),
+                    run_index=run.run_index,
+                ),
+                method=method.method,
+                normalize=False,
+            )
+            render = service.get_saliency_render(request)
+            arrays = {
+                f"class_{index:03d}": np.asarray(values)
+                for index, values in enumerate(render.data.saliency_by_class.values())
+            }
+            if not arrays or any(array.size == 0 for array in arrays.values()):
+                continue
+            method_bytes = sum(int(array.nbytes) for array in arrays.values())
+            if estimated_bytes + method_bytes > max_artifact_bytes:
+                skipped.append(
+                    {
+                        "method": method.method,
+                        "plan_index": run.plan_index,
+                        "run_index": run.run_index,
+                        "reason": "saliency_artifact_budget_exceeded",
+                        "estimated_uncompressed_bytes": method_bytes,
+                    }
+                )
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "-", method.method.casefold()).strip("-")
+            path = output_dir / (
+                f"plan-{run.plan_index:02d}-run-{run.run_index:02d}-{slug}.npz"
+            )
+            temporary = path.with_name(f"{path.name}.part")
+            try:
+                with temporary.open("wb") as handle:
+                    _write_numeric_archive(handle, arrays)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            estimated_bytes += method_bytes
+            artifacts.append(
+                artifact_record(
+                    path,
+                    kind="saliency",
+                    source="application_service_saliency_render",
+                    method=method.method,
+                    plan_index=run.plan_index,
+                    run_index=run.run_index,
+                    source_split=render.data.source_split,
+                    array_shapes={
+                        key: list(value.shape) for key, value in arrays.items()
+                    },
+                )
+            )
+    return artifacts, {
+        "max_artifact_bytes": max_artifact_bytes,
+        "estimated_uncompressed_bytes": estimated_bytes,
+        "written_bytes": sum(item["size_bytes"] for item in artifacts),
+        "verified_methods": sorted(
+            {str(item["method"]) for item in artifacts if item.get("method")}
+        ),
+        "skipped": skipped,
+    }
+
+
+def wait_for_background_tasks(service: ApplicationService, *, timeout: float) -> None:
+    if service.wait_for_background_tasks(timeout=timeout) is False:
+        raise TimeoutError("ApplicationService background work did not become idle")

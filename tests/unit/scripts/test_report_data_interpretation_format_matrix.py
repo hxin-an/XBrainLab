@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import json
-import sys
 from pathlib import Path
 
 import mne
 import numpy as np
 import pytest
 
-from scripts.dev import report_data_interpretation_format_matrix as format_matrix
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation import report_data_interpretation_format_matrix as format_matrix
+from scripts.validation.report_data_interpretation_format_matrix import (
     REAL_WORKFLOW_CASES,
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,
@@ -20,10 +18,8 @@ from scripts.dev.report_data_interpretation_format_matrix import (
     _reviewed_choice_evidence,
     _workflow_choices,
     build_format_capability_snapshot,
-    build_import_loading_profile,
     build_real_workflow_snapshot,
     capture_public_fixture_facts,
-    render_markdown,
     run_real_workflow_case,
     summarize_real_workflow_results,
 )
@@ -35,152 +31,83 @@ def test_source_entry_resolution_rewrites_only_repo_public_fixture_prefix(
 ) -> None:
     monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
 
+    resolve = format_matrix._resolve_source_entry
+    repo = format_matrix.ROOT
+    generated = tmp_path / "generated-workflows"
     assert (
-        format_matrix._resolve_source_entry(
-            "tests/fixtures/data/public/example.edf",
-            format_matrix.ROOT,
-        )
+        resolve("tests/fixtures/data/public/example.edf", repo)
         == (tmp_path / "datasets/public-fixtures/example.edf").resolve()
     )
     assert (
-        format_matrix._resolve_source_entry(
-            "tests/fixtures/data/A01T.gdf",
-            format_matrix.ROOT,
-        )
-        == (format_matrix.ROOT / "tests/fixtures/data/A01T.gdf").resolve()
+        resolve("tests/fixtures/data/A01T.gdf", repo)
+        == (repo / "tests/fixtures/data/A01T.gdf").resolve()
     )
     assert (
-        format_matrix._resolve_source_entry(
-            "generated_csv_event_order",
-            tmp_path / "generated-workflows",
-        )
-        == (tmp_path / "generated-workflows/generated_csv_event_order").resolve()
+        resolve("generated_csv_event_order", generated)
+        == (generated / "generated_csv_event_order").resolve()
     )
 
 
-def test_build_format_capability_snapshot_covers_import_boundary_formats():
+@pytest.fixture
+def report_services(monkeypatch):
+    created = []
+    get_service = format_matrix.get_application_service
+
+    def observe(*args, **kwargs):
+        service = get_service(*args, **kwargs)
+        created.append(service)
+        return service
+
+    monkeypatch.setattr(format_matrix, "get_application_service", observe)
+    return created
+
+
+def test_build_format_capability_snapshot_covers_import_boundary_formats(
+    report_services,
+):
     snapshot = build_format_capability_snapshot()
+    assert len(report_services) == len(format_matrix.FORMAT_CASES)
+    assert all(service.is_closed for service in report_services)
 
-    labels = set(snapshot["summary"]["coverage_labels"])
-    assert {
-        "GDF recording",
-        "EDF recording",
-        "BDF recording",
-        "EEGLAB SET",
-        "BrainVision VHDR",
-        "BrainVision VMRK",
-        "MNE FIF",
-        "MAT labels",
-        "CSV labels",
-        "TSV labels",
-        "BIDS events.tsv",
-        "TXT labels",
-        "XDF / LSL stream export",
-    } <= labels
-    assert snapshot["summary"]["case_count"] >= 8
-    assert snapshot["summary"]["all_expected_capabilities_observed"] is True
-    assert snapshot["summary"]["all_expected_capabilities_match"] is True
-
-    rows_by_label = {str(row["coverage_label"]): row for row in snapshot["rows"]}
-    assert rows_by_label["GDF recording"]["status"] == "needs_review"
-    assert rows_by_label["GDF recording"]["validation_decision"] == "safe"
-    assert "trial anchor" in rows_by_label["GDF recording"]["message"]
-    assert rows_by_label["BIDS events.tsv"]["format"] == "BIDS events"
-    assert rows_by_label["BIDS events.tsv"]["role"] == "external_labels"
-    assert rows_by_label["BIDS events.tsv"]["validation_decision"] == "blocked"
-    assert rows_by_label["MNE FIF"]["status"] == "supported"
-    assert rows_by_label["MNE FIF"]["validation_decision"] == "safe"
-    assert rows_by_label["BrainVision VMRK"]["status"] == "context"
-    assert rows_by_label["CSV labels"]["validation_decision"] == "blocked"
+    rows = {row["coverage_label"]: row for row in snapshot["rows"]}
+    # Pin all thirteen capabilities independently of the producer, including expected blocks.
+    assert {key: row["validation_decision"] for key, row in rows.items()} == {
+        "GDF recording": "safe",
+        "MAT labels": "safe",
+        "EDF recording": "needs_confirmation",
+        "BDF recording": "needs_confirmation",
+        "EEGLAB SET": "needs_confirmation",
+        "BrainVision VHDR": "needs_confirmation",
+        "BrainVision VMRK": "needs_confirmation",
+        "MNE FIF": "safe",
+        "CSV labels": "blocked",
+        "TSV labels": "blocked",
+        "TXT labels": "blocked",
+        "BIDS events.tsv": "blocked",
+        "XDF / LSL stream export": "blocked",
+    }
+    summary = snapshot["summary"]
+    assert summary["coverage_labels"] == list(rows)
+    assert summary["case_count"] == 9
+    assert summary["all_expected_capabilities_observed"] is True
+    assert summary["all_expected_capabilities_match"] is True
+    assert rows["GDF recording"]["status"] == "needs_review"
+    assert "trial anchor" in rows["GDF recording"]["message"]
+    assert rows["BIDS events.tsv"]["format"] == "BIDS events"
+    assert rows["BIDS events.tsv"]["role"] == "external_labels"
+    assert rows["MNE FIF"]["status"] == "supported"
+    assert rows["BrainVision VMRK"]["status"] == "context"
     assert any(
         "Label carrier pairing is incomplete" in reason
-        for reason in rows_by_label["CSV labels"]["blocked_reasons"]
+        for reason in rows["CSV labels"]["blocked_reasons"]
     )
-    assert rows_by_label["TSV labels"]["validation_decision"] == "blocked"
-    assert rows_by_label["TXT labels"]["validation_decision"] == "blocked"
-    assert rows_by_label["XDF / LSL stream export"]["status"] == "blocked"
-    assert rows_by_label["XDF / LSL stream export"]["validation_decision"] == (
-        "blocked"
-    )
-    assert "stream selection" in rows_by_label["XDF / LSL stream export"]["message"]
-
-
-def test_render_markdown_lists_claim_boundary_and_blocked_xdf():
-    rendered = render_markdown(build_format_capability_snapshot())
-
-    assert "# Data Interpretation Format Capability Matrix" in rendered
+    xdf = rows["XDF / LSL stream export"]
+    assert xdf["status"] == "blocked"
+    assert "stream selection is not available" in xdf["message"]
     assert (
-        "| Coverage | Source fixture | Detected format | Role | Status | Validation | Boundary |"
-        in rendered
+        "does not implement an XDF / LSL stream parser"
+        in snapshot["claim_boundary"]["does_not_support"]
     )
-    assert "XDF / LSL stream export" in rendered
-    assert "stream selection is not available" in rendered
-    assert "does not implement an XDF / LSL stream parser" in rendered
-
-
-@pytest.mark.parametrize(("strict_ok", "expected_exit_code"), [(True, 0), (False, 1)])
-def test_cli_strict_exit_code_tracks_full_validation(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    strict_ok: bool,
-    expected_exit_code: int,
-):
-    snapshot = {"strict_validation": {"ok": strict_ok}}
-    monkeypatch.setattr(
-        format_matrix,
-        "build_data_interpretation_validation_snapshot",
-        lambda: snapshot,
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "report_data_interpretation_format_matrix.py",
-            "--format",
-            "json",
-            "--strict",
-        ],
-    )
-
-    assert format_matrix.main() == expected_exit_code
-    assert json.loads(capsys.readouterr().out) == snapshot
-
-
-def test_cli_strict_write_artifacts_keeps_failure_exit_code(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-):
-    snapshot = {"strict_validation": {"ok": False}}
-    json_path = tmp_path / "matrix.json"
-    markdown_path = tmp_path / "matrix.md"
-    monkeypatch.setattr(
-        format_matrix,
-        "build_data_interpretation_validation_snapshot",
-        lambda: snapshot,
-    )
-    monkeypatch.setattr(
-        format_matrix,
-        "write_artifacts",
-        lambda _snapshot, _output_dir: (json_path, markdown_path),
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "report_data_interpretation_format_matrix.py",
-            "--strict",
-            "--write-artifacts",
-            "--output-dir",
-            str(tmp_path),
-        ],
-    )
-
-    assert format_matrix.main() == 1
-    assert capsys.readouterr().out.splitlines() == [
-        f"Wrote {json_path}",
-        f"Wrote {markdown_path}",
-    ]
 
 
 def test_empty_synthetic_matrix_cannot_vacuously_pass(
@@ -196,23 +123,32 @@ def test_empty_synthetic_matrix_cannot_vacuously_pass(
     assert snapshot["summary"]["all_expected_capabilities_match"] is False
 
 
-def test_real_workflow_case_proves_scan_preview_validate_and_apply(tmp_path: Path):
+def _run_local_fixture(fixture: Path, case_id: str, title: str, report_services):
+    case = RealWorkflowCase(
+        case_id=case_id,
+        title=title,
+        evidence_scope="test",
+        dataset_source_id="unit-test-source",
+        source_family="unit test",
+        format_name=fixture.suffix[1:].upper(),
+        tier_category="Generic EEG files with internal events / annotations",
+        source_entry=fixture.name,
+    )
+    result = run_real_workflow_case(case, fixture.parent)
+    assert len(report_services) == 1 and report_services[0].is_closed
+    return result
+
+
+def test_real_workflow_case_proves_scan_preview_validate_and_apply(
+    tmp_path: Path, report_services
+):
     fixture = tmp_path / "tiny_raw.fif"
     info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
     raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose="ERROR")
     raw.save(fixture, overwrite=True, verbose="ERROR")
-    case = RealWorkflowCase(
-        case_id="tiny_fif",
-        title="Tiny real FIF lifecycle",
-        evidence_scope="test",
-        dataset_source_id="unit-test-source",
-        source_family="unit test",
-        format_name="FIF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tiny_raw.fif",
+    result = _run_local_fixture(
+        fixture, "tiny_fif", "Tiny real FIF lifecycle", report_services
     )
-
-    result = run_real_workflow_case(case, tmp_path)
 
     assert result["status"] == "passed"
     assert result["evidence_level"] == "real_application_workflow"
@@ -232,85 +168,32 @@ def test_real_workflow_case_proves_scan_preview_validate_and_apply(tmp_path: Pat
     assert result["observations"]["label_apply_status"] == "not_applicable"
 
 
-def test_real_workflow_timing_is_opt_in_and_records_each_command(tmp_path: Path):
-    fixture = tmp_path / "timed_raw.fif"
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    mne.io.RawArray(np.zeros((1, 500)), info, verbose="ERROR").save(
-        fixture,
-        overwrite=True,
-        verbose="ERROR",
+def test_applied_workflow_fails_if_service_cannot_close(monkeypatch):
+    case = next(
+        case for case in REAL_WORKFLOW_CASES if case.case_id == "derived_fif_raw"
     )
-    case = RealWorkflowCase(
-        case_id="timed_fif",
-        title="Timed real FIF lifecycle",
-        evidence_scope="test",
-        dataset_source_id="unit-test-source",
-        source_family="unit test",
-        format_name="FIF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry=fixture.name,
-    )
-
-    result = run_real_workflow_case(case, tmp_path, collect_timing=True)
-
-    assert result["status"] == "passed"
-    assert set(result["timings"]) == {"scan", "preview", "validate", "apply"}
-    assert all(
-        timing["wall_seconds"] >= 0
-        and timing["cpu_seconds"] >= 0
-        and timing["rss_bytes"] > 0
-        for timing in result["timings"].values()
-    )
-
-
-def test_import_loading_profile_labels_fresh_service_passes_without_cache_claim(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fixture = tmp_path / "tests/fixtures/data/multiformat/A01T-mini-real.edf"
-    fixture.parent.mkdir(parents=True)
-    fixture.write_bytes(b"fixture")
-    observed: list[tuple[str, bool]] = []
-
-    def _run(case, repo_root, *, collect_timing):
-        observed.append((case.case_id, collect_timing))
-        return {
-            "status": "passed",
-            "failed_stage": "",
-            "timings": {"scan": {"wall_seconds": 0.0}},
-        }
-
-    monkeypatch.setattr(format_matrix, "run_real_workflow_case", _run)
-
-    profile = build_import_loading_profile(tmp_path)
-
-    assert len(profile["samples"]) == 6
-    assert [sample["pass"] for sample in profile["samples"]] == [
-        "first_fresh_service_pass",
-        "repeat_fresh_service_pass",
-    ] * 3
-    assert profile["repeat_pass_definition"].startswith("fresh ApplicationService")
-    assert profile["repeat_pass_definition"].endswith("same process")
-    assert all(collect_timing for _case_id, collect_timing in observed)
+    service = format_matrix.get_application_service()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(format_matrix, "get_application_service", lambda: service)
+            patch.setattr(service, "close", lambda: None)
+            result = run_real_workflow_case(case)
+        assert result["stages"]["apply"]["ok"]
+        assert result["status"] == "failed"
+        assert result["failed_stage"] == "cleanup"
+    finally:
+        service.close()
 
 
 def test_nonempty_fake_fixture_does_not_count_as_real_workflow_evidence(
     tmp_path: Path,
+    report_services,
 ):
     fixture = tmp_path / "looks-real.edf"
     fixture.write_bytes(b"not an EDF file")
-    case = RealWorkflowCase(
-        case_id="invalid_edf",
-        title="Invalid EDF must fail lifecycle",
-        evidence_scope="test",
-        dataset_source_id="unit-test-source",
-        source_family="unit test",
-        format_name="EDF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry=fixture.name,
+    result = _run_local_fixture(
+        fixture, "invalid_edf", "Invalid EDF must fail lifecycle", report_services
     )
-
-    result = run_real_workflow_case(case, tmp_path)
 
     assert result["status"] == "failed"
     assert result["failed_stage"] in {"preview", "apply"}
@@ -321,9 +204,13 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ):
     public_case_ids = {
-        case.case_id
-        for case in REAL_WORKFLOW_CASES
-        if case.evidence_scope == "public_source"
+        "public_bbci_gdf",
+        "public_mne_bids_eeg",
+        "public_mne_brainvision",
+        "public_mne_cnt",
+        "public_physionet_motor_edf",
+        "public_physionet_rest_edf",
+        "public_sccn_eeglab",
     }
     hermetic_cases = tuple(
         case for case in REAL_WORKFLOW_CASES if case.evidence_scope != "public_source"
@@ -345,14 +232,11 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
         "generated_csv_event_code",
         "generated_txt_event_order",
     } == set(cases)
-    assert all(case["status"] == "passed" for case in cases.values())
-    assert all(
-        all(
-            case["stages"][stage]["ok"]
-            for stage in ("scan", "preview", "validate", "apply")
-        )
-        for case in cases.values()
-    )
+    for case in cases.values():
+        assert case["status"] == "passed", case["case_id"]
+        assert case["reviewed_evidence_tier"] == "generated_supervised_contract"
+        for stage in ("scan", "preview", "validate", "apply"):
+            assert case["stages"][stage]["ok"], (case["case_id"], stage)
     assert set(summary["passed_external_label_contracts"]) == (
         set(REQUIRED_EXTERNAL_LABEL_CONTRACTS) - {"bids_interval"}
     )
@@ -362,62 +246,44 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
         "CNT",
         "GDF",
     ]
-    assert set(summary["missing_internal_event_profiles"]) == set(
-        REQUIRED_INTERNAL_EVENT_PROFILES
+    assert (
+        set(summary["missing_internal_event_profiles"])
+        == REQUIRED_INTERNAL_EVENT_PROFILES
     )
     assert summary["required_reviewed_label_case_count"] == 11
-    assert set(summary["required_reviewed_label_case_ids"]) == set(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS
+    reviewed = REQUIRED_REVIEWED_LABEL_CASE_IDS
+    public_reviewed = reviewed & public_case_ids
+    assert set(summary["required_reviewed_label_case_ids"]) == reviewed
+    assert (
+        set(summary["passed_required_reviewed_label_case_ids"])
+        == reviewed - public_reviewed
     )
-    public_reviewed_case_ids = {
-        case_id
-        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if case_id.startswith("public_")
-    }
-    assert set(summary["passed_required_reviewed_label_case_ids"]) == (
-        set(REQUIRED_REVIEWED_LABEL_CASE_IDS) - public_reviewed_case_ids
-    )
-    assert set(summary["missing_required_reviewed_label_case_ids"]) == (
-        public_reviewed_case_ids
-    )
+    assert set(summary["missing_required_reviewed_label_case_ids"]) == public_reviewed
     assert summary["downgraded_required_reviewed_label_case_ids"] == []
     assert summary["choice_preservation_failure_case_ids"] == []
     assert summary["public_source_families"] == []
     assert summary["all_required_passed"] is False
-    assert summary["evidence_layers"] == {
-        "checked_in_and_derived_formats": {
-            "required_case_count": 8,
-            "passed_required_case_count": 8,
-            "missing_required_case_ids": [],
-            "failed_required_case_ids": [],
-            "evidence_scopes": ["checked_in_source", "derived_format"],
-            "counts_toward_public_source_diversity": False,
-        },
-        "generated_contracts": {
-            "required_case_count": 5,
-            "passed_required_case_count": 5,
-            "missing_required_case_ids": [],
-            "failed_required_case_ids": [],
-            "evidence_scopes": ["generated_contract"],
-            "counts_toward_public_source_diversity": False,
-        },
-        "public_source_workflows": {
-            "required_case_count": 7,
-            "passed_required_case_count": 0,
-            "missing_required_case_ids": sorted(public_case_ids),
-            "failed_required_case_ids": [],
-            "evidence_scopes": ["public_source"],
-            "counts_toward_public_source_diversity": True,
-        },
+    assert summary["duplicate_case_ids"] == []
+    layers = summary["evidence_layers"]
+    assert set(layers) == {
+        "checked_in_and_derived_formats",
+        "generated_contracts",
+        "public_source_workflows",
     }
-    generated_cases = [
-        case
-        for case in snapshot["cases"]
-        if case["evidence_scope"] == "generated_contract"
-    ]
-    assert {case["reviewed_evidence_tier"] for case in generated_cases} == {
-        "generated_supervised_contract"
-    }
+    for name, count, scopes in (
+        ("checked_in_and_derived_formats", 8, ["checked_in_source", "derived_format"]),
+        ("generated_contracts", 5, ["generated_contract"]),
+        ("public_source_workflows", 7, ["public_source"]),
+    ):
+        public = name == "public_source_workflows"
+        assert layers[name] == {
+            "required_case_count": count,
+            "passed_required_case_count": 0 if public else count,
+            "missing_required_case_ids": sorted(public_case_ids) if public else [],
+            "failed_required_case_ids": [],
+            "evidence_scopes": scopes,
+            "counts_toward_public_source_diversity": public,
+        }
 
 
 def test_empty_workflow_selection_cannot_vacuously_pass_required_contracts(
@@ -440,58 +306,40 @@ def test_empty_workflow_selection_cannot_vacuously_pass_required_contracts(
     )
 
 
-def test_required_reviewed_label_case_ids_are_fixed_and_include_cnt():
-    assert (
-        frozenset(
-            {
-                "checked_in_graz_gdf_mat",
-                "generated_csv_event_code",
-                "generated_csv_event_order",
-                "generated_csv_sample_time",
-                "generated_tsv_interval",
-                "generated_txt_event_order",
-                "public_bbci_gdf",
-                "public_mne_bids_eeg",
-                "public_mne_cnt",
-                "public_physionet_motor_edf",
-                "public_sccn_eeglab",
-            }
-        )
-        == REQUIRED_REVIEWED_LABEL_CASE_IDS
-    )
-    assert (
-        REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS["public_mne_cnt"].evidence_tier
-        == "io_epoch_only"
-    )
-    assert (
-        REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS["public_sccn_eeglab"].evidence_tier
-        == "io_epoch_only"
-    )
+def test_reviewed_label_cases_cannot_change_tier():
     assert {
-        REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS[case_id].evidence_tier
-        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if case_id.startswith("generated_")
-    } == {"generated_supervised_contract"}
+        key: requirement.evidence_tier
+        for key, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
+    } == {
+        "checked_in_graz_gdf_mat": "supervised",
+        "public_bbci_gdf": "supervised",
+        "public_physionet_motor_edf": "supervised",
+        "public_mne_bids_eeg": "label_apply_only",
+        "public_mne_cnt": "io_epoch_only",
+        "public_sccn_eeglab": "io_epoch_only",
+        "generated_csv_event_code": "generated_supervised_contract",
+        "generated_csv_event_order": "generated_supervised_contract",
+        "generated_csv_sample_time": "generated_supervised_contract",
+        "generated_tsv_interval": "generated_supervised_contract",
+        "generated_txt_event_order": "generated_supervised_contract",
+    }
 
 
 def test_reviewed_label_summary_cannot_shrink_or_accept_downgrade():
-    results = [
-        {
-            "case_id": case_id,
+    results = {
+        key: {
+            "case_id": key,
             "status": "passed",
             "reviewed_evidence_tier": requirement.evidence_tier,
             "reviewed_choice_preserved": True,
         }
-        for case_id, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
-        if case_id != "public_mne_cnt"
-    ]
-    results_by_id = {result["case_id"]: result for result in results}
-    results_by_id["public_physionet_motor_edf"]["reviewed_evidence_tier"] = (
-        "io_epoch_only"
-    )
-    results_by_id["public_bbci_gdf"]["reviewed_choice_preserved"] = False
+        for key, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
+        if key != "public_mne_cnt"
+    }
+    results["public_physionet_motor_edf"]["reviewed_evidence_tier"] = "io_epoch_only"
+    results["public_bbci_gdf"]["reviewed_choice_preserved"] = False
 
-    summary = summarize_real_workflow_results(results)
+    summary = summarize_real_workflow_results(list(results.values()))
 
     assert summary["required_reviewed_label_case_count"] == 11
     assert summary["missing_required_reviewed_label_case_ids"] == ["public_mne_cnt"]
@@ -503,35 +351,24 @@ def test_reviewed_label_summary_cannot_shrink_or_accept_downgrade():
 
 
 def test_summary_rejects_duplicate_and_misclassified_required_evidence():
-    summary = summarize_real_workflow_results(
-        [
-            {
-                "case_id": "public_sccn_eeglab",
-                "evidence_scope": "generated_contract",
-                "status": "passed",
-                "reviewed_evidence_tier": "io_epoch_only",
-                "reviewed_choice_preserved": True,
-            },
-            {
-                "case_id": "public_sccn_eeglab",
-                "evidence_scope": "generated_contract",
-                "status": "passed",
-                "reviewed_evidence_tier": "io_epoch_only",
-                "reviewed_choice_preserved": True,
-            },
-        ]
-    )
+    row = {
+        "case_id": "public_sccn_eeglab",
+        "format": "EEGLAB SET",
+        "evidence_scope": "generated_contract",
+        "status": "passed",
+        "reviewed_evidence_tier": "io_epoch_only",
+        "reviewed_choice_preserved": True,
+    }
+    summary = summarize_real_workflow_results([{**row, "status": "failed"}, row])
 
+    assert "EEGLAB SET" in summary["missing_required_formats"]
+    assert summary["failed_case_count"] == 0
     assert summary["duplicate_case_ids"] == ["public_sccn_eeglab"]
     assert summary["evidence_scope_mismatch_case_ids"] == ["public_sccn_eeglab"]
-    assert any(
-        "Duplicate workflow evidence" in failure
-        for failure in summary["strict_failures"]
-    )
-    assert any(
-        "Evidence scope does not match" in failure
-        for failure in summary["strict_failures"]
-    )
+    assert summary["strict_failures"][:2] == [
+        "Duplicate workflow evidence is not allowed: public_sccn_eeglab.",
+        "Evidence scope does not match the fixed case contract: public_sccn_eeglab.",
+    ]
     assert summary["all_required_passed"] is False
 
 
@@ -554,10 +391,8 @@ def test_passed_contract_numerator_excludes_nonrequired_contracts():
 
 
 def test_sccn_review_marks_rt_and_square_as_non_class_events():
-    case = next(
-        case for case in REAL_WORKFLOW_CASES if case.case_id == "public_sccn_eeglab"
-    )
-    choices = _workflow_choices(case, Path.cwd())
+    case = format_matrix.PUBLIC_WORKFLOWS["public_sccn_eeglab"]
+    choices = _workflow_choices(case, Path.cwd() / case.source_entry, Path.cwd())
 
     assert case.expected_supervised_ready is False
     assert choices["internal_event_selection"] == {
@@ -568,17 +403,18 @@ def test_sccn_review_marks_rt_and_square_as_non_class_events():
 
 
 def test_sccn_choice_preservation_requires_both_non_class_codes():
+    excluded = ["square", "rt"]
     applied = {
         "internal_event_selection": {
             "label_event_codes": [],
-            "not_label_event_codes": ["square", "rt"],
+            "not_label_event_codes": excluded,
         },
         "class_map": {},
         "run_event_mappings": {},
     }
 
     preserved = _reviewed_choice_evidence("public_sccn_eeglab", applied)
-    applied["internal_event_selection"]["not_label_event_codes"] = ["rt"]
+    excluded.remove("square")
     dropped_choice = _reviewed_choice_evidence("public_sccn_eeglab", applied)
 
     assert preserved["preserved"] is True

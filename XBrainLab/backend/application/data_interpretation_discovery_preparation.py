@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass
 from json import dumps as json_dumps
 from json import loads as json_loads
@@ -19,74 +18,26 @@ from .data_interpretation_state import (
     InterpretationSessionIdentity,
     StagedInterpretationSessionState,
 )
-from .state import ApplicationStateSnapshot
+from .state import PreparedCommandBoundary
 
-
-@dataclass(frozen=True, slots=True)
-class ApplicationDiscoveryBoundary:
-    """Exact committed application view consumed before detached discovery."""
-
-    publication_generation: int
-    publication_revision: int
-    state: ApplicationStateSnapshot
-
-    def __post_init__(self) -> None:
-        for field_name in ("publication_generation", "publication_revision"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer")
+DiscoveryCommand = (
+    ScanSourceCommand
+    | ReviewInterpretationCommand
+    | PreviewInterpretationCommand
+    | ValidateInterpretationCommand
+)
 
 
 @dataclass(frozen=True, slots=True)
 class InterpretationDiscoveryPlan:
     """Session and cache inputs captured during short command admission."""
 
-    command: (
-        ScanSourceCommand
-        | ReviewInterpretationCommand
-        | PreviewInterpretationCommand
-        | ValidateInterpretationCommand
-    )
-    application: ApplicationDiscoveryBoundary
+    command: DiscoveryCommand
+    application: PreparedCommandBoundary
     interpretation_identity: InterpretationSessionIdentity
     staged_state: StagedInterpretationSessionState
     safe_preview_admissions: tuple[tuple[Any, Any], ...]
     bids_dataset_indexes: tuple[tuple[str, Any], ...]
-
-    @classmethod
-    def capture(
-        cls,
-        command: (
-            ScanSourceCommand
-            | ReviewInterpretationCommand
-            | PreviewInterpretationCommand
-            | ValidateInterpretationCommand
-        ),
-        *,
-        application: ApplicationDiscoveryBoundary,
-        interpretation_identity: InterpretationSessionIdentity,
-        staged_state: StagedInterpretationSessionState,
-        safe_preview_admissions: dict[Any, Any],
-        bids_dataset_indexes: dict[str, Any],
-    ) -> InterpretationDiscoveryPlan:
-        if not isinstance(
-            command,
-            (
-                ScanSourceCommand,
-                ReviewInterpretationCommand,
-                PreviewInterpretationCommand,
-                ValidateInterpretationCommand,
-            ),
-        ):
-            raise TypeError("command must be a Data Interpretation review command")
-        return cls(
-            command=deepcopy(command),
-            application=application,
-            interpretation_identity=interpretation_identity,
-            staged_state=staged_state,
-            safe_preview_admissions=tuple(safe_preview_admissions.items()),
-            bids_dataset_indexes=tuple(bids_dataset_indexes.items()),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +69,7 @@ class PreparedInterpretationDiscovery:
             plan=plan,
             message=normalized_message,
             diagnostics_json=json_dumps(
-                deepcopy(diagnostics),
+                diagnostics,
                 sort_keys=True,
                 separators=(",", ":"),
             ),
@@ -136,7 +87,7 @@ class PreparedInterpretationDiscovery:
 
 
 __all__ = [
-    "ApplicationDiscoveryBoundary",
+    "DiscoveryCommand",
     "InterpretationDiscoveryPlan",
     "PreparedInterpretationDiscovery",
 ]

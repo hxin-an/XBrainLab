@@ -9,27 +9,25 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from typing import Any, Protocol
 
 from .config import RAGConfig
-from .example_policy import example_decision_name, example_search_text
+from .example_policy import validated_example
 
 try:
     from langchain_core.documents import Document as _Document
     from langchain_qdrant import Qdrant as _Qdrant
     from qdrant_client.http import models as _rest
 except ImportError:
-    _Document = None
-    _Qdrant = None
-    _rest = None
-
-# Keep these runtime names patchable for dependency-isolation tests while
-# preventing optional-import unions from leaking into the typed API.
-Document: Any = _Document
-Qdrant: Any = _Qdrant
-rest: Any = _rest
+    Document: Any = None
+    Qdrant: Any = None
+    rest: Any = None
+else:
+    Document = _Document
+    Qdrant = _Qdrant
+    rest = _rest
 
 logger = logging.getLogger(__name__)
 
@@ -53,52 +51,21 @@ class RAGIndexer:
         self.embeddings = embeddings
         self.client = client
 
-    def load_gold_set(self, json_path: str) -> list[_DocumentLike]:
-        """Parses a gold-set JSON file into LangChain Documents.
-
-        Each entry in the JSON array is expected to have an ``input``
-        field (used as searchable content) and optional ``id``,
-        ``category``, and ``expected_proposal`` fields (stored as
-        metadata).
-
-        Args:
-            json_path: Path to the gold-set JSON file.
-
-        Returns:
-            A list of ``Document`` objects ready for indexing.
-
-        Raises:
-            Exception: If the JSON file cannot be read or parsed.
-
-        """
-        try:
-            with open(json_path, encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as e:
-            logger.error("Failed to load gold set: %s", e)
-            raise
-
+    @staticmethod
+    def load_gold_set() -> list[_DocumentLike]:
+        """Read the digest-verified examples for both retrieval branches."""
+        data = json.loads(RAGConfig.verified_gold_set())
         docs = []
         for item in data:
-            # Content is what we search against (Subject's input)
-            content = item.get("input", "")
+            example = validated_example(item)
+            if example is not None:
+                metadata, decision_name = example
+                metadata["decision_name"] = decision_name
+                docs.append(
+                    Document(page_content=metadata["source_text"], metadata=metadata)
+                )
 
-            # Keep the example's source separate from its untrusted proposal.
-            metadata = {
-                "id": item.get("id"),
-                "category": item.get("category"),
-                "proposal": json.dumps(item.get("expected_proposal")),
-                "source_text": content,
-            }
-            if "prior_turn" in item:
-                continue
-            search_text = example_search_text(metadata)
-            if search_text:
-                # Derived from the validated fragment, never a second authority.
-                metadata["decision_name"] = example_decision_name(metadata)
-                docs.append(Document(page_content=search_text, metadata=metadata))
-
-        logger.info("Loaded %s documents from %s", len(docs), json_path)
+        logger.info("Loaded %s gold-set documents", len(docs))
         return docs
 
     def index_data(self, docs: list[_DocumentLike]) -> bool:
@@ -124,22 +91,14 @@ class RAGIndexer:
         try:
             collections = self.client.get_collections().collections
             exists = any(c.name == RAGConfig.COLLECTION_NAME for c in collections)
-            document_ids = self.document_ids(docs)
-            expected_payload_digests = self._expected_payload_digests(docs)
-            self._require_unique_document_identities(
-                document_count=len(docs),
-                payload_digests=expected_payload_digests,
-            )
+            digests = self._unique_payload_digests(docs)
+            document_ids = list(digests)
             expected_manifest = RAGConfig.expected_index_manifest(
                 len(docs),
                 point_ids=document_ids,
             )
 
-            if exists and self._index_is_current(
-                expected_manifest,
-                expected_ids=document_ids,
-                expected_payload_digests=expected_payload_digests,
-            ):
+            if exists and self._index_is_current(expected_manifest, digests):
                 logger.info(
                     "Reusing verified RAG collection: %s",
                     RAGConfig.COLLECTION_NAME,
@@ -171,11 +130,7 @@ class RAGIndexer:
             )
             qdrant.add_documents(docs, ids=document_ids)
 
-            self._verify_indexed_identity(
-                expected_manifest,
-                expected_ids=document_ids,
-                expected_payload_digests=expected_payload_digests,
-            )
+            self._verify_indexed_identity(expected_manifest, digests)
             self._write_manifest(expected_manifest)
 
         except Exception as e:
@@ -198,9 +153,7 @@ class RAGIndexer:
     def _verify_indexed_identity(
         self,
         expected_manifest: dict[str, object],
-        *,
-        expected_ids: list[str],
-        expected_payload_digests: dict[str, str],
+        digests: dict[str, str],
     ) -> None:
         collection = self.client.get_collection(RAGConfig.COLLECTION_NAME)
         collection_config = getattr(collection, "config", None)
@@ -216,19 +169,19 @@ class RAGIndexer:
                 exact=True,
             ).count
         )
-        if indexed_count != len(expected_ids):
+        if indexed_count != len(digests):
             raise RuntimeError(
                 "RAG index verification failed: "
-                f"expected {len(expected_ids)} points, found {indexed_count}."
+                f"expected {len(digests)} points, found {indexed_count}."
             )
         points = self.client.retrieve(
             collection_name=RAGConfig.COLLECTION_NAME,
-            ids=expected_ids,
+            ids=list(digests),
             with_payload=True,
             with_vectors=False,
         )
         actual_ids = {str(point.id) for point in points}
-        if actual_ids != set(expected_ids):
+        if actual_ids != digests.keys():
             raise RuntimeError(
                 "RAG index verification failed: collection point identity "
                 "does not match the reviewed corpus."
@@ -236,7 +189,7 @@ class RAGIndexer:
         for point in points:
             point_id = str(point.id)
             actual_digest = self._stored_payload_digest(point.payload)
-            if actual_digest != expected_payload_digests.get(point_id):
+            if actual_digest != digests.get(point_id):
                 raise RuntimeError(
                     "RAG index verification failed: collection point content "
                     "does not match the reviewed corpus."
@@ -245,19 +198,13 @@ class RAGIndexer:
     def _index_is_current(
         self,
         expected_manifest: dict[str, object],
-        *,
-        expected_ids: list[str],
-        expected_payload_digests: dict[str, str],
+        digests: dict[str, str],
     ) -> bool:
-        manifest = self._read_manifest()
+        manifest = self.read_manifest()
         if manifest != expected_manifest:
             return False
         try:
-            self._verify_indexed_identity(
-                expected_manifest,
-                expected_ids=expected_ids,
-                expected_payload_digests=expected_payload_digests,
-            )
+            self._verify_indexed_identity(expected_manifest, digests)
         except Exception:
             logger.debug("RAG point-identity verification failed", exc_info=True)
             return False
@@ -266,42 +213,30 @@ class RAGIndexer:
     @classmethod
     def document_ids(cls, docs: list[_DocumentLike]) -> list[str]:
         """Return stable point identities for the exact content and metadata."""
-        return [
-            str(
-                uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"{RAGConfig.COLLECTION_NAME}:{cls._document_payload_digest(doc)}",
-                )
-            )
-            for doc in docs
-        ]
+        return [point_id for point_id, _ in cls._document_identities(docs)]
 
     @classmethod
-    def _expected_payload_digests(cls, docs: list[_DocumentLike]) -> dict[str, str]:
-        return {
-            point_id: cls._document_payload_digest(doc)
-            for point_id, doc in zip(cls.document_ids(docs), docs, strict=True)
-        }
-
-    @staticmethod
-    def _require_unique_document_identities(
-        *,
-        document_count: int,
-        payload_digests: Mapping[str, str],
-    ) -> None:
-        if len(payload_digests) != document_count:
+    def _unique_payload_digests(cls, docs: list[_DocumentLike]) -> dict[str, str]:
+        # Dict order preserves document order for the parallel embedding batch.
+        digests = dict(cls._document_identities(docs))
+        if len(digests) != len(docs):
             raise RuntimeError(
                 "RAG index verification failed: duplicate document identity."
             )
+        return digests
 
     @classmethod
-    def _document_payload_digest(cls, doc: _DocumentLike) -> str:
-        return cls._payload_digest(
-            {
-                "page_content": doc.page_content,
-                "metadata": doc.metadata,
-            }
-        )
+    def _document_identities(
+        cls, docs: list[_DocumentLike]
+    ) -> Iterator[tuple[str, str]]:
+        for doc in docs:
+            digest = cls._payload_digest(
+                {"page_content": doc.page_content, "metadata": doc.metadata}
+            )
+            point_id = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"{RAGConfig.COLLECTION_NAME}:{digest}"
+            )
+            yield str(point_id), digest
 
     @classmethod
     def _stored_payload_digest(cls, payload: object) -> str | None:
@@ -330,7 +265,8 @@ class RAGIndexer:
         return hashlib.sha256(canonical).hexdigest()
 
     @staticmethod
-    def _read_manifest() -> dict[str, object] | None:
+    def read_manifest() -> dict[str, object] | None:
+        """Read persisted metadata for both index reuse and offline verification."""
         path = RAGConfig.get_index_manifest_path()
         try:
             parsed = json.loads(path.read_text(encoding="utf-8"))

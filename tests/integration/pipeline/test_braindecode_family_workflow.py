@@ -7,25 +7,30 @@ from pathlib import Path
 import mne
 import numpy as np
 import pytest
-import torch
 
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
+from tests.integration.backend.training_inputs import (
+    STANDARD_CHANNEL_NAMES,
+    tiny_training_option,
+)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.model_base.model_catalog import (
     BraindecodeProviderStatus,
     get_model_spec,
 )
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.record import EvalRecord, RecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
-from XBrainLab.backend.training.training_plan import publish_prepared_saliency_updates
+from XBrainLab.backend.training.saliency_update import publish_prepared_saliency_updates
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import (
+    TrainingPlanHolder,
+)
 
 _HEALTHY_PROVIDER = BraindecodeProviderStatus(
     available=True,
@@ -33,30 +38,7 @@ _HEALTHY_PROVIDER = BraindecodeProviderStatus(
     reason="",
     checked=True,
 )
-_CHANNEL_NAMES = (
-    "Fp1",
-    "Fp2",
-    "F7",
-    "F3",
-    "Fz",
-    "F4",
-    "F8",
-    "T7",
-    "C3",
-    "Cz",
-    "C4",
-    "T8",
-    "P7",
-    "P3",
-    "Pz",
-    "P4",
-    "P8",
-    "O1",
-    "Oz",
-    "O2",
-    "FC1",
-    "FC2",
-)
+
 _FAMILY_REPRESENTATIVES = (
     ("Convolutional", "braindecode.eegnet"),
     ("Attention", "braindecode.eegconformer"),
@@ -69,7 +51,7 @@ _FAMILY_REPRESENTATIVES = (
 
 def _make_dataset(model_id: str) -> Dataset:
     trial_count = 12
-    channel_count = len(_CHANNEL_NAMES)
+    channel_count = len(STANDARD_CHANNEL_NAMES)
     sample_count = 256
     class_count = 2
     rng = np.random.default_rng(2401)
@@ -81,7 +63,7 @@ def _make_dataset(model_id: str) -> Dataset:
     events = np.column_stack(
         (np.arange(trial_count), np.zeros(trial_count, dtype=int), labels),
     )
-    info = mne.create_info(_CHANNEL_NAMES, sfreq=128.0, ch_types="eeg")
+    info = mne.create_info(STANDARD_CHANNEL_NAMES, sfreq=128.0, ch_types="eeg")
     info.set_montage(mne.channels.make_standard_montage("standard_1020"))
     mne_epochs = mne.EpochsArray(
         data,
@@ -92,7 +74,7 @@ def _make_dataset(model_id: str) -> Dataset:
     )
     epoch_data = Epochs([Raw(f"{model_id}-workflow-epo.fif", mne_epochs)])
     epoch_data.set_channels(
-        list(_CHANNEL_NAMES),
+        list(STANDARD_CHANNEL_NAMES),
         [tuple(channel["loc"][:3]) for channel in info["chs"]],
     )
     dataset = Dataset(
@@ -126,23 +108,6 @@ def _model_holder(model_id: str, dataset: Dataset) -> ModelHolder:
     )
 
 
-def _training_option(output_dir: Path) -> TrainingOption:
-    return TrainingOption(
-        output_dir=str(output_dir),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=2,
-        lr=0.001,
-        checkpoint_epoch=1,
-        evaluation_option=TrainingEvaluation.VAL_LOSS,
-        repeat_num=1,
-        seed=2407,
-    )
-
-
 @pytest.mark.parametrize(
     ("expected_family", "model_id"),
     _FAMILY_REPRESENTATIVES,
@@ -165,7 +130,11 @@ def test_braindecode_family_real_workflow(
     plan = TrainingPlanHolder(
         holder,
         dataset,
-        _training_option(tmp_path / model_id),
+        tiny_training_option(
+            output_dir=tmp_path / model_id,
+            evaluation=TrainingEvaluation.VAL_LOSS,
+            seed=2407,
+        ),
         {},
     )
     Trainer([plan]).job()

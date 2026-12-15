@@ -1,25 +1,25 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from XBrainLab.backend.application import bids_montage_preparation
-from XBrainLab.backend.application.bids_dataset_index import build_bids_dataset_index
 from XBrainLab.backend.application.bids_montage_preparation import (
     BidsMontageRecordingRequest,
     admit_bids_montage_resources,
     prepare_bids_montage,
-    resolve_bids_montage_resource_paths,
 )
-from XBrainLab.backend.application.data_interpretation_scan import _ScanBudget
-from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.montage_preparation_lifecycle import (
     ManualMontageOverride,
     MontagePreparationLifecycle,
 )
+from XBrainLab.backend.load_data.bids_dataset_index import build_bids_dataset_index
+from XBrainLab.backend.load_data.scan import _ScanBudget
 
 
 def _write_bids_dataset(root: Path) -> None:
@@ -30,12 +30,19 @@ def _write_bids_dataset(root: Path) -> None:
     )
 
 
-def _write_recording(root: Path, subject: str, *, run: int = 1) -> Path:
+def _write_recording(root: Path, subject: str) -> Path:
     eeg_dir = root / f"sub-{subject}" / "eeg"
     eeg_dir.mkdir(parents=True, exist_ok=True)
-    recording = eeg_dir / f"sub-{subject}_task-rest_run-{run}_eeg.fif"
+    recording = eeg_dir / f"sub-{subject}_task-rest_run-1_eeg.fif"
     recording.write_bytes(b"recording identity only")
     return recording
+
+
+@pytest.fixture
+def recording(tmp_path: Path) -> Path:
+    root = tmp_path / "bids"
+    _write_bids_dataset(root)
+    return _write_recording(root, "01")
 
 
 def _write_geometry(
@@ -84,19 +91,21 @@ def _prepare(
     )
 
 
+def _write_cz(directory: Path, stem: str, *, x: str = "0.1"):
+    return _write_geometry(directory, stem, rows=(("Cz", x, "0", "0"),))
+
+
 @pytest.mark.parametrize(
     ("units", "coordinate", "expected_meters"),
     [("m", "0.1", 0.1), ("cm", "10", 0.1), ("mm", "100", 0.1)],
 )
 def test_inherited_geometry_is_normalized_with_immutable_provenance(
-    tmp_path: Path,
+    recording: Path,
     units: str,
     coordinate: str,
     expected_meters: float,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
+    root = recording.parents[2]
     electrodes, coordsystem = _write_geometry(
         root,
         "task-rest_",
@@ -130,20 +139,12 @@ def test_inherited_geometry_is_normalized_with_immutable_provenance(
 
 
 def test_more_specific_run_resources_override_inherited_resources(
-    tmp_path: Path,
+    recording: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    local_electrodes, local_coordsystem = _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.2", "0", "0"),),
+    root = recording.parents[2]
+    _write_cz(root, "task-rest_")
+    local_electrodes, local_coordsystem = _write_cz(
+        recording.parent, "sub-01_task-rest_run-1_", x="0.2"
     )
 
     snapshot = _prepare(recording)
@@ -156,17 +157,11 @@ def test_more_specific_run_resources_override_inherited_resources(
 
 
 def test_montage_inheritance_consumes_current_index_without_rewalking_root(
-    tmp_path: Path,
+    recording: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    inherited = _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    root = recording.parents[2]
+    inherited = _write_cz(root, "task-rest_")
     index = build_bids_dataset_index(root)
 
     def _forbid_rewalk(_path: Path):
@@ -174,29 +169,23 @@ def test_montage_inheritance_consumes_current_index_without_rewalking_root(
 
     monkeypatch.setattr(Path, "iterdir", _forbid_rewalk)
 
-    resources = resolve_bids_montage_resource_paths(
-        recording,
-        bids_index=index,
-    )
-
-    assert resources == tuple(str(path.resolve()) for path in inherited)
-    assert resolve_bids_montage_resource_paths(recording) == resources
+    request = BidsMontageRecordingRequest(str(recording), ("Cz",))
+    expected = tuple(str(path.resolve()) for path in inherited)
+    indexed = admit_bids_montage_resources((request,), bids_index=index)
+    automatic = admit_bids_montage_resources((request,))
+    expected_mapping = ((str(recording.resolve()), expected),)
+    assert indexed.recording_resources == expected_mapping
+    assert automatic.recording_resources == expected_mapping
 
 
 @pytest.mark.parametrize("consumer", ["explicit", "automatic", "admitted"])
 def test_new_recording_geometry_is_detected_even_when_directory_times_collide(
-    tmp_path: Path,
+    recording: Path,
     monkeypatch: pytest.MonkeyPatch,
     consumer: str,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    root = recording.parents[2]
+    _write_cz(root, "task-rest_")
     index = build_bids_dataset_index(root)
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
     receipt = admit_bids_montage_resources((request,), bids_index=index)
@@ -212,15 +201,12 @@ def test_new_recording_geometry_is_detected_even_when_directory_times_collide(
         return original_stat(path, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(Path, "stat", same_directory_status)
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.2", "0", "0"),),
-    )
+    _write_cz(recording.parent, "sub-01_task-rest_run-1_", x="0.2")
 
     if consumer == "explicit":
-        with pytest.raises(PreconditionError, match="index changed"):
-            resolve_bids_montage_resource_paths(recording, bids_index=index)
+        snapshot = prepare_bids_montage((request,), generation=2, bids_index=index)
+        assert snapshot.state == "failed"
+        assert "index changed" in (snapshot.reason or "")
     elif consumer == "automatic":
         assert _prepare(recording).aggregate.positions_m == ((0.2, 0.0, 0.0),)
     else:
@@ -237,14 +223,19 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
 ) -> None:
     _write_bids_dataset(tmp_path)
     recording = _write_recording(tmp_path, "01")
-    _write_geometry(tmp_path, "task-rest_", rows=(("Cz", "0.1", "0", "0"),))
+    _write_cz(tmp_path, "task-rest_")
     revalidate = _ScanBudget.revalidate_traversed_directories
+    changed_directories = []
 
     def add_override_after_discovery(budget):
-        _write_geometry(
-            recording.parent, "sub-01_task-rest_run-1_", rows=(("Cz", "0.2", "0", "0"),)
-        )
-        return revalidate(budget)
+        _write_cz(recording.parent, "sub-01_task-rest_run-1_", x="0.2")
+        # Consecutive writes can share a timestamp on Windows.
+        directory = recording.parent
+        stat = directory.stat()
+        os.utime(directory, (stat.st_atime, stat.st_mtime - 10))
+        changed = revalidate(budget)
+        changed_directories.extend(Path(path) for path in changed)
+        return changed
 
     with monkeypatch.context() as scoped:
         scoped.setattr(
@@ -253,6 +244,7 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
             add_override_after_discovery,
         )
         first = _prepare(recording)
+    assert recording.parent in changed_directories
     assert first.state == "failed"
     assert "index" in (first.reason or "").lower()
     assert _prepare(recording).aggregate.positions_m == ((0.2, 0.0, 0.0),)
@@ -261,14 +253,16 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
 def test_montage_rejects_still_current_but_incomplete_index(tmp_path: Path) -> None:
     _write_bids_dataset(tmp_path)
     recording = _write_recording(tmp_path, "01")
-    _write_geometry(tmp_path, "task-rest_", rows=(("Cz", "0.1", "0", "0"),))
+    _write_cz(tmp_path, "task-rest_")
     (tmp_path / "deep" / "a" / "b" / "c").mkdir(parents=True)
     index = build_bids_dataset_index(tmp_path, _scan_budget=_ScanBudget(max_depth=3))
     assert not index.completeness.traversal_complete
     assert index.contains_recording(recording)
 
-    with pytest.raises(PreconditionError, match="incomplete"):
-        resolve_bids_montage_resource_paths(recording, bids_index=index)
+    request = BidsMontageRecordingRequest(str(recording), ("Cz",))
+    snapshot = prepare_bids_montage((request,), generation=1, bids_index=index)
+    assert snapshot.state == "failed"
+    assert "incomplete" in (snapshot.reason or "")
     assert _prepare(recording).state == "failed"
 
 
@@ -279,49 +273,30 @@ def test_montage_registry_chooses_nested_exact_bids_root(tmp_path: Path) -> None
     nested = parent / "sourcedata" / "nested-bids"
     _write_bids_dataset(nested)
     recording = _write_recording(nested, "01")
-    inherited = _write_geometry(
-        nested,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    inherited = _write_cz(nested, "task-rest_")
     parent_index = build_bids_dataset_index(parent)
 
-    resources = resolve_bids_montage_resource_paths(recording)
+    request = BidsMontageRecordingRequest(str(recording), ("Cz",))
+    receipt = admit_bids_montage_resources((request,))
 
     assert not any(
         item.file == str(recording.resolve()) for item in parent_index.recordings
     )
-    assert resources == tuple(str(path.resolve()) for path in inherited)
+    expected = tuple(str(path.resolve()) for path in inherited)
+    assert receipt.recording_resources == ((str(recording.resolve()), expected),)
 
 
 def test_admitted_receipt_rejects_same_size_sidecar_change_before_parser_entry(
-    tmp_path: Path,
+    recording: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    electrodes, _coordsystem = _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    electrodes, _coordsystem = _write_cz(recording.parent, "sub-01_task-rest_run-1_")
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
     receipt = admit_bids_montage_resources((request,))
     original_bytes = electrodes.read_bytes()
     electrodes.write_bytes(original_bytes.replace(b"0.1", b"0.2"))
-    parser_calls = 0
-
-    def reject_parser_entry(*_args, **_kwargs):
-        nonlocal parser_calls
-        parser_calls += 1
-        raise AssertionError("changed resources must fail before parsing")
-
-    monkeypatch.setattr(
-        bids_montage_preparation,
-        "_parse_electrodes",
-        reject_parser_entry,
-    )
+    parser = Mock(wraps=bids_montage_preparation._parse_electrodes)
+    monkeypatch.setattr(bids_montage_preparation, "_parse_electrodes", parser)
 
     snapshot = prepare_bids_montage(
         (request,),
@@ -331,7 +306,7 @@ def test_admitted_receipt_rejects_same_size_sidecar_change_before_parser_entry(
 
     assert snapshot.state == "failed"
     assert "changed after resource admission" in (snapshot.reason or "").lower()
-    assert parser_calls == 0
+    parser.assert_not_called()
 
 
 def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
@@ -342,15 +317,9 @@ def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
     _write_bids_dataset(root)
     first = _write_recording(root, "01")
     second = _write_recording(root, "02")
-    _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    local_electrodes, local_coordsystem = _write_geometry(
-        first.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.2", "0", "0"),),
+    _write_cz(root, "task-rest_")
+    local_electrodes, local_coordsystem = _write_cz(
+        first.parent, "sub-01_task-rest_run-1_", x="0.2"
     )
     requests = (
         BidsMontageRecordingRequest(str(first), ("Cz",)),
@@ -362,19 +331,8 @@ def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
     # Exercise receipt/path mismatch, not platform-dependent propagation of
     # directory timestamps through the retained index registry after unlink.
     replacement_index = build_bids_dataset_index(root)
-    original_parser = bids_montage_preparation._parse_electrodes
-    parser_calls = 0
-
-    def track_parser_entry(*args, **kwargs):
-        nonlocal parser_calls
-        parser_calls += 1
-        return original_parser(*args, **kwargs)
-
-    monkeypatch.setattr(
-        bids_montage_preparation,
-        "_parse_electrodes",
-        track_parser_entry,
-    )
+    parser = Mock(wraps=bids_montage_preparation._parse_electrodes)
+    monkeypatch.setattr(bids_montage_preparation, "_parse_electrodes", parser)
 
     snapshot = prepare_bids_montage(
         requests,
@@ -387,25 +345,14 @@ def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
     assert snapshot.recordings[0].state == "failed"
     assert "changed after admission" in (snapshot.recordings[0].reason or "").lower()
     assert snapshot.recordings[1].state == "ready"
-    assert parser_calls == 1
+    parser.assert_called_once()
 
 
 def test_recording_without_space_prefers_unspaced_inherited_geometry(
-    tmp_path: Path,
+    recording: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    unspaced, _ = _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_space-CapTrak_",
-        rows=(("Cz", "0.2", "0", "0"),),
-    )
+    unspaced, _ = _write_cz(recording.parent, "sub-01_task-rest_")
+    _write_cz(recording.parent, "sub-01_task-rest_space-CapTrak_", x="0.2")
 
     snapshot = _prepare(recording)
 
@@ -414,45 +361,19 @@ def test_recording_without_space_prefers_unspaced_inherited_geometry(
     assert snapshot.recordings[0].provenance[0].path == str(unspaced.resolve())
 
 
-def test_na_positions_are_explicit_without_discarding_valid_geometry(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0", "1", "0"), ("EOG", "n/a", "n/a", "n/a")),
-    )
-
+@pytest.mark.parametrize("missing", [False, True], ids=["na", "absent"])
+def test_unpositioned_channels_preserve_valid_geometry(recording, missing):
+    rows = [("Cz", "0", "1", "0")]
+    if not missing:
+        rows.append(("EOG", "n/a", "n/a", "n/a"))
+    _write_geometry(recording.parent, "sub-01_task-rest_run-1_", rows=tuple(rows))
     snapshot = _prepare(recording, ("Cz", "EOG"))
-
-    assert snapshot.state == "ready"
-    assert snapshot.recordings[0].channel_names == ("Cz",)
-    assert snapshot.recordings[0].unpositioned_channel_names == ("EOG",)
-
-
-def test_recording_channels_without_electrode_rows_remain_explicit_and_nonblocking(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0", "1", "0"),),
-    )
-
-    snapshot = _prepare(recording, ("Cz", "EOG"))
-
     assert snapshot.state == "ready"
     assert snapshot.aggregate.compatible is True
     assert snapshot.aggregate.channel_names == ("Cz",)
     assert snapshot.recordings[0].channel_names == ("Cz",)
     assert snapshot.recordings[0].unpositioned_channel_names == ("EOG",)
-    assert snapshot.recordings[0].missing_channel_names == ("EOG",)
+    assert snapshot.recordings[0].missing_channel_names == (("EOG",) if missing else ())
 
 
 @pytest.mark.parametrize(
@@ -464,13 +385,10 @@ def test_recording_channels_without_electrode_rows_remain_explicit_and_nonblocki
     ],
 )
 def test_malformed_electrode_rows_fail_without_partial_publication(
-    tmp_path: Path,
+    recording: Path,
     rows: tuple[tuple[str, str, str, str], ...],
     reason_fragment: str,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
     _write_geometry(
         recording.parent,
         "sub-01_task-rest_run-1_",
@@ -487,53 +405,27 @@ def test_malformed_electrode_rows_fail_without_partial_publication(
     assert snapshot.aggregate.positions_m == ()
 
 
-def test_unknown_coordinate_frame_is_unavailable_and_non_blocking(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
+@pytest.mark.parametrize(
+    ("frame", "reason"), [("Other", "not safe"), ("CTF", "transform")]
+)
+def test_unsafe_coordinates_never_claim_head_geometry(recording, frame, reason):
     _write_geometry(
         recording.parent,
         "sub-01_task-rest_run-1_",
         rows=(("Cz", "0", "0", "1"),),
-        coordinate_system="Other",
+        coordinate_system=frame,
     )
-
     snapshot = _prepare(recording)
-
     assert snapshot.state == "unavailable"
     assert snapshot.recordings[0].state == "unavailable"
-    assert "not safe" in (snapshot.reason or "").lower()
+    assert snapshot.recordings[0].coordinate_frame is None
+    assert reason in (snapshot.reason or "").lower()
     assert snapshot.import_blocking is False
 
 
-def test_ctf_coordinates_are_not_misrepresented_as_head_coordinates(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0", "0", "1"),),
-        coordinate_system="CTF",
-    )
-
-    snapshot = _prepare(recording)
-
-    assert snapshot.state == "unavailable"
-    assert snapshot.recordings[0].coordinate_frame is None
-    assert "transform" in (snapshot.reason or "").lower()
-
-
 def test_only_eeg_channels_are_targets_and_extra_electrodes_are_diagnostic(
-    tmp_path: Path,
+    recording: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
     _write_geometry(
         recording.parent,
         "sub-01_task-rest_run-1_",
@@ -559,11 +451,8 @@ def test_only_eeg_channels_are_targets_and_extra_electrodes_are_diagnostic(
 
 
 def test_two_dimensional_eeg_coordinates_support_topomap_but_not_3d(
-    tmp_path: Path,
+    recording: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
     _write_geometry(
         recording.parent,
         "sub-01_task-rest_run-1_",
@@ -588,11 +477,8 @@ def test_two_dimensional_eeg_coordinates_support_topomap_but_not_3d(
 
 
 def test_channel_mapping_mismatch_is_unavailable_not_silently_normalized(
-    tmp_path: Path,
+    recording: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
     _write_geometry(
         recording.parent,
         "sub-01_task-rest_run-1_",
@@ -616,16 +502,8 @@ def test_aggregate_geometry_is_exposed_only_when_all_recordings_match(
     _write_bids_dataset(root)
     first = _write_recording(root, "01")
     second = _write_recording(root, "02")
-    _write_geometry(
-        first.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    _write_geometry(
-        second.parent,
-        "sub-02_task-rest_run-1_",
-        rows=(("Cz", second_x, "0", "0"),),
-    )
+    _write_cz(first.parent, "sub-01_task-rest_run-1_")
+    _write_cz(second.parent, "sub-02_task-rest_run-1_", x=second_x)
 
     snapshot = prepare_bids_montage(
         (
@@ -648,11 +526,7 @@ def test_aggregate_geometry_is_exposed_only_when_all_recordings_match(
         assert snapshot.recordings[1].positions_m == ((0.2, 0.0, 0.0),)
 
 
-def test_missing_bids_resources_are_non_blocking_unavailable(tmp_path: Path) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-
+def test_missing_bids_resources_are_non_blocking_unavailable(recording: Path) -> None:
     snapshot = _prepare(recording)
 
     assert snapshot.state == "unavailable"
@@ -668,11 +542,7 @@ def test_lifecycle_rejects_stale_results_after_import_reset_and_manual_override(
     first_recording = _write_recording(root, "01")
     second_recording = _write_recording(root, "02")
     for recording, subject in ((first_recording, "01"), (second_recording, "02")):
-        _write_geometry(
-            recording.parent,
-            f"sub-{subject}_task-rest_run-1_",
-            rows=(("Cz", "0.1", "0", "0"),),
-        )
+        _write_cz(recording.parent, f"sub-{subject}_task-rest_run-1_")
 
     lifecycle = MontagePreparationLifecycle()
     first = lifecycle.begin(
@@ -726,13 +596,12 @@ def test_lifecycle_rejects_stale_results_after_import_reset_and_manual_override(
     assert effective.positions_m == ((0.0, 0.0, 0.1),)
 
 
-def test_manual_override_has_explicit_precedence_over_ready_bids_geometry(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
+def test_manual_override_takes_precedence_then_restores_bids_without_reparsing(
+    recording,
+):
+    channels = ("C3", "Cz", "C4")
+    positions = ((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0))
+    electrodes, _ = _write_geometry(
         recording.parent,
         "sub-01_task-rest_run-1_",
         rows=(
@@ -742,65 +611,23 @@ def test_manual_override_has_explicit_precedence_over_ready_bids_geometry(
         ),
     )
     lifecycle = MontagePreparationLifecycle()
-    channels = ("C3", "Cz", "C4")
     work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), channels),))
-    result = prepare_bids_montage(work.recordings, generation=work.generation)
-    assert lifecycle.publish(work, result).accepted is True
+    prepared = prepare_bids_montage(work.recordings, generation=work.generation)
+    assert lifecycle.publish(work, prepared).accepted is True
     assert lifecycle.effective_montage().source == "bids"  # type: ignore[union-attr]
 
     lifecycle.select_manual(
         ManualMontageOverride(
             name="manual",
             channel_names=channels,
-            positions_m=((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0)),
+            positions_m=positions,
             coordinate_frame="head",
         )
     )
-
     effective = lifecycle.effective_montage()
     assert effective is not None
     assert effective.source == "manual"
-    assert effective.positions_m == (
-        (-0.1, 0.0, 0.0),
-        (0.0, 0.1, 0.0),
-        (0.1, 0.0, 0.0),
-    )
-
-
-def test_manual_override_can_restore_the_ready_bids_snapshot_without_reparsing(
-    tmp_path: Path,
-) -> None:
-    """A manual replacement remains reversible for the current BIDS import."""
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(
-            ("C3", "-0.1", "0", "0"),
-            ("Cz", "0", "0.1", "0"),
-            ("C4", "0.1", "0", "0"),
-        ),
-    )
-    lifecycle = MontagePreparationLifecycle()
-    channels = ("C3", "Cz", "C4")
-    work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), channels),))
-    prepared = prepare_bids_montage(work.recordings, generation=work.generation)
-    assert lifecycle.publish(work, prepared).accepted is True
-
-    lifecycle.select_manual(
-        ManualMontageOverride(
-            name="manual",
-            channel_names=channels,
-            positions_m=(
-                (-0.1, 0.0, 0.0),
-                (0.0, 0.1, 0.0),
-                (0.1, 0.0, 0.0),
-            ),
-            coordinate_frame="head",
-        )
-    )
+    assert effective.positions_m == positions
     lifecycle.select_manual(
         ManualMontageOverride(
             name="manual-again",
@@ -815,17 +642,14 @@ def test_manual_override_can_restore_the_ready_bids_snapshot_without_reparsing(
     )
 
     assert lifecycle.can_restore_bids() is True
+    electrodes.unlink()  # Restore must use the reviewed snapshot.
     restored = lifecycle.restore_bids(channels)
     effective = lifecycle.effective_montage()
 
     assert restored.state == "ready"
     assert effective is not None
     assert effective.source == "bids"
-    assert effective.positions_m == (
-        (-0.1, 0.0, 0.0),
-        (0.0, 0.1, 0.0),
-        (0.1, 0.0, 0.0),
-    )
+    assert effective.positions_m == positions
 
     stale = lifecycle.publish(work, prepared)
     assert stale.accepted is False
@@ -833,20 +657,7 @@ def test_manual_override_can_restore_the_ready_bids_snapshot_without_reparsing(
     assert lifecycle.effective_montage() == effective
 
 
-def test_restore_availability_is_cleared_by_new_begin_and_reset(tmp_path: Path) -> None:
-    root = tmp_path / "bids"
-    _write_bids_dataset(root)
-    recording = _write_recording(root, "01")
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    lifecycle = MontagePreparationLifecycle()
-    work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), ("Cz",)),))
-    assert lifecycle.publish(
-        work, prepare_bids_montage(work.recordings, generation=work.generation)
-    ).accepted
+def _select_manual_cz(lifecycle: MontagePreparationLifecycle) -> None:
     lifecycle.select_manual(
         ManualMontageOverride(
             name="manual",
@@ -855,6 +666,18 @@ def test_restore_availability_is_cleared_by_new_begin_and_reset(tmp_path: Path) 
             coordinate_frame="head",
         )
     )
+
+
+def test_restore_availability_is_cleared_by_new_begin_and_reset(
+    recording: Path,
+) -> None:
+    _write_cz(recording.parent, "sub-01_task-rest_run-1_")
+    lifecycle = MontagePreparationLifecycle()
+    work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), ("Cz",)),))
+    assert lifecycle.publish(
+        work, prepare_bids_montage(work.recordings, generation=work.generation)
+    ).accepted
+    _select_manual_cz(lifecycle)
     assert lifecycle.can_restore_bids() is True
 
     lifecycle.begin((BidsMontageRecordingRequest(str(recording), ("Cz",)),))
@@ -865,14 +688,7 @@ def test_restore_availability_is_cleared_by_new_begin_and_reset(tmp_path: Path) 
 
 def test_restore_without_retained_bids_snapshot_preserves_manual_geometry() -> None:
     lifecycle = MontagePreparationLifecycle()
-    lifecycle.select_manual(
-        ManualMontageOverride(
-            name="manual",
-            channel_names=("Cz",),
-            positions_m=((0.0, 0.1, 0.0),),
-            coordinate_frame="head",
-        )
-    )
+    _select_manual_cz(lifecycle)
     before = lifecycle.effective_montage()
 
     with pytest.raises(ValueError, match="No retained BIDS"):

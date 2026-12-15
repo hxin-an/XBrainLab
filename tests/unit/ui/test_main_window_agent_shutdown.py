@@ -16,7 +16,12 @@ from XBrainLab.ui.main_window import (
 )
 
 
-class _ThreadOwningAgentManager(QObject):
+class _ThreadOnlyManager(QObject):
+    def assistant_owned_subprocess_count(self) -> int:
+        return 0
+
+
+class _ThreadOwningAgentManager(_ThreadOnlyManager):
     """Small AgentManager stand-in with real Qt thread ownership."""
 
     def __init__(self, parent: QObject, *, failures_before_success: int | None):
@@ -50,7 +55,7 @@ class _SignalDrivenAssistantRuntime(QObject):
         return True
 
 
-class _SignalDrivenAgentManager(QObject):
+class _SignalDrivenAgentManager(_ThreadOnlyManager):
     """Assistant stand-in whose terminal cleanup arrives asynchronously."""
 
     def __init__(self, parent: QObject):
@@ -93,7 +98,7 @@ class _PublicationCoordinator:
         self.cleanup_requests += 1
 
 
-class _DownloadOwningAgentManager(QObject):
+class _DownloadOwningAgentManager(_ThreadOnlyManager):
     """Exercise the real AgentManager close method with focused dependencies."""
 
     def __init__(
@@ -125,11 +130,8 @@ class _DownloadOwningAgentManager(QObject):
 
 def _make_window(qtbot) -> MainWindow:
     with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
     ):
         window = MainWindow(MagicMock())
     qtbot.addWidget(window)
@@ -137,6 +139,25 @@ def _make_window(qtbot) -> MainWindow:
     window.show()
     qtbot.waitUntil(window.isVisible, timeout=1_000)
     return window
+
+
+def test_terminal_signals_follow_the_current_assistant_only(qtbot):
+    window = _make_window(qtbot)
+    first = _DownloadOwningAgentManager(window)
+    current = _DownloadOwningAgentManager(window)
+    for manager in (first, current, current):
+        window.agent_manager = manager
+        window._connect_assistant_cleanup_signal()
+
+    with patch.object(window, "_schedule_close_retry") as retry:
+        first.assistant_runtime.cleanup_finished.emit(True, "")
+        first.model_download_lifecycle.complete()
+        retry.assert_not_called()
+        current.assistant_runtime.cleanup_finished.emit(True, "")
+        retry.assert_called_once_with(delay_ms=0)
+        retry.reset_mock()
+        current.model_download_lifecycle.complete()
+        retry.assert_called_once_with(delay_ms=0)
 
 
 def test_forced_close_retries_failed_assistant_teardown_before_accepting(qtbot):
@@ -252,56 +273,6 @@ def test_geometry_persistence_ignores_deleted_qt_window(qtbot):
         window.close()
 
 
-def test_geometry_persistence_runs_after_every_shutdown_gate(qtbot):
-    window = _make_window(qtbot)
-    window._force_shutdown_requested = False
-    call_order: list[str] = []
-    event = QCloseEvent()
-
-    with (
-        patch.object(
-            window,
-            "_ensure_shutdown_fence_for_close",
-            side_effect=lambda: call_order.append("fence") or True,
-        ),
-        patch.object(
-            window,
-            "_stop_training_for_close",
-            side_effect=lambda: call_order.append("training") or True,
-        ),
-        patch.object(
-            window,
-            "_owned_ui_background_work_idle",
-            side_effect=lambda: call_order.append("owned-workers") or True,
-        ),
-        patch.object(
-            window,
-            "_close_assistant_for_shutdown",
-            side_effect=lambda: call_order.append("assistant") or True,
-        ),
-        patch.object(
-            window.window_geometry,
-            "persist_before_close",
-            side_effect=lambda: call_order.append("geometry") or True,
-        ),
-        patch.object(
-            window,
-            "_delegate_close_event_if_alive",
-            side_effect=lambda _event: call_order.append("qt-close") or True,
-        ),
-    ):
-        window.closeEvent(event)
-
-    assert call_order == [
-        "fence",
-        "training",
-        "assistant",
-        "owned-workers",
-        "geometry",
-        "qt-close",
-    ]
-
-
 def test_forced_close_releases_assistant_before_global_idle_gate(qtbot):
     window = _make_window(qtbot)
     call_order: list[str] = []
@@ -315,7 +286,7 @@ def test_forced_close_releases_assistant_before_global_idle_gate(qtbot):
         ),
         patch.object(
             window,
-            "_owned_ui_background_work_idle",
+            "_capture_pre_close_background_snapshot",
             side_effect=lambda: call_order.append("owned-workers") or False,
         ),
         patch.object(window, "_schedule_close_retry"),

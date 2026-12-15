@@ -1,37 +1,54 @@
 """Filesystem-level safety and source provenance for the shared manual launcher."""
 
 import json
+import shutil
 import subprocess
 import sys
-from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
 
 from scripts.dev import manual_environment as manual
+from tests.unit.scripts.handoff_checkout import init_checkout
 
 
 @pytest.fixture
-def source(tmp_path):
+def source(tmp_path, isolated_handoff_git_environment):
     root = tmp_path / "manual source"
     root.mkdir()
-    for command in (
-        ["git", "init", "-q", str(root)],
-        ["git", "-C", str(root), "config", "user.email", "test@example.invalid"],
-        ["git", "-C", str(root), "config", "user.name", "Test"],
-    ):
-        subprocess.run(command, check=True, capture_output=True)  # noqa: S603
+    init_checkout(root)
     (root / "pyproject.toml").write_text(
         "# 手測環境\n[project]\ndependencies = []\n", encoding="utf-8"
     )
     (root / "poetry.lock").write_text("package = []\n")
     (root / ".gitignore").write_text("build/\n")
     (root / "run.py").write_text("pass\n")
+    guard = root / "scripts/validation/active_checkout.py"
+    guard.parent.mkdir(parents=True)
+    guard.write_text("pass\n")
     manual.git(root, "add", ".")
     manual.git(root, "commit", "-qm", "baseline")
     return root
+
+
+def test_preflight_finds_the_target_revisions_checkout_guard(source):
+    current = source / "scripts/validation/active_checkout.py"
+    previous = source / "scripts/dev/active_checkout.py"
+    current_sha = manual.git(source, "rev-parse", "HEAD")
+    previous.parent.mkdir()
+    current.rename(previous)
+    manual.git(source, "add", "-A")
+    manual.git(source, "commit", "-qm", "other directory")
+    other_sha = manual.git(source, "rev-parse", "HEAD")
+    assert manual.verify_environment(source, current_sha) == current
+    assert manual.verify_environment(source, other_sha) == previous
+
+    current.write_text("pass\n")
+    manual.git(source, "add", ".")
+    manual.git(source, "commit", "-qm", "ambiguous")
+    with pytest.raises(RuntimeError, match="checkout guard"):
+        manual.verify_environment(source, manual.git(source, "rev-parse", "HEAD"))
 
 
 def test_exact_source_rejects_wrong_sha_and_dirty_files(source):
@@ -158,6 +175,7 @@ def test_live_python_process_blocks_prepare_and_cleanup(source):
         text=True,
     )
     try:
+        assert process.stdout is not None
         assert process.stdout.readline().strip() == "ready"
         with pytest.raises(RuntimeError, match="in use"):
             manual.prepare(source, sha)
@@ -185,14 +203,10 @@ def test_runtime_paths_isolate_manual_data_and_share_only_models(tmp_path):
     run = tmp_path / "manual run"
     cache = tmp_path / "shared models"
     environment = manual.runtime_environment(run, cache)
-    for resolver in (
-        platform_paths.user_config_dir,
-        platform_paths.user_data_dir,
-        platform_paths.user_cache_dir,
-        platform_paths.user_log_dir,
-    ):
-        assert resolver(environ=environment, system_name="Windows").is_relative_to(run)
-    assert platform_paths.user_model_cache_dir(environ=environment) == cache / "models"
+    paths = platform_paths.UserPaths(environ=environment, system_name="Windows")
+    for path in (paths.config, paths.data, paths.cache, paths.logs):
+        assert path.is_relative_to(run)
+    assert paths.models == cache / "models"
     assert environment["XBRAINLAB_RAG_CACHE_DIR"] == str(cache / "rag")
     assert environment["HF_HUB_OFFLINE"] == "1"
     assert not run.exists()  # Preflight path selection creates no dataset/settings.
@@ -206,61 +220,107 @@ def test_runtime_paths_isolate_manual_data_and_share_only_models(tmp_path):
     ),
 )
 def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
+    source,
+    tmp_path_factory,
     has_model: bool,
     embedding_ready: bool,
     expected_error: str | None,
 ) -> None:
-    """Exercise launch preflight through its real checkout guard, not source text."""
-    source_root = Path(manual.__file__).resolve().parents[2]
-    sha = "a" * 40
-    run = tmp_path / "manual-run"
-    cache = tmp_path / "shared-cache"
-    executed: list[str] = []
-    original_run_path = manual.runpy.run_path
-    from XBrainLab.llm.core import config as llm_config
-    from XBrainLab.llm.rag import config as rag_config
+    """Exercise the real checkout guard and isolate process-wide Qt settings."""
+    from tests.unit.llm.rag.support import write_embedding_snapshot
+    from XBrainLab.llm.core import model_catalog
+    from XBrainLab.llm.rag.config import RAGConfig
 
-    class FakeLLMConfig:
-        def has_local_model_cache(self) -> bool:
-            return has_model
+    cache = tmp_path_factory.mktemp("mc")
+    if has_model:
+        snapshot = model_catalog.model_snapshot_path(
+            str(cache / "models"), model_catalog.PRIMARY_LOCAL_MODEL_ID
+        )
+        assert snapshot is not None
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "tokenizer_config.json").write_text("{}")
+        (snapshot / "model.safetensors").write_bytes(b"weights")
+    embedding_cache = cache / "rag" / "models"
+    if embedding_ready:
+        write_embedding_snapshot(embedding_cache)
+    assert RAGConfig.embedding_cache_ready(embedding_cache) is embedding_ready
 
-    class FakeRAGConfig:
-        @staticmethod
-        def embedding_cache_ready() -> bool:
-            return embedding_ready
+    repo = Path(manual.__file__).resolve().parents[2]
+    for name in (
+        "scripts/__init__.py",
+        "scripts/dev/manual_environment.py",
+        "scripts/validation/active_checkout.py",
+        "XBrainLab/__init__.py",
+        "XBrainLab/platform_paths.py",
+        "XBrainLab/llm/__init__.py",
+        "XBrainLab/llm/core/__init__.py",
+        "XBrainLab/llm/core/config.py",
+        "XBrainLab/llm/core/model_catalog.py",
+        "XBrainLab/llm/rag/__init__.py",
+        "XBrainLab/llm/rag/config.py",
+    ):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / name, source / name)
 
-    def run_path(path: str, *, run_name: str | None = None):
-        if path.endswith("active_checkout.py"):
-            return original_run_path(path, run_name=run_name)
-        executed.append(path)
-        return {}
+    (source / "run.py").write_text("""
+import os
+from pathlib import Path
+from PyQt6.QtCore import QSettings
+assert os.environ["HF_HUB_OFFLINE"] == os.environ["TRANSFORMERS_OFFLINE"] == "1"
+assert QSettings.defaultFormat() == QSettings.Format.IniFormat
+settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "probe", "probe")
+assert Path(settings.fileName()).is_relative_to(Path.cwd().parent / "qt-settings")
+Path("launched").write_text(str(Path(__file__).resolve()), encoding="utf-8")
+""")
+    manual.git(source, "add", ".")
+    manual.git(source, "commit", "-qm", "manual launch probe")
+    sha = manual.git(source, "rev-parse", "HEAD")
+    probe = """
+import os, sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from PyQt6.QtCore import QSettings
+from scripts.dev import manual_environment as manual
+from XBrainLab.llm.core import model_catalog
 
-    monkeypatch.setattr(llm_config, "LLMConfig", FakeLLMConfig)
-    monkeypatch.setattr(rag_config, "RAGConfig", FakeRAGConfig)
-    fake_os = SimpleNamespace(
-        name="nt",
-        environ=dict(manual.os.environ),
-        chdir=lambda _path: None,
+model_catalog.MIN_MODEL_WEIGHT_BYTES = 1
+if os.name != "nt":
+    manual.os = SimpleNamespace(name="nt", environ=os.environ, chdir=os.chdir)
+    manual.manual_lock = lambda source: nullcontext()
+
+def settings_state():
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "probe", "probe")
+    return QSettings.defaultFormat(), settings.fileName()
+
+initial = settings_state()
+try:
+    manual.launch(Path.cwd(), sys.argv[1], Path(sys.argv[2]))
+except RuntimeError:
+    assert settings_state() == initial
+    raise
+"""
+    result = subprocess.run(  # noqa: S603 - fixed probe inside a temporary checkout
+        [sys.executable, "-B", "-c", probe, sha, str(cache)],
+        cwd=source,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
     )
-    monkeypatch.setattr(manual, "os", fake_os)
-    monkeypatch.setattr(manual, "verify_source", lambda *_args: sha)
-    monkeypatch.setattr(manual, "verify_environment", lambda *_args: None)
-    monkeypatch.setattr(manual, "manual_lock", lambda _source: nullcontext())
-    monkeypatch.setattr(manual, "_run_root", lambda *_args: run)
-    monkeypatch.setattr(manual.runpy, "run_path", run_path)
-    monkeypatch.setattr(sys, "argv", list(sys.argv))
-
+    marker = source / "build" / "manual-runs" / sha / "work" / "launched"
     if expected_error is not None:
-        with pytest.raises(RuntimeError, match=r"model.*cache.*missing"):
-            manual.launch(source_root, sha, cache)
-        assert executed == []
+        assert result.returncode != 0
+        assert (
+            result.stderr.strip()
+            .splitlines()[-1]
+            .startswith(f"RuntimeError: {expected_error}")
+        ), result.stderr
+        assert not marker.exists()
     else:
-        manual.launch(source_root, sha, cache)
-        assert executed == [str(source_root / "run.py")]
-        assert fake_os.environ["HF_HUB_OFFLINE"] == "1"
-        assert fake_os.environ["TRANSFORMERS_OFFLINE"] == "1"
+        assert result.returncode == 0, result.stderr
+        assert marker.read_text(encoding="utf-8") == str(source.resolve() / "run.py")
 
 
 @pytest.mark.parametrize("same_user", [False, True])

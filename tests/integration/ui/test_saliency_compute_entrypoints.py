@@ -13,18 +13,21 @@ import pytest
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QDialogButtonBox
 
-from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
-from scripts.dev.training_evidence_fixture import prepare_training_dataset_ready_state
+from scripts.validation.training_evidence_fixture import (
+    prepare_training_dataset_ready_state,
+    write_training_ready_raw_fif,
+)
+from tests.integration.agent.runtime_workflow_support import synthetic_montage
+from tests.integration.ui.saliency_output import has_finite_saliency
 from XBrainLab.backend.application import (
-    ApplyMontageCommand,
     CommandName,
     ConfigureTrainingCommand,
     TrainCommand,
     get_application_service,
 )
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.evaluator import Evaluator
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
 )
@@ -37,6 +40,7 @@ from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
     SaliencySettingDialog,
 )
 from XBrainLab.ui.main_window import MainWindow
+from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 
 _TIMEOUT_MS = 120_000
 
@@ -80,35 +84,31 @@ def _wait_for_finished_training(qtbot, service) -> None:
 def _wait_for_visible_finite_saliency(qtbot, panel) -> None:
     def rendered() -> bool:
         widget = panel.tabs.currentWidget()
-        summary = widget.property("saliencyNumericSummary")
         canvas = getattr(widget, "canvas", None)
-        figure = getattr(widget, "fig", None)
-        axes = list(getattr(figure, "axes", ()) or ())
-        image_count = sum(
-            len(getattr(axis, "images", ()) or ())
-            + len(getattr(axis, "collections", ()) or ())
-            for axis in axes
-        )
         error_label = getattr(widget, "error_label", None)
         view_ready = (
             widget.scene_ready
             if widget is panel.tab_3d
             else canvas is not None
             and canvas.isVisible()
-            and bool(axes)
-            and image_count > 0
             and (error_label is None or error_label.isHidden())
         )
         return bool(
-            isinstance(summary, dict)
-            and int(summary.get("finite_count") or 0) > 0
-            and int(summary.get("nonfinite_count") or 0) == 0
-            and view_ready
+            view_ready
+            and has_finite_saliency(widget)
             and widget.property("renderStatus") == "completed"
             and not panel._saliency_compute_in_progress
         )
 
     qtbot.waitUntil(rendered, timeout=_TIMEOUT_MS)
+
+
+def _select_map(window: MainWindow):
+    panel = window.stack.currentWidget()
+    assert isinstance(panel, VisualizationPanel)
+    assert getattr(window, "visualization_panel", None) is panel
+    panel.tabs.setCurrentWidget(panel.tab_map)
+    return panel
 
 
 def _open_visualization_panel(qtbot, window):
@@ -121,14 +121,25 @@ def _open_visualization_panel(qtbot, window):
         ),
         timeout=_TIMEOUT_MS,
     )
-    panel = window.visualization_panel
-    panel.tabs.setCurrentWidget(panel.tab_map)
+    panel = _select_map(window)
     qtbot.waitUntil(
         lambda: panel.compute_saliency_btn.isVisible()
         and panel.compute_saliency_btn.isEnabled(),
         timeout=_TIMEOUT_MS,
     )
     return panel
+
+
+def _compute_saliency_from_assistant(qtbot, host, request):
+    terminal_resolutions = []
+    initial = host.open(
+        request,
+        on_terminal=lambda resolution: terminal_resolutions.append(resolution) or True,
+    )
+    assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
+    qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=_TIMEOUT_MS)
+    (terminal,) = terminal_resolutions
+    assert terminal.status is WorkflowUiHandoffResolutionStatus.COMPLETED, terminal
 
 
 @pytest.mark.parametrize("first_entrypoint", ["gui", "assistant"])
@@ -182,16 +193,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
         assert prepared["ok"], prepared["commands"]
         for command in (
             ConfigureTrainingCommand(model_name="braindecode.eegnet"),
-            ApplyMontageCommand(
-                channels=["C3", "C4", "Cz", "Pz"],
-                positions=[
-                    (-0.06, 0.0, 0.04),
-                    (0.06, 0.0, 0.04),
-                    (0.0, 0.04, 0.08),
-                    (0.0, -0.08, 0.02),
-                ],
-                montage_name="synthetic-4ch",
-            ),
+            synthetic_montage(),
             TrainCommand(confirmed=True, interactive=True),
         ):
             result = service.execute(command)
@@ -213,20 +215,8 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
                 pos=panel.compute_saliency_btn.rect().center(),
             )
         else:
-            terminal_resolutions = []
-            initial = host.open(
-                request,
-                on_terminal=lambda resolution: terminal_resolutions.append(resolution)
-                or True,
-            )
-            assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-            qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=_TIMEOUT_MS)
-            assert (
-                terminal_resolutions[-1].status
-                is WorkflowUiHandoffResolutionStatus.COMPLETED
-            ), terminal_resolutions[-1]
-            panel = window.visualization_panel
-            panel.tabs.setCurrentWidget(panel.tab_map)
+            _compute_saliency_from_assistant(qtbot, host, request)
+            panel = _select_map(window)
         _wait_for_visible_finite_saliency(qtbot, panel)
         first_generation = (
             service.get_state().visualization.post_training_saliency.generation
@@ -275,18 +265,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
             timeout=_TIMEOUT_MS,
         )
 
-        terminal_resolutions = []
-        initial = host.open(
-            request,
-            on_terminal=lambda resolution: terminal_resolutions.append(resolution)
-            or True,
-        )
-        assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-        qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=_TIMEOUT_MS)
-        assert (
-            terminal_resolutions[-1].status
-            is WorkflowUiHandoffResolutionStatus.COMPLETED
-        )
+        _compute_saliency_from_assistant(qtbot, host, request)
         assert (
             service.get_state().visualization.post_training_saliency.generation
             > first_generation
@@ -300,7 +279,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
         # cancellation must prevent its result from replacing the prior record.
         entered = Event()
         release = Event()
-        evaluate = Evaluator.evaluate_with_saliency
+        evaluate = attribution.evaluate_with_saliency
         holder = service.study.trainer.get_training_plan_holders()[0]
         previous_record = holder.get_plans()[0].get_eval_record()
 
@@ -316,7 +295,9 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
         timer.start()
         try:
             with monkeypatch.context() as controlled:
-                controlled.setattr(Evaluator, "evaluate_with_saliency", held_evaluation)
+                controlled.setattr(
+                    attribution, "evaluate_with_saliency", held_evaluation
+                )
                 qtbot.mouseClick(panel.compute_saliency_btn, Qt.MouseButton.LeftButton)
                 qtbot.waitUntil(entered.is_set, timeout=5_000)
                 assert panel.cursor().shape() is Qt.CursorShape.ArrowCursor

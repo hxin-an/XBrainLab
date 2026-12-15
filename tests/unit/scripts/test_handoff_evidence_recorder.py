@@ -3,19 +3,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
+from collections import Counter
+from dataclasses import dataclass, replace
 from pathlib import Path
-from types import MappingProxyType
 
 import pytest
 
 import scripts.dev.handoff_evidence_recorder as recorder_module
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
-)
+from scripts.dev import handoff_gate_spec as registry
 from scripts.dev.handoff_evidence_recorder import (
     HandoffEvidenceError,
     persist_handoff_records,
@@ -30,53 +27,80 @@ from scripts.dev.handoff_gate_spec import (
     GateSpec,
     OutcomePolicy,
 )
+from scripts.dev.pytest_completion_attestation import (
+    REQUIRED_PYTEST_RUNNER_ID,
+    SHARDED_PYTEST_RUNNER_ID,
+    build_attestation,
+)
 from scripts.dev.sensitive_path_redaction import contains_sensitive_path
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
+)
+from tests.unit.scripts.handoff_checkout import git_output, make_handoff_checkout
 
-
-def _git(repo: Path, *args: str) -> str:
-    git = shutil.which("git")
-    assert git is not None
-    completed = subprocess.run(  # noqa: S603 - resolved git with test-owned args.
-        [git, *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return completed.stdout.strip()
-
-
-def _repo(tmp_path: Path) -> tuple[Path, str, str]:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test")
-    (repo / ".gitignore").write_text("build/\nsettings.json\n", encoding="utf-8")
-    (repo / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (repo / "settings.json").write_text('{"local": false}\n', encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(repo, "add", "-f", "settings.json")
-    _git(repo, "commit", "-qm", "initial")
-    return repo, _git(repo, "rev-parse", "HEAD"), _git(repo, "branch", "--show-current")
-
-
-def _install_test_gate(monkeypatch: pytest.MonkeyPatch, spec: GateSpec) -> None:
-    monkeypatch.setattr(
-        recorder_module,
-        "HANDOFF_GATE_SPECS",
-        MappingProxyType({spec.check_id: spec}),
-    )
+pytestmark = pytest.mark.usefixtures("isolated_handoff_git_environment")
 
 
 def _install_test_gates(
     monkeypatch: pytest.MonkeyPatch,
     *specs: GateSpec,
 ) -> None:
+    registered = {spec.check_id: spec for spec in specs}
+    monkeypatch.setattr(registry, "HANDOFF_GATE_SPECS", registered)
     monkeypatch.setattr(
-        recorder_module,
-        "HANDOFF_GATE_SPECS",
-        MappingProxyType({spec.check_id: spec for spec in specs}),
+        registry, "HANDOFF_RELEASE_PROFILES", {"handoff": tuple(registered)}
+    )
+
+
+@dataclass
+class _Handoff:
+    repo: Path
+    sha: str
+    branch: str
+    base: Path | None = None
+
+    @property
+    def evidence(self) -> Path:
+        return (self.base or self.repo / "build" / "handoff-evidence") / self.sha
+
+    @property
+    def dossier(self) -> Path:
+        return self.evidence / "handoff-evidence.json"
+
+    def context(self, profile="handoff"):
+        return {
+            "repo_root": self.repo,
+            "evidence_root": self.evidence,
+            "expected_branch": self.branch,
+            "require_upstream": False,
+            "release_profile": profile,
+        }
+
+    def record(self, spec: GateSpec, **options):
+        if "manifest_source_identity" not in options:
+            options["manifest_source_identity"] = collect_source_identity(
+                self.repo, refresh=True
+            )
+        return record_handoff_command(
+            **self.context(), check_id=spec.check_id, **options
+        )
+
+    def verify(self, **options):
+        return validate_handoff_dossier(**self.context(), **options)
+
+
+@pytest.fixture
+def handoff(tmp_path: Path) -> _Handoff:
+    return _Handoff(*make_handoff_checkout(tmp_path))
+
+
+def _python_gate(check_id, section, source, **options):
+    return GateSpec(
+        check_id=check_id,
+        section=section,
+        argv=(sys.executable, "-c", source),
+        timeout_seconds=30,
+        **options,
     )
 
 
@@ -116,153 +140,51 @@ def _d_cache_path(name: str) -> Path:
     return Path(f"/mnt/d/XBrainLabCache/{name}")
 
 
-def test_recorded_command_is_bound_to_clean_sha_and_hashed_logs(tmp_path) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="1",
-        check_id="git-diff-check",
-        command=("git", "diff", "--check"),
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
-    assert record["passed"] is True
-    assert record["source_before"]["commit_sha"] == sha
-    assert record["source_before"] == record["source_after"]
-    assert record["stdout_log"]["sha256"]
-    dossier = json.loads(
-        (evidence_root / "handoff-evidence.json").read_text(encoding="utf-8")
-    )
-    assert dossier["checks"]["git-diff-check"]["passed"] is True
-    assert validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=("git-diff-check",),
-        expected_branch=branch,
-        require_upstream=False,
-    ) == (True, "")
-
-
-def test_explicit_profile_rejects_a_gate_from_the_other_fixed_profile(
-    tmp_path: Path,
+def test_recorded_command_is_bound_to_clean_sha_and_hashed_logs(
+    handoff, monkeypatch
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-
-    with pytest.raises(HandoffEvidenceError, match="not part of release profile"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=repo / "build" / "handoff-evidence" / sha,
-            section="4",
-            check_id="stable-assistant-model-eval",
-            command=("not-used",),
-            timeout_seconds=1800,
-            expected_branch=branch,
-            require_upstream=False,
-            release_profile="desktop-source",
-        )
+    spec = registry.HANDOFF_GATE_SPECS["git-diff-check"]
+    _install_test_gates(monkeypatch, spec)
+    record = handoff.record(spec)
+    assert record["passed"] and record["source_before"]["commit_sha"] == handoff.sha
+    assert record["command"] == ["git", "diff", "--check"]
+    assert handoff.verify() == (True, "")
+    (handoff.evidence / record["stdout_log"]["relative_path"]).write_text("tampered")
+    ok, reason = handoff.verify()
+    assert not ok and "file identity is stale" in reason
 
 
-@pytest.mark.parametrize(
-    ("profile", "check_ids"),
-    [
-        ("desktop-source", ("stable-assistant-model-eval",)),
-        ("handoff", ("bounded-assistant-model-eval",)),
-    ],
-)
-def test_full_profile_validation_rejects_mixed_gate_sets(
-    profile: str,
-    check_ids: tuple[str, ...],
-) -> None:
-    ok, reason = validate_handoff_dossier(
-        repo_root=Path("/not-used"),
-        evidence_root=Path("/not-used"),
-        required_check_ids=check_ids,
-        release_profile=profile,
-    )
+def test_parallel_gate_can_share_new_logs_directory(handoff, monkeypatch):
+    logs = handoff.evidence / "logs"
+    resolve = Path.resolve
 
-    assert ok is False
-    assert "must exactly match the selected release profile" in reason
+    def resolve_during_creation(path, *args, **kwargs):
+        if path == logs and not path.exists():
+            # Windows can retain the extended prefix when another lane creates
+            # the directory between non-strict path resolution and its final probe.
+            logs.mkdir(parents=True)
+            return Path("//?/" + logs.as_posix())
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_during_creation)
+    spec = registry.HANDOFF_GATE_SPECS["git-diff-check"]
+    record = handoff.record(spec)
+    assert record["passed"]
+    assert (handoff.evidence / record["stdout_log"]["relative_path"]).is_file()
 
 
-def test_dossier_rejects_an_injected_registered_gate_from_the_other_profile(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    first = GateSpec(
-        check_id="first-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('first')"),
-        timeout_seconds=30,
-    )
-    strict = GateSpec(
-        check_id="strict-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('strict')"),
-        timeout_seconds=30,
-    )
-    bounded = GateSpec(
-        check_id="bounded-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('bounded')"),
-        timeout_seconds=30,
-    )
-    _install_test_gates(monkeypatch, first, strict, bounded)
-    monkeypatch.setattr(
-        recorder_module,
-        "HANDOFF_RELEASE_PROFILES",
-        MappingProxyType(
-            {
-                "handoff": ("first-gate", "strict-gate"),
-                "desktop-source": ("first-gate", "bounded-gate"),
-            }
-        ),
-    )
-    for spec in (first, strict, bounded):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=spec.argv,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-        )
-
-    common = {
-        "repo_root": repo,
-        "evidence_root": evidence_root,
-        "expected_branch": branch,
-        "require_upstream": False,
-    }
-    assert validate_handoff_dossier(
-        **common,
-        required_check_ids=("first-gate", "strict-gate"),
-        release_profile="handoff",
-    ) == (
-        False,
-        "Handoff dossier checks do not exactly match the selected profile (missing=[], extras=['bounded-gate']).",
-    )
-
-    dossier_path = evidence_root / "handoff-evidence.json"
-    payload = json.loads(dossier_path.read_text(encoding="utf-8"))
-    payload["profile"] = "desktop-source"
-    dossier_path.write_text(json.dumps(payload), encoding="utf-8")
-    assert validate_handoff_dossier(
-        **common,
-        required_check_ids=("first-gate", "bounded-gate"),
-        release_profile="desktop-source",
-    ) == (
-        False,
-        "Handoff dossier checks do not exactly match the selected profile (missing=[], extras=['strict-gate']).",
-    )
+def test_recorder_rejects_redirected_logs_before_writing(handoff, tmp_path):
+    handoff.evidence.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (handoff.evidence / "logs").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Creating symlinks requires platform privileges")
+    spec = registry.HANDOFF_GATE_SPECS["git-diff-check"]
+    with pytest.raises(HandoffEvidenceError, match="symlink"):
+        handoff.record(spec)
+    assert not list(outside.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -270,33 +192,55 @@ def test_dossier_rejects_an_injected_registered_gate_from_the_other_profile(
     [
         ("desktop-source", "stable-assistant-model-eval"),
         ("handoff", "bounded-assistant-model-eval"),
+        ("handoff", "fake-pass"),
     ],
 )
-def test_deferred_profile_persistence_rejects_mixed_gate_records(
-    tmp_path: Path,
-    profile: str,
-    check_id: str,
-) -> None:
-    repo, sha, branch = _repo(tmp_path)
+def test_recording_and_persistence_require_profile_membership(
+    handoff, profile, check_id
+):
+    context = handoff.context(profile)
+    context["manifest_source_identity"] = collect_source_identity(
+        handoff.repo, refresh=True
+    )
+    with pytest.raises(HandoffEvidenceError, match="release profile"):
+        record_handoff_command(**context, check_id=check_id)
+    with pytest.raises(HandoffEvidenceError, match="release profile"):
+        persist_handoff_records(**context, records=[{"check_id": check_id}])
+    assert not handoff.evidence.exists()
 
-    with pytest.raises(HandoffEvidenceError, match="outside release profile"):
-        persist_handoff_records(
-            repo_root=repo,
-            evidence_root=repo / "build" / "handoff-evidence" / sha,
-            records=({"check_id": check_id},),
-            expected_branch=branch,
-            require_upstream=False,
-            release_profile=profile,
-        )
+
+@pytest.mark.parametrize("profile", ["handoff", "desktop-source"])
+def test_dossier_rejects_an_injected_registered_gate_from_the_other_profile(
+    handoff, monkeypatch, profile
+):
+    strict, bounded = _print_gate("strict"), _print_gate("bounded")
+    _install_test_gates(monkeypatch, strict, bounded)
+    monkeypatch.setattr(
+        registry,
+        "HANDOFF_RELEASE_PROFILES",
+        {"handoff": (strict.check_id,), "desktop-source": (bounded.check_id,)},
+    )
+    selected, extra = (strict, bounded) if profile == "handoff" else (bounded, strict)
+    context = handoff.context(profile)
+    record_handoff_command(
+        **context,
+        check_id=selected.check_id,
+        manifest_source_identity=collect_source_identity(handoff.repo, refresh=True),
+    )
+    assert validate_handoff_dossier(**context)[0]
+    path = handoff.evidence / recorder_module.DOSSIER_NAME
+    payload = json.loads(path.read_bytes())
+    payload["checks"][extra.check_id] = {"check_id": extra.check_id}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    ok, reason = validate_handoff_dossier(**context)
+    assert not ok and f"extras=['{extra.check_id}']" in reason
 
 
 def test_manifest_source_identity_uses_lightweight_per_gate_guard(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    source_identity = collect_source_identity(repo, refresh=True)
+    source_identity = collect_source_identity(handoff.repo, refresh=True)
 
     def reject_full_rehash(*_args, **_kwargs):
         raise AssertionError("per-gate recording must not rehash the full source tree")
@@ -307,14 +251,8 @@ def test_manifest_source_identity_uses_lightweight_per_gate_guard(
         reject_full_rehash,
     )
     record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="1",
+        **handoff.context(),
         check_id="git-diff-check",
-        command=("git", "diff", "--check"),
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
         manifest_source_identity=source_identity,
     )
 
@@ -323,196 +261,78 @@ def test_manifest_source_identity_uses_lightweight_per_gate_guard(
     assert record["source_after"] == source_identity
 
 
+def _print_gate(name, section="1"):
+    return _python_gate(f"{name}-gate", section, f"print('{name}')")
+
+
+@pytest.fixture
+def ordered_gates(monkeypatch: pytest.MonkeyPatch) -> tuple[GateSpec, GateSpec]:
+    first, second = _print_gate("first"), _print_gate("second", "2")
+    _install_test_gates(monkeypatch, first, second)
+    return first, second
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["registry-order", "reversed"])
 def test_deferred_records_are_persisted_once_in_registry_order(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    handoff,
+    ordered_gates: tuple[GateSpec, GateSpec],
+    monkeypatch,
+    reverse: bool,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    source_identity = collect_source_identity(repo, refresh=True)
-    first = GateSpec(
-        check_id="first-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('first')"),
-        timeout_seconds=30,
-    )
-    second = GateSpec(
-        check_id="second-gate",
-        section="2",
-        argv=(sys.executable, "-c", "print('second')"),
-        timeout_seconds=30,
-    )
-    _install_test_gates(monkeypatch, first, second)
-
+    source_identity = collect_source_identity(handoff.repo, refresh=True)
     records = [
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=spec.argv,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
+        handoff.record(
+            spec,
             manifest_source_identity=source_identity,
             defer_dossier_update=True,
         )
-        for spec in (first, second)
+        for spec in (reversed(ordered_gates) if reverse else ordered_gates)
     ]
 
-    assert not (evidence_root / "handoff-evidence.json").exists()
+    assert not handoff.dossier.exists()
+    context = handoff.context()
+    if reverse:
+        with pytest.raises(HandoffEvidenceError, match="registry order"):
+            persist_handoff_records(
+                **context, records=records, manifest_source_identity=source_identity
+            )
+        assert not handoff.dossier.exists()
+        return
+
+    publications = []
+    publish = recorder_module.write_json_atomic
+
+    def observe_publication(path, payload, *, sync):
+        assert sync is True
+        publications.append(tuple(payload["execution_order"]))
+        publish(path, payload, sync=sync)
+
+    monkeypatch.setattr(recorder_module, "write_json_atomic", observe_publication)
     persist_handoff_records(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        records=records,
-        expected_branch=branch,
-        require_upstream=False,
-        manifest_source_identity=source_identity,
+        **context, records=records, manifest_source_identity=source_identity
     )
 
-    dossier = json.loads(
-        (evidence_root / "handoff-evidence.json").read_text(encoding="utf-8")
-    )
+    dossier = json.loads(handoff.dossier.read_text(encoding="utf-8"))
+    assert publications == [("first-gate", "second-gate")]
     assert dossier["execution_order"] == ["first-gate", "second-gate"]
-    assert validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=("first-gate", "second-gate"),
-        expected_branch=branch,
-        require_upstream=False,
-    ) == (True, "")
-
-
-def test_deferred_record_persistence_rejects_out_of_order_records(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    source_identity = collect_source_identity(repo, refresh=True)
-    first = GateSpec(
-        check_id="first-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('first')"),
-        timeout_seconds=30,
+    assert handoff.verify() == (
+        True,
+        "",
     )
-    second = GateSpec(
-        check_id="second-gate",
-        section="2",
-        argv=(sys.executable, "-c", "print('second')"),
-        timeout_seconds=30,
-    )
-    _install_test_gates(monkeypatch, first, second)
-    records = [
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=spec.argv,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-            manifest_source_identity=source_identity,
-            defer_dossier_update=True,
-        )
-        for spec in (second, first)
-    ]
-
-    with pytest.raises(HandoffEvidenceError, match="registry order"):
-        persist_handoff_records(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            records=records,
-            expected_branch=branch,
-            require_upstream=False,
-            manifest_source_identity=source_identity,
-        )
-
-
-def test_manifest_source_identity_guard_detects_gate_mutation(
-    tmp_path, monkeypatch
-) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    source_identity = collect_source_identity(repo, refresh=True)
-    command = (
-        sys.executable,
-        "-c",
-        "from pathlib import Path; Path('module.py').write_text('VALUE = 2\\n')",
-    )
-    _install_test_gate(
-        monkeypatch,
-        GateSpec(
-            check_id="manifest-mutating-command",
-            section="4",
-            argv=command,
-            timeout_seconds=30,
-        ),
-    )
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="4",
-        check_id="manifest-mutating-command",
-        command=command,
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-        manifest_source_identity=source_identity,
-    )
-
-    assert record["return_code"] == 0
-    assert record["passed"] is False
-    assert record["source_stable"] is False
-    assert "source changed" in record["failure_reason"].lower()
 
 
 def test_rerunning_an_earlier_gate_invalidates_later_dossier_records(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
+    handoff,
+    ordered_gates: tuple[GateSpec, GateSpec],
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    first = GateSpec(
-        check_id="first-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('first')"),
-        timeout_seconds=30,
-    )
-    second = GateSpec(
-        check_id="second-gate",
-        section="2",
-        argv=(sys.executable, "-c", "print('second')"),
-        timeout_seconds=30,
-    )
-    _install_test_gates(monkeypatch, first, second)
-
+    first, second = ordered_gates
     for spec in (first, second, first):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=spec.argv,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+        handoff.record(spec)
 
-    dossier = json.loads(
-        (evidence_root / "handoff-evidence.json").read_text(encoding="utf-8")
-    )
+    dossier = json.loads(handoff.dossier.read_text(encoding="utf-8"))
     assert dossier["execution_order"] == ["first-gate"]
     assert set(dossier["checks"]) == {"first-gate"}
-    assert validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=("first-gate", "second-gate"),
-        expected_branch=branch,
-        require_upstream=False,
-    ) == (
+    assert handoff.verify() == (
         False,
         "Handoff dossier checks do not exactly match the selected profile "
         "(missing=['second-gate'], extras=[]).",
@@ -520,136 +340,73 @@ def test_rerunning_an_earlier_gate_invalidates_later_dossier_records(
 
 
 def test_dossier_validation_rejects_edited_execution_order(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    spec = GateSpec(
-        check_id="ordered-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('ordered')"),
-        timeout_seconds=30,
-    )
-    _install_test_gate(monkeypatch, spec)
-    record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=spec.argv,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-    dossier_path = evidence_root / "handoff-evidence.json"
+    spec = _print_gate("ordered")
+    _install_test_gates(monkeypatch, spec)
+    handoff.record(spec)
+    dossier_path = handoff.dossier
     dossier = json.loads(dossier_path.read_text(encoding="utf-8"))
     dossier["execution_order"] = []
     dossier_path.write_text(json.dumps(dossier), encoding="utf-8")
 
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    ok, reason = handoff.verify()
 
     assert ok is False
     assert "execution order" in reason.lower()
 
 
 def test_repo_evidence_root_must_be_gitignored(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "review-output" / sha
-    command = (sys.executable, "-c", "print('must not run')")
-    spec = GateSpec(
-        check_id="unignored-evidence",
-        section="1",
-        argv=command,
-        timeout_seconds=30,
+    handoff.base = handoff.repo / "review-output"
+    spec = _python_gate(
+        "unignored-evidence",
+        "1",
+        "print('must not run')",
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
     with pytest.raises(HandoffEvidenceError, match="git-ignored"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=command,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+        handoff.record(spec)
 
 
 def test_external_evidence_root_requires_explicit_opt_in(
+    handoff,
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = tmp_path / "external-evidence" / sha
-    command = (sys.executable, "-c", "print('external evidence')")
-    spec = GateSpec(
-        check_id="external-evidence",
-        section="1",
-        argv=command,
-        timeout_seconds=30,
+    handoff.base = tmp_path / "external-evidence"
+    spec = _python_gate(
+        "external-evidence",
+        "1",
+        "print('external evidence')",
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
     with pytest.raises(HandoffEvidenceError, match="explicit opt-in"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=command,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+        handoff.record(spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-        allow_external_evidence_root=True,
-    )
+    record = handoff.record(spec, allow_external_evidence_root=True)
 
     assert record["passed"] is True
-    dossier = json.loads(
-        (evidence_root / "handoff-evidence.json").read_text(encoding="utf-8")
-    )
+    dossier = json.loads(handoff.dossier.read_text(encoding="utf-8"))
     assert dossier["evidence_root_policy"]["kind"] == "external"
-    assert validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-        allow_external_evidence_root=True,
-    ) == (True, "")
+    assert handoff.verify(allow_external_evidence_root=True) == (
+        True,
+        "",
+    )
 
 
 def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
     model_cache = _d_cache_path("models")
     rag_cache = _d_cache_path("rag")
-    details_artifact = evidence_root / "runtime-details.json"
+    details_artifact = handoff.evidence / "runtime-details.json"
     source = (
         "from pathlib import Path\n"
         "import json, os, sys\n"
@@ -676,12 +433,10 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
         "print(rendered, file=sys.stderr)\n"
         f"Path({str(details_artifact)!r}).write_text(rendered, encoding='utf-8')\n"
     )
-    command = (sys.executable, "-c", source)
-    spec = GateSpec(
-        check_id="local-runtime-cache",
-        section="4",
-        argv=command,
-        timeout_seconds=30,
+    spec = _python_gate(
+        "local-runtime-cache",
+        "4",
+        source,
         environment=EnvironmentPolicy(
             required=(
                 ("XBRAINLAB_MODEL_CACHE_DIR", MODEL_CACHE_DIR_TOKEN),
@@ -695,46 +450,21 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
         required_artifact_paths=("runtime.json", "runtime-details.json"),
         stdout_artifact_path="runtime.json",
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
     with pytest.raises(HandoffEvidenceError, match="requires --model-cache-dir"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=command,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+        handoff.record(spec)
     with pytest.raises(HandoffEvidenceError, match="D-mounted"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=command,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-            model_cache_dir=(
-                Path("C:/XBrainLabCache/models")
-                if os.name == "nt"
-                else Path("/home/test/models")
-            ),
+        handoff.record(
+            spec,
+            model_cache_dir=Path("C:/XBrainLabCache/models")
+            if os.name == "nt"
+            else Path("/home/test/models"),
             rag_cache_dir=rag_cache,
         )
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
+    record = handoff.record(
+        spec,
         model_cache_dir=model_cache,
         rag_cache_dir=rag_cache,
     )
@@ -744,7 +474,7 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
     assert str(rag_cache) not in json.dumps(record)
     evidence_text = "\n".join(
         path.read_text(encoding="utf-8")
-        for path in evidence_root.rglob("*")
+        for path in handoff.evidence.rglob("*")
         if path.is_file()
     )
     redactions = {
@@ -761,30 +491,20 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
         "path_sha256": hashlib.sha256(str(model_cache).encode()).hexdigest(),
         "redacted": True,
     }
-    assert validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
+    assert handoff.verify(
         model_cache_dir=model_cache,
         rag_cache_dir=rag_cache,
     ) == (True, "")
 
     _rewrite_check(
-        evidence_root,
+        handoff.evidence,
         spec.check_id,
         environment={
             "XBRAINLAB_MODEL_CACHE_DIR": str(model_cache),
             "XBRAINLAB_RAG_CACHE_DIR": str(rag_cache),
         },
     )
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
+    ok, reason = handoff.verify(
         model_cache_dir=model_cache,
         rag_cache_dir=rag_cache,
     )
@@ -792,14 +512,14 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
     assert "environment policy was edited" in reason
 
 
-def test_validator_rejects_cache_path_reintroduced_into_registered_json(
-    tmp_path,
+@pytest.mark.parametrize("invalid_utf8", [False, True])
+def test_validator_inspects_the_same_registered_json_bytes_it_hashes(
+    invalid_utf8,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
     model_cache = _d_cache_path("models")
-    artifact = evidence_root / "runtime.json"
+    artifact = handoff.evidence / "runtime.json"
     command = (
         sys.executable,
         "-c",
@@ -819,25 +539,16 @@ def test_validator_rejects_cache_path_reintroduced_into_registered_json(
         ),
         required_artifact_paths=("runtime.json",),
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
-    record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-        model_cache_dir=model_cache,
-    )
+    handoff.record(spec, model_cache_dir=model_cache)
 
-    artifact.write_text(
-        json.dumps({"cache_dir": str(model_cache)}),
-        encoding="utf-8",
+    artifact.write_bytes(
+        b"\xff"
+        if invalid_utf8
+        else json.dumps({"cache_dir": str(model_cache)}).encode()
     )
-    dossier_path = evidence_root / "handoff-evidence.json"
+    dossier_path = handoff.dossier
     dossier = json.loads(dossier_path.read_text(encoding="utf-8"))
     artifact_record = dossier["checks"][spec.check_id]["artifacts"][0]
     artifact_bytes = artifact.read_bytes()
@@ -845,89 +556,38 @@ def test_validator_rejects_cache_path_reintroduced_into_registered_json(
     artifact_record["byte_size"] = len(artifact_bytes)
     dossier_path.write_text(json.dumps(dossier), encoding="utf-8")
 
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-        model_cache_dir=model_cache,
-    )
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(path):
+        data = read_bytes(path)
+        if path == artifact:
+            path.write_bytes(b"{}")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    ok, reason = handoff.verify(model_cache_dir=model_cache)
 
     assert ok is False
-    assert "sensitive cache path" in reason
-
-
-def test_recorder_rejects_unregistered_or_substituted_commands(tmp_path) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-
-    with pytest.raises(HandoffEvidenceError, match="registered handoff gate"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section="1",
-            check_id="fake-pass",
-            command=("/bin/true",),
-            timeout_seconds=30,
-            expected_branch=branch,
-            require_upstream=False,
-        )
-    with pytest.raises(HandoffEvidenceError, match="exact registered argv"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section="1",
-            check_id="git-diff-check",
-            command=("/bin/true",),
-            timeout_seconds=30,
-            expected_branch=branch,
-            require_upstream=False,
-        )
-    with pytest.raises(HandoffEvidenceError, match="registered section"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section="2",
-            check_id="git-diff-check",
-            command=("git", "diff", "--check"),
-            timeout_seconds=30,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+    assert ("unreadable" if invalid_utf8 else "sensitive cache path") in reason
 
 
 def test_recorded_command_fails_when_source_changes_during_gate(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
     command = (
         sys.executable,
         "-c",
         "from pathlib import Path; Path('module.py').write_text('VALUE = 2\\n')",
     )
-    _install_test_gate(
-        monkeypatch,
-        GateSpec(
-            check_id="mutating-command",
-            section="4",
-            argv=command,
-            timeout_seconds=30,
-        ),
-    )
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="4",
+    spec = GateSpec(
         check_id="mutating-command",
-        command=command,
+        section="4",
+        argv=command,
         timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
     )
+    _install_test_gates(monkeypatch, spec)
+    record = handoff.record(spec)
 
     assert record["return_code"] == 0
     assert record["passed"] is False
@@ -936,100 +596,58 @@ def test_recorded_command_fails_when_source_changes_during_gate(
 
 
 def test_recorder_refuses_dirty_product_source_but_allows_local_settings(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    (repo / "settings.json").write_text('{"local": true}\n', encoding="utf-8")
-    command = (sys.executable, "-c", "print('ok')")
-    _install_test_gate(
-        monkeypatch,
-        GateSpec(
-            check_id="settings-exception",
-            section="1",
-            argv=command,
-            timeout_seconds=30,
-        ),
+    (handoff.repo / "settings.json").write_text('{"local": true}\n', encoding="utf-8")
+    spec = _python_gate(
+        "settings-exception",
+        "1",
+        "print('ok')",
     )
+    _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="1",
-        check_id="settings-exception",
-        command=command,
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = handoff.record(spec)
     assert record["passed"] is True
     assert record["protected_dirty_paths"] == ["settings.json"]
 
-    (repo / "module.py").write_text("VALUE = 3\n", encoding="utf-8")
+    (handoff.repo / "module.py").write_text("VALUE = 3\n", encoding="utf-8")
     with pytest.raises(HandoffEvidenceError, match="dirty product source"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section="1",
-            check_id="settings-exception",
-            command=command,
-            timeout_seconds=30,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+        handoff.record(spec)
 
 
 def test_recorder_rejects_staged_local_settings(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    (repo / "settings.json").write_text('{"local": true}\n', encoding="utf-8")
-    _git(repo, "add", "-f", "settings.json")
-    command = (sys.executable, "-c", "print('must not run')")
-    _install_test_gate(
-        monkeypatch,
-        GateSpec(
-            check_id="staged-settings",
-            section="1",
-            argv=command,
-            timeout_seconds=30,
-        ),
+    (handoff.repo / "settings.json").write_text('{"local": true}\n', encoding="utf-8")
+    git_output(handoff.repo, "add", "-f", "settings.json")
+    spec = _python_gate(
+        "staged-settings",
+        "1",
+        "print('must not run')",
     )
+    _install_test_gates(monkeypatch, spec)
 
     with pytest.raises(HandoffEvidenceError, match="dirty product source"):
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section="1",
-            check_id="staged-settings",
-            command=command,
-            timeout_seconds=30,
-            expected_branch=branch,
-            require_upstream=False,
-        )
+        handoff.record(spec)
 
 
 def test_recorder_preserves_porcelain_status_columns_for_tracked_settings(
-    tmp_path,
+    handoff,
 ) -> None:
-    repo, _sha, _branch = _repo(tmp_path)
-    (repo / "settings.json").write_text('{"local": true}\n', encoding="utf-8")
+    (handoff.repo / "settings.json").write_text('{"local": true}\n', encoding="utf-8")
 
-    dirty, protected = recorder_module._dirty_paths(repo)
+    dirty, protected = recorder_module._dirty_paths(handoff.repo)
 
     assert dirty == []
     assert protected == ["settings.json"]
 
 
 def test_recorder_removes_python_and_pytest_injection_environment(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
     names = (
         "COVERAGE_PROCESS_START",
         "PYTEST_ADDOPTS",
@@ -1050,25 +668,14 @@ def test_recorder_removes_python_and_pytest_injection_environment(
         "present = [name for name in names if name in os.environ]; "
         "print(','.join(present)); raise SystemExit(bool(present))"
     )
-    command = (sys.executable, "-c", source)
-    spec = GateSpec(
-        check_id="sanitized-environment",
-        section="1",
-        argv=command,
-        timeout_seconds=30,
+    spec = _python_gate(
+        "sanitized-environment",
+        "1",
+        source,
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = handoff.record(spec)
 
     assert record["return_code"] == 0
     assert record["passed"] is True
@@ -1078,12 +685,10 @@ def test_recorder_removes_python_and_pytest_injection_environment(
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group contract")
 def test_recorder_timeout_terminates_its_owned_child_process_group(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    child_pid_path = evidence_root / "child.pid"
+    child_pid_path = handoff.evidence / "child.pid"
     source = (
         "import pathlib, subprocess, sys, time; "
         "child = subprocess.Popen([sys.executable, '-c', "
@@ -1099,18 +704,9 @@ def test_recorder_timeout_terminates_its_owned_child_process_group(
         argv=command,
         timeout_seconds=0.5,
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = handoff.record(spec)
 
     child_pid = int(child_pid_path.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 2
@@ -1150,53 +746,179 @@ def test_recorder_cleans_owned_child_after_parent_exits_normally(tmp_path) -> No
     assert not Path(f"/proc/{child_pid}").exists()
 
 
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "loop"])
+def test_redaction_rejects_linked_shard_before_writing(tmp_path, kind):
+    root = tmp_path / "output"
+    shard = root / "complete-regression-shards" / "nested" / "report.log"
+    shard.parent.mkdir(parents=True)
+    other = tmp_path / "other.log"
+    value = "/path/to/local/cache"
+    other.write_text(value, encoding="utf-8")
+    if kind != "hardlink":
+        try:
+            shard.symlink_to(shard if kind == "loop" else other)
+        except OSError:
+            pytest.skip("Creating symlinks requires platform privileges")
+    else:
+        shard.hardlink_to(other)
+
+    with pytest.raises(HandoffEvidenceError, match=r"escapes|link"):
+        recorder_module._redact_registered_text_artifacts(
+            root,
+            spec=registry.HANDOFF_GATE_SPECS["complete-regression"],
+            redactions={value: "[CACHE]"},
+        )
+    assert other.read_text(encoding="utf-8") == value
+
+
+def test_failed_evidence_replacement_leaves_no_temporary_file(tmp_path):
+    target = tmp_path / "occupied"
+    target.mkdir()
+    with pytest.raises(OSError):
+        recorder_module.write_text_atomic(target, "report")
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def _terminal_verdict(spec, runner, args, outcomes):
+    payload = build_attestation(
+        runner=runner,
+        command_args=args,
+        exit_code=0,
+        counts=dict(
+            Counter(outcomes.values()), collected=len(outcomes), executed=len(outcomes)
+        ),
+        outcomes=outcomes,
+    )
+    return recorder_module._gate_outcome(
+        spec,
+        {"return_code": 0, "timed_out": False, "source_stable": True},
+        json.dumps(payload).encode(),
+    )
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        name
+        for name, spec in registry.HANDOFF_GATE_SPECS.items()
+        if "scripts.dev.run_required_pytest_gate" in spec.argv
+    ],
+)
+def test_focused_handoff_requires_exact_terminal_scope(check_id):
+    spec = registry.HANDOFF_GATE_SPECS[check_id]
+    args = spec.argv[spec.argv.index("--capture=sys") :]
+    nodes = [
+        (path if "::" in path else path + "::test_example") + "[case]"
+        for path in args
+        if path.startswith("tests/")
+    ]
+
+    def verdict(selected):
+        return _terminal_verdict(
+            spec, REQUIRED_PYTEST_RUNNER_ID, args, dict.fromkeys(selected, "passed")
+        )
+
+    assert verdict(nodes)["passed"]
+    unrelated = "tests/other.py::test_borrowed"
+    assert "no terminal evidence" in verdict([unrelated])["failure_reason"]
+    assert (
+        "outside the declared scope" in verdict([*nodes, unrelated])["failure_reason"]
+    )
+    for i, node in enumerate(nodes):
+        wrong = nodes.copy()
+        wrong[i] = (
+            unrelated if "::test_example" in node else node.replace("[case]", "_other")
+        )
+        assert "no terminal evidence" in verdict(wrong)["failure_reason"]
+
+
+def test_complete_handoff_only_requires_its_mandatory_subset_to_pass():
+    spec = registry.HANDOFF_GATE_SPECS["complete-regression"]
+    outcomes = {
+        path + "::test_example": "passed" for path in spec.required_pytest_selectors
+    }
+    outcomes["tests/other.py::test_optional"] = "skipped"
+    assert _terminal_verdict(spec, SHARDED_PYTEST_RUNNER_ID, ("all",), outcomes)[
+        "passed"
+    ]
+    outcomes[next(iter(outcomes))] = "skipped"
+    failed = _terminal_verdict(spec, SHARDED_PYTEST_RUNNER_ID, ("all",), outcomes)
+    assert "did not pass" in failed["failure_reason"]
+
+
+def test_handoff_rejects_drift_between_gate_and_producer():
+    spec = registry.HANDOFF_GATE_SPECS["command-spine"]
+    with pytest.raises(ValueError, match="pytest entrypoint"):
+        replace(spec, argv=(*spec.argv[:-2], "-q"))
+    with pytest.raises(ValueError, match="pytest entrypoint"):
+        replace(spec, argv=("python-other", *spec.argv[7:]))
+
+
+def _record_pytest_case(
+    handoff,
+    monkeypatch,
+    check_id,
+    source,
+    *,
+    filename="test_required_gate.py",
+    artifacts=(),
+    environment=None,
+):
+    repo = handoff.repo
+    (repo / filename).write_text(source, encoding="utf-8")
+    # A checkout under CI's .test-tmp must not inherit the outer pytest root.
+    (repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    git_output(repo, "add", filename, "pytest.ini")
+    git_output(repo, "commit", "-qm", "add required gate")
+    handoff.sha = git_output(repo, "rev-parse", "HEAD")
+    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
+    monkeypatch.setattr(registry, "_PYTEST_RUNNER", (sys.executable, str(runner)))
+    spec = registry._pytest_gate(
+        check_id,
+        "7",
+        filename,
+        timeout_seconds=30,
+        environment=environment or EnvironmentPolicy(),
+    )
+    if artifacts:
+        spec = replace(
+            spec, required_artifact_paths=(*artifacts, *spec.required_artifact_paths)
+        )
+    _install_test_gates(monkeypatch, spec)
+    return handoff.record(spec)
+
+
+def test_non_test_gate_output_cannot_supply_pytest_counts(handoff, monkeypatch):
+    spec = GateSpec(
+        check_id="report",
+        section="1",
+        argv=(sys.executable, "-c", "print('12 passed in 0.01s')"),
+        timeout_seconds=30,
+    )
+    _install_test_gates(monkeypatch, spec)
+    record = handoff.record(spec)
+    assert record["passed"] and "12 passed" in record["stdout_tail"]
+    assert record["pytest_completion_attestation"] is None
+    assert record["pytest_outcomes"]["passed"] == 0
+    assert handoff.verify() == (True, "")
+
+
+def test_pytest_outcome_policy_requires_attestation():
+    with pytest.raises(ValueError, match="attestation"):
+        OutcomePolicy(forbidden_pytest_outcomes=("skipped",))
+
+
 def test_pytest_skip_summary_cannot_be_recorded_as_pass(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, _sha, branch = _repo(tmp_path)
-    (repo / "test_required_gate.py").write_text(
+    record = _record_pytest_case(
+        handoff,
+        monkeypatch,
+        "pytest-with-skip",
         "import pytest\n\n@pytest.mark.skip(reason='required fixture missing')\n"
         "def test_required_case():\n    pass\n",
-        encoding="utf-8",
     )
-    _git(repo, "add", "test_required_gate.py")
-    _git(repo, "commit", "-qm", "add required gate")
-    sha = _git(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/pytest-with-skip.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    command = (
-        sys.executable,
-        str(runner),
-        "--result-json",
-        f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-        "--",
-        "-q",
-        "test_required_gate.py",
-    )
-    spec = GateSpec(
-        check_id="pytest-with-skip",
-        section="7",
-        argv=command,
-        timeout_seconds=30,
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=(attestation,),
-        pytest_attestation_path=attestation,
-    )
-    _install_test_gate(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="7",
-        check_id="pytest-with-skip",
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
     assert record["return_code"] == 1
     assert record["pytest_outcomes"]["skipped"] == 1
     assert record["passed"] is False
@@ -1204,131 +926,53 @@ def test_pytest_skip_summary_cannot_be_recorded_as_pass(
 
 
 def test_pytest_required_selector_without_terminal_evidence_fails_closed(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, _sha, branch = _repo(tmp_path)
-    (repo / "test_required_gate.py").write_text(
-        "def test_present():\n    pass\n",
-        encoding="utf-8",
+    record = _record_pytest_case(
+        handoff,
+        monkeypatch,
+        "pytest-required-selector",
+        "def test_present(request):\n"
+        "    request.node._nodeid = 'other.py::test_present'\n",
     )
-    _git(repo, "add", "test_required_gate.py")
-    _git(repo, "commit", "-qm", "add required gate")
-    sha = _git(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/pytest-required-selector.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    spec = GateSpec(
-        check_id="pytest-required-selector",
-        section="7",
-        argv=(
-            sys.executable,
-            str(runner),
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            "-q",
-            "test_required_gate.py",
-        ),
-        timeout_seconds=30,
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=(attestation,),
-        pytest_attestation_path=attestation,
-        required_pytest_selectors=("test_required_gate.py::test_missing",),
-    )
-    _install_test_gate(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="7",
-        check_id=spec.check_id,
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
     assert record["return_code"] == 0
     assert record["passed"] is False
     assert "no terminal evidence" in record["failure_reason"].lower()
 
 
 def test_early_pytest_exit_with_fake_summary_cannot_be_recorded_as_pass(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, _sha, branch = _repo(tmp_path)
-    (repo / "test_early_exit.py").write_text(
+    record = _record_pytest_case(
+        handoff,
+        monkeypatch,
+        "early-exit",
         "import os\n\ndef test_early_exit():\n"
-        "    print('================ 1 passed in 0.01s ================', flush=True)\n"
+        "    os.write(1, b'================ 1 passed in 0.01s ================\\n')\n"
         "    os._exit(0)\n",
-        encoding="utf-8",
     )
-    _git(repo, "add", "test_early_exit.py")
-    _git(repo, "commit", "-qm", "add early-exit gate")
-    sha = _git(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/early-exit.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    spec = GateSpec(
-        check_id="early-exit",
-        section="7",
-        argv=(
-            sys.executable,
-            str(runner),
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            "-s",
-            "-q",
-            "test_early_exit.py",
-        ),
-        timeout_seconds=30,
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=(attestation,),
-        pytest_attestation_path=attestation,
-    )
-    _install_test_gate(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
     assert record["return_code"] == 0
     assert record["passed"] is False
+    assert "1 passed in 0.01s" in record["stdout_tail"]
     assert record["pytest_outcomes"]["passed"] == 0
     assert "attestation was not produced" in record["failure_reason"].lower()
 
 
-def test_verifier_rejects_empty_required_check_set(tmp_path) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-
-    assert validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(),
-        expected_branch=branch,
-        require_upstream=False,
-    ) == (False, "At least one required handoff check must be specified.")
+def test_verifier_fails_closed_on_non_object_dossier(handoff):
+    handoff.evidence.mkdir(parents=True)
+    (handoff.evidence / recorder_module.DOSSIER_NAME).write_text("[]", encoding="utf-8")
+    ok, reason = handoff.verify()
+    assert not ok and "schema" in reason
 
 
-def _record_artifact_gate(
-    *,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Path, Path, str, GateSpec]:
-    repo, _sha, branch = _repo(tmp_path)
-    gate_test = repo / "test_artifact_gate.py"
-    gate_test.write_text(
+@pytest.fixture
+def artifact_gate(handoff, monkeypatch):
+    record = _record_pytest_case(
+        handoff,
+        monkeypatch,
+        "artifact-pytest",
         "import subprocess\n"
         "from pathlib import Path\n\n"
         "def test_artifact_gate():\n"
@@ -1338,56 +982,29 @@ def _record_artifact_gate(
         "    output = root / 'build' / 'handoff-evidence' / sha / 'result.json'\n"
         "    output.parent.mkdir(parents=True, exist_ok=True)\n"
         "    output.write_text('{\"ok\": true}\\n', encoding='utf-8')\n",
-        encoding="utf-8",
-    )
-    _git(repo, "add", "test_artifact_gate.py")
-    _git(repo, "commit", "-qm", "add artifact gate")
-    sha = _git(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/artifact-pytest.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    spec = GateSpec(
-        check_id="artifact-pytest",
-        section="7",
-        argv=(
-            sys.executable,
-            str(runner),
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            "-q",
-            "test_artifact_gate.py",
-        ),
-        timeout_seconds=30,
+        filename="test_artifact_gate.py",
+        artifacts=("result.json",),
         environment=EnvironmentPolicy(
             required=(
                 ("TEST_GATE_MODE", "strict"),
                 ("PYTHONDONTWRITEBYTECODE", "1"),
             )
         ),
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=("result.json", attestation),
-        pytest_attestation_path=attestation,
     )
-    _install_test_gate(monkeypatch, spec)
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-    assert record["passed"] is True
-    return repo, evidence_root, branch, spec
+    assert record["passed"] is True, record["failure_reason"]
+    return record["check_id"]
 
 
 @pytest.mark.parametrize(
     ("changes", "reason_fragment"),
     [
+        ({"timeout_seconds": 4}, "timeout was edited"),
         ({"section": "6"}, "section was edited"),
+        ({"pytest_attestation_enforced": 1}, "pytest policy was edited"),
+        ({"return_code": False}, "return code is malformed"),
+        ({"timed_out": 0}, "timeout outcome is malformed"),
+        ({"pytest_completion_attestation": None}, "pytest attestation was edited"),
+        ({"stdout_tail": "changed"}, "stdout tail was edited"),
         ({"command": ["/bin/true"]}, "argv was edited"),
         (
             {"environment": {"TEST_GATE_MODE": "loose"}},
@@ -1435,207 +1052,110 @@ def _record_artifact_gate(
     ],
 )
 def test_verifier_rejects_edited_command_and_derived_summaries(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
+    handoff,
+    artifact_gate,
     changes: dict[str, object],
     reason_fragment: str,
 ) -> None:
-    repo, evidence_root, branch, spec = _record_artifact_gate(
-        tmp_path=tmp_path,
-        monkeypatch=monkeypatch,
-    )
-    _rewrite_check(evidence_root, spec.check_id, **changes)
+    _rewrite_check(handoff.evidence, artifact_gate, **changes)
 
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    ok, reason = handoff.verify()
 
     assert ok is False
     assert reason_fragment in reason
 
 
 def test_failed_exit_cannot_be_edited_into_a_pass(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    command = (sys.executable, "-c", "raise SystemExit(7)")
-    spec = GateSpec(
-        check_id="failed-command",
-        section="2",
-        argv=command,
-        timeout_seconds=30,
+    spec = _python_gate(
+        "failed-command",
+        "2",
+        "raise SystemExit(7)",
     )
-    _install_test_gate(monkeypatch, spec)
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    _install_test_gates(monkeypatch, spec)
+    record = handoff.record(spec)
     assert record["passed"] is False
-    _rewrite_check(evidence_root, spec.check_id, passed=True, failure_reason="")
+    _rewrite_check(handoff.evidence, spec.check_id, passed=True, failure_reason="")
 
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    ok, reason = handoff.verify()
 
     assert ok is False
     assert "passed summary was edited" in reason
 
 
 def test_verifier_rejects_mutated_registered_artifact(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
+    handoff,
+    artifact_gate,
 ) -> None:
-    repo, evidence_root, branch, spec = _record_artifact_gate(
-        tmp_path=tmp_path,
-        monkeypatch=monkeypatch,
-    )
-    (evidence_root / "result.json").write_text(
+    (handoff.evidence / "result.json").write_text(
         '{"ok": false}\n',
         encoding="utf-8",
     )
 
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    ok, reason = handoff.verify()
 
     assert ok is False
     assert "registered artifact identity is stale" in reason
 
 
-def test_missing_registered_artifact_prevents_recorded_pass(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    command = (sys.executable, "-c", "print('command returned zero')")
-    spec = GateSpec(
-        check_id="missing-artifact",
-        section="5",
-        argv=command,
-        timeout_seconds=30,
-        required_artifact_paths=("required-output",),
-    )
-    _install_test_gate(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
-    assert record["return_code"] == 0
-    assert record["passed"] is False
-    assert "required registered artifact" in record["failure_reason"].lower()
-
-
-def test_stale_registered_artifact_cannot_satisfy_a_new_gate_run(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    stale_path = evidence_root / "fresh-output" / "result.json"
-    stale_path.parent.mkdir(parents=True)
-    stale_path.write_text('{"stale": true}\n', encoding="utf-8")
-    command = (sys.executable, "-c", "print('returned zero without output')")
-    spec = GateSpec(
-        check_id="fresh-artifact",
-        section="5",
-        argv=command,
-        timeout_seconds=30,
+@pytest.mark.parametrize("stale", [False, True], ids=["missing", "stale"])
+def test_new_gate_requires_fresh_registered_artifact(handoff, monkeypatch, stale):
+    output = handoff.evidence / "fresh-output" / "result.json"
+    if stale:
+        output.parent.mkdir(parents=True)
+        output.write_text('{"stale": true}\n', encoding="utf-8")
+    spec = _python_gate(
+        "fresh-artifact",
+        "5",
+        "print('returned zero without output')",
         required_artifact_paths=("fresh-output",),
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = handoff.record(spec)
 
     assert record["return_code"] == 0
     assert record["passed"] is False
-    assert not stale_path.exists()
+    assert not output.exists()
     assert "required registered artifact" in record["failure_reason"].lower()
 
 
 def test_registered_input_artifact_can_be_preserved_for_validation_gate(
-    tmp_path,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    input_path = evidence_root / "capture" / "result.json"
+    input_path = handoff.evidence / "capture" / "result.json"
     input_path.parent.mkdir(parents=True)
     input_path.write_text('{"captured": true}\n', encoding="utf-8")
-    command = (sys.executable, "-c", "print('validated existing capture')")
-    spec = GateSpec(
-        check_id="preserved-artifact",
-        section="5",
-        argv=command,
-        timeout_seconds=30,
+    spec = _python_gate(
+        "preserved-artifact",
+        "5",
+        "print('validated existing capture')",
         required_artifact_paths=("capture",),
         preserved_input_artifact_paths=("capture",),
     )
-    _install_test_gate(monkeypatch, spec)
+    _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = handoff.record(spec)
 
     assert record["passed"] is True
     assert input_path.exists()
     assert record["artifact_policy"]["preserved_input_paths"] == ["capture"]
 
 
+@pytest.mark.parametrize("filename", ["result.txt", "large.bin"])
 def test_verifier_recursively_hashes_registered_artifact_directories(
-    tmp_path,
+    filename,
+    handoff,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, sha, branch = _repo(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
     source = (
         "from pathlib import Path; import sys; "
         "path = Path(sys.argv[1]) / 'nested' / 'result.txt'; "
-        "path.parent.mkdir(parents=True); path.write_text('original\\n')"
+        "path.parent.mkdir(parents=True); "
+        "path.with_name('large.bin').write_bytes(b'x' * (2**20 + 9)); path.write_text('original\\n')"
     )
     spec = GateSpec(
         check_id="artifact-directory",
@@ -1644,30 +1164,22 @@ def test_verifier_recursively_hashes_registered_artifact_directories(
         timeout_seconds=30,
         required_artifact_paths=("bundle",),
     )
-    _install_test_gate(monkeypatch, spec)
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    _install_test_gates(monkeypatch, spec)
+    read_bytes = Path.read_bytes
+
+    def bounded_read(path):
+        assert path.name != "large.bin", "Binary evidence must be streamed"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", bounded_read)
+    record = handoff.record(spec)
     assert record["passed"] is True
-    (evidence_root / "bundle" / "nested" / "result.txt").write_text(
+    (handoff.evidence / "bundle" / "nested" / filename).write_text(
         "mutated\n",
         encoding="utf-8",
     )
 
-    ok, reason = validate_handoff_dossier(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        required_check_ids=(spec.check_id,),
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    ok, reason = handoff.verify()
 
     assert ok is False
     assert "registered artifact identity is stale" in reason

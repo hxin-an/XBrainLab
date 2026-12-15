@@ -1,19 +1,21 @@
 from __future__ import annotations
 
-import inspect
-from datetime import UTC, datetime
+import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
+from PyQt6 import sip
 from PyQt6.QtCore import QPoint, QSize
+from PyQt6.QtGui import QColor, QPixmap
+from PyQt6.QtWidgets import QLabel
 
-import scripts.dev.capture_data_import_wizard_steps as capture_script
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
-)
-from scripts.dev.data_import_capture_contract import (
-    build_data_import_capture_manifest,
+import scripts.validation.capture_data_import_wizard_steps as capture_script
+from scripts.validation.human_like_walkthrough.readiness import (
+    assert_consecutive_complete_frames,
+    assert_region_matches_reference,
+    capture_stable_pair,
 )
 
 
@@ -23,147 +25,132 @@ def test_default_data_import_evidence_uses_dev_artifact_namespace() -> None:
     )
 
     assert expected == capture_script.DEFAULT_OUTPUT_DIR
-    assert "HISTORICAL_CHECKPOINT_OUTPUT_DIR" not in vars(capture_script)
 
 
-def test_compact_wizard_step_contract_matches_current_visible_labels() -> None:
-    assert capture_script.WIZARD_COMPACT_STEP_TEXT == (
-        "1. EEG",
-        "2. Labels",
-        "3. Details",
-        "4. Match",
-        "5. Review",
+def test_compact_wizard_controls_preserve_step_names_and_next_action(qtbot, qapp):
+    spec = next(
+        spec
+        for spec in capture_script.CANONICAL_SPECS
+        if spec.filename == "01-choose-eeg-data-760px.png"
     )
+    dialog = spec.dialog_factory()
+    qtbot.addWidget(dialog)
+    capture_script._prepare_capture(dialog, spec, qapp)
+    # The same width can display either form depending on the native font.
+    compact_steps = (
+        ("1. EEG", "Choose EEG Data"),
+        ("2. Labels", "Load Labels"),
+        ("3. Details", "Review Metadata"),
+        ("4. Match", "Match Labels"),
+        ("5. Review", "Review and Import"),
+    )
+    for label, (text, title) in zip(dialog.step_labels, compact_steps, strict=True):
+        label.setText(text)
+        label.setToolTip(title)
+    controls = capture_script._canonical_text_controls(dialog, spec)
+    assert dialog.next_button in controls
+    assert dialog.next_button.text() == "Next: Load Labels"
+
+    dialog.apply_button.show()
+    with pytest.raises(RuntimeError, match="Primary action"):
+        capture_script._canonical_text_controls(dialog, spec)
+    dialog.apply_button.hide()
+
+    label = dialog.step_labels[2]
+    label.setToolTip("")
+    with pytest.raises(RuntimeError, match="lose their full names"):
+        capture_script._canonical_text_controls(dialog, spec)
+    label.setToolTip("Review Metadata")
+    dialog.next_button.setText("Next: Match Labels")
+    with pytest.raises(RuntimeError, match="Primary action"):
+        capture_script._canonical_text_controls(dialog, spec)
+
+
+def test_unstable_pair_restarts_both_frames_and_keeps_only_the_last_observation(
+    tmp_path,
+):
+    output = tmp_path / "selected.png"
+    frames = iter(("white", "black", "red", "red"))
+
+    def capture(path, attempt):
+        color = next(frames)
+        Image.new("RGB", (16, 12), color).save(path)
+        return path, attempt, color
+
+    ratio, final = capture_stable_pair(output, capture)
+    assert ratio == 0 and final == (output, 1, "red")
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_nested_placement_capture_keeps_full_logical_artifact_name(
+    qtbot,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    spec = capture_script._placement_mode_capture_specs()[0]
-    logical_names: list[str | None] = []
+    spec = capture_script.PLACEMENT_SPECS[0]
+    checked = []
 
-    monkeypatch.setattr(
-        capture_script, "_settle_window_for_capture", lambda _widget: None
-    )
-    monkeypatch.setattr(capture_script, "_grab_window", lambda _widget: object())
-    monkeypatch.setattr(
-        capture_script,
-        "_save_window_capture",
-        lambda _pixmap, _path: None,
-    )
+    widget = QLabel("Placement mode")
+    qtbot.addWidget(widget)
+    widget.show()
+    target = tmp_path / spec.filename
+    target.parent.mkdir()
+    grabs = []
+
+    class Screen:
+        def grabWindow(self, root, x, y, width, height):
+            grabs.append((root, QPoint(x, y), QSize(width, height)))
+            return widget.grab()
+
+    monkeypatch.setattr(widget, "screen", Screen)
+    monkeypatch.setattr(capture_script.QApplication, "platformName", lambda: "xcb")
     monkeypatch.setattr(
         capture_script,
         "_assert_complete_capture_frame",
-        lambda _widget, _path, _spec, *, logical_name=None: logical_names.append(
-            logical_name
-        ),
+        lambda _widget, path, spec: checked.append((path, spec.filename)),
     )
-    monkeypatch.setattr(
-        capture_script,
-        "_assert_consecutive_complete_frames",
-        lambda _first, _second: 0.0,
-    )
+    with pytest.raises(RuntimeError, match="does not match"):
+        capture_script._capture(widget, tmp_path / target.name, spec)
+    capture_script._capture(widget, target, spec)
 
-    capture_script._capture(object(), tmp_path / spec.filename, spec)
-
-    assert logical_names == [spec.filename, spec.filename]
-
-
-def test_placement_mode_states_are_bound_in_the_root_manifest(tmp_path: Path) -> None:
-    specs = capture_script._canonical_capture_specs()
-    placement_specs = capture_script._placement_mode_capture_specs()
-    for index, spec in enumerate((*specs, *placement_specs)):
-        path = tmp_path / spec.filename
-        path.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (80 + index, 60), (35, 70, 105)).save(path)
-    identity = collect_source_identity(capture_script.ROOT)
-    captured_at = datetime.now(UTC)
-    manifest = build_data_import_capture_manifest(
-        tmp_path,
-        expected_surfaces=[spec.filename for spec in specs],
-        selected_surfaces=[spec.filename for spec in specs],
-        source_identity=identity,
-        source_identity_at_start=identity,
-        capture_started_at=captured_at,
-        generated_at=captured_at,
-        qt_platform="xcb",
-        session_id="placement-contract",
-    )
-
-    capture_script._bind_generator_manifest(
-        manifest,
-        output_dir=tmp_path,
-        canonical_specs=specs,
-        placement_specs=placement_specs,
-        qt_platform="xcb",
-    )
-
-    assert manifest["generator"] == ("scripts/dev/capture_data_import_wizard_steps.py")
-    assert manifest["source_identity"]["commit_sha"]
-    assert manifest["source_identity"]["head_tree_sha"]
-    assert manifest["source_identity"]["source_digest"]
-    assert isinstance(manifest["source_identity"]["dirty"], bool)
-    assert manifest["claims"]
-    assert manifest["limitations"]
-    assert manifest["capture_environment"]["virtual_screen"] == [1600, 1400]
-    assert manifest["capture_environment"]["scale_factor"]
-    assert set(manifest["placement_mode_screenshots"]) == {
-        "eeg_event",
-        "time_field",
-        "interval",
-        "event_code",
-    }
-    assert all(
-        item["path"].startswith("match-label-placement-modes/")
-        for item in manifest["placement_mode_screenshots"].values()
-    )
-    assert all(
-        item["sha256"] for item in manifest["placement_mode_screenshots"].values()
-    )
-
-    ok, reason = capture_script._validate_generator_manifest(
-        manifest,
-        output_dir=tmp_path,
-        canonical_specs=specs,
-        placement_specs=placement_specs,
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
-    assert ok is True, reason
-
-    placement_path = tmp_path / placement_specs[0].filename
-    placement_path.write_bytes(b"tampered")
-    ok, reason = capture_script._validate_generator_manifest(
-        manifest,
-        output_dir=tmp_path,
-        canonical_specs=specs,
-        placement_specs=placement_specs,
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
-    assert ok is False
-    assert "placement screenshot metadata/hash mismatch" in reason
+    assert list(target.parent.iterdir()) == [target]
+    assert checked == [
+        (target.with_name(f".{target.stem}-frame-1.png"), spec.filename),
+        (target, spec.filename),
+    ]
+    assert grabs == [(0, widget.mapToGlobal(QPoint()), widget.size())] * 2
 
 
 def test_canonical_capture_specs_define_unique_complete_inventory():
-    specs = capture_script._canonical_capture_specs()
+    specs = capture_script.CANONICAL_SPECS
     specified_names = {spec.filename for spec in specs}
 
     assert len(specs) == len(specified_names)
-    assert len(specs) >= 10
+    assert len(specs) == 11
     assert [spec.filename for spec in specs if not spec.has_wizard_chrome] == [
         "04-match-labels-conversion-table-format-dialog.png"
     ]
 
 
-def test_capture_specs_cover_responsive_and_semantic_review_evidence():
-    specs = capture_script._canonical_capture_specs()
+def test_capture_specs_cover_responsive_and_semantic_review_evidence(qtbot):
+    specs = capture_script.CANONICAL_SPECS
     wizard_specs = [spec for spec in specs if spec.has_wizard_chrome]
 
     assert {760, 1040, 1220} <= {spec.expected_size[0] for spec in wizard_specs}
-    assert any(spec.label_carrier_count >= 12 for spec in wizard_specs)
-    assert any(spec.bids_events for spec in wizard_specs)
+    dialogs = {
+        spec.filename: spec.dialog_factory()
+        for spec in wizard_specs
+        if "load-labels-many" in spec.filename or "bids-events" in spec.filename
+    }
+    for dialog in dialogs.values():
+        qtbot.addWidget(dialog)
+    for name in ("02-load-labels-many.png", "02-load-labels-many-1040px.png"):
+        carriers = dialogs[name].preview["label_carrier_preview"]
+        assert len(carriers) == 12
+        assert sum(row["source_kind"] == "user_added" for row in carriers) == 6
+    bids = dialogs["04-match-labels-bids-events.png"]
+    assert bids.scan_result["bids"]["is_bids"]
+    assert bids.preview["label_carrier_preview"][0]["format"] == "BIDS events"
     advanced = [spec for spec in wizard_specs if spec.expanded_advanced_details]
     assert [(spec.filename, spec.expected_size) for spec in advanced] == [
         ("04-match-labels-internal-advanced-760px.png", (760, 900))
@@ -180,32 +167,6 @@ def test_capture_specs_cover_responsive_and_semantic_review_evidence():
         for spec in wizard_specs
         if spec.expected_size[0] != 1220
     )
-
-
-def test_required_region_guard_rejects_large_black_unpainted_block(tmp_path):
-    screenshot = tmp_path / "partial-repaint.png"
-    image = Image.new("RGB", (760, 520), "#242424")
-    ImageDraw.Draw(image).rectangle((180, 100, 700, 430), fill="#000000")
-    image.save(screenshot)
-
-    with pytest.raises(RuntimeError, match="unpainted block"):
-        capture_script._assert_region_has_no_unpainted_block(
-            screenshot,
-            (120, 70, 730, 470),
-            surface_name="Wizard content",
-        )
-
-
-def test_consecutive_frame_guard_rejects_partial_repaint_transition(tmp_path):
-    first = tmp_path / "first.png"
-    second = tmp_path / "second.png"
-    Image.new("RGB", (320, 240), "#2b3440").save(first)
-    changed = Image.new("RGB", (320, 240), "#2b3440")
-    ImageDraw.Draw(changed).rectangle((120, 30, 319, 239), fill="#000000")
-    changed.save(second)
-
-    with pytest.raises(RuntimeError, match="consecutive complete frames"):
-        capture_script._assert_consecutive_complete_frames(first, second)
 
 
 def test_reference_crop_guard_rejects_two_identical_same_theme_damaged_frames(
@@ -225,10 +186,10 @@ def test_reference_crop_guard_rejects_two_identical_same_theme_damaged_frames(
     damaged.save(first)
     damaged.save(second)
 
-    assert capture_script._assert_consecutive_complete_frames(first, second) == 0.0
+    assert assert_consecutive_complete_frames(first, second) == 0.0
     for frame in (first, second):
         with pytest.raises(RuntimeError, match="reference render"):
-            capture_script._assert_region_matches_reference(
+            assert_region_matches_reference(
                 frame,
                 (30, 30, 290, 110),
                 reference,
@@ -236,128 +197,84 @@ def test_reference_crop_guard_rejects_two_identical_same_theme_damaged_frames(
             )
 
 
-def test_data_import_capture_script_only_targets_canonical_step_folder():
-    source = inspect.getsource(capture_script.main)
-
-    assert "review-import-states" not in source
-    assert "bids-preset" not in source
-    assert "REVIEW_STATES_DIR" not in vars(capture_script)
-    assert "BIDS_PRESET_DIR" not in vars(capture_script)
-
-
-def test_data_import_capture_uses_xcb_window_surface():
-    source = inspect.getsource(capture_script._capture) + inspect.getsource(
-        capture_script._assert_complete_capture_frame
-    )
-    grab_source = inspect.getsource(capture_script._grab_window)
-    save_source = inspect.getsource(capture_script._save_window_capture)
-
-    assert "grabWindow" in grab_source
-    assert "root_window = cast(Any, 0)" in grab_source
-    assert "mapToGlobal" in grab_source
-    assert "widget.grab()" not in source
-    assert "widget.grab()" not in grab_source
-    assert "_settle_window_for_capture" in source
-    assert "_assert_review_surface_rendered" in source
-    assert "_normalize_png_for_artifact" in save_source
-
-
-def test_data_import_capture_flushes_deferred_dialog_deletes_between_specs():
-    source = inspect.getsource(capture_script._capture_specs_in_process)
-
-    assert "QCoreApplication.sendPostedEvents" in source
-    assert "QEvent.Type.DeferredDelete" in source
-
-
-def test_complete_capture_uses_exact_scenario_family_processes(
-    monkeypatch,
-    tmp_path,
+def test_data_import_capture_releases_dialog_before_next_spec(
+    qapp, monkeypatch, tmp_path
 ):
-    specs = capture_script._canonical_capture_specs()
-    calls: list[list[str]] = []
-    server_commands: list[list[str]] = []
+    dialogs: list[QLabel] = []
 
-    def fake_run(command, **_kwargs):
-        calls.append(command)
-        for index, argument in enumerate(command):
-            if argument == "--only":
-                (tmp_path / command[index + 1]).write_bytes(b"png")
-        return type("Completed", (), {"returncode": 0})()
+    def create():
+        assert all(sip.isdeleted(previous) for previous in dialogs)
+        dialogs.append(QLabel("Next capture"))
+        return dialogs[-1]
 
-    class FakeServer:
-        def poll(self):
-            return 0
-
-        def terminate(self):
-            return None
-
-        def wait(self, *, timeout=None):
-            return 0
-
-    def fake_start_xvfb(executable):
-        server_commands.append([executable])
-        return FakeServer(), ":99"
-
-    monkeypatch.setattr(capture_script.shutil, "which", lambda _name: "/usr/bin/Xvfb")
-    monkeypatch.setattr(capture_script, "_start_xvfb", fake_start_xvfb)
-    monkeypatch.setattr(
-        capture_script.subprocess,
-        "Popen",
-        lambda *_args, **_kwargs: pytest.fail("isolated capture must use _start_xvfb"),
-    )
-    monkeypatch.setattr(capture_script.subprocess, "run", fake_run)
-
-    capture_script._capture_specs_in_isolated_processes(specs, tmp_path)
-
-    expected_batches = capture_script._canonical_capture_batches(specs)
-    assert len(calls) == len(expected_batches) == 4
-    observed_batches = [
-        tuple(
-            command[index + 1]
-            for index, argument in enumerate(command)
-            if argument == "--only"
-        )
-        for command in calls
-    ]
-    assert observed_batches == [
-        tuple(spec.filename for spec in batch) for batch in expected_batches
-    ]
-    assert all(command[0] == capture_script.sys.executable for command in calls)
-    assert server_commands == [["/usr/bin/Xvfb"]] * 4
+    spec = replace(capture_script.CANONICAL_SPECS[0], dialog_factory=create)
+    monkeypatch.setattr(capture_script, "_prepare_capture", lambda *_: None)
+    monkeypatch.setattr(capture_script, "_capture", lambda *_: None)
+    capture_script._capture_specs_in_process([spec, spec], tmp_path)
+    assert len(dialogs) == 2 and sip.isdeleted(dialogs[-1])
 
 
-def test_complete_placement_capture_uses_one_isolated_family_process(
-    monkeypatch,
-    tmp_path,
+@pytest.mark.parametrize("placement_result", ["success", "missing", "failed"])
+def test_complete_capture_isolates_four_scenario_families_and_one_placement_batch(
+    monkeypatch, tmp_path, placement_result
 ):
-    specs = capture_script._placement_mode_capture_specs()
-    calls: list[list[str]] = []
-    servers: list[str] = []
+    specs = capture_script.CANONICAL_SPECS
+    placement = capture_script.PLACEMENT_SPECS
+    batches: list[list[str]] = []
 
-    def fake_run(command, **_kwargs):
-        calls.append(command)
-        for spec in specs:
-            (tmp_path / spec.filename).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / spec.filename).write_bytes(b"png")
-        return type("Completed", (), {"returncode": 0})()
+    def run(command, *, env, **_kwargs):
+        assert command[:8] == [
+            "/usr/bin/xvfb-run",
+            "-a",
+            "-s",
+            "-screen 0 1600x1400x24",
+            capture_script.sys.executable,
+            str(Path(capture_script.__file__).resolve()),
+            "--output-dir",
+            str(tmp_path),
+        ]
+        assert env["QT_QPA_PLATFORM"] == "xcb"
+        arguments = command[8:]
+        assert arguments[0] == "--capture-family"
+        assert env["XBRAINLAB_WIZARD_SOURCE_DIGEST"] == "a" * 64
+        family = arguments[1]
+        names = [spec.filename for spec in capture_script.CAPTURE_FAMILIES[family]]
+        if family == "placement":
+            assert names == [spec.filename for spec in placement]
+            assert len(batches) == 4
+            if placement_result == "failed":
+                return subprocess.CompletedProcess(command, 3)
+            if placement_result == "missing":
+                return subprocess.CompletedProcess(command, 0)
+        else:
+            batches.append(names)
+        for name in names:
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_bytes(b"png")
+        return subprocess.CompletedProcess(command, 0)
 
-    class FakeServer:
-        def poll(self):
-            return 0
+    monkeypatch.setattr(capture_script.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(capture_script.subprocess, "run", run)
 
-    monkeypatch.setattr(capture_script.shutil, "which", lambda _name: "/usr/bin/Xvfb")
-    monkeypatch.setattr(
-        capture_script,
-        "_start_xvfb",
-        lambda executable: (servers.append(executable) or FakeServer(), ":99"),
+    def capture():
+        capture_script._capture_specs_in_isolated_processes(tmp_path, "a" * 64)
+
+    if placement_result == "success":
+        capture()
+    else:
+        reason = "exit 3" if placement_result == "failed" else "did not publish"
+        with pytest.raises(RuntimeError, match=reason):
+            capture()
+
+    assert [{name[:2] for name in batch} for batch in batches] == [
+        {"01", "03"},
+        {"02"},
+        {"04"},
+        {"05"},
+    ]
+    assert sorted(name for batch in batches for name in batch) == sorted(
+        spec.filename for spec in specs
     )
-    monkeypatch.setattr(capture_script.subprocess, "run", fake_run)
-
-    capture_script._capture_placement_specs_in_isolated_processes(specs, tmp_path)
-
-    assert len(calls) == 1
-    assert "--placement-batch" in calls[0]
-    assert servers == ["/usr/bin/Xvfb"]
 
 
 def test_data_import_capture_rejects_non_xcb_platforms():
@@ -367,36 +284,33 @@ def test_data_import_capture_rejects_non_xcb_platforms():
         capture_script._require_xcb_capture("offscreen")
 
 
-def test_capture_png_normalization_writes_plain_rgb(tmp_path):
+def test_capture_png_normalization_writes_plain_rgb(qapp, tmp_path):
     screenshot = tmp_path / "qt-capture.png"
-    Image.new("RGBA", (12, 8), (12, 34, 56, 120)).save(
-        screenshot,
-        dpi=(96, 96),
-    )
-
-    capture_script._normalize_png_for_artifact(screenshot)
-
+    pixmap = QPixmap(12, 8)
+    pixmap.fill(QColor(12, 34, 56, 120))
+    capture_script.save_capture_png(pixmap, screenshot, optimize=True)
     with Image.open(screenshot) as normalized:
         assert normalized.mode == "RGB"
         assert normalized.size == (12, 8)
         assert "dpi" not in normalized.info
 
-    normalization_source = inspect.getsource(capture_script._normalize_png_for_artifact)
-    assert "optimize=True" in normalization_source
+    pixmap.fill(QColor("black"))
+    with pytest.raises(RuntimeError, match="nearly black"):
+        capture_script.save_capture_png(pixmap, screenshot, optimize=True)
 
 
 def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_path):
-    dialog = capture_script._review_import_dialog()
+    dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
-    dialog.resize(capture_script.WINDOW_SIZE)
+    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
     dialog.show()
-    dialog.resize(capture_script.WINDOW_SIZE)
+    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
     dialog._go_to_step(dialog._step_titles.index("Review and Import"))
     qtbot.wait(1)
 
     review_specs = {
         spec.primary_action
-        for spec in capture_script._canonical_capture_specs()
+        for spec in capture_script.CANONICAL_SPECS
         if spec.step_title == "Review and Import"
     }
     assert review_specs == {dialog.apply_button.text()} == {"Confirm and Import"}
@@ -421,23 +335,19 @@ def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_pat
 
 
 def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
-    dialog = capture_script._review_import_dialog()
+    dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
-    dialog.resize(capture_script.WINDOW_SIZE)
+    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
     dialog.show()
     dialog._go_to_step(dialog._step_titles.index("Review and Import"))
     qtbot.wait(20)
 
     summary = dialog._review_summary_value_labels["Resource check"]
     layout = dialog._review_import_rows_layout
-    summary_item = next(
-        layout.itemAt(index)
-        for index in range(layout.count())
-        if layout.itemAt(index).widget() is summary
-    )
-    row, _column, _row_span, _column_span = layout.getItemPosition(
-        layout.indexOf(summary_item.widget())
-    )
+    index = layout.indexOf(summary)
+    assert index >= 0
+    row = layout.getItemPosition(index)[0]
+    assert row is not None
     stale_height = summary.minimumHeight() + 40
     summary.setMinimumHeight(stale_height)
     layout.setRowMinimumHeight(row, stale_height)
@@ -449,11 +359,11 @@ def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
 
 
 def test_capture_step_navigation_resets_hidden_horizontal_scroll(qtbot, tmp_path):
-    dialog = capture_script._review_import_dialog()
+    dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
-    dialog.resize(capture_script.WINDOW_SIZE)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
+    with qtbot.waitExposed(dialog):
+        dialog.show()
 
     horizontal = dialog.scroll_area.horizontalScrollBar()
     assert horizontal is not None
@@ -471,17 +381,22 @@ def test_capture_step_navigation_resets_hidden_horizontal_scroll(qtbot, tmp_path
 def test_capture_pixel_guard_rejects_styled_but_unpainted_step_navigation(
     qtbot,
     tmp_path,
+    qapp,
 ):
-    dialog = capture_script._review_import_dialog()
+    spec = next(
+        spec
+        for spec in capture_script.CANONICAL_SPECS
+        if spec.filename == "01-choose-eeg-data.png"
+    )
+    dialog = spec.dialog_factory()
     qtbot.addWidget(dialog)
-    dialog.resize(capture_script.WINDOW_SIZE)
-    dialog.show()
-    qtbot.wait(1)
+    capture_script._prepare_capture(dialog, spec, qapp)
     screenshot = tmp_path / "missing-step-labels.png"
-    image = Image.new(
-        "RGB",
-        (dialog.width(), dialog.height()),
-        "#1e1e1e",
+    image = capture_script.qt_reference_image(dialog.grab())
+    controls = capture_script._canonical_text_controls(dialog, spec)
+    image.save(screenshot)
+    capture_script._assert_text_controls_rendered(
+        dialog, screenshot, controls, surface_name="Wizard"
     )
     draw = ImageDraw.Draw(image)
     for label in dialog.step_labels:
@@ -499,22 +414,23 @@ def test_capture_pixel_guard_rejects_styled_but_unpainted_step_navigation(
     image.save(screenshot)
 
     with pytest.raises(RuntimeError, match=r"reference render|not fully rendered"):
-        capture_script._assert_key_text_rendered(dialog, screenshot)
+        capture_script._assert_text_controls_rendered(
+            dialog, screenshot, controls, surface_name="Wizard"
+        )
 
 
 def test_required_region_guard_rejects_large_same_theme_content_erasure(
     qtbot,
     tmp_path,
 ):
-    dialog = capture_script._review_import_dialog()
+    dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
-    dialog.resize(capture_script.WINDOW_SIZE)
+    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
     dialog.show()
     dialog._go_to_step(dialog._step_titles.index("Review and Import"))
     qtbot.wait(20)
     screenshot = tmp_path / "erased-content.png"
-    assert dialog.grab().save(str(screenshot))
-    capture_script._normalize_png_for_artifact(screenshot)
+    capture_script.save_capture_png(dialog.grab(), screenshot, optimize=True)
     with Image.open(screenshot) as captured:
         damaged = captured.convert("RGB")
     top_left = dialog.scroll_area.mapTo(dialog, QPoint(0, 0))
@@ -529,38 +445,37 @@ def test_required_region_guard_rejects_large_same_theme_content_erasure(
     )
     damaged.save(screenshot)
 
-    with pytest.raises(RuntimeError, match="reference render"):
-        capture_script._assert_required_capture_regions(dialog, screenshot)
+    with (
+        Image.open(screenshot) as frame,
+        pytest.raises(RuntimeError, match="reference render"),
+    ):
+        capture_script._assert_wizard_content(dialog, frame)
 
 
-def test_review_import_live_action_matches_current_platform_control(qtbot, tmp_path):
-    spec = next(
-        spec
-        for spec in capture_script._canonical_capture_specs()
-        if spec.filename == "05-review-and-import.png"
-    )
-    dialog = capture_script._review_import_dialog()
+@pytest.mark.parametrize(
+    "spec",
+    (*capture_script.CANONICAL_SPECS, *capture_script.PLACEMENT_SPECS),
+    ids=lambda spec: spec.filename,
+)
+def test_real_dialog_frame_meets_capture_contract(spec, qtbot, qapp, tmp_path):
+    """Exercise all rendered controls and sizes without claiming native xcb capture."""
+    dialog = spec.dialog_factory()
     qtbot.addWidget(dialog)
-    expected_size = QSize(*spec.expected_size)
-    dialog.resize(expected_size)
-    dialog.show()
-    dialog.resize(expected_size)
-    dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-    qtbot.wait(20)
-
-    live_capture = tmp_path / spec.filename
-    assert dialog.grab().save(str(live_capture))
-    capture_script._normalize_png_for_artifact(live_capture)
-    capture_script._assert_text_controls_rendered(
-        dialog,
-        live_capture,
-        [dialog.apply_button],
-        surface_name="Review primary action",
-    )
+    capture_script._prepare_capture(dialog, spec, qapp)
+    screen = dialog.screen()
+    if (
+        screen
+        and screen.geometry().size().expandedTo(dialog.frameSize())
+        == screen.geometry().size()
+    ):
+        assert screen.geometry().contains(dialog.frameGeometry())
+    screenshot = tmp_path / Path(spec.filename).name
+    capture_script.save_capture_png(dialog.grab(), screenshot, optimize=True)
+    capture_script._assert_complete_capture_frame(dialog, screenshot, spec)
 
 
 def test_review_guard_rejects_erased_recipe_summary(qtbot, tmp_path):
-    dialog = capture_script._review_import_dialog()
+    dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
     dialog.resize(QSize(*capture_script.REVIEW_COMPACT_SIZE))
     dialog.show()
@@ -590,32 +505,10 @@ def test_review_guard_rejects_erased_recipe_summary(qtbot, tmp_path):
         capture_script._assert_review_surface_rendered(dialog, screenshot)
 
 
-def test_canonical_review_artifact_has_all_review_rows(qtbot, tmp_path):
-    filename = "05-review-and-import.png"
-    spec = next(
-        spec
-        for spec in capture_script._canonical_capture_specs()
-        if spec.filename == filename
-    )
-    dialog = spec.dialog_factory()
-    qtbot.addWidget(dialog)
-    expected_size = QSize(*spec.expected_size)
-    dialog.resize(expected_size)
-    dialog.show()
-    dialog.resize(expected_size)
-    dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-    qtbot.wait(20)
-
-    screenshot = tmp_path / filename
-    assert dialog.grab().save(str(screenshot))
-    capture_script._normalize_png_for_artifact(screenshot)
-    capture_script._assert_review_surface_rendered(dialog, screenshot)
-
-
 def test_review_artifact_guard_rejects_qt_dpi_metadata(tmp_path):
     spec = next(
         spec
-        for spec in capture_script._canonical_capture_specs()
+        for spec in capture_script.CANONICAL_SPECS
         if spec.step_title == "Review and Import"
     )
     screenshot = tmp_path / spec.filename

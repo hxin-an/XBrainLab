@@ -86,3 +86,17 @@ def test_daily_launcher_preserves_entrypoint_failure_exit_code(tmp_path, daily_s
     result = _invoke(daily_source / "start.cmd", tmp_path, "--not-a-supported-argument")
     assert result.returncode == 2, result.stdout + result.stderr
     assert "unrecognized arguments" in result.stderr
+
+
+def test_wsl_launcher_defaults_to_its_own_checkout(tmp_path, monkeypatch):
+    launchers = tmp_path / "clean copy" / "scripts" / "launchers"
+    launchers.mkdir(parents=True)
+    cmd = launchers / "xbrainlab_wsl_launcher.cmd"
+    shutil.copyfile(ROOT / "scripts" / "launchers" / cmd.name, cmd)
+    cmd.with_suffix(".ps1").touch()
+    monkeypatch.delenv("XBRAINLAB_REPO_WIN", raising=False)
+    monkeypatch.setenv("XBRAINLAB_LAUNCHER_SMOKE", "1")
+
+    result = _invoke(cmd, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert str(cmd.with_suffix(".ps1")) in result.stdout

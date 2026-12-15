@@ -11,16 +11,17 @@ import os
 import stat
 from collections.abc import Iterable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
-from .bids_dataset_index import (
+from XBrainLab.backend.load_data.bids_dataset_index import (
     BidsDatasetIndex,
     build_bids_dataset_index,
     current_bids_dataset_index_for_path,
 )
-from .data_interpretation_resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+
 from .errors import PreconditionError
 from .montage_capability import (
     MontageCoordinateDimension,
@@ -141,26 +142,6 @@ class BidsMontageResourceReceipt:
     def recording_paths(self) -> tuple[str, ...]:
         return tuple(path for path, _resources in self.recording_resources)
 
-    def resources_for(self, recording_path: str | Path) -> tuple[str, ...]:
-        canonical = _canonical_or_lexical(recording_path)
-        for admitted_recording, resources in self.recording_resources:
-            if admitted_recording == canonical:
-                return resources
-        raise PreconditionError(
-            "BIDS montage preparation was denied because the recording is outside "
-            "the admitted resource receipt."
-        )
-
-    def sha256_for(self, resource_path: str | Path) -> str:
-        canonical = _canonical_or_lexical(resource_path)
-        for admitted_path, digest in self.resource_sha256:
-            if admitted_path == canonical:
-                return digest
-        raise PreconditionError(
-            "BIDS montage preparation was denied because a resource content "
-            "identity is missing from the admitted receipt."
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class MontageResourceProvenance:
@@ -223,6 +204,15 @@ class MontagePreparationSnapshot:
     )
     reason: str | None = None
 
+    def command_diagnostics(self) -> dict[str, object]:
+        """Public status of optional geometry following a successful command."""
+        return {
+            "state": self.state,
+            "generation": self.generation,
+            "reason": self.reason,
+            "import_blocking": False,
+        }
+
     def __post_init__(self) -> None:
         if (
             isinstance(self.generation, bool)
@@ -281,14 +271,9 @@ class _ResourceCandidate:
     directory_depth: int
     inheritance_level: MontageInheritanceLevel
 
-    @property
-    def entity_map(self) -> dict[str, str]:
-        return dict(self.entities)
-
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedResources:
-    dataset_root: Path | None
     electrodes: _ResourceCandidate | None = None
     coordsystem: _ResourceCandidate | None = None
     reason: str | None = None
@@ -300,10 +285,6 @@ class _MontageUnavailableError(Exception):
 
 
 class _MontageResourceError(Exception):
-    pass
-
-
-class _StaleBidsIndexError(_MontageResourceError):
     pass
 
 
@@ -338,26 +319,28 @@ def prepare_bids_montage(
             raise ValueError("resource reader and BIDS montage receipt do not match")
         resource_reader = resource_receipt.resource_reader
 
+    # Both sets of keys are unique and complete by receipt construction.
+    rows = dict(resource_receipt.recording_resources) if resource_receipt else {}
+    digests = dict(resource_receipt.resource_sha256) if resource_receipt else {}
     prepared: list[RecordingMontagePreparation] = []
     non_bids_count = 0
     for request in requests:
+        recording_path = _canonical_or_lexical(request.recording_path)
+        expected = rows.get(recording_path)
+        if resource_receipt is not None and expected is None:
+            raise PreconditionError(
+                "BIDS montage preparation was denied because the recording is outside "
+                "the admitted resource receipt."
+            )
         result, not_applicable = _prepare_one_recording(
             request,
+            recording_path,
             bids_index=bids_index,
             resource_reader=resource_reader,
-            expected_resource_paths=(
-                resource_receipt.resources_for(request.recording_path)
-                if resource_receipt is not None
-                else None
-            ),
-            expected_resource_sha256=(
-                tuple(
-                    resource_receipt.sha256_for(path)
-                    for path in resource_receipt.resources_for(request.recording_path)
-                )
-                if resource_receipt is not None
-                else None
-            ),
+            expected_resource_paths=expected,
+            expected_resource_sha256=tuple(digests[path] for path in expected)
+            if expected
+            else None,
         )
         prepared.append(result)
         non_bids_count += int(not_applicable)
@@ -439,22 +422,6 @@ def admit_bids_montage_resources(
     )
 
 
-def resolve_bids_montage_resource_paths(
-    recording_path: str | Path,
-    *,
-    bids_index: BidsDatasetIndex | None = None,
-) -> tuple[str, ...]:
-    """Discover the exact inherited pair for preflight before content reads."""
-    try:
-        resolved = _resolve_resources(
-            Path(recording_path),
-            bids_index=bids_index,
-        )
-    except _StaleBidsIndexError as exc:
-        raise PreconditionError(str(exc)) from exc
-    return _resolved_resource_paths(resolved)
-
-
 def _resolved_resource_paths(resolved: _ResolvedResources) -> tuple[str, ...]:
     if resolved.electrodes is None or resolved.coordsystem is None:
         return ()
@@ -463,75 +430,52 @@ def _resolved_resource_paths(resolved: _ResolvedResources) -> tuple[str, ...]:
 
 def _prepare_one_recording(
     request: BidsMontageRecordingRequest,
+    recording_path: str,
     *,
     bids_index: BidsDatasetIndex | None,
     resource_reader: AdmittedResourceReader | None,
     expected_resource_paths: tuple[str, ...] | None,
     expected_resource_sha256: tuple[str, ...] | None,
 ) -> tuple[RecordingMontagePreparation, bool]:
-    recording_path = _canonical_or_lexical(request.recording_path)
-    base = {
-        "recording_path": recording_path,
-        "recording_channel_names": request.channel_names,
-    }
+    base = RecordingMontagePreparation(
+        recording_path=recording_path,
+        recording_channel_names=request.channel_names,
+        state="failed",
+    )
     try:
         resolved = _resolve_resources(
-            Path(request.recording_path),
-            bids_index=bids_index,
+            Path(request.recording_path), bids_index=bids_index
         )
     except _MontageResourceError as exc:
-        reason = str(exc)
-        if expected_resource_paths is not None:
-            reason = (
+        reason = (
+            str(exc)
+            if expected_resource_paths is None
+            else (
                 "BIDS montage resources could not be revalidated after admission; "
                 "review the import again."
             )
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="failed",
-                reason=reason,
-            ),
-            False,
         )
-    resolved_resource_paths = _resolved_resource_paths(resolved)
+        return replace(base, reason=reason), False
     if (
         expected_resource_paths is not None
-        and resolved_resource_paths != expected_resource_paths
+        and _resolved_resource_paths(resolved) != expected_resource_paths
     ):
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="failed",
-                reason=(
-                    "BIDS montage resources changed after admission; review the "
-                    "import again before preparing electrode positions."
-                ),
+        return replace(
+            base,
+            reason=(
+                "BIDS montage resources changed after admission; review the "
+                "import again before preparing electrode positions."
             ),
-            False,
-        )
-    if resolved.not_applicable:
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="unavailable",
-                reason=resolved.reason,
-            ),
-            True,
-        )
+        ), False
     if resolved.electrodes is None or resolved.coordsystem is None:
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="unavailable",
-                reason=resolved.reason,
-            ),
-            False,
-        )
+        return replace(
+            base, state="unavailable", reason=resolved.reason
+        ), resolved.not_applicable
 
     paths = (resolved.electrodes.path, resolved.coordsystem.path)
     electrodes_digest: str | None = None
     coordsystem_digest: str | None = None
+    parsed: tuple[_ElectrodeRow, ...] = ()
     metadata: _CoordinateMetadata | None = None
     guard = (
         resource_reader.guard(paths, purpose="BIDS montage preparation")
@@ -551,82 +495,40 @@ def _prepare_one_recording(
                 electrodes_payload,
                 scale_to_meters=metadata.scale_to_meters,
             )
-    except _MontageUnavailableError as exc:
-        provenance = _provenance(
+    except (_MontageUnavailableError, _MontageResourceError, PreconditionError) as exc:
+        reason = str(exc)
+        if isinstance(exc, _MontageUnavailableError):
+            base = replace(base, state="unavailable")
+    except (OSError, UnicodeDecodeError, csv.Error, json.JSONDecodeError) as exc:
+        reason = f"BIDS montage resources could not be parsed: {exc}"
+    else:
+        reason = None
+
+    result = replace(
+        base,
+        reason=reason,
+        coordinate_system=metadata.coordinate_system if metadata else None,
+        coordinate_frame=metadata.coordinate_frame if metadata else None,
+        source_coordinate_units=metadata.source_units if metadata else None,
+        provenance=_provenance(
             resolved,
             electrodes_digest=electrodes_digest,
             coordsystem_digest=coordsystem_digest,
-        )
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="unavailable",
-                coordinate_system=(
-                    metadata.coordinate_system if metadata is not None else None
-                ),
-                coordinate_frame=(
-                    metadata.coordinate_frame if metadata is not None else None
-                ),
-                source_coordinate_units=(
-                    metadata.source_units if metadata is not None else None
-                ),
-                provenance=provenance,
-                reason=str(exc),
-            ),
-            False,
-        )
-    except (OSError, UnicodeDecodeError, csv.Error, json.JSONDecodeError) as exc:
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="failed",
-                coordinate_system=(
-                    metadata.coordinate_system if metadata is not None else None
-                ),
-                coordinate_frame=(
-                    metadata.coordinate_frame if metadata is not None else None
-                ),
-                source_coordinate_units=(
-                    metadata.source_units if metadata is not None else None
-                ),
-                provenance=_provenance(
-                    resolved,
-                    electrodes_digest=electrodes_digest,
-                    coordsystem_digest=coordsystem_digest,
-                ),
-                reason=f"BIDS montage resources could not be parsed: {exc}",
-            ),
-            False,
-        )
-    except (_MontageResourceError, PreconditionError) as exc:
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="failed",
-                coordinate_system=(
-                    metadata.coordinate_system if metadata is not None else None
-                ),
-                coordinate_frame=(
-                    metadata.coordinate_frame if metadata is not None else None
-                ),
-                source_coordinate_units=(
-                    metadata.source_units if metadata is not None else None
-                ),
-                provenance=_provenance(
-                    resolved,
-                    electrodes_digest=electrodes_digest,
-                    coordsystem_digest=coordsystem_digest,
-                ),
-                reason=str(exc),
-            ),
-            False,
-        )
-
-    provenance = _provenance(
-        resolved,
-        electrodes_digest=electrodes_digest,
-        coordsystem_digest=coordsystem_digest,
+        ),
     )
+    if reason is not None:
+        return result, False
+    return _map_recording_electrodes(
+        request, replace(result, state="unavailable"), parsed
+    ), False
+
+
+def _map_recording_electrodes(
+    request: BidsMontageRecordingRequest,
+    base: RecordingMontagePreparation,
+    parsed: tuple[_ElectrodeRow, ...],
+) -> RecordingMontagePreparation:
+    """Map parsed coordinates to EEG channels without further filesystem reads."""
     electrode_names = tuple(row.name for row in parsed)
     requested_names = tuple(
         name
@@ -638,24 +540,29 @@ def _prepare_one_recording(
         if channel_type == "eeg"
     )
     if not requested_names:
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="unavailable",
-                coordinate_system=metadata.coordinate_system,
-                coordinate_frame=metadata.coordinate_frame,
-                source_coordinate_units=metadata.source_units,
-                provenance=provenance,
-                reason="The recording contains no EEG channels for montage use.",
-            ),
-            False,
+        return replace(
+            base,
+            reason="The recording contains no EEG channels for montage use.",
         )
     available = set(electrode_names)
     requested = set(requested_names)
     missing = tuple(name for name in requested_names if name not in available)
     unexpected = tuple(name for name in electrode_names if name not in requested)
-    positioned = tuple(
-        row for row in parsed if row.name in requested and row.position_m is not None
+    positioned: dict[str, tuple[float, float, float]] = {}
+    dimensions: set[MontageCoordinateDimension] = set()
+    for row in parsed:
+        if row.name not in requested or row.position_m is None:
+            continue
+        positioned[row.name] = row.position_m
+        if row.coordinate_dimension is not None:
+            dimensions.add(row.coordinate_dimension)
+    base = replace(
+        base,
+        unpositioned_channel_names=tuple(
+            name for name in requested_names if name not in positioned
+        ),
+        missing_channel_names=missing,
+        unexpected_channel_names=unexpected,
     )
     if not positioned:
         reason = (
@@ -663,64 +570,19 @@ def _prepare_one_recording(
             if missing
             else "BIDS electrodes.tsv contains no finite channel positions."
         )
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="unavailable",
-                unpositioned_channel_names=requested_names,
-                missing_channel_names=missing,
-                unexpected_channel_names=unexpected,
-                coordinate_system=metadata.coordinate_system,
-                coordinate_frame=metadata.coordinate_frame,
-                source_coordinate_units=metadata.source_units,
-                provenance=provenance,
-                reason=reason,
-            ),
-            False,
-        )
-    positioned_names = {row.name for row in positioned}
-    unpositioned = tuple(
-        name for name in requested_names if name not in positioned_names
-    )
-    dimensions = {
-        row.coordinate_dimension
-        for row in positioned
-        if row.coordinate_dimension is not None
-    }
+        return replace(base, reason=reason)
     if len(dimensions) != 1:
-        return (
-            RecordingMontagePreparation(
-                **base,
-                state="unavailable",
-                unpositioned_channel_names=unpositioned,
-                missing_channel_names=missing,
-                unexpected_channel_names=unexpected,
-                coordinate_system=metadata.coordinate_system,
-                coordinate_frame=metadata.coordinate_frame,
-                source_coordinate_units=metadata.source_units,
-                provenance=provenance,
-                reason="BIDS electrode coordinate dimensions are inconsistent.",
-            ),
-            False,
+        return replace(
+            base,
+            reason="BIDS electrode coordinate dimensions are inconsistent.",
         )
-    coordinate_dimension = cast(MontageCoordinateDimension, dimensions.pop())
-    return (
-        RecordingMontagePreparation(
-            **base,
-            state="ready",
-            channel_names=tuple(row.name for row in positioned),
-            positions_m=tuple(row.position_m for row in positioned),  # type: ignore[arg-type]
-            unpositioned_channel_names=unpositioned,
-            missing_channel_names=missing,
-            unexpected_channel_names=unexpected,
-            coordinate_system=metadata.coordinate_system,
-            coordinate_frame=metadata.coordinate_frame,
-            coordinate_units="m",
-            source_coordinate_units=metadata.source_units,
-            coordinate_dimension=coordinate_dimension,
-            provenance=provenance,
-        ),
-        False,
+    return replace(
+        base,
+        state="ready",
+        channel_names=tuple(positioned),
+        positions_m=tuple(positioned.values()),
+        coordinate_units="m",
+        coordinate_dimension=dimensions.pop(),
     )
 
 
@@ -911,6 +773,28 @@ def _aggregate_compatibility(
     )
 
 
+def _check_supplied_index(index: BidsDatasetIndex, recording: Path) -> None:
+    """An explicit index must still describe this exact recording."""
+    if not index.looks_like_bids:
+        raise _MontageResourceError(
+            "The supplied dataset index is not a valid BIDS root."
+        )
+    try:
+        recording.relative_to(index.root)
+    except ValueError as exc:
+        raise _MontageResourceError(
+            "Selected recording is outside the supplied BIDS dataset index."
+        ) from exc
+    if not index.is_current(recording_path=recording):
+        raise _MontageResourceError(
+            "BIDS dataset index changed before montage inheritance resolution."
+        )
+    if not index.contains_recording(recording):
+        raise _MontageResourceError(
+            "Selected recording is outside the supplied BIDS recording index."
+        )
+
+
 def _resolve_resources(
     recording_path: Path,
     *,
@@ -924,25 +808,7 @@ def _resolve_resources(
         ) from exc
     active_index = bids_index
     if active_index is not None:
-        dataset_root = Path(active_index.root)
-        if not active_index.looks_like_bids:
-            raise _MontageResourceError(
-                "The supplied dataset index is not a valid BIDS root."
-            )
-        try:
-            recording.relative_to(dataset_root)
-        except ValueError as exc:
-            raise _MontageResourceError(
-                "Selected recording is outside the supplied BIDS dataset index."
-            ) from exc
-        if not active_index.is_current(recording_path=recording):
-            raise _StaleBidsIndexError(
-                "BIDS dataset index changed before montage inheritance resolution."
-            )
-        if not active_index.contains_recording(recording):
-            raise _MontageResourceError(
-                "Selected recording is outside the supplied BIDS recording index."
-            )
+        _check_supplied_index(active_index, recording)
     else:
         active_index = current_bids_dataset_index_for_path(recording)
         if active_index is not None and not active_index.contains_recording(recording):
@@ -951,23 +817,20 @@ def _resolve_resources(
             dataset_root = _find_dataset_root(recording)
             if dataset_root is None:
                 return _ResolvedResources(
-                    dataset_root=None,
                     reason="Selected recording is not inside a BIDS dataset.",
                     not_applicable=True,
                 )
             active_index = build_bids_dataset_index(dataset_root)
-        dataset_root = Path(active_index.root)
+    dataset_root = Path(active_index.root)
     if not active_index.completeness.complete:
-        raise _StaleBidsIndexError(
+        raise _MontageResourceError(
             "BIDS dataset index is incomplete; review the dataset again before "
             "resolving montage inheritance."
         )
-    try:
-        recording.relative_to(dataset_root)
-    except ValueError as exc:
+    if bids_index is None and not recording.is_relative_to(dataset_root):
         raise _MontageResourceError(
             "Selected recording resolves outside its BIDS dataset root."
-        ) from exc
+        )
 
     recording_entities = _filename_entities(recording.name, suffix="eeg")
     candidates = _discover_candidates(
@@ -976,45 +839,74 @@ def _resolve_resources(
         recording_entities=recording_entities,
         indexed_files=active_index.indexed_files,
     )
-    electrodes = [item for item in candidates if item.kind == "electrodes"]
-    coordsystems = [item for item in candidates if item.kind == "coordsystem"]
-    if not electrodes or not coordsystems:
-        missing = []
-        if not electrodes:
-            missing.append("electrodes.tsv")
-        if not coordsystems:
-            missing.append("coordsystem.json")
-        return _ResolvedResources(
-            dataset_root=dataset_root,
-            reason=f"Inherited BIDS {' and '.join(missing)} not found.",
-        )
+    return _select_resources(candidates)
 
-    pairs = [
-        (electrode, coordsystem)
-        for electrode in electrodes
-        for coordsystem in coordsystems
-        if electrode.entity_map.get("space") == coordsystem.entity_map.get("space")
+
+def _select_resources(candidates: tuple[_ResourceCandidate, ...]) -> _ResolvedResources:
+    # Within a space a deeper candidate always increases either the minimum
+    # depth or the sum. At equal depth only the most specific entities can win.
+    groups: dict[MontageResourceKind, dict[str | None, list[_ResourceCandidate]]] = {
+        "electrodes": {},
+        "coordsystem": {},
+    }
+    for item in candidates:
+        space = dict(item.entities).get("space")
+        best = groups[item.kind].setdefault(space, [])
+        if best:
+            current = best[0]
+            rank = (item.directory_depth, len(item.entities))
+            previous = (current.directory_depth, len(current.entities))
+            if rank < previous:
+                continue
+            if rank > previous:
+                best.clear()
+        best.append(item)
+    electrodes, coordsystems = groups["electrodes"], groups["coordsystem"]
+    missing = [
+        name
+        for name, group in (
+            ("electrodes.tsv", electrodes),
+            ("coordsystem.json", coordsystems),
+        )
+        if not group
     ]
-    if not pairs:
+    if missing:
         return _ResolvedResources(
-            dataset_root=dataset_root,
+            reason=f"Inherited BIDS {' and '.join(missing)} not found."
+        )
+    spaces = electrodes.keys() & coordsystems.keys()
+    if not spaces:
+        return _ResolvedResources(
             reason=(
                 "Inherited BIDS electrodes.tsv and coordsystem.json do not describe "
                 "the same coordinate space."
-            ),
+            )
         )
-    ranked = sorted(pairs, key=_pair_rank, reverse=True)
-    best_rank = _pair_rank(ranked[0])
-    best = [pair for pair in ranked if _pair_rank(pair) == best_rank]
-    if len(best) != 1:
+
+    def rank_space(space: str | None) -> tuple[int, int, int, int]:
+        a, b = electrodes[space][0], coordsystems[space][0]
+        return (
+            min(a.directory_depth, b.directory_depth),
+            a.directory_depth + b.directory_depth,
+            int(space is None),
+            len(a.entities) + len(b.entities),
+        )
+
+    winner = max(spaces, key=rank_space)
+    if (
+        len(electrodes[winner]) > 1
+        or len(coordsystems[winner]) > 1
+        or any(
+            rank_space(space) == rank_space(winner)
+            for space in spaces
+            if space != winner
+        )
+    ):
         return _ResolvedResources(
-            dataset_root=dataset_root,
             reason="Inherited BIDS montage resources are ambiguous for this recording.",
         )
     return _ResolvedResources(
-        dataset_root=dataset_root,
-        electrodes=best[0][0],
-        coordsystem=best[0][1],
+        electrodes=electrodes[winner][0], coordsystem=coordsystems[winner][0]
     )
 
 
@@ -1175,20 +1067,6 @@ def _entities_apply(
         if recording_entities.get(key) != value:
             return False
     return True
-
-
-def _pair_rank(
-    pair: tuple[_ResourceCandidate, _ResourceCandidate],
-) -> tuple[int, int, int, int]:
-    electrodes, coordsystem = pair
-    electrode_entities = electrodes.entity_map
-    coordsystem_entities = coordsystem.entity_map
-    return (
-        min(electrodes.directory_depth, coordsystem.directory_depth),
-        electrodes.directory_depth + coordsystem.directory_depth,
-        int("space" not in electrode_entities),
-        len(electrode_entities) + len(coordsystem_entities),
-    )
 
 
 def _inheritance_level(

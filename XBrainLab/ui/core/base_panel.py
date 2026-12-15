@@ -2,100 +2,153 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from PyQt6 import sip
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
+from XBrainLab.backend.application.view_publication import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+    ApplicationViewPublication,
+)
+from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui.application_publication_renderer import (
+    ApplicationPublicationRenderLedger,
+    is_valid_application_view_publication,
+)
 from XBrainLab.ui.core.observer_bridge import QtObserverBridge
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from XBrainLab.backend.utils.observer import ObserverDeliveryStatus
+    from XBrainLab.ui.application_capabilities import (
+        ApplicationPublicationSubscriptionPort,
+        ApplicationViewPublicationPort,
+    )
+
 
 class BasePanel(QWidget):
-    """Abstract base class for all application panels.
-
-    Enforces a consistent interface for initialization, update, and
-    cleanup. Subclasses must call ``init_ui()`` and optionally
-    ``_setup_bridges()`` explicitly after their own setup.
-
-    Attributes:
-        main_window: Reference to the parent ``MainWindow``, or ``None``.
-
-    """
+    """Panels initialize their UI and bridges after their own setup."""
 
     def __init__(self, parent=None):
-        """Initialize the base panel.
-
-        Args:
-            parent: Optional parent widget (typically ``MainWindow``).
-
-        """
         super().__init__(parent)
-        # Attempt to resolve main_window from parent
         self.main_window = parent if getattr(parent, "study", None) else None
-
-        # Registry for bridges created via _create_bridge
         self._bridges: list[QtObserverBridge] = []
+        self._reset_publication_renderer()
 
-        # Note: We do NOT call _setup_bridges() or init_ui() here to allow
-        # subclasses to perform necessary setup (like creating actions/helpers)
-        # before UI initialization. Subclasses must call these methods explicitly.
+    def _reset_publication_renderer(self) -> None:
+        """Start with a fresh revision sequence when binding a new runtime."""
+        self._application_view_publication: ApplicationViewPublication | None = None
+        self._application_render_ledger = ApplicationPublicationRenderLedger(
+            panel_name=type(self).__name__.removesuffix("Panel"),
+            render_publication=self._render_application_publication,
+            commit_publication=self._commit_application_publication,
+            parent=self,
+        )
+
+    def _subscribe_to_publications(
+        self, port: ApplicationPublicationSubscriptionPort | None
+    ) -> None:
+        self._create_bridge(
+            cast("Observable | None", port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
+
+    @property
+    def _last_application_revision(self) -> int:
+        return self._application_render_ledger.last_rendered_revision
+
+    def _on_application_view_publication_changed(self, publication: object) -> bool:
+        if not is_valid_application_view_publication(publication):
+            logger.error(
+                "Ignored malformed %s application publication.",
+                type(self).__name__.removesuffix("Panel"),
+            )
+            return False
+        return self._application_render_ledger.queue(
+            cast(ApplicationViewPublication, publication),
+            apply_inline=self._apply_publication_inline,
+        )
+
+    def _apply_publication_inline(
+        self, publication: ApplicationViewPublication
+    ) -> bool:
+        """Return True only if the panel needs no further rendering."""
+        return False
+
+    def _render_application_publication(
+        self, publication: ApplicationViewPublication
+    ) -> bool | None | ObserverDeliveryStatus:
+        self._application_view_publication = publication
+        return self.update_panel() is not False
+
+    def _commit_application_publication(
+        self, publication: ApplicationViewPublication
+    ) -> None:
+        """Panels with selective refresh record their rendered projection here."""
+
+    def _panel_columns(
+        self, *, margin: int = 20, vertical_margin: int = 20, spacing: int = 10
+    ) -> tuple[QHBoxLayout, QWidget, QVBoxLayout]:
+        """Build the shared content column. Each panel adds it and its own sidebar."""
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(margin, vertical_margin, margin, vertical_margin)
+        layout.setSpacing(spacing)
+        return row, content, layout
 
     def init_ui(self) -> None:
-        """Initialize UI components.
-
-        Must be implemented by subclasses.
-
-        Raises:
-            NotImplementedError: Always, unless overridden.
-
-        """
+        """Build the panel contents."""
         raise NotImplementedError
 
-    def update_panel(self, *args, **kwargs) -> None:
-        """Refresh panel content when backend state changes.
+    def update_panel(self, *args, **kwargs) -> bool | None:
+        """Refresh on observer or navigation events when needed."""
 
-        Called by observers or the navigation system. Override in
-        subclasses to implement refresh logic.
-
-        Args:
-            *args: Variable positional arguments from observers.
-            **kwargs: Variable keyword arguments from observers.
-
-        """
-
-    def _setup_bridges(self) -> None:
-        """Set up observer bridges connecting controller events to UI.
-
-        Optional override for subclasses that need reactive updates.
-        """
+    def _read_panel_publication(
+        self,
+        port: ApplicationViewPublicationPort | None,
+        *,
+        fallback: Callable[[], ApplicationViewPublication | None] | None = None,
+    ) -> ApplicationViewPublication | None:
+        """Prefer pending work and preserve the latest committed revision."""
+        pending = self._application_render_ledger.pending_publication
+        if pending is not None and pending.revision > self._last_application_revision:
+            self._application_view_publication = pending
+            return pending
+        if port is None:
+            return fallback() if fallback is not None else None
+        try:
+            publication = port.get_view_publication()
+        except Exception:
+            logger.error(
+                "%s application publication is unavailable.",
+                type(self).__name__.removesuffix("Panel"),
+                exc_info=True,
+            )
+            self._application_view_publication = None
+            return None
+        if not is_valid_application_view_publication(publication):
+            self._application_view_publication = None
+        elif publication.revision >= self._last_application_revision:
+            self._application_view_publication = publication
+        return self._application_view_publication
 
     def _create_bridge(
         self,
-        controller: Observable,
+        controller: Observable | None,
         event: str,
         handler: Callable,
-    ) -> QtObserverBridge:
-        """Create and register a ``QtObserverBridge``.
-
-        Convenience helper that reduces boilerplate in
-        ``_setup_bridges`` overrides.  All created bridges are stored in
-        ``self._bridges`` so they remain referenced for the lifetime of
-        the panel.
-
-        Args:
-            controller: The backend controller to observe.
-            event: The event name to subscribe to.
-            handler: Callback invoked when the event fires.
-
-        Returns:
-            The created ``QtObserverBridge`` instance.
-
-        """
+    ) -> QtObserverBridge | None:
+        """Keep the subscription alive until panel cleanup."""
+        if controller is None:
+            return None
         bridge = QtObserverBridge(controller, event, self)
         bridge.connect_to(handler)
         self._bridges.append(bridge)
@@ -111,12 +164,9 @@ class BasePanel(QWidget):
         if sip.isdeleted(self):
             return
         try:
-            if busy:
-                self.setCursor(Qt.CursorShape.WaitCursor)
-                self.setEnabled(False)
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-                self.setEnabled(True)
+            cursor = Qt.CursorShape.WaitCursor if busy else Qt.CursorShape.ArrowCursor
+            self.setCursor(cursor)
+            self.setEnabled(not busy)
         except RuntimeError:
             return
 
@@ -126,6 +176,7 @@ class BasePanel(QWidget):
         Unsubscribes all observer bridges created via ``_create_bridge``.
         Subclasses should call ``super().cleanup()`` when overriding.
         """
+        self._application_render_ledger.cleanup()
         for bridge in self._bridges:
             bridge.cleanup()
         self._bridges.clear()

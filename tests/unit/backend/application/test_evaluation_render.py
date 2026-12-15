@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
+from itertools import cycle
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+import torch
 
+from tests.unit.backend.application.analysis_data import render_publication
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationCrossFoldIdentity,
@@ -16,16 +20,13 @@ from XBrainLab.backend.application.evaluation_render import (
     EvaluationRenderPublisher,
     EvaluationRenderRequest,
     EvaluationRunIdentity,
+    EvaluationSelectionIdentity,
     EvaluationSummaryIdentity,
     build_evaluation_cross_fold_choices,
-    build_evaluation_model_summary_result,
     build_prepared_evaluation_model_summary,
     prepare_evaluation_model_summary,
 )
-from XBrainLab.backend.training_state_contract import (
-    TrainingReadBoundary,
-    TrainingStateToken,
-)
+from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
 
 
 def _boundary(generation: int = 7) -> TrainingReadBoundary:
@@ -68,10 +69,6 @@ class _Dataset:
 
     def get_epoch_data(self) -> _EpochData:
         return self.epoch_data
-
-    @staticmethod
-    def get_training_data() -> tuple[np.ndarray, np.ndarray]:
-        return np.zeros((2, 1, 2, 4)), np.array([0, 1])
 
 
 class _EvalRecord:
@@ -174,8 +171,33 @@ class _Runtime:
     def is_training(self) -> bool:
         return False
 
+    def progress_text(self) -> str:
+        raise AssertionError("evaluation rendering must not read training progress")
+
     def current_training_plan_index(self) -> int | None:
         return None
+
+
+_FIRST_RUN = EvaluationRunIdentity(
+    plan=EvaluationPlanIdentity(plan_index=0), run_index=0
+)
+
+
+def _request(
+    selection: EvaluationSelectionIdentity, *, split: str = "test"
+) -> EvaluationRenderRequest:
+    return EvaluationRenderRequest(
+        publication_generation=3,
+        selection=selection,
+        trainer_identity="trainer-evaluation",
+        split_specification_fingerprint="split-specification-sha256",
+        split_epoch_revision=11,
+        split=split,
+    )
+
+
+def _completed_runtime():
+    return _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
 
 
 def _publisher(
@@ -187,19 +209,14 @@ def _publisher(
     split_epoch_revision: int | None = 11,
 ) -> EvaluationRenderPublisher:
     boundary_values = iter(boundaries or [_boundary(), _boundary()])
-    publication = SimpleNamespace(
-        generation=publication_generation,
-        usable=True,
-        training_boundary=_boundary(),
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_specification_fingerprint=split_specification_fingerprint,
-                split_epoch_revision=split_epoch_revision,
-            )
-        ),
+    publication = render_publication(
+        publication_generation,
+        boundary=_boundary(),
+        fingerprint=split_specification_fingerprint,
+        revision=split_epoch_revision,
     )
     return EvaluationRenderPublisher(
-        training_runtime=runtime,  # type: ignore[arg-type]
+        training_runtime=runtime,
         get_publication=lambda: publication,
         capture_training_boundary=lambda: next(boundary_values),
     )
@@ -211,17 +228,8 @@ def test_run_publication_is_detached_immutable_and_identity_bound() -> None:
     run = _Run(source_labels, source_outputs)
     plan = _Plan([run])
     publisher = _publisher(_Runtime([plan]))
-    run_identity = EvaluationRunIdentity(
-        plan=EvaluationPlanIdentity(plan_index=0),
-        run_index=0,
-    )
-    request = EvaluationRenderRequest(
-        publication_generation=3,
-        selection=run_identity,
-        trainer_identity="trainer-evaluation",
-        split_specification_fingerprint="split-specification-sha256",
-        split_epoch_revision=11,
-    )
+    run_identity = _FIRST_RUN
+    request = _request(run_identity)
 
     publication = publisher.publish(request)
 
@@ -285,16 +293,8 @@ def test_selected_run_read_survives_unselected_training_update() -> None:
         [_Run(np.array([1]), np.array([[0.1, 0.9]]), finished=False)]
     )
     runtime = _Runtime([selected_plan, unselected_plan])
-    publication = SimpleNamespace(
-        generation=3,
-        usable=True,
-        training_boundary=_boundary(7),
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-            )
-        ),
+    publication = render_publication(
+        boundary=_boundary(7), fingerprint="split-specification-sha256", revision=11
     )
     boundaries = iter(
         (
@@ -306,29 +306,25 @@ def test_selected_run_read_survives_unselected_training_update() -> None:
         )
     )
     publisher = EvaluationRenderPublisher(
-        training_runtime=runtime,  # type: ignore[arg-type]
+        training_runtime=runtime,
         get_publication=lambda: publication,
         capture_training_boundary=lambda: next(boundaries),
     )
     original = publisher._copy_render_data
 
     def copy_while_other_fold_progresses(*args, **kwargs):
+        nonlocal publication
         value = original(*args, **kwargs)
-        publication.generation = 4
+        publication = replace(publication, generation=4)
         unselected_plan._runs[0].finished = True
         return value
 
-    publisher._copy_render_data = copy_while_other_fold_progresses  # type: ignore[method-assign]
-
-    result = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            selection=EvaluationRunIdentity(EvaluationPlanIdentity(0), 0),
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
+    with patch.object(
+        publisher, "_copy_render_data", side_effect=copy_while_other_fold_progresses
+    ):
+        result = publisher.publish(
+            _request(EvaluationRunIdentity(EvaluationPlanIdentity(0), 0))
         )
-    )
 
     assert result.data.labels.tolist() == [0, 1]
 
@@ -345,53 +341,36 @@ def test_queued_request_with_replaced_origin_fails_before_copy(
     fingerprint: str,
     revision: int,
 ) -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
-    publication = SimpleNamespace(
-        generation=3,
-        usable=True,
-        training_boundary=TrainingReadBoundary(
+    runtime = _completed_runtime()
+    publication = render_publication(
+        boundary=TrainingReadBoundary(
             trainer_identity=trainer_identity,
             token=TrainingStateToken(generation=8, stable=True),
         ),
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_specification_fingerprint=fingerprint,
-                split_epoch_revision=revision,
-            )
-        ),
+        fingerprint=fingerprint,
+        revision=revision,
     )
     publisher = EvaluationRenderPublisher(
-        training_runtime=runtime,  # type: ignore[arg-type]
+        training_runtime=runtime,
         get_publication=lambda: publication,
         capture_training_boundary=lambda: publication.training_boundary,
     )
-    copied = False
+    with (
+        patch.object(
+            publisher,
+            "_copy_render_data",
+            side_effect=AssertionError("stale origin reached evaluation copy"),
+        ) as copy_data,
+        pytest.raises(PreconditionError) as exc_info,
+    ):
+        publisher.publish(_request(EvaluationPlanIdentity(0)))
 
-    def copy_must_not_run(*args: Any, **kwargs: Any) -> Any:
-        nonlocal copied
-        copied = True
-        raise AssertionError("stale origin reached evaluation copy")
-
-    publisher._copy_render_data = copy_must_not_run  # type: ignore[method-assign]
-
-    with pytest.raises(PreconditionError) as exc_info:
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                selection=EvaluationPlanIdentity(0),
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-            )
-        )
-
-    assert copied is False
+    copy_data.assert_not_called()
     assert exc_info.value.diagnostics["evaluation_render_stale"] is True
 
 
 def test_selected_target_replacement_during_copy_discards_result() -> None:
-    original_run = _Run(np.array([0]), np.array([[1.0, 0.0]]))
-    runtime = _Runtime([_Plan([original_run])])
+    runtime = _completed_runtime()
     publisher = _publisher(runtime)
     original_copy = publisher._copy_render_data
 
@@ -400,25 +379,22 @@ def test_selected_target_replacement_during_copy_discards_result() -> None:
         runtime.plans[0] = _Plan([_Run(np.array([1]), np.array([[0.0, 1.0]]))])
         return value
 
-    publisher._copy_render_data = copy_then_replace_selected_target  # type: ignore[method-assign]
-
-    with pytest.raises(PreconditionError) as exc_info:
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                selection=EvaluationPlanIdentity(0),
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-            )
-        )
+    with (
+        patch.object(
+            publisher,
+            "_copy_render_data",
+            side_effect=copy_then_replace_selected_target,
+        ),
+        pytest.raises(PreconditionError) as exc_info,
+    ):
+        publisher.publish(_request(EvaluationPlanIdentity(0)))
 
     assert exc_info.value.diagnostics["evaluation_render_stale"] is True
 
 
 def test_selected_target_aba_during_copy_uses_captured_result() -> None:
-    original_plan = _Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])
-    runtime = _Runtime([original_plan])
+    runtime = _completed_runtime()
+    original_plan = runtime.plans[0]
     publisher = _publisher(runtime)
     original_copy = publisher._copy_render_data
 
@@ -430,17 +406,12 @@ def test_selected_target_aba_during_copy_uses_captured_result() -> None:
         finally:
             runtime.plans[0] = original_plan
 
-    publisher._copy_render_data = copy_while_target_is_temporarily_replaced  # type: ignore[method-assign]
-
-    result = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            selection=EvaluationPlanIdentity(0),
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-        )
-    )
+    with patch.object(
+        publisher,
+        "_copy_render_data",
+        side_effect=copy_while_target_is_temporarily_replaced,
+    ):
+        result = publisher.publish(_request(EvaluationPlanIdentity(0)))
 
     assert result.data.labels.tolist() == [0]
 
@@ -588,18 +559,7 @@ def test_publication_rejects_nonfinite_or_nonnumeric_metrics(
     publisher = _publisher(_Runtime([_Plan([run])]))
 
     with pytest.raises((TypeError, ValueError), match="metric values"):
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(plan_index=0),
-                    run_index=0,
-                ),
-            )
-        )
+        publisher.publish(_request(_FIRST_RUN))
 
 
 def test_plan_publication_rejects_class_mapping_drift_between_runs() -> None:
@@ -629,15 +589,7 @@ def test_plan_publication_rejects_class_mapping_drift_between_runs() -> None:
     )
 
     with pytest.raises(PreconditionError, match="Class label mappings differ"):
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=EvaluationPlanIdentity(plan_index=0),
-            )
-        )
+        publisher.publish(_request(EvaluationPlanIdentity(plan_index=0)))
 
 
 def test_plan_publication_pools_only_finished_evaluation_arrays() -> None:
@@ -651,15 +603,7 @@ def test_plan_publication_pools_only_finished_evaluation_arrays() -> None:
     publisher = _publisher(_Runtime([_Plan([first, unfinished, second])]))
     plan_identity = EvaluationPlanIdentity(plan_index=0)
 
-    publication = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=plan_identity,
-        )
-    )
+    publication = publisher.publish(_request(plan_identity))
 
     assert publication.data.summary_identity == EvaluationSummaryIdentity(
         plan=plan_identity
@@ -668,6 +612,20 @@ def test_plan_publication_pools_only_finished_evaluation_arrays() -> None:
     assert publication.data.outputs.tolist() == [[0.8, 0.2], [0.1, 0.9]]
     assert publication.data.metrics["macro_avg"]["support"] == 2
     assert publication.data.metrics["macro_avg"]["f1-score"] == 1.0
+
+
+def test_plan_publication_pools_strided_predictions_in_promoted_immutable_storage():
+    left = np.array([[2, 7, 1], [1, 8, 2]], dtype=np.float32)[:, ::2]
+    right = np.array([[3, 4]], dtype=np.float64)[:, ::-1]
+    runs = [_Run(np.array([0, 1], dtype=np.int8), left), _Run(np.array([0]), right)]
+    publisher = _publisher(_Runtime([_Plan(runs)]))
+    data = publisher.publish(_request(EvaluationPlanIdentity(plan_index=0))).data
+    left[:] = right[:] = 0
+    np.testing.assert_array_equal(data.outputs, [[2, 1], [1, 2], [4, 3]])
+    assert data.outputs.dtype == np.float64
+    assert data.labels.tolist() == [0, 1, 0]
+    with pytest.raises(ValueError):
+        data.outputs.setflags(write=True)
 
 
 def test_cross_fold_publication_pools_predictions_and_recomputes_metrics() -> None:
@@ -712,15 +670,7 @@ def test_cross_fold_publication_pools_predictions_and_recomputes_metrics() -> No
     assert choices[0].run_label == "Run 1"
     assert choices[0].sample_count == 6
 
-    publication = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=choices[0].identity,
-        )
-    )
+    publication = publisher.publish(_request(choices[0].identity))
 
     assert publication.data.summary_identity is None
     assert publication.data.labels.tolist() == [0, 0, 0, 0, 1, 1]
@@ -746,64 +696,38 @@ def test_cross_fold_publication_pools_predictions_and_recomputes_metrics() -> No
 
     publisher = _publisher(_Runtime(plans))
     with pytest.raises(PreconditionError, match="only for saved test predictions"):
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=choices[0].identity,
-                split="training",
-            )
-        )
+        publisher.publish(_request(choices[0].identity, split="training"))
 
 
-def test_cross_fold_choices_keep_repeats_as_distinct_summaries() -> None:
-    epoch_data = _EpochData()
+def _disjoint_fold_datasets():
+    epoch = _EpochData()
     config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
+    return tuple(
+        _Dataset(epoch_data=epoch, config=config, test_mask=np.arange(2) == i)
+        for i in range(2)
     )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([False, True]),
-    )
-    plans = [
-        _Plan(
-            [
-                _Run(
-                    np.array([0]),
-                    np.array([[0.8, 0.2]]),
-                    dataset=first_dataset,
-                ),
-                _Run(
-                    np.array([0]),
-                    np.array([[0.7, 0.3]]),
-                    dataset=first_dataset,
-                ),
-            ],
-            dataset=first_dataset,
-        ),
-        _Plan(
-            [
-                _Run(
-                    np.array([1]),
-                    np.array([[0.1, 0.9]]),
-                    dataset=second_dataset,
-                ),
-                _Run(
-                    np.array([1]),
-                    np.array([[0.2, 0.8]]),
-                    dataset=second_dataset,
-                ),
-            ],
-            dataset=second_dataset,
-        ),
-    ]
 
+
+def _round_plans(datasets, round_id=None, *, finished=True, repeats=1):
+    predictions = (((0.8, 0.2), (0.7, 0.3)), ((0.1, 0.9), (0.2, 0.8)))
+    plans = []
+    for label, dataset in enumerate(datasets):
+        runs = [
+            _Run(
+                np.array([label]),
+                np.array([prediction]),
+                dataset=dataset,
+                repeat=repeat,
+                finished=finished,
+            )
+            for repeat, prediction in enumerate(predictions[label][:repeats])
+        ]
+        plans.append(_Plan(runs, dataset=dataset, training_round_id=round_id))
+    return plans
+
+
+def test_cross_fold_choices_keep_repeats_as_distinct_summaries():
+    plans = _round_plans(_disjoint_fold_datasets(), repeats=2)
     choices = build_evaluation_cross_fold_choices(plans)
 
     assert [choice.identity.run_index for choice in choices] == [0, 1]
@@ -814,38 +738,9 @@ def test_cross_fold_choices_keep_repeats_as_distinct_summaries() -> None:
 
 
 def test_cross_fold_choices_keep_appended_training_rounds_separate() -> None:
-    epoch_data = _EpochData()
-    config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-    )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([False, True]),
-    )
-
-    def round_plans(round_id: str, *, finished: bool) -> list[_Plan]:
-        return [
-            _Plan(
-                [
-                    _Run(
-                        np.array([label]),
-                        np.array([[0.8, 0.2] if label == 0 else [0.1, 0.9]]),
-                        dataset=dataset,
-                        finished=finished,
-                    )
-                ],
-                dataset=dataset,
-                training_round_id=round_id,
-            )
-            for label, dataset in enumerate((first_dataset, second_dataset))
-        ]
-
-    first_round = round_plans("training-round-1", finished=True)
-    pending_second_round = round_plans("training-round-2", finished=False)
+    datasets = _disjoint_fold_datasets()
+    first_round = _round_plans(datasets, "training-round-1", finished=True)
+    pending_second_round = _round_plans(datasets, "training-round-2", finished=False)
 
     while_second_round_is_pending = build_evaluation_cross_fold_choices(
         [*first_round, *pending_second_round]
@@ -858,7 +753,7 @@ def test_cross_fold_choices_keep_appended_training_rounds_separate() -> None:
         for member in while_second_round_is_pending[0].identity.members
     ) == (0, 1)
 
-    completed_second_round = round_plans("training-round-2", finished=True)
+    completed_second_round = _round_plans(datasets, "training-round-2", finished=True)
     after_second_round_finishes = build_evaluation_cross_fold_choices(
         [*first_round, *completed_second_round]
     )
@@ -874,55 +769,18 @@ def test_cross_fold_choices_keep_appended_training_rounds_separate() -> None:
 
 
 def test_cross_fold_choices_do_not_merge_distinct_subject_cohorts() -> None:
-    epoch_data = _EpochData()
-    config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-        cross_validation_cohort_id="subject-1",
-    )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([False, True]),
-        cross_validation_cohort_id="subject-2",
-    )
-    plans = [
-        _Plan(
-            [_Run(np.array([0]), np.array([[0.8, 0.2]]), dataset=first_dataset)],
-            dataset=first_dataset,
-        ),
-        _Plan(
-            [_Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=second_dataset)],
-            dataset=second_dataset,
-        ),
-    ]
-
+    datasets = _disjoint_fold_datasets()
+    for i, dataset in enumerate(datasets, 1):
+        dataset.cross_validation_cohort_id = f"subject-{i}"
+    plans = _round_plans(datasets)
     assert build_evaluation_cross_fold_choices(plans) == ()
 
 
 def test_cross_fold_publication_requires_the_split_in_every_finished_run() -> None:
-    epoch_data = _EpochData()
-    config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-    )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([False, True]),
-    )
-    first = _Run(np.array([0]), np.array([[0.8, 0.2]]), dataset=first_dataset)
-    second = _Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=second_dataset)
+    plans = _round_plans(_disjoint_fold_datasets())
+    second = plans[1].get_plans()[0]
     second.evaluation_records = {}
     second.eval_record = None
-    plans = [
-        _Plan([first], dataset=first_dataset),
-        _Plan([second], dataset=second_dataset),
-    ]
     publisher = _publisher(_Runtime(plans))
     identity = EvaluationCrossFoldIdentity(
         members=(
@@ -933,42 +791,72 @@ def test_cross_fold_publication_requires_the_split_in_every_finished_run() -> No
 
     assert build_evaluation_cross_fold_choices(plans) == ()
     with pytest.raises(PreconditionError, match="no longer available"):
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=identity,
-            )
-        )
+        publisher.publish(_request(identity))
 
 
-def test_cross_fold_choices_reject_overlapping_test_masks() -> None:
+def _single_sample_folds(held_out):
     epoch_data = _EpochData()
     config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-    )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-    )
-    plans = [
-        _Plan(
-            [_Run(np.array([0]), np.array([[0.8, 0.2]]), dataset=first_dataset)],
-            dataset=first_dataset,
-        ),
-        _Plan(
-            [_Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=second_dataset)],
-            dataset=second_dataset,
-        ),
-    ]
+    plans = []
+    for index in held_out:
+        dataset = _Dataset(
+            epoch_data=epoch_data,
+            config=config,
+            test_mask=np.arange(len(held_out)) == index,
+        )
+        run = _Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=dataset)
+        plans.append(_Plan([run], dataset=dataset))
 
+    return plans
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["reused_record", "repeat", "both_repeats", "labels", "mask_length"]
+)
+def test_cross_fold_rejects_predictions_from_another_source(mismatch):
+    plans = _single_sample_folds((0, 1))
+    first, second = (plan.get_plans()[0] for plan in plans)
+    epoch = plans[0].dataset.epoch_data
+    epoch.get_label_list = lambda: np.array([1, 1])
+    identity = build_evaluation_cross_fold_choices(plans)[0].identity
+    if mismatch == "reused_record":
+        second.eval_record = first.eval_record
+        second.evaluation_records = first.evaluation_records
+    elif mismatch == "repeat":
+        second.repeat = 99
+    elif mismatch == "both_repeats":
+        first.repeat = second.repeat = 99
+    elif mismatch == "labels":
+        epoch.get_label_list = lambda: np.array([0, 0])
+    else:
+        epoch.get_label_list = lambda: np.array([1, 1, 1])
+
+    with pytest.raises(PreconditionError, match="no longer available"):
+        _publisher(_Runtime(plans)).publish(_request(identity))
     assert build_evaluation_cross_fold_choices(plans) == ()
+
+
+def test_cross_fold_render_cannot_pool_a_replacement_outside_the_test_mask(monkeypatch):
+    plans = _single_sample_folds((0, 1))
+    identity = build_evaluation_cross_fold_choices(plans)[0].identity
+    run = plans[0].get_plans()[0]
+    replacement = _EvalRecord(np.array([0, 0]), np.array([[1.0, 0.0]] * 2))
+    # A replacement between mask admission and pooling must not bypass admission.
+    records = cycle((run.eval_record, replacement))
+    monkeypatch.setattr(
+        run, "get_evaluation_record_for_split", lambda split: next(records)
+    )
+    with pytest.raises(PreconditionError):
+        _publisher(_Runtime(plans)).publish(_request(identity))
+
+
+@pytest.mark.parametrize("held_out", [(0, 0), (0, 1, 0), (0, 1, 1)])
+def test_cross_fold_choices_reject_overlapping_test_masks(held_out) -> None:
+    plans = _single_sample_folds(held_out)
+    masks_before = [plan.dataset.test_mask.copy() for plan in plans]
+    assert build_evaluation_cross_fold_choices(plans) == ()
+    for plan, original in zip(plans, masks_before, strict=True):
+        np.testing.assert_array_equal(plan.dataset.test_mask, original)
 
 
 def test_cross_fold_identity_requires_one_run_across_distinct_ordered_folds() -> None:
@@ -1006,21 +894,9 @@ def test_run_publication_selects_the_requested_saved_split() -> None:
         evaluation_split="training",
     )
     publisher = _publisher(_Runtime([_Plan([run])]))
-    identity = EvaluationRunIdentity(
-        plan=EvaluationPlanIdentity(plan_index=0),
-        run_index=0,
-    )
+    identity = _FIRST_RUN
 
-    publication = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=identity,
-            split="training",
-        )
-    )
+    publication = publisher.publish(_request(identity, split="training"))
 
     assert publication.data.evaluation_split == "training"
     assert publication.data.labels.tolist() == [1, 1]
@@ -1039,14 +915,7 @@ def test_plan_publication_never_mixes_splits_when_aggregating() -> None:
 
     with pytest.raises(PreconditionError) as raised:
         publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=EvaluationPlanIdentity(plan_index=0),
-                split="validation",
-            )
+            _request(EvaluationPlanIdentity(plan_index=0), split="validation")
         )
 
     assert raised.value.diagnostics["evaluation_split_unavailable"] is True
@@ -1062,18 +931,7 @@ def test_render_rejects_metrics_without_held_out_provenance(
     publisher = _publisher(_Runtime([_Plan([run])]))
 
     with pytest.raises(PreconditionError) as raised:
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(plan_index=0),
-                    run_index=0,
-                ),
-            )
-        )
+        publisher.publish(_request(_FIRST_RUN))
 
     assert raised.value.diagnostics == {
         "evaluation_split_unavailable": True,
@@ -1084,37 +942,18 @@ def test_render_rejects_metrics_without_held_out_provenance(
 @pytest.mark.parametrize(
     "render_request",
     [
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=EvaluationPlanIdentity(plan_index=4),
-        ),
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=EvaluationRunIdentity(
-                plan=EvaluationPlanIdentity(plan_index=0),
-                run_index=9,
-            ),
+        _request(EvaluationPlanIdentity(plan_index=4)),
+        _request(
+            EvaluationRunIdentity(
+                plan=EvaluationPlanIdentity(plan_index=0), run_index=9
+            )
         ),
     ],
 )
 def test_invalid_render_identity_fails_closed(
     render_request: EvaluationRenderRequest,
 ) -> None:
-    publisher = _publisher(
-        _Runtime(
-            [
-                _Plan(
-                    [_Run(np.array([0]), np.array([[1.0, 0.0]]))],
-                )
-            ]
-        )
-    )
+    publisher = _publisher(_completed_runtime())
 
     with pytest.raises(PreconditionError) as exc_info:
         publisher.publish(render_request)
@@ -1123,45 +962,21 @@ def test_invalid_render_identity_fails_closed(
     assert exc_info.value.diagnostics["retryable"] is True
 
 
-def test_global_publication_generation_change_does_not_stale_selected_result() -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
-    publisher = _publisher(runtime, publication_generation=4)
-
-    result = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=EvaluationPlanIdentity(plan_index=0),
-        )
-    )
-
-    assert result.data.labels.tolist() == [0]
-
-
-def test_global_training_token_change_does_not_stale_selected_result() -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
-    publisher = _publisher(
-        runtime,
-        boundaries=[_boundary(), _boundary(generation=8)],
-    )
-
-    result = publisher.publish(
-        EvaluationRenderRequest(
-            publication_generation=3,
-            trainer_identity="trainer-evaluation",
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=11,
-            selection=EvaluationPlanIdentity(plan_index=0),
-        )
-    )
-
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"publication_generation": 4},
+        {"boundaries": [_boundary(), _boundary(generation=8)]},
+    ],
+)
+def test_unrelated_generation_change_preserves_selected_result(changes):
+    publisher = _publisher(_completed_runtime(), **changes)
+    result = publisher.publish(_request(EvaluationPlanIdentity(plan_index=0)))
     assert result.data.labels.tolist() == [0]
 
 
 def test_render_fails_closed_without_backend_split_provenance() -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
+    runtime = _completed_runtime()
     publisher = _publisher(
         runtime,
         split_specification_fingerprint=None,
@@ -1169,15 +984,7 @@ def test_render_fails_closed_without_backend_split_provenance() -> None:
     )
 
     with pytest.raises(PreconditionError, match="split provenance") as exc_info:
-        publisher.publish(
-            EvaluationRenderRequest(
-                publication_generation=3,
-                trainer_identity="trainer-evaluation",
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-                selection=EvaluationPlanIdentity(plan_index=0),
-            )
-        )
+        publisher.publish(_request(EvaluationPlanIdentity(plan_index=0)))
 
     assert exc_info.value.diagnostics["evaluation_render_stale"] is True
 
@@ -1234,14 +1041,15 @@ def test_model_summary_maps_selected_fold_and_run_to_its_trained_model() -> None
     ]
     plan_identity = EvaluationPlanIdentity(plan_index=1)
 
-    summary = build_evaluation_model_summary_result(
-        _Runtime(plans),
+    preparation = prepare_evaluation_model_summary(
+        plans,
         EvaluationSummaryIdentity(
             plan=plan_identity,
             run=EvaluationRunIdentity(plan=plan_identity, run_index=1),
         ),
     )
 
+    summary = build_prepared_evaluation_model_summary(preparation)
     assert "=== Run: Repeat-1 ===" in summary.text
     assert "EEGNet" in summary.text
     assert "Total params" in summary.text
@@ -1251,7 +1059,7 @@ def test_model_summary_preparation_defers_model_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     constructed_with: list[dict[str, int]] = []
-    model = SimpleNamespace(parameters=list)
+    model = torch.nn.Identity()
     plan = SimpleNamespace(
         dataset=_Dataset(),
         model_holder=SimpleNamespace(
@@ -1281,10 +1089,13 @@ def test_model_summary_is_unavailable_when_selected_run_model_is_missing() -> No
     plan = _Plan([run])
     plan_identity = EvaluationPlanIdentity(plan_index=0)
 
-    assert build_evaluation_model_summary_result(
-        _Runtime([plan]),
+    preparation = prepare_evaluation_model_summary(
+        [plan],
         EvaluationSummaryIdentity(
             plan=plan_identity,
             run=EvaluationRunIdentity(plan=plan_identity, run_index=0),
         ),
+    )
+    assert build_prepared_evaluation_model_summary(
+        preparation
     ) == EvaluationModelSummary(status="unavailable")

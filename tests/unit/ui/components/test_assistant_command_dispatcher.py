@@ -7,10 +7,13 @@ from typing import Any
 import pytest
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
+from tests.assistant_runtime import local_launch_spec
+from tests.unit.ui.components.assistant_resolutions import (
+    cancelled_confirmation,
+    cancelled_handoff,
+)
 from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationRequest,
     AgentConfirmationResolution,
-    AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
@@ -24,16 +27,11 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
-    WorkflowUiHandoffResolutionStatus,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_command_dispatcher import (
     AssistantCommandDispatcher,
@@ -44,38 +42,7 @@ from XBrainLab.ui.components.assistant_command_dispatcher import (
 def _launch_spec() -> AssistantRuntimeLaunchSpec:
     model_id = LLMConfig.default_local_model_id()
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Exact local runtime selected.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
-
-
-def _confirmation() -> AgentConfirmationResolution:
-    request = AgentConfirmationRequest.for_action(
-        command_name="reset_preprocess",
-        params={},
-        action_label="Clear dataset",
-        description="Clear the current dataset.",
-        destructive=True,
-        publication_generation=1,
-    )
-    return AgentConfirmationResolution.for_request(
-        request,
-        status=AgentConfirmationResolutionStatus.CANCELLED,
-    )
-
-
-def _handoff() -> WorkflowUiHandoffResolution:
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    return WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.CANCELLED,
-    )
+    return local_launch_spec(config, "Exact local runtime selected.")
 
 
 def _debug_request() -> AssistantDebugToolRequest:
@@ -235,8 +202,8 @@ def _dispatch_all(dispatcher: AssistantCommandDispatcher) -> dict[str, bool]:
         "stop": dispatcher.stop(),
         "set_model": dispatcher.set_model(launch_spec),
         "reset": dispatcher.reset(),
-        "confirm": dispatcher.confirm(_confirmation()),
-        "resolve_ui_handoff": dispatcher.resolve_ui_handoff(_handoff()),
+        "confirm": dispatcher.confirm(cancelled_confirmation()),
+        "resolve_ui_handoff": dispatcher.resolve_ui_handoff(cancelled_handoff()),
         "resolve_panel_navigation": dispatcher.resolve_panel_navigation(
             AssistantPanelNavigationRequest(AssistantPanelTarget.DATASET),
             success=True,
@@ -253,17 +220,26 @@ def _finish_queued_close(qtbot: Any, dispatcher: AssistantCommandDispatcher) -> 
     )
 
 
-def test_queued_dispatch_delivers_every_supported_command(qtbot: Any) -> None:
+@pytest.fixture
+def bound_dispatcher(qtbot):
     controller = _QueuedController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
     try:
-        deliveries = _dispatch_all(dispatcher)
-        assert all(deliveries.values())
-        qtbot.waitUntil(lambda: len(controller.calls) == len(deliveries))
-        assert controller.calls == list(deliveries)
+        yield controller, dispatcher
     finally:
         _finish_queued_close(qtbot, dispatcher)
+
+
+def test_queued_dispatch_delivers_every_supported_command(
+    qtbot, bound_dispatcher: Any
+) -> None:
+    controller, dispatcher = bound_dispatcher
+
+    deliveries = _dispatch_all(dispatcher)
+    assert all(deliveries.values())
+    qtbot.waitUntil(lambda: len(controller.calls) == len(deliveries))
+    assert controller.calls == list(deliveries)
 
 
 def test_dispatch_operations_reject_missing_controller() -> None:
@@ -288,52 +264,34 @@ def test_dispatch_operations_reject_after_closing_starts(qtbot: Any) -> None:
         _finish_queued_close(qtbot, dispatcher)
 
 
-def test_queued_dispatch_rejects_a_missing_signal_receiver(qtbot: Any) -> None:
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-    dispatcher.stop_requested.disconnect(controller.stop_generation)
-
-    try:
-        assert dispatcher.stop() is False
+@pytest.mark.parametrize("connected", [False, True])
+def test_stop_requires_a_live_signal_receiver(qtbot, bound_dispatcher, connected):
+    controller, dispatcher = bound_dispatcher
+    if not connected:
+        dispatcher.stop_requested.disconnect(controller.stop_generation)
+    assert dispatcher.stop() is connected
+    if connected:
+        qtbot.waitUntil(lambda: controller.calls == ["stop"], timeout=2000)
+    else:
         qtbot.wait(20)
         assert controller.calls == []
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
-
-
-def test_queued_dispatch_reports_delivery_to_a_live_receiver(qtbot: Any) -> None:
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-
-    try:
-        assert dispatcher.stop() is True
-        qtbot.waitUntil(lambda: controller.calls == ["stop"], timeout=2_000)
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
 
 
 @pytest.mark.parametrize("success", [True, False])
 def test_navigation_resolution_preserves_outcome_on_owned_command_thread(
-    qtbot, success
+    qtbot, bound_dispatcher, success
 ):
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    controller, dispatcher = bound_dispatcher
     request = AssistantPanelNavigationRequest(
         AssistantPanelTarget.EVALUATION,
         correlation=AssistantTurnCorrelation(generation=1, turn_id=2),
     )
-    try:
-        assert dispatcher.resolve_panel_navigation(request, success=success)
-        qtbot.waitUntil(lambda: bool(controller.navigation_resolutions), timeout=2_000)
-        assert controller.navigation_resolutions == [
-            (request, success, dispatcher.command_thread)
-        ]
-        assert controller.navigation_resolutions[0][2] is not dispatcher.thread()
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
+    assert dispatcher.resolve_panel_navigation(request, success=success)
+    qtbot.waitUntil(lambda: bool(controller.navigation_resolutions), timeout=2_000)
+    assert controller.navigation_resolutions == [
+        (request, success, dispatcher.command_thread)
+    ]
+    assert controller.navigation_resolutions[0][2] is not dispatcher.thread()
 
 
 def test_queued_dispatch_waits_for_async_controller_shutdown(qtbot: Any) -> None:
@@ -496,18 +454,16 @@ def test_bind_rejects_missing_ui_handoff_handler() -> None:
         dispatcher.bind(controller)
 
 
-def test_qobject_without_generation_worker_uses_owned_command_thread(qtbot) -> None:
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-    try:
-        assert not hasattr(controller, "worker_thread")
-        assert dispatcher.initialize(_launch_spec())
-        qtbot.waitUntil(lambda: controller.initialization_thread is not None)
-        assert controller.initialization_thread is dispatcher.command_thread
-        assert controller.initialization_thread is not QThread.currentThread()
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
+def test_qobject_without_generation_worker_uses_owned_command_thread(
+    qtbot, bound_dispatcher
+) -> None:
+    controller, dispatcher = bound_dispatcher
+
+    assert not hasattr(controller, "worker_thread")
+    assert dispatcher.initialize(_launch_spec())
+    qtbot.waitUntil(lambda: controller.initialization_thread is not None)
+    assert controller.initialization_thread is dispatcher.command_thread
+    assert controller.initialization_thread is not QThread.currentThread()
 
 
 def test_bind_rejects_non_qt_transport_without_taking_ownership() -> None:

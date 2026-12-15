@@ -9,7 +9,7 @@ from enum import Enum
 from threading import Condition, Lock, Thread, current_thread
 from time import monotonic
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
 )
@@ -113,7 +113,6 @@ class TrainingPublicationLifecycleCoordinator:
         ] = {}
         self._training_delivered: set[_TrainingTerminalKey] = set()
         self._training_draining = False
-        self._training_drain_owner: Thread | None = None
         self._training_retry_owner: Thread | None = None
         self._training_retry_count = 0
         self._training_autonomous_retry_rounds = 0
@@ -130,13 +129,6 @@ class TrainingPublicationLifecycleCoordinator:
         self._saliency_boundary = PostCommandSaliencyNotificationBoundary(
             self.deliver_saliency_terminal
         )
-
-    @property
-    def saliency_notification_boundary(
-        self,
-    ) -> PostCommandSaliencyNotificationBoundary:
-        """Expose queue state for shutdown coordination and focused diagnostics."""
-        return self._saliency_boundary
 
     def publish_training_terminal(
         self,
@@ -190,7 +182,6 @@ class TrainingPublicationLifecycleCoordinator:
             if self._closed or self._training_draining:
                 return False
             self._training_draining = True
-            self._training_drain_owner = current_thread()
             self._training_condition.notify_all()
 
         attempts = 0
@@ -228,7 +219,6 @@ class TrainingPublicationLifecycleCoordinator:
         finally:
             with self._training_condition:
                 self._training_draining = False
-                self._training_drain_owner = None
                 self._ensure_training_retry_owner_locked()
                 self._training_condition.notify_all()
 

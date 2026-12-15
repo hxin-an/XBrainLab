@@ -14,14 +14,25 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.dev.pytest_completion_attestation import (
+    OUTCOME_NAMES,
     REQUIRED_PYTEST_RUNNER_ID,
     build_attestation,
     write_attestation,
 )
+from scripts.dev.test_runtime_paths import windows_shard_basetemp
 
 OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER = "optional_public_fixture"
 _CONFIGURABLE_SKIP_MARKERS = (OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER,)
 _ALWAYS_ALLOWED_SKIP_MARKERS = frozenset({"platform_contract"})
+
+_PRIORITY = {
+    "passed": 1,
+    "skipped": 2,
+    "xfailed": 3,
+    "xpassed": 4,
+    "failed": 5,
+    "errors": 6,
+}
 
 
 class RequiredPytestGate:
@@ -36,19 +47,17 @@ class RequiredPytestGate:
                 + ", ".join(sorted(unsupported_markers))
             )
         self.allowed_skip_markers = _ALWAYS_ALLOWED_SKIP_MARKERS | configured_markers
-        self.skipped: list[str] = []
-        self.allowed_skipped: list[str] = []
-        self.xfailed: list[str] = []
-        self.xpassed: list[str] = []
-        self.deselected: list[str] = []
+        # Retain every violation in reporting order even when a later report
+        # supersedes its terminal status.
+        self._blocked: dict[str, dict[str, None]] = {
+            label: {} for label in ("skipped", "xfailed", "xpassed", "deselected")
+        }
         self.selected_count = 0
         self._outcomes: dict[str, str] = {}
 
     @property
     def clean(self) -> bool:
-        return self.complete and not any(
-            (self.skipped, self.xfailed, self.xpassed, self.deselected)
-        )
+        return self.complete and not any(self._blocked.values())
 
     @property
     def complete(self) -> bool:
@@ -67,20 +76,14 @@ class RequiredPytestGate:
             outcome = "failed" if when == "call" else "errors"
         if bool(getattr(report, "skipped", False)):
             keywords = getattr(report, "keywords", {}) or {}
-            target = (
-                self.xfailed
-                if was_xfail
-                else self.allowed_skipped
-                if any(marker in keywords for marker in self.allowed_skip_markers)
-                else self.skipped
-            )
-            if nodeid not in target:
-                target.append(nodeid)
             outcome = "xfailed" if was_xfail else "skipped"
+            if was_xfail or not any(
+                marker in keywords for marker in self.allowed_skip_markers
+            ):
+                self._blocked[outcome][nodeid] = None
         elif bool(getattr(report, "passed", False)) and was_xfail:
-            if nodeid not in self.xpassed:
-                self.xpassed.append(nodeid)
             outcome = "xpassed"
+            self._blocked[outcome][nodeid] = None
         elif bool(getattr(report, "passed", False)) and when == "call":
             outcome = "passed"
         if outcome is not None:
@@ -90,38 +93,25 @@ class RequiredPytestGate:
         """Record collected mandatory cases excluded by selection rules."""
         for item in items:
             nodeid = str(getattr(item, "nodeid", "") or "<unknown test>")
-            if nodeid not in self.deselected:
-                self.deselected.append(nodeid)
+            self._blocked["deselected"][nodeid] = None
 
     def pytest_collection_finish(self, session: object) -> None:
         """Capture the number of selected tests after deselection."""
         self.selected_count = len(getattr(session, "items", ()))
 
     def _record_outcome(self, nodeid: str, outcome: str) -> None:
-        priority = {
-            "passed": 1,
-            "skipped": 2,
-            "xfailed": 3,
-            "xpassed": 4,
-            "failed": 5,
-            "errors": 6,
-        }
         previous = self._outcomes.get(nodeid)
-        if previous is None or priority[outcome] >= priority[previous]:
+        if previous is None or _PRIORITY[outcome] >= _PRIORITY[previous]:
             self._outcomes[nodeid] = outcome
 
     def counts(self) -> dict[str, int]:
         """Return mutually exclusive terminal outcomes for attestation."""
-        counts = {
-            "collected": self.selected_count + len(self.deselected),
+        deselected = len(self._blocked["deselected"])
+        counts: dict[str, int] = {
+            "collected": self.selected_count + deselected,
             "executed": len(self._outcomes),
-            "passed": 0,
-            "failed": 0,
-            "errors": 0,
-            "skipped": 0,
-            "xfailed": 0,
-            "xpassed": 0,
-            "deselected": len(self.deselected),
+            **dict.fromkeys(OUTCOME_NAMES, 0),
+            "deselected": deselected,
         }
         for outcome in self._outcomes.values():
             counts[outcome] += 1
@@ -130,21 +120,15 @@ class RequiredPytestGate:
     def outcomes(self) -> dict[str, str]:
         """Return exact node terminal outcomes for downstream subset evidence."""
         outcomes = dict(self._outcomes)
-        outcomes.update(dict.fromkeys(self.deselected, "deselected"))
+        outcomes.update(dict.fromkeys(self._blocked["deselected"], "deselected"))
         return dict(sorted(outcomes.items()))
 
     def failure_summary(self) -> str:
-        groups = (
-            ("skipped", self.skipped),
-            ("xfailed", self.xfailed),
-            ("xpassed", self.xpassed),
-            ("deselected", self.deselected),
-        )
         lines = ["Mandatory pytest gate did not execute every required case:"]
         missing_outcomes = max(self.selected_count - len(self._outcomes), 0)
         if missing_outcomes:
             lines.append(f"- missing terminal outcomes: {missing_outcomes}")
-        for label, nodeids in groups:
+        for label, nodeids in self._blocked.items():
             if not nodeids:
                 continue
             lines.append(f"- {label}: {len(nodeids)}")
@@ -198,6 +182,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     logical_args = tuple(args)
     pytest_args = list(logical_args)
+    if basetemp := windows_shard_basetemp(args):
+        pytest_args.insert(0, f"--basetemp={basetemp}")
     if faulthandler_timeout is not None:
         pytest_args[:0] = ("-o", f"faulthandler_timeout={faulthandler_timeout}")
     result_path.unlink(missing_ok=True)

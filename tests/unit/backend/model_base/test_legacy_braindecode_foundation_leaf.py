@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-import importlib
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
+
+from .model_parity import (
+    assert_finite_backward,
+    assert_offline,
+    assert_parity,
+    inputs_for,
+)
 
 _FOUNDATION_LEAF_MODELS = (
     ("cbramod", "CBraMod"),
@@ -16,7 +20,6 @@ _FOUNDATION_LEAF_MODELS = (
 
 
 def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
-    generator = torch.Generator().manual_seed(311)
     if class_name == "CBraMod":
         return (
             {
@@ -30,7 +33,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "emb_dim": 32,
                 "drop_prob": 0.0,
             },
-            torch.randn(2, 4, 200, generator=generator),
+            inputs_for(311, 2, 4, 200),
         )
     if class_name == "CodeBrain":
         return (
@@ -58,7 +61,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "codebook_size_t": 16,
                 "codebook_size_f": 16,
             },
-            torch.randn(2, 4, 128, generator=generator),
+            inputs_for(311, 2, 4, 128),
         )
     if class_name == "DGCNN":
         chs_info = [
@@ -82,7 +85,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "mlp_dims": (16,),
                 "drop_prob": 0.0,
             },
-            torch.randn(2, 4, 16, generator=generator),
+            inputs_for(311, 2, 4, 16),
         )
     if class_name == "EEGDINO":
         return (
@@ -99,7 +102,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "global_token_layer": 1,
                 "drop_prob": 0.0,
             },
-            torch.randn(2, 4, 128, generator=generator),
+            inputs_for(311, 2, 4, 128),
         )
     raise AssertionError(f"Unknown model case: {class_name}")
 
@@ -109,36 +112,7 @@ def test_local_foundation_leaf_strictly_loads_upstream_state_and_matches_output(
     module_name: str,
     class_name: str,
 ) -> None:
-    upstream_class = getattr(
-        importlib.import_module(f"braindecode.models.{module_name}"), class_name
-    )
-    legacy_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
-    kwargs, inputs = _model_case(class_name)
-
-    torch.manual_seed(307)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
-
-    with torch.inference_mode():
-        expected = upstream(inputs)
-        actual = legacy(inputs)
-
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+    assert_parity(module_name, class_name, *_model_case(class_name), seed=307)
 
 
 @pytest.mark.parametrize(("module_name", "class_name"), _FOUNDATION_LEAF_MODELS)
@@ -146,39 +120,9 @@ def test_local_foundation_leaf_supports_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    kwargs, inputs = _model_case(class_name)
-    model = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )(**kwargs).train()
-
-    loss = model(inputs).square().mean()
-    loss.backward()
-
-    gradients = [
-        parameter.grad for parameter in model.parameters() if parameter.requires_grad
-    ]
-    finite_gradients = [gradient for gradient in gradients if gradient is not None]
-    assert finite_gradients
-    assert all(torch.isfinite(gradient).all() for gradient in finite_gradients)
+    assert_finite_backward(module_name, class_name, *_model_case(class_name))
 
 
 def test_local_foundation_leaf_has_no_remote_loader_surface() -> None:
-    for module_name, _ in _FOUNDATION_LEAF_MODELS:
-        source = Path(
-            importlib.import_module(
-                f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-            ).__file__
-        ).read_text(encoding="utf-8")
-        for forbidden_surface in (
-            "Hugging Face Hub",
-            "HuggingFace",
-            "_hub_mixin_config",
-            "from_pretrained",
-            "hf_hub_download",
-            "huggingface_hub",
-            "requests.get",
-        ):
-            assert forbidden_surface not in source
+    for name, _ in _FOUNDATION_LEAF_MODELS:
+        assert_offline(name)

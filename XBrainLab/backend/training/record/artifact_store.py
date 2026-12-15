@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import shutil
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from inspect import signature
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, Protocol, cast
 
 import numpy as np
 import torch
@@ -49,11 +51,8 @@ class UnsupportedArtifactError(ArtifactStoreError):
 
 
 def _sha256(path: Path, identity: StableDirectoryIdentity) -> str:
-    digest = hashlib.sha256()
     with identity.open_existing_binary(path) as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _temporary_path(target: Path) -> Path:
@@ -200,13 +199,26 @@ def _numeric_array(value: object, *, name: str) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+class _LegacyNpzWriter(Protocol):
+    """NumPy 2.0 and 2.1 treat every keyword as a named array."""
+
+    def __call__(self, file: BinaryIO, /, **arrays: np.ndarray) -> None: ...
+
+
+def _write_numeric_archive(stream: BinaryIO, arrays: dict[str, np.ndarray]) -> None:
+    save = np.savez_compressed
+    if "allow_pickle" in signature(save).parameters:
+        save(stream, allow_pickle=False, **arrays)
+    else:
+        cast(_LegacyNpzWriter, save)(stream, **arrays)
+
+
 def write_json_npz_artifact(
     manifest_path: str | Path,
     *,
     artifact_type: str,
     payload: Mapping[str, object],
     arrays: Mapping[str, object],
-    arrays_filename: str | None = None,
     directory_identity: StableDirectoryIdentity | None = None,
 ) -> None:
     """Publish a JSON/NPZ pair, restoring the old payload on manifest IO failure.
@@ -216,9 +228,7 @@ def write_json_npz_artifact(
     artifact format remain unchanged.
     """
     target = Path(manifest_path)
-    array_name = arrays_filename or f"{target.name}.npz"
-    if Path(array_name).name != array_name:
-        raise ArtifactStoreError("Artifact array filename must be a basename.")
+    array_name = f"{target.name}.npz"
     arrays_path = target.with_name(array_name)
     normalized_arrays: dict[str, np.ndarray] = {}
     for name, value in arrays.items():
@@ -227,7 +237,7 @@ def write_json_npz_artifact(
             or not name
             or "/" in name
             or "\\" in name
-            or name == "allow_pickle"
+            or name in {"allow_pickle", "file"}
         ):
             raise ArtifactStoreError(f"Invalid artifact array name: {name!r}.")
         normalized_arrays[name] = _numeric_array(value, name=name)
@@ -246,7 +256,7 @@ def write_json_npz_artifact(
         try:
             identity.assert_matches(target.parent)
             with identity.create_exclusive_binary(arrays_temp) as stream:
-                np.savez_compressed(stream, **normalized_arrays)  # pyright: ignore[reportArgumentType]
+                _write_numeric_archive(stream, normalized_arrays)
             manifest = {
                 "artifact_store_schema_version": ARTIFACT_STORE_SCHEMA_VERSION,
                 "artifact_type": artifact_type,
@@ -278,8 +288,7 @@ def write_json_npz_artifact(
                 with previous_payload:
                     backup_temp = _temporary_path(arrays_path)
                     with identity.create_exclusive_binary(backup_temp) as backup:
-                        while chunk := previous_payload.read(1024 * 1024):
-                            backup.write(chunk)
+                        shutil.copyfileobj(previous_payload, backup, length=1024 * 1024)
 
             identity.replace_entry(arrays_temp, arrays_path)
             try:
@@ -348,6 +357,58 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Non-standard JSON constant {value!r} is not allowed.")
 
 
+def _read_manifest(
+    path: Path, identity: StableDirectoryIdentity, expected_artifact_type: str
+) -> tuple[object, str, str, list[str]]:
+    """Validate the store schema and array descriptor before opening the NPZ."""
+    try:
+        with identity.open_existing_binary(path) as stream:
+            raw = json.loads(
+                stream.read().decode("utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise UnsupportedArtifactError(
+            _legacy_message(path, expected_artifact_type)
+        ) from exc
+    if type(raw) is not dict:
+        raise ArtifactIntegrityError("Artifact manifest root must be an object.")
+    if set(raw) != _BASE_MANIFEST_KEYS:
+        raise ArtifactIntegrityError(
+            "Artifact manifest fields are incomplete or unrecognized."
+        )
+    version = raw.get("artifact_store_schema_version")
+    if type(version) is not int or version != ARTIFACT_STORE_SCHEMA_VERSION:
+        raise UnsupportedArtifactError(
+            f"Unsupported artifact store schema version {version!r} at {path}. "
+            "Upgrade XBrainLab or create a new artifact; unsafe migration is "
+            "not supported."
+        )
+    if raw.get("artifact_type") != expected_artifact_type:
+        raise ArtifactIntegrityError(
+            f"Artifact type must be {expected_artifact_type!r}."
+        )
+    arrays_descriptor = raw.get("arrays")
+    if type(arrays_descriptor) is not dict:
+        raise ArtifactIntegrityError("Artifact array descriptor is malformed.")
+    if set(arrays_descriptor) != {"file", "sha256", "keys"}:
+        raise ArtifactIntegrityError("Artifact array descriptor fields are invalid.")
+    arrays_filename = arrays_descriptor.get("file")
+    expected_hash = arrays_descriptor.get("sha256")
+    expected_keys = arrays_descriptor.get("keys")
+    if (
+        not isinstance(arrays_filename, str)
+        or Path(arrays_filename).name != arrays_filename
+        or not isinstance(expected_hash, str)
+        or len(expected_hash) != 64
+        or not isinstance(expected_keys, list)
+        or any(not isinstance(key, str) for key in expected_keys)
+        or expected_keys != sorted(set(expected_keys))
+    ):
+        raise ArtifactIntegrityError("Artifact array descriptor values are invalid.")
+    return raw.get("payload"), arrays_filename, expected_hash, expected_keys
+
+
 def read_json_npz_artifact(
     manifest_path: str | Path,
     *,
@@ -361,55 +422,9 @@ def read_json_npz_artifact(
         directory_identity,
         create=False,
     ) as identity:
-        try:
-            with identity.open_existing_binary(path) as stream:
-                raw = json.loads(
-                    stream.read().decode("utf-8"),
-                    parse_constant=_reject_json_constant,
-                )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            raise UnsupportedArtifactError(
-                _legacy_message(path, expected_artifact_type)
-            ) from exc
-        if type(raw) is not dict:
-            raise ArtifactIntegrityError("Artifact manifest root must be an object.")
-        if set(raw) != _BASE_MANIFEST_KEYS:
-            raise ArtifactIntegrityError(
-                "Artifact manifest fields are incomplete or unrecognized."
-            )
-        version = raw.get("artifact_store_schema_version")
-        if type(version) is not int or version != ARTIFACT_STORE_SCHEMA_VERSION:
-            raise UnsupportedArtifactError(
-                f"Unsupported artifact store schema version {version!r} at {path}. "
-                "Upgrade XBrainLab or create a new artifact; unsafe migration is "
-                "not supported."
-            )
-        if raw.get("artifact_type") != expected_artifact_type:
-            raise ArtifactIntegrityError(
-                f"Artifact type must be {expected_artifact_type!r}."
-            )
-        arrays_descriptor = raw.get("arrays")
-        if type(arrays_descriptor) is not dict:
-            raise ArtifactIntegrityError("Artifact array descriptor is malformed.")
-        if set(arrays_descriptor) != {"file", "sha256", "keys"}:
-            raise ArtifactIntegrityError(
-                "Artifact array descriptor fields are invalid."
-            )
-        arrays_filename = arrays_descriptor.get("file")
-        expected_hash = arrays_descriptor.get("sha256")
-        expected_keys = arrays_descriptor.get("keys")
-        if (
-            not isinstance(arrays_filename, str)
-            or Path(arrays_filename).name != arrays_filename
-            or not isinstance(expected_hash, str)
-            or len(expected_hash) != 64
-            or not isinstance(expected_keys, list)
-            or any(not isinstance(key, str) for key in expected_keys)
-            or expected_keys != sorted(set(expected_keys))
-        ):
-            raise ArtifactIntegrityError(
-                "Artifact array descriptor values are invalid."
-            )
+        payload, arrays_filename, expected_hash, expected_keys = _read_manifest(
+            path, identity, expected_artifact_type
+        )
         arrays_path = path.with_name(arrays_filename)
         if not identity.regular_file_exists(arrays_path):
             raise ArtifactIntegrityError(
@@ -438,7 +453,6 @@ def read_json_npz_artifact(
             raise ArtifactIntegrityError(
                 f"Artifact numeric payload is invalid: {arrays_path}."
             ) from exc
-        payload = raw.get("payload")
         if type(payload) is not dict:
             raise ArtifactIntegrityError("Artifact JSON payload must be an object.")
         decoded_payload = _decode_json_value(payload, location="payload")
@@ -462,16 +476,10 @@ def _validated_state_dict(state: object) -> dict[str, torch.Tensor]:
 
 def load_model_state_dict(
     path: str | Path,
-    *,
-    directory_identity: StableDirectoryIdentity | None = None,
 ) -> dict[str, torch.Tensor]:
     """Load a tensor-only model state dict with PyTorch safe mode enabled."""
     target = Path(path)
-    with _verified_parent_access(
-        target,
-        directory_identity,
-        create=False,
-    ) as identity:
+    with _verified_parent_access(target, None, create=False) as identity:
         try:
             with identity.open_existing_binary(target) as stream:
                 state = torch.load(stream, map_location="cpu", weights_only=True)

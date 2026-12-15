@@ -27,27 +27,46 @@ def _current_thread() -> QThread:
     return thread
 
 
-@pytest.fixture
-def lazy_window(qtbot) -> MainWindow:
-    controllers = SimpleNamespace(
-        dataset=object(),
-        preprocess=object(),
-        training=object(),
-        evaluation=object(),
-        visualization=object(),
-    )
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=controllers,
-        ),
-    ):
-        window = MainWindow(MagicMock())
-    qtbot.addWidget(window)
-    return window
+@pytest.mark.parametrize("index", [1, 2], ids=["background", "gui"])
+def test_panel_failure_callback_can_retry_immediately(lazy_window, qtbot, index):
+    ready = []
+
+    def retry(_failure):
+        lazy_window.switch_page(index, on_ready=ready.append)
+
+    with patch(
+        "XBrainLab.ui.main_window._load_panel_class",
+        side_effect=[ImportError("first"), lambda **_: QWidget()],
+    ) as load:
+        lazy_window.switch_page(index, on_failed=retry)
+        qtbot.waitUntil(lambda: len(ready) == 1, timeout=1500)
+    assert load.call_count == 2
+    assert ready == [lazy_window.stack.currentWidget()]
+
+
+def test_construction_failure_cannot_lose_retry_before_worker_finishes(
+    lazy_window, qtbot
+):
+    ready = []
+
+    def fail(**_):
+        raise ValueError("bad panel")
+
+    with patch("XBrainLab.ui.main_window._require_global_thread_pool") as pool:
+        start = pool.return_value.start
+        lazy_window.switch_page(
+            1, on_failed=lambda _: lazy_window.switch_page(1, on_ready=ready.append)
+        )
+        signals = start.call_args.args[0].signals
+        signals.result.emit(fail)
+        QCoreApplication.processEvents()
+        signals.finished.emit()
+        qtbot.waitUntil(lambda: start.call_count == 2, timeout=1000)
+        retry = start.call_args.args[0].signals
+        retry.result.emit(lambda **_: QWidget())
+        retry.finished.emit()
+        qtbot.waitUntil(lambda: bool(ready), timeout=1000)
+    assert ready == [lazy_window.stack.currentWidget()]
 
 
 def test_prepare_failure_settles_callbacks_before_manual_retry(
@@ -202,16 +221,24 @@ def test_rapid_first_open_serializes_panel_prepare_workers(
         assert lazy_window.switch_page(0) is False
 
         assert len(pool.workers) == 1
-        assert lazy_window._panel_prepare_active_index == 1
+        assert lazy_window.background_work_snapshot()["remaining_workers"] == 1
+        first_delivery = lazy_window._panel_preparation
+        assert first_delivery is not None and first_delivery.index == 1
+        assert first_delivery.worker is pool.workers[0]
         assert lazy_window._panel_prepare_queue == [0]
 
-        first_delivery = lazy_window._panel_prepare_workers[1][1]
         first_delivery.handle_finished()
         qtbot.waitUntil(lambda: len(pool.workers) == 2, timeout=1_000)
 
-    assert lazy_window._panel_prepare_active_index == 0
+    current = lazy_window._panel_preparation
+    assert current is not None and current.index == 0
+    assert current.worker is pool.workers[1]
     assert lazy_window._panel_prepare_queue == []
-    assert list(lazy_window._panel_prepare_workers) == [0]
+    first_delivery.handle_result(object())
+    first_delivery.handle_finished()
+    assert 1 not in lazy_window._prepared_panel_classes
+    assert lazy_window._panel_preparation is current
+    current.handle_finished()
 
 
 @pytest.mark.parametrize(

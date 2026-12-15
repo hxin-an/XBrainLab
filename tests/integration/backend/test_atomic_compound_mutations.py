@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from unittest.mock import patch
 
 import mne
@@ -14,7 +15,7 @@ from XBrainLab.backend.application.commands import (
     PreprocessOperation,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.base import PreprocessBase
 from XBrainLab.backend.study import Study
 
@@ -27,12 +28,12 @@ class _RecordingProcessor(PreprocessBase):
         preprocessed_data.get_mne().apply_function(lambda samples: samples + 1)
 
 
-class _FailingProcessor(PreprocessBase):
+class _FailingProcessor(_RecordingProcessor):
     def get_preprocess_desc(self, *_args, **_kwargs) -> str:
         return "resample"
 
     def _data_preprocess(self, preprocessed_data: Raw, *_args, **_kwargs) -> None:
-        preprocessed_data.get_mne().apply_function(lambda samples: samples + 1)
+        super()._data_preprocess(preprocessed_data)
         raise RuntimeError("resample failed")
 
 
@@ -59,7 +60,9 @@ def test_standard_pipeline_failure_is_atomic_through_application_service() -> No
     raw = _raw("/data/sub-01_raw.fif")
     study.set_loaded_data_list([raw], force_update=True)
     original_preprocessed = study.preprocessed_data_list
-    original_samples = raw.get_mne().get_data().copy()
+    samples = raw.get_mne().get_data()
+    assert isinstance(samples, np.ndarray)
+    original_samples = samples.copy()
     notifications: list[str] = []
     preprocess = study.preprocess_state_service
     preprocess.subscribe(
@@ -68,6 +71,7 @@ def test_standard_pipeline_failure_is_atomic_through_application_service() -> No
     )
 
     with (
+        closing(ApplicationService(study)) as service,
         patch(
             "XBrainLab.backend.preprocessor.Filtering",
             _RecordingProcessor,
@@ -77,7 +81,7 @@ def test_standard_pipeline_failure_is_atomic_through_application_service() -> No
             _FailingProcessor,
         ),
     ):
-        result = ApplicationService(study).execute(
+        result = service.execute(
             PreprocessCommand(
                 operation=PreprocessOperation.STANDARD,
                 low_freq=4,
@@ -104,14 +108,15 @@ def test_metadata_batch_failure_is_atomic_through_application_service() -> None:
     original_loaded = study.loaded_data_list
     original_preprocessed = study.preprocessed_data_list
 
-    result = ApplicationService(study).execute(
-        UpdateMetadataCommand(
-            updates=[
-                MetadataUpdate(index=0, subject="new-1"),
-                MetadataUpdate(index=1, subject="new-2", session="bad-run"),
-            ]
+    with closing(ApplicationService(study)) as service:
+        result = service.execute(
+            UpdateMetadataCommand(
+                updates=[
+                    MetadataUpdate(index=0, subject="new-1"),
+                    MetadataUpdate(index=1, subject="new-2", session="bad-run"),
+                ]
+            )
         )
-    )
 
     assert result.failed is True
     assert study.loaded_data_list is original_loaded

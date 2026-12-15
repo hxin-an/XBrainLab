@@ -3,80 +3,122 @@
 from __future__ import annotations
 
 from itertools import combinations
-from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtWidgets import QLabel, QMainWindow
+from PyQt6.QtWidgets import QDockWidget, QLabel, QMainWindow, QPushButton
 
-from XBrainLab.ui.chat.assistant_dock import AssistantDockView
+from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingReadBoundary,
+    TrainingRunIdentity,
+    TrainingStateToken,
+    TrainingTerminalOutcome,
+)
+from XBrainLab.ui.chat.assistant_dock import AssistantDockTitleBar, AssistantDockView
 from XBrainLab.ui.components.agent_manager import AgentManager
 
-ASSISTANT_DOCK_SOURCE = (
-    Path(__file__).resolve().parents[4]
-    / "XBrainLab"
-    / "ui"
-    / "chat"
-    / "assistant_dock.py"
-)
-FORBIDDEN_TOOLBAR_GLYPHS = (
-    "\N{VERTICAL ELLIPSIS}",
-    "\N{UP ARROWHEAD}",
-    "^",
-    "\N{MULTIPLICATION SIGN}",
-    "\N{LEFTWARDS ARROW}",
-    "\N{RIGHTWARDS ARROW}",
-)
+
+@pytest.fixture
+def study(request, monkeypatch):
+    study = Study()
+    if getattr(request, "param", "available") == "stale":
+        # A previous trainer reported completion after the active trainer changed.
+        manager = study.training_manager
+        boundary = TrainingReadBoundary(
+            "current", TrainingStateToken(generation=2, stable=True)
+        )
+        terminal = TrainingTerminalOutcome(
+            state=TrainingOutcomeState.COMPLETED,
+            run=TrainingRunIdentity(trainer_id="previous", run_id=1),
+        )
+        monkeypatch.setattr(manager, "capture_training_read_boundary", lambda: boundary)
+        monkeypatch.setattr(manager, "get_training_terminal_outcome", lambda: terminal)
+        monkeypatch.setattr(manager, "get_post_training_saliency_status", lambda: None)
+    return study
 
 
-def _assistant_dock(manager: AgentManager) -> AssistantDockView:
-    dock = manager.chat_dock
+@pytest.fixture
+def assistant_manager(qtbot, monkeypatch, study):
+    main_window = cast(Any, QMainWindow())
+    main_window.ai_btn = QPushButton(main_window)
+    qtbot.addWidget(main_window)
+    manager = AgentManager(main_window, study)
+    monkeypatch.setattr(manager, "retry_local_assistant", Mock())
+    manager.init_ui()
+    try:
+        yield manager
+    finally:
+        manager.close()
+        manager.application_service.close()
+
+
+@pytest.fixture
+def dock(assistant_manager):
+    dock = assistant_manager.chat_dock
     assert isinstance(dock, AssistantDockView)
     return dock
 
 
-@pytest.fixture
-def assistant_manager(qtbot) -> Any:
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
-    study = MagicMock()
-    study.get_controller.return_value = MagicMock()
-    manager = cast(Any, AgentManager(main_window, study))
-    manager.init_ui()
-    yield manager
-    manager.close()
+def test_assistant_dock_title_and_status(assistant_manager, dock):
+    assert assistant_manager.chat_panel is dock.chat_panel
+    features = dock.features()
+    assert features & QDockWidget.DockWidgetFeature.DockWidgetClosable
+    assert not features & QDockWidget.DockWidgetFeature.DockWidgetMovable
+    assert not features & QDockWidget.DockWidgetFeature.DockWidgetFloatable
+    assert dock.allowedAreas() == Qt.DockWidgetArea.RightDockWidgetArea
+    assert dock.chat_panel.minimumWidth() >= 320
+    title = dock.findChild(QLabel, "AssistantDockTitle")
+    assert title is not None
+    assert title.minimumWidth() >= title.fontMetrics().horizontalAdvance(
+        "XBrainLab Assistant"
+    )
+    assert title.text() == "XBrainLab Assistant"
+    title_bar = dock.titleBarWidget()
+    assert isinstance(title_bar, AssistantDockTitleBar)
+    # The title is the only text widget; status stays on its tooltip/property.
+    assert title_bar.findChildren(QLabel) == [title]
+    title_bar.set_assistant_status("Local · Ready")
+    assert title.toolTip() == "Local · Ready"
+    assert title.accessibleDescription() == "Assistant status: Local · Ready"
+    assert title_bar.property("assistantState") == "ready"
+    dock.chat_panel.retry_local_assistant_requested.emit()
+    assistant_manager.retry_local_assistant.assert_called_once_with()
+    for obsolete in ("retry_title_btn", "settings_menu", "float_btn"):
+        assert not hasattr(assistant_manager, obsolete)
 
 
-def test_assistant_toolbar_source_has_no_options_menu_or_painted_icons() -> None:
-    source = ASSISTANT_DOCK_SOURCE.read_text(encoding="utf-8")
-
-    for glyph in FORBIDDEN_TOOLBAR_GLYPHS:
-        assert f'QPushButton("{glyph}")' not in source
-    assert "QMenu" not in source
-    assert "QAction" not in source
-    assert "def _assistant_title_icon(" not in source
-    assert "QPainter" not in source
+def test_fixed_right_dock_ignores_titlebar_double_click_and_reopens(dock, qtbot):
+    dock.window().show()
+    dock.show()
+    qtbot.mouseDClick(dock.titleBarWidget(), Qt.MouseButton.LeftButton)
+    qtbot.wait(10)
+    assert not dock.isFloating()
+    dock.hide()
+    dock.show()
+    assert not dock.isFloating()
+    assert dock.allowedAreas() == Qt.DockWidgetArea.RightDockWidgetArea
 
 
 def test_assistant_toolbar_direct_buttons_have_one_accessible_contract(
-    assistant_manager,
+    dock,
 ) -> None:
     expected = (
         (
-            _assistant_dock(assistant_manager).new_conversation_button,
+            dock.new_conversation_button,
             "New chat",
             "Clear the assistant conversation without changing the EEG workflow.",
         ),
         (
-            _assistant_dock(assistant_manager).settings_button,
+            dock.settings_button,
             "Assistant settings",
             "Open Assistant settings.",
         ),
         (
-            _assistant_dock(assistant_manager).close_button,
+            dock.close_button,
             "Hide assistant",
             "Hide the Assistant panel without ending the conversation.",
         ),
@@ -90,28 +132,26 @@ def test_assistant_toolbar_direct_buttons_have_one_accessible_contract(
         else:
             assert button.text() == ""
             assert not button.icon().isNull()
+        assert button.menu() is None
         assert button.size() == QSize(30, 30)
         assert button.iconSize() == QSize(16, 16)
-        assert button.toolTip()
+        assert button.toolTip() == accessible_name
         assert button.accessibleName() == accessible_name
         assert button.accessibleDescription() == accessible_description
         assert button.focusPolicy() == Qt.FocusPolicy.StrongFocus
 
-    settings_button = _assistant_dock(assistant_manager).settings_button
+    settings_button = dock.settings_button
     assert settings_button is not None
     assert settings_button.isCheckable() is False
     assert settings_button.isChecked() is False
     assert settings_button.isDown() is False
-    assert "QPushButton:checked" not in settings_button.styleSheet()
-    assert not hasattr(assistant_manager, "settings_menu")
-    assert not hasattr(assistant_manager, "retry_title_btn")
 
 
 def test_assistant_toolbar_narrow_layout_keeps_essential_actions_reachable(
-    assistant_manager,
+    dock,
     qtbot,
 ) -> None:
-    title_bar = _assistant_dock(assistant_manager).title_bar
+    title_bar = dock.title_bar
     assert title_bar is not None
     title_bar.resize(320, 36)
     title_bar.show()
@@ -122,9 +162,9 @@ def test_assistant_toolbar_narrow_layout_keeps_essential_actions_reachable(
     assert title_bar.findChildren(QLabel) == [title_bar.title_label]
 
     essential = (
-        _assistant_dock(assistant_manager).new_conversation_button,
-        _assistant_dock(assistant_manager).settings_button,
-        _assistant_dock(assistant_manager).close_button,
+        dock.new_conversation_button,
+        dock.settings_button,
+        dock.close_button,
     )
     assert all(button is not None for button in essential)
     assert all(not button.isHidden() for button in essential)
@@ -135,31 +175,42 @@ def test_assistant_toolbar_narrow_layout_keeps_essential_actions_reachable(
     )
 
 
+@pytest.mark.parametrize(
+    ("study", "usable"), [("available", True), ("stale", False)], indirect=["study"]
+)
 def test_assistant_toolbar_buttons_trigger_their_own_actions(
-    assistant_manager,
-    qtbot,
-) -> None:
-    dock = assistant_manager.chat_dock
-    assert dock is not None
+    assistant_manager, dock, qtbot, usable
+):
+    service = assistant_manager.application_service
+    before = service.get_view_publication()
+    assert before.usable is usable
+    assert before.state.state_reliable is usable
+    assert before.state.training_liveness_reliable is usable
+    if not usable:
+        assert before.state.pipeline_stage == "unavailable"
+        assert (
+            before.state.training.terminal_outcome.state is TrainingOutcomeState.UNKNOWN
+        )
+        assert not before.training_history
+        assert "training terminal outcome identity" in before.refresh_error
+        assert "invalid status contract" in before.refresh_error
     dock.show()
     qtbot.wait(10)
 
     assistant_manager.chat_controller.add_user_message("hello")
-    new_conversation_button = _assistant_dock(assistant_manager).new_conversation_button
-    assert new_conversation_button is not None
-    new_conversation_button.click()
+    dock.new_conversation_button.click()
     assert assistant_manager.chat_controller.messages == []
 
     with patch.object(assistant_manager, "open_settings_dialog") as open_settings:
-        settings_button = _assistant_dock(assistant_manager).settings_button
-        assert settings_button is not None
-        settings_button.click()
+        dock.settings_button.click()
     open_settings.assert_called_once_with()
 
     assert dock.isFloating() is False
-    assert not hasattr(assistant_manager, "float_btn")
 
-    close_button = _assistant_dock(assistant_manager).close_button
-    assert close_button is not None
-    close_button.click()
+    dock.close_button.click()
     assert dock.isHidden()
+    after = service.get_view_publication()
+    assert after.usable is usable
+    assert after.refresh_error == before.refresh_error
+    assert after.state == before.state
+    assert after.training_history == before.training_history

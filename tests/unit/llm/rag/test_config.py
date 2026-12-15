@@ -3,7 +3,16 @@
 import hashlib
 import os
 
+import pytest
+
 from XBrainLab.llm.rag.config import RAGConfig
+
+
+@pytest.fixture(autouse=True)
+def isolated_rag_cache(tmp_path, monkeypatch):
+    root = tmp_path / "rag"
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(root))
+    assert RAGConfig.get_cache_root() == root.resolve()
 
 
 class TestRAGConfig:

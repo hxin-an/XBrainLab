@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtWidgets import (
     QApplication,
     QBoxLayout,
+    QComboBox,
     QFrame,
     QLabel,
     QTreeWidgetItem,
@@ -19,18 +21,61 @@ from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
     split_context,
 )
-from XBrainLab.backend.dataset import DataSplitter
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
+    SplitByType,
+    TrainingType,
+    ValSplitByType,
+)
+from XBrainLab.backend.splitting.specification import (
+    DatasetSplitRule,
+    DatasetSplitSpecification,
+)
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
+    DataSplittingDialog,
+    DrawColor,
+    PreviewCanvas,
+    _Region,
+)
+from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
+    DataSplittingPreviewDialog,
+)
+
+
+@pytest.fixture
+def dialog(qtbot) -> DataSplittingDialog:
+    step_one = DataSplittingDialog(None, **dialog_context_kwargs())
+    qtbot.addWidget(step_one)
+    return step_one
+
+
+def _choices(dialog: DataSplittingDialog) -> tuple[QComboBox, QComboBox, QComboBox]:
+    assert dialog.train_type_combo is not None
+    assert dialog.test_combo is not None
+    assert dialog.val_combo is not None
+    return dialog.train_type_combo, dialog.test_combo, dialog.val_combo
+
+
+def _items(combo: QComboBox) -> list[str]:
+    return [combo.itemText(index) for index in range(combo.count())]
+
+
+def _open_preview(qtbot, dialog: DataSplittingDialog) -> DataSplittingPreviewDialog:
+    """Exercise the real Step 2 handoff without entering a modal event loop."""
+    with patch.object(DataSplittingPreviewDialog, "exec", return_value=False):
+        dialog.confirm()
+    preview = dialog.step2_window
+    assert preview is not None
+    qtbot.addWidget(preview)
+    assert preview.preview_worker is not None
+    preview.preview_worker.join(timeout=1)
+    assert not preview.preview_worker.is_alive()
+    return preview
 
 
 class TestPreviewCanvas:
     def test_adjacent_color_blocks_do_not_leave_background_gaps(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DrawColor,
-            DrawRegion,
-            PreviewCanvas,
-        )
-
         canvas = PreviewCanvas(None)
         qtbot.addWidget(canvas)
         canvas.subject_num = 1
@@ -43,9 +88,7 @@ class TestPreviewCanvas:
             (0.333, 0.667, DrawColor.VAL),
             (0.667, 1.0, DrawColor.TEST),
         ):
-            region = DrawRegion(1, 1)
-            region.set_from(0, 0)
-            region.set_to(1, 1, start, end)
+            region = _Region(1, 1, start=start, end=end)
             regions.append((region, color))
 
         canvas.set_regions(regions)
@@ -61,8 +104,6 @@ class TestPreviewCanvas:
         assert row_colors <= expected_colors
 
     def test_large_grid_thins_lines_without_changing_exact_dimensions(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import PreviewCanvas
-
         canvas = PreviewCanvas(None)
         qtbot.addWidget(canvas)
         canvas.subject_num = 40
@@ -79,14 +120,8 @@ class TestPreviewCanvas:
 
 class TestDataSplittingDialog:
     def test_settings_hierarchy_fits_default_dialog_without_horizontal_clipping(
-        self, qtbot, monkeypatch
+        self, qtbot, dialog: DataSplittingDialog, monkeypatch
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
         # Offscreen has a 800 px screen; exercise the normal desktop layout here.
         # Separate narrow-viewport tests retain BaseDialog's screen clamp.
         monkeypatch.setattr(dialog, "_fit_to_available_screen", lambda: None)
@@ -95,74 +130,59 @@ class TestDataSplittingDialog:
         qtbot.wait(20)
         titles = dialog.findChildren(QLabel, "DataSplitSectionTitle")
         assert len(titles) == 2
-        assert (
-            abs(
-                titles[0].mapTo(dialog, QPoint()).y()
-                - titles[1].mapTo(dialog, QPoint()).y()
-            )
-            <= 2
-        )
-        labels = [
-            next(
-                label for label in dialog.findChildren(QLabel) if label.buddy() is combo
-            )
-            for combo in (dialog.train_type_combo, dialog.test_combo, dialog.val_combo)
-        ]
-        assert (
-            labels[0].mapTo(dialog, QPoint()).x()
-            >= titles[1].mapTo(dialog, QPoint()).x() + 12
-        )
-        assert len({label.mapTo(dialog, QPoint()).x() for label in labels}) == 1
-        assert (
-            dialog.cv_check.mapTo(dialog, QPoint()).x()
-            == labels[0].mapTo(dialog, QPoint()).x()
-        )
-        training_to_testing_gap = (
-            dialog.test_combo.y() - dialog.train_type_combo.geometry().bottom() - 1
-        )
-        testing_to_validation_gap = (
-            dialog.val_combo.y() - dialog.test_combo.geometry().bottom() - 1
-        )
+        left, right = (title.mapTo(dialog, QPoint()) for title in titles)
+        assert abs(left.y() - right.y()) <= 2
+        training, testing, validation = _choices(dialog)
+        labels = dialog.findChildren(QLabel)
+        assert dialog.cv_check is not None
+        column = dialog.cv_check.mapTo(dialog, QPoint()).x()
+        assert column >= right.x() + 12
+        for combo in (training, testing, validation):
+            label = next(label for label in labels if label.buddy() is combo)
+            assert label.mapTo(dialog, QPoint()).x() == column
+        training_to_testing_gap = testing.y() - training.geometry().bottom() - 1
+        testing_to_validation_gap = validation.y() - testing.geometry().bottom() - 1
         assert training_to_testing_gap == testing_to_validation_gap == 10
         assert 800 <= dialog.width() <= 900
         assert dialog.height() <= 500
         for widget in (
             dialog.canvas,
-            dialog.train_type_combo,
-            dialog.test_combo,
-            dialog.val_combo,
+            training,
+            testing,
+            validation,
             dialog.cv_check,
             dialog.btn_confirm,
         ):
+            assert widget is not None
             assert widget.visibleRegion().contains(widget.rect())
 
     @pytest.mark.parametrize("name", ["train_type_combo", "test_combo", "val_combo"])
     def test_split_popup_has_no_white_bands_and_keeps_keyboard_selection(
-        self, qtbot, name
+        self, qtbot, dialog: DataSplittingDialog, name
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
         dialog.show()
         combo = getattr(dialog, name)
+        assert isinstance(combo, QComboBox)
+        assert dialog.content_scroll is not None
         dialog.content_scroll.ensureWidgetVisible(combo)
         combo.showPopup()
         QApplication.processEvents()
-        image = combo.view().window().grab().toImage()
+        view = combo.view()
+        assert view is not None
+        popup = view.window()
+        assert popup is not None
+        image = popup.grab().toImage()
         for y in (2, image.height() - 3):
+            pixels = (image.pixelColor(x, y) for x in range(3, image.width() - 3))
             near_white = sum(
-                min(image.pixelColor(x, y).getRgb()[:3]) >= 220
-                for x in range(3, image.width() - 3)
+                min(pixel.red(), pixel.green(), pixel.blue()) >= 220 for pixel in pixels
             )
             assert near_white / (image.width() - 6) < 0.1
         last = combo.count() - 1
-        qtbot.keyClick(combo.view(), Qt.Key.Key_End)
-        qtbot.keyClick(combo.view(), Qt.Key.Key_Return)
+        qtbot.keyClick(view, Qt.Key.Key_End)
+        qtbot.keyClick(view, Qt.Key.Key_Return)
         assert combo.currentIndex() == last
-        assert not combo.view().window().isVisible()
+        assert not popup.isVisible()
 
     @pytest.mark.parametrize(
         ("subject_count", "session_count"),
@@ -175,9 +195,6 @@ class TestDataSplittingDialog:
         session_count,
     ):
         """The illustration must not invent a fixed five-by-five cohort."""
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
         dialog = DataSplittingDialog(
             None,
@@ -192,7 +209,6 @@ class TestDataSplittingDialog:
 
         assert dialog.subject_num == subject_count
         assert dialog.session_num == session_count
-        assert dialog.train_region.from_canvas.shape == (session_count, subject_count)
         assert dialog.canvas is not None
         assert dialog.canvas.subject_num == subject_count
         assert dialog.canvas.session_num == session_count
@@ -205,201 +221,142 @@ class TestDataSplittingDialog:
 
     def test_step_one_projects_only_supported_strategies_for_individual_training(
         self,
-        qtbot,
+        dialog: DataSplittingDialog,
     ):
         """A user cannot select retired Independent/Subject test modes."""
-        from XBrainLab.backend.dataset import TrainingType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
-        dialog.train_type_combo.setCurrentText(TrainingType.IND.value)
+        training, testing, validation = _choices(dialog)
+        training.setCurrentText(TrainingType.IND.value)
 
-        assert {
-            dialog.test_combo.itemText(index)
-            for index in range(dialog.test_combo.count())
-        } == {"By Trial", "By Session"}
-        assert {
-            dialog.val_combo.itemText(index)
-            for index in range(dialog.val_combo.count())
-        } == {"Disable", "By Trial"}
+        assert set(_items(testing)) == {"By Trial", "By Session"}
+        assert set(_items(validation)) == {"Disable", "By Trial"}
 
     @pytest.mark.parametrize("training_mode", ["Full Data", "Individual"])
     def test_validation_options_follow_test_coarseness_and_preserve_valid_selection(
-        self, qtbot, training_mode
+        self, dialog: DataSplittingDialog, training_mode
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
+        training, testing, validation = _choices(dialog)
+        training.setCurrentText(training_mode)
+        testing.setCurrentText("By Session")
+        validation.setCurrentText("By Session")
+        assert set(_items(validation)) == {"Disable", "By Trial", "By Session"}
 
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
-        dialog.train_type_combo.setCurrentText(training_mode)
-        dialog.test_combo.setCurrentText("By Session")
-        dialog.val_combo.setCurrentText("By Session")
-        assert {
-            dialog.val_combo.itemText(index)
-            for index in range(dialog.val_combo.count())
-        } == {"Disable", "By Trial", "By Session"}
+        testing.setCurrentText("By Trial")
+        assert set(_items(validation)) == {"Disable", "By Trial"}
+        assert validation.currentText() == "Disable"
 
-        dialog.test_combo.setCurrentText("By Trial")
-        assert {
-            dialog.val_combo.itemText(index)
-            for index in range(dialog.val_combo.count())
-        } == {"Disable", "By Trial"}
-        assert dialog.val_combo.currentText() == "Disable"
-
-        dialog.val_combo.setCurrentText("By Trial")
-        dialog.test_combo.setCurrentText("By Session")
-        assert dialog.val_combo.currentText() == "By Trial"
+        validation.setCurrentText("By Trial")
+        testing.setCurrentText("By Session")
+        assert validation.currentText() == "By Trial"
         if training_mode == "Full Data":
-            dialog.test_combo.setCurrentText("By Subject")
-            assert {
-                dialog.val_combo.itemText(index)
-                for index in range(dialog.val_combo.count())
-            } == {"Disable", "By Trial", "By Session", "By Subject"}
-            assert dialog.val_combo.currentText() == "By Trial"
-            dialog.val_combo.setCurrentText("By Subject")
-            dialog.train_type_combo.setCurrentText("Individual")
-            assert dialog.test_combo.currentText() == "By Trial"
-            assert dialog.val_combo.currentText() == "Disable"
+            testing.setCurrentText("By Subject")
+            assert set(_items(validation)) == {
+                "Disable",
+                "By Trial",
+                "By Session",
+                "By Subject",
+            }
+            assert validation.currentText() == "By Trial"
+            validation.setCurrentText("By Subject")
+            training.setCurrentText("Individual")
+            assert testing.currentText() == "By Trial"
+            assert validation.currentText() == "Disable"
 
     def test_step_one_projects_backend_strategies_after_training_mode_toggle(
         self,
         qtbot,
     ):
-        from XBrainLab.backend.dataset import TrainingType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         context = split_context()
-        dialog = DataSplittingDialog(
-            None,
-            **dialog_context_kwargs(context=context),
-        )
+        dialog = DataSplittingDialog(None, **dialog_context_kwargs(context=context))
         qtbot.addWidget(dialog)
 
-        assert [
-            dialog.test_combo.itemText(index)
-            for index in range(dialog.test_combo.count())
-        ] == list(context.full_test_strategies)
-        assert [
-            dialog.val_combo.itemText(index)
-            for index in range(dialog.val_combo.count())
-        ] == list(
+        training, testing, validation = _choices(dialog)
+        assert _items(testing) == list(context.full_test_strategies)
+        assert _items(validation) == list(
             context.validation_strategies_for("Full Data", test_strategy="By Trial")
         )
 
-        dialog.train_type_combo.setCurrentText(TrainingType.IND.value)
+        training.setCurrentText(TrainingType.IND.value)
 
-        assert [
-            dialog.test_combo.itemText(index)
-            for index in range(dialog.test_combo.count())
-        ] == list(context.individual_test_strategies)
-        assert [
-            dialog.val_combo.itemText(index)
-            for index in range(dialog.val_combo.count())
-        ] == list(
+        assert _items(testing) == list(context.individual_test_strategies)
+        assert _items(validation) == list(
             context.validation_strategies_for("Individual", test_strategy="By Trial")
         )
-        assert dialog.test_combo.currentText() in context.individual_test_strategies
-        assert (
-            dialog.val_combo.currentText() in context.individual_validation_strategies
-        )
+        assert testing.currentText() in context.individual_test_strategies
+        assert validation.currentText() in context.individual_validation_strategies
 
-    def test_reopen_restores_saved_step_one_strategies_into_step_two_payload(
-        self,
-        qtbot,
+    @pytest.mark.parametrize(
+        ("mode", "strategy", "expected_mode", "expected_strategy"),
+        [
+            ("IND", "SESSION", "Individual", "By Session"),
+            ("FULL", "SUBJECT", "Full Data", "By Subject"),
+            ("TrainingType.FULL", "SplitByType.SUBJECT", "Full Data", "By Subject"),
+            ("Full Data", "By Subject", "Full Data", "By Subject"),
+        ],
+    )
+    def test_reopen_saved_split_keeps_strategy_and_preview_fingerprint(
+        self, qtbot, mode, strategy, expected_mode, expected_strategy
     ):
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitSpecification,
-        )
-        from XBrainLab.backend.dataset import SplitByType, ValSplitByType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        specification = DatasetSplitSpecification.from_payload(
+        saved = DatasetSplitSpecification.from_payload(
             {
-                "train_type": "Full Data",
+                "train_type": mode,
                 "is_cross_validation": False,
                 "seed": 91,
-                "val_splitters": [
-                    {
-                        "split_type": "By Session",
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                        "is_option": True,
-                    }
-                ],
                 "test_splitters": [
+                    {"split_type": strategy, "split_unit": "NUMBER", "value": "2"}
+                ],
+                "val_splitters": []
+                if mode == "IND"
+                else [
                     {
-                        "split_type": "By Subject",
-                        "split_unit": "Ratio",
+                        "split_type": "ValSplitByType.SESSION",
+                        "split_unit": "SplitUnit.RATIO",
                         "value": "0.3",
-                        "is_option": True,
                     }
                 ],
             }
         )
+        fingerprint = saved.fingerprint
         dialog = DataSplittingDialog(
-            None,
-            initial_specification=specification,
-            **dialog_context_kwargs(),
+            None, initial_specification=saved, **dialog_context_kwargs()
         )
         qtbot.addWidget(dialog)
-
-        assert dialog.test_combo.currentText() == "By Subject"
-        assert dialog.val_combo.currentText() == "By Session"
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_dialog."
-            "DataSplittingPreviewDialog"
-        ) as preview_dialog:
-            preview_dialog.return_value.exec.return_value = False
-            dialog.confirm()
-
-        config = preview_dialog.call_args.kwargs["config"]
-        assert config.seed == 91
-        assert config.test_splitter_list[0].split_type == SplitByType.SUBJECT
-        assert config.val_splitter_list[0].split_type == ValSplitByType.SESSION
+        training, testing, validation = _choices(dialog)
+        assert training.currentText() == expected_mode
+        assert testing.currentText() == expected_strategy
+        assert validation.currentText() == (
+            "Disable" if mode == "IND" else "By Session"
+        )
+        preview = _open_preview(qtbot, dialog)
+        unit, amount = preview.test_widgets[0]
+        assert (unit.currentText(), amount.text()) == ("Number", "2")
+        if mode != "IND":
+            val_unit, val_amount = preview.val_widgets[0]
+            assert (val_unit.currentText(), val_amount.text()) == ("Ratio", "0.3")
+        receipt = preview.get_preview_receipt()
+        assert receipt is not None
+        assert receipt.specification_fingerprint == fingerprint
+        assert preview.get_result() == saved.to_payload()
+        assert dialog.initial_specification == saved
+        amount.clear()
+        assert preview.get_preview_receipt() is None
+        draft = preview.get_current_specification()
+        assert draft is not None
+        assert draft.test_splitters[0].value == ""
+        assert saved.fingerprint == fingerprint
 
     def test_reopen_keeps_saved_split_over_conflicting_assistant_hints(
         self,
         qtbot,
     ):
         """Application-owned state wins when a dialog is reopened from a draft."""
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitSpecification,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
-        specification = DatasetSplitSpecification.from_payload(
-            {
-                "train_type": "Full Data",
-                "is_cross_validation": False,
-                "seed": 91,
-                "val_splitters": [
-                    {
-                        "split_type": "By Session",
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                        "is_option": True,
-                    }
-                ],
-                "test_splitters": [
-                    {
-                        "split_type": "By Subject",
-                        "split_unit": "Ratio",
-                        "value": "0.3",
-                        "is_option": True,
-                    }
-                ],
-            }
+        specification = DatasetSplitSpecification(
+            train_type="Full Data",
+            is_cross_validation=False,
+            seed=91,
+            val_splitters=(DatasetSplitRule("By Session", "Ratio", "0.2"),),
+            test_splitters=(DatasetSplitRule("By Subject", "Ratio", "0.3"),),
         )
         dialog = DataSplittingDialog(
             None,
@@ -413,49 +370,25 @@ class TestDataSplittingDialog:
         )
         qtbot.addWidget(dialog)
 
-        assert dialog.train_type_combo.currentText() == "Full Data"
-        assert dialog.test_combo.currentText() == "By Subject"
-        assert dialog.val_combo.currentText() == "By Session"
+        training, testing, validation = _choices(dialog)
+        assert training.currentText() == "Full Data"
+        assert testing.currentText() == "By Subject"
+        assert validation.currentText() == "By Session"
 
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_dialog."
-            "DataSplittingPreviewDialog"
-        ) as preview_dialog:
-            preview_dialog.return_value.exec.return_value = False
-            dialog.confirm()
-
-        step_two = preview_dialog.call_args.kwargs["initial_specification"]
-        assert step_two is specification
+        step_two = _open_preview(qtbot, dialog).initial_specification
+        assert step_two is not None and step_two is specification
         assert step_two.test_splitters[0].value == "0.3"
         assert step_two.val_splitters[0].value == "0.2"
 
     def test_back_preserves_the_unconfirmed_step_two_draft(self, qtbot):
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitSpecification,
+        original = DatasetSplitSpecification(
+            train_type="Full Data",
+            is_cross_validation=False,
+            val_splitters=(DatasetSplitRule("By Trial", "Ratio", "0.2"),),
+            test_splitters=(DatasetSplitRule("By Trial", "Ratio", "0.2"),),
         )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        original = DatasetSplitSpecification.from_payload(
-            {
-                "train_type": "Full Data",
-                "is_cross_validation": False,
-                "val_splitters": [
-                    {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"}
-                ],
-                "test_splitters": [
-                    {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"}
-                ],
-            }
-        )
-        revised = DatasetSplitSpecification.from_payload(
-            {
-                **original.to_payload(),
-                "test_splitters": [
-                    {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.3"}
-                ],
-            }
+        revised = replace(
+            original, test_splitters=(DatasetSplitRule("By Trial", "Ratio", "0.3"),)
         )
         dialog = DataSplittingDialog(
             None,
@@ -477,10 +410,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dialog = DataSplittingDialog(
             None,
             **dialog_context_kwargs(),
@@ -492,47 +421,45 @@ class TestDataSplittingDialog:
         )
         qtbot.addWidget(dialog)
 
-        assert dialog.train_type_combo.currentText() == "Individual"
-        assert dialog.test_combo.currentText() == "By Trial"
-        assert dialog.val_combo.currentText() == "Disable"
+        training, testing, validation = _choices(dialog)
+        assert training.currentText() == "Individual"
+        assert testing.currentText() == "By Trial"
+        assert validation.currentText() == "Disable"
         assert dialog.initial_values["test_ratio"] == "0.3"
 
     @pytest.mark.parametrize("available_width", [752, 760])
     def test_narrow_geometry_reflows_and_keeps_confirm_visible(
         self,
         qtbot,
+        dialog: DataSplittingDialog,
         available_width,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        dlg = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dlg)
-        dlg.resize(available_width, 700)
-        dlg.show()
+        dialog.resize(available_width, 700)
+        dialog.show()
         qtbot.wait(10)
 
-        preview = dlg.findChild(QFrame, "DataSplitPreviewGroup")
-        settings = dlg.findChild(QFrame, "DataSplitOptionsGroup")
+        preview = dialog.findChild(QFrame, "DataSplitPreviewGroup")
+        settings = dialog.findChild(QFrame, "DataSplitOptionsGroup")
         assert preview is not None
         assert settings is not None
-        assert dlg.btn_confirm is not None
-        assert dlg.minimumSizeHint().width() <= available_width
+        assert dialog.btn_confirm is not None
+        assert dialog.minimumSizeHint().width() <= available_width
         assert settings.geometry().top() >= preview.geometry().bottom()
         assert abs(settings.geometry().left() - preview.geometry().left()) <= 2
         assert settings.geometry().width() >= preview.geometry().width() - 4
-        assert dlg.btn_confirm.isVisible()
+        assert dialog.btn_confirm.isVisible()
 
-        confirm_bottom_right = dlg.btn_confirm.mapTo(
-            dlg,
-            dlg.btn_confirm.rect().bottomRight(),
+        confirm_bottom_right = dialog.btn_confirm.mapTo(
+            dialog,
+            dialog.btn_confirm.rect().bottomRight(),
         )
-        assert confirm_bottom_right.x() < dlg.width()
-        assert confirm_bottom_right.y() < dlg.height()
+        assert confirm_bottom_right.x() < dialog.width()
+        assert confirm_bottom_right.y() < dialog.height()
 
-        image = dlg.grab().toImage()
-        confirm_center = dlg.btn_confirm.mapTo(dlg, dlg.btn_confirm.rect().center())
+        image = dialog.grab().toImage()
+        confirm_center = dialog.btn_confirm.mapTo(
+            dialog, dialog.btn_confirm.rect().center()
+        )
         assert not image.isNull()
         assert image.pixelColor(confirm_center).name() != "#1b1b1d"
 
@@ -547,18 +474,14 @@ class TestDataSplittingDialog:
     def test_split_setting_inputs_are_reachable_in_the_content_viewport(
         self,
         qtbot,
+        dialog: DataSplittingDialog,
         monkeypatch,
         width,
         height,
         expected_direction,
     ):
         """Every editable Step 1 control is reachable in its real viewport."""
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
         if width >= 920:
             # Offscreen test displays may be narrower than the normal desktop
             # geometry. Isolate that BaseDialog clamp so this remains a real
@@ -574,9 +497,9 @@ class TestDataSplittingDialog:
         assert dialog.content_scroll is not None
         assert dialog.options_group is not None
         if expected_direction == QBoxLayout.Direction.TopToBottom:
-            dialog.content_scroll.verticalScrollBar().setValue(
-                dialog.content_scroll.verticalScrollBar().maximum()
-            )
+            scrollbar = dialog.content_scroll.verticalScrollBar()
+            assert scrollbar is not None
+            scrollbar.setValue(scrollbar.maximum())
         qtbot.wait(10)
         viewport = dialog.content_scroll.viewport()
         assert viewport is not None
@@ -597,10 +520,6 @@ class TestDataSplittingDialog:
         assert dialog.content_layout.direction() == expected_direction
 
     def test_real_study_requires_explicit_service_context(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         class RealStudyParent(QWidget):
             def __init__(self) -> None:
                 super().__init__()
@@ -624,10 +543,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dlg = DataSplittingDialog(
             None,
             **dialog_context_kwargs(context=split_context(epoch_available=False)),
@@ -644,11 +559,6 @@ class TestDataSplittingDialog:
         assert dlg.get_result() is None
 
     def test_preview_dialog_rejects_missing_epoch_data(self, qtbot):
-        from XBrainLab.backend.dataset import DataSplittingConfig, TrainingType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-            DataSplittingPreviewDialog,
-        )
-
         config = DataSplittingConfig(
             train_type=TrainingType.FULL,
             is_cross_validation=False,
@@ -667,44 +577,27 @@ class TestDataSplittingDialog:
                 **kwargs,
             )
 
-    def test_preview_dialog_uses_frameless_summary_cards(self, qtbot):
-        from XBrainLab.backend.dataset import (
-            DataSplittingConfig,
-            SplitByType,
-            TrainingType,
-            ValSplitByType,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-            DataSplittingPreviewDialog,
-        )
-
+    @pytest.fixture
+    def trial_preview(self, qtbot):
         config = DataSplittingConfig(
             train_type=TrainingType.FULL,
             is_cross_validation=True,
             val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
             test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
         )
+        dialog = DataSplittingPreviewDialog(
+            None, "Data Splitting Step 2", config=config, **dialog_context_kwargs()
+        )
+        qtbot.addWidget(dialog)
+        if dialog.timer is not None:
+            dialog.timer.stop()
+        if dialog.preview_debounce_timer is not None:
+            dialog.preview_debounce_timer.stop()
+        return dialog
 
-        with patch("threading.Thread") as mock_thread:
-            mock_thread.return_value.is_alive.return_value = False
-            dlg = DataSplittingPreviewDialog(
-                None,
-                "Data Splitting Step 2",
-                config=config,
-                **dialog_context_kwargs(),
-            )
-
-        qtbot.addWidget(dlg)
-        if dlg.timer is not None:
-            dlg.timer.stop()
-        if dlg.preview_debounce_timer is not None:
-            dlg.preview_debounce_timer.stop()
-
-        summary_panels = [
-            frame
-            for frame in dlg.findChildren(QFrame)
-            if frame.objectName() == "SplitPreviewSummaryPanel"
-        ]
+    def test_preview_dialog_uses_frameless_summary_cards(self, qtbot, trial_preview):
+        dlg = trial_preview
+        summary_panels = dlg.findChildren(QFrame, "SplitPreviewSummaryPanel")
         assert len(summary_panels) == 3
         assert all(
             panel.frameShape() == QFrame.Shape.NoFrame for panel in summary_panels
@@ -714,19 +607,13 @@ class TestDataSplittingDialog:
         results_panel = dlg.findChild(QFrame, "SplitPreviewPanel")
         assert results_panel is not None
         assert results_panel.frameShape() == QFrame.Shape.NoFrame
-        assert "QFrame#SplitPreviewSummaryPanel" in dlg.styleSheet()
-        assert "QFrame#SplitPreviewPanel" in dlg.styleSheet()
-        assert "QFrame#SplitPreviewSummaryPanel QLabel" in dlg.styleSheet()
-        summary_label_style = dlg.styleSheet().split(
-            "QFrame#SplitPreviewSummaryPanel QLabel",
-            1,
-        )[1]
-        summary_label_style = summary_label_style.split("}", 1)[0]
-        assert "background: transparent;" in summary_label_style
-        split_panel_style = dlg.styleSheet().split("QFrame#SplitPreviewPanel", 1)[1]
-        split_panel_style = split_panel_style.split("}", 1)[0]
-        assert "border: none;" in split_panel_style
-        assert "border: none;" in dlg.styleSheet()
+        style = dlg.styleSheet()
+        for selector, declaration in (
+            ("QFrame#SplitPreviewSummaryPanel QLabel", "background: transparent;"),
+            ("QFrame#SplitPreviewPanel", "border: none;"),
+        ):
+            assert selector in style
+            assert declaration in style.split(selector, 1)[1].split("}", 1)[0]
 
         dlg.tree.clear()
         rows = []
@@ -750,66 +637,24 @@ class TestDataSplittingDialog:
 
     def test_data_splitting_cards_do_not_draw_internal_vertical_frame_lines(
         self,
-        qtbot,
+        dialog: DataSplittingDialog,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        dlg = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dlg)
-
         for object_name in ("DataSplitPreviewGroup", "DataSplitOptionsGroup"):
-            frame = dlg.findChild(QFrame, object_name)
+            frame = dialog.findChild(QFrame, object_name)
             assert frame is not None
             assert frame.frameShape() == QFrame.Shape.NoFrame
         assert (
             "QFrame#DataSplitPreviewGroup,\n        QFrame#DataSplitOptionsGroup"
-            in (dlg.styleSheet())
+            in (dialog.styleSheet())
         )
-        assert "border: none;" in dlg.styleSheet()
+        assert "border: none;" in dialog.styleSheet()
 
     def test_data_splitting_buttons_do_not_render_enter_glyphs(
         self,
-        qtbot,
+        dialog: DataSplittingDialog,
+        trial_preview,
     ):
-        from XBrainLab.backend.dataset import (
-            DataSplittingConfig,
-            SplitByType,
-            TrainingType,
-            ValSplitByType,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-            DataSplittingPreviewDialog,
-        )
-
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
-
-        config = DataSplittingConfig(
-            train_type=TrainingType.FULL,
-            is_cross_validation=True,
-            val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-            test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-        )
-        with patch("threading.Thread") as mock_thread:
-            mock_thread.return_value.is_alive.return_value = False
-            preview = DataSplittingPreviewDialog(
-                None,
-                "Data Splitting Step 2",
-                config=config,
-                **dialog_context_kwargs(),
-            )
-        qtbot.addWidget(preview)
-        if preview.timer is not None:
-            preview.timer.stop()
-        if preview.preview_debounce_timer is not None:
-            preview.preview_debounce_timer.stop()
-
-        for button in (dialog.btn_confirm, preview.btn_confirm):
+        for button in (dialog.btn_confirm, trial_preview.btn_confirm):
             assert button is not None
             assert button.text() == "Confirm"
             assert not button.autoDefault()
@@ -819,47 +664,23 @@ class TestDataSplittingDialog:
     def test_default_split_config_uses_trainable_trial_test_and_disabled_validation(
         self,
         qtbot,
+        dialog: DataSplittingDialog,
     ):
-        from XBrainLab.backend.dataset import SplitByType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
-        dlg = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dlg)
-
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_dialog."
-            "DataSplittingPreviewDialog"
-        ) as MockPreview:
-            MockPreview.return_value.exec.return_value = False
-
-            dlg.confirm()
-
-        config = MockPreview.call_args.kwargs["config"]
+        config = _open_preview(qtbot, dialog).config
         assert config.test_splitter_list[0].split_type == SplitByType.TRIAL
         assert config.val_splitter_list == []
 
     def test_validation_disable_passes_an_empty_validation_rule_to_step_two(
         self,
         qtbot,
+        dialog: DataSplittingDialog,
     ):
         """Disable is canonical absence, not a truthy disabled splitter."""
-        from XBrainLab.backend.dataset import ValSplitByType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
-        dialog = DataSplittingDialog(None, **dialog_context_kwargs())
-        qtbot.addWidget(dialog)
+        assert dialog.val_combo is not None
+        dialog.val_combo.setCurrentText(ValSplitByType.TRIAL.value)
+        assert dialog.val_combo.currentText() == ValSplitByType.TRIAL.value
         dialog.val_combo.setCurrentText(ValSplitByType.DISABLE.value)
 
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_dialog."
-            "DataSplittingPreviewDialog"
-        ) as preview_dialog:
-            preview_dialog.return_value.exec.return_value = False
-            dialog.confirm()
-
-        config = preview_dialog.call_args.kwargs["config"]
+        config = _open_preview(qtbot, dialog).config
         assert config.val_splitter_list == []

@@ -9,8 +9,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from langchain_core.embeddings import DeterministicFakeEmbedding
 
-from scripts.dev import verify_rag
+from scripts.validation import verify_rag
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.context_encoding import (
     UntrustedContextItem,
@@ -57,12 +58,10 @@ def test_known_query_oracles_only_reference_approved_target_tools() -> None:
     positives = probes["positive_cases"]
     assert len(positives) == 36
     assert len(probes["boundary_cases"]) == 12
-    assert {case["tool"] for case in positives} == (
-        AGENT_ACTION_CONTRACTS.model_tool_names()
-    )
+    assert {case["tool"] for case in positives} == AGENT_ACTION_CONTRACTS.tool_names()
     assert all(
         sum(case["tool"] == tool for case in positives) == 2
-        for tool in AGENT_ACTION_CONTRACTS.model_tool_names()
+        for tool in AGENT_ACTION_CONTRACTS.tool_names()
     )
 
 
@@ -110,7 +109,7 @@ def test_prior_metadata_is_rejected_not_merged_by_verifier():
 def test_index_count_contains_only_standalone_rows():
     corpus = json.loads(verify_rag.RAGConfig.get_gold_set_path().read_text())
     assert not any("prior_turn" in row for row in corpus)
-    assert verify_rag._count_indexable_examples() == len(corpus) == 161
+    assert len(corpus) == 161
 
 
 def test_response_name_does_not_hide_an_invalid_response_contract() -> None:
@@ -281,7 +280,44 @@ def test_baseline_comparison_rejects_fewer_hits_or_changed_probe_identity() -> N
     assert verify_rag.compare_baseline(report, baseline)["ok"] is False
 
 
-def test_verification_passes_the_entire_production_publication_to_retrieval() -> None:
+@pytest.fixture
+def offline_index(tmp_path, monkeypatch):
+    """Use the real persisted Qdrant index with local deterministic vectors."""
+    config = verify_rag.RAGConfig
+    monkeypatch.setattr(config, "get_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(config, "embedding_cache_ready", lambda: True)
+    monkeypatch.setattr(
+        verify_rag.RAGRetriever,
+        "_create_embeddings",
+        lambda self: DeterministicFakeEmbedding(size=config.VECTOR_SIZE),
+    )
+
+
+def test_independent_product_pin_rejects_unchanged_admission_corpus(monkeypatch):
+    monkeypatch.setattr(verify_rag.RAGConfig, "GOLD_SET_SHA256", "0" * 64)
+    report = verify_rag.run_verification()
+    assert not report["ok"]
+    assert report["identity"]["expected_document_count"] == 0
+    assert any(
+        c["name"] == "gold_set_integrity" and not c["ok"] for c in report["checks"]
+    )
+
+
+def test_verification_rejects_unavailable_client(offline_index, monkeypatch):
+    def unavailable(self):
+        raise OSError("client unavailable")
+
+    monkeypatch.setattr(verify_rag.RAGRetriever, "_create_client", unavailable)
+    report = verify_rag.run_verification()
+    assert not report["ok"]
+    check = report["checks"][-1]
+    assert check["name"] == "retriever_initialized" and not check["ok"]
+    assert "unavailable" in check["detail"]
+
+
+def test_verification_passes_the_entire_production_publication_to_retrieval(
+    offline_index, monkeypatch
+) -> None:
     probes = verify_rag.load_probes()
     publications = verify_rag.stage_tool_publications()
     cases = {
@@ -291,7 +327,7 @@ def test_verification_passes_the_entire_production_publication_to_retrieval() ->
         + verify_rag.load_paired_probes()
     }
     observed: list[str] = []
-    admission_fixture = verify_rag.load_admission_cases()
+    admission_fixture, _ = verify_rag.load_admission_cases()
     admission_queries = {
         "\n".join(case["user_turns"])
         for split in ("calibration", "review")
@@ -299,13 +335,13 @@ def test_verification_passes_the_entire_production_publication_to_retrieval() ->
     }
     observed_admission = []
 
-    def retrieve(query, *, k, allowed_tool_names):
+    def retrieve(self, query, *, k, allowed_tool_names):
         if query in admission_queries:
             assert allowed_tool_names == frozenset(
                 admission_fixture["eligible_tool_names"]
             )
             observed_admission.append(query)
-            return ""
+            return _encoded_tool_context("apply_notch_filter")
         case = cases[query]
         assert k == 3
         assert allowed_tool_names == publications[case["stage"]].tool_names
@@ -314,30 +350,10 @@ def test_verification_passes_the_entire_production_publication_to_retrieval() ->
         tool = case.get("tool", case.get("expected_tool"))
         return _encoded_tool_context(tool) if tool else ""
 
-    retriever = MagicMock()
-    retriever.is_initialized = True
-    retriever.client.count.return_value.count = 1
-    retriever.get_similar_examples.side_effect = retrieve
-    indexer = MagicMock()
-    indexer.document_ids.return_value = ["fixture-point"]
-    manifest = verify_rag.RAGConfig.expected_index_manifest(
-        1,
-        point_ids=["fixture-point"],
-    )
-    with (
-        patch.object(verify_rag, "RAGRetriever", return_value=retriever),
-        patch.object(verify_rag, "RAGIndexer", return_value=indexer),
-        patch.object(verify_rag, "_read_manifest", return_value=manifest),
-        patch.object(verify_rag, "_count_indexable_examples", return_value=1),
-        patch.object(verify_rag.RAGConfig, "gold_set_integrity_ok", return_value=True),
-        patch.object(verify_rag.RAGConfig, "embedding_cache_ready", return_value=True),
-        patch.object(
-            verify_rag,
-            "_git_provenance",
-            return_value={"repo_root_matches_script": True},
-        ),
-    ):
-        report = verify_rag.run_verification()
+    monkeypatch.setattr(verify_rag.RAGRetriever, "get_similar_examples", retrieve)
+    report = verify_rag.run_verification()
+    passed = {check["name"] for check in report["checks"] if check["ok"]}
+    assert {"index_manifest", "index_point_count", "repeat_initialization"} <= passed
     assert report["identity"]["sparse_minimum_matched_terms"] == 2
     assert report["identity"]["sparse_minimum_coverage"] == 0.5
     assert "sparse_threshold" not in report["identity"]
@@ -372,20 +388,21 @@ def test_admission_rejects_changed_frozen_inputs(tmp_path, monkeypatch, changed)
         verify_rag.load_admission_cases()
 
 
-def test_admission_keeps_real_sparse_candidates_distinct_from_wrong_final_examples():
-    from XBrainLab.llm.rag.bm25 import BM25Index
-
-    fixture = verify_rag.load_admission_cases()
+def test_admission_keeps_real_sparse_candidates_distinct_from_wrong_final_examples(
+    offline_index,
+):
+    fixture, _ = verify_rag.load_admission_cases()
     retriever = verify_rag.RAGRetriever()
-    retriever.bm25_index = BM25Index()
-    retriever.bm25_index.build_from_json(verify_rag.RAGConfig.get_gold_set_path())
-    # Isolate only final context delivery; sparse admission/ranking stays real.
-    wrong = json.loads(_encoded_tool_context("apply_notch_filter"))
-    wrong["items"][0]["source"]["id"] = "apply_notch_filter_01"
-    with patch.object(
-        retriever, "get_similar_examples", return_value=json.dumps(wrong)
-    ):
-        result = verify_rag.evaluate_admission_cases(retriever, fixture)
+    retriever.initialize()
+    try:
+        wrong = json.loads(_encoded_tool_context("apply_notch_filter"))
+        wrong["items"][0]["source"]["id"] = "apply_notch_filter_01"
+        with patch.object(
+            retriever, "get_similar_examples", return_value=json.dumps(wrong)
+        ):
+            result = verify_rag.evaluate_admission_cases(retriever, fixture)
+    finally:
+        retriever.close()
     by_id = {row["id"]: row for row in result["cases"]}
     assert by_id["R01"]["sparse_candidates"]["missing_required_ids"] == []
     assert by_id["R01"]["selected_examples"]["wrong_ids"] == ["apply_notch_filter_01"]
@@ -400,7 +417,7 @@ def test_admission_keeps_real_sparse_candidates_distinct_from_wrong_final_exampl
 
 
 def test_admission_allows_empty_in_domain_but_requires_specified_sparse_ids():
-    fixture = verify_rag.load_admission_cases()
+    fixture, _ = verify_rag.load_admission_cases()
     retriever = MagicMock()
     retriever.get_similar_examples.return_value = ""
     retriever.bm25_index.query.return_value = []

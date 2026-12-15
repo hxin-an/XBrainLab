@@ -22,10 +22,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
+from XBrainLab.backend.utils.logger import logger
+from XBrainLab.ui.chat.controller import (
     ChatMessagePresentationKind,
 )
-from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
@@ -34,8 +34,8 @@ from XBrainLab.ui.styles.theme import Theme
 
 from .styles import (
     AGENT_BUBBLE_FRAME_STYLE,
-    AGENT_BUBBLE_TEXT_STYLE,
     ATTENTION_BUBBLE_FRAME_STYLE,
+    BUBBLE_TEXT_STYLE,
     CANCELLED_BUBBLE_FRAME_STYLE,
     CLARIFICATION_BUBBLE_FRAME_STYLE,
     CODE_BLOCK_STYLE,
@@ -44,7 +44,6 @@ from .styles import (
     MESSAGE_KIND_LABEL_STYLES,
     TOOL_RESULT_BUBBLE_FRAME_STYLE,
     USER_BUBBLE_FRAME_STYLE,
-    USER_BUBBLE_TEXT_STYLE,
 )
 
 MessagePresentationKind = ChatMessagePresentationKind
@@ -267,17 +266,10 @@ class _MessageContentView(QWidget):
         self.text_views: list[QTextBrowser] = []
         self.code_blocks: list[_CodeBlockView] = []
         self._views: list[QWidget] = []
-        self._text_style = ""
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(8)
         self.set_content(text)
-
-    def set_text_style(self, style: str) -> None:
-        self._text_style = style
-        for view in self.text_views:
-            view.setStyleSheet(style)
-            self._sync_text_view_font(view)
 
     def set_prose_vertical_margin(self, margin: int) -> None:
         """Center prose inside its clipping guard without changing its height."""
@@ -287,23 +279,6 @@ class _MessageContentView(QWidget):
         self._prose_vertical_margin = margin
         for view in self.text_views:
             view.setViewportMargins(0, margin, 0, margin)
-
-    def set_content(self, text: str) -> None:
-        """Update existing segments when possible to keep streaming stable."""
-        blocks = _parse_message_content(text)
-        if self._same_structure(blocks):
-            text_index = 0
-            code_index = 0
-            for block in blocks:
-                if block.kind == "markdown":
-                    self.text_views[text_index].setMarkdown(block.text)
-                    text_index += 1
-                else:
-                    self.code_blocks[code_index].set_streaming_text(block.text)
-                    code_index += 1
-            self._blocks = blocks
-            return
-        self._rebuild(blocks)
 
     def natural_content_width(self) -> float:
         widths: list[float] = []
@@ -351,16 +326,9 @@ class _MessageContentView(QWidget):
         self.setFixedHeight(max(total_height, 20))
         return max(total_height, 20)
 
-    def _same_structure(self, blocks: tuple[_MessageContentBlock, ...]) -> bool:
-        return len(blocks) == len(self._blocks) and all(
-            new.kind == old.kind and new.language == old.language
-            for new, old in zip(blocks, self._blocks, strict=True)
-        )
-
-    def _rebuild(
-        self,
-        blocks: tuple[_MessageContentBlock, ...],
-    ) -> None:
+    def set_content(self, text: str) -> None:
+        """Update retained blocks in place and replace only the changed suffix."""
+        blocks = _parse_message_content(text)
         common_prefix = 0
         for old, new in zip(self._blocks, blocks, strict=False):
             if old.kind != new.kind or old.language != new.language:
@@ -371,11 +339,11 @@ class _MessageContentView(QWidget):
         for index, block in enumerate(blocks[:common_prefix]):
             if block.text == self._blocks[index].text:
                 continue
-            view = retained_views[index]
-            if isinstance(view, QTextBrowser):
-                view.setMarkdown(block.text)
-            elif isinstance(view, _CodeBlockView):
-                view.set_streaming_text(block.text)
+            retained = retained_views[index]
+            if isinstance(retained, QTextBrowser):
+                retained.setMarkdown(block.text)
+            elif isinstance(retained, _CodeBlockView):
+                retained.set_streaming_text(block.text)
 
         while self._layout.count() > common_prefix:
             item = self._layout.takeAt(common_prefix)
@@ -393,9 +361,8 @@ class _MessageContentView(QWidget):
             else:
                 text_view = self._new_text_view()
                 text_view.setMarkdown(block.text)
-                if self._text_style:
-                    text_view.setStyleSheet(self._text_style)
-                    self._sync_text_view_font(text_view)
+                text_view.setStyleSheet(BUBBLE_TEXT_STYLE)
+                self._sync_text_view_font(text_view)
                 view = text_view
             self._views.append(view)
             self._layout.addWidget(view)
@@ -539,18 +506,11 @@ class MessageBubble(QWidget):
             view.installEventFilter(self)
         bubble_layout.addWidget(self.content_view)
 
-        # Apply styles based on sender
         if self.is_user:
-            self.bubble_frame.setStyleSheet(USER_BUBBLE_FRAME_STYLE)
-            self.content_view.set_text_style(USER_BUBBLE_TEXT_STYLE)
-
             row_layout.addStretch(1)
             row_layout.addWidget(self.bubble_frame)
             row_layout.setAlignment(self.bubble_frame, Qt.AlignmentFlag.AlignRight)
         else:
-            self.bubble_frame.setStyleSheet(AGENT_BUBBLE_FRAME_STYLE)
-            self.content_view.set_text_style(AGENT_BUBBLE_TEXT_STYLE)
-
             row_layout.addWidget(self.bubble_frame)
             row_layout.addStretch(1)
             row_layout.setAlignment(self.bubble_frame, Qt.AlignmentFlag.AlignLeft)
@@ -661,28 +621,21 @@ class MessageBubble(QWidget):
             + layout_h_margins
             + content_width_guard
         )
-        if self.kind_label is not None and not self.kind_label.isHidden():
+        if not self.kind_label.isHidden():
             natural_width = max(
                 natural_width,
                 self.kind_label.sizeHint().width() + layout_h_margins,
             )
 
-        # 2. Determine actual width. User bubbles follow their content down to
-        # the safety floor; assistant bubbles retain a modest text column.
-        actual_width = max(natural_width, min_bubble_width)
-        actual_width = min(actual_width, max_bubble_width)
-        actual_width = ceil(max(actual_width, 50))
-
-        # 3. Apply width constraint
+        actual_width = ceil(max(min(natural_width, max_bubble_width), min_bubble_width))
         self.bubble_frame.setFixedWidth(actual_width)
         text_width = max(actual_width - layout_h_margins - content_width_guard, 1)
         text_height = self.content_view.fit_to_width(text_width)
         semantic_header_height = 0
-        if self.kind_label is not None and not self.kind_label.isHidden():
+        if not self.kind_label.isHidden():
             semantic_header_height = self.kind_label.sizeHint().height() + 5
         final_height = text_height + layout_v_margins + semantic_header_height
 
-        # 5. Apply Height
         self.bubble_frame.setFixedHeight(final_height)
         self.setFixedHeight(final_height)
 

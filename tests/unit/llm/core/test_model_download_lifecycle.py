@@ -10,6 +10,10 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
+from XBrainLab.llm.core import downloader as download_module
+from XBrainLab.llm.core import model_catalog
+from XBrainLab.llm.core import model_download_lifecycle as lifecycle_module
+from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.downloader import (
     ModelDownloadOutcome,
     ModelDownloadStatus,
@@ -23,7 +27,9 @@ from XBrainLab.llm.core.model_download_lifecycle import (
     ModelStatusInspectionRequest,
     ModelStatusInspectionResult,
     _ModelCacheCleanupWorker,
+    inspect_model_status,
 )
+from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchResolver
 
 PRIMARY_MODEL_ID = "ibm-granite/granite-4.0-micro"
 PRIMARY_MODEL_REVISION = (
@@ -50,6 +56,57 @@ def _write_complete_model_cache(cache_dir: Path) -> Path:
     (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     (snapshot / "model.safetensors").write_bytes(b"x" * VALID_TEST_WEIGHT_BYTES)
     return model_root
+
+
+@pytest.mark.parametrize("operation", ["launch", "settings", "settings_disk_error"])
+def test_runtime_readiness_inspects_each_dependency_once(
+    operation, tmp_path, small_weight_limit, monkeypatch
+):
+    _write_complete_model_cache(tmp_path)
+    config = LLMConfig(
+        model_name=PRIMARY_MODEL_ID, cache_dir=str(tmp_path), device="cuda"
+    )
+    original_package_check = LLMConfig.missing_local_runtime_packages
+    original_cache_check = model_catalog._model_artifacts_complete
+    probes = []
+
+    def installed(*args, **kwargs):
+        probes.append("cache")
+        return original_cache_check(*args, **kwargs)
+
+    def packages(config):
+        probes.append("packages")
+        return original_package_check(config)
+
+    def fallback(_self):
+        probes.append("device")
+        return "GPU initialization failed"
+
+    monkeypatch.setattr(model_catalog, "_model_artifacts_complete", installed)
+    monkeypatch.setattr(LLMConfig, "missing_local_runtime_packages", packages)
+    monkeypatch.setattr(LLMConfig, "local_backend_cpu_fallback_reason", fallback)
+    if operation == "launch":
+        spec = AssistantRuntimeLaunchResolver().resolve(config).launch_spec
+        assert spec is not None and spec.execution_device == "cpu"
+        assert spec.device_fallback_reason == "GPU initialization failed"
+        message = spec.selection_detail
+    else:
+        if operation == "settings_disk_error":
+
+            def unavailable_usage(*_args):
+                raise model_catalog.CacheInspectionError("disk unavailable")
+
+            monkeypatch.setattr(model_catalog, "cache_usage_bytes", unavailable_usage)
+        request = ModelStatusInspectionRequest(
+            1, PRIMARY_MODEL_ID, str(tmp_path), "cuda", False
+        )
+        result = inspect_model_status(request)
+        assert result.installed and result.runtime_ready
+        if operation == "settings_disk_error":
+            assert not result.preflight_ok
+        message = result.runtime_message
+    assert "startup will fall back to CPU" in message
+    assert sorted(probes) == ["cache", "device", "packages"]
 
 
 class _FakeDownloader(QObject):
@@ -109,34 +166,37 @@ class _FakeDownloader(QObject):
         return outcome
 
 
-def test_cancel_terminal_preserves_partial_cache_for_retry(
-    qtbot,
-    tmp_path,
-) -> None:
+@pytest.mark.parametrize("request_cancel", [True, False], ids=["requested", "external"])
+def test_cancel_preserves_partial_target_and_unrelated_cache(
+    qtbot, tmp_path, request_cancel
+):
     downloader = _FakeDownloader()
     lifecycle = ModelDownloadLifecycle(downloader=downloader)
-    assert lifecycle.start_download("repo/id", str(tmp_path)) is True
+    repo = "repo/id" if request_cancel else "vendor/model-a"
+    assert lifecycle.start_download(repo, str(tmp_path)) is True
     assert downloader.target is not None
-    partial_path = Path(downloader.target.cache_candidates[0])
-    partial_path.mkdir()
-    (partial_path / "partial.bin").write_bytes(b"partial")
-
-    assert lifecycle.request_cancel() is False
-    assert lifecycle.is_idle() is False
-    assert downloader.cancel_requests == 1
-
+    partial = Path(downloader.target.cache_candidates[0]) / "partial.bin"
+    partial.parent.mkdir()
+    partial.write_bytes(b"partial")
+    other = ModelDownloadTarget.create("vendor/model-b", str(tmp_path))
+    installed = Path(other.cache_candidates[0]) / "model.bin"
+    installed.parent.mkdir()
+    installed.write_bytes(b"installed")
+    if request_cancel:
+        assert lifecycle.request_cancel() is False
+        assert lifecycle.is_idle() is False
+        assert downloader.cancel_requests == 1
     with qtbot.waitSignal(lifecycle.terminal, timeout=2000) as blocker:
         downloader.complete(
-            status=ModelDownloadStatus.CANCELLED,
-            message="Cancelled by user",
+            status=ModelDownloadStatus.CANCELLED, message="Cancelled by user"
         )
-
     assert blocker.args[0] is False
     assert lifecycle.is_idle() is True
-    assert partial_path.exists() is True
+    assert partial.read_bytes() == b"partial"
+    assert installed.read_bytes() == b"installed"
 
 
-def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
+def _observe_download():
     downloader = _FakeDownloader()
     lifecycle = ModelDownloadLifecycle(downloader=downloader)
     terminal_events: list[tuple[bool, str]] = []
@@ -145,6 +205,11 @@ def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
         lambda ok, message: terminal_events.append((ok, message))
     )
     lifecycle.finished.connect(finished_outcomes.append)
+    return downloader, lifecycle, terminal_events, finished_outcomes
+
+
+def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
+    downloader, lifecycle, terminal_events, finished_outcomes = _observe_download()
 
     assert lifecycle.start_download("repo/id", "/cache") is True
     downloader.complete(
@@ -166,14 +231,7 @@ def test_ensure_download_reuses_complete_pinned_cache_without_worker(
 ) -> None:
     model_root = _write_complete_model_cache(tmp_path)
     snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
-    downloader = _FakeDownloader()
-    lifecycle = ModelDownloadLifecycle(downloader=downloader)
-    terminal_events: list[tuple[bool, str]] = []
-    finished_outcomes: list[ModelDownloadOutcome] = []
-    lifecycle.terminal.connect(
-        lambda ok, message: terminal_events.append((ok, message))
-    )
-    lifecycle.finished.connect(finished_outcomes.append)
+    downloader, lifecycle, terminal_events, finished_outcomes = _observe_download()
 
     assert lifecycle.ensure_download(PRIMARY_MODEL_ID, str(tmp_path)) is True
 
@@ -217,7 +275,7 @@ def test_recursive_cache_cleanup_is_background_owned_and_in_close_fence(
     qtbot,
     tmp_path,
 ) -> None:
-    lifecycle = ModelDownloadLifecycle(downloader=_FakeDownloader())
+    lifecycle = ModelDownloadLifecycle()
     target = ModelDownloadTarget.create("repo/id", str(tmp_path))
     partial_path = Path(target.cache_candidates[0])
     partial_path.mkdir()
@@ -255,34 +313,6 @@ def test_recursive_cache_cleanup_is_background_owned_and_in_close_fence(
 
         release_cleanup.set()
         qtbot.waitUntil(lifecycle.is_idle, timeout=2000)
-
-
-def test_cancel_preserves_partial_target_and_other_model(
-    qtbot,
-    tmp_path,
-) -> None:
-    downloader = _FakeDownloader()
-    lifecycle = ModelDownloadLifecycle(downloader=downloader)
-    assert lifecycle.start_download("vendor/model-a", str(tmp_path)) is True
-    assert downloader.target is not None
-    model_a_path = Path(downloader.target.cache_candidates[0])
-    model_a_path.mkdir()
-    (model_a_path / "partial.bin").write_bytes(b"partial")
-
-    model_b_target = ModelDownloadTarget.create("vendor/model-b", str(tmp_path))
-    model_b_path = Path(model_b_target.cache_candidates[0])
-    model_b_path.mkdir()
-    (model_b_path / "model.bin").write_bytes(b"installed")
-
-    with qtbot.waitSignal(lifecycle.terminal, timeout=2000):
-        downloader.complete(
-            status=ModelDownloadStatus.CANCELLED,
-            message="Cancelled by user",
-        )
-
-    assert model_a_path.exists() is True
-    assert model_b_path.exists() is True
-    assert (model_b_path / "model.bin").read_bytes() == b"installed"
 
 
 def test_failed_download_preserves_partial_target_for_retry(
@@ -364,7 +394,7 @@ def test_cache_root_resolve_failure_emits_exactly_once_and_thread_terminates(
     qtbot,
     tmp_path,
 ) -> None:
-    lifecycle = ModelDownloadLifecycle(downloader=_FakeDownloader())
+    lifecycle = ModelDownloadLifecycle()
     results: list[ModelCacheCleanupResult] = []
     terminals: list[tuple[bool, str]] = []
     lifecycle.cache_cleanup_finished.connect(results.append)
@@ -423,112 +453,81 @@ def test_cleanup_worker_preloop_failure_emits_one_result() -> None:
     assert results[0].ok is False
 
 
-def test_cleanup_thread_start_failure_is_terminal_and_releases_qobjects(
-    qtbot,
-    tmp_path,
-) -> None:
-    created_threads: list[QThread] = []
-    created_workers: list[_ModelCacheCleanupWorker] = []
+@pytest.mark.parametrize(
+    "operation,worker_name",
+    [
+        ("cleanup", "_ModelCacheCleanupWorker"),
+        ("download", "DownloadWorker"),
+        ("inspection", "_ModelStatusInspectionWorker"),
+    ],
+)
+def test_thread_start_failure_releases_worker_and_reports_once(
+    qtbot, tmp_path, monkeypatch, operation, worker_name
+):
+    threads = []
+    workers = []
 
-    class _FailingThread(QThread):
-        def __init__(self, parent=None) -> None:
+    class FailingThread(QThread):
+        def __init__(self, parent=None):
             super().__init__(parent)
-            created_threads.append(self)
+            threads.append(self)
 
-        def start(self, priority=QThread.Priority.InheritPriority) -> None:
-            del priority
-            raise RuntimeError("fault injection: QThread.start failed")
+        def start(self, priority=QThread.Priority.InheritPriority):
+            raise RuntimeError(f"fault injection: {operation} QThread.start failed")
 
-    original_worker = _ModelCacheCleanupWorker
-
-    def capture_worker(request):
-        worker = original_worker(request)
-        created_workers.append(worker)
-        return worker
-
-    lifecycle = ModelDownloadLifecycle(downloader=_FakeDownloader())
-    terminals: list[tuple[bool, str]] = []
-    lifecycle.terminal.connect(lambda ok, message: terminals.append((ok, message)))
-
-    with (
-        patch(
-            "XBrainLab.llm.core.model_download_lifecycle.QThread",
-            _FailingThread,
-        ),
-        patch(
-            "XBrainLab.llm.core.model_download_lifecycle._ModelCacheCleanupWorker",
-            side_effect=capture_worker,
-        ),
-    ):
-        started = lifecycle.request_cache_removal(
-            "repo/id",
-            str(tmp_path),
-            reason=ModelCacheCleanupReason.USER_DELETE,
-        )
-
-    assert started is False
-    assert terminals == [
-        (
-            False,
-            "Model cleanup could not start. Check the application log and try again.",
-        )
-    ]
-    assert lifecycle.is_idle() is True
-    assert lifecycle.active_target is None
-    assert lifecycle._cleanup_thread is None
-    assert lifecycle._cleanup_worker is None
-    assert len(created_threads) == 1
-    assert len(created_workers) == 1
-    assert sip.isdeleted(created_workers[0])
-    assert sip.isdeleted(created_threads[0])
-    qtbot.wait(0)
-
-
-def test_download_thread_start_failure_releases_worker_and_is_terminal(
-    qtbot,
-    tmp_path,
-) -> None:
-    created_threads: list[QThread] = []
-    created_workers: list[QObject] = []
-
-    class _FailingThread(QThread):
-        def __init__(self, parent=None) -> None:
-            super().__init__(parent)
-            created_threads.append(self)
-
-        def start(self, priority=QThread.Priority.InheritPriority) -> None:
-            del priority
-            raise RuntimeError("fault injection: download QThread.start failed")
-
-    from XBrainLab.llm.core.downloader import DownloadWorker
+    module = download_module if operation == "download" else lifecycle_module
+    worker_type = getattr(module, worker_name)
 
     def capture_worker(*args, **kwargs):
-        worker = DownloadWorker(*args, **kwargs)
-        created_workers.append(worker)
+        worker = worker_type(*args, **kwargs)
+        workers.append(worker)
         return worker
 
     lifecycle = ModelDownloadLifecycle()
-    terminals: list[tuple[bool, str]] = []
-    lifecycle.terminal.connect(lambda ok, message: terminals.append((ok, message)))
-
-    with (
-        patch("XBrainLab.llm.core.downloader.QThread", _FailingThread),
-        patch(
-            "XBrainLab.llm.core.downloader.DownloadWorker",
-            side_effect=capture_worker,
-        ),
-    ):
-        started = lifecycle.start_download("repo/id", str(tmp_path))
-
-    assert started is False
+    monkeypatch.setattr(module, "QThread", FailingThread)
+    monkeypatch.setattr(module, worker_name, capture_worker)
+    if operation == "inspection":
+        request = ModelStatusInspectionRequest(
+            request_id=11,
+            model_name="microsoft/Phi-4-mini-instruct",
+            cache_dir=str(tmp_path),
+            device="cpu",
+            load_in_4bit=False,
+        )
+        outcomes = []
+        lifecycle.inspection_finished.connect(outcomes.append)
+        assert lifecycle.request_model_inspection(request) is False
+        (outcome,) = outcomes
+        assert outcome.request == request
+        assert outcome.runtime_ready is False
+        assert outcome.diagnostic_message
+    else:
+        terminals = []
+        lifecycle.terminal.connect(lambda ok, message: terminals.append((ok, message)))
+        if operation == "cleanup":
+            assert (
+                lifecycle.request_cache_removal(
+                    "repo/id", str(tmp_path), reason=ModelCacheCleanupReason.USER_DELETE
+                )
+                is False
+            )
+            assert terminals == [
+                (
+                    False,
+                    "Model cleanup could not start. Check the application log and try again.",
+                )
+            ]
+            assert lifecycle._cleanup_thread is None
+            assert lifecycle._cleanup_worker is None
+        else:
+            assert lifecycle.start_download("repo/id", str(tmp_path)) is False
+        assert lifecycle.active_target is None
+        assert len(terminals) == 1 and terminals[0][0] is False
     assert lifecycle.is_idle() is True
-    assert lifecycle.active_target is None
-    assert len(terminals) == 1
-    assert terminals[0][0] is False
-    assert len(created_threads) == 1
-    assert len(created_workers) == 1
-    assert sip.isdeleted(created_workers[0])
-    assert sip.isdeleted(created_threads[0])
+    (worker,) = workers
+    (thread,) = threads
+    assert sip.isdeleted(worker)
+    assert sip.isdeleted(thread)
     qtbot.wait(0)
 
 
@@ -560,7 +559,7 @@ def test_model_status_inspection_runs_outside_gui_thread(
     qtbot,
     tmp_path,
 ) -> None:
-    lifecycle = ModelDownloadLifecycle(downloader=_FakeDownloader())
+    lifecycle = ModelDownloadLifecycle()
     request = ModelStatusInspectionRequest(
         request_id=7,
         model_name="microsoft/Phi-4-mini-instruct",
@@ -610,60 +609,64 @@ def test_model_status_inspection_runs_outside_gui_thread(
     assert lifecycle.is_idle() is True
 
 
-def test_model_status_thread_start_failure_releases_qobjects_and_reports_once(
-    tmp_path,
-) -> None:
-    created_threads: list[QThread] = []
-    created_workers: list[QObject] = []
-
-    class _FailingThread(QThread):
-        def __init__(self, parent=None) -> None:
-            super().__init__(parent)
-            created_threads.append(self)
-
-        def start(self, priority=QThread.Priority.InheritPriority) -> None:
-            del priority
-            raise RuntimeError("fault injection: inspection QThread.start failed")
-
-    from XBrainLab.llm.core.model_download_lifecycle import (
-        _ModelStatusInspectionWorker,
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_inspection_delivery_coalesces_reentrant_requests(
+    qtbot, tmp_path, monkeypatch, shutdown
+):
+    lifecycle = ModelDownloadLifecycle()
+    first, queued, latest = (
+        ModelStatusInspectionRequest(i, PRIMARY_MODEL_ID, str(tmp_path), "cpu", False)
+        for i in range(3)
     )
+    started = []
+    delivered = []
+    idle_during_delivery = []
 
-    def capture_worker(request):
-        worker = _ModelStatusInspectionWorker(request)
-        created_workers.append(worker)
-        return worker
+    def inspect(request):
+        started.append(request)
+        return ModelStatusInspectionResult.unavailable(request, "Offline")
 
-    lifecycle = ModelDownloadLifecycle(downloader=_FakeDownloader())
-    request = ModelStatusInspectionRequest(
-        request_id=11,
-        model_name="microsoft/Phi-4-mini-instruct",
-        cache_dir=str(tmp_path),
-        device="cpu",
-        load_in_4bit=False,
+    def handle(result):
+        delivered.append(result.request)
+        if result.request == first:
+            idle_during_delivery.append(lifecycle.is_idle())
+            lifecycle.request_model_inspection(latest)
+            if shutdown:
+                lifecycle.request_shutdown()
+
+    monkeypatch.setattr(lifecycle_module, "inspect_model_status", inspect)
+    lifecycle.inspection_finished.connect(handle)
+    assert lifecycle.request_model_inspection(first)
+    assert lifecycle.request_model_inspection(queued)
+    qtbot.waitUntil(lifecycle.is_idle, timeout=3000)
+    assert idle_during_delivery == [False]
+    assert started == delivered == ([first] if shutdown else [first, latest])
+
+
+def test_cleanup_failure_releases_target_before_reentrant_removal(qtbot, tmp_path):
+    lifecycle = ModelDownloadLifecycle()
+    first = ModelDownloadTarget.create("repo/first", str(tmp_path))
+    second = ModelDownloadTarget.create("repo/second", str(tmp_path))
+    Path(first.cache_candidates[0]).mkdir()
+    deliveries = []
+    terminals = []
+
+    def remove(target):
+        return lifecycle.request_cache_removal(
+            target.repo_id, target.cache_dir, reason=ModelCacheCleanupReason.USER_DELETE
+        )
+
+    def on_cleanup(result):
+        deliveries.append((result.target, lifecycle.active_target))
+        if result.target == first:
+            remove(second)
+
+    lifecycle.cache_cleanup_finished.connect(on_cleanup)
+    lifecycle.terminal.connect(
+        lambda ok, _message: terminals.append((ok, lifecycle.active_target))
     )
-    outcomes: list[ModelStatusInspectionResult] = []
-    lifecycle.inspection_finished.connect(outcomes.append)
-
-    with (
-        patch(
-            "XBrainLab.llm.core.model_download_lifecycle.QThread",
-            _FailingThread,
-        ),
-        patch(
-            "XBrainLab.llm.core.model_download_lifecycle._ModelStatusInspectionWorker",
-            side_effect=capture_worker,
-        ),
-    ):
-        started = lifecycle.request_model_inspection(request)
-
-    assert started is False
-    assert lifecycle.is_idle() is True
-    assert len(outcomes) == 1
-    assert outcomes[0].request == request
-    assert outcomes[0].runtime_ready is False
-    assert outcomes[0].diagnostic_message
-    assert len(created_threads) == 1
-    assert len(created_workers) == 1
-    assert sip.isdeleted(created_workers[0])
-    assert sip.isdeleted(created_threads[0])
+    with patch.object(lifecycle_module.shutil, "rmtree", side_effect=PermissionError):
+        assert remove(first)
+        qtbot.waitUntil(lifecycle.is_idle, timeout=3000)
+    assert deliveries == [(first, None), (second, None)]
+    assert terminals == [(False, second), (True, None)]

@@ -23,10 +23,7 @@ from XBrainLab.backend.application.owned_work import (
     current_owned_operation_id,
     owned_work_checkpoint,
 )
-from XBrainLab.backend.training_state_contract import (
-    TrainingReadBoundary,
-    TrainingStateToken,
-)
+from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
 
 
 def _request(generation: int = 3) -> EvaluationRenderRequest:
@@ -131,7 +128,7 @@ def test_evaluation_work_cancel_is_lock_independent_and_retryable() -> None:
     retry = controller.begin(_request(generation=4))
     controller = EvaluationWorkController(
         registry=registry,
-        render=lambda request: _publication(request),
+        render=_publication,
     )
     assert controller.run(retry.operation_id, _request(generation=4)).request == (
         _request(generation=4)
@@ -178,7 +175,7 @@ def test_evaluation_work_operation_id_is_single_claim() -> None:
     registry = OwnedWorkRegistry()
     controller = EvaluationWorkController(
         registry=registry,
-        render=lambda request: _publication(request),
+        render=_publication,
     )
     request = _request()
     scheduled = controller.begin(request)
@@ -194,7 +191,7 @@ def test_evaluation_work_rejects_an_operation_for_a_different_request() -> None:
     registry = OwnedWorkRegistry()
     controller = EvaluationWorkController(
         registry=registry,
-        render=lambda request: _publication(request),
+        render=_publication,
     )
     scheduled = controller.begin(_request(generation=3))
 

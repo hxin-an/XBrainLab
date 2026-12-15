@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from XBrainLab.backend.exceptions import (
+    AtomicLabelApplyError,
     DataMismatchError,
     FileCorruptedError,
     SaliencyCancellationTimeoutError,
@@ -15,7 +16,6 @@ from XBrainLab.backend.exceptions import (
     UnsupportedFormatError,
     XBrainLabError,
 )
-from XBrainLab.backend.services.label_import_errors import AtomicLabelApplyError
 from XBrainLab.backend.utils.filesystem_identity import LegacyOutputNamespaceError
 from XBrainLab.backend.utils.public_diagnostics import (
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
@@ -88,6 +88,21 @@ class ConfirmationRequiredError(ApplicationError):
             error_type=ErrorType.CONFIRMATION_REQUIRED,
             recoverable=True,
         )
+
+
+def require_trainer_identity(identity: object) -> str:
+    """Reject a missing or blank trainer identity at either side of the handoff."""
+    if not isinstance(identity, str) or not identity.strip():
+        raise ApplicationError(
+            message="Training runtime identity is unavailable.",
+            error_type=ErrorType.TRAINING,
+            recoverable=True,
+            diagnostics={
+                "training_failed": True,
+                "training_trainer_identity_invalid": True,
+            },
+        )
+    return identity
 
 
 def map_exception(exc: Exception) -> ApplicationError:

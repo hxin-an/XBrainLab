@@ -2,15 +2,73 @@
 
 from __future__ import annotations
 
-from typing import Any
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from XBrainLab.llm.agent.rag_process_lifecycle import (
+    ProcessRAGRetrieverLifecycle,
+    RAGResultCallback,
+)
+
+if TYPE_CHECKING:
+    from XBrainLab.ui.chat.message_bubble import MessageBubble
+    from XBrainLab.ui.chat.transcript_view import ChatTranscriptView
 
 
-def close_controller_and_wait(
-    controller: Any,
-    qtbot: Any,
-    *,
-    timeout_ms: int = 2_000,
-) -> None:
+def run_native_child(*arguments: str, timeout: int, **environment: str) -> str:
+    """Fail on crashes and allocator corruption even when the child exits zero."""
+    completed = subprocess.run(  # noqa: S603
+        [sys.executable, *arguments],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "MPLBACKEND": "Agg", **environment},
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    combined = f"{completed.stdout}\n{completed.stderr}".casefold()
+    assert completed.returncode == 0, combined
+    for symptom in (
+        "double free",
+        "corruption (out)",
+        "segmentation fault",
+        "core dumped",
+    ):
+        assert symptom not in combined, combined
+    return completed.stdout
+
+
+def run_native_stress(script: str, marker: str, **environment: str) -> dict[str, Any]:
+    """Require one successful native child report without interpreter aborts."""
+    root = Path(__file__).resolve().parents[1]
+    output = run_native_child(
+        str(root / "scripts" / "validation" / script),
+        "--cycles",
+        "8",
+        timeout=120,
+        **environment,
+    )
+    (report,) = [
+        line.removeprefix(marker)
+        for line in output.splitlines()
+        if line.startswith(marker)
+    ]
+    result = json.loads(report)
+    assert result["core_dump_limit_supported"] is (os.name == "posix")
+    assert result["core_dumps_disabled"] is (os.name == "posix")
+    return result
+
+
+def latest_visible_bubble(view: ChatTranscriptView) -> MessageBubble | None:
+    """Observe the last visible bubble without relying on layout internals."""
+    return next((b for b in reversed(view.message_bubbles()) if b.isVisible()), None)
+
+
+def close_controller_and_wait(controller: Any, qtbot: Any) -> None:
     """Await one typed terminal when controller shutdown is asynchronous."""
     terminals: list[tuple[bool, str]] = []
     controller.shutdown_finished.connect(
@@ -18,6 +76,26 @@ def close_controller_and_wait(
     )
     closed = bool(controller.close())
     if not closed:
-        qtbot.waitUntil(lambda: bool(terminals), timeout=timeout_ms)
+        qtbot.waitUntil(lambda: bool(terminals), timeout=2_000)
     assert controller.close() is True
     assert not terminals or terminals == [(True, "")]
+
+
+class EmptyRagLifecycle(ProcessRAGRetrieverLifecycle):
+    """Complete retrieval immediately without loading an embedding model."""
+
+    context = ""
+
+    def start(self) -> bool:
+        return True
+
+    def retrieve(
+        self,
+        turn_id: int,
+        query_text: str,
+        callback: RAGResultCallback,
+        *,
+        allowed_tool_names: frozenset[str] | None = None,
+    ) -> bool:
+        callback(turn_id, query_text, self.context, "")
+        return True

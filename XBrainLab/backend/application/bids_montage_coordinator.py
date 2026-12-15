@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Any, cast
 
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.backend.utils.public_diagnostics import public_exception_message
 
 from .bids_montage_preparation import (
     BidsMontageRecordingRequest,
@@ -17,7 +18,8 @@ from .bids_montage_preparation import (
     admit_bids_montage_resources,
     prepare_bids_montage,
 )
-from .montage_capability import montage_layout_issues
+from .commands import ApplyMontageCommand, CommandName
+from .montage_capability import review_montage_layout
 from .montage_preparation_lifecycle import (
     EffectiveMontage,
     ManualMontageOverride,
@@ -25,6 +27,7 @@ from .montage_preparation_lifecycle import (
     MontagePreparationWork,
     effective_montage_from_snapshot,
 )
+from .owned_work import wait_for_work_idle
 
 
 class BidsMontagePreparationCoordinator:
@@ -58,6 +61,176 @@ class BidsMontagePreparationCoordinator:
         self._retry_candidate: (
             tuple[MontagePreparationWork, MontagePreparationSnapshot] | None
         ) = None
+
+    def after_command(
+        self,
+        *,
+        loaded_recordings: Callable[[], Sequence[Any] | None],
+        name: CommandName,
+        diagnostics: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Advance advisory BIDS geometry without changing command success."""
+        try:
+            snapshot = None
+            if name is CommandName.APPLY_INTERPRETATION:
+                applied = diagnostics.get("applied_interpretation")
+                source_kind = (
+                    str(applied.get("source_kind") or "")
+                    if isinstance(applied, dict)
+                    else ""
+                )
+                snapshot = (
+                    self.synchronize_loaded_recordings(loaded_recordings() or ())
+                    if source_kind == "bids"
+                    else self.reset()
+                )
+            elif name in {
+                CommandName.REMOVE_FILES,
+                CommandName.RESET_PREPROCESS,
+            }:
+                snapshot = self.synchronize_loaded_recordings(loaded_recordings() or ())
+            elif name in {CommandName.RESET_SESSION, CommandName.NEW_SESSION}:
+                snapshot = self.reset()
+            if snapshot is None:
+                return diagnostics
+            return {
+                **diagnostics,
+                "montage_preparation": snapshot.command_diagnostics(),
+            }
+        except Exception as exc:
+            logger.exception("Could not schedule optional BIDS montage preparation")
+            return {
+                **diagnostics,
+                "montage_preparation": {
+                    "state": "failed",
+                    "reason": public_exception_message(exc),
+                    "import_blocking": False,
+                },
+            }
+
+    def apply_layout(
+        self,
+        command: ApplyMontageCommand,
+        *,
+        epoch_data: Any,
+        raw_channels: Callable[[], Iterable[str]],
+        has_trainer: Callable[[], bool],
+    ) -> tuple[str, dict[str, Any]]:
+        """Apply a reviewed manual or BIDS layout to the current channel axis."""
+        if epoch_data is not None:
+            epoch_names = tuple(epoch_data.get_channel_names())
+            get_data = getattr(epoch_data, "get_data", None)
+            channel_axis_matches = True
+            if callable(get_data):
+                epoch_array = get_data()
+                shape = getattr(epoch_array, "shape", None)
+                channel_axis_matches = (
+                    isinstance(shape, tuple)
+                    and len(shape) == 3
+                    and shape[1] == len(epoch_names)
+                )
+            if len(set(epoch_names)) != len(epoch_names) or not channel_axis_matches:
+                raise RuntimeError("Epoch channel identity is inconsistent.")
+            current_channels = epoch_names
+        else:
+            current_channels = tuple(raw_channels())
+        if command.restore_bids:
+            if (
+                command.channels
+                or command.positions
+                or command.montage_name is not None
+                or command.electrode_names is not None
+                or command.keep_bids_layout is not None
+            ):
+                raise ValueError(
+                    "Restoring BIDS electrode layout cannot include a manual layout."
+                )
+            if has_trainer():
+                raise ValueError(
+                    "Clear training before replacing an electrode layout used "
+                    "by model inputs."
+                )
+            snapshot = self.restore_bids(current_channels)
+            self.project_to_epoch(epoch_data)
+            effective = self.effective_montage()
+            if effective is None:
+                raise RuntimeError(
+                    "Restored BIDS electrode layout was not available for projection."
+                )
+            return "Restored the BIDS electrode layout.", {
+                "channel_count": len(effective.channel_names),
+                "montage_preparation": snapshot.command_diagnostics(),
+            }
+        manual_override = self.build_manual_override(
+            name=command.montage_name or "Manual montage",
+            selected_channel_names=current_channels,
+            channel_names=command.channels,
+            positions=command.positions,
+            electrode_names=command.electrode_names,
+        )
+        channels = manual_override.channel_names
+        electrodes = manual_override.electrode_names
+        positions = manual_override.positions_m
+        if has_trainer():
+            existing = self.effective_montage()
+            requested = (
+                channels,
+                electrodes,
+                positions,
+            )
+            current = (
+                (
+                    tuple(existing.channel_names),
+                    tuple(existing.electrode_names),
+                    tuple(existing.positions_m),
+                )
+                if existing is not None
+                else None
+            )
+            if current is not None and current != requested:
+                raise ValueError(
+                    "Clear training before replacing an electrode layout used "
+                    "by model inputs."
+                )
+            if current == requested:
+                return (
+                    "Electrode layout is already applied.",
+                    {"channel_count": len(channels), "layout_noop": True},
+                )
+        snapshot = self.select_manual(
+            manual_override, keep_bids_layout=command.keep_bids_layout
+        )
+        self.project_to_epoch(epoch_data)
+        message = (
+            f"Applied electrode layout '{command.montage_name}' to "
+            f"{len(channels)} channel(s)."
+            if command.montage_name
+            else f"Applied electrode layout to {len(channels)} channel(s)."
+        )
+        return message, {
+            "channel_count": len(channels),
+            "montage_preparation": snapshot.command_diagnostics(),
+        }
+
+    def project_to_epoch(self, epoch_data: Any) -> None:
+        """Project coordinator geometry without modifying Epoch identity."""
+        effective = self.effective_montage()
+        if epoch_data is None or effective is None:
+            return
+        set_channel_positions = getattr(epoch_data, "set_channel_positions", None)
+        if not callable(set_channel_positions):
+            return
+        epoch_channels = set(epoch_data.get_channel_names())
+        positions_by_channel = {
+            channel: position
+            for channel, position in zip(
+                effective.channel_names,
+                effective.positions_m,
+                strict=True,
+            )
+            if channel in epoch_channels
+        }
+        set_channel_positions(positions_by_channel)
 
     def start(
         self,
@@ -109,14 +282,18 @@ class BidsMontagePreparationCoordinator:
                 raise RuntimeError("Electrode layout preparation is still active.")
             self._lifecycle, other._lifecycle = other._lifecycle, self._lifecycle
 
+    def _discard_pending_locked(self) -> None:
+        """Drop uncommitted work while the active reader finishes independently."""
+        self._pending_work = None
+        self._validation_candidate = None
+        self._retry_candidate = None
+        self._idle.notify_all()
+
     def reset(self) -> MontagePreparationSnapshot:
         """Invalidate outstanding work and clear automatic/manual geometry."""
         with self._idle:
             snapshot = self._lifecycle.reset()
-            self._pending_work = None
-            self._validation_candidate = None
-            self._retry_candidate = None
-            self._idle.notify_all()
+            self._discard_pending_locked()
             return snapshot
 
     def select_manual(
@@ -130,10 +307,7 @@ class BidsMontagePreparationCoordinator:
             snapshot = self._lifecycle.select_manual(
                 override, keep_bids_layout=keep_bids_layout
             )
-            self._pending_work = None
-            self._validation_candidate = None
-            self._retry_candidate = None
-            self._idle.notify_all()
+            self._discard_pending_locked()
             return snapshot
 
     def can_restore_bids(self) -> bool:
@@ -148,10 +322,7 @@ class BidsMontagePreparationCoordinator:
         """Restore retained BIDS geometry without scheduling another sidecar read."""
         with self._idle:
             snapshot = self._lifecycle.restore_bids(selected_channels)
-            self._pending_work = None
-            self._validation_candidate = None
-            self._retry_candidate = None
-            self._idle.notify_all()
+            self._discard_pending_locked()
             return snapshot
 
     def snapshot(self) -> MontagePreparationSnapshot:
@@ -230,7 +401,6 @@ class BidsMontagePreparationCoordinator:
         electrode_names: Iterable[str] | None = None,
     ) -> ManualMontageOverride:
         """Build one validated manual layout before it becomes authoritative."""
-        raw_positions = tuple(positions)
         normalized_channel_names = tuple(str(value) for value in channel_names)
         normalized_electrode_names = tuple(
             str(value)
@@ -245,20 +415,17 @@ class BidsMontagePreparationCoordinator:
             raise ValueError(
                 "Electrode layout names cannot have surrounding whitespace."
             )
-        issues = montage_layout_issues(
+        rows, issues = review_montage_layout(
             tuple(selected_channel_names),
             normalized_channel_names,
             normalized_electrode_names,
-            raw_positions,
+            positions,
         )
         if issues:
             raise ValueError(
                 "Electrode layout must cover every selected channel with unique "
                 f"topographic geometry. {issues[0][1]}"
             )
-        rows = tuple(
-            (float(row[0]), float(row[1]), float(row[2])) for row in raw_positions
-        )
         return ManualMontageOverride(
             name=name or "Manual montage",
             channel_names=normalized_channel_names,
@@ -306,20 +473,13 @@ class BidsMontagePreparationCoordinator:
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
         """Wait only at an explicit test, headless, or shutdown boundary."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-        with self._idle:
-            while (
-                self._active_work is not None
-                or self._pending_work is not None
-                or self._worker is not None
-            ):
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                if remaining == 0.0:
-                    return False
-                self._idle.wait(timeout=remaining)
-            return True
+        return wait_for_work_idle(
+            self._idle,
+            lambda: self._active_work is None
+            and self._pending_work is None
+            and self._worker is None,
+            timeout,
+        )
 
     def close(self, timeout: float | None = 2.0) -> bool:
         """Fence and join the owned non-daemon parser worker within a bound."""
@@ -419,19 +579,12 @@ class BidsMontagePreparationCoordinator:
                 work = self._pending_work
                 self._pending_work = None
                 self._active_work = work
-            if work is None:
-                continue
-            if not self._lifecycle.is_current(work):
-                with self._idle:
-                    if self._active_work == work:
-                        self._active_work = None
-                    self._idle.notify_all()
-                continue
-            result = self._run(work)
-            with self._lock:
-                closed = self._closed
-            if not closed and result is not None:
-                self._deliver(work, result)
+            if self._lifecycle.is_current(work):
+                result = self._run(work)
+                with self._lock:
+                    closed = self._closed
+                if not closed and result is not None:
+                    self._deliver(work, result)
             with self._idle:
                 if self._active_work == work:
                     self._active_work = None

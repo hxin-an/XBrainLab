@@ -324,23 +324,8 @@ def test_handoff_rejects_unknown_command_instead_of_routing_text() -> None:
         WorkflowUiHandoffRequest.for_decision("not_a_command")
 
 
-@pytest.mark.parametrize(
-    ("overrides", "error_type", "error_match"),
-    [
-        ({"kind": "decision_required"}, TypeError, "kind must be typed"),
-        (
-            {"kind": WorkflowUiHandoffResolutionStatus.COMPLETED},
-            TypeError,
-            "kind must be typed",
-        ),
-        ({"command": "create_epoch"}, TypeError, "command must be typed"),
-        (
-            {"command": WorkflowUiHandoffKind.DECISION_REQUIRED},
-            TypeError,
-            "command must be typed",
-        ),
-        ({"request_id": 3}, TypeError, "request id must be a string"),
-        ({"request_id": " "}, ValueError, "request id cannot be empty"),
+def _invalid_decision_fields():
+    return [
         (
             {"decision_fields": "epoch_window"},
             TypeError,
@@ -366,6 +351,27 @@ def test_handoff_rejects_unknown_command_instead_of_routing_text() -> None:
             ValueError,
             "decision_fields entries cannot be empty",
         ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error_type", "error_match"),
+    [
+        ({"kind": "decision_required"}, TypeError, "kind must be typed"),
+        (
+            {"kind": WorkflowUiHandoffResolutionStatus.COMPLETED},
+            TypeError,
+            "kind must be typed",
+        ),
+        ({"command": "create_epoch"}, TypeError, "command must be typed"),
+        (
+            {"command": WorkflowUiHandoffKind.DECISION_REQUIRED},
+            TypeError,
+            "command must be typed",
+        ),
+        ({"request_id": 3}, TypeError, "request id must be a string"),
+        ({"request_id": " "}, ValueError, "request id cannot be empty"),
+        *_invalid_decision_fields(),
     ],
 )
 def test_direct_handoff_request_construction_rejects_untyped_contract_values(
@@ -402,31 +408,7 @@ def test_direct_handoff_request_construction_rejects_untyped_contract_values(
         ),
         ({"request_id": 3}, TypeError, "request id must be a string"),
         ({"request_id": " "}, ValueError, "resolution id cannot be empty"),
-        (
-            {"decision_fields": "epoch_window"},
-            TypeError,
-            "decision_fields must be a tuple",
-        ),
-        (
-            {"decision_fields": ["epoch_window"]},
-            TypeError,
-            "decision_fields must be a tuple",
-        ),
-        (
-            {"decision_fields": ("epoch_window", 3)},
-            TypeError,
-            "decision_fields entries must be strings",
-        ),
-        (
-            {"decision_fields": (CommandName.CREATE_EPOCH,)},
-            TypeError,
-            "decision_fields entries must be strings",
-        ),
-        (
-            {"decision_fields": (" ",)},
-            ValueError,
-            "decision_fields entries cannot be empty",
-        ),
+        *_invalid_decision_fields(),
     ],
 )
 def test_direct_handoff_resolution_construction_rejects_untyped_contract_values(

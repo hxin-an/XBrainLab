@@ -294,7 +294,6 @@ class ProcessRAGRetrieverLifecycle:
                 logger.error("RAG initialization exceeded its bounded deadline")
                 self._abort_generation(
                     generation,
-                    terminal=pending,
                     error=(
                         "RAG initialization timed out; continuing without RAG context."
                     ),
@@ -307,14 +306,12 @@ class ProcessRAGRetrieverLifecycle:
             ):
                 self._abort_generation(
                     generation,
-                    terminal=pending,
                     error="RAG retrieval timed out; continuing without RAG context.",
                 )
                 return
             if not process.is_alive():
                 self._abort_generation(
                     generation,
-                    terminal=pending,
                     error=(
                         "RAG retrieval stopped unexpectedly; continuing without "
                         "RAG context."
@@ -324,13 +321,15 @@ class ProcessRAGRetrieverLifecycle:
 
     def _handle_message(self, generation: int, message: tuple[Any, ...]) -> bool:
         kind = str(message[0]) if message else ""
+        if kind == "initialization_error" or (
+            kind == "ready" and (len(message) != 2 or not message[1])
+        ):
+            self._abort_generation(
+                generation,
+                error="RAG initialization failed; continuing without RAG context.",
+            )
+            return True
         if kind == "ready":
-            if len(message) != 2 or not bool(message[1]):
-                self._abort_generation(
-                    generation,
-                    error="RAG initialization failed; continuing without RAG context.",
-                )
-                return True
             with self._lock:
                 if generation != self._generation or self._closed:
                     return True
@@ -339,12 +338,6 @@ class ProcessRAGRetrieverLifecycle:
                     self._pending.deadline = (
                         time.monotonic() + self._retrieval_timeout_seconds
                     )
-            return True
-        if kind == "initialization_error":
-            self._abort_generation(
-                generation,
-                error="RAG initialization failed; continuing without RAG context.",
-            )
             return True
         if kind != "result" or len(message) != 5:
             return False
@@ -374,18 +367,16 @@ class ProcessRAGRetrieverLifecycle:
         self,
         generation: int,
         *,
-        terminal: _PendingRetrieval | None = None,
-        error: str = "",
+        error: str,
     ) -> None:
         with self._lock:
             if generation != self._generation:
                 return
-            if terminal is None:
-                terminal = self._pending
+            terminal = self._pending
             self._pending = None
             resources = self._detach_generation_locked()
         self._stop_resources(*resources, graceful=False)
-        if terminal is not None and error:
+        if terminal is not None:
             terminal.callback(terminal.turn_id, terminal.query, "", error)
 
     def _detach_generation_locked(self) -> tuple[Any | None, Any | None, Any | None]:
@@ -405,17 +396,12 @@ class ProcessRAGRetrieverLifecycle:
     def close(self) -> bool:
         """Gracefully stop, then terminate if the child ignores shutdown."""
         with self._lock:
-            if self._closed:
-                process = self._process
-                if process is None or not process.is_alive():
-                    return True
-                monitor = None
-                resources = self._detach_generation_locked()
-            else:
-                self._closed = True
-                self._pending = None
-                monitor = self._monitor_thread
-                resources = self._detach_generation_locked()
+            if self._closed and (self._process is None or not self._process.is_alive()):
+                return True
+            self._closed = True
+            self._pending = None
+            monitor = self._monitor_thread
+            resources = self._detach_generation_locked()
         stopped = self._stop_resources(*resources, graceful=True)
         if monitor is not None and monitor is not threading.current_thread():
             monitor.join(timeout=self._shutdown_wait_seconds)

@@ -2,26 +2,37 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
-from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
-from XBrainLab.backend.application import (
-    data_interpretation_scan as scan_module,
+from tests.interpretation_choices import class_value_decisions
+from tests.unit.backend.application.discovery_commands import (
+    resource_preflight,
+    run_discovery,
+    track_preflight,
 )
+from tests.unit.backend.application.preprocess_test_support import (
+    _write_reviewed_epoch_fixture,
+)
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    brainvision_integrity_fixture,
+    write_opaque_compressed_set,
+)
+from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
+from XBrainLab.backend.application import ApplicationService, resource_guard
 from XBrainLab.backend.application import (
     data_interpretation_service as service_module,
 )
 from XBrainLab.backend.application import (
     data_interpretation_state as state_module,
 )
-from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
@@ -29,16 +40,6 @@ from XBrainLab.backend.application.commands import (
     ReviewInterpretationCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-)
-from XBrainLab.backend.application.data_interpretation_candidate import (
-    build_interpretation_candidate,
-)
-from XBrainLab.backend.application.data_interpretation_discovery_preparation import (
-    ApplicationDiscoveryBoundary,
-)
-from XBrainLab.backend.application.data_interpretation_resource_receipt import (
-    INTERPRETATION_PREFLIGHT_RECEIPT_LIMIT,
-    INTERPRETATION_PREFLIGHT_RECEIPT_TTL_SECONDS,
 )
 from XBrainLab.backend.application.data_interpretation_service import (
     DataInterpretationCommandService,
@@ -49,71 +50,41 @@ from XBrainLab.backend.application.errors import (
     PreconditionError,
 )
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
-from XBrainLab.backend.application.state import ApplicationStateSnapshot
-from XBrainLab.backend.services.dataset_state_service import DatasetStateService
+from XBrainLab.backend.application.resource_receipt import (
+    DEFAULT_RESOURCE_RECEIPT_LIMIT,
+    DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
+)
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    PreparedCommandBoundary,
+)
+from XBrainLab.backend.dataset.state import DatasetStateService
+from XBrainLab.backend.load_data import scan as scan_module
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
+    build_interpretation_candidate,
+)
 from XBrainLab.backend.study import Study
+from XBrainLab.backend.utils import filesystem_identity
 
 
-def test_discovery_prepare_paths_cannot_publish_session_state() -> None:
-    prepare_names = (
-        "_prepare_scan_source",
-        "_prepare_review_interpretation",
-        "_prepare_preview_interpretation",
-        "_prepare_validate_interpretation",
-    )
-
-    for name in prepare_names:
-        source = inspect.getsource(getattr(DataInterpretationCommandService, name))
-        assert "owned_work_commit_boundary" not in source
-        assert ".record_scan(" not in source
-        assert ".record_preview(" not in source
-        assert ".record_validation(" not in source
-
-    commit_source = inspect.getsource(
-        DataInterpretationCommandService.commit_prepared_interpretation_discovery
-    )
-    assert "owned_work_commit_boundary" in commit_source
-    assert "publish_staged_session_state" in commit_source
-
-
-def test_apply_begin_only_captures_short_state_and_prepare_owns_resources() -> None:
-    begin_source = inspect.getsource(
-        DataInterpretationCommandService.begin_apply_interpretation
-    )
-    prepare_source = inspect.getsource(
-        DataInterpretationCommandService.prepare_apply_interpretation
-    )
-    guard_source = inspect.getsource(
-        DataInterpretationCommandService._ensure_apply_session_is_current
-    )
-
-    assert "_resolve_apply_resource_preflight" not in begin_source
-    assert "_admitted_reviewed_label_resources" not in begin_source
-    assert "checkpoint_apply_state" not in begin_source
-    assert "deepcopy(self.state)" not in begin_source
-    assert "session_identity" in begin_source
-    assert "_resolve_apply_resource_preflight" in prepare_source
-    assert "_admitted_reviewed_label_resources" in prepare_source
-    assert "_ensure_apply_session_is_current" in prepare_source
-    assert "session_identity_is_current" in guard_source
+def _review(
+    source: Path, challenge: dict | None = None, **options
+) -> ReviewInterpretationCommand:
+    if challenge is not None:
+        options.update(
+            resource_preflight_confirmed=True,
+            resource_preflight_token=challenge["challenge_id"],
+        )
+    return ReviewInterpretationCommand(source_path=str(source), **options)
 
 
 def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
-    tmp_path: Path,
+    prepared_discovery,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    plan = service.begin_interpretation_discovery(
-        ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=ApplicationDiscoveryBoundary(
-            publication_generation=0,
-            publication_revision=0,
-            state=ApplicationStateSnapshot.empty(),
-        ),
-    )
-    prepared = service.prepare_interpretation_discovery(plan)
+    service, prepared = prepared_discovery
+    assert service.state.snapshot().has_scan_result is False
 
     monkeypatch.setattr(
         service.state,
@@ -126,29 +97,33 @@ def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
         lambda _value: pytest.fail("commit copied prepared session state"),
     )
 
-    _message, payload = _expect_payload(
-        service.commit_prepared_interpretation_discovery(prepared)
-    )
+    payload = _payload(service.commit_prepared_interpretation_discovery(prepared))
 
     assert payload["payload_type"] == "scan_result"
     assert service.state.snapshot().has_scan_result is True
 
 
-def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def prepared_discovery(tmp_path: Path):
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
+    service = _service()
     plan = service.begin_interpretation_discovery(
         ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=ApplicationDiscoveryBoundary(
+        application_boundary=PreparedCommandBoundary(
             publication_generation=0,
             publication_revision=0,
             state=ApplicationStateSnapshot.empty(),
         ),
     )
     prepared = service.prepare_interpretation_discovery(plan)
+    return service, prepared
+
+
+def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
+    prepared_discovery,
+):
+    service, prepared = prepared_discovery
     service.commit_prepared_interpretation_discovery(prepared)
     committed = service.state.checkpoint_session_state()
 
@@ -159,20 +134,9 @@ def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
 
 
 def test_discovery_commit_validates_cache_payload_before_live_publication(
-    tmp_path: Path,
-) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    plan = service.begin_interpretation_discovery(
-        ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=ApplicationDiscoveryBoundary(
-            publication_generation=0,
-            publication_revision=0,
-            state=ApplicationStateSnapshot.empty(),
-        ),
-    )
-    prepared = service.prepare_interpretation_discovery(plan)
+    prepared_discovery,
+):
+    service, prepared = prepared_discovery
     malformed = replace(
         prepared,
         safe_preview_admissions=(([], object()),),
@@ -192,56 +156,31 @@ def _data_filepath(data: Any) -> str:
     return str(getattr(data, "filepath", ""))
 
 
-def _service() -> tuple[DataInterpretationCommandService, DatasetStateService]:
-    dataset = DatasetStateService(Study())
-    return (
-        DataInterpretationCommandService(
-            dataset,
-            data_filepath=_data_filepath,
-        ),
-        dataset,
+def _service() -> DataInterpretationCommandService:
+    return DataInterpretationCommandService(
+        DatasetStateService(Study()), data_filepath=_data_filepath
     )
 
 
-def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
+def _payload(result: HandlerResult) -> dict[str, Any]:
     assert isinstance(result, tuple)
-    return cast(tuple[str, dict[str, Any]], result)
+    _, payload = result
+    assert isinstance(payload, dict)
+    return payload
 
 
-def _class_value_decisions(
-    class_names: dict[str, str],
-) -> dict[str, dict[str, object]]:
-    return {
-        raw_value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": class_name,
-        }
-        for raw_value, class_name in class_names.items()
-    }
+def _discovery_payload(service, command) -> dict[str, Any]:
+    return _payload(run_discovery(service, command))
 
 
-def _resource_preflight(
-    risk_level: str,
-    paths: list[str] | None = None,
-) -> ResourcePreflightResult:
-    message = f"resource risk: {risk_level}"
-    diagnostics: dict[str, Any] = {"risk_level": risk_level, "message": message}
-    if paths is not None:
-        diagnostics["files"] = [
-            {
-                "path": str(Path(path).resolve()),
-                "file_bytes": Path(path).stat().st_size,
-            }
-            for path in paths
-        ]
-    return ResourcePreflightResult(
-        issues=(message,) if risk_level == "blocking" else (),
-        diagnostics=diagnostics,
-        warnings=(message,) if risk_level == "warning" else (),
-        unknowns=(message,) if risk_level == "unknown" else (),
-    )
+def _scan_payload(service, source):
+    return _discovery_payload(service, ScanSourceCommand(source_path=str(source)))
+
+
+def _discovery_challenge(service, command) -> dict[str, Any]:
+    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
+        run_discovery(service, command)
+    return _resource_challenge(raised.value)
 
 
 def _resource_challenge(exc: resource_guard.ResourceConfirmationRequiredError) -> dict:
@@ -258,9 +197,12 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
 ) -> None:
     eeg_path = tmp_path / "subject.bdf"
     eeg_path.write_bytes(b"header")
-    service, _dataset = _service()
-    candidate = SimpleNamespace(
+    service = _service()
+    candidate = InterpretationCandidate(
         candidate_id="candidate-1",
+        scan_id="scan",
+        source_path=str(eeg_path),
+        source_kind="file",
         selected_eeg_files=[str(eeg_path)],
         label_carriers=[],
         content_identity={},
@@ -274,41 +216,21 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
     monkeypatch.setattr(
         service_module,
         "check_import_resource_preflight",
-        lambda paths: _resource_preflight("safe", paths),
+        lambda paths: resource_preflight("safe", paths),
     )
 
-    preflight, receipt, reused = service._resolve_apply_resource_preflight(
+    preflight, reused = service._resolve_apply_resource_preflight(
         command=ApplyInterpretationCommand(candidate_id="candidate-1"),
         candidate=candidate,
     )
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert receipt is None
     assert reused is False
     assert stages == [
         "Binding reviewed import resource scope",
         "Estimating reviewed import resources",
         "Finalizing reviewed import resource preflight",
     ]
-
-
-def _brainvision_integrity_fixture(
-    tmp_path: Path,
-    *,
-    dependency_suffix: str,
-) -> tuple[Path, Path]:
-    fixture_root = (
-        Path(__file__).resolve().parents[4]
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "multiformat"
-    )
-    stem = "A01T-mini-real"
-    for suffix in (".vhdr", ".eeg", ".vmrk"):
-        source = fixture_root / f"{stem}{suffix}"
-        (tmp_path / source.name).write_bytes(source.read_bytes())
-    return tmp_path / f"{stem}.vhdr", tmp_path / f"{stem}{dependency_suffix}"
 
 
 def _non_bids_interpretation_source(
@@ -324,7 +246,7 @@ def _non_bids_interpretation_source(
         source.write_bytes(b"EDF header only")
         return tmp_path, "folder"
     if source_format == "brainvision":
-        source, _dependency = _brainvision_integrity_fixture(
+        source, _dependency = brainvision_integrity_fixture(
             tmp_path,
             dependency_suffix=".eeg",
         )
@@ -353,33 +275,26 @@ def test_scan_preview_validate_and_clear_are_owned_by_interpretation_service(
     events_path = source_dir / "events.tsv"
     eeg_path.write_bytes(b"not loaded during scan")
     events_path.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
-    service, _dataset = _service()
+    service = _service()
 
-    _scan_message, scan_payload = _expect_payload(
-        service.handle_scan_source(ScanSourceCommand(source_path=str(source_dir))),
-    )
-    _preview_message, preview_payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                choices={
-                    "label_carrier_choices": {
-                        str(events_path): {
-                            "label_field": "trial_type",
-                            "anchor": "onset",
-                            "time_model": "seconds",
-                            "granularity": "trial",
-                            "value_decisions": _class_value_decisions(
-                                {"left": "left hand"}
-                            ),
-                        },
+    scan_payload = _scan_payload(service, source_dir)
+    preview_payload = _discovery_payload(
+        service,
+        PreviewInterpretationCommand(
+            choices={
+                "label_carrier_choices": {
+                    str(events_path): {
+                        "label_field": "trial_type",
+                        "anchor": "onset",
+                        "time_model": "seconds",
+                        "granularity": "trial",
+                        "value_decisions": class_value_decisions({"left": "left hand"}),
                     },
                 },
-            ),
+            },
         ),
     )
-    _validation_message, validation_payload = _expect_payload(
-        service.handle_validate_interpretation(ValidateInterpretationCommand()),
-    )
+    validation_payload = _discovery_payload(service, ValidateInterpretationCommand())
     snapshot = service.snapshot()
 
     assert scan_payload["payload_type"] == "scan_result"
@@ -415,24 +330,20 @@ def test_non_bids_scan_preview_validate_has_no_bids_root_warning(
         tmp_path,
         source_format,
     )
-    service, _dataset = _service()
+    service = _service()
 
-    _scan_message, scan_payload = _expect_payload(
-        service.handle_scan_source(
-            ScanSourceCommand(
-                source_path=str(source_path),
-                source_hint=source_hint,
-            ),
+    scan_payload = _discovery_payload(
+        service,
+        ScanSourceCommand(
+            source_path=str(source_path),
+            source_hint=source_hint,
         ),
     )
-    _preview_message, preview_payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(choices={"skip_labels": True}),
-        ),
+    preview_payload = _discovery_payload(
+        service,
+        PreviewInterpretationCommand(choices={"skip_labels": True}),
     )
-    _validation_message, validation_payload = _expect_payload(
-        service.handle_validate_interpretation(ValidateInterpretationCommand()),
-    )
+    validation_payload = _discovery_payload(service, ValidateInterpretationCommand())
 
     missing_bids_root = (
         "dataset_description.json is missing from the selected BIDS root."
@@ -457,30 +368,28 @@ def test_scan_preview_includes_labels_from_external_folder(
     label_path = label_dir / "sub-01_task-mi_events.tsv"
     eeg_path.write_bytes(b"not loaded during scan")
     label_path.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
-    service, _dataset = _service()
+    service = _service()
 
-    _scan_message, scan_payload = _expect_payload(
-        service.handle_scan_source(
-            ScanSourceCommand(
-                source_path=str(source_dir),
-                label_sources=[str(label_dir)],
-            ),
+    scan_payload = _discovery_payload(
+        service,
+        ScanSourceCommand(
+            source_path=str(source_dir),
+            label_sources=[str(label_dir)],
         ),
     )
-    _preview_message, preview_payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                choices={
-                    "label_carrier_choices": {
-                        str(label_path): {
-                            "label_field": "trial_type",
-                            "anchor": "onset",
-                            "time_model": "seconds",
-                            "granularity": "trial",
-                        },
+    preview_payload = _discovery_payload(
+        service,
+        PreviewInterpretationCommand(
+            choices={
+                "label_carrier_choices": {
+                    str(label_path): {
+                        "label_field": "trial_type",
+                        "anchor": "onset",
+                        "time_model": "seconds",
+                        "granularity": "trial",
                     },
                 },
-            ),
+            },
         ),
     )
     snapshot = service.snapshot()
@@ -518,19 +427,18 @@ def test_review_explicit_file_selection_does_not_scan_unselected_subfolders(
     unrelated_eeg = unrelated_dir / "A01T-mini-real.edf"
     unrelated_eeg.write_bytes(b"not part of the explicit file selection")
     (label_dir / "unrelated.csv").write_text("label\n2\n", encoding="utf-8")
-    service, _dataset = _service()
+    service = _service()
 
-    _message, payload = _expect_payload(
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(source_dir),
-                source_hint="file",
-                choices={
-                    "selected_eeg_files": [
-                        str(path.resolve()) for path in selected_eeg_files
-                    ],
-                },
-            ),
+    payload = _discovery_payload(
+        service,
+        ReviewInterpretationCommand(
+            source_path=str(source_dir),
+            source_hint="file",
+            choices={
+                "selected_eeg_files": [
+                    str(path.resolve()) for path in selected_eeg_files
+                ],
+            },
         ),
     )
 
@@ -556,22 +464,22 @@ def test_folder_preview_materializes_only_the_selected_admitted_eeg_scope(
     unrelated_eeg = nested_dir / "unrelated.edf"
     selected_eeg.write_bytes(b"selected header")
     unrelated_eeg.write_bytes(b"unselected header")
-    service, _dataset = _service()
+    service = _service()
 
-    service.handle_scan_source(
+    run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(source_dir),
             source_hint="folder",
         ),
     )
-    _message, payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(selected_eeg.resolve())],
-                    "label_carrier": "embedded_events",
-                },
-            ),
+    payload = _discovery_payload(
+        service,
+        PreviewInterpretationCommand(
+            choices={
+                "selected_eeg_files": [str(selected_eeg.resolve())],
+                "label_carrier": "embedded_events",
+            },
         ),
     )
 
@@ -584,10 +492,25 @@ def test_folder_preview_materializes_only_the_selected_admitted_eeg_scope(
     assert str(unrelated_eeg.resolve()) not in capability_paths
 
 
+def _blocked_before(monkeypatch, reader, available, action):
+    """The real preflight must reject the command before this reader runs."""
+    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: available)
+    read = Mock(side_effect=pytest.fail.Exception(f"{reader} ran before RAM admission"))
+    monkeypatch.setattr(reader, read)
+    with pytest.raises(PreconditionError) as raised:
+        action()
+    read.assert_not_called()
+    diagnostics = raised.value.diagnostics["resource_preflight"]
+    assert diagnostics["risk_level"] == "blocking"
+    return diagnostics
+
+
+_CANDIDATE_BUILDER = "XBrainLab.backend.application.data_interpretation_service.build_interpretation_candidate"
+
+
 def test_review_blocks_external_label_before_candidate_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path, monkeypatch
+):
     eeg_dir = tmp_path / "eeg"
     label_dir = tmp_path / "labels"
     eeg_dir.mkdir()
@@ -596,183 +519,134 @@ def test_review_blocks_external_label_before_candidate_materialization(
     label_path = label_dir / "subject.mat"
     eeg_path.write_bytes(b"header only")
     label_path.write_bytes(b"large external label carrier")
-    service, _dataset = _service()
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 64)
-
-    def _must_not_materialize(**_kwargs: Any) -> Any:
-        pytest.fail("candidate materialization ran before the blocking RAM preflight")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_service.build_interpretation_candidate",
-        _must_not_materialize,
+    command = ReviewInterpretationCommand(
+        source_path=str(eeg_path), label_sources=[str(label_dir)]
     )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                label_sources=[str(label_dir)],
-            ),
-        )
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
+    service = _service()
+    diagnostics = _blocked_before(
+        monkeypatch, _CANDIDATE_BUILDER, 64, partial(run_discovery, service, command)
+    )
     assert diagnostics["eeg_path_count"] == 1
     assert diagnostics["label_carrier_count"] == 1
     assert diagnostics["label_carrier_file_bytes"] == label_path.stat().st_size
 
 
-def test_review_blocking_mat_preflight_runs_before_loadmat(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    label_path = tmp_path / "subject.mat"
-    eeg_path.write_bytes(b"header only")
-    with label_path.open("wb") as handle:
+@pytest.fixture
+def large_mat(tmp_path):
+    eeg = tmp_path / "subject.fif"
+    label = tmp_path / "subject.mat"
+    eeg.write_bytes(b"header only")
+    with label.open("wb") as handle:
         handle.truncate(1_000_000)
-    service, _dataset = _service()
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
-    loadmat_calls = 0
+    return eeg, label
 
-    eeg_only = resource_guard.check_import_resource_preflight([str(eeg_path)])
-    assert eeg_only.risk_level is resource_guard.ResourceRiskLevel.SAFE
 
-    def _must_not_loadmat(*_args: Any, **_kwargs: Any) -> Any:
-        nonlocal loadmat_calls
-        loadmat_calls += 1
-        pytest.fail("loadmat ran before the blocking RAM preflight")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_label_carriers.loadmat",
-        _must_not_loadmat,
+def test_review_blocking_mat_preflight_runs_before_loadmat(large_mat, monkeypatch):
+    eeg, label = large_mat
+    service = _service()
+    command = ReviewInterpretationCommand(
+        source_path=str(eeg), label_sources=[str(label)]
     )
 
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                label_sources=[str(label_path)],
-            ),
-        )
+    def review():
+        eeg_only = resource_guard.check_import_resource_preflight([str(eeg)])
+        assert eeg_only.risk_level is resource_guard.ResourceRiskLevel.SAFE
+        run_discovery(service, command)
 
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
+    diagnostics = _blocked_before(
+        monkeypatch,
+        "XBrainLab.backend.load_data.label_carriers.loadmat",
+        10_000_000,
+        review,
+    )
     assert diagnostics["label_carrier_count"] == 1
-    assert diagnostics["label_carrier_working_set_bytes"] > label_path.stat().st_size
-    assert loadmat_calls == 0
+    assert diagnostics["label_carrier_working_set_bytes"] > label.stat().st_size
+
+
+@pytest.fixture
+def bids_recording(tmp_path):
+    root = tmp_path / "bids"
+    folder = root / "sub-01" / "eeg"
+    folder.mkdir(parents=True)
+    (root / "dataset_description.json").write_text(
+        json.dumps({"Name": "Resource preflight", "BIDSVersion": "1.9.0"}),
+        encoding="utf-8",
+    )
+    eeg = folder / "sub-01_task-mi_eeg.fif"
+    events = folder / "sub-01_task-mi_events.tsv"
+    eeg.write_bytes(b"header only")
+    events.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
+    return root, eeg, events
 
 
 def test_review_blocking_bids_preflight_runs_before_events_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text(
-        json.dumps({"Name": "Resource preflight", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
-    eeg_path = eeg_dir / "sub-01_task-mi_eeg.fif"
-    events_path = eeg_dir / "sub-01_task-mi_events.tsv"
-    eeg_path.write_bytes(b"header only")
-    events_path.write_text("onset\tduration\ttrial_type\n", encoding="utf-8")
-    with events_path.open("ab") as handle:
+    bids_recording, monkeypatch
+):
+    root, _, events = bids_recording
+    events.write_text("onset\tduration\ttrial_type\n", encoding="utf-8")
+    with events.open("ab") as handle:
         handle.truncate(1_000_000)
-    service, _dataset = _service()
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
-    events_read_calls = 0
-
-    def _must_not_read_events(*_args: Any, **_kwargs: Any) -> Any:
-        nonlocal events_read_calls
-        events_read_calls += 1
-        pytest.fail("events.tsv materialized before the blocking RAM preflight")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_bids._read_events_rows",
-        _must_not_read_events,
+    service = _service()
+    command = ReviewInterpretationCommand(source_path=str(root), source_hint="bids")
+    diagnostics = _blocked_before(
+        monkeypatch,
+        "XBrainLab.backend.load_data.bids._read_events_rows",
+        10_000_000,
+        partial(run_discovery, service, command),
     )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(bids_root),
-                source_hint="bids",
-            ),
-        )
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
     assert diagnostics["label_carrier_count"] == 1
-    assert diagnostics["label_carrier_file_bytes"] == events_path.stat().st_size
-    assert events_read_calls == 0
+    assert diagnostics["label_carrier_file_bytes"] == events.stat().st_size
 
 
-def test_review_blocks_bids_participants_before_scan_tsv_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text(
-        json.dumps({"Name": "Resource preflight", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-mi_eeg.fif").write_bytes(b"header only")
-    (eeg_dir / "sub-01_task-mi_events.tsv").write_text(
-        "onset\ttrial_type\n0\tleft\n",
-        encoding="utf-8",
-    )
-    participants = bids_root / "participants.tsv"
-    participants.write_text("participant_id\n", encoding="utf-8")
-    with participants.open("ab") as handle:
-        handle.truncate(2_000_000)
-    service, _dataset = _service()
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)
-
-    def _must_not_read_tsv(_path: Path) -> list[dict[str, str]]:
-        pytest.fail("participants.tsv was parsed before RAM admission")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_metadata._read_tsv_rows",
-        _must_not_read_tsv,
-    )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(bids_root),
-                source_hint="bids",
-            ),
+@pytest.mark.parametrize(
+    "scenario", ["participants", "participants_warm_cache", "reload_channels"]
+)
+def test_bids_metadata_blocked_before_scan_tsv_materialization(
+    bids_recording, monkeypatch, scenario, tmp_path
+):
+    root, eeg, events = bids_recording
+    service = _service()
+    if scenario == "reload_channels":
+        metadata = eeg.with_name("sub-01_task-mi_channels.tsv")
+        metadata.write_text("name\tstatus\n", encoding="utf-8")
+        recipe = _write_recipe(
+            tmp_path,
+            eeg,
+            source_path=str(root),
+            source_kind="bids",
+            label_carriers=[str(events)],
         )
 
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
+        action = partial(_reload, service, recipe)
+    else:
+        command = ReviewInterpretationCommand(source_path=str(root), source_hint="bids")
+        if scenario == "participants_warm_cache":
+            run_discovery(service, command)
+            repeated = _discovery_payload(service, command)
+            assert repeated["resource_preflight"]["admission_cache_reused"] is True
+        metadata = root / "participants.tsv"
+        metadata.write_text("participant_id\n", encoding="utf-8")
+
+        action = partial(run_discovery, service, command)
+    with metadata.open("ab") as handle:
+        handle.truncate(2_000_000)
+    diagnostics = _blocked_before(
+        monkeypatch,
+        "XBrainLab.backend.load_data.metadata._read_tsv_rows",
+        100_000_000,
+        action,
+    )
     assert diagnostics["scan_metadata_count"] == 2
-    assert str(participants.resolve()) in {
-        item["path"] for item in diagnostics["files"]
-    }
+    assert str(metadata.resolve()) in {item["path"] for item in diagnostics["files"]}
 
 
 def test_review_keeps_preflight_bids_summary_separate_from_admitted_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text(
-        json.dumps({"Name": "Admitted review", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
+    bids_recording, monkeypatch
+):
+    bids_root, eeg_path, events_path = bids_recording
     participants = bids_root / "participants.tsv"
     participants.write_text("participant_id\tage\nsub-01\t25\n", encoding="utf-8")
-    eeg_path = eeg_dir / "sub-01_task-mi_eeg.fif"
-    events_path = eeg_dir / "sub-01_task-mi_events.tsv"
-    channels_path = eeg_dir / "sub-01_task-mi_channels.tsv"
-    eeg_path.write_bytes(b"header only")
+    channels_path = eeg_path.with_name("sub-01_task-mi_channels.tsv")
     events_path.write_text(
         "onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8"
     )
@@ -790,26 +664,25 @@ def test_review_keeps_preflight_bids_summary_separate_from_admitted_materializat
         return original_summary(*args, **kwargs)
 
     monkeypatch.setattr(scan_module, "_bids_summary", _tracked_summary)
-    service, _dataset = _service()
+    service = _service()
 
-    _message, payload = _expect_payload(
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(bids_root),
-                source_hint="bids",
-                choices={
-                    "label_carrier_choices": {
-                        str(events_path.resolve()): {
-                            "label_field": "trial_type",
-                            "anchor": "onset",
-                            "time_model": "seconds",
-                            "granularity": "trial",
-                            "value_decisions": _class_value_decisions({"left": "left"}),
-                        },
+    payload = _discovery_payload(
+        service,
+        ReviewInterpretationCommand(
+            source_path=str(bids_root),
+            source_hint="bids",
+            choices={
+                "label_carrier_choices": {
+                    str(events_path.resolve()): {
+                        "label_field": "trial_type",
+                        "anchor": "onset",
+                        "time_model": "seconds",
+                        "granularity": "trial",
+                        "value_decisions": class_value_decisions({"left": "left"}),
                     },
                 },
-            )
-        )
+            },
+        ),
     )
 
     assert summaries == [(False, False), (True, True)]
@@ -819,92 +692,20 @@ def test_review_keeps_preflight_bids_summary_separate_from_admitted_materializat
     ]
 
 
-def test_reload_blocks_bids_channels_before_scan_tsv_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text(
-        json.dumps({"Name": "Resource preflight", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
-    eeg_path = eeg_dir / "sub-01_task-mi_eeg.fif"
-    events_path = eeg_dir / "sub-01_task-mi_events.tsv"
-    channels = eeg_dir / "sub-01_task-mi_channels.tsv"
-    eeg_path.write_bytes(b"header only")
-    events_path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    channels.write_text("name\tstatus\n", encoding="utf-8")
-    with channels.open("ab") as handle:
-        handle.truncate(2_000_000)
-    recipe_path = tmp_path / "recipe.json"
-    recipe_path.write_text(
-        json.dumps(
-            {
-                "recipe_id": "recipe-1",
-                "interpretation_id": "interpretation-1",
-                "source_path": str(bids_root),
-                "source_kind": "bids",
-                "selected_eeg_files": [str(eeg_path)],
-                "label_carriers": [str(events_path)],
-            },
-        ),
-        encoding="utf-8",
-    )
-    service, _dataset = _service()
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)
-
-    def _must_not_read_tsv(_path: Path) -> list[dict[str, str]]:
-        pytest.fail("channels.tsv was parsed before RAM admission")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_metadata._read_tsv_rows",
-        _must_not_read_tsv,
-    )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        )
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
-    assert diagnostics["scan_metadata_count"] == 2
-    assert str(channels.resolve()) in {item["path"] for item in diagnostics["files"]}
-
-
 def test_preview_blocks_external_label_before_candidate_materialization(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    label_path = tmp_path / "subject.mat"
-    eeg_path.write_bytes(b"header only")
-    with label_path.open("wb") as handle:
-        handle.truncate(1_000_000)
-    service, _dataset = _service()
-    service.handle_scan_source(
-        ScanSourceCommand(
-            source_path=str(eeg_path),
-            label_sources=[str(label_path)],
-        ),
+    large_mat, monkeypatch
+):
+    eeg, label = large_mat
+    service = _service()
+    run_discovery(
+        service, ScanSourceCommand(source_path=str(eeg), label_sources=[str(label)])
     )
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
-
-    def _must_not_materialize(**_kwargs: Any) -> Any:
-        pytest.fail("candidate materialization ran before the blocking RAM preflight")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_service.build_interpretation_candidate",
-        _must_not_materialize,
+    diagnostics = _blocked_before(
+        monkeypatch,
+        _CANDIDATE_BUILDER,
+        10_000_000,
+        lambda: run_discovery(service, PreviewInterpretationCommand()),
     )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_preview_interpretation(PreviewInterpretationCommand())
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
     assert diagnostics["label_carrier_count"] == 1
 
 
@@ -912,75 +713,59 @@ def test_preview_blocks_unbounded_compressed_set_before_internal_event_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
-    set_path = tmp_path / "opaque-compressed.set"
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "opaque": np.zeros(3_000_000, dtype=np.uint8),
-                "data": np.zeros((2, 100), dtype=np.float32),
-                "nbchan": 2.0,
-                "pnts": 100.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
+    set_path = write_opaque_compressed_set(tmp_path)
+    service = _service()
+    run_discovery(
+        service, ScanSourceCommand(source_path=str(set_path), source_hint="file")
     )
-    service, _dataset = _service()
-    service.handle_scan_source(
-        ScanSourceCommand(source_path=str(set_path), source_hint="file")
+    command = PreviewInterpretationCommand(choices={"label_carrier": "embedded_events"})
+    diagnostics = _blocked_before(
+        monkeypatch,
+        _CANDIDATE_BUILDER,
+        10**12,
+        partial(run_discovery, service, command),
     )
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10**12)
-
-    def _must_not_materialize(**_kwargs: Any) -> Any:
-        pytest.fail("internal-event preview ran before bounded SET preflight")
-
-    monkeypatch.setattr(
-        service_module,
-        "build_interpretation_candidate",
-        _must_not_materialize,
-    )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(choices={"label_carrier": "embedded_events"})
-        )
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
     assert diagnostics["files"][0]["size_bound_known"] is False
 
 
-def test_preview_skip_labels_excludes_carrier_from_resource_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    label_path = tmp_path / "subject.mat"
-    eeg_path.write_bytes(b"header only")
-    with label_path.open("wb") as handle:
-        handle.truncate(1_000_000)
-    service, _dataset = _service()
-    service.handle_scan_source(
+def _scan_recording_with_labels(eeg_path: Path, label_path: Path):
+    service = _service()
+    run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(eeg_path),
             label_sources=[str(label_path)],
         ),
     )
+    return service
+
+
+def test_preview_skip_labels_excludes_carrier_from_resource_scope(
+    large_mat, monkeypatch
+):
+    eeg_path, label_path = large_mat
+    service = _scan_recording_with_labels(eeg_path, label_path)
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
 
-    _message, payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(choices={"skip_labels": True}),
-        ),
+    payload = _discovery_payload(
+        service,
+        PreviewInterpretationCommand(choices={"skip_labels": True}),
     )
 
     assert payload["resource_preflight"]["risk_level"] == "safe"
     assert payload["resource_preflight"]["label_carrier_count"] == 0
     assert payload["candidate"]["label_carriers"] == []
+
+
+def _record_preflight_scopes(monkeypatch, risk="safe"):
+    scopes: list[tuple[str, ...]] = []
+
+    def check(paths):
+        scopes.append(tuple(paths))
+        return resource_preflight(risk, None if risk == "blocking" else paths)
+
+    monkeypatch.setattr(service_module, "check_import_resource_preflight", check)
+    return scopes
 
 
 def test_review_warning_requires_confirmation_before_materializing_deduped_labels(
@@ -993,226 +778,126 @@ def test_review_warning_requires_confirmation_before_materializing_deduped_label
     label_path = source_dir / "subject_events.tsv"
     eeg_path.write_bytes(b"header only")
     label_path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    service, _dataset = _service()
-    checked_scopes: list[tuple[str, ...]] = []
-    materialized = 0
-
-    def _check(paths: list[str]) -> ResourcePreflightResult:
-        checked_scopes.append(tuple(paths))
-        return _resource_preflight("warning", paths)
-
-    original_builder = build_interpretation_candidate
-
-    def _build(**kwargs: Any) -> Any:
-        nonlocal materialized
-        materialized += 1
-        return original_builder(**kwargs)
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_service.check_import_resource_preflight",
-        _check,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_service.build_interpretation_candidate",
-        _build,
+    service = _service()
+    scopes = _record_preflight_scopes(monkeypatch, "warning")
+    build = Mock(wraps=build_interpretation_candidate)
+    monkeypatch.setattr(service_module, "build_interpretation_candidate", build)
+    challenge = _discovery_challenge(
+        service,
+        _review(eeg_path, label_sources=[str(label_path), str(source_dir)]),
     )
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                label_sources=[str(label_path), str(source_dir)],
-            ),
-        )
-
-    assert materialized == 0
-    assert len(checked_scopes) == 1
+    build.assert_not_called()
+    [initial_scope] = scopes
     assert_filesystem_path_lists_equal(
-        checked_scopes[0],
+        initial_scope,
         [eeg_path, label_path],
     )
-    challenge = _resource_challenge(raised.value)
     assert challenge["command_name"] == "review_interpretation"
 
-    _message, payload = _expect_payload(
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                label_sources=[str(label_path), str(source_dir)],
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge["challenge_id"],
-            ),
-        ),
+    payload = _discovery_payload(
+        service,
+        _review(eeg_path, challenge, label_sources=[str(label_path), str(source_dir)]),
     )
 
-    assert materialized == 1
-    assert len(checked_scopes) == 2
+    build.assert_called_once()
+    assert scopes == [initial_scope, initial_scope]
     assert payload["resource_preflight"]["risk_level"] == "warning"
     assert payload["resource_preflight"]["confirmation_receipt_reused"] is True
 
 
+@pytest.fixture(name="eeg_path")
+def _eeg_path(tmp_path):
+    path = tmp_path / "subject.fif"
+    path.write_bytes(b"header only")
+    return path
+
+
 def test_review_warning_naked_boolean_and_replay_fail_closed_with_fresh_receipt(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    materialized = 0
-    original_builder = build_interpretation_candidate
+    service = _service()
+    track_preflight(monkeypatch, risk="warning")
+    build = Mock(wraps=build_interpretation_candidate)
+    monkeypatch.setattr(service_module, "build_interpretation_candidate", build)
 
-    def _check(paths: list[str]) -> ResourcePreflightResult:
-        return _resource_preflight("warning", paths)
+    first_challenge = _discovery_challenge(service, _review(eeg_path))
 
-    def _build(**kwargs: Any) -> Any:
-        nonlocal materialized
-        materialized += 1
-        return original_builder(**kwargs)
-
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", _check)
-    monkeypatch.setattr(service_module, "build_interpretation_candidate", _build)
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(source_path=str(eeg_path))
-        )
-    first_challenge = _resource_challenge(first.value)
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as naked:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-            )
-        )
-    naked_challenge = _resource_challenge(naked.value)
-    assert naked_challenge["challenge_id"] != first_challenge["challenge_id"]
-    assert materialized == 0
-
-    _message, payload = _expect_payload(
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=naked_challenge["challenge_id"],
-            )
-        )
+    naked_challenge = _discovery_challenge(
+        service,
+        _review(eeg_path, resource_preflight_confirmed=True),
     )
-    assert payload["resource_preflight"]["confirmation_receipt_reused"] is True
-    assert materialized == 1
+    assert naked_challenge["challenge_id"] != first_challenge["challenge_id"]
+    build.assert_not_called()
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as replayed:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=naked_challenge["challenge_id"],
-            )
-        )
-    replay_challenge = _resource_challenge(replayed.value)
+    payload = _discovery_payload(service, _review(eeg_path, naked_challenge))
+    assert payload["resource_preflight"]["confirmation_receipt_reused"] is True
+    build.assert_called_once()
+
+    replay_challenge = _discovery_challenge(service, _review(eeg_path, naked_challenge))
     assert replay_challenge["challenge_id"] != naked_challenge["challenge_id"]
-    assert materialized == 1
+    build.assert_called_once()
 
 
 def test_review_warning_receipt_is_discarded_when_presented_on_safe_retry(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
+    service = _service()
     risk_levels = iter(("warning", "safe", "warning"))
 
     monkeypatch.setattr(
         service_module,
         "check_import_resource_preflight",
-        lambda paths: _resource_preflight(next(risk_levels), paths),
+        lambda paths: resource_preflight(next(risk_levels), paths),
     )
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(source_path=str(eeg_path))
-        )
-    first_challenge = _resource_challenge(first.value)
+    first_challenge = _discovery_challenge(service, _review(eeg_path))
 
-    _expect_payload(
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
+    _discovery_payload(service, _review(eeg_path, first_challenge))
+
+    stale_challenge = _discovery_challenge(service, _review(eeg_path, first_challenge))
+
+    assert stale_challenge["challenge_id"] != first_challenge["challenge_id"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "fingerprint"),
+    [("choices", "configuration_fingerprint"), ("recording", "scope_fingerprint")],
+)
+def test_review_warning_receipt_is_bound_to_source_and_choices(
+    tmp_path, monkeypatch, changed, fingerprint
+):
+    first = tmp_path / "first.fif"
+    second = tmp_path / "second.fif"
+    first.write_bytes(b"first header")
+    second.write_bytes(b"second header")
+    service = _service()
+    track_preflight(monkeypatch, risk="warning")
+    initial = (
+        _review(first, choices={"skip_labels": False})
+        if changed == "choices"
+        else _review(first)
     )
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as stale:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
-
-    assert (
-        _resource_challenge(stale.value)["challenge_id"]
-        != first_challenge["challenge_id"]
+    challenge = _discovery_challenge(service, initial)
+    retry = (
+        _review(first, challenge, choices={"skip_labels": True})
+        if changed == "choices"
+        else _review(second, challenge)
     )
-
-
-def test_review_warning_receipt_is_bound_to_deterministic_choices(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                choices={"skip_labels": False},
-            )
-        )
-    first_challenge = _resource_challenge(first.value)
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                choices={"skip_labels": True},
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
-    changed_challenge = _resource_challenge(changed.value)
-
-    assert changed_challenge["challenge_id"] != first_challenge["challenge_id"]
-    assert (
-        changed_challenge["configuration_fingerprint"]
-        != first_challenge["configuration_fingerprint"]
-    )
+    new = _discovery_challenge(service, retry)
+    assert new["challenge_id"] != challenge["challenge_id"]
+    assert new[fingerprint] != challenge[fingerprint]
     assert service.snapshot().has_preview is False
 
 
 def test_review_warning_receipt_choice_fingerprint_is_order_independent(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    service = _service()
+    track_preflight(monkeypatch, risk="warning")
     first_choices = {
         "skip_labels": False,
         "metadata_overrides": {
@@ -1226,23 +911,15 @@ def test_review_warning_receipt_choice_fingerprint_is_order_independent(
         "skip_labels": False,
     }
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                choices=first_choices,
-            )
-        )
-    first_challenge = _resource_challenge(first.value)
+    first_challenge = _discovery_challenge(
+        service,
+        _review(eeg_path, choices=first_choices),
+    )
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as reordered:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                choices=reordered_choices,
-            )
-        )
-    reordered_challenge = _resource_challenge(reordered.value)
+    reordered_challenge = _discovery_challenge(
+        service,
+        _review(eeg_path, choices=reordered_choices),
+    )
 
     assert reordered_challenge["challenge_id"] == first_challenge["challenge_id"]
     assert (
@@ -1251,72 +928,23 @@ def test_review_warning_receipt_choice_fingerprint_is_order_independent(
     )
 
 
-def test_review_warning_receipt_rejects_changed_source_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first_eeg = tmp_path / "first.fif"
-    second_eeg = tmp_path / "second.fif"
-    first_eeg.write_bytes(b"first header")
-    second_eeg.write_bytes(b"second header")
-    service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(source_path=str(first_eeg))
-        )
-    first_challenge = _resource_challenge(first.value)
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(second_eeg),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
-    changed_challenge = _resource_challenge(changed.value)
-
-    assert changed_challenge["challenge_id"] != first_challenge["challenge_id"]
-    assert (
-        changed_challenge["scope_fingerprint"] != first_challenge["scope_fingerprint"]
-    )
-    assert service.snapshot().has_preview is False
-
-
 def test_review_warning_receipt_cannot_authorize_preview_command(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    service.handle_scan_source(ScanSourceCommand(source_path=str(eeg_path)))
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
+    service = _service()
+    run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
+    track_preflight(monkeypatch, risk="warning")
+
+    review_challenge = _discovery_challenge(service, _review(eeg_path))
+
+    preview_challenge = _discovery_challenge(
+        service,
+        PreviewInterpretationCommand(
+            resource_preflight_confirmed=True,
+            resource_preflight_token=review_challenge["challenge_id"],
+        ),
     )
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as review:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(source_path=str(eeg_path))
-        )
-    review_challenge = _resource_challenge(review.value)
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as preview:
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                resource_preflight_confirmed=True,
-                resource_preflight_token=review_challenge["challenge_id"],
-            )
-        )
-    preview_challenge = _resource_challenge(preview.value)
 
     assert review_challenge["command_name"] == "review_interpretation"
     assert preview_challenge["command_name"] == "preview_interpretation"
@@ -1332,36 +960,25 @@ def test_preview_warning_receipt_is_bound_to_exact_scan_candidate(
     second_eeg = tmp_path / "second.fif"
     first_eeg.write_bytes(b"first header")
     second_eeg.write_bytes(b"second header")
-    service, _dataset = _service()
-    _message, first_scan_payload = _expect_payload(
-        service.handle_scan_source(ScanSourceCommand(source_path=str(first_eeg)))
-    )
+    service = _service()
+    first_scan_payload = _scan_payload(service, first_eeg)
     first_scan_id = first_scan_payload["scan_result"]["scan_id"]
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
+    track_preflight(monkeypatch, risk="warning")
+
+    first_challenge = _discovery_challenge(
+        service, PreviewInterpretationCommand(scan_id=first_scan_id)
     )
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(scan_id=first_scan_id)
-        )
-    first_challenge = _resource_challenge(first.value)
-
-    _message, second_scan_payload = _expect_payload(
-        service.handle_scan_source(ScanSourceCommand(source_path=str(second_eeg)))
-    )
+    second_scan_payload = _scan_payload(service, second_eeg)
     second_scan_id = second_scan_payload["scan_result"]["scan_id"]
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                scan_id=second_scan_id,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
-    changed_challenge = _resource_challenge(changed.value)
+    changed_challenge = _discovery_challenge(
+        service,
+        PreviewInterpretationCommand(
+            scan_id=second_scan_id,
+            resource_preflight_confirmed=True,
+            resource_preflight_token=first_challenge["challenge_id"],
+        ),
+    )
 
     assert first_challenge["candidate_id"] == first_scan_id
     assert changed_challenge["candidate_id"] == second_scan_id
@@ -1373,123 +990,66 @@ def test_review_warning_receipts_evict_oldest_after_authority_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    service = _service()
+    track_preflight(monkeypatch, risk="warning")
     challenges: list[tuple[Path, dict[str, Any]]] = []
-    for index in range(INTERPRETATION_PREFLIGHT_RECEIPT_LIMIT + 1):
+    for index in range(DEFAULT_RESOURCE_RECEIPT_LIMIT + 1):
         eeg_path = tmp_path / f"subject-{index}.fif"
         eeg_path.write_bytes(f"header-{index}".encode())
-        with pytest.raises(
-            resource_guard.ResourceConfirmationRequiredError
-        ) as challenged:
-            service.handle_review_interpretation(
-                ReviewInterpretationCommand(source_path=str(eeg_path))
-            )
-        challenges.append((eeg_path, _resource_challenge(challenged.value)))
+        challenge = _discovery_challenge(service, _review(eeg_path))
+        challenges.append((eeg_path, challenge))
 
     oldest_path, oldest_challenge = challenges[0]
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as evicted:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(oldest_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=oldest_challenge["challenge_id"],
-            )
-        )
-
-    assert (
-        _resource_challenge(evicted.value)["challenge_id"]
-        != oldest_challenge["challenge_id"]
+    evicted_challenge = _discovery_challenge(
+        service, _review(oldest_path, oldest_challenge)
     )
+
+    assert evicted_challenge["challenge_id"] != oldest_challenge["challenge_id"]
     assert service.snapshot().has_preview is False
 
 
 def test_preview_warning_receipt_expires_before_candidate_materialization(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
     monotonic_now = 100.0
     monkeypatch.setattr(service_module.time, "monotonic", lambda: monotonic_now)
-    service, _dataset = _service()
-    service.handle_scan_source(ScanSourceCommand(source_path=str(eeg_path)))
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
+    service = _service()
+    run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
+    track_preflight(monkeypatch, risk="warning")
+
+    first_challenge = _discovery_challenge(service, PreviewInterpretationCommand())
+
+    monotonic_now += DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS + 1.0
+    expired_challenge = _discovery_challenge(
+        service,
+        PreviewInterpretationCommand(
+            resource_preflight_confirmed=True,
+            resource_preflight_token=first_challenge["challenge_id"],
+        ),
     )
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_preview_interpretation(PreviewInterpretationCommand())
-    first_challenge = _resource_challenge(first.value)
-
-    monotonic_now += INTERPRETATION_PREFLIGHT_RECEIPT_TTL_SECONDS + 1.0
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as expired:
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
-    expired_challenge = _resource_challenge(expired.value)
 
     assert expired_challenge["challenge_id"] != first_challenge["challenge_id"]
     assert service.snapshot().has_preview is False
 
 
 def test_review_warning_receipt_is_consumed_before_candidate_build_failure(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    service = _service()
+    track_preflight(monkeypatch, risk="warning")
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(source_path=str(eeg_path))
-        )
-    challenge = _resource_challenge(first.value)
+    challenge = _discovery_challenge(service, _review(eeg_path))
 
-    build_calls = 0
-
-    def _fail_build(**_kwargs: Any) -> Any:
-        nonlocal build_calls
-        build_calls += 1
-        raise RuntimeError("candidate build failed")
-
-    monkeypatch.setattr(service_module, "build_interpretation_candidate", _fail_build)
+    build = Mock(side_effect=RuntimeError("candidate build failed"))
+    monkeypatch.setattr(service_module, "build_interpretation_candidate", build)
     with pytest.raises(RuntimeError, match="candidate build failed"):
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge["challenge_id"],
-            )
-        )
+        run_discovery(service, _review(eeg_path, challenge))
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as replayed:
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge["challenge_id"],
-            )
-        )
-    assert (
-        _resource_challenge(replayed.value)["challenge_id"] != challenge["challenge_id"]
-    )
-    assert build_calls == 1
+    replay_challenge = _discovery_challenge(service, _review(eeg_path, challenge))
+    assert replay_challenge["challenge_id"] != challenge["challenge_id"]
+    build.assert_called_once()
 
 
 def test_review_preflight_combines_auto_and_user_added_label_carriers(
@@ -1506,28 +1066,20 @@ def test_review_preflight_combines_auto_and_user_added_label_carriers(
     eeg_path.write_bytes(b"header only")
     auto_label.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
     user_label.write_text("label\nleft\n", encoding="utf-8")
-    service, _dataset = _service()
-    checked_scopes: list[tuple[str, ...]] = []
+    service = _service()
+    scopes = _record_preflight_scopes(monkeypatch)
 
-    def _check(paths: list[str]) -> ResourcePreflightResult:
-        checked_scopes.append(tuple(paths))
-        return _resource_preflight("safe", paths)
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_service.check_import_resource_preflight",
-        _check,
-    )
-
-    service.handle_review_interpretation(
+    run_discovery(
+        service,
         ReviewInterpretationCommand(
             source_path=str(eeg_path),
             label_sources=[str(label_dir), str(user_label)],
         ),
     )
 
-    assert len(checked_scopes) == 1
-    assert len(checked_scopes[0]) == 3
-    assert set(checked_scopes[0]) == {
+    [paths] = scopes
+    assert len(paths) == 3
+    assert set(paths) == {
         str(eeg_path.resolve()),
         str(auto_label.resolve()),
         str(user_label.resolve()),
@@ -1535,18 +1087,15 @@ def test_review_preflight_combines_auto_and_user_added_label_carriers(
 
 
 def test_current_review_returns_exact_serialized_review_without_rescanning(
-    tmp_path: Path,
+    eeg_path: Path,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    _message, payload = _expect_payload(
-        service.handle_review_interpretation(
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                choices={"metadata_overrides": {str(eeg_path): {"subject": "01"}}},
-            )
-        )
+    service = _service()
+    payload = _discovery_payload(
+        service,
+        ReviewInterpretationCommand(
+            source_path=str(eeg_path),
+            choices={"metadata_overrides": {str(eeg_path): {"subject": "01"}}},
+        ),
     )
 
     review = service.current_review()
@@ -1561,44 +1110,127 @@ def test_current_review_returns_exact_serialized_review_without_rescanning(
     assert review["validation_decision"] == payload["validation_decision"]
 
 
-def test_reload_skip_label_recipe_does_not_rescan_external_label_sources(
-    tmp_path: Path,
-) -> None:
-    source_dir = tmp_path / "eeg"
-    label_dir = tmp_path / "labels"
-    source_dir.mkdir()
-    label_dir.mkdir()
-    eeg_path = source_dir / "sub-01_task-mi_raw.fif"
-    label_path = label_dir / "sub-01_task-mi_events.tsv"
-    recipe_path = tmp_path / "skip-labels-recipe.json"
-    eeg_path.write_bytes(b"not loaded during scan")
-    label_path.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
-    recipe_path.write_text(
-        json.dumps(
-            {
-                "recipe_id": "recipe-1",
-                "interpretation_id": "interp-1",
-                "source_path": str(source_dir),
-                "source_kind": "folder",
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-                "label_sources": [str(label_dir)],
-                "label_carriers": [str(label_path)],
-                "label_carrier_plan": [{"path": str(label_path)}],
-                "label_carrier": "external_files",
-                "event_roles": {"trial_type": "class cue"},
-                "class_map": {"left": "left hand"},
-            },
-        ),
-        encoding="utf-8",
+def _reload(service, recipe: Path) -> HandlerResult:
+    return service.handle_reload_interpretation_recipe(
+        ReloadInterpretationRecipeCommand(recipe_path=str(recipe))
     )
-    service, _dataset = _service()
 
-    _message, payload = _expect_payload(
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        ),
+
+def _write_recipe(tmp_path: Path, eeg: Path, **fields) -> Path:
+    recipe = tmp_path / "recipe.json"
+    payload = {
+        "recipe_id": "recipe-1",
+        "interpretation_id": "interpretation-1",
+        "source_path": str(eeg),
+        "source_kind": "file",
+        "selected_eeg_files": [str(eeg)],
+        **fields,
+    }
+    recipe.write_text(json.dumps(payload), encoding="utf-8")
+    return recipe
+
+
+def _skip_recipe(tmp_path: Path, **fields) -> Path:
+    eeg = tmp_path / "subject.fif"
+    eeg.write_bytes(b"header only")
+    return _write_recipe(tmp_path, eeg, skip_labels=True, **fields)
+
+
+def test_recipe_reload_compares_only_the_reviewed_recordings(tmp_path: Path) -> None:
+    import mne
+    import numpy as np
+
+    from XBrainLab.backend.load_data.recipe import ImportRecipe
+
+    eeg = tmp_path / "sub-01_raw.fif"
+    other_eeg = tmp_path / "sub-02_raw.fif"
+    raw = mne.io.RawArray(
+        np.zeros((1, 128)),
+        mne.create_info(["Cz"], 128, "eeg"),
+        verbose=False,
     )
+    raw.save(eeg, verbose=False)
+    raw.save(other_eeg, verbose=False)
+    recipe_path = tmp_path / "subject-01.json"
+    ImportRecipe(
+        recipe_id="subset",
+        interpretation_id="reviewed",
+        source_path=str(tmp_path),
+        source_kind="folder",
+        selected_eeg_files=[str(eeg)],
+        skip_labels=True,
+    ).write_json(str(recipe_path))
+
+    service = _service()
+    payload = _payload(_reload(service, recipe_path))
+    summary = payload["preview"]["recipe_reload_summary"]
+    assert payload["preview"]["selected_eeg_files"] == [str(eeg)]
+    assert summary["status"] == "matched", summary["diff_rows"]
+    assert summary["eeg_file_remap_options"] == []
+
+
+def test_apply_without_labels_clears_stale_embedded_choices_for_epoch(tmp_path: Path):
+    eeg = tmp_path / "subject_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    service = ApplicationService(Study())
+    try:
+        review = service.execute(
+            ReviewInterpretationCommand(
+                source_path=str(eeg),
+                choices={
+                    "skip_labels": True,
+                    "label_carrier": "embedded_events",
+                    "excluded_label_carriers": ["previous.csv"],
+                    "internal_event_selection": {"label_event_codes": ["left"]},
+                    "class_map": {"left": "Left"},
+                },
+            )
+        )
+        assert review.ok, review.message
+        result = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert result.ok, result.message
+        handoff = result.state.interpretation.epoch_handoff
+        assert handoff["label_source"] == "none"
+        applied = result.diagnostics["applied_interpretation"]
+        assert applied["skip_labels"] is True
+        assert applied["label_carrier"] == ""
+        assert applied["excluded_label_carriers"] == []
+        assert applied["class_map"] == {}
+    finally:
+        service.close()
+
+
+def _external_recipe(tmp_path, eeg_path, label_path, **fields):
+    return _write_recipe(
+        tmp_path,
+        eeg_path,
+        interpretation_id="interp-1",
+        source_path=str(eeg_path.parent),
+        source_kind="folder",
+        label_sources=[str(label_path.parent)],
+        label_carriers=[str(label_path)],
+        label_carrier_plan=[{"path": str(label_path)}],
+        label_carrier="external_files",
+        **fields,
+    )
+
+
+def test_reload_skip_label_recipe_does_not_rescan_external_label_sources(tmp_path):
+    eeg = tmp_path / "eeg" / "sub-01_task-mi_raw.fif"
+    labels = tmp_path / "labels" / "sub-01_task-mi_events.tsv"
+    eeg.parent.mkdir()
+    labels.parent.mkdir()
+    eeg.write_bytes(b"not loaded during scan")
+    labels.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
+    recipe = _external_recipe(
+        tmp_path,
+        eeg,
+        labels,
+        skip_labels=True,
+        event_roles={"trial_type": "class cue"},
+        class_map={"left": "left hand"},
+    )
+    payload = _payload(_reload(_service(), recipe))
 
     assert payload["scan_result"]["label_sources"] == []
     assert payload["scan_result"]["label_carriers"] == []
@@ -1607,6 +1239,54 @@ def test_reload_skip_label_recipe_does_not_rescan_external_label_sources(
     assert payload["candidate"]["class_map"] == {}
     assert payload["candidate"]["choices"]["skip_labels"] is True
     assert "label_carrier" not in payload["candidate"]["choices"]
+
+
+def test_reload_reads_recipe_once_for_both_confirmation_and_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _skip_recipe(tmp_path)
+    original = Path.open
+    reads = []
+
+    def observe(path, mode="r", *args, **kwargs):
+        if path == source and "r" in mode:
+            reads.append(mode)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe)
+    payload = _payload(_reload(_service(), source))
+    assert payload["recipe"]["recipe_id"] == "recipe-1"
+    assert reads == ["rb"]
+
+
+def test_new_scan_avoids_copying_history_but_keeps_old_candidate_addressable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service()
+    _reload(service, _skip_recipe(tmp_path))
+    previous = service.state.resolve_candidate(None)
+    review = service.current_review()
+    run_discovery(
+        service, ScanSourceCommand(source_path=previous.source_path, catalog_only=True)
+    )
+    assert service.current_review() == review
+
+    def unexpected_copy(*_args):
+        pytest.fail("new scan copied a previous review")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            InterpretationCandidate, "__deepcopy__", unexpected_copy, raising=False
+        )
+        run_discovery(service, ScanSourceCommand(source_path=previous.source_path))
+
+    assert service.state.resolve_candidate(previous.candidate_id) == previous
+    run_discovery(
+        service, ValidateInterpretationCommand(candidate_id=previous.candidate_id)
+    )
+    assert service.state.resolve_validation_decision(previous.candidate_id) is not None
+    with pytest.raises(PreconditionError, match="No Data Import review"):
+        service.current_review()
 
 
 def test_reload_recipe_blocks_large_label_before_candidate_materialization(
@@ -1619,138 +1299,60 @@ def test_reload_recipe_blocks_large_label_before_candidate_materialization(
     label_dir.mkdir()
     eeg_path = source_dir / "subject.fif"
     label_path = label_dir / "subject.mat"
-    recipe_path = tmp_path / "recipe.json"
     eeg_path.write_bytes(b"header only")
     with label_path.open("wb") as handle:
         handle.truncate(1_000_000)
-    recipe_path.write_text(
-        json.dumps(
-            {
-                "recipe_id": "recipe-1",
-                "interpretation_id": "interp-1",
-                "source_path": str(source_dir),
-                "source_kind": "folder",
-                "selected_eeg_files": [str(eeg_path)],
-                "label_sources": [str(label_dir)],
-                "label_carriers": [str(label_path)],
-                "label_carrier_plan": [{"path": str(label_path)}],
-                "label_carrier": "external_files",
-            }
-        ),
-        encoding="utf-8",
+    recipe_path = _external_recipe(tmp_path, eeg_path, label_path)
+    service = _service()
+    diagnostics = _blocked_before(
+        monkeypatch,
+        _CANDIDATE_BUILDER,
+        10_000_000,
+        partial(_reload, service, recipe_path),
     )
-    service, _dataset = _service()
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
-
-    def _must_not_materialize(**_kwargs: Any) -> Any:
-        pytest.fail("recipe candidate materialized before the blocking RAM preflight")
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_service.build_interpretation_candidate",
-        _must_not_materialize,
-    )
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        )
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
-    assert diagnostics["risk_level"] == "blocking"
     assert diagnostics["label_carrier_count"] == 1
 
 
-def test_reload_rejects_oversized_recipe_before_json_loader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recipe_path = tmp_path / "oversized-recipe.json"
-    recipe_path.write_text("{}", encoding="utf-8")
-    with recipe_path.open("ab") as handle:
-        handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 1)
-    service, _dataset = _service()
-
-    def _must_not_load_recipe(_path: str) -> Any:
-        pytest.fail("oversized recipe reached the full JSON loader")
-
-    monkeypatch.setattr(service_module, "load_import_recipe", _must_not_load_recipe)
-
-    with pytest.raises(PreconditionError) as raised:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        )
-
-    diagnostics = raised.value.diagnostics["recipe_input"]
-    assert diagnostics["risk_level"] == "blocking"
-    assert diagnostics["file_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES + 1
-    assert diagnostics["max_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES
-    assert "smaller recipe" in raised.value.message.lower()
-    assert service.snapshot().has_scan_result is False
-
-
-def test_reload_admits_recipe_before_json_loader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize(
+    "oversized", [True, False], ids=["size-limit", "resource-limit"]
+)
+def test_reload_admits_recipe_before_json_loader(tmp_path, monkeypatch, oversized):
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_text("{}", encoding="utf-8")
-    checked_scopes: list[tuple[str, ...]] = []
-    service, _dataset = _service()
+    if oversized:
+        with recipe_path.open("ab") as handle:
+            handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 1)
+    else:
+        scopes = _record_preflight_scopes(monkeypatch, "blocking")
 
-    def _check(paths: list[str]) -> ResourcePreflightResult:
-        checked_scopes.append(tuple(paths))
-        return _resource_preflight("blocking")
-
-    def _must_not_load_recipe(_path: str) -> Any:
-        pytest.fail("recipe JSON loaded before its resource admission")
-
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", _check)
-    monkeypatch.setattr(service_module, "load_import_recipe", _must_not_load_recipe)
-
-    with pytest.raises(PreconditionError):
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        )
-
-    assert checked_scopes == [(str(recipe_path.resolve()),)]
+    parser = Mock(
+        side_effect=pytest.fail.Exception("recipe JSON loaded before admission")
+    )
+    monkeypatch.setattr(service_module, "parse_import_recipe", parser)
+    service = _service()
+    with pytest.raises(PreconditionError) as raised:
+        _reload(service, recipe_path)
+    parser.assert_not_called()
     assert service.snapshot().has_scan_result is False
+    if oversized:
+        diagnostics = raised.value.diagnostics["recipe_input"]
+        assert diagnostics["risk_level"] == "blocking"
+        assert diagnostics["file_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES + 1
+        assert diagnostics["max_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES
+        assert "smaller recipe" in raised.value.message.lower()
+    else:
+        assert scopes == [(str(recipe_path.resolve()),)]
 
 
 def test_reload_includes_bounded_recipe_file_in_resource_admission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    recipe_path = tmp_path / "recipe.json"
-    recipe_path.write_text(
-        json.dumps(
-            {
-                "recipe_id": "recipe-1",
-                "interpretation_id": "interpretation-1",
-                "source_path": str(eeg_path),
-                "source_kind": "file",
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            },
-        ),
-        encoding="utf-8",
-    )
-    checked_scopes: list[tuple[str, ...]] = []
-    service, _dataset = _service()
-
-    def _check(paths: list[str]) -> ResourcePreflightResult:
-        checked_scopes.append(tuple(paths))
-        return _resource_preflight("safe", paths)
-
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", _check)
-
-    service.handle_reload_interpretation_recipe(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-    )
-
-    assert checked_scopes[0] == (str(recipe_path.resolve()),)
-    assert str(recipe_path.resolve()) in checked_scopes[1]
+    tmp_path, monkeypatch
+):
+    recipe = _skip_recipe(tmp_path)
+    scopes = _record_preflight_scopes(monkeypatch)
+    _reload(_service(), recipe)
+    first, second = scopes
+    assert first == (str(recipe.resolve()),)
+    assert str(recipe.resolve()) in second
 
 
 def test_reload_warning_receipt_is_bound_to_recipe_content_not_only_path(
@@ -1761,38 +1363,15 @@ def test_reload_warning_receipt_is_bound_to_recipe_content_not_only_path(
     second_eeg = tmp_path / "second.fif"
     first_eeg.write_bytes(b"first header")
     second_eeg.write_bytes(b"second header")
-    recipe_path = tmp_path / "recipe.json"
-
-    def _write_recipe(source: Path) -> None:
-        recipe_path.write_text(
-            json.dumps(
-                {
-                    "recipe_id": "recipe-1",
-                    "interpretation_id": "interpretation-1",
-                    "source_path": str(source),
-                    "source_kind": "file",
-                    "selected_eeg_files": [str(source)],
-                    "skip_labels": True,
-                },
-            ),
-            encoding="utf-8",
-        )
-
-    _write_recipe(first_eeg)
-    service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    recipe_path = _write_recipe(tmp_path, first_eeg, skip_labels=True)
+    service = _service()
+    track_preflight(monkeypatch, risk="warning")
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
-        )
+        _reload(service, recipe_path)
     first_challenge = _resource_challenge(first.value)
 
-    _write_recipe(second_eeg)
+    _write_recipe(tmp_path, second_eeg, skip_labels=True)
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
         service.handle_reload_interpretation_recipe(
             ReloadInterpretationRecipeCommand(
@@ -1812,17 +1391,15 @@ def test_reload_warning_receipt_is_bound_to_recipe_content_not_only_path(
 
 
 def test_preview_warning_receipt_cannot_bypass_new_blocking_preflight(
-    tmp_path: Path,
+    eeg_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    service, _dataset = _service()
-    service.handle_scan_source(ScanSourceCommand(source_path=str(eeg_path)))
+    service = _service()
+    run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
     preflights = iter(
         (
-            _resource_preflight("warning", [str(eeg_path)]),
-            _resource_preflight("blocking", [str(eeg_path)]),
+            resource_preflight("warning", [str(eeg_path)]),
+            resource_preflight("blocking", [str(eeg_path)]),
         )
     )
     monkeypatch.setattr(
@@ -1831,16 +1408,15 @@ def test_preview_warning_receipt_cannot_bypass_new_blocking_preflight(
         lambda _paths: next(preflights),
     )
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        service.handle_preview_interpretation(PreviewInterpretationCommand())
-    challenge = _resource_challenge(first.value)
+    challenge = _discovery_challenge(service, PreviewInterpretationCommand())
 
     with pytest.raises(PreconditionError, match="resource risk: blocking"):
-        service.handle_preview_interpretation(
+        run_discovery(
+            service,
             PreviewInterpretationCommand(
                 resource_preflight_confirmed=True,
                 resource_preflight_token=challenge["challenge_id"],
-            )
+            ),
         )
 
     assert service.snapshot().has_preview is False
@@ -1850,23 +1426,8 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    recipe_path = tmp_path / "recipe.json"
-    recipe_path.write_text(
-        json.dumps(
-            {
-                "recipe_id": "recipe-1",
-                "interpretation_id": "interpretation-1",
-                "source_path": str(eeg_path),
-                "source_kind": "file",
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            },
-        ),
-        encoding="utf-8",
-    )
-    service, _dataset = _service()
+    recipe_path = _skip_recipe(tmp_path)
+    service = _service()
     admission_calls = 0
     original_read_text = Path.read_text
 
@@ -1876,7 +1437,7 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
         if admission_calls == 1:
             with recipe_path.open("ab") as handle:
                 handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 100)
-        return _resource_preflight("safe", paths)
+        return resource_preflight("safe", paths)
 
     def _guarded_read_text(path: Path, *args, **kwargs):
         if path == recipe_path:
@@ -1887,9 +1448,7 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
     monkeypatch.setattr(Path, "read_text", _guarded_read_text)
 
     with pytest.raises(PreconditionError) as raised:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        )
+        _reload(service, recipe_path)
 
     diagnostics = raised.value.diagnostics["recipe_input"]
     assert diagnostics["risk_level"] == "blocking"
@@ -1905,40 +1464,23 @@ def test_reload_recipe_reader_blocks_same_size_rewrite_during_parse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"header only")
-    recipe_path = tmp_path / "recipe.json"
-    recipe_path.write_text(
-        json.dumps(
-            {
-                "recipe_id": "recipe-a",
-                "interpretation_id": "interpretation-1",
-                "source_path": str(eeg_path),
-                "source_kind": "file",
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            },
-        ),
-        encoding="utf-8",
-    )
-    service, _dataset = _service()
-    original_loader = service_module.load_import_recipe
+    recipe_path = _skip_recipe(tmp_path, recipe_id="recipe-a")
+    service = _service()
+    original_loader = service_module.parse_import_recipe
 
-    def _rewrite_then_load(path: str):
+    def _rewrite_then_load(encoded: bytes):
         original = recipe_path.read_text(encoding="utf-8")
         rewritten = original.replace("recipe-a", "recipe-b")
         assert len(rewritten.encode("utf-8")) == len(original.encode("utf-8"))
         replacement = recipe_path.with_suffix(".replacement.json")
         replacement.write_text(rewritten, encoding="utf-8")
         replacement.replace(recipe_path)
-        return original_loader(path)
+        return original_loader(encoded)
 
-    monkeypatch.setattr(service_module, "load_import_recipe", _rewrite_then_load)
+    monkeypatch.setattr(service_module, "parse_import_recipe", _rewrite_then_load)
 
     with pytest.raises(PreconditionError) as raised:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        )
+        _reload(service, recipe_path)
 
     diagnostics = raised.value.diagnostics
     assert diagnostics["code"] == "interpretation_resource_changed_after_admission"
@@ -1947,18 +1489,30 @@ def test_reload_recipe_reader_blocks_same_size_rewrite_during_parse(
     assert service.snapshot().has_scan_result is False
 
 
-def test_bounded_recipe_fingerprint_accepts_descriptor_path_ctime_skew(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "observation", ["stable_skew", "descriptor_changed", "path_changed"]
+)
+def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation: str
 ) -> None:
     import hashlib
 
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
-    original_fstat = service_module.os.fstat
+    path_check = observation == "path_changed"
+    owner, method = (Path, "stat") if path_check else (service_module.os, "fstat")
+    original = getattr(owner, method)
+    calls = 0
 
-    def descriptor_ctime_skew(descriptor: int) -> SimpleNamespace:
-        observed = original_fstat(descriptor)
+    def observe(target, *args, **kwargs):
+        nonlocal calls
+        observed = original(target, *args, **kwargs)
+        if path_check and target != recipe_path:
+            return observed
+        calls += 1
+        if observation != "stable_skew" and calls != 2:
+            return observed
         return SimpleNamespace(
             st_dev=observed.st_dev,
             st_ino=observed.st_ino,
@@ -1967,87 +1521,21 @@ def test_bounded_recipe_fingerprint_accepts_descriptor_path_ctime_skew(
             st_ctime_ns=observed.st_ctime_ns + 1,
         )
 
-    monkeypatch.setattr(service_module.os, "fstat", descriptor_ctime_skew)
-
-    fingerprint = DataInterpretationCommandService._bounded_recipe_content_fingerprint(
-        str(recipe_path)
-    )
-
-    assert fingerprint == hashlib.sha256(recipe_path.read_bytes()).hexdigest()
-
-
-def test_bounded_recipe_fingerprint_rejects_descriptor_observation_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recipe_path = tmp_path / "recipe.json"
-    recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
-    original_fstat = service_module.os.fstat
-    calls = 0
-
-    def changed_descriptor_observation(descriptor: int) -> SimpleNamespace:
-        nonlocal calls
-        calls += 1
-        observed = original_fstat(descriptor)
-        return SimpleNamespace(
-            st_dev=observed.st_dev,
-            st_ino=observed.st_ino,
-            st_size=observed.st_size,
-            st_mtime_ns=observed.st_mtime_ns,
-            st_ctime_ns=observed.st_ctime_ns + (1 if calls == 2 else 0),
+    monkeypatch.setattr(owner, method, observe)
+    read = DataInterpretationCommandService._read_stable_recipe
+    if observation == "stable_skew":
+        assert (
+            hashlib.sha256(read(recipe_path)).hexdigest()
+            == hashlib.sha256(recipe_path.read_bytes()).hexdigest()
         )
-
-    monkeypatch.setattr(
-        service_module.os,
-        "fstat",
-        changed_descriptor_observation,
-    )
-
-    with pytest.raises(PreconditionError) as raised:
-        DataInterpretationCommandService._bounded_recipe_content_fingerprint(
-            str(recipe_path)
+    else:
+        with pytest.raises(PreconditionError) as raised:
+            read(recipe_path)
+        assert (
+            raised.value.diagnostics["code"]
+            == "interpretation_recipe_changed_during_fingerprint"
         )
-
-    assert raised.value.diagnostics["code"] == (
-        "interpretation_recipe_changed_during_fingerprint"
-    )
-
-
-def test_bounded_recipe_fingerprint_rejects_path_observation_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recipe_path = tmp_path / "recipe.json"
-    recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
-    original_stat = Path.stat
-    path_observations = 0
-
-    def changed_path_observation(path: Path, *args: Any, **kwargs: Any) -> Any:
-        nonlocal path_observations
-        observed = original_stat(path, *args, **kwargs)
-        if path != recipe_path:
-            return observed
-        path_observations += 1
-        if path_observations == 2:
-            return SimpleNamespace(
-                st_dev=observed.st_dev,
-                st_ino=observed.st_ino,
-                st_size=observed.st_size,
-                st_mtime_ns=observed.st_mtime_ns,
-                st_ctime_ns=observed.st_ctime_ns + 1,
-            )
-        return observed
-
-    monkeypatch.setattr(Path, "stat", changed_path_observation)
-
-    with pytest.raises(PreconditionError) as raised:
-        DataInterpretationCommandService._bounded_recipe_content_fingerprint(
-            str(recipe_path)
-        )
-
-    assert raised.value.diagnostics["code"] == (
-        "interpretation_recipe_changed_during_fingerprint"
-    )
+    assert calls >= 2
 
 
 def test_validate_blocks_when_label_content_changes_after_preview(
@@ -2057,15 +1545,9 @@ def test_validate_blocks_when_label_content_changes_after_preview(
     label_path = tmp_path / "subject_labels.csv"
     eeg_path.write_bytes(b"reviewed EEG scope")
     label_path.write_text("event_code,label\n1,left\n", encoding="utf-8")
-    service, _dataset = _service()
-
-    service.handle_scan_source(
-        ScanSourceCommand(
-            source_path=str(eeg_path),
-            label_sources=[str(label_path)],
-        )
-    )
-    service.handle_preview_interpretation(
+    service = _scan_recording_with_labels(eeg_path, label_path)
+    run_discovery(
+        service,
         PreviewInterpretationCommand(
             choices={
                 "label_carrier_choices": {
@@ -2077,13 +1559,11 @@ def test_validate_blocks_when_label_content_changes_after_preview(
                     }
                 }
             }
-        )
+        ),
     )
     label_path.write_text("event_code,label\n1,foot\n", encoding="utf-8")
 
-    _message, payload = _expect_payload(
-        service.handle_validate_interpretation(ValidateInterpretationCommand())
-    )
+    payload = _discovery_payload(service, ValidateInterpretationCommand())
 
     decision = payload["validation_decision"]
     assert decision["decision"] == "blocked"
@@ -2096,218 +1576,98 @@ def test_validate_blocks_when_label_content_changes_after_preview(
     )
 
 
-def test_repeated_safe_preview_reuses_admission_after_identity_check(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize(
+    "changed", [False, True], ids=["unchanged", "same-size-rewrite"]
+)
+def test_repeated_preview_rechecks_source_identity(tmp_path, monkeypatch, changed):
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    service.handle_scan_source(ScanSourceCommand(source_path=str(eeg_path)))
+    eeg_path.write_bytes(b"first EEG header")
+    service = _service()
+    run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
     choices = {"selected_eeg_files": [str(eeg_path.resolve())]}
-    service.handle_preview_interpretation(PreviewInterpretationCommand(choices=choices))
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
-    _message, payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(choices=choices)
-        )
-    )
-
-    assert checks == 0
-    assert payload["resource_preflight"]["admission_cache_reused"] is True
+    run_discovery(service, PreviewInterpretationCommand(choices=choices))
+    check = track_preflight(monkeypatch)
+    if changed:
+        eeg_path.write_bytes(b"other EEG header")
+    payload = _discovery_payload(service, PreviewInterpretationCommand(choices=choices))
+    assert check.call_count == int(changed)
+    assert payload["resource_preflight"]["admission_cache_reused"] is (not changed)
 
 
-def test_apply_rechecks_resources_when_current_ram_invalidates_safe_review(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("change", ["low_ram", "unreliable_ctime", "extra_recording"])
+def test_apply_rechecks_resources_when_safe_review_no_longer_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    service.handle_review_interpretation(
-        ReviewInterpretationCommand(
-            source_path=str(eeg_path),
-            choices={"selected_eeg_files": [str(eeg_path.resolve())]},
-        )
-    )
-    candidate = service.state.resolve_candidate(None)
-    checks = 0
-
-    def _blocking_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return _resource_preflight("blocking", paths)
-
-    monkeypatch.setattr(service_module, "available_ram_bytes", lambda: 0)
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _blocking_check,
-    )
-
-    with pytest.raises(ApplicationError):
-        service._resolve_apply_resource_preflight(
-            command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
-            candidate=candidate,
-            reuse_safe_preview_admission=True,
-        )
-
-    assert checks == 1
-
-
-def test_apply_rechecks_resources_when_platform_change_time_is_unreliable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    service.handle_review_interpretation(
-        ReviewInterpretationCommand(
-            source_path=str(eeg_path),
-            choices={"selected_eeg_files": [str(eeg_path.resolve())]},
-        )
-    )
-    candidate = service.state.resolve_candidate(None)
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "_stat_change_time_is_reliable",
-        lambda: False,
-    )
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
-
-    preflight, receipt, reused = service._resolve_apply_resource_preflight(
-        command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
-        candidate=candidate,
-        reuse_safe_preview_admission=True,
-    )
-
-    assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert receipt is None
-    assert reused is False
-    assert checks == 1
-
-
-def test_apply_does_not_reuse_safe_review_for_different_resource_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     extra_path = tmp_path / "sub-01_task-mi_run-02_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    extra_path.write_bytes(b"different EEG header")
-    service, _dataset = _service()
-    service.handle_review_interpretation(
+    if change == "extra_recording":
+        extra_path.write_bytes(b"different EEG header")
+    service = _service()
+    run_discovery(
+        service,
         ReviewInterpretationCommand(
             source_path=str(eeg_path),
             choices={"selected_eeg_files": [str(eeg_path.resolve())]},
-        )
+        ),
     )
     candidate = service.state.resolve_candidate(None)
-    changed_scope_candidate = replace(
-        candidate,
-        selected_eeg_files=[*candidate.selected_eeg_files, str(extra_path.resolve())],
-    )
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
+    command = ApplyInterpretationCommand(candidate_id=candidate.candidate_id)
+    if change == "low_ram":
+        monkeypatch.setattr(service_module, "available_ram_bytes", lambda: 0)
+        check = track_preflight(monkeypatch, risk="blocking")
+        with pytest.raises(ApplicationError):
+            service._resolve_apply_resource_preflight(
+                command=command, candidate=candidate
+            )
+    else:
+        if change == "unreliable_ctime":
+            monkeypatch.setattr(
+                service_module, "_stat_change_time_is_reliable", lambda: False
+            )
+        else:
+            candidate = replace(
+                candidate,
+                selected_eeg_files=[
+                    *candidate.selected_eeg_files,
+                    str(extra_path.resolve()),
+                ],
+            )
+        check = track_preflight(monkeypatch)
+        preflight, reused = service._resolve_apply_resource_preflight(
+            command=command, candidate=candidate
+        )
+        assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
+        assert reused is False
+    check.assert_called_once()
 
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
 
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
-
-    preflight, receipt, reused = service._resolve_apply_resource_preflight(
-        command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
-        candidate=changed_scope_candidate,
-        reuse_safe_preview_admission=True,
-    )
-
-    assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert receipt is None
-    assert reused is False
-    assert checks == 1
-
-
-def test_first_safe_preview_reuses_matching_scan_admission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text(
-        json.dumps({"Name": "Preview cache", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
-    eeg_path = eeg_dir / "sub-01_task-mi_eeg.fif"
-    events_path = eeg_dir / "sub-01_task-mi_events.tsv"
+def test_first_safe_preview_reuses_matching_scan_admission(bids_recording, monkeypatch):
+    bids_root, eeg_path, events_path = bids_recording
     eeg_path.write_bytes(b"stable EEG header")
     events_path.write_text(
         "onset\tduration\ttrial_type\n0\t1\tleft\n",
         encoding="utf-8",
     )
-    service, _dataset = _service()
-    service.handle_scan_source(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
+    service = _service()
+    run_discovery(
+        service, ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
     )
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
+    check = track_preflight(monkeypatch)
     monkeypatch.setattr(
         service_module,
         "discover_source_preflight_scope",
         lambda **_kwargs: pytest.fail("matching BIDS scan scope was rediscovered"),
     )
 
-    _message, payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(
-                choices={"selected_eeg_files": [str(eeg_path.resolve())]}
-            )
-        )
+    payload = _discovery_payload(
+        service,
+        PreviewInterpretationCommand(
+            choices={"selected_eeg_files": [str(eeg_path.resolve())]}
+        ),
     )
 
-    assert checks == 0
+    assert check.call_count == 0
     assert payload["resource_preflight"]["admission_cache_reused"] is True
 
 
@@ -2317,70 +1677,27 @@ def test_scan_does_not_cache_warning_resource_admission(
 ) -> None:
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    checks = 0
-
-    def _warning_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return _resource_preflight("warning", paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _warning_check,
-    )
-    service.handle_scan_source(ScanSourceCommand(source_path=str(eeg_path)))
+    service = _service()
+    check = track_preflight(monkeypatch, risk="warning")
+    run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError):
-        service.handle_preview_interpretation(
+        run_discovery(
+            service,
             PreviewInterpretationCommand(
                 choices={"selected_eeg_files": [str(eeg_path.resolve())]}
-            )
+            ),
         )
 
-    assert checks == 2
+    assert check.call_count == 2
 
 
-def test_repeated_preview_discards_admission_when_source_content_changes(
-    tmp_path: Path,
+@pytest.mark.parametrize("reliable", [False, True])
+def test_windows_reuses_case_insensitive_identity_only_with_reliable_change_time(
     monkeypatch: pytest.MonkeyPatch,
+    reliable: bool,
 ) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"first EEG header")
-    service, _dataset = _service()
-    service.handle_scan_source(ScanSourceCommand(source_path=str(eeg_path)))
-    choices = {"selected_eeg_files": [str(eeg_path.resolve())]}
-    service.handle_preview_interpretation(PreviewInterpretationCommand(choices=choices))
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
-    eeg_path.write_bytes(b"other EEG header")
-
-    _message, payload = _expect_payload(
-        service.handle_preview_interpretation(
-            PreviewInterpretationCommand(choices=choices)
-        )
-    )
-
-    assert checks == 1
-    assert payload["resource_preflight"]["admission_cache_reused"] is False
-
-
-def test_reusable_content_identity_matches_windows_paths_case_insensitively(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, _dataset = _service()
+    service = _service()
     candidate = SimpleNamespace(
         scan_id="scan-1",
         content_identity={
@@ -2397,7 +1714,7 @@ def test_reusable_content_identity_matches_windows_paths_case_insensitively(
     monkeypatch.setattr(
         service_module,
         "_stat_change_time_is_reliable",
-        lambda: True,
+        lambda: reliable,
     )
     admission = SimpleNamespace(
         resource_reader=SimpleNamespace(
@@ -2407,50 +1724,9 @@ def test_reusable_content_identity_matches_windows_paths_case_insensitively(
     )
 
     reusable = service._latest_admitted_content_identities(
-        admission,
+        cast(Any, admission),
         expected_scan_id="scan-1",
     )
 
-    assert reusable == {
-        r"C:\Data\Subject\Run.set": {
-            "file_bytes": 123,
-            "sha256": "a" * 64,
-        }
-    }
-
-
-def test_windows_does_not_reuse_content_identity_without_reliable_change_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, _dataset = _service()
-    candidate = SimpleNamespace(
-        scan_id="scan-1",
-        content_identity={
-            "files": [
-                {
-                    "path": r"C:\Data\Subject\Run.set",
-                    "file_bytes": 123,
-                    "sha256": "a" * 64,
-                }
-            ]
-        },
-    )
-    monkeypatch.setattr(service.state, "resolve_candidate", lambda _value: candidate)
-    monkeypatch.setattr(
-        service_module,
-        "_stat_change_time_is_reliable",
-        lambda: False,
-    )
-    admission = SimpleNamespace(
-        resource_reader=SimpleNamespace(
-            admitted_files={r"c:\data\subject\run.set": object()}
-        ),
-        bids_events_json_reader=SimpleNamespace(admitted_files={}),
-    )
-
-    reusable = service._latest_admitted_content_identities(
-        admission,
-        expected_scan_id="scan-1",
-    )
-
-    assert reusable == {}
+    expected = {r"C:\Data\Subject\Run.set": {"file_bytes": 123, "sha256": "a" * 64}}
+    assert reusable == (expected if reliable else {})

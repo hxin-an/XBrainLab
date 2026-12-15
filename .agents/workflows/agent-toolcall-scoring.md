@@ -1,18 +1,11 @@
 # Workflow: Agent Tool-call Scoring
 
-Use only after current product planning and validation confirm the Assistant/backend/local-runtime
-surface is stable enough to freeze. Primary skills are `agent-toolcall-designer` and
-`thesis-evidence-reviewer`.
+For a research claim, follow [the research boundary](../context/thesis.md) and
+[thesis-evidence-reviewer](../skills/thesis-evidence-reviewer/SKILL.md). Use the archived protocol
+and source for historical results. For product tool contracts, see
+[agent-toolcall-designer](../skills/agent-toolcall-designer/SKILL.md).
 
-1. State hypothesis, intended claim, exact source SHA, and product prerequisite evidence.
-2. Freeze exact model/revision/runtime, prompt, tools, cases, scorer, seed, retries, and repeats.
-3. Define case schema with positive, negative, blocked, recovery, ambiguity, and multi-step routes.
-4. Score intent, tool, arguments, admission, execution, verification, trajectory, and final answer
-   separately.
-5. Preserve per-run machine-readable traces and a bounded human-readable report.
-6. Blind-review a sample to estimate scorer false positives/negatives.
-7. Report variance, failures, exclusions, and reproducible identity.
-
-Never silently switch model/revision or reinterpret a failed exact-model run as fallback success.
-Do not equate deterministic command tests, tool-call accuracy, EEG model accuracy, usability, or
-clinical validity.
+1. Locate the declared metric, case set and scorer in the requested archive.
+2. Trace raw decisions through the recorded parser and scorer to the reported counts.
+   Check retry selection, missing cases and denominators against the protocol.
+3. Report mismatches and limits. Do not add scoring dimensions or overwrite archived evidence.

@@ -6,7 +6,6 @@ import threading
 import time
 from dataclasses import fields
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -84,7 +83,7 @@ def test_cache_usage_scan_is_bounded_and_interruptible(tmp_path: Path) -> None:
         cache_usage_bytes(str(cache_dir), deadline=time.monotonic() - 1.0)
 
 
-def _write_hardlinked_cache(tmp_path: Path) -> tuple[Path, Path, Path]:
+def test_cache_usage_counts_equal_size_files_once_per_identity(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
     nested = cache_dir / "nested"
     nested.mkdir(parents=True)
@@ -97,67 +96,16 @@ def _write_hardlinked_cache(tmp_path: Path) -> tuple[Path, Path, Path]:
         pytest.skip(f"Hardlinks unavailable: {type(exc).__name__}")
 
     assert os.path.samefile(payload, hardlink)
-    return cache_dir, payload, hardlink
+    copies = 24
+    for index in range(copies):
+        copy = cache_dir / f"copy-{index}"
+        copy.write_bytes(payload.read_bytes())
+        os.link(copy, payload.parent / copy.name)
 
-
-def test_cache_usage_scan_preserves_normal_hardlink_aware_sizing(
-    tmp_path: Path,
-) -> None:
-    cache_dir, _, _ = _write_hardlinked_cache(tmp_path)
-
-    assert cache_usage_bytes(str(cache_dir)) == 5
-
-
-def test_cache_usage_scan_handles_unreliable_windows_hardlink_metadata(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cache_dir, _, _ = _write_hardlinked_cache(tmp_path)
-
-    original_scandir = os.scandir
-    fake_inodes: dict[str, int] = {}
-
-    class WindowsLikeDirEntry:
-        def __init__(self, entry) -> None:
-            self._entry = entry
-            self.path = entry.path
-
-        def stat(self, *, follow_symlinks: bool = True):
-            entry_stat = self._entry.stat(follow_symlinks=follow_symlinks)
-            if not self._entry.is_file(follow_symlinks=False):
-                return entry_stat
-            fake_inode = fake_inodes.setdefault(self.path, len(fake_inodes) + 1)
-            return SimpleNamespace(
-                st_mode=entry_stat.st_mode,
-                st_size=entry_stat.st_size,
-                st_dev=entry_stat.st_dev,
-                st_ino=fake_inode,
-                st_nlink=1,
-            )
-
-    class WindowsLikeScandir:
-        def __init__(self, directory) -> None:
-            self._entries = original_scandir(directory)
-
-        def __enter__(self):
-            self._entries.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._entries.__exit__(*args)
-
-        def __iter__(self):
-            return (WindowsLikeDirEntry(entry) for entry in self._entries)
-
-    monkeypatch.setattr(model_catalog.os, "scandir", WindowsLikeScandir)
-    monkeypatch.setattr(
-        model_catalog,
-        "_requires_samefile_hardlink_fallback",
-        lambda: True,
-        raising=False,
-    )
-
-    assert cache_usage_bytes(str(cache_dir)) == 5
+    # Distinct files of equal size must not trigger pairwise metadata probes.
+    with patch.object(os, "stat", wraps=os.stat) as probe:
+        assert cache_usage_bytes(str(cache_dir)) == 5 * (copies + 1)
+    assert probe.call_count <= 4 * (copies + 1)
 
 
 def _write_complete_project_cache(model_root: Path) -> None:
@@ -171,13 +119,12 @@ def _write_complete_hf_cache(
     cache_dir: Path,
     repo_id: str,
     *,
-    revision: str = PRIMARY_MODEL_REVISION,
     create_blobs: bool = False,
     create_main_ref: bool = False,
     weight_bytes: int = VALID_TEST_WEIGHT_BYTES,
 ) -> Path:
     model_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
-    snapshot = model_root / "snapshots" / revision
+    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
     snapshot.mkdir(parents=True)
     if create_blobs:
         blobs = model_root / "blobs"
@@ -186,7 +133,7 @@ def _write_complete_hf_cache(
     if create_main_ref:
         refs = model_root / "refs"
         refs.mkdir()
-        (refs / "main").write_text(revision, encoding="utf-8")
+        (refs / "main").write_text(PRIMARY_MODEL_REVISION, encoding="utf-8")
     (snapshot / "config.json").write_text("{}", encoding="utf-8")
     (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     (snapshot / "model.safetensors").write_bytes(b"x" * weight_bytes)
@@ -272,36 +219,23 @@ def test_download_preflight_allows_primary_under_limits(tmp_path: Path):
     assert result.projected_cache_bytes < result.max_total_cache_bytes
 
 
-def test_download_preflight_fails_closed_when_disk_capacity_is_unknown(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize(
+    ("free_bytes", "reason"),
+    [
+        (0, "could not be verified"),
+        (10_000_000_000, "free after the download"),
+    ],
+)
+def test_download_preflight_requires_verified_disk_reserve(
+    tmp_path, free_bytes, reason
+):
     with patch(
-        "XBrainLab.llm.core.model_catalog.available_disk_bytes",
-        return_value=0,
+        "XBrainLab.llm.core.model_catalog.available_disk_bytes", return_value=free_bytes
     ):
-        result = plan_model_download(
-            PRIMARY_MODEL_ID,
-            str(tmp_path / "models"),
-        )
+        result = plan_model_download(PRIMARY_MODEL_ID, str(tmp_path / "models"))
 
     assert result.ok is False
-    assert "could not be verified" in result.message
-
-
-def test_download_preflight_preserves_disk_reserve_after_download(
-    tmp_path: Path,
-) -> None:
-    with patch(
-        "XBrainLab.llm.core.model_catalog.available_disk_bytes",
-        return_value=10_000_000_000,
-    ):
-        result = plan_model_download(
-            PRIMARY_MODEL_ID,
-            str(tmp_path / "models"),
-        )
-
-    assert result.ok is False
-    assert "free after the download" in result.message
+    assert reason in result.message
 
 
 @pytest.mark.parametrize(
@@ -457,8 +391,9 @@ def test_internal_hf_blob_symlinks_are_supported(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("small_weight_limit")
-def test_sharded_weights_require_every_indexed_artifact(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "models"
+def test_sharded_weights(tmp_path: Path) -> None:
+    # Keep room for the pinned revision and shard names on Windows.
+    cache_dir = tmp_path
     snapshot = (
         cache_dir
         / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
@@ -630,6 +565,20 @@ def test_partial_cache_never_bypasses_download_estimate(
     assert "already cached" not in result.message
 
 
+def _assert_total_limit_rejected(empty_plan, result, *, current_bytes):
+    assert empty_plan.ok is True
+    assert result.estimated_download_bytes == empty_plan.estimated_download_bytes
+    assert result.current_cache_bytes == current_bytes
+    assert result.projected_cache_bytes == (
+        result.current_cache_bytes + result.estimated_download_bytes
+    )
+    assert result.current_cache_bytes < result.max_total_cache_bytes
+    assert result.estimated_download_bytes <= result.max_total_cache_bytes
+    assert result.ok is False
+    assert result.projected_cache_bytes > result.max_total_cache_bytes
+    assert "would raise" in result.message
+
+
 def test_large_partial_cache_cannot_bypass_total_limit(tmp_path: Path) -> None:
     repo_id = PRIMARY_MODEL_ID
     cache_dir = tmp_path / "models"
@@ -642,17 +591,7 @@ def test_large_partial_cache_cannot_bypass_total_limit(tmp_path: Path) -> None:
 
     result = plan_model_download(repo_id, str(cache_dir), max_total_cache_gb=quota_gb)
 
-    assert empty_plan.ok is True
-    assert result.estimated_download_bytes == empty_plan.estimated_download_bytes
-    assert result.current_cache_bytes == 302
-    assert result.projected_cache_bytes == (
-        result.current_cache_bytes + result.estimated_download_bytes
-    )
-    assert result.current_cache_bytes < result.max_total_cache_bytes
-    assert result.estimated_download_bytes <= result.max_total_cache_bytes
-    assert result.ok is False
-    assert result.projected_cache_bytes > result.max_total_cache_bytes
-    assert "would raise" in result.message
+    _assert_total_limit_rejected(empty_plan, result, current_bytes=302)
 
 
 def test_download_preflight_blocks_total_cache_over_limit(tmp_path: Path):
@@ -669,17 +608,7 @@ def test_download_preflight_blocks_total_cache_over_limit(tmp_path: Path):
         max_total_cache_gb=quota_gb,
     )
 
-    assert empty_plan.ok is True
-    assert result.estimated_download_bytes == empty_plan.estimated_download_bytes
-    assert result.current_cache_bytes == 300
-    assert result.projected_cache_bytes == (
-        result.current_cache_bytes + result.estimated_download_bytes
-    )
-    assert result.current_cache_bytes < result.max_total_cache_bytes
-    assert result.estimated_download_bytes <= result.max_total_cache_bytes
-    assert result.ok is False
-    assert result.projected_cache_bytes > result.max_total_cache_bytes
-    assert "would raise" in result.message
+    _assert_total_limit_rejected(empty_plan, result, current_bytes=300)
     assert str(blocked_cache) in result.cleanup_candidates
     assert disallowed_cache_candidates(str(cache_dir)) == [str(blocked_cache)]
 
@@ -699,3 +628,20 @@ def test_cache_scan_error_fails_closed_instead_of_assuming_zero(
     assert result.ok is False
     assert result.current_cache_bytes == 0
     assert "could not be verified" in result.message
+
+
+def test_failed_target_scan_retains_estimate_without_projecting_a_download(
+    tmp_path: Path,
+) -> None:
+    with patch.object(
+        model_catalog,
+        "_directory_size_bytes",
+        side_effect=[123, CacheInspectionError("unreadable target")],
+    ):
+        result = plan_model_download(PRIMARY_MODEL_ID, str(tmp_path))
+
+    assert not result.ok
+    assert result.cache_complete is None
+    assert result.estimated_download_bytes > 0
+    assert result.projected_cache_bytes == result.current_cache_bytes == 123
+    assert PRIMARY_MODEL_ID in result.message

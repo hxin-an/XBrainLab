@@ -159,30 +159,11 @@ def sanitize_untrusted_text(
     value: object,
     *,
     max_chars: int,
-    max_utf8_bytes: int | None = None,
 ) -> str:
     """Redact paths, neutralize role syntax, remove controls, and bound text."""
     bounded_max_chars = _exact_int(max_chars, name="max_chars", minimum=0)
-    bounded_max_bytes = (
-        None
-        if max_utf8_bytes is None
-        else _exact_int(
-            max_utf8_bytes,
-            name="max_utf8_bytes",
-            minimum=0,
-        )
-    )
     if type(value) is not str:
-        marker = _bounded_marker(
-            _UNSUPPORTED_VALUE_MARKER,
-            max_chars=bounded_max_chars,
-        )
-        if bounded_max_bytes is not None:
-            marker, _truncated = _truncate_utf8(
-                marker,
-                max_bytes=bounded_max_bytes,
-            )
-        return marker
+        return _UNSUPPORTED_VALUE_MARKER[:bounded_max_chars]
     text = _redact_public_text_preserving_context_separators(value)
     text = "".join(
         " " if unicodedata.category(character).startswith("C") else character
@@ -196,11 +177,6 @@ def sanitize_untrusted_text(
         else:
             prefix_chars = bounded_max_chars - len(_TRUNCATION_MARKER)
             text = text[:prefix_chars].rstrip() + _TRUNCATION_MARKER
-    if bounded_max_bytes is not None:
-        text, _truncated = _truncate_utf8(
-            text,
-            max_bytes=bounded_max_bytes,
-        )
     return text
 
 
@@ -210,10 +186,6 @@ def _exact_int(value: object, *, name: str, minimum: int) -> int:
     if value < minimum:
         raise ValueError(f"{name} is too small; minimum is {minimum}.")
     return value
-
-
-def _bounded_marker(marker: str, *, max_chars: int) -> str:
-    return marker[: max(max_chars, 0)]
 
 
 def _redact_public_text_preserving_context_separators(text: str) -> str:
@@ -277,6 +249,21 @@ def encode_untrusted_context(
         seen_containers=set(),
     )
 
+    envelope = {
+        "schema": UNTRUSTED_CONTEXT_SCHEMA,
+        "trust": UNTRUSTED_CONTEXT_TRUST,
+        "bounds": {
+            "max_chars": bounded_max_bytes,
+            "max_utf8_bytes": bounded_max_bytes,
+            "max_items": bounded_max_items,
+            "max_string_chars": bounded_string_chars,
+        },
+        "items": encoded_items,
+        "truncated": True,
+    }
+    # Compact JSON adds only a comma between items. Reserve the extra byte
+    # in "false" while a complete (untruncated) envelope is still possible.
+    remaining = bounded_max_bytes - _utf8_size(_json_dumps(envelope))
     for item in selected:
         if type(item) is not UntrustedContextItem:
             raise TypeError(
@@ -291,47 +278,22 @@ def encode_untrusted_context(
             max_string_chars=bounded_string_chars,
             projection_budget=projection_budget,
         )
-        fitted, fit_truncated = _fit_projected_item(
-            candidate,
-            encoded_items=encoded_items,
-            max_utf8_bytes=bounded_max_bytes,
-            max_items=bounded_max_items,
-            max_string_chars=bounded_string_chars,
-            truncated=was_truncated or item_truncated or projection_budget.truncated,
-        )
-        if fitted is None:
+        was_truncated |= item_truncated or projection_budget.truncated
+        available = remaining - int(bool(encoded_items))
+        size = _utf8_size(_json_dumps(candidate))
+        if size + int(not was_truncated) > available:
             was_truncated = True
-            continue
-        encoded_items.append(fitted)
-        was_truncated = (
-            was_truncated
-            or item_truncated
-            or fit_truncated
-            or projection_budget.truncated
-        )
+            fitted = _clip_projected_item(candidate, available, bounded_max_bytes)
+            if fitted is None:
+                continue
+            candidate, size = fitted
+        encoded_items.append(candidate)
+        remaining = available - size
 
-    envelope = _envelope_payload(
-        encoded_items=encoded_items,
-        max_utf8_bytes=bounded_max_bytes,
-        max_items=bounded_max_items,
-        max_string_chars=bounded_string_chars,
-        truncated=was_truncated or projection_budget.truncated,
-    )
-    encoded = _json_dumps(envelope)
-    if _utf8_size(encoded) <= bounded_max_bytes:
-        return encoded
-
-    minimal = _envelope_payload(
-        encoded_items=[],
-        max_utf8_bytes=bounded_max_bytes,
-        max_items=bounded_max_items,
-        max_string_chars=bounded_string_chars,
-        truncated=True,
-    )
-    encoded_minimal = _json_dumps(minimal)
-    if _utf8_size(encoded_minimal) > bounded_max_bytes:
+    if remaining < 0:
         raise ValueError("UTF-8 byte cap is too small for the context envelope.")
-    return encoded_minimal
+    envelope["truncated"] = was_truncated or remaining == 0
+    return _json_dumps(envelope)
 
 
 def decode_untrusted_context(value: str) -> tuple[UntrustedContextItem, ...] | None:
@@ -430,79 +392,89 @@ def _sanitize_value(
     if type(value) is str:
         safe = sanitize_untrusted_text(value, max_chars=max_string_chars)
         return safe, safe.endswith(_TRUNCATION_MARKER)
+    if type(value) not in {dict, list, tuple, set, frozenset}:
+        return _UNSUPPORTED_VALUE_MARKER, False
+    if not projection_budget.enter_container(value):
+        return _REPEATED_REFERENCE_MARKER, True
     if type(value) is dict:
-        if not projection_budget.enter_container(value):
-            return _REPEATED_REFERENCE_MARKER, True
-        item_limit = min(_MAX_MAPPING_ITEMS, projection_budget.remaining_nodes)
-        truncated = len(value) > item_limit
-        safe_mapping: dict[str, Any] = {}
-        for raw_key, raw_item in islice(dict.items(value), item_limit):
-            if projection_budget.remaining_nodes <= 0:
-                safe_mapping["projection_truncated"] = _PROJECTION_BUDGET_MARKER
-                projection_budget.truncated = True
-                truncated = True
-                break
-            key = sanitize_untrusted_text(raw_key, max_chars=_SOURCE_LABEL_CHARS)
-            if not key:
-                key = "field"
-            safe_item, item_truncated = _sanitize_value(
-                raw_item,
-                max_string_chars=max_string_chars,
-                depth=depth + 1,
-                projection_budget=projection_budget,
-                field_name=key,
-            )
-            safe_mapping[key] = safe_item
-            truncated = truncated or item_truncated
-        return safe_mapping, truncated
-    if type(value) in {list, tuple}:
-        if not projection_budget.enter_container(value):
-            return _REPEATED_REFERENCE_MARKER, True
-        item_limit = min(_MAX_COLLECTION_ITEMS, projection_budget.remaining_nodes)
-        truncated = len(value) > item_limit
-        safe_items: list[Any] = []
-        for item in islice(value, item_limit):
-            if projection_budget.remaining_nodes <= 0:
-                safe_items.append(_PROJECTION_BUDGET_MARKER)
-                projection_budget.truncated = True
-                truncated = True
-                break
-            safe_item, item_truncated = _sanitize_value(
-                item,
-                max_string_chars=max_string_chars,
-                depth=depth + 1,
-                projection_budget=projection_budget,
-            )
-            safe_items.append(safe_item)
-            truncated = truncated or item_truncated
-        return safe_items, truncated
-    if type(value) in {set, frozenset}:
-        if not projection_budget.enter_container(value):
-            return _REPEATED_REFERENCE_MARKER, True
-        item_limit = min(_MAX_COLLECTION_ITEMS, projection_budget.remaining_nodes)
-        if len(value) > item_limit:
+        return _sanitize_mapping(
+            value,
+            max_string_chars=max_string_chars,
+            depth=depth,
+            projection_budget=projection_budget,
+        )
+
+    return _sanitize_collection(
+        value,
+        max_string_chars=max_string_chars,
+        depth=depth,
+        projection_budget=projection_budget,
+    )
+
+
+def _sanitize_collection(
+    value: list | tuple | set | frozenset,
+    *,
+    max_string_chars: int,
+    depth: int,
+    projection_budget: _ProjectionBudget,
+) -> tuple[list[Any], bool]:
+    item_limit = min(_MAX_COLLECTION_ITEMS, projection_budget.remaining_nodes)
+    truncated = len(value) > item_limit
+    unordered = type(value) in {set, frozenset}
+    if unordered and truncated:
+        # An arbitrary subset would depend on hash iteration order.
+        projection_budget.truncated = True
+        return [_TRUNCATION_MARKER], True
+    safe_items: list[Any] = []
+    for item in islice(value, item_limit):
+        if projection_budget.remaining_nodes <= 0:
+            safe_items.append(_PROJECTION_BUDGET_MARKER)
             projection_budget.truncated = True
-            return [_TRUNCATION_MARKER], True
-        safe_set_items: list[Any] = []
-        truncated = False
-        raw_set_items = list(islice(value, item_limit))
-        for item in raw_set_items:
-            if projection_budget.remaining_nodes <= 0:
-                safe_set_items.append(_PROJECTION_BUDGET_MARKER)
-                projection_budget.truncated = True
-                truncated = True
-                break
-            safe_item, item_truncated = _sanitize_value(
-                item,
-                max_string_chars=max_string_chars,
-                depth=depth + 1,
-                projection_budget=projection_budget,
-            )
-            safe_set_items.append(safe_item)
-            truncated = truncated or item_truncated
-        safe_set_items.sort(key=_json_dumps)
-        return safe_set_items, truncated
-    return _UNSUPPORTED_VALUE_MARKER, False
+            truncated = True
+            break
+        safe_item, item_truncated = _sanitize_value(
+            item,
+            max_string_chars=max_string_chars,
+            depth=depth + 1,
+            projection_budget=projection_budget,
+        )
+        safe_items.append(safe_item)
+        truncated = truncated or item_truncated
+    if unordered:
+        safe_items.sort(key=_json_dumps)
+    return safe_items, truncated
+
+
+def _sanitize_mapping(
+    value: dict,
+    *,
+    max_string_chars: int,
+    depth: int,
+    projection_budget: _ProjectionBudget,
+) -> tuple[dict[str, Any], bool]:
+    item_limit = min(_MAX_MAPPING_ITEMS, projection_budget.remaining_nodes)
+    truncated = len(value) > item_limit
+    safe_mapping: dict[str, Any] = {}
+    for raw_key, raw_item in islice(dict.items(value), item_limit):
+        if projection_budget.remaining_nodes <= 0:
+            safe_mapping["projection_truncated"] = _PROJECTION_BUDGET_MARKER
+            projection_budget.truncated = True
+            truncated = True
+            break
+        key = sanitize_untrusted_text(raw_key, max_chars=_SOURCE_LABEL_CHARS)
+        if not key:
+            key = "field"
+        safe_item, item_truncated = _sanitize_value(
+            raw_item,
+            max_string_chars=max_string_chars,
+            depth=depth + 1,
+            projection_budget=projection_budget,
+            field_name=key,
+        )
+        safe_mapping[key] = safe_item
+        truncated = truncated or item_truncated
+    return safe_mapping, truncated
 
 
 def _is_protected_role_assignment(
@@ -532,12 +504,9 @@ def _shared_sensitive_field_projection(
     )
     if probe == REDACTED_SECRET_MARKER:
         return True, REDACTED_SECRET_MARKER
-    if probe == REDACTED_PATH_MARKER:
-        if value is None or type(value) in {bool, int, float, str}:
-            projected = public_diagnostic_value(value, field_name=field_name)
-            return True, projected
-        return True, _UNSUPPORTED_VALUE_MARKER
-    if type(probe) is str and probe.startswith(_SUBJECT_REFERENCE_PREFIX):
+    if probe == REDACTED_PATH_MARKER or (
+        type(probe) is str and probe.startswith(_SUBJECT_REFERENCE_PREFIX)
+    ):
         if value is None or type(value) in {bool, int, float, str}:
             projected = public_diagnostic_value(value, field_name=field_name)
             return True, projected
@@ -582,118 +551,51 @@ def _decoded_untrusted_item_type(item_type: str) -> str:
     return f"{_EXTERNAL_CONTEXT_TYPE_PREFIX}{safe_suffix}"
 
 
-def _envelope_payload(
-    *,
-    encoded_items: list[dict[str, Any]],
-    max_utf8_bytes: int,
-    max_items: int,
-    max_string_chars: int,
-    truncated: bool,
-) -> dict[str, Any]:
-    return {
-        "schema": UNTRUSTED_CONTEXT_SCHEMA,
-        "trust": UNTRUSTED_CONTEXT_TRUST,
-        "bounds": {
-            "max_chars": max_utf8_bytes,
-            "max_utf8_bytes": max_utf8_bytes,
-            "max_items": max_items,
-            "max_string_chars": max_string_chars,
-        },
-        "items": encoded_items,
-        "truncated": truncated,
-    }
-
-
-def _fit_projected_item(
-    candidate: dict[str, Any],
-    *,
-    encoded_items: list[dict[str, Any]],
-    max_utf8_bytes: int,
-    max_items: int,
-    max_string_chars: int,
-    truncated: bool,
-) -> tuple[dict[str, Any] | None, bool]:
-    envelope = _envelope_payload(
-        encoded_items=[*encoded_items, candidate],
-        max_utf8_bytes=max_utf8_bytes,
-        max_items=max_items,
-        max_string_chars=max_string_chars,
-        truncated=truncated,
-    )
-    if _utf8_size(_json_dumps(envelope)) <= max_utf8_bytes:
-        return candidate, False
-
-    best: dict[str, Any] | None = None
-    low = 0
-    high = max_utf8_bytes
+def _clip_projected_item(
+    candidate: dict[str, Any], available: int, max_leaf_bytes: int
+) -> tuple[dict[str, Any], int] | None:
+    """Find the largest common string limit that fits this item's JSON."""
+    if available <= 0:
+        return None
+    best = None
+    low, high = 0, max_leaf_bytes
     while low <= high:
         leaf_bytes = (low + high) // 2
-        clipped_data, _clipped = _clip_projected_strings(
-            candidate["data"],
-            max_utf8_bytes=leaf_bytes,
-        )
-        clipped_candidate = {
-            "type": candidate["type"],
-            "source": candidate["source"],
-            "data": clipped_data,
+        clipped = {
+            **candidate,
+            "data": _clip_projected_strings(candidate["data"], leaf_bytes),
         }
-        clipped_envelope = _envelope_payload(
-            encoded_items=[*encoded_items, clipped_candidate],
-            max_utf8_bytes=max_utf8_bytes,
-            max_items=max_items,
-            max_string_chars=max_string_chars,
-            truncated=True,
-        )
-        if _utf8_size(_json_dumps(clipped_envelope)) <= max_utf8_bytes:
-            best = clipped_candidate
+        size = _utf8_size(_json_dumps(clipped))
+        if size <= available:
+            best = clipped, size
             low = leaf_bytes + 1
         else:
             high = leaf_bytes - 1
-    return best, best is not None
+    return best
 
 
-def _clip_projected_strings(
-    value: Any,
-    *,
-    max_utf8_bytes: int,
-) -> tuple[Any, bool]:
+def _clip_projected_strings(value: Any, limit: int) -> Any:
     if type(value) is str:
-        return _truncate_utf8(value, max_bytes=max_utf8_bytes)
+        return _truncate_utf8(value, max_bytes=limit)
     if type(value) is dict:
-        clipped: dict[str, Any] = {}
-        was_clipped = False
-        for key, item in value.items():
-            clipped_item, item_clipped = _clip_projected_strings(
-                item,
-                max_utf8_bytes=max_utf8_bytes,
-            )
-            clipped[key] = clipped_item
-            was_clipped = was_clipped or item_clipped
-        return clipped, was_clipped
+        return {
+            key: _clip_projected_strings(item, limit) for key, item in value.items()
+        }
     if type(value) is list:
-        clipped_items: list[Any] = []
-        was_clipped = False
-        for item in value:
-            clipped_item, item_clipped = _clip_projected_strings(
-                item,
-                max_utf8_bytes=max_utf8_bytes,
-            )
-            clipped_items.append(clipped_item)
-            was_clipped = was_clipped or item_clipped
-        return clipped_items, was_clipped
-    return value, False
+        return [_clip_projected_strings(item, limit) for item in value]
+    return value
 
 
-def _truncate_utf8(value: str, *, max_bytes: int) -> tuple[str, bool]:
+def _truncate_utf8(value: str, *, max_bytes: int) -> str:
     encoded = value.encode("utf-8")
     if len(encoded) <= max_bytes:
-        return value, False
+        return value
     marker_bytes = _TRUNCATION_MARKER.encode("utf-8")
     if max_bytes <= len(marker_bytes):
-        return marker_bytes[:max_bytes].decode("utf-8", errors="ignore"), True
+        return marker_bytes[:max_bytes].decode("utf-8", errors="ignore")
     prefix_budget = max_bytes - len(marker_bytes)
     prefix = encoded[:prefix_budget].decode("utf-8", errors="ignore").rstrip()
-    return prefix + _TRUNCATION_MARKER, True
+    return prefix + _TRUNCATION_MARKER
 
 
 def _utf8_size(value: str) -> int:

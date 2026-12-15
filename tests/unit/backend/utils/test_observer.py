@@ -10,41 +10,30 @@ def obs():
     return Observable()
 
 
-class TestSubscribe:
-    def test_subscribe_adds_callback(self, obs):
-        cb = lambda: None  # noqa: E731
-        obs.subscribe("evt", cb)
-        assert cb in obs._observers["evt"]
+def test_subscription_is_unique_and_scoped_to_the_event(obs):
+    delivered: list[str] = []
+    receive = delivered.append
+    obs.subscribe("a", receive)
+    obs.subscribe("a", receive)
+    obs.subscribe("b", receive)
+    obs.notify("a", "first")
+    assert delivered == ["first"]
 
-    def test_subscribe_no_duplicates(self, obs):
-        cb = lambda: None  # noqa: E731
-        obs.subscribe("evt", cb)
-        obs.subscribe("evt", cb)
-        assert len(obs._observers["evt"]) == 1
-
-    def test_subscribe_multiple_events(self, obs):
-        cb1 = lambda: None  # noqa: E731
-        cb2 = lambda: None  # noqa: E731
-        obs.subscribe("a", cb1)
-        obs.subscribe("b", cb2)
-        assert "a" in obs._observers
-        assert "b" in obs._observers
+    obs.unsubscribe("a", receive)
+    obs.notify("a", "unexpected")
+    obs.notify("b", "second")
+    assert delivered == ["first", "second"]
 
 
-class TestUnsubscribe:
-    def test_unsubscribe_removes_callback(self, obs):
-        cb = lambda: None  # noqa: E731
-        obs.subscribe("evt", cb)
-        obs.unsubscribe("evt", cb)
-        assert cb not in obs._observers["evt"]
+def test_unknown_unsubscribe_preserves_existing_delivery(obs):
+    delivered: list[str] = []
+    obs.subscribe("evt", delivered.append)
+    obs.unsubscribe("missing", delivered.append)
+    obs.unsubscribe("evt", delivered.remove)
 
-    def test_unsubscribe_nonexistent_event(self, obs):
-        obs.unsubscribe("no_such_event", lambda: None)
-        assert obs._observers == {}
-
-    def test_unsubscribe_nonexistent_callback(self, obs):
-        obs.subscribe("evt", lambda: None)
-        obs.unsubscribe("evt", lambda x: x)  # different callback
+    assert obs.notify_delivery("missing") is ObserverDeliveryStatus.NO_SUBSCRIBERS
+    obs.notify("evt", "kept")
+    assert delivered == ["kept"]
 
 
 class TestNotify:

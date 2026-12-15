@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 from XBrainLab.backend.utils.public_diagnostics import (
     DiagnosticDisclosure,
     DiagnosticTextLayout,
+    _truncate_text_to_bytes,
     public_diagnostic_text,
 )
 from XBrainLab.backend.utils.windows_private_acl import (
@@ -19,7 +21,6 @@ from XBrainLab.backend.utils.windows_private_acl import (
 _OWNER_READ_WRITE = 0o600
 _OWNER_DIRECTORY_MODE = 0o700
 _LOG_PRIVACY_FORMAT_MARKER = b"xbrainlab-public-diagnostics-v1\n"
-_TRUNCATED_RECORD_MARKER = " [TRUNCATED]"
 
 
 def prepare_log_file(log_file: str, *, backup_count: int) -> None:
@@ -49,16 +50,7 @@ def prepare_secure_log_directory(log_dir: str) -> None:
         | getattr(os, "O_NOFOLLOW", 0),
     )
     try:
-        os.fchmod(descriptor, _OWNER_DIRECTORY_MODE)
-        status = os.fstat(descriptor)
-        if (
-            stat.S_IMODE(status.st_mode) != _OWNER_DIRECTORY_MODE
-            or status.st_uid != os.geteuid()
-        ):
-            raise OSError(
-                "Log directory does not enforce owner-only access; "
-                "file logging is unavailable."
-            )
+        _secure_posix_descriptor(descriptor, _OWNER_DIRECTORY_MODE, "directory")
     finally:
         os.close(descriptor)
 
@@ -157,8 +149,7 @@ def open_regular_log_descriptor(log_file: str, flags: int) -> int:
         if os.name == "nt":
             secure_private_windows_file_descriptor(descriptor)
         else:
-            os.fchmod(descriptor, _OWNER_READ_WRITE)
-            _require_owner_only_descriptor(descriptor)
+            _secure_posix_descriptor(descriptor, _OWNER_READ_WRITE, "file")
     except Exception:
         os.close(descriptor)
         raise
@@ -264,31 +255,18 @@ def _require_regular_unlinked_status(status: os.stat_result) -> None:
         raise OSError("Log path must be a regular file without links.")
 
 
-def _require_owner_only_descriptor(descriptor: int) -> None:
+def _secure_posix_descriptor(descriptor: int, mode: int, kind: str) -> None:
+    if sys.platform == "win32":
+        raise OSError("Windows log storage requires an owner-only ACL.")
+    os.fchmod(descriptor, mode)
     status = os.fstat(descriptor)
-    if (
-        stat.S_IMODE(status.st_mode) != _OWNER_READ_WRITE
-        or status.st_uid != os.geteuid()
-    ):
+    if stat.S_IMODE(status.st_mode) != mode or status.st_uid != os.geteuid():
         raise OSError(
-            "Log file does not enforce owner-only access; file logging is unavailable."
+            f"Log {kind} does not enforce owner-only access; "
+            "file logging is unavailable."
         )
 
 
 def _set_owner_only(log_file: str) -> None:
     descriptor = open_regular_log_descriptor(log_file, os.O_RDONLY)
     os.close(descriptor)
-
-
-def _truncate_text_to_bytes(text: str, budget: int) -> str:
-    if budget <= 0:
-        return ""
-    candidate = text if len(text) <= budget else text[:budget]
-    encoded = candidate.encode("utf-8", errors="replace")
-    if candidate is text and len(encoded) <= budget:
-        return text
-    marker = _TRUNCATED_RECORD_MARKER.encode()
-    if budget <= len(marker):
-        return marker[:budget].decode(errors="ignore")
-    prefix = encoded[: budget - len(marker)].decode(errors="ignore")
-    return f"{prefix}{_TRUNCATED_RECORD_MARKER}"

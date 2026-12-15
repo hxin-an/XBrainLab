@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from XBrainLab.backend.model_base.model_catalog import ModelSpec
 
 ModelFactory = Callable[..., torch.nn.Module]
 
@@ -37,14 +40,34 @@ class ModelHolder:
         self.target_model = target_model
         self._model_params_map = deepcopy(model_params_map)
         self.pretrained_weight_path = pretrained_weight_path
-        self.model_id = model_id or getattr(target_model, "__name__", str(target_model))
-        self.display_name = display_name or getattr(
-            target_model,
-            "__name__",
-            str(target_model),
-        )
+        default_name = ""
+        if not model_id or not display_name:
+            default_name = getattr(target_model, "__name__", None) or str(target_model)
+        self.model_id = model_id or default_name
+        self.display_name = display_name or default_name
         self.provider = str(provider)
         self.source_revision = str(source_revision)
+
+    @classmethod
+    def from_spec(
+        cls,
+        spec: ModelSpec,
+        model_params: dict[str, Any],
+        pretrained_weight_path: str | None = None,
+    ) -> ModelHolder:
+        """Bind one catalog factory and its exact identity to a configuration."""
+        if not spec.available:
+            reason = spec.unavailable_reason or "Model is unavailable."
+            raise ValueError(f"{spec.display_name} cannot be selected. {reason}")
+        return cls(
+            spec.factory,
+            model_params,
+            pretrained_weight_path,
+            model_id=spec.model_id,
+            display_name=spec.display_name,
+            provider=spec.provider,
+            source_revision=spec.source_revision,
+        )
 
     @property
     def model_params_map(self) -> dict[str, Any]:

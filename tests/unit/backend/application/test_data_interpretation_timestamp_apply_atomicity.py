@@ -9,47 +9,33 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import csv_timestamp_plan
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
     TimestampLabelStateUnknownError,
 )
-from XBrainLab.backend.application.data_interpretation_candidate import (
+from XBrainLab.backend.application.label_resource_admission import admit_label_resources
+from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
 )
-from XBrainLab.backend.application.label_resource_admission import (
-    LabelResourceSpec,
-    session_from_resource_preflight,
-)
-from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
-from XBrainLab.backend.load_data.raw import Raw
-from XBrainLab.backend.services.label_import_service import (
+from XBrainLab.backend.load_data.label_import import (
     AtomicLabelApplyError,
     AtomicLabelRollbackFailure,
     AtomicLabelStateUnknownError,
     LabelImportService,
 )
-
-
-class _Dataset:
-    def __init__(self, loaded: list[Any]) -> None:
-        self.loaded = loaded
-        self.batch_calls = 0
-
-    def get_loaded_data_list(self) -> list[Any]:
-        return self.loaded
-
-    def apply_labels_batch(self, *_args: Any, **_kwargs: Any) -> int:
-        self.batch_calls += 1
-        return 1
+from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 
 
 class _UnsupportedTimestampTarget:
     pass
 
 
-def _service(dataset: _Dataset) -> DataInterpretationApplyService:
+def _service(targets: list[Any]) -> DataInterpretationApplyService:
     return DataInterpretationApplyService(
-        dataset,
+        targets,
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
@@ -69,7 +55,6 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     targets = [_raw("/data/first.fif"), _raw("/data/second.fif")]
-    service = _service(_Dataset(targets))
 
     def stage_labels(
         _label_service: LabelImportService,
@@ -104,16 +89,14 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
     prepared = [
         (
             target,
-            target.get_filepath(),
-            f"/labels/{index}.csv",
-            {"left": "Left hand"},
             [{"onset": 0.75, "duration": 0.0, "label": "left"}],
+            {"left": "Left hand"},
         )
-        for index, target in enumerate(targets)
+        for target in targets
     ]
 
     with pytest.raises(AtomicLabelStateUnknownError) as error:
-        service._apply_timestamp_targets_atomically(prepared)
+        LabelImportService().apply_timestamp_labels_atomically(prepared)
 
     assert error.value.state_unknown is True
     assert error.value.recoverable is False
@@ -124,23 +107,17 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
 
 
 def test_timestamp_apply_rejects_runtime_without_atomic_staging() -> None:
-    target = _UnsupportedTimestampTarget()
-    dataset = _Dataset([target])
-    service = _service(dataset)
+    target: Any = _UnsupportedTimestampTarget()
     prepared = [
         (
             target,
-            "/data/unsupported.eeg",
-            "/labels/unsupported.csv",
-            {"left": "Left hand"},
             [{"onset": 0.75, "duration": 0.0, "label": "left"}],
+            {"left": "Left hand"},
         )
     ]
 
     with pytest.raises(TypeError, match="Raw"):
-        service._apply_timestamp_targets_atomically(prepared)
-
-    assert dataset.batch_calls == 0
+        LabelImportService().apply_timestamp_labels_atomically(prepared)
 
 
 def test_timestamp_internal_preparation_error_is_not_exposed_to_users(
@@ -188,19 +165,10 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
     eeg_path = tmp_path / "subject.fif"
     label_path = tmp_path / "subject_labels.csv"
     label_path.write_text("onset,label\n0.75,left\n", encoding="utf-8")
-    plan = {
-        "path": str(label_path),
-        "name": label_path.name,
-        "format": "CSV",
-        "selected_target_file": str(eeg_path),
-        "selected_label_field": "label",
-        "selected_anchor": "onset",
-        "selected_duration_field": "",
-        "time_model": "seconds",
-        "placement_method": "time_field",
-        "granularity": "event",
-        "placement_review": {"status": "ready"},
-        "value_decisions": {
+    plan = csv_timestamp_plan(
+        label_path,
+        eeg_path,
+        decisions={
             "left": {
                 "decision": "resolved",
                 "keep_event": True,
@@ -209,8 +177,8 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
                 "class_name": "Left hand",
             }
         },
-        "run_class_map": {"left": "Left hand"},
-    }
+        run_class_map={"left": "Left hand"},
+    )
     candidate = InterpretationCandidate(
         candidate_id="candidate-atomicity",
         scan_id="scan-atomicity",
@@ -222,8 +190,8 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
         class_map={"left": "Left hand"},
     )
     target = _raw(str(eeg_path))
-    service = _service(_Dataset([target]))
-    resources = session_from_resource_preflight(
+    service = _service([target])
+    resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(label_path),

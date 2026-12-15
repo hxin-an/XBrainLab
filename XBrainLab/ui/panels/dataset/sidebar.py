@@ -5,14 +5,9 @@ from typing import Any
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtWidgets import (
     QComboBox,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QPushButton,
-    QSizePolicy,
-    QSpacerItem,
-    QVBoxLayout,
-    QWidget,
 )
 
 from XBrainLab.backend.application.commands import (
@@ -22,10 +17,11 @@ from XBrainLab.backend.application.commands import (
     PreprocessOperation,
     QueryStateCommand,
 )
-from XBrainLab.backend.application.preprocess_preparation import (
-    ApplicationPreprocessBoundary,
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    PreparedCommandBoundary,
 )
-from XBrainLab.backend.application.state import ApplicationStateSnapshot
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     blocked_reason,
@@ -35,8 +31,12 @@ from XBrainLab.ui.application_capabilities import (
     has_real_application_context,
     is_application_runtime_deferred,
     is_stale_publication_result,
+    published_capability,
 )
-from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
+from XBrainLab.ui.components.info_panel import (
+    PanelSidebar,
+    sidebar_group,
+)
 from XBrainLab.ui.components.modal_presentation import (
     show_error,
     show_warning,
@@ -47,11 +47,8 @@ from XBrainLab.ui.components.user_error_presentation import (
 )
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 from XBrainLab.ui.montage_positions import normalize_montage_positions
-from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
-ChannelSelectionDialog: Any | None = None
-_SIDEBAR_WIDTH = 260
 _ACTION_TEXT_HORIZONTAL_PADDING = 26
 _DATASET_SIDEBAR_BUTTON_STYLE = f"""
     {Stylesheets.SIDEBAR_BTN}
@@ -75,28 +72,10 @@ _CHANNELS_CHANGED_MESSAGE = (
 _DATASET_CHANGED_MESSAGE = (
     "Nothing was applied. Review the latest dataset and try again."
 )
-_LABEL_IMPORT_AVAILABILITY_UNAVAILABLE = (
-    "Label import availability is unavailable right now."
-)
-
-
-def _electrode_layout_dialog_class():
-    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (  # noqa: PLC0415
-        PickMontageDialog,
-    )
-
-    return PickMontageDialog
-
-
-def _channel_selection_dialog_class():
-    patched = globals()["ChannelSelectionDialog"]
-    if patched is not None:
-        return patched
-    from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (  # noqa: PLC0415
-        ChannelSelectionDialog,
-    )
-
-    return ChannelSelectionDialog
+_IMPORT_HINT = "Choose EEG files or a folder, review metadata and labels, then import"
+_RELOAD_HINT = "Review a saved import recipe before applying it"
+_CHANNEL_HINT = "Select specific channels to keep"
+_CHANNEL_BLOCKED = "Load raw data before selecting channels."
 
 
 def _channel_selection_raw_identity(
@@ -106,7 +85,7 @@ def _channel_selection_raw_identity(
     return raw.count, tuple(raw.files), tuple(raw.channels)
 
 
-class DatasetSidebar(QWidget):
+class DatasetSidebar(PanelSidebar):
     """Sidebar for ``DatasetPanel`` containing information and action controls.
 
     Hosts an aggregate info panel, primary import buttons, and channel selection.
@@ -122,91 +101,31 @@ class DatasetSidebar(QWidget):
     """
 
     def __init__(self, panel, parent=None):
-        """Initialize the dataset sidebar.
-
-        Args:
-            panel: The parent ``DatasetPanel``.
-            parent: Optional parent widget.
-
-        """
-        super().__init__(parent)
-        self.panel = panel  # Reference to main panel (for actions access)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.init_ui()
-
-    @property
-    def main_window(self):
-        """QMainWindow: The application main window reference."""
-        return self.panel.main_window
-
-    def _show_status(self, message: str) -> None:
-        show_status_message(self.panel, message)
-
-    def init_ui(self):
-        """Build sidebar layout: info panel, operation and execution buttons."""
-        self.setFixedWidth(_SIDEBAR_WIDTH)
-        self.setObjectName("RightPanel")
-        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        self.scroll_area = SidebarScrollArea(self)
-        root_layout.addWidget(self.scroll_area)
+        super().__init__(panel, parent)
         layout = self.scroll_area.content_layout
 
-        # 1. Aggregate Info
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        layout.addWidget(self.info_panel)
+        self.scroll_area.add_separator()
 
-        # Separator
-        self.info_separator_before = QSpacerItem(
-            0,
-            10,
-            QSizePolicy.Policy.Minimum,
-            QSizePolicy.Policy.Fixed,
-        )
-        layout.addItem(self.info_separator_before)
-        self.info_separator_line = QFrame()
-        self.info_separator_line.setFrameShape(QFrame.Shape.HLine)
-        self.info_separator_line.setFrameShadow(QFrame.Shadow.Sunken)
-        self.info_separator_line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        self.info_separator_line.setFixedHeight(1)
-        layout.addWidget(self.info_separator_line)
-        self.info_separator_after = QSpacerItem(
-            0,
-            10,
-            QSizePolicy.Policy.Minimum,
-            QSizePolicy.Policy.Fixed,
-        )
-        layout.addItem(self.info_separator_after)
-
-        # 2. Import Group
-        self.ops_group = QGroupBox("IMPORT")
-        self.ops_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        self.ops_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
-        self.ops_layout = QGridLayout(self.ops_group)
-        self.ops_layout.setContentsMargins(0, 10, 0, 0)
-        self.ops_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        ops_group = QGroupBox("IMPORT")
+        ops_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
+        ops_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
+        ops_layout = QGridLayout(ops_group)
+        ops_layout.setContentsMargins(0, 10, 0, 0)
+        ops_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.import_btn = QPushButton("Import Data")
-        self.import_btn.setToolTip(
-            "Choose EEG files or a folder, review metadata and labels, then import"
-        )
+        self.import_btn.setToolTip(_IMPORT_HINT)
         self.import_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.import_btn.clicked.connect(self.panel.action_handler.import_data)
-        self.ops_layout.addWidget(self.import_btn, 0, 0)
+        ops_layout.addWidget(self.import_btn, 0, 0)
 
         self.reload_recipe_btn = QPushButton("Reload recipe")
-        self.reload_recipe_btn.setToolTip(
-            "Review a saved import recipe before applying it",
-        )
+        self.reload_recipe_btn.setToolTip(_RELOAD_HINT)
         self.reload_recipe_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.reload_recipe_btn.clicked.connect(
             self.panel.action_handler.reload_interpretation_recipe,
         )
-        self.ops_layout.addWidget(self.reload_recipe_btn, 1, 0)
+        ops_layout.addWidget(self.reload_recipe_btn, 1, 0)
 
         self.import_cancel_btn = QPushButton("Cancel Import")
         self.import_cancel_btn.setObjectName("OwnedOperationCancelButton")
@@ -214,23 +133,19 @@ class DatasetSidebar(QWidget):
         self.import_cancel_btn.setStyleSheet(Stylesheets.BTN_WARNING)
         self.import_cancel_btn.setVisible(False)
         self.import_cancel_btn.setEnabled(False)
-        self.ops_layout.addWidget(self.import_cancel_btn, 2, 0)
+        ops_layout.addWidget(self.import_cancel_btn, 2, 0)
 
-        layout.addWidget(self.ops_group)
+        layout.addWidget(ops_group)
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
 
         # 3. Dataset Group
-        exec_group = QGroupBox("DATASET")
-        exec_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        self.exec_layout = QVBoxLayout(exec_group)
-        self.exec_layout.setContentsMargins(0, 10, 0, 0)
-        self.exec_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        exec_group, exec_layout = sidebar_group("DATASET")
 
         self.chan_select_btn = QPushButton("Channels")
-        self.chan_select_btn.setToolTip("Select specific channels to keep")
+        self.chan_select_btn.setToolTip(_CHANNEL_HINT)
         self.chan_select_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.chan_select_btn.clicked.connect(self.open_channel_selection)
-        self.exec_layout.addWidget(self.chan_select_btn)
+        exec_layout.addWidget(self.chan_select_btn)
 
         self.electrode_layout_btn = QPushButton("Electrode Layout")
         initial_layout_text = (
@@ -242,7 +157,7 @@ class DatasetSidebar(QWidget):
         self._active_electrode_layout_dialog: Any | None = None
         self.electrode_layout_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.electrode_layout_btn.clicked.connect(self.open_electrode_layout)
-        self.exec_layout.addWidget(self.electrode_layout_btn)
+        exec_layout.addWidget(self.electrode_layout_btn)
 
         layout.addWidget(exec_group)
 
@@ -258,7 +173,7 @@ class DatasetSidebar(QWidget):
             full_label = button.text()
             button.setProperty("datasetFullLabel", full_label)
             button.setAccessibleName(full_label)
-        self._apply_startup_bootstrap_state()
+        self._update_import_actions(None, busy=False)
         self._fit_action_labels()
 
     def open_electrode_layout(
@@ -288,13 +203,13 @@ class DatasetSidebar(QWidget):
             show_warning(self, "Electrode Layout blocked", message)
             return InteractionOutcome.blocked(message)
         state = (getattr(query, "diagnostics", {}) or {}).get("state", {})
-        layout = state.get("electrode_layout", {}) if isinstance(state, dict) else {}
-        visualization = (
-            state.get("visualization", {}) if isinstance(state, dict) else {}
+        if not isinstance(state, dict):
+            state = {}
+        layout = self._electrode_layout_dialog_snapshot(
+            state.get("electrode_layout", {}), state.get("visualization", {})
         )
-        layout = self._electrode_layout_dialog_snapshot(layout, visualization)
-        epoch = state.get("epoch", {}) if isinstance(state, dict) else {}
-        raw = state.get("raw", {}) if isinstance(state, dict) else {}
+        epoch = state.get("epoch", {})
+        raw = state.get("raw", {})
         channels = epoch.get("channel_names") or raw.get("channels") or []
         if not isinstance(channels, list) or not channels:
             message = "No EEG channel names are available for electrode layout."
@@ -302,15 +217,14 @@ class DatasetSidebar(QWidget):
             return InteractionOutcome.blocked(message)
         if warning:
             self._show_status(" ".join(str(warning).split()))
-        dialog_type = _electrode_layout_dialog_class()
+        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (  # noqa: PLC0415
+            PickMontageDialog,
+        )
+
         kwargs = {"default_montage": default_montage} if default_montage else {}
-        active_training = (
-            state.get("active_training", {}) if isinstance(state, dict) else {}
-        )
-        interpretation = (
-            state.get("interpretation", {}) if isinstance(state, dict) else {}
-        )
-        dialog = dialog_type(
+        active_training = state.get("active_training", {})
+        interpretation = state.get("interpretation", {})
+        dialog = PickMontageDialog(
             self,
             channels,
             current_layout=layout,
@@ -331,29 +245,10 @@ class DatasetSidebar(QWidget):
             return InteractionOutcome.cancelled("Electrode layout was cancelled.")
         restore_bids_requested = getattr(dialog, "restore_bids_requested", None)
         if callable(restore_bids_requested) and restore_bids_requested() is True:
-            result = execute_application_command(
-                self,
+            return self._apply_electrode_layout(
                 ApplyMontageCommand(restore_bids=True),
-                expected_publication_generation=reviewed_generation,
+                reviewed_generation,
             )
-            if result is None or result.failed:
-                message = (
-                    result.message
-                    if result is not None
-                    else CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-                )
-                show_warning(
-                    self,
-                    (
-                        "Review Electrode Layout Again"
-                        if result is not None and is_stale_publication_result(result)
-                        else "Electrode Layout blocked"
-                    ),
-                    message,
-                )
-                return InteractionOutcome.blocked(message)
-            self._show_status("BIDS electrode layout restored")
-            return InteractionOutcome.completed("BIDS electrode layout restored.")
         selected_channels, positions = dialog.get_result()
         if not selected_channels or positions is None or len(positions) == 0:
             return InteractionOutcome.blocked("No electrode layout was selected.")
@@ -368,14 +263,24 @@ class DatasetSidebar(QWidget):
             if isinstance(montage_combo, QComboBox) and montage_combo is not None
             else None
         )
-        result = execute_application_command(
-            self,
+        return self._apply_electrode_layout(
             ApplyMontageCommand(
                 channels=list(selected_channels),
                 positions=normalized,
                 montage_name=montage_name,
                 electrode_names=dialog.get_electrode_names(),
             ),
+            reviewed_generation,
+        )
+
+    def _apply_electrode_layout(
+        self,
+        command: ApplyMontageCommand,
+        reviewed_generation: int | None,
+    ) -> InteractionOutcome:
+        result = execute_application_command(
+            self,
+            command,
             expected_publication_generation=reviewed_generation,
         )
         if result is None or result.failed:
@@ -394,8 +299,13 @@ class DatasetSidebar(QWidget):
                 message,
             )
             return InteractionOutcome.blocked(message)
-        self._show_status("Electrode layout applied")
-        return InteractionOutcome.completed("Electrode layout applied.")
+        status = (
+            "BIDS electrode layout restored"
+            if command.restore_bids
+            else "Electrode layout applied"
+        )
+        self._show_status(status)
+        return InteractionOutcome.completed(f"{status}.")
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Refit action labels after the fixed sidebar viewport settles."""
@@ -460,181 +370,98 @@ class DatasetSidebar(QWidget):
                 tooltip_prefix + tooltip if rendered != full_label else tooltip
             )
 
-    def _apply_startup_bootstrap_state(self) -> None:
-        """Present the known empty-workspace actions before command runtime startup."""
-        unavailable_actions = {
-            self.import_btn: _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
-            self.reload_recipe_btn: _RECIPE_RELOAD_AVAILABILITY_UNAVAILABLE,
-            self.chan_select_btn: _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE,
-        }
-        for button, tooltip in unavailable_actions.items():
-            button.setEnabled(False)
-            button.setToolTip(tooltip)
+    def _update_import_actions(
+        self, publication: ApplicationViewPublication | None, *, busy: bool
+    ) -> None:
+        for button, command, hint, blocked, unavailable in (
+            (
+                self.import_btn,
+                CommandName.SCAN_SOURCE,
+                _IMPORT_HINT,
+                "Data interpretation is not available right now.",
+                _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
+            ),
+            (
+                self.reload_recipe_btn,
+                CommandName.RELOAD_INTERPRETATION_RECIPE,
+                _RELOAD_HINT,
+                "Recipe reload is not available right now.",
+                _RECIPE_RELOAD_AVAILABILITY_UNAVAILABLE,
+            ),
+            (
+                self.chan_select_btn,
+                CommandName.PREPROCESS,
+                _CHANNEL_HINT,
+                _CHANNEL_BLOCKED,
+                _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE,
+            ),
+        ):
+            capability = published_capability(publication, command)
+            if capability is None:
+                button.setEnabled(False)
+                button.setToolTip(unavailable)
+                continue
+            button.setEnabled(capability.enabled and not busy)
+            button.setToolTip(
+                hint if capability.enabled else blocked_reason(capability, blocked)
+            )
 
     def _uses_startup_bootstrap_state(self) -> bool:
         """Avoid constructing the full command spine for first-paint decoration."""
         return is_application_runtime_deferred(self)
 
     def update_sidebar(self):
-        """Update info panel and button states."""
-        import_busy = self.panel.action_handler._data_interpretation.is_busy
+        """Project one application publication onto all actions."""
+        busy = self.panel.action_handler._data_interpretation.is_busy
         publication = get_application_view_publication(self)
-        if has_real_application_context(self) or publication is not None:
-            if self._uses_startup_bootstrap_state():
-                self._apply_startup_bootstrap_state()
-                self._fit_action_labels()
-                return
-            # Update Info Panel handled by Service
-
-            # Update Button States (Tooltips only as per design)
-            capabilities = (
-                publication.effective_capabilities if publication is not None else None
-            )
-            scan_capability = (
-                capabilities.get(CommandName.SCAN_SOURCE)
-                if capabilities is not None
-                else None
-            )
-            reload_capability = (
-                capabilities.get(CommandName.RELOAD_INTERPRETATION_RECIPE)
-                if capabilities is not None
-                else None
-            )
-            preprocess_capability = (
-                capabilities.get(CommandName.PREPROCESS)
-                if capabilities is not None
-                else None
-            )
-            layout_capability = (
-                capabilities.get(CommandName.APPLY_MONTAGE)
-                if capabilities is not None
-                else None
-            )
-            if scan_capability is not None:
-                self.import_btn.setEnabled(scan_capability.enabled and not import_busy)
-                source_tooltip = (
-                    "Choose EEG files or a folder, review metadata and labels, "
-                    "then import"
-                    if scan_capability.enabled
-                    else blocked_reason(
-                        scan_capability,
-                        "Data interpretation is not available right now.",
-                    )
-                )
-                self.import_btn.setToolTip(source_tooltip)
-            else:
-                self.import_btn.setEnabled(False)
-                self.import_btn.setToolTip(
-                    _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE
-                )
-
-            if reload_capability is not None:
-                self.reload_recipe_btn.setEnabled(
-                    reload_capability.enabled and not import_busy
-                )
-                self.reload_recipe_btn.setToolTip(
-                    "Review a saved import recipe before applying it"
-                    if reload_capability.enabled
-                    else blocked_reason(
-                        reload_capability,
-                        "Recipe reload is not available right now.",
-                    ),
-                )
-            else:
-                self.reload_recipe_btn.setEnabled(False)
-                self.reload_recipe_btn.setToolTip(
-                    _RECIPE_RELOAD_AVAILABILITY_UNAVAILABLE
-                )
-
-            if preprocess_capability is not None:
-                self.chan_select_btn.setEnabled(
-                    preprocess_capability.enabled and not import_busy
-                )
-                self.chan_select_btn.setToolTip(
-                    "Select specific channels to keep"
-                    if preprocess_capability.enabled
-                    else blocked_reason(
-                        preprocess_capability,
-                        "Load raw data before selecting channels.",
-                    ),
-                )
-            else:
-                self.chan_select_btn.setEnabled(False)
-                self.chan_select_btn.setToolTip(
-                    _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE
-                )
-
-            if layout_capability is not None:
-                state_snapshot = getattr(publication, "state", None)
-                layout_channels = (
-                    list(
-                        getattr(
-                            getattr(state_snapshot, "epoch", None),
-                            "channel_names",
-                            (),
-                        )
-                        or ()
-                    )
-                    + list(
-                        getattr(
-                            getattr(state_snapshot, "raw", None),
-                            "channels",
-                            (),
-                        )
-                        or ()
-                    )
-                    if publication is not None
-                    else []
-                )
-                self.electrode_layout_btn.setEnabled(
-                    (layout_capability.enabled or bool(layout_channels))
-                    and not import_busy
-                )
-                self.electrode_layout_btn.setToolTip(
-                    "Map existing EEG channels to reviewed electrode positions"
-                    if layout_capability.enabled
-                    else blocked_reason(
-                        layout_capability,
-                        "Load EEG data before configuring electrode layout.",
-                    )
-                )
-            else:
+        if publication is None and not has_real_application_context(self):
+            return
+        deferred = self._uses_startup_bootstrap_state()
+        self._update_import_actions(None if deferred else publication, busy=busy)
+        if not deferred:
+            if publication is None:
                 self.electrode_layout_btn.setEnabled(False)
+            else:
+                self._update_layout_action(publication, busy=busy)
+        self._fit_action_labels()
 
-            if publication is not None:
-                layout = publication.state.electrode_layout
-                current_layout = (
-                    layout.status,
-                    layout.source,
-                    layout.positioned_channel_count,
-                    layout.channel_count,
-                )
-                layout_text = self._electrode_layout_description(layout)
-                self.electrode_layout_btn.setToolTip(layout_text)
-                self.electrode_layout_btn.setAccessibleDescription(layout_text)
-                self._refresh_active_electrode_layout_dialog(
-                    self._electrode_layout_dialog_snapshot(
-                        layout,
-                        getattr(publication.state, "visualization", None),
-                    )
-                )
-                if current_layout != self._last_layout_status:
-                    self._last_layout_status = current_layout
-                    if layout.source == "bids" and layout.status in {
-                        "ready",
-                        "limited",
-                        "failed",
-                    }:
-                        source = (
-                            f" from {layout.source.upper()}" if layout.source else ""
-                        )
-                        self._show_status(
-                            f"Electrode layout {layout.status}{source} — "
-                            f"{layout.positioned_channel_count}/"
-                            f"{layout.channel_count} EEG channels positioned."
-                        )
-
-            self._fit_action_labels()
+    def _update_layout_action(
+        self, publication: ApplicationViewPublication, *, busy: bool
+    ) -> None:
+        state = publication.state
+        capability = published_capability(publication, CommandName.APPLY_MONTAGE)
+        # Existing channels permit read-only review while changes are blocked.
+        self.electrode_layout_btn.setEnabled(
+            capability is not None
+            and bool(
+                capability.enabled or state.epoch.channel_names or state.raw.channels
+            )
+            and not busy
+        )
+        layout = state.electrode_layout
+        layout_text = self._electrode_layout_description(layout)
+        self.electrode_layout_btn.setToolTip(layout_text)
+        self.electrode_layout_btn.setAccessibleDescription(layout_text)
+        self._refresh_active_electrode_layout_dialog(
+            self._electrode_layout_dialog_snapshot(
+                layout, getattr(state, "visualization", None)
+            )
+        )
+        current = (
+            layout.status,
+            layout.source,
+            layout.positioned_channel_count,
+            layout.channel_count,
+        )
+        if current == self._last_layout_status:
+            return
+        self._last_layout_status = current
+        if layout.source == "bids" and layout.status in {"ready", "limited", "failed"}:
+            self._show_status(
+                f"Electrode layout {layout.status} from BIDS — "
+                f"{layout.positioned_channel_count}/{layout.channel_count} "
+                "EEG channels positioned."
+            )
 
     @staticmethod
     def _electrode_layout_dialog_snapshot(
@@ -700,134 +527,66 @@ class DatasetSidebar(QWidget):
         The dialog's OK action is the single confirmation before applying.
         """
         publication = get_application_view_publication(self)
-        if publication is None:
-            show_warning(
-                self,
-                "Channel Selection Blocked",
-                _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE,
-            )
-            return InteractionOutcome.blocked(
+        capability = published_capability(publication, CommandName.PREPROCESS)
+        if publication is None or capability is None or not capability.enabled:
+            message = (
                 _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE
+                if capability is None
+                else blocked_reason(capability, _CHANNEL_BLOCKED)
             )
-        preprocess_capability = (
-            publication.effective_capabilities.get(CommandName.PREPROCESS)
-            if publication is not None
-            else get_command_capability(self, CommandName.PREPROCESS)
-        )
-        if preprocess_capability is not None and not preprocess_capability.enabled:
-            show_warning(
-                self,
-                "Channel Selection Blocked",
-                blocked_reason(
-                    preprocess_capability,
-                    "Load raw data before selecting channels.",
-                ),
-            )
-            return InteractionOutcome.blocked(
-                blocked_reason(
-                    preprocess_capability,
-                    "Load raw data before selecting channels.",
-                )
-            )
-
-        if preprocess_capability is None:
-            show_warning(
-                self,
-                "Channel Selection Blocked",
-                _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE,
-            )
-            return InteractionOutcome.blocked(
-                _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE
-            )
+            show_warning(self, "Channel Selection Blocked", message)
+            return InteractionOutcome.blocked(message)
 
         channels = [str(channel) for channel in publication.state.raw.channels]
-        dialog_class = _channel_selection_dialog_class()
-        dialog = dialog_class(self, channels)
-        reviewed_boundary = (
-            ApplicationPreprocessBoundary(
-                publication_generation=publication.generation,
-                publication_revision=publication.revision,
-                state=publication.state,
-            )
-            if publication is not None
-            else None
+        from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (  # noqa: PLC0415
+            ChannelSelectionDialog,
         )
-        if dialog.exec():
-            result = dialog.get_result()
-            if result:
-                try:
-                    command_result = execute_application_command(
-                        self,
-                        PreprocessCommand(
-                            operation=PreprocessOperation.SELECT_CHANNELS,
-                            channels=list(result),
-                        ),
-                        expected_publication_generation=(
-                            publication.generation if publication is not None else None
-                        ),
-                        reviewed_preprocess_boundary=reviewed_boundary,
-                    )
-                    if command_result is None:
-                        show_warning(
-                            self,
-                            "Channel Selection Blocked",
-                            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                        )
-                        return InteractionOutcome.failed(
-                            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-                        )
-                    elif is_stale_publication_result(command_result) or (
-                        isinstance(command_result.diagnostics, dict)
-                        and command_result.diagnostics.get(
-                            "stale_prepared_preprocess",
-                        )
-                        is True
-                    ):
-                        raw_identity_changed = (
-                            reviewed_boundary is not None
-                            and isinstance(
-                                command_result.state,
-                                ApplicationStateSnapshot,
-                            )
-                            and _channel_selection_raw_identity(
-                                reviewed_boundary.state,
-                            )
-                            != _channel_selection_raw_identity(command_result.state)
-                        )
-                        show_warning(
-                            self,
-                            (
-                                "Channels Changed"
-                                if raw_identity_changed
-                                else "Dataset Changed"
-                            ),
-                            (
-                                _CHANNELS_CHANGED_MESSAGE
-                                if raw_identity_changed
-                                else _DATASET_CHANGED_MESSAGE
-                            ),
-                        )
-                        return InteractionOutcome.blocked(
-                            _CHANNELS_CHANGED_MESSAGE
-                            if raw_identity_changed
-                            else _DATASET_CHANGED_MESSAGE
-                        )
-                    elif command_result.failed:
-                        show_error(
-                            self,
-                            "Error",
-                            f"Channel selection failed: {command_result.message}",
-                        )
-                        return InteractionOutcome.failed(command_result.message)
-                    self._show_status("Channel selection applied")
-                    return InteractionOutcome.completed("Channel selection applied.")
-                except Exception:
-                    present_unexpected_error(
-                        self,
-                        UnexpectedErrorContext.DATASET_CHANNEL_SELECTION,
-                    )
-                    return InteractionOutcome.failed(
-                        "Channel selection could not be applied."
-                    )
+
+        dialog = ChannelSelectionDialog(self, channels)
+        boundary = PreparedCommandBoundary(
+            publication_generation=publication.generation,
+            publication_revision=publication.revision,
+            state=publication.state,
+        )
+        selected = dialog.get_result() if dialog.exec() else None
+        if not selected:
             return InteractionOutcome.cancelled("Channel Selection was cancelled.")
-        return InteractionOutcome.cancelled("Channel Selection was cancelled.")
+        try:
+            result = execute_application_command(
+                self,
+                PreprocessCommand(
+                    operation=PreprocessOperation.SELECT_CHANNELS,
+                    channels=list(selected),
+                ),
+                expected_publication_generation=publication.generation,
+                reviewed_preprocess_boundary=boundary,
+            )
+            if result is None:
+                message = CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+                show_warning(self, "Channel Selection Blocked", message)
+                return InteractionOutcome.failed(message)
+            if is_stale_publication_result(result) or (
+                isinstance(result.diagnostics, dict)
+                and result.diagnostics.get("stale_prepared_preprocess") is True
+            ):
+                changed = isinstance(result.state, ApplicationStateSnapshot) and (
+                    _channel_selection_raw_identity(boundary.state)
+                    != _channel_selection_raw_identity(result.state)
+                )
+                message = (
+                    _CHANNELS_CHANGED_MESSAGE if changed else _DATASET_CHANGED_MESSAGE
+                )
+                show_warning(
+                    self, "Channels Changed" if changed else "Dataset Changed", message
+                )
+                return InteractionOutcome.blocked(message)
+            if result.failed:
+                show_error(self, "Error", f"Channel selection failed: {result.message}")
+                return InteractionOutcome.failed(result.message)
+            self._show_status("Channel selection applied")
+            return InteractionOutcome.completed("Channel selection applied.")
+        except Exception:
+            present_unexpected_error(
+                self, UnexpectedErrorContext.DATASET_CHANNEL_SELECTION
+            )
+            return InteractionOutcome.failed("Channel selection could not be applied.")

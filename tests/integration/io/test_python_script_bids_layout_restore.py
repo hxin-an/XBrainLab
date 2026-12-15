@@ -3,32 +3,13 @@
 import threading
 from contextlib import closing
 
-from tests.integration.io.test_python_script_projection import _write_eeg
+from tests.integration import script_study as scripts
 from XBrainLab import Session
 from XBrainLab.backend.application.bids_montage_coordinator import (
     BidsMontagePreparationCoordinator,
 )
 from XBrainLab.backend.application.commands import ResetPreprocessCommand
-from XBrainLab.backend.application.runtime import get_application_service
-from XBrainLab.script_execution import build_script_session
-
-
-def _bids_layout_files(tmp_path):
-    root = tmp_path / "bids"
-    eeg = root / "sub-01" / "eeg"
-    eeg.mkdir(parents=True)
-    source = eeg / "sub-01_task-rest_eeg.fif"
-    _write_eeg(source)
-    (root / "dataset_description.json").write_text(
-        '{"Name":"montage","BIDSVersion":"1.9.0"}'
-    )
-    (eeg / "sub-01_electrodes.tsv").write_text(
-        "name\tx\ty\tz\nC3\t-0.07\t0.0\t0.05\nC4\t0.07\t0.0\t0.05\nCz\t0.0\t0.06\t0.09\n"
-    )
-    (eeg / "sub-01_coordsystem.json").write_text(
-        '{"EEGCoordinateSystem":"CapTrak","EEGCoordinateUnits":"m"}'
-    )
-    return root, source
+from XBrainLab.scripting.execution import build_script_session
 
 
 def _import(session, root, source):
@@ -43,10 +24,9 @@ def _import(session, root, source):
 def test_manual_layout_waits_for_previously_available_bids_fallback(
     tmp_path, monkeypatch
 ):
-    root, source = _bids_layout_files(tmp_path)
-    with closing(Session()) as original:
+    root, source = scripts.bids_layout_files(tmp_path)
+    with scripts.analysis() as (original, service):
         _import(original, root, source)
-        service = get_application_service(original.study)
         assert service.wait_for_background_tasks(timeout=5)
         original_bids = service.bids_montage_preparation.effective_montage()
         assert original_bids is not None, service.bids_montage_preparation.snapshot()
@@ -56,8 +36,7 @@ def test_manual_layout_waits_for_previously_available_bids_fallback(
             name="Reviewed",
         )
         assert service.get_state().electrode_layout.bids_restore_available
-        script, reason = service.get_python_script_preview()
-        assert not reason, reason
+        script = scripts.export(service)
         # The sidecar read is real. Hold its worker until replay either waits for it
         # or supersedes it with the manual layout before it can publish.
         gate = threading.Event()
@@ -83,8 +62,7 @@ def test_manual_layout_waits_for_previously_available_bids_fallback(
         monkeypatch.setattr(BidsMontagePreparationCoordinator, "wait_for_idle", wait)
         monkeypatch.setattr(BidsMontagePreparationCoordinator, "select_manual", install)
         try:
-            with closing(build_script_session(script)) as replay:
-                rebuilt = get_application_service(replay.study)
+            with scripts.analysis(script) as (replay, rebuilt):
                 assert rebuilt.wait_for_background_tasks(timeout=5)
                 assert rebuilt.get_state().electrode_layout.bids_restore_available
                 replay.restore_bids_layout()
@@ -99,9 +77,8 @@ def test_manual_layout_waits_for_previously_available_bids_fallback(
 def test_manual_layout_without_restore_stays_manual_when_sidecars_finish_first(
     tmp_path, monkeypatch
 ):
-    root, source = _bids_layout_files(tmp_path)
-    with closing(Session()) as original:
-        service = get_application_service(original.study)
+    root, source = scripts.bids_layout_files(tmp_path)
+    with scripts.analysis() as (original, service):
         gate = threading.Event()
         run = service.bids_montage_preparation._run
 
@@ -121,19 +98,18 @@ def test_manual_layout_without_restore_stays_manual_when_sidecars_finish_first(
             gate.set()
         assert service.wait_for_background_tasks(timeout=5)
         assert not service.get_state().electrode_layout.bids_restore_available
-        script, reason = service.get_python_script_preview()
-        assert not reason, reason
+        script = scripts.export(service)
         import_data = Session.import_data
 
         def import_with_ready_sidecars(replay, *args, **kwargs):
             import_data(replay, *args, **kwargs)
-            backend = get_application_service(replay.study)
-            assert backend.wait_for_background_tasks(timeout=5)
-            assert backend.bids_montage_preparation.effective_montage().source == "bids"
+            replay_service = scripts.backend(replay)
+            assert replay_service.wait_for_background_tasks(timeout=5)
+            automatic = replay_service.bids_montage_preparation.effective_montage()
+            assert automatic is not None and automatic.source == "bids"
 
         monkeypatch.setattr(Session, "import_data", import_with_ready_sidecars)
-        with closing(build_script_session(script)) as replay:
-            rebuilt = get_application_service(replay.study)
+        with scripts.analysis(script) as (_, rebuilt):
             assert not rebuilt.get_state().electrode_layout.bids_restore_available
             assert (
                 rebuilt.bids_montage_preparation.effective_montage()
@@ -144,9 +120,11 @@ def test_manual_layout_without_restore_stays_manual_when_sidecars_finish_first(
 def test_reset_discovers_bids_geometry_after_single_file_import_and_replays_in_window(
     tmp_path,
 ):
-    _, source = _bids_layout_files(tmp_path)
-    with closing(Session()) as original, closing(Session()) as desktop:
-        service = get_application_service(original.study)
+    _, source = scripts.bids_layout_files(tmp_path)
+    with (
+        scripts.analysis() as (original, service),
+        scripts.analysis() as (desktop, target),
+    ):
         original.import_data(
             source, source_hint="file", choices={"skip_labels": True}, confirmed=True
         )
@@ -164,13 +142,12 @@ def test_reset_discovers_bids_geometry_after_single_file_import_and_replays_in_w
                     name="Manual",
                 )
                 assert service.get_state().electrode_layout.bids_restore_available
-            script, reason = service.get_python_script_preview()
-            assert not reason, reason
-            target = get_application_service(desktop.study)
+            script = scripts.export(service)
             with closing(build_script_session(script)) as replay:
-                target.apply_python_script_study(
-                    replay.study,
-                    expected_publication_generation=target.get_view_publication().generation,
+                scripts.apply_script(
+                    target,
+                    replay,
+                    target.get_view_publication().generation,
                     confirmed=True,
                 )
             assert (

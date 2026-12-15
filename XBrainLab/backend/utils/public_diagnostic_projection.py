@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any, cast
@@ -144,6 +145,7 @@ def _project_container(
     disclosure: text_rules.DiagnosticDisclosure,
     depth: int,
     context: _ProjectionContext,
+    identity_mapping_keys: bool | None = None,
 ) -> Any:
     if depth >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_DEPTH:
         return context.bounded_text(text_rules.PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER)
@@ -156,6 +158,13 @@ def _project_container(
     context.active_container_ids.add(container_id)
     try:
         if type(value) is dict:
+            if identity_mapping_keys is not None:
+                return _project_identity_mapping(
+                    value,
+                    preserve_mapping_keys=identity_mapping_keys,
+                    depth=depth,
+                    context=context,
+                )
             return _project_mapping(
                 value,
                 disclosure=disclosure,
@@ -165,6 +174,7 @@ def _project_container(
         sequence = cast(list[Any] | tuple[Any, ...] | set[Any], value)
         return _project_sequence(
             sequence,
+            identity_mapping_keys=identity_mapping_keys,
             field_name=field_name,
             disclosure=disclosure,
             depth=depth,
@@ -172,6 +182,18 @@ def _project_container(
         )
     finally:
         context.active_container_ids.remove(container_id)
+
+
+def _bounded_items(
+    value: dict[Any, Any], context: _ProjectionContext
+) -> Iterator[tuple[Any, Any]]:
+    """Charge each key to the shared budget before either projection reads it."""
+    for pair in islice(
+        dict.items(value), text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
+    ):
+        if context.exhausted or not context.reserve_node():
+            break
+        yield pair
 
 
 def _project_mapping(
@@ -182,22 +204,7 @@ def _project_mapping(
     context: _ProjectionContext,
 ) -> dict[str, Any]:
     projected: dict[str, Any] = {}
-    truncated = False
-    for index, (key, item) in enumerate(
-        islice(
-            dict.items(value),
-            text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1,
-        )
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
-            truncated = True
-            break
-        if not context.reserve_node():
-            truncated = True
-            break
+    for key, item in _bounded_items(value, context):
         public_key = context.bounded_text(
             _public_mapping_key(key, disclosure=disclosure)
         )
@@ -212,17 +219,8 @@ def _project_mapping(
             context=context,
         )
         if context.exhausted:
-            truncated = True
             break
-    omitted = (
-        0
-        if context.exhausted
-        else _bounded_omitted_count(
-            value,
-            len(projected),
-            truncated=truncated,
-        )
-    )
+    omitted = 0 if context.exhausted else len(value) - len(projected)
     if omitted > 0:
         projected[text_rules.PUBLIC_DIAGNOSTIC_TRUNCATED_ITEMS_KEY] = omitted
     return projected
@@ -232,56 +230,37 @@ def _project_sequence(
     value: list[Any] | tuple[Any, ...] | set[Any],
     *,
     field_name: str | None,
+    identity_mapping_keys: bool | None,
     disclosure: text_rules.DiagnosticDisclosure,
     depth: int,
     context: _ProjectionContext,
 ) -> list[Any]:
     projected: list[Any] = []
-    truncated = False
-    for index, item in enumerate(
-        islice(value, text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1)
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
-            truncated = True
+    for item in islice(value, text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS):
+        if context.exhausted:
             break
-        projected.append(
-            _project_value(
+        if identity_mapping_keys is None:
+            result = _project_value(
                 item,
                 field_name=field_name,
                 disclosure=disclosure,
                 depth=depth + 1,
                 context=context,
             )
-        )
+        else:
+            result = _identity_value_reference(
+                item,
+                preserve_mapping_keys=identity_mapping_keys,
+                depth=depth + 1,
+                context=context,
+            )
+        projected.append(result)
         if context.exhausted:
-            truncated = True
             break
-    omitted = (
-        0
-        if context.exhausted
-        else _bounded_omitted_count(
-            value,
-            len(projected),
-            truncated=truncated,
-        )
-    )
+    omitted = 0 if context.exhausted else len(value) - len(projected)
     if omitted > 0:
         projected.append(f"{text_rules.PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER}:{omitted}")
     return projected
-
-
-def _bounded_omitted_count(
-    value: object,
-    projected_count: int,
-    *,
-    truncated: bool,
-) -> int:
-    if text_rules._has_exact_type(value, text_rules._SAFE_CONTAINER_TYPES):
-        return max(0, len(value) - projected_count)  # type: ignore[arg-type]
-    return 1 if truncated else 0
 
 
 def _identity_value_reference(
@@ -306,9 +285,11 @@ def _identity_value_reference(
         reference = text_rules._private_reference(value, namespace="subject")
         return context.bounded_text(f"[SUBJECT_REF:{reference}]")
     if text_rules._has_exact_type(value, text_rules._SAFE_CONTAINER_TYPES):
-        return _project_identity_container(
+        return _project_container(
             value,
-            preserve_mapping_keys=preserve_mapping_keys,
+            field_name=None,
+            disclosure=text_rules.DiagnosticDisclosure.PUBLIC,
+            identity_mapping_keys=preserve_mapping_keys,
             depth=depth,
             context=context,
         )
@@ -316,41 +297,6 @@ def _identity_value_reference(
         reference = text_rules._private_reference(value, namespace="subject")
         return context.bounded_text(f"[SUBJECT_REF:{reference}]")
     return context.bounded_text(text_rules.PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER)
-
-
-def _project_identity_container(
-    value: dict[Any, Any] | list[Any] | tuple[Any, ...] | set[Any],
-    *,
-    preserve_mapping_keys: bool,
-    depth: int,
-    context: _ProjectionContext,
-) -> Any:
-    if depth >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_DEPTH:
-        return context.bounded_text(text_rules.PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER)
-    container_id = id(value)
-    if container_id in context.active_container_ids:
-        return context.bounded_text(text_rules.PUBLIC_DIAGNOSTIC_CYCLE_MARKER)
-    if container_id in context.seen_container_ids:
-        return context.bounded_text(text_rules.PUBLIC_DIAGNOSTIC_SHARED_MARKER)
-    context.seen_container_ids.add(container_id)
-    context.active_container_ids.add(container_id)
-    try:
-        if type(value) is dict:
-            return _project_identity_mapping(
-                value,
-                preserve_mapping_keys=preserve_mapping_keys,
-                depth=depth,
-                context=context,
-            )
-        sequence = cast(list[Any] | tuple[Any, ...] | set[Any], value)
-        return _project_identity_sequence(
-            sequence,
-            preserve_mapping_keys=preserve_mapping_keys,
-            depth=depth,
-            context=context,
-        )
-    finally:
-        context.active_container_ids.remove(container_id)
 
 
 def _project_identity_mapping(
@@ -361,25 +307,9 @@ def _project_identity_mapping(
     context: _ProjectionContext,
 ) -> dict[str, Any]:
     projected: dict[str, Any] = {}
-    truncated = False
-    for index, (key, item) in enumerate(
-        islice(
-            dict.items(value),
-            text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1,
-        )
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
-            truncated = True
-            break
-        if not context.reserve_node():
-            truncated = True
-            break
+    for key, item in _bounded_items(value, context):
         key_text = context.bounded_text(_public_mapping_key(key))
         if context.exhausted:
-            truncated = True
             break
         if _is_identity_value_key(key) or _is_identity_field_key(key):
             projected[key_text] = _identity_value_reference(
@@ -411,62 +341,10 @@ def _project_identity_mapping(
                 )
             )
         if context.exhausted:
-            truncated = True
             break
-    omitted = (
-        0
-        if context.exhausted
-        else _bounded_omitted_count(
-            value,
-            len(projected),
-            truncated=truncated,
-        )
-    )
+    omitted = 0 if context.exhausted else len(value) - len(projected)
     if omitted > 0:
         projected[text_rules.PUBLIC_DIAGNOSTIC_TRUNCATED_ITEMS_KEY] = omitted
-    return projected
-
-
-def _project_identity_sequence(
-    value: list[Any] | tuple[Any, ...] | set[Any],
-    *,
-    preserve_mapping_keys: bool,
-    depth: int,
-    context: _ProjectionContext,
-) -> list[Any]:
-    projected: list[Any] = []
-    truncated = False
-    for index, item in enumerate(
-        islice(value, text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1)
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
-            truncated = True
-            break
-        projected.append(
-            _identity_value_reference(
-                item,
-                preserve_mapping_keys=preserve_mapping_keys,
-                depth=depth + 1,
-                context=context,
-            )
-        )
-        if context.exhausted:
-            truncated = True
-            break
-    omitted = (
-        0
-        if context.exhausted
-        else _bounded_omitted_count(
-            value,
-            len(projected),
-            truncated=truncated,
-        )
-    )
-    if omitted > 0:
-        projected.append(f"{text_rules.PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER}:{omitted}")
     return projected
 
 

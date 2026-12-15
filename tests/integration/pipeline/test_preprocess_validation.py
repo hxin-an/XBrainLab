@@ -19,7 +19,7 @@ from XBrainLab.backend.application import (
     QueryStateCommand,
     ResetPreprocessCommand,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 
 def _first_data(service: ApplicationService) -> Raw:
@@ -32,13 +32,9 @@ def _assert_signal_data_shape(raw: Raw) -> Any:
     data: Any = raw.get_mne().get_data()
     assert data.ndim in (2, 3)
     assert data.size > 0
-    if data.ndim == 2:
-        assert data.shape[0] == raw.get_nchan()
-        assert data.shape[1] > 0
-    else:
-        assert data.shape[0] > 0
-        assert data.shape[1] == raw.get_nchan()
-        assert data.shape[2] > 0
+    assert all(length > 0 for length in data.shape)
+    # Continuous and epoched signals both end in (channel, sample).
+    assert data.shape[-2] == raw.get_nchan()
     return data
 
 

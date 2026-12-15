@@ -10,7 +10,6 @@ from .turn import (
     AssistantGenerationDispatchPhase,
     AssistantGenerationEventPhase,
     AssistantTurnCorrelation,
-    AssistantTurnRequest,
 )
 
 
@@ -18,8 +17,7 @@ from .turn import (
 class AssistantTurnOrchestrator:
     """Own correlated host, RAG, generation, and cancellation transitions."""
 
-    host_turn_id: int | None = None
-    host_turn_generation: int | None = None
+    correlation: AssistantTurnCorrelation | None = None
     generation_sequence: int = 0
     active_generation_id: int | None = None
     dispatch_phase: AssistantGenerationDispatchPhase | None = None
@@ -27,45 +25,22 @@ class AssistantTurnOrchestrator:
     stopping_generation_id: int | None = None
     rag_sequence: int = 0
     active_rag_turn_id: int | None = None
-    waiting_for_rag: bool = False
     active_publication: PromptToolPublication = field(
         default_factory=PromptToolPublication.empty
     )
     cancelled: bool = False
     cancellation_response_sent: bool = False
 
-    @property
-    def correlation(self) -> AssistantTurnCorrelation | None:
-        if self.host_turn_id is None or self.host_turn_generation is None:
-            return None
-        return AssistantTurnCorrelation(
-            generation=self.host_turn_generation,
-            turn_id=self.host_turn_id,
-        )
-
-    @property
-    def has_active_host_turn(self) -> bool:
-        return self.host_turn_id is not None
-
-    def bind_host_turn(self, request: AssistantTurnRequest) -> None:
-        """Bind one typed host turn."""
-        if self.has_active_host_turn:
-            raise RuntimeError("An assistant host turn is already active.")
-        self.host_turn_id = request.turn_id
-        self.host_turn_generation = request.generation
-
     def bind_correlation(self, correlation: AssistantTurnCorrelation) -> None:
-        """Bind a host correlation for diagnostic requests."""
-        if self.has_active_host_turn:
+        """Bind the request to its exact host turn."""
+        if self.correlation is not None:
             raise RuntimeError("An assistant host turn is already active.")
-        self.host_turn_id = correlation.turn_id
-        self.host_turn_generation = correlation.generation
+        self.correlation = correlation
 
     def finish_host_turn(self) -> AssistantTurnCorrelation | None:
         """Consume the active correlation once and clear turn state."""
         correlation = self.correlation
-        self.host_turn_id = None
-        self.host_turn_generation = None
+        self.correlation = None
         self.active_generation_id = None
         self.dispatch_phase = None
         self.stopping_generation_id = None
@@ -74,25 +49,22 @@ class AssistantTurnOrchestrator:
     def begin_rag_turn(self) -> int:
         self.rag_sequence += 1
         self.active_rag_turn_id = self.rag_sequence
-        self.waiting_for_rag = True
         return self.rag_sequence
 
     def invalidate_rag_turn(self) -> int | None:
         active_turn_id = self.active_rag_turn_id
         self.rag_sequence += 1
         self.active_rag_turn_id = None
-        self.waiting_for_rag = False
         return active_turn_id
 
     def accept_rag_result(self, turn_id: int) -> bool:
         if (
-            self.cancelled
+            self.active_rag_turn_id is None
+            or self.cancelled
             or turn_id != self.active_rag_turn_id
-            or not self.waiting_for_rag
         ):
             return False
         self.active_rag_turn_id = None
-        self.waiting_for_rag = False
         return True
 
     def set_active_publication(self, publication: PromptToolPublication) -> None:
@@ -203,10 +175,7 @@ class AssistantTurnOrchestrator:
         self.active_generation_id = None
         self.dispatch_phase = None
         self.dispatch_in_progress = False
-        self.stopping_generation_id = None
-        self.active_publication = PromptToolPublication.empty()
-        self.cancelled = False
-        self.cancellation_response_sent = False
+        self.reset_for_user_turn()
 
     def reset_conversation(self) -> None:
         """Reset non-active turn state after the host has admitted a reset."""
@@ -233,11 +202,7 @@ class AssistantToolAttemptSession:
     def begin_generation(self) -> None:
         """Reset presentation accounting for one newly dispatched generation."""
         self.visible_response_sent = False
-        self.last_tool_summary = None
-        self.last_tool_summary_kind = AssistantResponseKind.MESSAGE
-
-    def mark_response_visible(self) -> None:
-        self.visible_response_sent = True
+        self.clear_summary()
 
     def record_summary(
         self,
@@ -263,43 +228,7 @@ class AssistantToolAttemptSession:
         self.execution_count += 1
         return self.execution_count
 
-    def arbitrate_terminal_response(
-        self,
-        default_summary: str,
-    ) -> AssistantToolTerminalResponseDecision:
-        """Choose a terminal response without claiming that the UI rendered it."""
-        if self.visible_response_sent:
-            return AssistantToolTerminalResponseDecision()
-        return AssistantToolTerminalResponseDecision(
-            text=self.last_tool_summary or default_summary,
-            kind=self.last_tool_summary_kind,
-        )
-
-    def commit_terminal_response(
-        self,
-        decision: AssistantToolTerminalResponseDecision,
-    ) -> bool:
-        """Commit one terminal decision only after presentation publication succeeds."""
-        if not isinstance(decision, AssistantToolTerminalResponseDecision):
-            raise TypeError("Terminal response decision is invalid.")
-        if decision.text is None:
-            return False
-        if self.visible_response_sent:
-            return False
-        self.visible_response_sent = True
-        return True
-
     def reset_for_user_turn(self) -> None:
         self.retry_count = 0
         self.execution_count = 0
-        self.visible_response_sent = False
-        self.last_tool_summary = None
-        self.last_tool_summary_kind = AssistantResponseKind.MESSAGE
-
-
-@dataclass(frozen=True)
-class AssistantToolTerminalResponseDecision:
-    """Presentation effect chosen by the non-Qt tool-attempt owner."""
-
-    text: str | None = None
-    kind: AssistantResponseKind = AssistantResponseKind.MESSAGE
+        self.begin_generation()

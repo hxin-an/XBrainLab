@@ -1,6 +1,6 @@
 # Data Pipeline Architecture
 
-最後更新：`2026-10-12`
+最後更新：`2026-12-12`
 
 ## 可信度
 
@@ -8,13 +8,12 @@
 
 這份文件已對照目前 source code：
 
-- `XBrainLab/backend/load_data/factory.py`
 - `XBrainLab/backend/load_data/raw_data_loader.py`
-- `XBrainLab/backend/services/label_import_service.py`
+- `XBrainLab/backend/load_data/label_import.py`
 - `XBrainLab/backend/preprocessor/`
 - `XBrainLab/backend/dataset/epochs.py`
 - `XBrainLab/backend/dataset/dataset.py`
-- `XBrainLab/backend/dataset/dataset_generator.py`
+- `XBrainLab/backend/splitting/allocation.py`
 - `XBrainLab/backend/training/`
 - `tests/integration/io/test_io_integration.py`
 - `tests/integration/pipeline/test_checked_in_real_dataset_validation.py`
@@ -22,13 +21,32 @@
 
 它描述的是目前 pipeline 實際狀態，不是完整 scientific validation。
 
+## 匯入預覽與正式套用
+
+- 格式提示辨識 BIDS events 時容許不同大小寫。只有精確符合 `events.tsv` 或 `*_events.tsv`
+  的名稱會自動套用 BIDS 秒數與事件粒度。一般 TSV 依欄位推斷，含 sample 時可能採樣本索引。
+- 同一份 MAT 在一次標籤預覽內共用解析結果。另一次預覽或套用仍檢查來源。
+- `admit_label_resources` 將已核准的欄位、時間錨點及持續時間綁定至各檔案的完整身分。
+  `AdmittedLabelResourceReader.load` 只接受路徑，不能在讀取時換用另一組欄位。
+- 正式提交前先記錄檔案身分，再核對內容雜湊，提交時重新比對同一組身分。任何不符都須重新審查。
+  Windows 從載入前到最後一次內容驗證完成，對已審查來源與相依檔的父目錄持有防止改名的控制代碼，
+  保留區分大小寫的路徑。Linux 以 inotify、macOS 以 kqueue 觀察目錄本身的移動或刪除，
+  一般鄰檔新增不影響匯入。權限或事件資源不足而只能核對目錄身分與時間戳時，
+  可能因鄰檔異動而要求重審，也無法保證偵測同一時間刻度內的短暫還原。
+  網路磁碟由其他主機進行的異動未必會傳入本機事件佇列。
+- BrainVision 與外部 EEGLAB 正式讀取前，依檔頭的實際路徑核對資料檔及標記檔。
+  路徑經過符號連結或 Windows 目錄接合點時也保護中間連結。若系統無法直接開到審查過的
+  FDT，拒絕套用，避免讀取器改用 SET 旁的同名資料檔。
+- 部分 MNE 資料延遲載入。提交後仍需保留來源檔案與位置，直到使用結束。
+  匯入檢查只涵蓋當次作業，沒有建立整份資料的不可變副本。
+
 ## 一句話架構
 
 XBrainLab data pipeline 目前是：
 
 ```text
 EEG file
-  -> RawDataLoaderFactory
+  -> read_recording
   -> Raw wrapper
   -> LabelImportService / event handling
   -> PreprocessCommandService / PreprocessStateService + preprocessor classes
@@ -42,17 +60,12 @@ EEG file
 
 ## Local Dataset Storage
 
-`XBrainLab.platform_paths.dataset_storage_layout()` 是本機 dataset hierarchy 的唯一 resolver。
-`XBRAINLAB_DATA_DIR` 指向 durable application-data root；所有 EEG corpus 放在其 `datasets/`
-child，分為 `source/`、`bids/`、`public-fixtures/`、`manifests/` 與 `quarantine/`。Model cache、
-RAG、training output 與 logs 不是 dataset，不得放進這些目錄。
-
-Installed UI 只把這個 hierarchy 當 file dialog 起始位置，不能把它變成 import admission boundary。
-CI 未設定 `XBRAINLAB_DATA_DIR` 時，public fixture downloader 仍使用 repo-local ignored cache，保持
-clean clone 可重建；本機設定後則使用 central `public-fixtures/`。Migration 採 copy-first：formal
-BIDS 以 dataset-relative SHA-256 manifest 驗證，public fixtures 只接受 pinned manifest entries，
-staging 完整通過才 atomic publish。工具沒有 delete mode；舊 source 必須留到 product acceptance
-與另一次明確 cleanup 授權。
+`XBrainLab.platform_paths.UserPaths` 解析程式使用的路徑，不建立目錄或搬移資料。
+`XBRAINLAB_DATA_DIR` 指向應用資料根目錄。匯入對話框優先開啟其下的 `datasets/`，其次為根目錄，
+仍可匯入其他位置的資料。本機公開測試資料使用 `datasets/public-fixtures/`。
+未指定資料根目錄時，公開測試資料下載器沿用版本庫內受忽略的快取，確保 CI 可獨立執行。
+`source/`、`bids/`、`manifests/` 與 `quarantine/` 為既有資料整理慣例，不限制使用者的目錄結構。
+模型、RAG、訓練輸出與記錄有各自的儲存位置。
 
 目前 `main` 的 product foundation 有四個明確邊界：formal BIDS discovery 共用 immutable bounded
 index 與 content-identified parsed cache；import / preprocess / epoch heavy preparation 不長期持有
@@ -88,17 +101,17 @@ Training completion 只發布 metrics，Saliency 必須由 visible `Compute Sali
 
 ## Import Layer
 
-Product import 經 reviewed Data Interpretation；底層格式 dispatch 由 `RawDataLoaderFactory` 負責。
+Product import 經 reviewed Data Interpretation；底層格式 dispatch 由 `read_recording` 負責。
 
 ```text
-DataInterpretationApplyService / admitted DatasetProductPort
-  -> RawDataLoaderFactory.load(path)
+DataInterpretationCommandService / DatasetInterpretationPort
+  -> read_recording(path)
   -> registered loader by extension
   -> Raw(filepath, mne_object)
   -> RawDataLoader.apply(study)
 ```
 
-`RawDataLoaderFactory` 以副檔名 dispatch loader。如果副檔名沒有註冊，會 raise `UnsupportedFormatError`。如果 loader 失敗，會包成 `FileCorruptedError` 或由原始錯誤往外傳。
+`read_recording` 以副檔名 dispatch loader。如果副檔名沒有註冊，會 raise `UnsupportedFormatError`。如果 loader 失敗，會包成 `FileCorruptedError` 或由原始錯誤往外傳。
 
 Unified `Import Data` 會先以 read-only `catalog_only + source_hint=auto` 回傳 typed
 `source_kind`。Formal BIDS 在 loader 前使用 `BidsDatasetIndex` 並開啟既有 subject selector；
@@ -249,6 +262,11 @@ resample / rereference / normalize 與 epoch materialization 共用這個方向�
 
 `Epochs` 是 dataset generation 前的統一資料容器。
 
+`preprocessor/epoch_validation.py` 定義事件選取與取樣位置。明確指定已審核的原始事件名稱時，
+只選該事件。其餘可用的顯示名稱會展開為對應的所有事件，重複選取只計一次。
+應用服務驗證可用性，記憶體估算、邊界檢查和實際切段沿用相同的選取規則與含首尾取樣點的時間窗。
+每筆錄製自己的類別對應仍在該筆資料上套用。
+
 Time Epoching 在 `ApplicationService` 進入 MNE materialization 前先檢查所選事件與每段
 recording 的邊界。若只有不超過所選事件 `1%` 的尾端／起始事件無法容納完整 window，系統會
 建立其餘 epochs，並在 command message、diagnostics 與 preprocessing history 明確記錄排除
@@ -359,6 +377,14 @@ Study.train(interact=False/True)
 - training plan queue
 - progress text
 
+應用層共用 `editable_training_fields` 建立設定讀值與提交內容。裝置選擇保留使用者要求，
+實際執行裝置及資源檢查另由後端決定。模型身分由 `ModelHolder.from_spec` 從目錄項目建立。
+`Trainer` 在啟動工作前鎖定本次 run 的身分與計畫範圍，停止與等待均須對應原工作。
+
+`TrainRecord.load` 在同一個已驗證的目錄中先讀完統計與各分割的評估檔，
+再一起更新記憶體。保留舊版僅有評估檔的讀取能力。磁碟上的多個檔案仍依序寫入，
+中斷寫入後無法僅靠格式與分割名稱辨識所有跨版本混用。
+
 Training Setting 的 epochs、batch size、learning rate、optimizer 與 evaluation strategy 目前可由
 backend deterministic recommendation contract 提供起始值。它依目前 epoch shape、split preview /
 materialized summary 與所選 model family 產生保守 starting point。每個欄位都有
@@ -378,6 +404,12 @@ Visualization 的 visible `Compute Saliency` 會送出 explicit `SaliencyCommand
 目前 selection。Normalize、All Folds 與 plot preparation 仍各自執行 bounded cancel / stale checks；
 這不代表 attribution 的 scientific validity 已驗證。
 
+跨 fold 的 Evaluation 與 Saliency 使用同一組已比對測試遮罩的預測紀錄。
+有編碼標籤時，需按測試樣本順序相等。跨 fold 顯示只用通過檢查的 test 結果。
+單一 run 的歸因若因類別不完整而選 validation，後續增算方法就與該分割原有的歸因合併，
+保留原本的主要評估指標。`SaliencyUpdatePlan` 綁定原訓練器的追蹤物件及來源紀錄，
+`TrainingManager` 核對工作是否仍擁有發布權。整批紀錄缺漏、重複或被替換時不套用。
+
 Tiny synthetic training integration、checked-in GDF training smoke 與 successful OOM retry
 會在測試暫存目錄實際寫出 checkpoint／record／evaluation，並透過正式安全讀取入口重讀。
 這些證據涵蓋 persistence，不代表 GUI 關閉後重新開啟結果或完整 user-facing command journey。
@@ -386,7 +418,7 @@ Tiny synthetic training integration、checked-in GDF training smoke 與 successf
 
 | Evidence | 驗證入口 | 代表意思 | 不代表 |
 | --- | --- | --- | --- |
-| Real-data IO integration | `tests/integration/io/test_io_integration.py`；dashboard 有對應 gate | 驗證所選 real fixtures 的多格式 import。 | 當前 source 已通過、完整 training / thesis reproducibility。 |
+| Real-data IO integration | `tests/integration/io/test_io_integration.py`；Linux CI 與跨來源資料 gate 執行對應案例 | 驗證所選 real fixtures 的多格式 import。 | 當前 source 已通過、完整 training / thesis reproducibility。 |
 | Checked-in GDF+MAT dataset generation | tests exist | A01T/A02T/A03T 可 attach labels、preprocess、epoch、generate dataset。 | 所有資料集來源都正確。 |
 | Checked-in GDF+MAT training smoke | tests exist | A01T/A02T/A03T 可 one-epoch training smoke。 | accuracy 有意義或 protocol 可發表。 |
 | Public cross-source workflow smoke | Downloaded fixtures; required CI and local tests | PhysioNet EDF、BBCI GDF 走 training smoke；SCCN EEGLAB、tiny CNT 保留為 import/preprocess boundary，沒有足夠 reviewed classes 時明確阻止 supervised epoch。 | fixture 一定存在於乾淨 clone，或 thesis-grade reproducibility 完成。 |

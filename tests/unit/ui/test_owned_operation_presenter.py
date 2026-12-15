@@ -1,211 +1,147 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
+import pytest
 from PyQt6 import sip
 from PyQt6.QtWidgets import QMainWindow, QPushButton, QWidget
 
-from XBrainLab.backend.application.owned_work import OwnedWorkKind
+from XBrainLab.backend.application.owned_work import OwnedWorkKind, OwnedWorkRegistry
 from XBrainLab.ui.owned_operation_presenter import OwnedOperationPresenter
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
 
 
-def _snapshot(
-    phase: str,
-    *,
-    kind: OwnedWorkKind = OwnedWorkKind.PREPROCESS,
-    stage: str = "Reading EEG files",
-    message: str = "",
-    completed: int | None = None,
-    total: int | None = None,
-    cancel_requested: bool = False,
-):
-    return SimpleNamespace(
-        kind=kind,
-        phase=SimpleNamespace(value=phase),
-        stage=stage,
-        message=message,
-        completed=completed,
-        total=total,
-        indeterminate=completed is None or total is None,
-        cancel_requested=cancel_requested,
-        cancellable=True,
-    )
-
-
-def test_presenter_shows_real_stage_progress_and_nonblocking_cancel(qtbot) -> None:
+@pytest.fixture
+def surface(qtbot):
     window = QMainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    status = window.statusBar()
+    assert status is not None
+    return window, status
+
+
+@pytest.fixture
+def progress(surface):
+    window, status = surface
     owner = QWidget(window)
     cancel = QPushButton("Cancel", owner)
-    snapshots = {"operation-1": _snapshot("running", completed=2, total=5)}
-    cancellations: list[str] = []
+    work = OwnedWorkRegistry()
+    cancellations = []
+
+    def request_cancel(operation_id):
+        cancellations.append(operation_id)
+        return work.cancel(operation_id)
+
     presenter = OwnedOperationPresenter(
         owner,
         cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda operation_id: cancellations.append(operation_id) or True,
+        snapshot_getter=work.snapshot,
+        canceller=request_cancel,
         interval_ms=10_000,
     )
-    qtbot.addWidget(window)
-    window.show()
+    owner.show()
+    return work, presenter, status, cancel, cancellations
 
-    presenter.bind("operation-1", stage="Preparing import")
+
+def _start(work: OwnedWorkRegistry, kind: OwnedWorkKind):
+    operation = work.begin(kind, cancellable=True)
+    work.claim_start(operation.operation_id)
+    return operation.operation_id
+
+
+def test_presenter_shows_real_stage_progress_and_nonblocking_cancel(progress) -> None:
+    work, presenter, status, cancel, cancellations = progress
+    operation = _start(work, OwnedWorkKind.PREPROCESS)
+    work.update(operation, stage="Reading EEG files", completed=2, total=5)
+    presenter.bind(operation, stage="Preparing import")
     presenter.refresh()
 
-    status = window.statusBar()
     assert status.currentMessage() == "Reading EEG files · 2/5"
-    assert status.property("operationId") == "operation-1"
+    assert status.property("operationId") == operation
     assert status.property("operationKind") == "preprocess"
     assert status.property("progress") == "2/5"
     cancel.click()
-    assert cancellations == ["operation-1"]
+    assert cancellations == [operation]
+    assert work.snapshot(operation).cancel_requested
+    assert not cancel.isEnabled()
 
-    snapshots["operation-1"] = _snapshot(
-        "cancelled",
-        cancel_requested=True,
-    )
+    work.complete(operation)
     presenter.refresh()
     assert presenter.active_operation_id is None
     assert status.currentMessage() == ""
 
 
-def test_import_apply_keeps_stable_status_while_exact_stage_changes(qtbot) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
-    snapshots = {
-        "operation-apply": _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage="Binding reviewed import resource scope",
-        )
-    }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
-
-    presenter.bind("operation-apply", stage="Preparing import")
-    status = window.statusBar()
-    expected_message = "Importing reviewed EEG data · Working…"
-
-    for stage in (
-        "Estimating reviewed import resources",
-        "Inspecting reviewed label resource 1 of 10",
-        "Hashing reviewed import content",
-        "Loading EEG recording 1 of 10",
-        "Applying reviewed label carriers",
-    ):
-        snapshots["operation-apply"] = _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage=stage,
-        )
+@pytest.mark.parametrize(
+    ("kind", "preparing", "expected", "stages"),
+    [
+        (
+            OwnedWorkKind.IMPORT_APPLY,
+            "Preparing import",
+            "Importing reviewed EEG data · Working…",
+            [
+                "Binding reviewed import resource scope",
+                "Estimating reviewed import resources",
+                "Inspecting reviewed label resource 1 of 10",
+                "Hashing reviewed import content",
+                "Loading EEG recording 1 of 10",
+                "Applying reviewed label carriers",
+            ],
+        ),
+        (
+            OwnedWorkKind.IMPORT_REVIEW,
+            "Preparing review",
+            "Checking selected EEG data · Working…",
+            [
+                "Scanning selected BIDS files",
+                "Inspecting import resource 1 of 10",
+                "Reading BIDS recording metadata 2 of 5",
+                "Building reviewed label matches",
+            ],
+        ),
+    ],
+)
+def test_import_progress_keeps_stable_status_while_exact_stage_changes(
+    progress, kind, preparing, expected, stages
+):
+    work, presenter, status, _, _ = progress
+    operation = _start(work, kind)
+    work.update(operation, stage=stages[0])
+    presenter.bind(operation, stage=preparing)
+    for stage in stages[1:]:
+        work.update(operation, stage=stage)
         presenter.refresh()
-        assert status.currentMessage() == expected_message
-        assert status.property("stage") == stage
-        assert status.property("operationDetail") == stage
-
-
-def test_import_review_keeps_stable_status_while_exact_stage_changes(qtbot) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
-    snapshots = {
-        "operation-review": _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_REVIEW,
-            stage="Scanning selected BIDS files",
-        )
-    }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
-
-    presenter.bind("operation-review", stage="Preparing review")
-    status = window.statusBar()
-    expected_message = "Checking selected EEG data · Working…"
-
-    for stage in (
-        "Inspecting import resource 1 of 10",
-        "Reading BIDS recording metadata 2 of 5",
-        "Building reviewed label matches",
-    ):
-        snapshots["operation-review"] = _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_REVIEW,
-            stage=stage,
-        )
-        presenter.refresh()
-        assert status.currentMessage() == expected_message
+        assert status.currentMessage() == expected
         assert status.property("stage") == stage
         assert status.property("operationDetail") == stage
         assert status.accessibleDescription() == stage
 
 
 def test_import_apply_bounds_snapshot_detail_and_preserves_cancel_terminal(
-    qtbot,
+    progress,
 ) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
+    work, presenter, status, cancel, _ = progress
+    operation = _start(work, OwnedWorkKind.IMPORT_APPLY)
     stage = "Loading EEG recording 2 of 10 " * 20
-    snapshots = {
-        "operation-apply": _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage=stage,
-            message="separate snapshot message",
-            completed=2,
-            total=10,
-        )
-    }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
-
-    presenter.bind("operation-apply", stage="Preparing import")
-    status = window.statusBar()
-    assert status.currentMessage() == "Importing reviewed EEG data · Working…"
-    assert status.property("stage") == stage
-    assert 0 < len(status.property("operationDetail")) <= 240
-    assert status.accessibleDescription() == status.property("operationDetail")
-
-    snapshots["operation-apply"] = _snapshot(
-        "cancelling",
-        kind=OwnedWorkKind.IMPORT_APPLY,
+    work.update(
+        operation,
         stage=stage,
-        cancel_requested=True,
+        message="separate snapshot message",
+        completed=2,
+        total=10,
     )
-    presenter.refresh()
-    assert status.currentMessage() == "Cancelling · Importing reviewed EEG data"
-    assert status.property("stage") == stage
-    assert 0 < len(status.property("operationDetail")) <= 240
-    assert status.accessibleDescription() == status.property("operationDetail")
+    presenter.bind(operation, stage="Preparing import")
 
-    snapshots["operation-apply"] = _snapshot(
-        "cancelled",
-        kind=OwnedWorkKind.IMPORT_APPLY,
-        stage=stage,
-        cancel_requested=True,
-    )
+    def check_detail(message):
+        assert status.currentMessage() == message
+        assert status.property("stage") == stage
+        detail = status.property("operationDetail")
+        assert 0 < len(detail) <= 240
+        assert status.accessibleDescription() == detail
+
+    check_detail("Importing reviewed EEG data · Working…")
+    cancel.click()
+    check_detail("Cancelling · Importing reviewed EEG data")
+
+    work.complete(operation)
     presenter.refresh()
     assert presenter.active_operation_id is None
     assert status.currentMessage() == ""
@@ -213,65 +149,37 @@ def test_import_apply_bounds_snapshot_detail_and_preserves_cancel_terminal(
 
 
 def test_typed_import_apply_immediately_replaces_transient_and_stays_visible(
-    qtbot,
+    qtbot, progress
 ) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
-    stage = "Hashing reviewed import content"
-    snapshots = {
-        "operation-apply": _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage=stage,
-            completed=1,
-            total=4,
-        )
-    }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
-    status = window.statusBar()
-    assert show_status_message(window, "Import review ready", 7_000)
+    work, presenter, status, _, _ = progress
+    operation = _start(work, OwnedWorkKind.IMPORT_APPLY)
+    assert show_status_message(status.window(), "Import review ready", 7_000)
 
-    presenter.bind("operation-apply", stage="Preparing import")
-
-    qtbot.wait(0)
-    assert status.currentMessage() == "Importing reviewed EEG data · Working…"
-    assert status.property("operationId") == "operation-apply"
-    assert status.property("operationKind") == "import_apply"
-    assert status.property("stage") == stage
-    assert status.property("operationDetail") == stage
-
-    for completed, next_stage in (
-        (2, "Loading reviewed EEG recording 2 of 4"),
-        (3, "Applying reviewed label carriers"),
+    for completed, stage in enumerate(
+        (
+            "Hashing reviewed import content",
+            "Loading reviewed EEG recording 2 of 4",
+            "Applying reviewed label carriers",
+        ),
+        start=1,
     ):
-        snapshots["operation-apply"] = _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage=next_stage,
-            completed=completed,
-            total=4,
-        )
-        presenter.refresh()
+        work.update(operation, stage=stage, completed=completed, total=4)
+        if completed == 1:
+            presenter.bind(operation, stage="Preparing import")
+        else:
+            presenter.refresh()
         qtbot.wait(0)
         assert status.currentMessage() == "Importing reviewed EEG data · Working…"
-        assert status.property("operationId") == "operation-apply"
-        assert status.property("stage") == next_stage
-        assert status.property("operationDetail") == next_stage
+        assert status.property("operationId") == operation
+        assert status.property("operationKind") == "import_apply"
+        assert status.property("stage") == stage
+        assert status.property("operationDetail") == stage
 
 
-def test_owned_progress_does_not_overwrite_higher_priority_transient(qtbot) -> None:
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    window.show()
+def test_owned_progress_does_not_overwrite_higher_priority_transient(
+    qtbot, surface
+) -> None:
+    window, status = surface
     assert show_status_message(window, "Training failed · Adjust settings", 5_000)
 
     assert publish_owned_operation_progress(
@@ -282,24 +190,20 @@ def test_owned_progress_does_not_overwrite_higher_priority_transient(qtbot) -> N
         phase="running",
     )
 
-    assert window.statusBar().currentMessage() == "Training failed · Adjust settings"
-    assert window.statusBar().property("stage") == "Computing saliency"
-    assert window.statusBar().property("operationKind") == "saliency"
+    assert status.currentMessage() == "Training failed · Adjust settings"
+    assert status.property("stage") == "Computing saliency"
+    assert status.property("operationKind") == "saliency"
 
     qtbot.waitUntil(
-        lambda: window.statusBar().currentMessage() == "Computing saliency · Working…",
+        lambda: status.currentMessage() == "Computing saliency · Working…",
         timeout=1500,
     )
 
 
 def test_deferred_owned_progress_ignores_deleted_status_bar(
-    qtbot,
-    monkeypatch,
+    qtbot, monkeypatch, surface
 ) -> None:
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    window.show()
-    status = window.statusBar()
+    window, status = surface
     assert show_status_message(window, "Training failed", 5_000)
     assert publish_owned_operation_progress(
         window,

@@ -18,6 +18,7 @@ from XBrainLab.backend.application import (
     ChangedState,
     ClearDatasetsCommand,
     ClearTrainingHistoryCommand,
+    CommandCapability,
     CommandName,
     ConfigureTrainingCommand,
     CreateEpochCommand,
@@ -49,10 +50,18 @@ from XBrainLab.backend.application.state import (
     ErrorSnapshot,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-)
+from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.utils.filesystem_identity import LegacyOutputNamespaceError
+
+
+def test_confirmation_spellings_publish_the_same_decision() -> None:
+    for capability in (
+        CommandCapability("train", enabled=True, confirmation_required=True),
+        CommandCapability("train", enabled=True, requires_confirmation=True),
+    ):
+        published = capability.to_dict()
+        assert published["requires_confirmation"] is True
+        assert published["confirmation_required"] is True
 
 
 def test_product_pipeline_rollback_restores_complete_data_manager_state() -> None:
@@ -212,13 +221,15 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
     class InjectedTrainingFailure(Exception):
         pass
 
+    failure = InjectedTrainingFailure("injected training configuration failure")
+
     def fail(_command: ConfigureTrainingCommand) -> Any:
-        raise InjectedTrainingFailure("injected training configuration failure")
+        raise failure
 
     service._command_handlers[CommandName.CONFIGURE_TRAINING] = fail
 
     with patch(
-        "XBrainLab.backend.application.service.logger.exception",
+        "XBrainLab.backend.application.service.logger.error",
     ) as log_exception:
         result = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
 
@@ -227,6 +238,7 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
     log_exception.assert_called_once_with(
         "%s command failed unexpectedly",
         CommandName.CONFIGURE_TRAINING.value,
+        exc_info=failure,
     )
 
 
@@ -453,14 +465,14 @@ def test_raw_mutation_commands_block_after_epoch_without_side_effects():
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
     service.study.data_manager.epoch_data = MagicMock()
-    service.dataset_state.remove_files = MagicMock()
+    service.dataset.remove_files = MagicMock()
 
     result = service.execute(RemoveFilesCommand(indices=[0]))
 
     assert result.failed is True
     assert result.error_type == ErrorType.PRECONDITION
     assert "Reset the session" in result.message
-    service.dataset_state.remove_files.assert_not_called()
+    service.dataset.remove_files.assert_not_called()
 
 
 def test_apply_interpretation_blocks_after_epoch_without_import_side_effect(
@@ -521,14 +533,14 @@ def test_metadata_update_command_routes_through_service():
     raw = _raw_mock()
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
-    service.dataset_state.update_metadata_batch = MagicMock(return_value=1)
+    service.dataset.update_metadata_batch = MagicMock(return_value=1)
 
     result = service.execute(UpdateMetadataCommand(index=0, subject="S01"))
 
     assert result.ok is True
     assert result.command_name == CommandName.UPDATE_METADATA.value
     assert result.diagnostics["success_count"] == 1
-    service.dataset_state.update_metadata_batch.assert_called_once_with(
+    service.dataset.update_metadata_batch.assert_called_once_with(
         [(0, "S01", None)],
     )
 
@@ -551,7 +563,7 @@ def test_query_state_smart_filter_uses_study_port_target_file_argument():
     service = ApplicationService(Study())
     raw = object()
     service.study.data_manager.loaded_data_list = [raw]
-    service.dataset_state.get_smart_filter_suggestions = MagicMock(return_value=[7, 8])
+    service.dataset.get_smart_filter_suggestions = MagicMock(return_value=[7, 8])
 
     result = service.execute(
         QueryStateCommand(
@@ -562,7 +574,7 @@ def test_query_state_smart_filter_uses_study_port_target_file_argument():
 
     assert result.ok is True
     assert result.diagnostics == {"suggestions": [7, 8]}
-    service.dataset_state.get_smart_filter_suggestions.assert_called_once_with(raw, 2)
+    service.dataset.get_smart_filter_suggestions.assert_called_once_with(raw, 2)
 
 
 def test_new_session_requires_confirmation_and_clears_single_backend_session():

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from scripts.dev.active_checkout import assert_active_checkout_import
+from scripts.validation.active_checkout import assert_active_checkout_import
 
 REQUIRED_CHECKOUT_GUARDED_SCRIPTS = (
     "capture_chatpanel_ui_ux_walkthrough.py",
@@ -16,6 +16,8 @@ REQUIRED_CHECKOUT_GUARDED_SCRIPTS = (
     "inspect_local_assistant_runtime.py",
     "report_data_interpretation_format_matrix.py",
     "run_public_cross_source_training_smoke.py",
+    "run_stable_assistant_model_eval.py",
+    "verify_rag.py",
 )
 
 
@@ -80,11 +82,13 @@ def test_active_checkout_guard_rejects_mixed_loaded_modules(
 
 
 @pytest.mark.parametrize("script_name", REQUIRED_CHECKOUT_GUARDED_SCRIPTS)
-def test_standalone_script_guards_checkout_before_product_import(
+def test_validation_module_guards_checkout_before_product_import(
     script_name: str,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
-    source = (repo_root / "scripts" / "dev" / script_name).read_text(encoding="utf-8")
+    source = (repo_root / "scripts" / "validation" / script_name).read_text(
+        encoding="utf-8"
+    )
     tree = ast.parse(source)
     guard_line = next(
         node.lineno
@@ -111,8 +115,20 @@ def test_standalone_script_guards_checkout_before_product_import(
     assert guard_line < min(product_import_lines)
 
 
-def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("script", "option", "expected_exit", "expected_message"),
+    [
+        ("report_dataset_validation_matrix.py", "--help", 0, "usage:"),
+        (
+            "report_data_interpretation_format_matrix.py",
+            "--strict",
+            1,
+            "report_dataset_validation_matrix.py",
+        ),
+    ],
+)
+def test_dataset_validation_entry_points_from_unrelated_cwd(
+    script, option, expected_exit, expected_message, tmp_path: Path
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     env = os.environ.copy()
@@ -121,8 +137,8 @@ def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
     result = subprocess.run(  # noqa: S603 - fixed interpreter and script allowlist
         [
             sys.executable,
-            str(repo_root / "scripts/dev/report_data_interpretation_format_matrix.py"),
-            "--help",
+            str(repo_root / "scripts" / "validation" / script),
+            option,
         ],
         cwd=tmp_path,
         env=env,
@@ -132,5 +148,5 @@ def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
         check=False,
     )
 
-    assert result.returncode == 0, result.stderr
-    assert "usage:" in result.stdout.lower()
+    assert result.returncode == expected_exit, result.stderr
+    assert expected_message in (result.stdout + result.stderr).lower()

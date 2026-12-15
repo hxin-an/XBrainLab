@@ -6,7 +6,7 @@ from encodings.aliases import aliases as encoding_aliases
 from pathlib import Path
 from typing import cast
 
-from PyQt6.QtCore import QIODevice, QSaveFile, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QIODevice, QSaveFile, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (
     QDialog,
@@ -22,14 +22,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.python_script import EMPTY_SESSION_SCRIPT
+from XBrainLab.scripting.render import EMPTY_SESSION_SCRIPT
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ask_confirmation
 from XBrainLab.ui.dialogs.common import (
     dark_dialog_stylesheet,
     normalize_dialog_button_box,
 )
 from XBrainLab.ui.dialogs.python_script_folding import StudyScriptEditor
-from XBrainLab.ui.dialogs.python_script_highlighting import highlight_python_source
+from XBrainLab.ui.dialogs.python_script_highlighting import (
+    highlight_python_source,
+    script_text,
+)
 from XBrainLab.ui.styles.theme import Theme
 
 _MAX_SCRIPT_BYTES = 1024 * 1024
@@ -55,6 +58,15 @@ _SCRIPT_ENCODINGS = {
     *(f"cp{n}" for n in range(1250, 1259)),
     *(f"iso8859_{n}" for n in range(2, 17) if n != 12),
 }
+
+
+def _choose_file(picker: QFileDialog) -> str | None:
+    try:
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            return next(iter(picker.selectedFiles()), None)
+        return None
+    finally:
+        picker.deleteLater()
 
 
 def _read_python_source(path: Path) -> str:
@@ -170,8 +182,8 @@ class PythonScriptDialog(QDialog):
         self._file_editor = QTextEdit()
         self._file_editor.setAcceptRichText(False)
         self._file_editor.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
-        for editor in (self._study_editor, self._file_editor):
-            self._configure_editor(editor)
+        self._configure_editor(self._study_editor)
+        self._file_highlight = self._configure_editor(self._file_editor)
         self._study_editor.setVisible(bool(source))
         self._file_editor.hide()
         content.addWidget(self._study_editor, 1)
@@ -245,7 +257,7 @@ class PythonScriptDialog(QDialog):
             else self._study_editor
         )
 
-    def _configure_editor(self, editor: QTextEdit | StudyScriptEditor) -> None:
+    def _configure_editor(self, editor: QTextEdit | StudyScriptEditor) -> QTimer:
         editor.setAccessibleName("Python script editor")
         editor.setStyleSheet(
             "QTextEdit, QPlainTextEdit { "
@@ -255,9 +267,19 @@ class PythonScriptDialog(QDialog):
         timer = QTimer(editor)
         timer.setSingleShot(True)
         timer.setInterval(100)
-        timer.timeout.connect(lambda: highlight_python_source(editor))
+        timer.timeout.connect(self._highlight_editor)
         editor.textChanged.connect(timer.start)
         editor.textChanged.connect(self._sync_actions)
+        return timer
+
+    def _highlight_editor(self) -> None:
+        # A bound Qt receiver disconnects with the dialog. Capturing the editor
+        # in a timer callback can keep a pending draft alive past teardown.
+        timer = self.sender()
+        if isinstance(timer, QTimer):
+            editor = timer.parent()
+            if isinstance(editor, (QTextEdit, StudyScriptEditor)):
+                highlight_python_source(editor)
 
     def _discard_changes(self, names: list[str]) -> bool:
         return not names or ask_confirmation(
@@ -281,7 +303,9 @@ class PythonScriptDialog(QDialog):
         if self._discard_changes(dirty):
             super().reject()
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # noqa: N802
+        if event is None:
+            return
         if self._busy:
             event.ignore()
         else:
@@ -291,12 +315,10 @@ class PythonScriptDialog(QDialog):
         picker = QFileDialog(self, "Open Python script")
         picker.setFileMode(QFileDialog.FileMode.ExistingFile)
         picker.setNameFilter("Python scripts (*.py)")
-        try:
-            if picker.exec() != QDialog.DialogCode.Accepted:
-                return
-            path = Path(picker.selectedFiles()[0])
-        finally:
-            picker.deleteLater()
+        selected = _choose_file(picker)
+        if not selected:
+            return
+        path = Path(selected)
 
         try:
             source = _read_python_source(path)
@@ -320,14 +342,18 @@ class PythonScriptDialog(QDialog):
             return
         expand = self.preview.isHidden()
         self._opened_path = path.absolute()
-        self._file_editor.setPlainText(source)
+        self._file_highlight.stop()
+        with QSignalBlocker(self._file_editor):
+            self._file_editor.setPlainText(source)
         highlight_python_source(self._file_editor)
         if self.source_tabs.count() == 1:
             self.source_tabs.addTab("")
             self.study_heading.hide()
             self.source_tabs.show()
-        self.source_tabs.setCurrentIndex(1)
-        self._show_source(1)
+        if self.source_tabs.currentIndex() == 1:
+            self._show_source(1)
+        else:
+            self.source_tabs.setCurrentIndex(1)
         if expand:
             self.resize(self.width(), max(400, self.height()))
 
@@ -373,11 +399,6 @@ class PythonScriptDialog(QDialog):
             available and not _editor_document(self.preview).isEmpty()
         )
 
-    def _active_text(self) -> str:
-        # Qt represents paragraph breaks internally using U+2029. toPlainText()
-        # also rewrites non-breaking spaces that may be part of Python strings.
-        return _editor_document(self.preview).toRawText().replace("\u2029", "\n")
-
     def _request_run(self) -> None:
         if not self.run_button.isEnabled():
             return
@@ -399,7 +420,7 @@ class PythonScriptDialog(QDialog):
             ):
                 return
         filename = str(self._opened_path) if opened else "<XBrainLab script>"
-        self.run_requested.emit(self._active_text(), filename)
+        self.run_requested.emit(script_text(_editor_document(self.preview)), filename)
 
     def _show_running_hint(self) -> None:
         self.run_button.setText("Running…")
@@ -454,14 +475,11 @@ class PythonScriptDialog(QDialog):
         picker.setNameFilter("Python scripts (*.py)")
         picker.setDefaultSuffix("py")
         picker.selectFile(str(suggested) if suggested else "study.py")
-        try:
-            if picker.exec() != QDialog.DialogCode.Accepted:
-                return
-            destination = picker.selectedFiles()[0]
-        finally:
-            picker.deleteLater()
+        destination = _choose_file(picker)
+        if not destination:
+            return
 
-        source = self._active_text()
+        source = script_text(_editor_document(self.preview))
         try:
             data = source.encode(_python_encoding(source.encode("utf-8")))
         except ValueError:

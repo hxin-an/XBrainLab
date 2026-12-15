@@ -25,14 +25,13 @@ from XBrainLab.llm.agent.decision_contract import MODEL_RESPONSE_TOOL_NAME
 
 if TYPE_CHECKING:
     from langchain_huggingface import HuggingFaceEmbeddings
-    from langchain_qdrant import Qdrant
     from qdrant_client import QdrantClient
 
 from .bm25 import BM25Index
 from .config import RAGConfig
 from .example_policy import (
     example_decision_name,
-    prompt_proposal_from_metadata,
+    prompt_example_from_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,7 +58,6 @@ class RAGRetriever:
 
     Attributes:
         client: The ``QdrantClient`` instance (``None`` until initialized).
-        vectorstore: The LangChain ``Qdrant`` vectorstore wrapper.
         embeddings: The HuggingFace embedding model.
         is_initialized: Whether initialization has completed successfully.
         bm25_index: In-memory BM25 index for keyword scoring.
@@ -72,112 +70,50 @@ class RAGRetriever:
         if type(dense_only) is not bool:
             raise ValueError("dense_only must be a boolean")
         self.client: QdrantClient | None = None
-        self.vectorstore: Qdrant | None = None
         self.embeddings: HuggingFaceEmbeddings | None = None
         self.is_initialized = False
         self._lifecycle = threading.Condition(threading.Lock())
         self._initializing = False
         self._closed = False
         self._active_operations = 0
-        self._retired_clients: list[QdrantClient] = []
         self.bm25_index: BM25Index | None = None
         self.dense_only = dense_only
 
     def initialize(self) -> None:
-        """Explicitly initialize the local RAG components once.
-
-        Imports heavy dependencies, sets up the embedding model and
-        Qdrant client, and auto-indexes from the bundled gold-set if
-        the collection does not yet exist.  Subsequent calls are no-ops.
-        """
-        if not self._begin_initialize():
-            return
-
-        if not RAGConfig.embedding_cache_ready():
-            logger.info(
-                "RAG disabled: pinned embedding snapshot is not available locally."
-            )
-            self._finish_initialize_failed()
-            return
-
-        local_client: QdrantClient | None = None
-        local_embeddings: HuggingFaceEmbeddings | None = None
-        local_vectorstore: Qdrant | None = None
-        local_bm25_index: BM25Index | None = None
-        try:
-            logger.info("Initializing RAGRetriever...")
-            local_embeddings = self._create_embeddings()
-            local_client = self._create_client()
-
-            local_vectorstore = self._auto_initialize(
-                local_client,
-                local_embeddings,
-            )
-            self._require_verified_vectorstore(local_vectorstore)
-            if not self.dense_only:
-                local_bm25_index = self._build_bm25_index()
-                if local_bm25_index is None:
-                    # Keep resource cleanup in the initialization failure path.
-                    raise RuntimeError(  # noqa: TRY301
-                        "Hybrid retrieval requires a valid BM25 index"
-                    )
-
-        except Exception as e:
-            logger.error("Failed to init RAGRetriever: %s", e)
-            self._finish_initialize_failed()
-            if local_client is not None:
-                self._close_client(local_client)
-            return
-
+        """Reserve one initializer and publish only a fully verified index."""
         with self._lifecycle:
-            if self._closed:
+            self._lifecycle.wait_for(lambda: self._closed or not self._initializing)
+            if self._closed or self.is_initialized:
+                return
+            self._initializing = True
+
+        client = None
+        try:
+            if not RAGConfig.embedding_cache_ready():
+                logger.info(
+                    "RAG disabled: pinned embedding snapshot is not available locally."
+                )
+                return
+            embeddings = self._create_embeddings()
+            client = self._create_client()
+            sparse = self._initialize_indexes(client, embeddings)
+            with self._lifecycle:
+                if self._closed:
+                    return
+                self.embeddings = embeddings
+                self.client = client
+                self.bm25_index = sparse
+                self.is_initialized = True
+                client = None  # Ownership transferred to the published retriever.
+            logger.info("RAGRetriever initialized (dense_only=%s).", self.dense_only)
+        except Exception as exc:
+            logger.error("Failed to init RAGRetriever: %s", exc)
+        finally:
+            if client is not None:
+                self._close_client(client)
+            with self._lifecycle:
                 self._initializing = False
                 self._lifecycle.notify_all()
-                if local_client is not None:
-                    self._close_client(local_client)
-                return
-
-            self.embeddings = local_embeddings
-            self.client = local_client
-            self.vectorstore = local_vectorstore
-            self.bm25_index = local_bm25_index
-            self.is_initialized = True
-            self._initializing = False
-            self._lifecycle.notify_all()
-            local_client = None
-
-        logger.info(
-            "RAGRetriever initialized (dense_only=%s).",
-            self.dense_only,
-        )
-
-    @staticmethod
-    def _require_verified_vectorstore(vectorstore: Qdrant | None) -> None:
-        if vectorstore is None:
-            raise RuntimeError("The local RAG index could not be verified.")
-
-    def _begin_initialize(self) -> bool:
-        """Reserve the single initializer slot unless closed or ready."""
-        with self._lifecycle:
-            if self._closed or self.is_initialized:
-                return False
-            while self._initializing:
-                self._lifecycle.wait()
-                if self._closed or self.is_initialized:
-                    return False
-            self._initializing = True
-            return True
-
-    def _finish_initialize_failed(self) -> None:
-        with self._lifecycle:
-            if not self._closed:
-                self.client = None
-                self.vectorstore = None
-                self.embeddings = None
-                self.bm25_index = None
-                self.is_initialized = False
-            self._initializing = False
-            self._lifecycle.notify_all()
 
     @staticmethod
     def _close_client(client: QdrantClient) -> None:
@@ -198,94 +134,42 @@ class RAGRetriever:
 
         return QdrantClient(path=RAGConfig.get_storage_path())
 
-    @staticmethod
-    def _create_vectorstore(
-        client: QdrantClient,
-        embeddings: HuggingFaceEmbeddings,
-    ) -> Qdrant:
-        from langchain_qdrant import Qdrant
-
-        return Qdrant(
-            client=client,
-            collection_name=RAGConfig.COLLECTION_NAME,
-            embeddings=embeddings,
-        )
-
-    def _auto_initialize(
+    def _initialize_indexes(
         self,
         client: QdrantClient,
         embeddings: HuggingFaceEmbeddings,
-    ) -> Qdrant | None:
-        """Auto-indexes from the bundled ``gold_set.json`` via RAGIndexer.
-
-        Looks for the gold-set file at ``rag/data/gold_set.json`` and
-        delegates indexing to ``RAGIndexer``.
-        """
+    ) -> BM25Index | None:
+        """Build both branches from the same verified, validated examples."""
         from .indexer import RAGIndexer
 
-        gold_set_path = RAGConfig.get_gold_set_path()
-        if not RAGConfig.gold_set_integrity_ok():
-            logger.warning("Gold set not found: %s", gold_set_path)
-            return None
+        indexer = RAGIndexer(client=client, embeddings=embeddings)
+        docs = indexer.load_gold_set()
+        if not docs:
+            raise RuntimeError("The local RAG corpus has no valid examples.")
 
-        try:
-            logger.info("Delegating auto-initialization to RAGIndexer...")
-            indexer = RAGIndexer(
-                client=client,
-                embeddings=embeddings,
-            )
-            docs = indexer.load_gold_set(str(gold_set_path))
-            if docs:
-                indexer.index_data(docs)
-                vectorstore = self._create_vectorstore(
-                    client,
-                    embeddings,
-                )
-                return vectorstore
-        except Exception as e:
-            logger.error("RAG auto-init failed: %s", e)
-        return None
+        sparse = None
+        if not self.dense_only:
+            sparse = BM25Index()
+            for doc in docs:
+                metadata = dict(doc.metadata)
+                # Only Qdrant needs this derived filter field.
+                metadata.pop("decision_name", None)
+                sparse.add_document(str(metadata["id"]), doc.page_content, metadata)
 
-    def _build_bm25_index(self) -> BM25Index | None:
-        """Builds the in-memory BM25 index from the bundled gold-set.
-
-        Failure leaves hybrid initialization unavailable, never silently labelled
-        as a successful hybrid run. Explicit dense-only mode skips this build.
-        """
-        from pathlib import Path
-
-        gold_set_path = Path(__file__).parent / "data" / "gold_set.json"
-        if not gold_set_path.exists():
-            logger.warning("BM25: gold set not found — hybrid disabled.")
-            return None
-
-        try:
-            idx = BM25Index()
-            idx.build_from_json(gold_set_path)
-            logger.info("BM25 index ready (%d docs).", idx.doc_count)
-        except Exception as e:
-            logger.error("BM25 index build failed: %s", e)
-            return None
-        else:
-            return idx
+        indexer.index_data(docs)
+        return sparse
 
     def close(self) -> None:
         """Closes the Qdrant client connection and releases resources."""
-        close_now: QdrantClient | None = None
         with self._lifecycle:
             self._closed = True
-            client = self.client
+            # A closed retriever cannot reinitialize. Its final reader owns cleanup.
+            close_now = self.client if not self._active_operations else None
             self.client = None
-            self.vectorstore = None
             self.embeddings = None
             self.bm25_index = None
             self.is_initialized = False
             self._lifecycle.notify_all()
-            if client is not None:
-                if self._active_operations > 0:
-                    self._retired_clients.append(client)
-                else:
-                    close_now = client
 
         if close_now is not None:
             self._close_client(close_now)
@@ -303,17 +187,12 @@ class RAGRetriever:
                 dense_only=self.dense_only,
             )
 
-    def _release_retrieval_lease(self) -> None:
-        close_later: list[QdrantClient] = []
+    def _release_retrieval_lease(self, lease: _RetrievalLease) -> None:
         with self._lifecycle:
-            if self._active_operations > 0:
-                self._active_operations -= 1
-            if self._closed and self._active_operations == 0:
-                close_later = list(self._retired_clients)
-                self._retired_clients.clear()
-            self._lifecycle.notify_all()
-        for client in close_later:
-            self._close_client(client)
+            self._active_operations -= 1
+            close_now = self._closed and self._active_operations == 0
+        if close_now:
+            self._close_client(lease.client)
 
     def _is_closed(self) -> bool:
         with self._lifecycle:
@@ -358,127 +237,78 @@ class RAGRetriever:
             if self._is_closed():
                 return ""
 
-            from qdrant_client.http import models
-
-            # Filter inside search: unavailable examples must not consume the
-            # candidate budget before the eligible examples can be ranked.
-            query_filter = None
-            if allowed_tool_names is not None:
-                query_filter = models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="metadata.decision_name",
-                            match=models.MatchAny(
-                                any=sorted(
-                                    allowed_tool_names | {MODEL_RESPONSE_TOOL_NAME}
-                                ),
-                            ),
-                        ),
-                    ],
-                )
-            search_result = lease.client.query_points(
-                collection_name=RAGConfig.COLLECTION_NAME,
-                query=query_vector,
-                limit=RAGConfig.CANDIDATES_PER_BRANCH,
-                with_payload=True,
-                query_filter=query_filter,
-            ).points
+            dense = self._dense_candidates(lease, query_vector, allowed_tool_names)
             if self._is_closed():
                 return ""
 
-            dense: list[tuple[float, str, str, dict]] = []
-            for point in search_result:
-                score = float(point.score)
-                if not math.isfinite(score) or score < RAGConfig.SIMILARITY_THRESHOLD:
-                    continue
-                payload = point.payload or {}
-                metadata = payload.get("metadata", {})
-                if not self._example_is_allowed(
-                    metadata, allowed_tool_names=allowed_tool_names
-                ):
-                    continue
-                content = payload.get("page_content", "") or payload.get(
-                    "input",
-                    "",
-                )
-                dense.append((score, metadata["id"], content, metadata))
-
             # Sparse eligibility is independent of the dense search result.
-            sparse: list[tuple[float, str, str, dict]] = []
+            sparse: list[tuple[float, str, dict]] = []
             if not lease.dense_only:
                 if lease.bm25_index is None:
                     raise RuntimeError("Hybrid retrieval requires a valid BM25 index")
                 sparse = [
-                    row
-                    for row in lease.bm25_index.query(
+                    (score, doc_id, metadata)
+                    for score, doc_id, _text, metadata in lease.bm25_index.query(
                         query,
                         k=RAGConfig.CANDIDATES_PER_BRANCH,
                         eligible=lambda metadata: self._example_is_allowed(
                             metadata, allowed_tool_names=allowed_tool_names
                         ),
                     )
-                    if math.isfinite(row[0]) and row[0] > 0
+                    if math.isfinite(score) and score > 0
                 ]
             if self._is_closed():
                 return ""
 
-            candidates: dict[str, tuple[str, dict]] = {}
-            fused_scores: dict[str, float] = {}
-            for branch in (dense, sparse):
-                seen: set[str] = set()
-                for _score, doc_id, content, metadata in sorted(
-                    branch, key=lambda row: (-row[0], row[1])
-                ):
-                    if doc_id in seen:
-                        continue
-                    seen.add(doc_id)
-                    candidates.setdefault(doc_id, (content, metadata))
-                    fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + 1.0 / (
-                        RAGConfig.RRF_RANK_CONSTANT + len(seen)
-                    )
-            ranked_ids = sorted(
-                candidates, key=lambda doc_id: (-fused_scores[doc_id], doc_id)
-            )
-
-            context_items: list[UntrustedContextItem] = []
-            encoded = ""
-            for doc_id in ranked_ids:
-                _content, meta = candidates[doc_id]
-                proposal = prompt_proposal_from_metadata(meta)
-                if proposal is None:
-                    continue
-                data = {"input": meta.get("source_text"), "expected_proposal": proposal}
-                candidate_items = [
-                    *context_items,
-                    UntrustedContextItem(
-                        item_type="rag_example",
-                        source=UntrustedContextSource(
-                            kind="xbrainlab_bundled_gold_set",
-                            id=doc_id,
-                            category=str(meta.get("category") or "uncategorized"),
-                        ),
-                        data=data,
-                    ),
-                ]
-                candidate_encoded = encode_untrusted_context(
-                    candidate_items,
-                    max_chars=RAGConfig.MAX_CONTEXT_CHARS,
-                    max_items=safe_k,
-                    max_string_chars=RAGConfig.MAX_EXAMPLE_CONTENT_CHARS,
-                )
-                # A proposal and its quoted source are an indivisible example.
-                # Redaction or clipping cannot publish a changed demonstration.
-                if decode_untrusted_context(candidate_encoded) != tuple(
-                    candidate_items
-                ):
-                    continue
-                context_items = candidate_items
-                encoded = candidate_encoded
-                if len(context_items) == safe_k:
-                    break
-            return encoded
+            return _encode_ranked_examples(dense, sparse, safe_k)
         finally:
-            self._release_retrieval_lease()
+            self._release_retrieval_lease(lease)
+
+    def _dense_candidates(
+        self,
+        lease: _RetrievalLease,
+        query_vector: list[float],
+        allowed_tool_names: frozenset[str] | None,
+    ) -> list[tuple[float, str, dict]]:
+        from qdrant_client.http import models
+
+        # Filter inside search: unavailable examples must not consume the
+        # candidate budget before the eligible examples can be ranked.
+        query_filter = None
+        if allowed_tool_names is not None:
+            query_filter = models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="metadata.decision_name",
+                        match=models.MatchAny(
+                            any=sorted(allowed_tool_names | {MODEL_RESPONSE_TOOL_NAME}),
+                        ),
+                    ),
+                ],
+            )
+        search_result = lease.client.query_points(
+            collection_name=RAGConfig.COLLECTION_NAME,
+            query=query_vector,
+            limit=RAGConfig.CANDIDATES_PER_BRANCH,
+            with_payload=True,
+            query_filter=query_filter,
+        ).points
+        if self._is_closed():
+            return []
+
+        dense: list[tuple[float, str, dict]] = []
+        for point in search_result:
+            score = float(point.score)
+            if not math.isfinite(score) or score < RAGConfig.SIMILARITY_THRESHOLD:
+                continue
+            payload = point.payload or {}
+            metadata = payload.get("metadata", {})
+            if not self._example_is_allowed(
+                metadata, allowed_tool_names=allowed_tool_names
+            ):
+                continue
+            dense.append((score, metadata["id"], metadata))
+        return dense
 
     @staticmethod
     def _example_is_allowed(
@@ -494,3 +324,61 @@ class RAGRetriever:
         if allowed_tool_names is None:
             return True
         return decision_name in (allowed_tool_names | {MODEL_RESPONSE_TOOL_NAME})
+
+
+def _encode_ranked_examples(
+    dense: list[tuple[float, str, dict]],
+    sparse: list[tuple[float, str, dict]],
+    safe_k: int,
+) -> str:
+    """Fuse admitted ranks and encode only complete validated examples."""
+    candidates: dict[str, dict] = {}
+    fused_scores: dict[str, float] = {}
+    for branch in (dense, sparse):
+        seen: set[str] = set()
+        for _score, doc_id, metadata in sorted(
+            branch, key=lambda row: (-row[0], row[1])
+        ):
+            if doc_id in seen:
+                continue
+            seen.add(doc_id)
+            candidates.setdefault(doc_id, metadata)
+            fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + 1.0 / (
+                RAGConfig.RRF_RANK_CONSTANT + len(seen)
+            )
+    ranked_ids = sorted(candidates, key=lambda doc_id: (-fused_scores[doc_id], doc_id))
+
+    context_items: list[UntrustedContextItem] = []
+    encoded = ""
+    for doc_id in ranked_ids:
+        meta = candidates[doc_id]
+        data = prompt_example_from_metadata(meta)
+        if data is None:
+            continue
+        candidate_items = [
+            *context_items,
+            UntrustedContextItem(
+                item_type="rag_example",
+                source=UntrustedContextSource(
+                    kind="xbrainlab_bundled_gold_set",
+                    id=doc_id,
+                    category=str(meta.get("category") or "uncategorized"),
+                ),
+                data=data,
+            ),
+        ]
+        candidate_encoded = encode_untrusted_context(
+            candidate_items,
+            max_chars=RAGConfig.MAX_CONTEXT_CHARS,
+            max_items=safe_k,
+            max_string_chars=RAGConfig.MAX_EXAMPLE_CONTENT_CHARS,
+        )
+        # A proposal and its quoted source are an indivisible example.
+        # Redaction or clipping cannot publish a changed demonstration.
+        if decode_untrusted_context(candidate_encoded) != tuple(candidate_items):
+            continue
+        context_items = candidate_items
+        encoded = candidate_encoded
+        if len(context_items) == safe_k:
+            break
+    return encoded

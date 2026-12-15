@@ -7,10 +7,13 @@ from typing import Any, cast
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from tests.assistant_runtime import local_launch_spec, ready_local_runtime
+from tests.unit.ui.components.assistant_resolutions import (
+    cancelled_confirmation,
+    cancelled_handoff,
+)
 from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationRequest,
     AgentConfirmationResolution,
-    AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
@@ -18,7 +21,6 @@ from XBrainLab.llm.agent.response_presentation import (
 )
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
     AssistantDebugToolRequest,
@@ -29,17 +31,13 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchResolution,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,
@@ -50,38 +48,7 @@ from XBrainLab.ui.components.assistant_runtime_lifecycle import (
 
 def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail=f"Selected {model_id}.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
-
-
-def _confirmation() -> AgentConfirmationResolution:
-    request = AgentConfirmationRequest.for_action(
-        command_name="reset_preprocess",
-        params={},
-        action_label="Clear dataset",
-        description="Clear the current dataset.",
-        destructive=True,
-        publication_generation=1,
-    )
-    return AgentConfirmationResolution.for_request(
-        request,
-        status=AgentConfirmationResolutionStatus.CANCELLED,
-    )
-
-
-def _handoff() -> WorkflowUiHandoffResolution:
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    return WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.CANCELLED,
-    )
+    return local_launch_spec(config, f"Selected {model_id}.")
 
 
 class _LifecycleController(QObject):
@@ -200,12 +167,11 @@ class _LaunchResolver:
 
 
 def _ready_lifecycle(
-    dispatcher: _DeliveryDispatcher,
-    *,
-    model_id: str = "test/local-primary",
-    resolver: object | None = None,
+    dispatcher: _DeliveryDispatcher, *, controller=None, resolver: object | None = None
 ) -> tuple[AssistantRuntimeLifecycle, _LifecycleController]:
-    controller = _LifecycleController()
+    model_id = "test/local-primary"
+    if controller is None:
+        controller = _LifecycleController()
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
         controller_factory=lambda _study: controller,
@@ -217,24 +183,28 @@ def _ready_lifecycle(
     activation_id = lifecycle.expected_activation_id
     assert activation_id is not None
     lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id,
-            activation_id=activation_id,
-        )
+        ready_local_runtime(model_id, activation_id=activation_id)
     )
     return lifecycle, controller
 
 
-def test_direct_snapshot_admits_turn_without_qt_sender_context(monkeypatch) -> None:
+@pytest.fixture
+def delivery():
+    """Always release runtime timers and connections, including rejected commands."""
+    dispatcher = _DeliveryDispatcher()
+    lifecycle, controller = _ready_lifecycle(dispatcher)
+    yield lifecycle, controller, dispatcher
+    lifecycle.close()
+
+
+def test_direct_snapshot_admits_turn_without_qt_sender_context(
+    delivery, monkeypatch
+) -> None:
     def unexpected_sender(_self):
         raise AssertionError("Direct snapshot delivery has no Qt signal sender")
 
     monkeypatch.setattr(AssistantRuntimeLifecycle, "sender", unexpected_sender)
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+    lifecycle, _controller, dispatcher = delivery
     try:
         assert lifecycle.accepts_commands
         assert lifecycle.submit("inspect current state").accepted
@@ -247,9 +217,8 @@ def test_direct_snapshot_admits_turn_without_qt_sender_context(monkeypatch) -> N
     "command_name",
     ["stop", "reset", "confirm", "resolve_ui_handoff", "debug"],
 )
-def test_lifecycle_never_accepts_none_delivery(command_name: str) -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+def test_lifecycle_never_accepts_none_delivery(delivery, command_name: str) -> None:
+    lifecycle, _controller, dispatcher = delivery
     dispatcher.outcomes[command_name] = None
 
     if command_name == "stop":
@@ -258,9 +227,9 @@ def test_lifecycle_never_accepts_none_delivery(command_name: str) -> None:
     elif command_name == "reset":
         result = lifecycle.reset_conversation()
     elif command_name == "confirm":
-        result = lifecycle.confirm(_confirmation())
+        result = lifecycle.confirm(cancelled_confirmation())
     elif command_name == "resolve_ui_handoff":
-        result = lifecycle.resolve_ui_handoff(_handoff())
+        result = lifecycle.resolve_ui_handoff(cancelled_handoff())
     else:
         result = lifecycle.debug("inspect_state", {})
 
@@ -268,9 +237,8 @@ def test_lifecycle_never_accepts_none_delivery(command_name: str) -> None:
     assert "restart" in result.message.lower()
 
 
-def test_rejected_submit_releases_the_reserved_turn() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+def test_rejected_submit_releases_the_reserved_turn(delivery) -> None:
+    lifecycle, _controller, dispatcher = delivery
     dispatcher.outcomes["submit"] = None
 
     result = lifecycle.submit("inspect current state")
@@ -280,44 +248,30 @@ def test_rejected_submit_releases_the_reserved_turn() -> None:
     assert lifecycle.turn_in_flight is False
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_panel_navigation_delivers_current_turn_outcome(success: bool) -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
-    admission = lifecycle.submit("Show evaluation")
-    request = AssistantPanelNavigationRequest(
-        AssistantPanelTarget.EVALUATION, correlation=admission.correlation
-    )
-
-    result = lifecycle.resolve_panel_navigation(request, success=success)
-
-    assert result.accepted
-    assert dispatcher.navigation_resolutions == [(request, success)]
-    assert lifecycle.turn_in_flight
-
-
-@pytest.mark.parametrize("delivered", [False, None])
-def test_panel_navigation_rejected_delivery_is_not_accepted(
-    delivered: bool | None,
-) -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+@pytest.mark.parametrize(
+    ("success", "delivered"), [(True, True), (False, True), (True, False), (True, None)]
+)
+def test_panel_navigation_distinguishes_outcome_from_delivery(
+    delivery, success, delivered
+):
+    lifecycle, _controller, dispatcher = delivery
     admission = lifecycle.submit("Show evaluation")
     dispatcher.outcomes["resolve_panel_navigation"] = delivered
     request = AssistantPanelNavigationRequest(
         AssistantPanelTarget.EVALUATION, correlation=admission.correlation
     )
-
-    result = lifecycle.resolve_panel_navigation(request, success=True)
-
-    assert result.status is RuntimeCommandAdmissionStatus.REJECTED
-    assert dispatcher.navigation_resolutions == [(request, True)]
+    result = lifecycle.resolve_panel_navigation(request, success=success)
+    assert dispatcher.navigation_resolutions == [(request, success)]
+    if delivered:
+        assert result.accepted
+        assert lifecycle.turn_in_flight
+    else:
+        assert result.status is RuntimeCommandAdmissionStatus.REJECTED
 
 
 @pytest.mark.parametrize("state", ["uncorrelated", "stale", "finished", "closed"])
-def test_panel_navigation_cannot_complete_an_unowned_turn(state: str) -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, controller = _ready_lifecycle(dispatcher)
+def test_panel_navigation_cannot_complete_an_unowned_turn(delivery, state: str) -> None:
+    lifecycle, controller, dispatcher = delivery
     admission = lifecycle.submit("Show evaluation")
     correlation = admission.correlation
     assert correlation is not None
@@ -346,9 +300,10 @@ def test_panel_navigation_cannot_complete_an_unowned_turn(state: str) -> None:
     assert dispatcher.navigation_resolutions == []
 
 
-def test_submit_preserves_each_natural_request_without_host_scope_routing() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, controller = _ready_lifecycle(dispatcher)
+def test_submit_preserves_each_natural_request_without_host_scope_routing(
+    delivery,
+) -> None:
+    lifecycle, controller, dispatcher = delivery
 
     single = lifecycle.submit("Explain the current workflow status.")
 
@@ -370,9 +325,8 @@ def test_submit_preserves_each_natural_request_without_host_scope_routing() -> N
     )
 
 
-def test_submit_leaves_natural_request_meaning_to_the_model() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+def test_submit_leaves_natural_request_meaning_to_the_model(delivery) -> None:
+    lifecycle, _controller, dispatcher = delivery
 
     result = lifecycle.submit("Load the data but not preprocess it.")
 
@@ -381,9 +335,8 @@ def test_submit_leaves_natural_request_meaning_to_the_model() -> None:
     assert request.text == "Load the data but not preprocess it."
 
 
-def test_delivery_error_releases_only_its_correlated_turn() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, controller = _ready_lifecycle(dispatcher)
+def test_delivery_error_releases_only_its_correlated_turn(delivery) -> None:
+    lifecycle, controller, dispatcher = delivery
     terminals: list[AssistantTurnTerminal] = []
     lifecycle.turn_finished.connect(terminals.append)
 
@@ -435,10 +388,10 @@ def test_delivery_error_releases_only_its_correlated_turn() -> None:
 
 
 def test_terminal_before_delivery_ack_is_not_reported_as_stale(
+    delivery,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, controller = _ready_lifecycle(dispatcher)
+    lifecycle, controller, dispatcher = delivery
 
     admission = lifecycle.submit("request resolved synchronously")
     correlation = admission.correlation
@@ -462,9 +415,8 @@ def test_terminal_before_delivery_ack_is_not_reported_as_stale(
     assert "Ignored stale assistant turn delivery" not in caplog.text
 
 
-def test_delivery_timeout_fences_retry_until_correlated_terminal() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, controller = _ready_lifecycle(dispatcher)
+def test_delivery_timeout_fences_retry_until_correlated_terminal(delivery) -> None:
+    lifecycle, controller, dispatcher = delivery
     terminals: list[AssistantTurnTerminal] = []
     lifecycle.turn_finished.connect(terminals.append)
 
@@ -495,9 +447,10 @@ def test_delivery_timeout_fences_retry_until_correlated_terminal() -> None:
     assert lifecycle.submit("new request after terminal").accepted is True
 
 
-def test_async_close_disarms_delivery_watchdog_until_shutdown_terminal() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+def test_async_close_disarms_delivery_watchdog_until_shutdown_terminal(
+    delivery,
+) -> None:
+    lifecycle, _controller, dispatcher = delivery
     terminals: list[AssistantTurnTerminal] = []
     lifecycle.turn_finished.connect(terminals.append)
     dispatcher.close = lambda: False
@@ -525,10 +478,9 @@ def test_async_close_disarms_delivery_watchdog_until_shutdown_terminal() -> None
     ]
 
 
-def test_rejected_confirmation_delivery_preserves_pending_interaction() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, controller = _ready_lifecycle(dispatcher)
-    resolution = _confirmation()
+def test_rejected_confirmation_delivery_preserves_pending_interaction(delivery) -> None:
+    lifecycle, controller, dispatcher = delivery
+    resolution = cancelled_confirmation()
     controller.pending_confirmation_id = resolution.request_id
     dispatcher.outcomes["confirm"] = False
 
@@ -542,29 +494,12 @@ def test_rejected_confirmation_delivery_preserves_pending_interaction() -> None:
 def test_rejected_terminal_handoff_delivery_finalizes_one_correlated_turn() -> None:
     dispatcher = _DeliveryDispatcher()
     controller = _TerminalFallbackController()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=cast(Any, dispatcher),
-        config_loader=lambda: LLMConfig(model_name="test/local-primary"),
-    )
-    assert lifecycle.start(launch_spec=_launch_spec("test/local-primary")) is True
-    activation_id = lifecycle.expected_activation_id
-    assert activation_id is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="test/local-primary",
-            activation_id=activation_id,
-        )
-    )
+    lifecycle, _ = _ready_lifecycle(dispatcher, controller=controller)
     admitted = lifecycle.submit("open epoch settings")
     assert admitted.turn_id is not None
     controller.active_turn = admitted.correlation
     dispatcher.outcomes["resolve_ui_handoff"] = False
-    resolution = _handoff()
+    resolution = cancelled_handoff()
 
     result = lifecycle.resolve_ui_handoff(resolution)
 
@@ -615,9 +550,8 @@ def test_rejected_model_switch_enters_observable_recovery_state() -> None:
     assert "restart" in result.message.lower()
 
 
-def test_debug_dispatch_reserves_and_reports_exact_turn_correlation() -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
+def test_debug_dispatch_reserves_and_reports_exact_turn_correlation(delivery) -> None:
+    lifecycle, _controller, dispatcher = delivery
 
     result = lifecycle.debug("inspect_state", {}, generation=37)
 

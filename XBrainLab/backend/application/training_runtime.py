@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     CompletedStudyTraining,
     PostTrainingSaliencyTerminalDeliveryState,
+    TrainingManager,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
@@ -25,7 +26,33 @@ from XBrainLab.backend.training_state_contract import (
 
 from .errors import PreconditionError
 
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
+
 SaliencyTerminalCallback = Callable[[PostTrainingSaliencyStatus], object]
+
+_STALE_PIPELINE_CODE = "training_pipeline_boundary_changed"
+
+
+def is_stale_pipeline_boundary_error(error: BaseException) -> bool:
+    """A stale commit must preserve the newer training and EEG state."""
+    return isinstance(error, StaleTrainingPipelineMutationError) or (
+        isinstance(error, PreconditionError)
+        and error.diagnostics.get("code") == _STALE_PIPELINE_CODE
+    )
+
+
+def _stale_pipeline_boundary_error() -> PreconditionError:
+    return PreconditionError(
+        "Training or saliency state changed before the data update could "
+        "commit. The previous training state was preserved; retry when "
+        "background work is idle.",
+        diagnostics={
+            "code": _STALE_PIPELINE_CODE,
+            "state_preserved": True,
+            "retryable": True,
+        },
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,14 +62,6 @@ class TrainingRuntimeContext:
     datasets: tuple[Any, ...]
     training_option: Any | None
     model_holder: Any | None
-
-    def to_mapping(self) -> dict[str, Any]:
-        """Return the compatibility mapping consumed by receipt fingerprinting."""
-        return {
-            "datasets": list(self.datasets),
-            "training_option": self.training_option,
-            "model_holder": self.model_holder,
-        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +75,8 @@ class TrainingConfigurationSnapshot:
 
 class TrainingStateReadPort(Protocol):
     """Training truth required by one application state snapshot."""
+
+    def training_plan_holders(self) -> tuple[Any, ...]: ...
 
     def configuration_snapshot(self) -> TrainingConfigurationSnapshot: ...
 
@@ -98,16 +119,15 @@ class TrainingCommandRuntimePort(Protocol):
         self,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool: ...
 
     def terminal_outcome(self) -> TrainingTerminalOutcome: ...
 
-
-class TrainingConfigurationControlPort(Protocol):
-    """Sole application mutation used by configuration reset."""
-
-    def clear_configuration(self) -> None: ...
+    def apply_configuration(
+        self, *, model_holder: Any | None, training_option: Any | None
+    ) -> None: ...
 
 
 class TrainingPipelineMutationPort(Protocol):
@@ -144,14 +164,8 @@ class PostTrainingSaliencyRuntimePort(Protocol):
     ) -> PostTrainingSaliencyTerminalDeliveryState: ...
 
     def subscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
-
-    def unsubscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
+        self, callback: SaliencyTerminalCallback
+    ) -> Callable[[], None]: ...
 
     def defer_saliency_terminal(
         self,
@@ -173,7 +187,6 @@ class TrainingRuntimePort(
     TrainingStateReadPort,
     TrainingProjectionReadPort,
     TrainingCommandRuntimePort,
-    TrainingConfigurationControlPort,
     TrainingPipelineMutationPort,
     PostTrainingSaliencyRuntimePort,
     Protocol,
@@ -181,130 +194,23 @@ class TrainingRuntimePort(
     """Composite application runtime; consumers should prefer a narrow port."""
 
 
-class _TrainingManagerRuntimePort(Protocol):
-    """Concrete manager surface consumed by the Study runtime adapter."""
-
-    model_holder: Any | None
-    training_option: Any | None
-    saliency_params: dict[str, Any] | None
-
-    def has_trainer(self) -> bool: ...
-
-    def is_training(self) -> bool: ...
-
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]: ...
-
-    def get_current_training_plan_index(self) -> int | None: ...
-
-    def get_training_progress_text(self) -> str: ...
-
-    def capture_training_read_boundary(self) -> TrainingReadBoundary: ...
-
-    def training_snapshot_read(self) -> AbstractContextManager[None]: ...
-    def replace_study_training(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        replacement: CompletedStudyTraining | None,
-    ) -> AbstractContextManager[CompletedStudyTraining]: ...
-
-    def stop_training_if_present(
-        self,
-        wait_timeout: float | None = None,
-        *,
-        expected_run: TrainingRunIdentity | None = None,
-    ) -> bool | None: ...
-
-    def wait_for_training_completion(
-        self,
-        timeout: float | None = None,
-        *,
-        expected_trainer_identity: str | None = None,
-    ) -> bool: ...
-
-    def get_training_terminal_outcome(self) -> TrainingTerminalOutcome: ...
-
-    def capture_pipeline_mutation_boundary(
-        self,
-    ) -> TrainingPipelineMutationBoundary: ...
-
-    def retire_trainer_if_current(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-    ) -> bool: ...
-
-    def commit_pipeline_replacement(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        *,
-        publish: Callable[[], None],
-    ) -> bool: ...
-
-    def capture_startup_rollback_snapshot(self) -> Any: ...
-
-    def restore_startup_rollback_snapshot(self, snapshot: Any) -> None: ...
-
-    def get_post_training_saliency_status(self) -> PostTrainingSaliencyStatus: ...
-
-    def get_post_training_saliency_terminal_delivery_state(
-        self,
-    ) -> PostTrainingSaliencyTerminalDeliveryState: ...
-
-    def subscribe_post_training_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
-
-    def unsubscribe_post_training_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
-
-    def defer_post_training_saliency_terminal_notifications(
-        self,
-        stage: SaliencyTerminalCallback | None = None,
-    ) -> AbstractContextManager[None]: ...
-
-    def wait_for_saliency_job(self, timeout: float | None = None) -> bool: ...
-
-    def cancel_saliency_job(self) -> None: ...
-
-    def wait_for_saliency_terminal_delivery(
-        self,
-        timeout: float | None = None,
-    ) -> bool: ...
-
-    def retry_post_training_saliency_terminal_delivery(self) -> None: ...
-
-    def discard_post_training_saliency_terminal_delivery(self) -> None: ...
-
-
-class _TrainingRuntimeStudy(Protocol):
-    """Read-only Study ownership required by the training runtime adapter."""
-
-    @property
-    def training_manager(self) -> _TrainingManagerRuntimePort: ...
-
-    @property
-    def datasets(self) -> Sequence[Any]: ...
-
-
 class StudyTrainingRuntime:
     """Adapt the concrete Study/TrainingManager runtime to the application port."""
 
-    def __init__(self, study: _TrainingRuntimeStudy) -> None:
+    def __init__(self, study: Study) -> None:
         self._study = study
 
     @property
-    def _manager(self) -> _TrainingManagerRuntimePort:
+    def _manager(self) -> TrainingManager:
         return self._study.training_manager
 
     def resource_context(self) -> TrainingRuntimeContext:
         """Capture the current resource-estimation inputs without UI knowledge."""
-        configuration = self.configuration_snapshot()
+        manager = self._manager
         return TrainingRuntimeContext(
+            model_holder=manager.model_holder,
+            training_option=manager.training_option,
             datasets=tuple(self._study.datasets),
-            training_option=configuration.training_option,
-            model_holder=configuration.model_holder,
         )
 
     def replace_study_training(
@@ -325,7 +231,7 @@ class StudyTrainingRuntime:
         return self._manager.replace_study_training(boundary, replacement)
 
     def configuration_snapshot(self) -> TrainingConfigurationSnapshot:
-        """Detach saliency settings while preserving configured object identity."""
+        """Return detached model, option, and saliency settings for this read."""
         saliency_params = self._manager.saliency_params
         return TrainingConfigurationSnapshot(
             model_holder=self._manager.model_holder,
@@ -376,6 +282,7 @@ class StudyTrainingRuntime:
         self,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
         """Wait for one admitted run without retaining mutable trainer access."""
@@ -383,6 +290,7 @@ class StudyTrainingRuntime:
             self._manager.wait_for_training_completion(
                 timeout=timeout,
                 expected_trainer_identity=expected_trainer_identity,
+                expected_run=expected_run,
             )
         )
 
@@ -390,11 +298,15 @@ class StudyTrainingRuntime:
         """Return typed terminal truth from the current trainer."""
         return self._manager.get_training_terminal_outcome()
 
+    def apply_configuration(
+        self, *, model_holder: Any | None, training_option: Any | None
+    ) -> None:
+        self._manager.apply_configuration(
+            model_holder=model_holder, training_option=training_option
+        )
+
     def clear_configuration(self) -> None:
-        """Clear model, optimizer, and saliency choices at their runtime owner."""
-        self._manager.model_holder = None
-        self._manager.training_option = None
-        self._manager.saliency_params = None
+        self._manager.clear_configuration()
 
     def begin_raw_replacement(self) -> TrainingPipelineMutationBoundary:
         """Require an empty, stable training runtime before raw data changes."""
@@ -422,21 +334,10 @@ class StudyTrainingRuntime:
         expected: TrainingPipelineMutationBoundary,
     ) -> bool:
         """Retire only the trainer proven current at transaction start."""
-        if not isinstance(expected, TrainingPipelineMutationBoundary):
-            raise TypeError("expected must be a TrainingPipelineMutationBoundary")
         try:
             return bool(self._manager.retire_trainer_if_current(expected))
         except StaleTrainingPipelineMutationError as exc:
-            raise PreconditionError(
-                "Training or saliency state changed before the data update could "
-                "commit. The previous training state was preserved; retry when "
-                "background work is idle.",
-                diagnostics={
-                    "code": "training_pipeline_boundary_changed",
-                    "state_preserved": True,
-                    "retryable": True,
-                },
-            ) from exc
+            raise _stale_pipeline_boundary_error() from exc
 
     def commit_pipeline_replacement(
         self,
@@ -445,10 +346,6 @@ class StudyTrainingRuntime:
         publish: Callable[[], None],
     ) -> bool:
         """Publish downstream data while trainer retirement owns one lease."""
-        if not isinstance(expected, TrainingPipelineMutationBoundary):
-            raise TypeError("expected must be a TrainingPipelineMutationBoundary")
-        if not callable(publish):
-            raise TypeError("publish must be callable")
         try:
             return bool(
                 self._manager.commit_pipeline_replacement(
@@ -457,16 +354,7 @@ class StudyTrainingRuntime:
                 )
             )
         except StaleTrainingPipelineMutationError as exc:
-            raise PreconditionError(
-                "Training or saliency state changed before the data update could "
-                "commit. The previous training state was preserved; retry when "
-                "background work is idle.",
-                diagnostics={
-                    "code": "training_pipeline_boundary_changed",
-                    "state_preserved": True,
-                    "retryable": True,
-                },
-            ) from exc
+            raise _stale_pipeline_boundary_error() from exc
 
     def capture_startup_rollback_snapshot(self) -> Any:
         """Capture trainer, results, and saliency truth under the manager lock."""
@@ -559,16 +447,9 @@ class StudyTrainingRuntime:
         return self._manager.get_post_training_saliency_terminal_delivery_state()
 
     def subscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None:
-        self._manager.subscribe_post_training_saliency_terminal(callback)
-
-    def unsubscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None:
-        self._manager.unsubscribe_post_training_saliency_terminal(callback)
+        self, callback: SaliencyTerminalCallback
+    ) -> Callable[[], None]:
+        return self._manager.subscribe_post_training_saliency_terminal(callback)
 
     def defer_saliency_terminal(
         self,
@@ -599,7 +480,6 @@ __all__ = [
     "SaliencyTerminalCallback",
     "StudyTrainingRuntime",
     "TrainingCommandRuntimePort",
-    "TrainingConfigurationControlPort",
     "TrainingConfigurationSnapshot",
     "TrainingPipelineMutationPort",
     "TrainingProjectionReadPort",

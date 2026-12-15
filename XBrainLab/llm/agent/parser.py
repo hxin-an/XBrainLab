@@ -87,14 +87,6 @@ def _finite_float(value: str) -> float:
     return parsed
 
 
-def _bounded_text(value: Any, limit: int) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
-
-
-def _name(value: Any) -> bool:
-    return _bounded_text(value, MAX_NAME_LENGTH) and value == value.strip()
-
-
 class CommandParser:
     """Parse one strict proposal, without inferring intent or repairing values."""
 
@@ -113,7 +105,7 @@ class CommandParser:
             parse_float=_finite_float,
         )
         try:
-            decoded = decoder.decode(stripped)
+            return CommandParser._parse_proposal(decoder.decode(stripped))
         except json.JSONDecodeError:
             if CommandParser._has_multiple_adjacent_objects(stripped, decoder):
                 return ToolEnvelopeParseResult.multiple_objects()
@@ -121,10 +113,6 @@ class CommandParser:
                 "Return one complete JSON object occupying the entire response.",
             )
         except (ValueError, RecursionError) as exc:
-            return ToolEnvelopeParseResult.format_error(public_exception_message(exc))
-        try:
-            return CommandParser._parse_proposal(decoded)
-        except ValueError as exc:
             return ToolEnvelopeParseResult.format_error(public_exception_message(exc))
 
     @staticmethod
@@ -153,7 +141,11 @@ class CommandParser:
             )
         tool_name = value["tool_name"]
         parameters = value["parameters"]
-        if not _name(tool_name):
+        if (
+            not isinstance(tool_name, str)
+            or not 0 < len(tool_name) <= MAX_NAME_LENGTH
+            or tool_name != tool_name.strip()
+        ):
             raise ValueError("tool_name must be a bounded non-empty name.")
         if not isinstance(parameters, dict):
             raise ValueError("parameters must be an object.")

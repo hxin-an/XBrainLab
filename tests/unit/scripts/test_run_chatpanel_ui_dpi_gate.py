@@ -2,18 +2,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import inspect
-import subprocess
+from functools import cache
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
-import scripts.dev.run_chatpanel_ui_dpi_gate as dpi_gate
-from scripts.dev.chatpanel_guided_boundary import artifact_integrity
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    source_identity_digest,
-)
-from scripts.dev.run_chatpanel_ui_dpi_gate import (
+import scripts.validation.run_chatpanel_ui_dpi_gate as dpi_gate
+from scripts.validation import capture_artifacts as artifact_integrity
+from scripts.validation.chatpanel_capture_contract import image_content_evidence
+from scripts.validation.run_chatpanel_ui_dpi_gate import (
     DPI_CONTENT_SCREENSHOTS,
     FULL_WINDOW_DOCK_SCREENSHOTS,
     NARROW_CROP_SCREENSHOTS,
@@ -21,122 +19,132 @@ from scripts.dev.run_chatpanel_ui_dpi_gate import (
     SELECTED_SCREENSHOTS,
     validate_cross_scale_records,
     validate_dpi_manifest,
-    validate_scale_payload,
 )
 
 
-def _payload(*, configured: str = "1.25", observed: float = 1.25) -> dict:
-    def physical(logical: list[int]) -> list[int]:
-        return [int(value * observed + 0.5) for value in logical]
+def _gradient(size):
+    return Image.linear_gradient("L").resize(size).convert("RGB")
 
-    content_screens = []
-    for index, (width, filename) in enumerate(
-        zip((320, 420, 760), DPI_CONTENT_SCREENSHOTS, strict=True)
-    ):
-        logical_size = [width, 720]
-        content_screens.append(
-            {
-                "name": f"dpi_{width}_message_error_confirmation",
-                "file": filename,
-                "logical_size": logical_size,
-                "pixel_size": physical(logical_size),
-                "capture_method": "widget_grab",
-                "capture_device_pixel_ratio": observed,
-                "image_sha256": f"{index + 1:064x}",
-                "message_kinds": ["user", "error"],
-                "visible_messages": [
-                    {"sender": "You", "text": "Review this setting."},
-                    {"sender": "XBrainLab", "text": "A warning needs review."},
-                ],
-                "confirmation": {
-                    "visible": True,
-                    "title": "Start training",
-                    "values": "",
-                    "impact": "Starts a potentially long GPU or CPU job.",
+
+def _payload(scale: float = 1.25) -> dict:
+    """Selected subprocess output only. Full widget evidence is tested on real Qt."""
+
+    def screen(filename, width, height=720, **values):
+        size = [int(n * scale + 0.5) for n in (width, height)]
+        if filename in DPI_CONTENT_SCREENSHOTS:
+            values["render_content"] = image_content_evidence(
+                _gradient(tuple(size)),
+                required_regions={
+                    "message_content": (0, 0, 200, 100),
+                    "warning_or_error": (0, 110, 200, 100),
+                    "confirmation_card": (0, 220, 200, 100),
                 },
-                "render_content": {
-                    "regions": {
-                        "message_content": {"passed": True},
-                        "warning_or_error": {"passed": True},
-                        "confirmation_card": {"passed": True},
-                    }
-                },
-                "checks": {"visible_text_fits": True},
-                "failures": [],
-            }
+            )
+        return {
+            "file": filename,
+            "logical_size": [width, height],
+            "pixel_size": size,
+            "failures": [],
+            **values,
+        }
+
+    first, response = FULL_WINDOW_DOCK_SCREENSHOTS
+    content = [
+        screen(
+            filename,
+            width,
+            capture_method="widget_grab",
+            capture_device_pixel_ratio=scale,
+            image_sha256=f"{width:064x}",
+            message_kinds=["user", "error"],
+            visible_messages=[
+                {"text": "Review this setting."},
+                {"text": "A warning needs review."},
+            ],
+            confirmation={
+                "visible": True,
+                "title": "Start training",
+                "impact": "Starts a potentially long GPU or CPU job.",
+            },
         )
+        for width, filename in zip(
+            (320, 420, 760), DPI_CONTENT_SCREENSHOTS, strict=True
+        )
+    ]
     return {
         "status": "passed",
-        "configured_qt_scale_factor": configured,
-        "observed_screen_device_pixel_ratio": observed,
+        "failures": [],
+        "configured_qt_scale_factor": f"{scale:g}",
+        "observed_screen_device_pixel_ratio": scale,
         "source_fingerprint": "current-source",
         "capture_source": {"stable": True},
         "first_paint_320_contract": {
-            "real_dock": {
-                "file": "first-paint-320-real-dock.png",
-                "surface": "real_dock",
-                "real_main_window": True,
-                "real_qdockwidget": True,
-                "dock_visible": True,
-                "dock_floating": False,
-                "pixel_size": [1024, 760],
-                "passed": True,
-            }
+            "real_dock": screen(
+                first,
+                1024,
+                760,
+                surface="real_dock",
+                real_main_window=True,
+                real_qdockwidget=True,
+                dock_visible=True,
+                dock_floating=False,
+                passed=True,
+            )
         },
         "screens": [
-            {
-                "name": "main_window_dock_420_response_visible",
-                "file": "main-window-dock-420-response-visible.png",
-                "logical_size": [1180, 760],
-                "pixel_size": physical([1180, 760]),
-                "checks": {
+            screen(
+                response,
+                1180,
+                760,
+                checks={
                     "real_main_window_visible": True,
                     "real_qdockwidget_visible": True,
                     "dock_is_not_floating": True,
                     "render_content_ready": True,
                 },
-                "failures": [],
-            },
-            {
-                "name": "responsive_320_idle",
-                "file": "responsive-320-idle.png",
-                "logical_size": [320, 720],
-                "pixel_size": physical([320, 720]),
-                "checks": {"visible_text_fits": True},
-                "failures": [],
-            },
-            {
-                "name": "narrow_message_content_boundaries",
-                "file": "narrow-message-content-boundaries.png",
-                "logical_size": [320, 760],
-                "pixel_size": physical([320, 760]),
-                "checks": {"visible_text_fits": True},
-                "failures": [],
-            },
-            *content_screens,
+            ),
+            *(screen(name, 320) for name in NARROW_CROP_SCREENSHOTS),
+            *content,
         ],
-        "failures": [],
     }
 
 
-def _source_identity() -> dict:
-    identity = {
-        "version": 3,
-        "repo_root": str(dpi_gate.ROOT.resolve()),
-        "branch": "test",
-        "commit_sha": "a" * 40,
-        "head_tree_sha": "b" * 40,
-        "dirty": True,
-        "dirty_digest": "c" * 64,
-        "source_content_digest": "d" * 64,
-        "untracked_source_count": 0,
-        "excluded_generated_prefixes": ["artifacts/", "build/"],
-        "excluded_local_paths": ["settings.json"],
-        "included_file_policy": "test-source-policy",
-        "error": "",
-    }
-    identity["source_digest"] = source_identity_digest(identity)
-    return identity
+def test_interrupted_publication_restores_the_last_capture(tmp_path, monkeypatch):
+    destination = tmp_path / "current"
+    destination.mkdir()
+    previous = b'{"generator":"test","result":"last good"}'
+    (destination / "evidence").write_bytes(previous)
+    staged = tmp_path / "staging"
+    staged.mkdir()
+    (staged / "evidence").write_bytes(b'{"generator":"test","result":"fresh"}')
+    rename = Path.replace
+
+    def interrupt_install(path, target):
+        if path == staged:
+            raise KeyboardInterrupt
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt_install)
+    with pytest.raises(KeyboardInterrupt):
+        artifact_integrity.replace_capture_directory(
+            staged, destination, manifest="evidence"
+        )
+    assert (destination / "evidence").read_bytes() == previous
+    assert set(tmp_path.iterdir()) == {staged, destination}
+
+
+def test_unknown_destination_is_not_a_capture_even_if_filenames_overlap(tmp_path):
+    output = tmp_path / "user"
+    staged = tmp_path / "new"
+    for directory in (output, staged):
+        directory.mkdir()
+        (directory / "README.md").write_text(directory.name)
+    (staged / "dpi-gate.json").write_text("{}")
+    with pytest.raises(ValueError, match="manifest"):
+        artifact_integrity.replace_capture_directory(
+            staged, output, manifest="dpi-gate.json"
+        )
+    assert (output / "README.md").read_text() == "user"
 
 
 def test_default_dpi_evidence_uses_dev_artifact_namespace() -> None:
@@ -162,96 +170,84 @@ def test_dpi_gate_covers_required_full_window_and_narrow_evidence() -> None:
     ) == SELECTED_SCREENSHOTS
 
 
-def test_scale_payload_requires_matching_configured_and_observed_scale() -> None:
-    assert validate_scale_payload(_payload(), expected_scale=1.25) == []
+def test_scale_record_reports_subprocess_and_observed_scale_failures():
+    assert dpi_gate._scale_record(_payload(), 1.25, 0)["failures"] == []
+    payload = _payload(1.0)
+    payload["failures"] = ["damaged"]
+    assert dpi_gate._scale_record(payload, 1.25, 17)["failures"] == [
+        "focused ChatPanel capture failed",
+        "configured QT scale factor does not match 1.25",
+        "observed Qt device pixel ratio does not match 1.25",
+        "capture subprocess exited with 17",
+    ]
 
-    failures = validate_scale_payload(
-        _payload(configured="1.0", observed=1.0),
-        expected_scale=1.25,
-    )
 
-    assert "configured QT scale factor does not match 1.25" in failures
-    assert "observed Qt device pixel ratio does not match 1.25" in failures
-
-
-def test_scale_payload_requires_full_window_dock_and_narrow_records() -> None:
+def test_scale_payload_requires_full_window_dock_and_narrow_records():
     payload = _payload()
     payload["screens"] = payload["screens"][:1]
     payload["first_paint_320_contract"] = {}
-
-    failures = validate_scale_payload(payload, expected_scale=1.25)
-
-    assert "full-window dock evidence is missing: first-paint-320-real-dock.png" in (
-        failures
-    )
-    assert "narrow crop evidence is missing: responsive-320-idle.png" in failures
+    failures = dpi_gate._scale_record(payload, 1.25, 0)["failures"]
     assert (
-        "narrow crop evidence is missing: narrow-message-content-boundaries.png"
+        "full-window dock evidence is missing: first-paint-320-real-dock.png"
         in failures
     )
+    for name in NARROW_CROP_SCREENSHOTS:
+        assert f"narrow crop evidence is missing: {name}" in failures
 
 
-def test_scale_payload_rejects_capture_size_that_ignores_observed_dpr() -> None:
-    payload = _payload(observed=1.25)
-    screen = next(
-        item
-        for item in payload["screens"]
-        if item["file"] == DPI_CONTENT_SCREENSHOTS[0]
-    )
+@pytest.mark.parametrize(
+    "width, name", zip((320, 420, 760), DPI_CONTENT_SCREENSHOTS, strict=True)
+)
+def test_scale_record_checks_and_retains_the_same_observation(width, name):
+    payload = _payload()
+    screen = next(item for item in payload["screens"] if item["file"] == name)
+    # A later valid duplicate must not conceal the earlier rejected observation.
+    payload["screens"].append(copy.deepcopy(screen))
     screen["pixel_size"] = screen["logical_size"]
     screen["capture_device_pixel_ratio"] = 1.0
-
-    failures = validate_scale_payload(payload, expected_scale=1.25)
-
-    assert any("physical capture size" in failure for failure in failures)
-    assert any("capture DPR" in failure for failure in failures)
-
-
-def test_scale_payload_requires_message_error_and_confirmation_at_every_width() -> None:
-    payload = _payload()
-    screen = next(
-        item
-        for item in payload["screens"]
-        if item["file"] == DPI_CONTENT_SCREENSHOTS[1]
-    )
     screen["message_kinds"] = ["user"]
     screen["confirmation"]["visible"] = False
 
-    failures = validate_scale_payload(payload, expected_scale=1.25)
-
-    assert any(
-        "420px" in failure and "warning/error" in failure for failure in failures
+    record = dpi_gate._scale_record(payload, 1.25, 0)
+    assert record["failures"] == [
+        f"{name}: physical capture size does not reflect observed DPR",
+        f"{name}: capture DPR does not match observed Qt DPR",
+        f"{width}px DPI evidence has no warning/error message",
+        f"{width}px DPI evidence confirmation card is missing",
+    ]
+    retained = next(
+        item for item in record["dpi_content"] if item["source_file"] == name
     )
-    assert any(
-        "420px" in failure and "confirmation card" in failure for failure in failures
-    )
+    assert retained["pixel_size"] == screen["logical_size"]
+    assert retained["confirmation"]["visible"] is False
 
 
 def test_cross_scale_gate_rejects_identical_capture_fingerprints() -> None:
-    records = []
-    for scale in REQUIRED_QT_SCALE_FACTORS:
-        payload = _payload(configured=f"{scale:g}", observed=scale)
-        content = [
-            copy.deepcopy(screen)
-            for screen in payload["screens"]
-            if screen["file"] in DPI_CONTENT_SCREENSHOTS
-        ]
-        records.append({"scale": scale, "dpi_content": content})
-    for record in records:
-        for screen in record["dpi_content"]:
-            screen["image_sha256"] = f"{screen['logical_size'][0]:064x}"
+    records = [
+        {
+            "scale": scale,
+            "dpi_content": [
+                {"source_file": name, "image_sha256": f"{index:064x}"}
+                for index, name in enumerate(DPI_CONTENT_SCREENSHOTS)
+            ],
+        }
+        for scale in REQUIRED_QT_SCALE_FACTORS
+    ]
 
     failures = validate_cross_scale_records(records)
 
-    assert any("fingerprint" in failure for failure in failures)
+    assert len(failures) == len(DPI_CONTENT_SCREENSHOTS)
+    assert all("fingerprint did not change" in failure for failure in failures)
 
 
-def test_dpi_gate_has_no_dead_strip_or_outer_fill_assumption() -> None:
-    source = inspect.getsource(dpi_gate)
-
-    assert "dead_strip" not in source
-    assert "outer_dock_fill" not in source
-    assert "panel_fills_dock_width" not in source
+@pytest.mark.parametrize(
+    "field", ["configured_qt_scale_factor", "observed_screen_device_pixel_ratio"]
+)
+@pytest.mark.parametrize("invalid", ["nan", "inf", {}, None])
+def test_nonfinite_or_invalid_scale_cannot_certify_a_capture(field, invalid):
+    payload = _payload()
+    payload[field] = invalid
+    assert dpi_gate._scale_record(payload, 1.25, 0)["failures"]
 
 
 def test_dpi_manifest_binds_source_environment_roles_and_hashes(
@@ -259,43 +255,51 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
     tmp_path: Path,
 ) -> None:
     def fake_capture(*, scale: float, output_dir: Path):
-        payload = _payload(configured=f"{scale:g}", observed=scale)
+        payload = _payload(scale)
+        payload["source_fingerprint"] = source_identity["source_digest"]
         output_dir.mkdir(parents=True)
-        for index, filename in enumerate(SELECTED_SCREENSHOTS):
-            screen = next(
-                (item for item in payload["screens"] if item.get("file") == filename),
-                None,
-            )
-            size = (
-                tuple(screen["pixel_size"])
-                if screen is not None
-                else (round(1024 * scale), round(760 * scale))
-            )
+        screens = [
+            *payload["screens"],
+            payload["first_paint_320_contract"]["real_dock"],
+        ]
+        for index, screen in enumerate(screens):
+            filename = screen["file"]
+            size = tuple(screen["pixel_size"])
             color = (35 + round(scale * 20), 70 + index, 105)
             path = output_dir / filename
-            Image.new("RGB", size, color).save(path)
-            if screen is not None:
-                screen["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-        return subprocess.CompletedProcess([], 0, "", ""), payload
+            image = (
+                _gradient(size)
+                if filename in DPI_CONTENT_SCREENSHOTS
+                else Image.new("RGB", size, color)
+            )
+            image.save(path)
+            screen["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return 0, payload
 
     monkeypatch.setattr(dpi_gate, "_run_scale_capture", fake_capture)
-    source_identity = _source_identity()
+    source_identity = artifact_integrity.collect_source_identity(refresh=True)
+    monkeypatch.setattr(dpi_gate.sys, "platform", "linux")
+
+    @cache
+    def pinned_checkout(root):
+        assert root == str(dpi_gate.ROOT.resolve())
+        return source_identity
+
     monkeypatch.setattr(
-        dpi_gate,
-        "collect_source_identity",
-        lambda *_args, **_kwargs: dict(source_identity),
-    )
-    monkeypatch.setattr(
-        artifact_integrity,
-        "collect_source_identity",
-        lambda *_args, **_kwargs: dict(source_identity),
+        artifact_integrity, "_collect_source_identity_cached", pinned_checkout
     )
     output_dir = tmp_path / "dpi"
 
+    older_backup = tmp_path / ".dpi-backup"
+    older_backup.mkdir()
+    (older_backup / "evidence").write_bytes(b"previously interrupted run")
+
     result = dpi_gate.run_dpi_gate(output_dir)
 
+    assert (older_backup / "evidence").read_bytes() == b"previously interrupted run"
+
     assert result["status"] == "passed"
-    assert result["generator"] == "scripts/dev/run_chatpanel_ui_dpi_gate.py"
+    assert result["generator"] == "scripts/validation/run_chatpanel_ui_dpi_gate.py"
     assert result["source_identity"]["commit_sha"]
     assert result["source_identity"]["head_tree_sha"]
     assert result["source_identity"]["source_digest"]
@@ -315,21 +319,95 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
     assert all(record["full_window_dock"] for record in result["records"])
     assert all(record["narrow_crops"] for record in result["records"])
 
-    ok, reason = validate_dpi_manifest(
-        result,
-        output_dir=output_dir,
-        refresh_source_identity=False,
-        current_source_identity=result["source_identity"],
-    )
-    assert ok is True, reason
+    def verify(payload):
+        return validate_dpi_manifest(
+            payload, output_dir=output_dir, current_source_identity=source_identity
+        )
+
+    ok, reason = verify(result)
+    assert ok, reason
+
+    for field, replacement, reason_text in (
+        ("status", "failed", "status"),
+        ("subprocess_returncode", False, "status"),
+        ("subprocess_returncode", 0.0, "status"),
+        ("scale", True, "scale"),
+        ("observed_screen_device_pixel_ratio", True, "scale"),
+        ("source_fingerprint", "0" * 64, "source"),
+        ("configured_qt_scale_factor", "nan", "scale"),
+        ("dpi_content", [{}] * len(DPI_CONTENT_SCREENSHOTS), "inventory"),
+    ):
+        tampered = copy.deepcopy(result)
+        tampered["records"][0][field] = replacement
+        ok, reason = verify(tampered)
+        assert not ok and reason_text in reason.lower()
+
+    for role, index in (
+        ("full_window_dock", 0),
+        ("full_window_dock", 1),
+        ("narrow_crops", 0),
+        ("dpi_content", 0),
+    ):
+        tampered = copy.deepcopy(result)
+        tampered["records"][0][role][index]["image_sha256"] = "0" * 64
+        ok, reason = verify(tampered)
+        assert not ok and "fingerprint" in reason.lower(), (role, index)
+
+    for role, field, replacement, reason_text in (
+        ("dpi_content", "pixel_size", [1, 1], "dimensions"),
+        ("dpi_content", "message_kinds", [], "message"),
+        ("narrow_crops", "logical_size", [999, 99], "viewport"),
+        ("narrow_crops", "logical_size", [320, True], "viewport"),
+        ("full_window_dock", "logical_size", [], "logical size"),
+    ):
+        tampered = copy.deepcopy(result)
+        tampered["records"][0][role][-1][field] = replacement
+        ok, reason = verify(tampered)
+        assert not ok and reason_text in reason.lower(), (role, field, reason)
+
+    tampered = copy.deepcopy(result)
+    content = tampered["records"][0]["dpi_content"][0]["render_content"]
+    content["regions"]["message_content"]["pixel_count"] = 0
+    ok, reason = verify(tampered)
+    assert not ok and "not painted" in reason
+
+    for key, field, value in (
+        ("capture_scope", "selected_scales", [True, 1.25, 1.5]),
+        ("capture_environment", "platform", "win32"),
+        ("capture_environment", "selected_scales", [1.0]),
+        ("capture_scope", "required_scales", []),
+        ("capture_environment", "scale_variable", "OTHER"),
+        (None, "claim_boundary", "approved by humans"),
+    ):
+        tampered = copy.deepcopy(result)
+        target = tampered if key is None else tampered[key]
+        target[field] = value
+        ok, _ = verify(tampered)
+        assert not ok, field
+
+    # A plausible region count still has to match the actual pixels.
+    tampered = copy.deepcopy(result)
+    content = tampered["records"][1]["dpi_content"][1]["render_content"]
+    content["regions"]["confirmation_card"]["color_count"] += 1
+    ok, reason = verify(tampered)
+    assert not ok and "pixel evidence mismatch" in reason, reason
+
+    # A matching hash and dimensions do not prove the retained pixels were measured.
+    tampered = copy.deepcopy(result)
+    entry = tampered["records"][-1]["dpi_content"][-1]
+    filename = f"scale-150-{entry['source_file']}"
+    path = output_dir / filename
+    original = path.read_bytes()
+    Image.new("RGB", tuple(entry["pixel_size"]), "white").save(path)
+    metadata = artifact_integrity.screenshot_manifest(output_dir, [filename])[filename]
+    tampered["screenshots"][filename] = metadata
+    entry["image_sha256"] = metadata["sha256"]
+    ok, reason = verify(tampered)
+    assert not ok and "pixel evidence mismatch" in reason and filename in reason, reason
+    path.write_bytes(original)
 
     first = output_dir / next(iter(result["screenshots"]))
     first.write_bytes(b"tampered")
-    ok, reason = validate_dpi_manifest(
-        result,
-        output_dir=output_dir,
-        refresh_source_identity=False,
-        current_source_identity=result["source_identity"],
-    )
+    ok, reason = verify(result)
     assert ok is False
     assert "metadata/hash mismatch" in reason

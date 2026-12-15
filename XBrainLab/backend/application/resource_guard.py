@@ -7,45 +7,35 @@ import os
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from importlib import import_module
 from itertools import islice
-from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from XBrainLab.backend.utils.cuda_errors import (
-    is_cuda_oom_error as _is_cuda_oom_error,
+import numpy as np
+
+from XBrainLab.backend.load_data import import_resource_estimation
+from XBrainLab.backend.preprocessor.epoch_validation import (
+    epoch_event_selection,
+    epoch_sample_offsets,
 )
 from XBrainLab.backend.utils.cuda_errors import (
     release_cuda_cache as _release_cuda_cache,
 )
 from XBrainLab.backend.utils.logger import logger
 
-from .brainvision_preflight import brainvision_parser_dependencies
-from .data_interpretation_bids_resources import is_bids_events_json_sidecar
-from .data_interpretation_formats import (
-    is_bids_metadata_table,
-)
-from .data_interpretation_path_identity import resolved_path_identity
-from .eeglab_set_preflight import (
-    MAT_COMPRESSED_HEADER_BUDGET_BYTES,
-    EeglabSetHeaderInspection,
-    inspect_eeglab_set_header,
-)
 from .errors import ApplicationError, PreconditionError
 from .owned_work import owned_work_checkpoint
-from .resource_label_estimation import (
-    SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
-    create_mat_preflight_read_budget,
-    estimate_label_carrier_working_set,
-)
 from .resource_preflight import (
     ResourceConfirmationChallenge,
     ResourcePreflightView,
 )
 from .results import ErrorType
+
+if TYPE_CHECKING:
+    from .state import EpochStateSnapshot
 
 RISK_SAFE = "safe"
 RISK_WARNING = "warning"
@@ -57,13 +47,7 @@ RAM_BLOCKING_RATIO = 0.80
 VRAM_WARNING_RATIO = 0.75
 VRAM_BLOCKING_RATIO = 0.90
 
-RAM_SAFETY_MARGIN = 1.25
 VRAM_SAFETY_MARGIN = 1.25
-RAW_IMPORT_DTYPE_BYTES = 8
-IMPORT_HEADER_OVERHEAD_MULTIPLIER = 1.35
-IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER = 4.0
-EEGLAB_FDT_TO_FLOAT64_MULTIPLIER = 2.0
-IMPORT_METADATA_BYTES_PER_FILE = 1_048_576
 TRAINING_RAM_WORKING_SET_MULTIPLIER = 2.0
 TRAINING_RAM_SAFETY_MARGIN = 1.25
 TRAINING_RETAINED_GRADIENT_COPIES = 1
@@ -143,10 +127,6 @@ class ResourceCheckResult:
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def ok(self) -> bool:
-        return self.risk_level != RISK_BLOCKING
-
-    @property
     def blocking(self) -> bool:
         return self.risk_level == RISK_BLOCKING
 
@@ -168,6 +148,18 @@ class ResourceCheckResult:
         }
 
 
+def _valid_count(value: object, *, minimum: int = 1) -> bool:
+    # A boolean cannot identify a publication or specify a resource quantity.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _validate_generations(request_generation: int, publication_generation: int) -> None:
+    if not _valid_count(request_generation, minimum=0):
+        raise ValueError("request_generation must be a non-negative integer.")
+    if not _valid_count(publication_generation, minimum=0):
+        raise ValueError("publication_generation must be a non-negative integer.")
+
+
 @dataclass(frozen=True, slots=True)
 class TrainingResourceRefinement:
     """Typed provenance for one estimator-adjusted draft field."""
@@ -183,7 +175,7 @@ class TrainingResourceRefinement:
             raise ValueError("Only batch_size resource refinement is supported.")
         for field_name in ("requested_value", "refined_value"):
             value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if not _valid_count(value):
                 raise ValueError(f"{field_name} must be a positive integer.")
         if self.refined_value >= self.requested_value:
             raise ValueError("A resource refinement must reduce the requested value.")
@@ -228,7 +220,7 @@ class TrainingResourcePreviewReceipt:
         ):
             value = getattr(self, field_name)
             minimum = 0 if field_name.endswith("generation") else 1
-            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            if not _valid_count(value, minimum=minimum):
                 raise ValueError(f"{field_name} is invalid.")
 
 
@@ -245,15 +237,8 @@ class TrainingResourcePreviewRequest:
     optimizer: str
 
     def __post_init__(self) -> None:
-        for field_name in ("request_generation", "publication_generation"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer.")
-        if (
-            isinstance(self.batch_size, bool)
-            or not isinstance(self.batch_size, int)
-            or self.batch_size <= 0
-        ):
+        _validate_generations(self.request_generation, self.publication_generation)
+        if not _valid_count(self.batch_size):
             raise ValueError("batch_size must be a positive integer.")
         device = str(self.device).strip().lower()
         if device not in {"auto", "cpu", "cuda", "gpu"} and not device.startswith(
@@ -284,22 +269,46 @@ class TrainingResourcePreviewContext:
     sample_count: int
     class_count: int
     sampling_frequency: float
+    # The request's publication generation identifies this detached MNE metadata.
+    # Its channel locations contain NumPy arrays without scalar equality.
+    channel_info: list[dict[str, Any]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    @classmethod
+    def from_epochs(
+        cls, epoch: EpochStateSnapshot, *, channel_info: list[dict[str, Any]] | None
+    ) -> TrainingResourcePreviewContext:
+        if (
+            epoch.n_channels is None
+            or epoch.n_times is None
+            or epoch.epoch_count is None
+            or epoch.sfreq is None
+        ):
+            raise PreconditionError(
+                "Training resource preview requires prepared EEG epochs."
+            )
+        event_ids = epoch.event_ids if isinstance(epoch.event_ids, dict) else {}
+        return cls(
+            input_shape=(int(epoch.n_channels), int(epoch.n_times)),
+            sample_count=int(epoch.epoch_count),
+            class_count=max(len(event_ids), len(epoch.event_names), 1),
+            sampling_frequency=float(epoch.sfreq),
+            channel_info=channel_info,
+        )
 
     def __post_init__(self) -> None:
         if (
             not isinstance(self.input_shape, tuple)
             or len(self.input_shape) != 2
-            or any(
-                isinstance(value, bool) or not isinstance(value, int) or value <= 0
-                for value in self.input_shape
-            )
+            or any(not _valid_count(value) for value in self.input_shape)
         ):
             raise ValueError(
                 "input_shape must contain positive channel and sample counts."
             )
         for field_name in ("sample_count", "class_count"):
             value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if not _valid_count(value):
                 raise ValueError(f"{field_name} must be a positive integer.")
         if (
             isinstance(self.sampling_frequency, bool)
@@ -330,10 +339,7 @@ class TrainingResourcePreviewResult:
     model_parameter_estimate_source: str = "unavailable"
 
     def __post_init__(self) -> None:
-        for field_name in ("request_generation", "publication_generation"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer.")
+        _validate_generations(self.request_generation, self.publication_generation)
         for field_name in (
             "requested_batch_size",
             "suggested_batch_size",
@@ -341,12 +347,10 @@ class TrainingResourcePreviewResult:
         ):
             value = getattr(self, field_name)
             minimum = 0 if field_name == "estimated_vram_bytes" else 1
-            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            if not _valid_count(value, minimum=minimum):
                 raise ValueError(f"{field_name} is invalid.")
-        if self.available_vram_bytes is not None and (
-            isinstance(self.available_vram_bytes, bool)
-            or not isinstance(self.available_vram_bytes, int)
-            or self.available_vram_bytes < 0
+        if self.available_vram_bytes is not None and not _valid_count(
+            self.available_vram_bytes, minimum=0
         ):
             raise ValueError("available_vram_bytes is invalid.")
         if self.suggested_batch_size > self.requested_batch_size:
@@ -404,6 +408,20 @@ class ResourcePreflightResult:
     warnings: tuple[str, ...] = ()
     unknowns: tuple[str, ...] = ()
 
+    @classmethod
+    def from_checks(
+        cls, diagnostics: dict[str, Any], *checks: ResourceCheckResult
+    ) -> ResourcePreflightResult:
+        """Collect component messages in their inspection order for each severity."""
+        return cls(
+            issues=tuple(check.message for check in checks if check.blocking),
+            warnings=tuple(check.message for check in checks if check.warning),
+            unknowns=tuple(
+                check.message for check in checks if check.risk_level == RISK_UNKNOWN
+            ),
+            diagnostics=diagnostics,
+        )
+
     @property
     def risk_level(self) -> ResourceRiskLevel:
         """Return one deterministic aggregate risk for all checked resources."""
@@ -414,13 +432,17 @@ class ResourcePreflightResult:
         if self.unknowns:
             return ResourceRiskLevel.UNKNOWN
 
-        diagnostic_levels = _resource_risk_levels(self.diagnostics)
+        values = {
+            self.diagnostics.get(key)
+            for key in ("risk_level", "dataset_ram_risk_level", "vram_risk_level")
+        }
+        diagnostic_levels = {str(value) for value in values}
         for risk_level in (
             ResourceRiskLevel.BLOCKING,
             ResourceRiskLevel.WARNING,
             ResourceRiskLevel.UNKNOWN,
         ):
-            if risk_level in diagnostic_levels:
+            if risk_level.value in diagnostic_levels:
                 return risk_level
         return ResourceRiskLevel.SAFE
 
@@ -557,11 +579,6 @@ class ResourceChecker:
         if tmax_value < tmin_value:
             raise ValueError("Epoch end time must not be before its start time.")
 
-        selected_names = (
-            None
-            if selected_event_names is None
-            else {str(name) for name in selected_event_names}
-        )
         source_details: list[dict[str, Any]] = []
         total_selected_events = 0
         total_channel_samples = 0
@@ -570,20 +587,17 @@ class ResourceChecker:
             events, event_id = source.get_event_list()
             if not isinstance(event_id, dict):
                 raise ValueError("Epoch event identifiers could not be inspected.")
-            selected_ids = {
-                int(identifier)
-                for name, identifier in event_id.items()
-                if selected_names is None or str(name) in selected_names
-            }
-            selected_count = sum(
-                1 for event in events if int(event[-1]) in selected_ids
+            mask, _ = epoch_event_selection(
+                np.asarray(events), event_id, selected_event_names
             )
+            selected_count = int(np.count_nonzero(mask))
             channel_count = int(source.get_nchan())
             sfreq = float(source.get_sfreq())
             if channel_count <= 0 or not math.isfinite(sfreq) or sfreq <= 0:
                 raise ValueError("Epoch channel or sampling metadata is invalid.")
-            start_offset = round(tmin_value * sfreq)
-            stop_offset = round(tmax_value * sfreq)
+            start_offset, stop_offset = epoch_sample_offsets(
+                tmin_value, tmax_value, sfreq
+            )
             window_samples = stop_offset - start_offset + 1
             if window_samples <= 0:
                 raise ValueError("Epoch window does not contain any samples.")
@@ -670,12 +684,8 @@ class ResourceChecker:
             )
         return _memory_check_result(
             required_memory_bytes=estimate["estimated_ram_working_set_bytes"],
-            available_memory_bytes=ram.get("available_bytes"),
-            total_memory_bytes=ram.get("total_bytes"),
-            used_memory_bytes=ram.get("used_bytes"),
-            warning_ratio=RAM_WARNING_RATIO,
-            blocking_ratio=RAM_BLOCKING_RATIO,
-            resource_name="RAM",
+            memory=ram,
+            gpu=False,
             blocking_title="EEG epoch data is too large for available RAM.",
             warning_title="EEG epoch data is close to available RAM.",
             operation_risk=(
@@ -684,263 +694,6 @@ class ResourceChecker:
             suggestions=EPOCH_RAM_SUGGESTIONS,
             details=estimate,
         )
-
-    @staticmethod
-    def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
-        """Estimate EEG and label-carrier RAM without loading their payloads."""
-        path_list = _deduplicated_resource_paths(paths)
-        path_keys = {_path_key(Path(path)) for path in path_list}
-        eeglab_headers: dict[str, EeglabSetHeaderInspection] = {}
-        dependency_details: dict[str, tuple[str, str]] = {}
-        brainvision_headers: dict[str, dict[str, Any]] = {}
-        for path in tuple(path_list):
-            if _normalized_suffix(Path(path)) != ".vhdr":
-                continue
-            header = _estimate_eeg_file_from_header(path)
-            if header is None:
-                # An unreadable header must not suppress fallback payload accounting.
-                continue
-            brainvision_headers[_path_key(Path(path))] = header
-            for dependency in brainvision_parser_dependencies(path):
-                dependency_key = _path_key(Path(dependency))
-                dependency_details[dependency_key] = (
-                    path,
-                    "brainvision_parser_dependency",
-                )
-                if dependency_key not in path_keys:
-                    path_list.append(dependency)
-                    path_keys.add(dependency_key)
-        eeglab_paths = [
-            path for path in path_list if _normalized_suffix(Path(path)) == ".set"
-        ]
-        eeglab_path_count = len(eeglab_paths)
-        for index, path in enumerate(eeglab_paths):
-            resource_path = Path(path)
-            owned_work_checkpoint(
-                f"Inspecting EEGLAB import dependency {index + 1} of "
-                f"{eeglab_path_count}",
-                completed=index,
-                total=eeglab_path_count,
-            )
-            inspection = inspect_eeglab_set_header(resource_path)
-            eeglab_headers[_path_key(resource_path)] = inspection
-            dependency = str(inspection.external_data_file or "").strip()
-            if not dependency:
-                continue
-            dependency_key = _path_key(Path(dependency))
-            dependency_details[dependency_key] = (
-                str(resource_path),
-                "eeglab_external_data_dependency",
-            )
-            if dependency_key not in path_keys:
-                path_list.append(dependency)
-                path_keys.add(dependency_key)
-        total_file_bytes = sum(_path_size(path) for path in path_list)
-        raw_bytes = 0
-        metadata_bytes = 0
-        label_carrier_file_bytes = 0
-        label_carrier_persistent_bytes = 0
-        label_parser_transient_peak_bytes = 0
-        scan_metadata_file_bytes = 0
-        scan_metadata_persistent_bytes = 0
-        scan_metadata_parser_transient_peak_bytes = 0
-        preprocessing_buffer_bytes = 0
-        epoch_cache_bytes = 0
-        eeg_path_count = 0
-        label_carrier_count = 0
-        scan_metadata_count = 0
-        unbounded_eeg_files: list[dict[str, str]] = []
-        file_details: list[dict[str, Any]] = []
-        mat_read_budget = create_mat_preflight_read_budget()
-
-        resource_count = len(path_list)
-        for index, path in enumerate(path_list):
-            owned_work_checkpoint(
-                f"Inspecting import resource {index + 1} of {resource_count}",
-                completed=index,
-                total=resource_count,
-            )
-            resource_path = Path(path)
-            resource_key = _path_key(resource_path)
-            suffix = _normalized_suffix(resource_path)
-            dependency_detail = dependency_details.get(resource_key)
-            if dependency_detail is not None:
-                dependency_owner, dependency_source = dependency_detail
-                file_bytes = _path_size(path)
-                file_details.append(
-                    {
-                        "path": path,
-                        "resource_kind": "eeg_data_sidecar",
-                        "format": suffix,
-                        "file_bytes": file_bytes,
-                        "estimated_working_set_bytes": 0,
-                        "estimate_source": dependency_source,
-                        "referenced_by": dependency_owner,
-                    }
-                )
-                continue
-            is_scan_metadata = _is_scan_metadata_path(resource_path)
-            if is_scan_metadata or suffix in SUPPORTED_EXTERNAL_LABEL_EXTENSIONS:
-                file_bytes = _path_size(path)
-                working_set_bytes, carrier_details = estimate_label_carrier_working_set(
-                    path,
-                    suffix=suffix,
-                    file_bytes=file_bytes,
-                    mat_read_budget=mat_read_budget,
-                )
-                resource_kind = "scan_metadata" if is_scan_metadata else "label_carrier"
-                if is_scan_metadata:
-                    scan_metadata_count += 1
-                    scan_metadata_file_bytes += file_bytes
-                    scan_metadata_persistent_bytes += int(
-                        carrier_details.get("persistent_bytes", working_set_bytes)
-                    )
-                    scan_metadata_parser_transient_peak_bytes = max(
-                        scan_metadata_parser_transient_peak_bytes,
-                        int(carrier_details.get("parser_transient_bytes", 0)),
-                    )
-                else:
-                    label_carrier_count += 1
-                    label_carrier_file_bytes += file_bytes
-                    label_carrier_persistent_bytes += int(
-                        carrier_details.get("persistent_bytes", working_set_bytes)
-                    )
-                    label_parser_transient_peak_bytes = max(
-                        label_parser_transient_peak_bytes,
-                        int(carrier_details.get("parser_transient_bytes", 0)),
-                    )
-                file_details.append(
-                    {
-                        "path": path,
-                        "resource_kind": resource_kind,
-                        "format": suffix,
-                        "file_bytes": file_bytes,
-                        "estimated_working_set_bytes": working_set_bytes,
-                        **carrier_details,
-                    }
-                )
-                continue
-
-            eeg_path_count += 1
-            header = brainvision_headers.get(resource_key) or (
-                _estimate_eeg_file_from_header(
-                    path,
-                    eeglab_inspection=eeglab_headers.get(resource_key),
-                )
-            )
-            if header is None:
-                fallback_bytes = int(
-                    _path_size(path) * IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER
-                )
-                raw_bytes += fallback_bytes
-                metadata_bytes += IMPORT_METADATA_BYTES_PER_FILE
-                file_details.append(
-                    {
-                        "path": path,
-                        "resource_kind": "eeg",
-                        "estimate_source": "file_size_fallback",
-                        "file_bytes": _path_size(path),
-                        "estimated_raw_bytes": fallback_bytes,
-                    }
-                )
-                continue
-
-            header = {**header, "resource_kind": "eeg"}
-            if not bool(header.get("size_bound_known", True)):
-                unbounded_eeg_files.append(
-                    {
-                        "path": str(path),
-                        "reason_code": str(header.get("reason_code") or "unknown"),
-                        "reason": str(header.get("estimate_reason") or ""),
-                    }
-                )
-            else:
-                raw_bytes += int(header["raw_bytes"])
-            annotations_bytes = int(header.get("annotations_bytes") or 0)
-            metadata_bytes += IMPORT_METADATA_BYTES_PER_FILE + annotations_bytes
-            file_details.append(header)
-
-        owned_work_checkpoint(
-            "Import resource estimate ready",
-            completed=resource_count,
-            total=resource_count or None,
-        )
-        label_carrier_working_set_bytes = (
-            label_carrier_persistent_bytes + label_parser_transient_peak_bytes
-        )
-        scan_metadata_working_set_bytes = (
-            scan_metadata_persistent_bytes + scan_metadata_parser_transient_peak_bytes
-        )
-        external_parser_transient_peak_bytes = max(
-            label_parser_transient_peak_bytes,
-            scan_metadata_parser_transient_peak_bytes,
-        )
-        preprocessing_buffer_bytes = int(
-            raw_bytes * (IMPORT_HEADER_OVERHEAD_MULTIPLIER - 1.0)
-        )
-        partial_required = int(
-            (
-                raw_bytes
-                + metadata_bytes
-                + label_carrier_persistent_bytes
-                + scan_metadata_persistent_bytes
-                + external_parser_transient_peak_bytes
-                + preprocessing_buffer_bytes
-                + epoch_cache_bytes
-            )
-            * RAM_SAFETY_MARGIN
-        )
-        required: int | None = None if unbounded_eeg_files else partial_required
-        return {
-            "path_count": len(path_list),
-            "eeg_path_count": eeg_path_count,
-            "label_carrier_count": label_carrier_count,
-            "scan_metadata_count": scan_metadata_count,
-            "file_bytes": int(total_file_bytes),
-            "raw_eeg_bytes": int(raw_bytes),
-            "metadata_bytes": int(metadata_bytes),
-            "label_carrier_file_bytes": int(label_carrier_file_bytes),
-            "label_carrier_working_set_bytes": int(label_carrier_working_set_bytes),
-            "label_carrier_persistent_bytes": int(label_carrier_persistent_bytes),
-            "label_parser_transient_peak_bytes": int(label_parser_transient_peak_bytes),
-            "scan_metadata_file_bytes": int(scan_metadata_file_bytes),
-            "scan_metadata_working_set_bytes": int(
-                scan_metadata_working_set_bytes,
-            ),
-            "scan_metadata_persistent_bytes": int(scan_metadata_persistent_bytes),
-            "scan_metadata_parser_transient_peak_bytes": int(
-                scan_metadata_parser_transient_peak_bytes
-            ),
-            "external_parser_transient_peak_bytes": int(
-                external_parser_transient_peak_bytes
-            ),
-            "mat_preflight_read_budget_bytes": mat_read_budget.limit_bytes,
-            "mat_preflight_bytes_read": mat_read_budget.bytes_read,
-            "mat_preflight_budget_exhausted": mat_read_budget.exhausted,
-            "labels_metadata_bytes": int(
-                metadata_bytes
-                + label_carrier_persistent_bytes
-                + scan_metadata_persistent_bytes
-                + external_parser_transient_peak_bytes
-            ),
-            "preprocessing_intermediate_bytes": int(preprocessing_buffer_bytes),
-            "epoch_cache_bytes": int(epoch_cache_bytes),
-            "estimated_ram_working_set_bytes": required,
-            "partial_estimated_ram_working_set_bytes": partial_required,
-            "size_bound_known": not unbounded_eeg_files,
-            "unbounded_eeg_files": unbounded_eeg_files,
-            "estimate_source": "header_or_file_size",
-            "files": file_details,
-            "safety_margin": RAM_SAFETY_MARGIN,
-            "raw_import_dtype": "float64",
-            "raw_import_dtype_bytes": RAW_IMPORT_DTYPE_BYTES,
-            "file_size_fallback_multiplier": (IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER),
-            "ram_formula": (
-                "(raw_eeg + metadata + persistent_label_payloads + "
-                "persistent_scan_metadata + max_sequential_parser_transient + "
-                "preprocessing_intermediate + epoch_cache) * safety_margin"
-            ),
-        }
 
     @staticmethod
     def get_system_ram_status() -> dict[str, int | None]:
@@ -966,7 +719,7 @@ class ResourceChecker:
     @staticmethod
     def check_dataset_load_safe(paths: Iterable[str]) -> ResourceCheckResult:
         """Return whether selected EEG and label payloads are safe to import."""
-        estimate = ResourceChecker.estimate_dataset_ram(paths)
+        estimate = import_resource_estimation.estimate_dataset_ram(paths)
         ram = ResourceChecker.get_system_ram_status()
         unbounded = estimate.get("unbounded_eeg_files")
         if isinstance(unbounded, list) and unbounded:
@@ -999,12 +752,8 @@ class ResourceChecker:
             )
         return _memory_check_result(
             required_memory_bytes=estimate["estimated_ram_working_set_bytes"],
-            available_memory_bytes=ram.get("available_bytes"),
-            total_memory_bytes=ram.get("total_bytes"),
-            used_memory_bytes=ram.get("used_bytes"),
-            warning_ratio=RAM_WARNING_RATIO,
-            blocking_ratio=RAM_BLOCKING_RATIO,
-            resource_name="RAM",
+            memory=ram,
+            gpu=False,
             blocking_title="Dataset is too large to load safely.",
             warning_title="Dataset may be large for available RAM.",
             operation_risk=(
@@ -1021,7 +770,7 @@ class ResourceChecker:
         try:
             torch_module = _torch_module()
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="torch_unavailable",
                 query_error_type=type(exc).__name__,
@@ -1029,33 +778,33 @@ class ResourceChecker:
         try:
             cuda_available = bool(torch_module.cuda.is_available())
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="cuda_availability_query_failed",
                 query_error_type=type(exc).__name__,
             )
         if not cuda_available:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="cuda_not_available",
             )
         try:
             device_index = 0 if gpu_idx is None else int(gpu_idx)
         except (TypeError, ValueError):
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="invalid_gpu_index",
             )
         try:
             device_count = int(torch_module.cuda.device_count())
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 device_index,
                 reason="gpu_device_query_failed",
                 query_error_type=type(exc).__name__,
             )
         if device_index < 0 or device_index >= device_count:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 device_index,
                 reason="invalid_gpu_index",
                 device_count=device_count,
@@ -1066,44 +815,20 @@ class ResourceChecker:
             available = int(available)
             total = int(total)
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 device_index,
                 reason="gpu_memory_query_failed",
                 device_count=device_count,
                 query_error_type=type(exc).__name__,
                 torch_module=torch_module,
             )
-        allocated = None
-        reserved = None
-        gpu_name = None
-        try:
-            allocated = int(torch_module.cuda.memory_allocated(device_index))
-            reserved = int(torch_module.cuda.memory_reserved(device_index))
-        except Exception:
-            logger.debug(
-                "CUDA allocated/reserved memory query failed for device %s",
-                device_index,
-                exc_info=True,
-            )
-        try:
-            gpu_name = str(torch_module.cuda.get_device_name(device_index))
-        except Exception:
-            gpu_name = None
-        used = None
-        if total is not None and available is not None:
-            used = max(total - available, 0)
-        return {
-            "gpu_name": gpu_name,
-            "available_bytes": available,
-            "total_bytes": total,
-            "used_bytes": used,
-            "allocated_bytes": allocated,
-            "reserved_bytes": reserved,
-            "gpu_index": device_index,
-            "device_count": device_count,
-            "reason": None,
-            "query_error_type": None,
-        }
+        return _gpu_status(
+            device_index,
+            device_count=device_count,
+            torch_module=torch_module,
+            available=available,
+            total=total,
+        )
 
     @staticmethod
     def check_model_load_safe(
@@ -1113,72 +838,35 @@ class ResourceChecker:
     ) -> ResourceCheckResult:
         """Check the selected device immediately before model materialization."""
         selected_device = str(device or "cpu").strip().lower()
-        common_details = {
+        gpu = selected_device.startswith("cuda")
+        details: dict[str, Any] = {
             "operation": "local_model_load",
             "selected_device": selected_device,
+            "memory_kind": "vram" if gpu else "ram",
         }
-        if selected_device.startswith("cuda"):
-            gpu_idx = _gpu_index_from_device(selected_device)
-            vram = ResourceChecker.get_gpu_vram_status(gpu_idx)
-            details = {
-                **common_details,
-                **vram,
-                "memory_kind": "vram",
-                "gpu_index": vram.get("gpu_index", gpu_idx),
-            }
-            if vram.get("available_bytes") is None:
-                reason = str(vram.get("reason") or "gpu_memory_unavailable")
-                message = _gpu_memory_unavailable_message(reason, gpu_idx)
-                return ResourceCheckResult(
-                    required_memory_bytes=int(required_memory_bytes),
-                    available_memory_bytes=None,
-                    total_memory_bytes=vram.get("total_bytes"),
-                    used_memory_bytes=vram.get("used_bytes"),
-                    risk_level=RISK_UNKNOWN,
-                    message=(
-                        f"{message} Local model loading remains blocked until "
-                        "GPU memory can be queried again."
-                    ),
-                    suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
-                    details=details,
-                )
-            return _memory_check_result(
-                required_memory_bytes=required_memory_bytes,
-                available_memory_bytes=vram.get("available_bytes"),
-                total_memory_bytes=vram.get("total_bytes"),
-                used_memory_bytes=vram.get("used_bytes"),
-                warning_ratio=VRAM_WARNING_RATIO,
-                blocking_ratio=VRAM_BLOCKING_RATIO,
-                resource_name="GPU memory",
-                blocking_title=(
-                    "Local model cannot be loaded safely with available GPU memory."
-                ),
-                warning_title=("Local model loading is close to available GPU memory."),
-                operation_risk=(
-                    "Loading may fail with CUDA out of memory or make the "
-                    "application unresponsive."
-                ),
-                suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
-                details=details,
-            )
+        gpu_idx = _gpu_index_from_device(selected_device) if gpu else None
+        if gpu:
+            memory = ResourceChecker.get_gpu_vram_status(gpu_idx)
+            details.update(memory)
+            details.setdefault("gpu_index", gpu_idx)
+        else:
+            memory = ResourceChecker.get_system_ram_status()
 
-        ram = ResourceChecker.get_system_ram_status()
-        details = {
-            **common_details,
-            "memory_kind": "ram",
-        }
+        resource = "GPU memory" if gpu else "RAM"
         result = _memory_check_result(
             required_memory_bytes=required_memory_bytes,
-            available_memory_bytes=ram.get("available_bytes"),
-            total_memory_bytes=ram.get("total_bytes"),
-            used_memory_bytes=ram.get("used_bytes"),
-            warning_ratio=RAM_WARNING_RATIO,
-            blocking_ratio=RAM_BLOCKING_RATIO,
-            resource_name="RAM",
-            blocking_title="Local model cannot be loaded safely with available RAM.",
-            warning_title="Local model loading is close to available RAM.",
+            memory=memory,
+            gpu=gpu,
+            requested_index=gpu_idx,
+            blocking_title=(
+                f"Local model cannot be loaded safely with available {resource}."
+            ),
+            warning_title=f"Local model loading is close to available {resource}.",
             operation_risk=(
-                "Loading may exhaust system memory or make the application "
+                "Loading may fail with CUDA out of memory or make the "
+                "application unresponsive."
+                if gpu
+                else "Loading may exhaust system memory or make the application "
                 "unresponsive."
             ),
             suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
@@ -1186,18 +874,12 @@ class ResourceChecker:
         )
         if result.risk_level != RISK_UNKNOWN:
             return result
-        return ResourceCheckResult(
-            required_memory_bytes=result.required_memory_bytes,
-            available_memory_bytes=result.available_memory_bytes,
-            total_memory_bytes=result.total_memory_bytes,
-            used_memory_bytes=result.used_memory_bytes,
-            risk_level=result.risk_level,
+        return replace(
+            result,
             message=(
                 f"{result.message} Local model loading remains blocked until "
-                "RAM can be queried again."
+                f"{resource} can be queried again."
             ),
-            suggestions=result.suggestions,
-            details=result.details,
         )
 
     @staticmethod
@@ -1237,28 +919,13 @@ class ResourceChecker:
         }
         # Preserve cancellation after the RAM query without repeating estimation.
         owned_work_checkpoint("Training preview model parameters ready")
-        gpu_idx = _gpu_index(training_option)
+        gpu_idx = training_gpu_index(training_option)
         vram = ResourceChecker.get_gpu_vram_status(gpu_idx)
-        if vram.get("available_bytes") is None:
-            reason = str(vram.get("reason") or "gpu_memory_unavailable")
-            return ResourceCheckResult(
-                required_memory_bytes=estimate["estimated_vram_bytes"],
-                available_memory_bytes=None,
-                total_memory_bytes=vram.get("total_bytes"),
-                used_memory_bytes=vram.get("used_bytes"),
-                risk_level=RISK_UNKNOWN,
-                message=_gpu_memory_unavailable_message(reason, gpu_idx),
-                suggestions=TRAINING_VRAM_SUGGESTIONS,
-                details={**estimate, **vram, "uses_cpu": False, "gpu_index": gpu_idx},
-            )
         result = _memory_check_result(
             required_memory_bytes=estimate["estimated_vram_bytes"],
-            available_memory_bytes=vram.get("available_bytes"),
-            total_memory_bytes=vram.get("total_bytes"),
-            used_memory_bytes=vram.get("used_bytes"),
-            warning_ratio=VRAM_WARNING_RATIO,
-            blocking_ratio=VRAM_BLOCKING_RATIO,
-            resource_name="GPU memory",
+            memory=vram,
+            gpu=True,
+            requested_index=gpu_idx,
             blocking_title="Training configuration may exceed available GPU memory.",
             warning_title="Training configuration is close to available GPU memory.",
             operation_risk=(
@@ -1267,23 +934,25 @@ class ResourceChecker:
             suggestions=TRAINING_VRAM_SUGGESTIONS,
             details={**estimate, **vram, "uses_cpu": False, "gpu_index": gpu_idx},
         )
-        if not estimate["model_parameter_estimate_reliable"] and not result.blocking:
-            details = dict(result.details)
-            details["reason"] = "model_parameter_estimate_unavailable"
-            return ResourceCheckResult(
-                required_memory_bytes=result.required_memory_bytes,
-                available_memory_bytes=result.available_memory_bytes,
-                total_memory_bytes=result.total_memory_bytes,
-                used_memory_bytes=result.used_memory_bytes,
-                risk_level=RISK_UNKNOWN,
-                message=(
-                    "Unable to verify GPU memory because the selected model could "
-                    "not be instantiated for estimation."
-                ),
-                suggestions=TRAINING_VRAM_SUGGESTIONS,
-                details=details,
-            )
-        return result
+        if (
+            vram.get("available_bytes") is None
+            or estimate["model_parameter_estimate_reliable"]
+            or result.blocking
+        ):
+            return result
+        return replace(
+            result,
+            risk_level=RISK_UNKNOWN,
+            message=(
+                "Unable to verify GPU memory because the selected model could "
+                "not be instantiated for estimation."
+            ),
+            suggestions=TRAINING_VRAM_SUGGESTIONS,
+            details={
+                **result.details,
+                "reason": "model_parameter_estimate_unavailable",
+            },
+        )
 
     @staticmethod
     def format_memory_size(value: int | float | None) -> str:
@@ -1299,9 +968,8 @@ def check_training_resource_preflight(
     model_holder: Any | None = None,
 ) -> ResourcePreflightResult:
     """Return resource issues before a training run starts."""
-    dataset_list = list(datasets or [])
     estimate = estimate_training_resources(
-        dataset_list,
+        datasets,
         training_option,
         model_holder=model_holder,
     )
@@ -1320,25 +988,10 @@ def check_training_resource_preflight(
             vram_result.required_memory_bytes or 0
         ),
         "available_vram_bytes": vram_result.available_memory_bytes,
-        "gpu_index": _gpu_index(training_option),
+        "gpu_index": training_gpu_index(training_option),
         "uses_cpu": _uses_cpu(training_option),
     }
-    issues = []
-    warnings = []
-    unknowns = []
-    for result in (dataset_result, vram_result):
-        if result.blocking:
-            issues.append(result.message)
-        elif result.warning:
-            warnings.append(result.message)
-        elif result.risk_level == RISK_UNKNOWN:
-            unknowns.append(result.message)
-    return ResourcePreflightResult(
-        tuple(issues),
-        diagnostics,
-        tuple(warnings),
-        tuple(unknowns),
-    )
+    return ResourcePreflightResult.from_checks(diagnostics, dataset_result, vram_result)
 
 
 def check_import_resource_preflight(paths: Iterable[str]) -> ResourcePreflightResult:
@@ -1353,10 +1006,7 @@ def check_import_resource_preflight(paths: Iterable[str]) -> ResourcePreflightRe
             "available_ram_bytes": result.available_memory_bytes,
         }
     )
-    issues = (result.message,) if result.blocking else ()
-    warnings = (result.message,) if result.warning else ()
-    unknowns = (result.message,) if result.risk_level == RISK_UNKNOWN else ()
-    return ResourcePreflightResult(issues, diagnostics, warnings, unknowns)
+    return ResourcePreflightResult.from_checks(diagnostics, result)
 
 
 def check_model_load_resource_preflight(
@@ -1369,27 +1019,7 @@ def check_model_load_resource_preflight(
         required_memory_bytes,
         device=device,
     )
-    diagnostics = result.to_diagnostics()
-    issues = (result.message,) if result.blocking else ()
-    warnings = (result.message,) if result.warning else ()
-    unknowns = (result.message,) if result.risk_level == RISK_UNKNOWN else ()
-    return ResourcePreflightResult(issues, diagnostics, warnings, unknowns)
-
-
-def _resource_risk_levels(diagnostics: dict[str, Any]) -> set[ResourceRiskLevel]:
-    """Read aggregate/component risk values from compatibility diagnostics."""
-    values = {
-        diagnostics.get("risk_level"),
-        diagnostics.get("dataset_ram_risk_level"),
-        diagnostics.get("vram_risk_level"),
-    }
-    known_levels = {risk_level.value: risk_level for risk_level in ResourceRiskLevel}
-    levels: set[ResourceRiskLevel] = set()
-    for value in values:
-        risk_level = known_levels.get(str(value))
-        if risk_level is not None:
-            levels.add(risk_level)
-    return levels
+    return ResourcePreflightResult.from_checks(result.to_diagnostics(), result)
 
 
 def estimate_training_resources(
@@ -1405,13 +1035,16 @@ def estimate_training_resources(
     peak_input_batch_bytes = 0
     peak_validation_batch_bytes = 0
     peak_batch_samples = 0
-    seen_epoch_data: set[int] = set()
+    # Folds share epochs but have independent masks. Keep the owner alive
+    # during this estimate so distinct temporary epochs cannot reuse an id.
+    epoch_sizes: dict[int, tuple[Any, int, int]] = {}
     batch_size = max(_positive_int(getattr(option, "bs", None), default=1), 1)
     repeat_count = max(
         _positive_int(getattr(option, "repeat_num", None), default=1),
         1,
     )
     class_count = 1
+    model_args: dict[str, Any] | None = None
 
     for dataset_index, dataset in enumerate(dataset_list):
         owned_work_checkpoint(
@@ -1420,19 +1053,25 @@ def estimate_training_resources(
             completed=dataset_index,
             total=len(dataset_list),
         )
-        epoch_data = _safe_call(dataset, "get_epoch_data")
+        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
         if epoch_data is None:
             continue
-        data = _safe_call(epoch_data, "get_data")
-        labels = _safe_call(epoch_data, "get_label_list")
-        data_bytes = _nbytes(data)
-        label_bytes = _nbytes(labels)
-        if id(epoch_data) not in seen_epoch_data:
-            seen_epoch_data.add(id(epoch_data))
-            dataset_bytes += data_bytes + label_bytes
-        n_samples = max(_first_dim(data), 1)
-        class_count = max(class_count, _epoch_class_count(epoch_data, labels))
-        per_sample_gpu_bytes = _per_sample_tensor_bytes(data)
+        if model_holder is not None and model_args is None:
+            args = read_optional_resource_input(epoch_data, "get_model_args")
+            if isinstance(args, dict):
+                model_args = dict(args)
+        key = id(epoch_data)
+        if key not in epoch_sizes:
+            data = read_optional_resource_input(epoch_data, "get_data")
+            labels = read_optional_resource_input(epoch_data, "get_label_list")
+            dataset_bytes += _nbytes(data) + _nbytes(labels)
+            class_count = max(class_count, _epoch_class_count(epoch_data, labels))
+            epoch_sizes[key] = (
+                epoch_data,
+                max(_first_dim(data), 1),
+                _per_sample_tensor_bytes(data),
+            )
+        _, n_samples, per_sample_gpu_bytes = epoch_sizes[key]
         train_count = _mask_count(getattr(dataset, "train_mask", None), n_samples)
         val_count = max(
             _mask_count(getattr(dataset, "val_mask", None), n_samples),
@@ -1454,36 +1093,15 @@ def estimate_training_resources(
             validation_batch_samples,
         )
 
-    owned_work_checkpoint("Estimating training preview model parameters")
-    model_estimate = _estimate_model_parameter_memory(
-        model_holder,
-        dataset_list,
+    gpu = _estimate_gpu_working_set(
+        model_holder=model_holder,
+        model_args=model_args or {},
+        optimizer=getattr(option, "optim", None),
+        peak_batch_bytes=max(peak_input_batch_bytes, peak_validation_batch_bytes),
+        peak_batch_samples=peak_batch_samples,
+        class_count=class_count,
     )
-    owned_work_checkpoint("Training preview model parameters ready")
-    model_parameter_bytes = model_estimate.bytes
-    gradient_bytes = model_parameter_bytes
-    optimizer_state_multiplier = _optimizer_state_multiplier(option)
-    optimizer_state_bytes = int(model_parameter_bytes * optimizer_state_multiplier)
-    # Final evaluation creates a second model while the archived training model
-    # and optimizer still exist. Folds and repeats themselves execute serially.
-    evaluation_model_bytes = model_parameter_bytes
-    peak_batch_bytes = max(peak_input_batch_bytes, peak_validation_batch_bytes)
-    activation_factor = _activation_factor(model_holder)
-    activation_bytes = int(peak_batch_bytes * activation_factor)
-    logits_bytes = int(
-        peak_batch_samples * class_count * TRAINING_INPUT_DTYPE_BYTES * 3
-    )
-    estimated_gpu_before_margin = int(
-        model_parameter_bytes
-        + gradient_bytes
-        + optimizer_state_bytes
-        + evaluation_model_bytes
-        + peak_batch_bytes
-        + activation_bytes
-        + logits_bytes
-        + TRAINING_RUNTIME_WORKSPACE_BYTES
-    )
-    estimated_gpu = int(estimated_gpu_before_margin * VRAM_SAFETY_MARGIN)
+    model_parameter_bytes = gpu["model_parameter_bytes"]
     fold_count = len(dataset_list)
     training_record_count = fold_count * repeat_count
     dataset_ram_working_set_bytes = int(
@@ -1495,7 +1113,9 @@ def estimate_training_resources(
         * TRAINING_RETAINED_GRADIENT_COPIES
         * training_record_count
     )
-    retained_optimizer_state_bytes = optimizer_state_bytes * training_record_count
+    retained_optimizer_state_bytes = (
+        gpu["optimizer_state_bytes"] * training_record_count
+    )
     retained_checkpoint_bytes = (
         model_parameter_bytes * TRAINING_BEST_CHECKPOINT_COPIES * training_record_count
     )
@@ -1535,6 +1155,48 @@ def estimate_training_resources(
         ),
         "peak_input_batch_bytes": int(peak_input_batch_bytes),
         "peak_validation_batch_bytes": int(peak_validation_batch_bytes),
+        "batch_size": int(batch_size),
+        **gpu,
+    }
+
+
+def _estimate_gpu_working_set(
+    *,
+    model_holder: Any | None,
+    model_args: dict[str, Any],
+    optimizer: Any,
+    peak_batch_bytes: int,
+    peak_batch_samples: int,
+    class_count: int,
+) -> dict[str, Any]:
+    """Apply the same VRAM formula to draft dimensions and materialized splits."""
+    owned_work_checkpoint("Estimating training preview model parameters")
+    model_estimate = _estimate_model_parameter_memory(model_holder, model_args)
+    owned_work_checkpoint("Training preview model parameters ready")
+    model_parameter_bytes = model_estimate.bytes
+    gradient_bytes = model_parameter_bytes
+    optimizer_state_multiplier = _optimizer_state_multiplier(optimizer)
+    optimizer_state_bytes = int(model_parameter_bytes * optimizer_state_multiplier)
+    # Final evaluation creates a second model while the archived training model
+    # and optimizer still exist. Folds and repeats themselves execute serially.
+    evaluation_model_bytes = model_parameter_bytes
+    activation_factor = model_activation_factor(model_holder)
+    activation_bytes = int(peak_batch_bytes * activation_factor)
+    logits_bytes = int(
+        peak_batch_samples * class_count * TRAINING_INPUT_DTYPE_BYTES * 3
+    )
+    estimated_gpu_before_margin = int(
+        model_parameter_bytes
+        + gradient_bytes
+        + optimizer_state_bytes
+        + evaluation_model_bytes
+        + peak_batch_bytes
+        + activation_bytes
+        + logits_bytes
+        + TRAINING_RUNTIME_WORKSPACE_BYTES
+    )
+    estimated_gpu = int(estimated_gpu_before_margin * VRAM_SAFETY_MARGIN)
+    return {
         "peak_batch_bytes": int(peak_batch_bytes),
         "peak_batch_samples": int(peak_batch_samples),
         "model_parameter_bytes": int(model_parameter_bytes),
@@ -1550,7 +1212,6 @@ def estimate_training_resources(
         "logits_bytes": int(logits_bytes),
         "runtime_workspace_bytes": TRAINING_RUNTIME_WORKSPACE_BYTES,
         "class_count": int(class_count),
-        "batch_size": int(batch_size),
         "training_dtype": "float32",
         "training_dtype_bytes": TRAINING_INPUT_DTYPE_BYTES,
         "mixed_precision_applied": False,
@@ -1563,62 +1224,6 @@ def estimate_training_resources(
             "safety_margin"
         ),
     }
-
-
-@dataclass(slots=True)
-class _DraftArray:
-    nbytes: int
-    shape: tuple[int, ...]
-
-
-@dataclass(slots=True)
-class _DraftEpochData:
-    context: TrainingResourcePreviewContext
-
-    def get_data(self) -> _DraftArray:
-        channels, samples = self.context.input_shape
-        return _DraftArray(
-            nbytes=(
-                self.context.sample_count
-                * channels
-                * samples
-                * TRAINING_INPUT_DTYPE_BYTES
-            ),
-            shape=(self.context.sample_count, channels, samples),
-        )
-
-    def get_label_list(self) -> _DraftArray:
-        return _DraftArray(
-            nbytes=self.context.sample_count * TRAINING_INPUT_DTYPE_BYTES,
-            shape=(self.context.sample_count,),
-        )
-
-    def get_label_number(self) -> int:
-        return self.context.class_count
-
-    def get_model_args(self) -> dict[str, int | float]:
-        channels, samples = self.context.input_shape
-        return {
-            "n_classes": self.context.class_count,
-            "channels": channels,
-            "samples": samples,
-            "sfreq": self.context.sampling_frequency,
-        }
-
-
-@dataclass(slots=True)
-class _DraftDataset:
-    epoch_data: _DraftEpochData
-
-    def get_epoch_data(self) -> _DraftEpochData:
-        return self.epoch_data
-
-
-@dataclass(slots=True)
-class _DraftTrainingOption:
-    bs: int
-    optim: str
-    repeat_num: int = 1
 
 
 def preview_training_resources(
@@ -1652,16 +1257,27 @@ def preview_training_resources(
         )
 
     owned_work_checkpoint("Preparing training resource estimate")
-    dataset = _DraftDataset(_DraftEpochData(context))
-    option = _DraftTrainingOption(
-        bs=request.batch_size,
-        optim=request.optimizer,
-    )
+    channels, samples = context.input_shape
+    batch_samples = min(request.batch_size, context.sample_count)
     owned_work_checkpoint("Estimating training resource working set")
-    estimate = estimate_training_resources(
-        [dataset],
-        option,
+    model_args: dict[str, Any] = {
+        "channels": channels,
+        "samples": samples,
+        "n_classes": context.class_count,
+        "sfreq": context.sampling_frequency,
+    }
+    if context.channel_info is not None:
+        model_args["chs_info"] = context.channel_info
+    estimate = _estimate_gpu_working_set(
         model_holder=model_holder,
+        model_args=model_args,
+        optimizer=request.optimizer,
+        peak_batch_bytes=batch_samples
+        * channels
+        * samples
+        * TRAINING_INPUT_DTYPE_BYTES,
+        peak_batch_samples=batch_samples,
+        class_count=context.class_count,
     )
     owned_work_checkpoint("Training resource working set ready")
     estimated_vram = int(estimate["estimated_gpu_batch_working_set_bytes"])
@@ -1670,59 +1286,23 @@ def preview_training_resources(
     vram = ResourceChecker.get_gpu_vram_status(gpu_index)
     owned_work_checkpoint("GPU memory status ready")
     available = vram.get("available_bytes")
-    if available is None:
-        return TrainingResourcePreviewResult(
-            request_generation=request.request_generation,
-            publication_generation=request.publication_generation,
-            requested_batch_size=request.batch_size,
-            suggested_batch_size=request.batch_size,
-            estimated_vram_bytes=estimated_vram,
-            available_vram_bytes=None,
-            risk_level=RISK_UNKNOWN,
-            vram_known=False,
-            warning=None,
-            model_parameter_estimate_reliable=bool(
-                estimate.get("model_parameter_estimate_reliable")
-            ),
-            model_parameter_estimate_source=str(
-                estimate.get("model_parameter_estimate_source") or "unavailable"
-            ),
-        )
-
-    available_bytes = max(int(available), 0)
-    warning_budget = int(available_bytes * VRAM_WARNING_RATIO)
-    blocking_budget = int(available_bytes * VRAM_BLOCKING_RATIO)
-    if estimated_vram >= blocking_budget:
-        risk_level = RISK_BLOCKING
-    elif estimated_vram >= warning_budget:
-        risk_level = RISK_WARNING
-    else:
-        risk_level = RISK_SAFE
-
+    available_bytes = None if available is None else max(int(available), 0)
     suggested_batch = request.batch_size
-    if risk_level != RISK_SAFE:
-        peak_samples = max(int(estimate.get("peak_batch_samples") or 1), 1)
-        variable_before_margin = sum(
-            int(estimate.get(key) or 0)
-            for key in ("peak_batch_bytes", "activation_bytes", "logits_bytes")
-        )
-        before_margin = int(estimate.get("estimated_gpu_before_margin_bytes") or 0)
-        fixed_before_margin = max(before_margin - variable_before_margin, 0)
-        variable_per_sample = variable_before_margin / peak_samples
-        candidate = 1 << (request.batch_size.bit_length() - 1)
-        if candidate == request.batch_size:
-            candidate //= 2
-        candidate = max(candidate, 1)
-        while candidate > 1:
-            owned_work_checkpoint("Refining preview batch size")
-            candidate_estimate = math.ceil(
-                (fixed_before_margin + variable_per_sample * candidate)
-                * VRAM_SAFETY_MARGIN
+    risk_level = RISK_UNKNOWN
+    if available_bytes is not None:
+        # Preview deliberately reserves headroom at the threshold. The final
+        # preflight checks actual consumption against the unrounded limit.
+        warning_budget = int(available_bytes * VRAM_WARNING_RATIO)
+        if estimated_vram >= int(available_bytes * VRAM_BLOCKING_RATIO):
+            risk_level = RISK_BLOCKING
+        elif estimated_vram >= warning_budget:
+            risk_level = RISK_WARNING
+        else:
+            risk_level = RISK_SAFE
+        if risk_level != RISK_SAFE:
+            suggested_batch = _suggest_batch_size(
+                request.batch_size, estimate, warning_budget
             )
-            if candidate_estimate < warning_budget:
-                break
-            candidate //= 2
-        suggested_batch = min(request.batch_size, max(candidate, 1))
 
     warning = None
     refinement = None
@@ -1743,7 +1323,7 @@ def preview_training_resources(
         estimated_vram_bytes=estimated_vram,
         available_vram_bytes=available_bytes,
         risk_level=risk_level,
-        vram_known=True,
+        vram_known=available_bytes is not None,
         warning=warning,
         refinement=refinement,
         model_parameter_estimate_reliable=bool(
@@ -1755,6 +1335,33 @@ def preview_training_resources(
     )
 
 
+def _suggest_batch_size(
+    batch_size: int, estimate: Mapping[str, Any], warning_budget: int
+) -> int:
+    """Try smaller powers of two, keeping the model and optimizer cost fixed."""
+    peak_samples = max(int(estimate.get("peak_batch_samples") or 1), 1)
+    variable_before_margin = sum(
+        int(estimate.get(key) or 0)
+        for key in ("peak_batch_bytes", "activation_bytes", "logits_bytes")
+    )
+    before_margin = int(estimate.get("estimated_gpu_before_margin_bytes") or 0)
+    fixed_before_margin = max(before_margin - variable_before_margin, 0)
+    variable_per_sample = variable_before_margin / peak_samples
+    candidate = 1 << (batch_size.bit_length() - 1)
+    if candidate == batch_size:
+        candidate //= 2
+    candidate = max(candidate, 1)
+    while candidate > 1:
+        owned_work_checkpoint("Refining preview batch size")
+        candidate_estimate = math.ceil(
+            (fixed_before_margin + variable_per_sample * candidate) * VRAM_SAFETY_MARGIN
+        )
+        if candidate_estimate < warning_budget:
+            break
+        candidate //= 2
+    return candidate
+
+
 def available_ram_bytes() -> int | None:
     """Return available system RAM when the platform exposes it."""
     try:
@@ -1763,17 +1370,14 @@ def available_ram_bytes() -> int | None:
     except Exception:
         logger.debug("psutil available-RAM query failed", exc_info=True)
 
+    if not hasattr(os, "sysconf"):
+        return None
     try:
         page_size = os.sysconf("SC_PAGE_SIZE")
         available_pages = os.sysconf("SC_AVPHYS_PAGES")
         return int(page_size * available_pages)
     except (AttributeError, OSError, ValueError):
         return None
-
-
-def is_cuda_oom_error(exc: BaseException) -> bool:
-    """Return whether an exception represents CUDA memory exhaustion."""
-    return _is_cuda_oom_error(exc)
 
 
 def release_cuda_cache() -> None:
@@ -1788,12 +1392,8 @@ def _training_dataset_ram_check(
     required_ram = int(estimate["estimated_ram_working_set_bytes"] or 0)
     return _memory_check_result(
         required_memory_bytes=required_ram,
-        available_memory_bytes=ram.get("available_bytes"),
-        total_memory_bytes=ram.get("total_bytes"),
-        used_memory_bytes=ram.get("used_bytes"),
-        warning_ratio=RAM_WARNING_RATIO,
-        blocking_ratio=RAM_BLOCKING_RATIO,
-        resource_name="RAM",
+        memory=ram,
+        gpu=False,
         blocking_title="Training dataset is too large for available RAM.",
         warning_title="Training dataset is close to available RAM.",
         operation_risk="Training may freeze or crash the application.",
@@ -1805,12 +1405,9 @@ def _training_dataset_ram_check(
 def _memory_check_result(
     *,
     required_memory_bytes: int | float | None,
-    available_memory_bytes: int | None,
-    total_memory_bytes: int | None,
-    used_memory_bytes: int | None,
-    warning_ratio: float,
-    blocking_ratio: float,
-    resource_name: str,
+    memory: Mapping[str, Any],
+    gpu: bool,
+    requested_index: int | None = None,
     blocking_title: str,
     warning_title: str,
     operation_risk: str,
@@ -1818,59 +1415,56 @@ def _memory_check_result(
     details: dict[str, Any],
 ) -> ResourceCheckResult:
     required = None if required_memory_bytes is None else int(required_memory_bytes)
-    result_details = {
-        **dict(details),
-        "warning_ratio": float(warning_ratio),
-        "blocking_ratio": float(blocking_ratio),
-        "required_to_available_ratio": (
-            None
-            if required is None or not available_memory_bytes
-            else float(required / available_memory_bytes)
-        ),
-    }
-    if required is None or available_memory_bytes is None:
-        return ResourceCheckResult(
-            required_memory_bytes=required,
-            available_memory_bytes=available_memory_bytes,
-            total_memory_bytes=total_memory_bytes,
-            used_memory_bytes=used_memory_bytes,
-            risk_level=RISK_UNKNOWN,
-            message=f"Unable to estimate available {resource_name}.",
-            suggestions=suggestions,
-            details=result_details,
-        )
+    available = memory.get("available_bytes")
+    resource = "GPU memory" if gpu else "RAM"
+    warning = VRAM_WARNING_RATIO if gpu else RAM_WARNING_RATIO
+    blocking = VRAM_BLOCKING_RATIO if gpu else RAM_BLOCKING_RATIO
 
-    if required > available_memory_bytes * blocking_ratio:
-        risk = RISK_BLOCKING
-        title = blocking_title
-        risk_text = "Too large"
-    elif required > available_memory_bytes * warning_ratio:
-        risk = RISK_WARNING
-        title = warning_title
-        risk_text = "Warning"
+    if gpu and available is None:
+        # Keep device query failures distinct from estimates with measured ratios.
+        risk = RISK_UNKNOWN
+        reason = str(memory.get("reason") or "gpu_memory_unavailable")
+        message = _gpu_memory_unavailable_message(reason, requested_index)
     else:
-        risk = RISK_SAFE
-        title = "Resource check: Safe"
-        risk_text = "Safe"
-
-    message = _resource_message(
-        title=title,
-        required=required,
-        available=available_memory_bytes,
-        resource_name=resource_name,
-        risk_text=risk_text,
-        operation_risk=operation_risk if risk != RISK_SAFE else "",
-        suggestions=suggestions if risk != RISK_SAFE else (),
-    )
+        details = {
+            **details,
+            "warning_ratio": warning,
+            "blocking_ratio": blocking,
+            "required_to_available_ratio": (
+                None
+                if required is None or not available
+                else float(required / available)
+            ),
+        }
+        if required is None or available is None:
+            risk = RISK_UNKNOWN
+            message = f"Unable to estimate available {resource}."
+        else:
+            if required > available * blocking:
+                risk, title, label = RISK_BLOCKING, blocking_title, "Too large"
+            elif required > available * warning:
+                risk, title, label = RISK_WARNING, warning_title, "Warning"
+            else:
+                risk, title, label = RISK_SAFE, "Resource check: Safe", "Safe"
+                operation_risk, suggestions = "", ()
+            message = _resource_message(
+                title=title,
+                required=required,
+                available=available,
+                resource_name=resource,
+                risk_text=label,
+                operation_risk=operation_risk,
+                suggestions=suggestions,
+            )
     return ResourceCheckResult(
         required_memory_bytes=required,
-        available_memory_bytes=available_memory_bytes,
-        total_memory_bytes=total_memory_bytes,
-        used_memory_bytes=used_memory_bytes,
+        available_memory_bytes=available,
+        total_memory_bytes=memory.get("total_bytes"),
+        used_memory_bytes=memory.get("used_bytes"),
         risk_level=risk,
         message=message,
-        suggestions=suggestions if risk != RISK_SAFE else (),
-        details=result_details,
+        suggestions=suggestions,
+        details=details,
     )
 
 
@@ -1899,147 +1493,17 @@ def _resource_message(
     return "\n".join(lines)
 
 
-def _estimate_eeg_file_from_header(
-    path: str,
-    *,
-    eeglab_inspection: EeglabSetHeaderInspection | None = None,
-) -> dict[str, Any] | None:
-    file_path = Path(path)
-    if not file_path.is_file():
-        return None
-    suffix = _normalized_suffix(file_path)
-    if suffix == ".set":
-        return _estimate_eeglab_set_without_materializing_data(
-            file_path,
-            inspection=eeglab_inspection,
-        )
-    reader_name = {
-        ".bdf": "read_raw_bdf",
-        ".cnt": "read_raw_cnt",
-        ".edf": "read_raw_edf",
-        ".fif": "read_raw_fif",
-        ".fif.gz": "read_raw_fif",
-        ".gdf": "read_raw_gdf",
-        ".vhdr": "read_raw_brainvision",
-    }.get(suffix)
-    if reader_name is None:
-        return None
-    raw: Any | None = None
-    try:
-        mne = import_module("mne")
-        reader = getattr(mne.io, reader_name)
-        raw = reader(str(file_path), preload=False, verbose="ERROR")
-        n_channels = len(getattr(raw, "ch_names", []) or [])
-        n_times = int(getattr(raw, "n_times", 0) or 0)
-        info_getter = getattr(getattr(raw, "info", {}), "get", lambda *_: 0)
-        sfreq = float(info_getter("sfreq", 0))
-        raw_bytes = int(n_channels * n_times * RAW_IMPORT_DTYPE_BYTES)
-        annotations = getattr(raw, "annotations", None)
-        annotations_bytes = (
-            int(len(annotations) * 256) if annotations is not None else 0
-        )
-        return {
-            "path": str(file_path),
-            "estimate_source": "mne_header",
-            "file_bytes": _path_size(str(file_path)),
-            "channels": n_channels,
-            "time_samples": n_times,
-            "sampling_rate_hz": sfreq,
-            "first_sample": getattr(raw, "first_samp", None),
-            "dtype_size_bytes": RAW_IMPORT_DTYPE_BYTES,
-            "estimated_raw_bytes": raw_bytes,
-            "raw_bytes": raw_bytes,
-            "annotations_bytes": annotations_bytes,
-        }
-    except Exception:
-        return None
-    finally:
-        if raw is not None:
-            with suppress(Exception):
-                close = getattr(raw, "close", None)
-                if callable(close):
-                    close()
-
-
-def _estimate_eeglab_set_without_materializing_data(
-    file_path: Path,
-    *,
-    inspection: EeglabSetHeaderInspection | None = None,
-) -> dict[str, Any]:
-    """Estimate EEGLAB RAM from bounded MAT metadata, never signal payloads."""
-    inspection = inspection or inspect_eeglab_set_header(file_path)
-    set_file_bytes = _path_size(str(file_path))
-    shape = inspection.source_shape
-    sample_count = int(math.prod(shape)) if shape else 0
-    if inspection.storage_mode == "external" and inspection.external_data_file_bytes:
-        raw_bytes = int(
-            inspection.external_data_file_bytes * EEGLAB_FDT_TO_FLOAT64_MULTIPLIER
-        )
-        estimate_source = "eeglab_mat_header_external_fdt"
-    elif inspection.storage_mode == "embedded" and sample_count:
-        raw_bytes = int(sample_count * RAW_IMPORT_DTYPE_BYTES)
-        estimate_source = "eeglab_mat_header_embedded"
-    else:
-        raw_bytes = 0
-        estimate_source = "eeglab_header_unknown"
-    return {
-        "path": str(file_path),
-        "estimate_source": estimate_source,
-        "estimate_reason": inspection.reason,
-        "reason_code": inspection.reason_code,
-        "size_bound_known": inspection.bound_known,
-        "storage_mode": inspection.storage_mode,
-        "materializes_signal_data": False,
-        "file_bytes": set_file_bytes,
-        "associated_data_file": inspection.external_data_file,
-        "associated_data_file_bytes": inspection.external_data_file_bytes or 0,
-        "data_reference": inspection.data_reference,
-        "channels": inspection.channels,
-        "time_samples": inspection.time_samples,
-        "trials": inspection.trials,
-        "sampling_rate_hz": inspection.sampling_rate_hz,
-        # RawEEGLAB constructs BaseRaw without a first_samps override.
-        "first_sample": 0,
-        "source_shape": list(shape) if shape is not None else None,
-        "source_dtype": inspection.source_dtype,
-        "dtype_size_bytes": RAW_IMPORT_DTYPE_BYTES,
-        "estimated_raw_bytes": raw_bytes,
-        "raw_bytes": raw_bytes,
-        "annotations_bytes": 0,
-        "mat_format": inspection.mat_format,
-        "compressed_header": inspection.compressed_header,
-        "header_bytes_read": inspection.header_bytes_read,
-        "decoded_header_bytes": inspection.decoded_header_bytes,
-        "compressed_header_budget_bytes": (
-            MAT_COMPRESSED_HEADER_BUDGET_BYTES if inspection.compressed_header else 0
-        ),
-    }
-
-
-def _normalized_suffix(path: Path) -> str:
-    suffixes = [suffix.lower() for suffix in path.suffixes]
-    if len(suffixes) >= 2 and suffixes[-2:] == [".fif", ".gz"]:
-        return ".fif.gz"
-    return path.suffix.lower()
-
-
-def _is_scan_metadata_path(path: Path) -> bool:
-    return (
-        is_bids_metadata_table(path)
-        or path.name == "dataset_description.json"
-        or is_bids_events_json_sidecar(path)
-    )
-
-
-def _unknown_gpu_vram_status(
+def _gpu_status(
     gpu_idx: Any,
     *,
-    reason: str,
+    reason: str | None = None,
+    available: int | None = None,
+    total: int | None = None,
     device_count: int | None = None,
     query_error_type: str | None = None,
     torch_module: Any | None = None,
 ) -> dict[str, Any]:
-    """Build one complete unknown-GPU diagnostic without hiding the cause."""
+    """Keep device details even when the free-memory query failed."""
     try:
         device_index = 0 if gpu_idx is None else int(gpu_idx)
     except (TypeError, ValueError):
@@ -2048,16 +1512,24 @@ def _unknown_gpu_vram_status(
     allocated = None
     reserved = None
     if torch_module is not None and device_index is not None:
-        with suppress(Exception):
-            gpu_name = str(torch_module.cuda.get_device_name(device_index))
-        with suppress(Exception):
+        try:
             allocated = int(torch_module.cuda.memory_allocated(device_index))
             reserved = int(torch_module.cuda.memory_reserved(device_index))
+        except Exception:
+            logger.debug(
+                "CUDA allocated/reserved memory query failed for device %s",
+                device_index,
+                exc_info=True,
+            )
+        with suppress(Exception):
+            gpu_name = str(torch_module.cuda.get_device_name(device_index))
     return {
         "gpu_name": gpu_name,
-        "available_bytes": None,
-        "total_bytes": None,
-        "used_bytes": None,
+        "available_bytes": available,
+        "total_bytes": total,
+        "used_bytes": None
+        if total is None or available is None
+        else max(total - available, 0),
         "allocated_bytes": allocated,
         "reserved_bytes": reserved,
         "gpu_index": device_index,
@@ -2084,7 +1556,7 @@ def _gpu_memory_unavailable_message(reason: str, gpu_idx: int | None) -> str:
 
 
 def _gpu_index_from_device(device: str) -> int | None:
-    """Return the selected CUDA index, with bare ``cuda`` mapped to device zero."""
+    """Return an explicit CUDA index, leaving device discovery to the checker."""
     prefix, separator, raw_index = str(device or "").partition(":")
     if prefix != "cuda" or not separator:
         return None
@@ -2099,12 +1571,10 @@ def _torch_module() -> Any:
 
 
 def _uses_cpu(option: Any) -> bool:
-    if option is None:
-        return True
     return bool(getattr(option, "use_cpu", True))
 
 
-def _gpu_index(option: Any) -> int | None:
+def training_gpu_index(option: Any) -> int | None:
     value = getattr(option, "gpu_idx", None)
     try:
         return None if value is None else int(value)
@@ -2112,7 +1582,8 @@ def _gpu_index(option: Any) -> int | None:
         return None
 
 
-def _safe_call(obj: Any, method_name: str) -> Any:
+def read_optional_resource_input(obj: Any, method_name: str) -> Any:
+    """Read an optional resource estimate or fingerprint input when available."""
     method = getattr(obj, method_name, None)
     if not callable(method):
         return None
@@ -2127,42 +1598,6 @@ def _nbytes(value: Any) -> int:
         return max(int(getattr(value, "nbytes", 0)), 0)
     except (TypeError, ValueError):
         return 0
-
-
-def _path_size(path: str) -> int:
-    try:
-        if os.path.isfile(path):
-            return max(int(os.path.getsize(path)), 0)
-        if os.path.isdir(path):
-            total = 0
-            for root, _dirs, files in os.walk(path):
-                for name in files:
-                    total += _path_size(os.path.join(root, name))
-            return total
-    except OSError:
-        return 0
-    return 0
-
-
-def _path_key(path: Path) -> str:
-    return resolved_path_identity(path)
-
-
-def _deduplicated_resource_paths(paths: Iterable[str]) -> list[str]:
-    """Return stable unique resource paths without opening their contents."""
-    result: list[str] = []
-    seen: set[str] = set()
-    for raw_path in paths:
-        text = str(raw_path).strip()
-        if not text:
-            continue
-        path = Path(text).expanduser()
-        normalized = resolved_path_identity(path)
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(str(path))
-    return result
 
 
 def _first_dim(value: Any) -> int:
@@ -2194,7 +1629,7 @@ def _per_sample_tensor_bytes(data: Any) -> int:
         except (TypeError, ValueError):
             pass
     n_samples = max(_first_dim(data), 1)
-    return int(_nbytes(data) / n_samples) if n_samples else _nbytes(data)
+    return int(_nbytes(data) / n_samples)
 
 
 def _mask_count(mask: Any, fallback: int) -> int:
@@ -2225,7 +1660,7 @@ def _class_count(labels: Any) -> int:
 
 
 def _epoch_class_count(epoch_data: Any, labels: Any) -> int:
-    reported = _safe_call(epoch_data, "get_label_number")
+    reported = read_optional_resource_input(epoch_data, "get_label_number")
     try:
         if int(reported) > 0:
             return int(reported)
@@ -2241,9 +1676,14 @@ def _epoch_class_count(epoch_data: Any, labels: Any) -> int:
     return _class_count(labels)
 
 
+def model_parameter_size(parameters: Iterable[Any]) -> int:
+    """Count parameter bytes for both training and saliency preflight."""
+    return sum(int(p.numel()) * int(p.element_size()) for p in parameters)
+
+
 def _estimate_model_parameter_memory(
     model_holder: Any | None,
-    datasets: list[Any],
+    args: dict[str, Any],
 ) -> _ModelParameterMemoryEstimate:
     if model_holder is None:
         return _ModelParameterMemoryEstimate(
@@ -2251,28 +1691,11 @@ def _estimate_model_parameter_memory(
             source="unavailable",
             reliable=False,
         )
-    args: dict[str, Any] = {}
-    for dataset_index, dataset in enumerate(datasets):
-        owned_work_checkpoint(
-            (f"Reading preview model inputs {dataset_index + 1} of {len(datasets)}"),
-            completed=dataset_index,
-            total=len(datasets),
-        )
-        epoch_data = _safe_call(dataset, "get_epoch_data")
-        if epoch_data is None:
-            continue
-        model_args = _safe_call(epoch_data, "get_model_args")
-        if isinstance(model_args, dict):
-            args = dict(model_args)
-            break
     try:
         owned_work_checkpoint("Instantiating training preview model")
         model = model_holder.get_model(args)
         owned_work_checkpoint("Reading training preview model parameters")
-        total = sum(
-            int(parameter.numel()) * int(parameter.element_size())
-            for parameter in model.parameters()
-        )
+        total = model_parameter_size(model.parameters())
         with suppress(Exception):
             model.cpu()
         del model
@@ -2291,8 +1714,7 @@ def _estimate_model_parameter_memory(
         )
 
 
-def _optimizer_state_multiplier(option: Any) -> float:
-    optim = getattr(option, "optim", None)
+def _optimizer_state_multiplier(optim: Any) -> float:
     name = str(getattr(optim, "__name__", optim) or "").lower()
     if "adam" in name:
         return 2.0
@@ -2301,7 +1723,8 @@ def _optimizer_state_multiplier(option: Any) -> float:
     return 1.5
 
 
-def _activation_factor(model_holder: Any | None) -> float:
+def model_activation_factor(model_holder: Any | None) -> float:
+    """Look up the activation multiplier by model identity or factory name."""
     target_model = getattr(model_holder, "target_model", None)
     name = " ".join(
         str(value or "")

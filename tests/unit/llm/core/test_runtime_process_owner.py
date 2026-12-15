@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import threading
 import time
 from collections.abc import Iterator
+from functools import partial
+from pathlib import Path
 
 import pytest
 
@@ -25,7 +28,8 @@ _SPAWN_TEST_STARTUP_TIMEOUT_SECONDS = 60.0 if os.name == "nt" else 10.0
 
 
 class _CooperativeEngine:
-    def __init__(self, config: LLMConfig) -> None:
+    def __init__(self, config: LLMConfig, *, entered=None) -> None:
+        self.entered = entered
         self.config = config
         self._cancelled = threading.Event()
 
@@ -40,6 +44,8 @@ class _CooperativeEngine:
     ) -> Iterator[str]:
         del messages, profile
         self._cancelled.clear()
+        if self.entered is not None:
+            self.entered.set()
         yield "started"
         while not self._cancelled.wait(0.01):
             yield "working"
@@ -106,6 +112,8 @@ class _StubbornEngine(_CooperativeEngine):
         profile: GenerationProfile,
     ) -> Iterator[str]:
         del messages, profile
+        assert self.entered is not None
+        self.entered.set()
         while True:
             time.sleep(10)
             yield "unreachable"
@@ -119,8 +127,17 @@ class _StubbornEngine(_CooperativeEngine):
         return False
 
 
+class _CloseErrorAfterRestartEngine(_FiniteEngine):
+    def close(self) -> bool:
+        if not Path(self.config.cache_dir, "restart").exists():
+            time.sleep(10)
+        return False
+
+
 class _StubbornLoadEngine(_FiniteEngine):
     def load_model(self) -> None:
+        assert self.entered is not None
+        self.entered.set()
         time.sleep(10)
 
 
@@ -210,6 +227,7 @@ def test_failed_close_retires_readiness_but_retains_process_for_retry() -> None:
 
 def _start_generation(
     owner: LocalRuntimeProcessOwner,
+    entered,
 ) -> tuple[threading.Thread, list[str], list[BaseException]]:
     chunks: list[str] = []
     errors: list[BaseException] = []
@@ -227,82 +245,87 @@ def _start_generation(
 
     thread = threading.Thread(target=_run)
     thread.start()
-    assert owner.wait_until_generation_active(timeout=2.0)
+    assert entered.wait(timeout=2.0)
     return thread, chunks, errors
 
 
-def test_process_owner_rejects_overlapping_turns() -> None:
+@pytest.fixture
+def cooperative_generation():
+    entered = multiprocessing.get_context("spawn").Event()
     owner = LocalRuntimeProcessOwner(
         _config(),
-        engine_factory=_CooperativeEngine,
+        engine_factory=partial(_CooperativeEngine, entered=entered),
         startup_timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS,
     )
-    owner.load_model()
-    thread, _, errors = _start_generation(owner)
-
     try:
-        with pytest.raises(LocalRuntimeTurnBusyError):
-            list(
-                owner.generate_stream(
-                    _messages(),
-                    profile=GenerationProfile.INFORMATIONAL_TEXT,
-                )
+        owner.load_model()
+        thread, chunks, errors = _start_generation(owner, entered)
+        yield owner, thread, chunks, errors
+    finally:
+        assert owner.close(wait_timeout=0.2) is True
+
+
+def test_process_owner_rejects_overlapping_turns(cooperative_generation) -> None:
+    owner, thread, _, errors = cooperative_generation
+    with pytest.raises(LocalRuntimeTurnBusyError):
+        list(
+            owner.generate_stream(
+                _messages(),
+                profile=GenerationProfile.INFORMATIONAL_TEXT,
             )
-        assert owner.cancel_generation(wait_timeout=0.5) is True
-        thread.join(timeout=1.0)
-        assert thread.is_alive() is False
-        assert errors == []
-    finally:
-        assert owner.close(wait_timeout=0.2) is True
+        )
+    assert owner.cancel_generation(wait_timeout=0.5) is True
+    thread.join(timeout=1.0)
+    assert thread.is_alive() is False
+    assert errors == []
 
 
-def test_cooperative_cancel_keeps_process_ready_for_next_turn() -> None:
+def test_cooperative_cancel_keeps_process_ready_for_next_turn(
+    cooperative_generation,
+) -> None:
+    owner, thread, chunks, errors = cooperative_generation
+    assert owner.cancel_generation(wait_timeout=0.5) is True
+    thread.join(timeout=1.0)
+    assert thread.is_alive() is False
+    assert errors == []
+    assert not chunks or chunks[0] == "started"
+    assert owner.restart_required is False
+    assert owner.is_alive is True
+
+
+def _stop_stubborn_generation(stop):
+    entered = multiprocessing.get_context("spawn").Event()
     owner = LocalRuntimeProcessOwner(
         _config(),
-        engine_factory=_CooperativeEngine,
-        startup_timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS,
-    )
-    owner.load_model()
-    first_thread, first_chunks, errors = _start_generation(owner)
-
-    try:
-        assert owner.cancel_generation(wait_timeout=0.5) is True
-        first_thread.join(timeout=1.0)
-
-        assert first_thread.is_alive() is False
-        assert errors == []
-        assert first_chunks in ([], ["started"]) or first_chunks[0] == "started"
-        assert owner.restart_required is False
-        assert owner.is_alive is True
-    finally:
-        assert owner.close(wait_timeout=0.2) is True
-
-
-def test_stubborn_generation_is_terminated_and_fenced_after_grace() -> None:
-    owner = LocalRuntimeProcessOwner(
-        _config(),
-        engine_factory=_StubbornEngine,
+        engine_factory=partial(_StubbornEngine, entered=entered),
         startup_timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS,
         termination_timeout=0.2,
     )
     owner.load_model()
     owned_pid = owner.pid
-    thread, chunks, errors = _start_generation(owner)
+    thread, chunks, errors = _start_generation(owner, entered)
 
     started = time.monotonic()
-    assert owner.cancel_generation(wait_timeout=0.1) is True
+    assert stop(owner, wait_timeout=0.1) is True
     elapsed = time.monotonic() - started
     thread.join(timeout=1.0)
 
     assert elapsed < 0.8
     assert owned_pid is not None
-    assert owner.last_terminated_pid == owned_pid
+    assert owned_pid not in {child.pid for child in multiprocessing.active_children()}
     assert owner.is_alive is False
-    assert owner.restart_required is True
     assert thread.is_alive() is False
-    assert chunks == []
     assert len(errors) == 1
     assert isinstance(errors[0], LocalRuntimeRestartRequiredError)
+    return owner, chunks
+
+
+def test_stubborn_generation_is_terminated_and_fenced_after_grace() -> None:
+    owner, chunks = _stop_stubborn_generation(
+        LocalRuntimeProcessOwner.cancel_generation
+    )
+    assert owner.restart_required is True
+    assert chunks == []
     with pytest.raises(LocalRuntimeRestartRequiredError):
         list(
             owner.generate_stream(
@@ -313,28 +336,26 @@ def test_stubborn_generation_is_terminated_and_fenced_after_grace() -> None:
 
 
 def test_close_terminates_only_owned_stubborn_process_within_bound() -> None:
+    _stop_stubborn_generation(LocalRuntimeProcessOwner.close)
+
+
+def test_previous_forced_shutdown_cannot_mask_next_process_close_error(
+    tmp_path,
+) -> None:
+    config = _config()
+    config.cache_dir = str(tmp_path)
     owner = LocalRuntimeProcessOwner(
-        _config(),
-        engine_factory=_StubbornEngine,
+        config,
+        engine_factory=_CloseErrorAfterRestartEngine,
         startup_timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS,
-        termination_timeout=0.2,
     )
     owner.load_model()
-    owned_pid = owner.pid
-    thread, _, errors = _start_generation(owner)
-
-    started = time.monotonic()
-    assert owner.close(wait_timeout=0.1) is True
-    elapsed = time.monotonic() - started
-    thread.join(timeout=1.0)
-
-    assert elapsed < 0.8
-    assert owned_pid is not None
-    assert owner.last_terminated_pid == owned_pid
-    assert owner.is_alive is False
-    assert thread.is_alive() is False
-    assert len(errors) == 1
-    assert isinstance(errors[0], LocalRuntimeRestartRequiredError)
+    assert owner.close(wait_timeout=0.1)
+    (tmp_path / "restart").touch()
+    owner.load_model()
+    assert owner.close(wait_timeout=3) is False
+    assert owner.active_backend is None
+    assert not owner.is_alive
 
 
 def test_clean_generation_and_close_do_not_require_restart() -> None:
@@ -378,7 +399,7 @@ def test_runtime_event_wait_drains_terminal_event_after_initial_empty_poll() -> 
     assert owner._event_connection.poll_count == 2
 
 
-def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> None:
+def _owner_exiting_zero(event_connection) -> LocalRuntimeProcessOwner:
     class _Process:
         pid = 123
         exitcode: int | None = None
@@ -398,14 +419,6 @@ def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> 
             assert command.kind == "close"
             self.process.alive = False
             self.process.exitcode = 0
-
-        def close(self) -> None:
-            return None
-
-    class _LateEventConnection:
-        def poll(self, timeout: float) -> bool:
-            time.sleep(timeout)
-            return False
 
         def close(self) -> None:
             return None
@@ -414,38 +427,28 @@ def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> 
     owner = LocalRuntimeProcessOwner(_config())
     owner._process = process
     owner._command_connection = _CommandConnection(process)
-    owner._event_connection = _LateEventConnection()
+    owner._event_connection = event_connection
     owner._transport_ready.set()
     owner._initialized = True
 
+    return owner
+
+
+def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> None:
+    class _LateEventConnection:
+        def poll(self, timeout: float) -> bool:
+            time.sleep(timeout)
+            return False
+
+        def close(self) -> None:
+            return None
+
+    owner = _owner_exiting_zero(_LateEventConnection())
     assert owner.close(wait_timeout=0.01) is True
     assert owner.restart_required is False
 
 
 def test_explicit_close_error_is_not_masked_by_zero_process_exit() -> None:
-    class _Process:
-        pid = 123
-        exitcode: int | None = None
-        alive = True
-
-        def is_alive(self) -> bool:
-            return self.alive
-
-        def join(self, timeout: float) -> None:
-            del timeout
-
-    class _CommandConnection:
-        def __init__(self, process: _Process) -> None:
-            self.process = process
-
-        def send(self, command) -> None:
-            assert command.kind == "close"
-            self.process.alive = False
-            self.process.exitcode = 0
-
-        def close(self) -> None:
-            return None
-
     class _CloseErrorConnection:
         def poll(self, timeout: float) -> bool:
             del timeout
@@ -457,14 +460,7 @@ def test_explicit_close_error_is_not_masked_by_zero_process_exit() -> None:
         def close(self) -> None:
             return None
 
-    process = _Process()
-    owner = LocalRuntimeProcessOwner(_config())
-    owner._process = process
-    owner._command_connection = _CommandConnection(process)
-    owner._event_connection = _CloseErrorConnection()
-    owner._transport_ready.set()
-    owner._initialized = True
-
+    owner = _owner_exiting_zero(_CloseErrorConnection())
     assert owner.close(wait_timeout=0.01) is False
 
 
@@ -553,9 +549,10 @@ def test_other_process_generation_errors_never_expose_private_details():
 
 
 def test_close_during_model_load_terminates_owned_process_within_bound() -> None:
+    entered = multiprocessing.get_context("spawn").Event()
     owner = LocalRuntimeProcessOwner(
         _config(),
-        engine_factory=_StubbornLoadEngine,
+        engine_factory=partial(_StubbornLoadEngine, entered=entered),
         startup_timeout=10.0,
         termination_timeout=0.2,
     )
@@ -569,7 +566,7 @@ def test_close_during_model_load_terminates_owned_process_within_bound() -> None
 
     load_thread = threading.Thread(target=_load)
     load_thread.start()
-    assert owner.wait_until_process_started(timeout=8.0)
+    assert entered.wait(timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS)
     owned_pid = owner.pid
 
     started = time.monotonic()
@@ -579,7 +576,7 @@ def test_close_during_model_load_terminates_owned_process_within_bound() -> None
 
     assert elapsed < 0.8
     assert owned_pid is not None
-    assert owner.last_terminated_pid == owned_pid
+    assert owned_pid not in {child.pid for child in multiprocessing.active_children()}
     assert owner.is_alive is False
     assert owner.restart_required is False
     assert load_thread.is_alive() is False

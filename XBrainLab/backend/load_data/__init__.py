@@ -1,10 +1,16 @@
-"""Data loading package for importing raw EEG data, events, and labels."""
+"""EEG source discovery, interpretation and file readers."""
 
-from . import (
-    raw_data_loader,  # noqa: F401 (Import for side effects: registering loaders)
-)
-from .data_loader import RawDataLoader
-from .event_loader import EventLoader
-from .raw import Raw
+from typing import Any
 
-__all__ = ["EventLoader", "Raw", "RawDataLoader"]
+from XBrainLab import _load_export
+
+_EXPORT_MODULES = {
+    "EventLoader": ".event_loader",
+    "Raw": "..dataset.recording",
+    "RawDataLoader": ".data_loader",
+}
+__all__ = list(_EXPORT_MODULES)  # pyright: ignore[reportUnsupportedDunderAll]
+
+
+def __getattr__(name: str) -> Any:
+    return _load_export(name, __name__, _EXPORT_MODULES)

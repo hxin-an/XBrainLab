@@ -11,41 +11,28 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.training import saliency_provenance as provenance
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_artifact_integrity import (
+from tests.unit.backend.resource_fixtures import (
+    observe_numpy_hash_chunks,
+)
+from tests.unit.backend.training.plan_fixtures import saliency_context
+from XBrainLab.backend.saliency.artifact_integrity import (
     SALIENCY_ARTIFACT_MANIFEST_SCHEMA_VERSION,
     SaliencyArtifactIntegrityError,
     SaliencyIntegrityReason,
     build_saliency_artifact_manifest,
 )
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
-    SaliencyProducerIdentity,
 )
+from XBrainLab.backend.training.record.artifact_store import _write_numeric_archive
+from XBrainLab.backend.training.record.eval import EvalRecord
 
 AttributionPayload = np.ndarray | torch.Tensor
 
 
-def _context() -> SaliencyArtifactContext:
-    producer = SaliencyProducerIdentity.from_components(
-        dataset={"identity": "dataset"},
-        split={"identity": "test"},
-        run={"identity": "run-1"},
-        model={"identity": "model-1"},
-    )
-    return SaliencyArtifactContext(
-        class_map=((0, "left"), (1, "right")),
-        channel_names=("C3", "C4"),
-        sampling_frequency_hz=100.0,
-        epoch_start_seconds=0.0,
-        epoch_end_seconds=0.01,
-        epoch_sample_count=2,
-        montage_fingerprint=None,
-        epoch_data_fingerprint=producer.dataset_fingerprint,
-        producer_identity=producer,
-    )
+def _context(*, model: str = "model-1") -> SaliencyArtifactContext:
+    return saliency_context(class_map=((0, "left"), (1, "right")), model=model)
 
 
 def _record(
@@ -119,13 +106,19 @@ class _SavedArtifact:
         descriptor = cast(dict[str, Any], self.manifest["arrays"])
         arrays_path = self.path.with_name(descriptor["file"])
         with arrays_path.open("wb") as stream:
-            np.savez_compressed(stream, **self.arrays)
+            _write_numeric_archive(stream, self.arrays)
         descriptor["keys"] = sorted(self.arrays)
         descriptor["sha256"] = hashlib.sha256(arrays_path.read_bytes()).hexdigest()
         self.path.write_text(
             json.dumps(self.manifest, sort_keys=True, separators=(",", ":")) + "\n",
             encoding="utf-8",
         )
+
+    def write_and_reload(self) -> EvalRecord:
+        self.write()
+        loaded = EvalRecord.load(str(self.path.parent))
+        assert loaded is not None
+        return loaded
 
     def saliency_array_name(self, store: str, class_index: int) -> str:
         stores = cast(dict[str, list[dict[str, Any]]], self.payload["saliency_stores"])
@@ -227,16 +220,11 @@ def test_load_rejects_attribution_mutation_outside_old_sentinels(
     artifact = _saved_artifact(tmp_path)
     array_name = artifact.saliency_array_name("gradient", 0)
     artifact.arrays[array_name].flat[1] += 1.0
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_context_status == "incompatible"
     assert loaded.saliency_recompute_reason is not None
     assert "payload" in loaded.saliency_recompute_reason.lower()
     assert loaded.saliency_integrity_reason is SaliencyIntegrityReason.PAYLOAD_MUTATION
-    assert loaded.saliency_integrity_diagnostics[0].class_index == 0
     np.testing.assert_array_equal(loaded.label, np.array([0, 1]))
 
 
@@ -252,11 +240,7 @@ def test_load_rejects_method_store_swap(tmp_path: Path) -> None:
             artifact.arrays[gradient_input_name],
             artifact.arrays[gradient_name],
         )
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_context_status == "incompatible"
     assert loaded.saliency_recompute_reason is not None
     assert "method" in loaded.saliency_recompute_reason.lower()
@@ -285,8 +269,9 @@ def test_retain_compatible_methods_reuses_sealed_buffers_without_rehashing(
 ) -> None:
     previous = _record()
     fresh = _smoothgrad_record()
+    label, output = fresh.label, fresh.output
     monkeypatch.setattr(
-        "XBrainLab.backend.training.saliency_artifact_integrity._describe_payload",
+        "XBrainLab.backend.saliency.artifact_integrity._describe_payload",
         lambda *_args, **_kwargs: pytest.fail(
             "retaining sealed methods must not scan attribution payloads"
         ),
@@ -302,6 +287,8 @@ def test_retain_compatible_methods_reuses_sealed_buffers_without_rehashing(
         "Gradient * Input",
         "SmoothGrad",
     }
+    assert np.shares_memory(fresh.label, label)
+    assert np.shares_memory(fresh.output, output)
     assert np.shares_memory(fresh.gradient[0], previous.gradient[0])
     assert np.shares_memory(fresh.gradient_input[1], previous.gradient_input[1])
     assert set(fresh.smoothgrad) == {0, 1}
@@ -311,23 +298,7 @@ def test_retain_methods_skips_incompatible_old_results_but_requires_fresh_covera
     None
 ):
     previous = _record()
-    producer = SaliencyProducerIdentity.from_components(
-        dataset={"identity": "dataset"},
-        split={"identity": "test"},
-        run={"identity": "run-1"},
-        model={"identity": "model-2"},
-    )
-    incompatible_context = SaliencyArtifactContext(
-        class_map=((0, "left"), (1, "right")),
-        channel_names=("C3", "C4"),
-        sampling_frequency_hz=100.0,
-        epoch_start_seconds=0.0,
-        epoch_end_seconds=0.01,
-        epoch_sample_count=2,
-        montage_fingerprint=None,
-        epoch_data_fingerprint=producer.dataset_fingerprint,
-        producer_identity=producer,
-    )
+    incompatible_context = _context(model="model-2")
     fresh = _smoothgrad_record(incompatible_context)
 
     fresh.retain_compatible_saliency_methods(
@@ -385,11 +356,7 @@ def test_load_reports_typed_manifest_mismatch(
 ) -> None:
     artifact = _saved_artifact(tmp_path)
     mutation(artifact.payload)
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_context_status == "incompatible"
     assert loaded.saliency_integrity_reason is reason
 
@@ -399,11 +366,7 @@ def test_load_rejects_missing_manifest_as_legacy_but_keeps_metrics(
 ) -> None:
     artifact = _saved_artifact(tmp_path)
     artifact.payload.pop("saliency_integrity_manifest")
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_integrity_reason is SaliencyIntegrityReason.MISSING_MANIFEST
     np.testing.assert_array_equal(loaded.output, _record().output)
 
@@ -411,11 +374,7 @@ def test_load_rejects_missing_manifest_as_legacy_but_keeps_metrics(
 def test_load_rejects_unsupported_manifest_schema(tmp_path: Path) -> None:
     artifact = _saved_artifact(tmp_path)
     artifact.payload["saliency_integrity_manifest"]["schema_version"] = 0
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert (
         loaded.saliency_integrity_reason is SaliencyIntegrityReason.UNSUPPORTED_SCHEMA
     )
@@ -429,11 +388,7 @@ def test_load_rejects_partial_class_store(tmp_path: Path) -> None:
     )
     removed = stores["gradient"].pop()
     artifact.arrays.pop(removed["array"])
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_integrity_reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
 
 
@@ -488,76 +443,22 @@ def test_noncontiguous_numpy_and_torch_payloads_share_logical_identity() -> None
     assert not numpy_noncontiguous.flags.c_contiguous
     assert not torch_noncontiguous.is_contiguous()
 
-    numpy_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: numpy_noncontiguous,
-                1: numpy_noncontiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
-    torch_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: torch_noncontiguous,
-                1: torch_noncontiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
-    numpy_contiguous_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: numpy_contiguous,
-                1: numpy_contiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
-    torch_contiguous_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: torch_contiguous,
-                1: torch_contiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
+    def identity(values: AttributionPayload) -> str:
+        manifest = build_saliency_artifact_manifest(
+            {"Gradient": {0: values, 1: values + 1}},
+            context=_context(),
+            method_parameters={"Gradient": {}},
+            noise_seeds={},
+            runtime_contract={"schema_version": 1, "runtime": "test"},
+        )
+        return cast(dict[str, Any], manifest)["entries"][0]["identity_sha256"]
 
-    numpy_manifest_payload = cast(dict[str, Any], numpy_manifest)
-    torch_manifest_payload = cast(dict[str, Any], torch_manifest)
-    numpy_contiguous_payload = cast(dict[str, Any], numpy_contiguous_manifest)
-    torch_contiguous_payload = cast(dict[str, Any], torch_contiguous_manifest)
-    numpy_entries = numpy_manifest_payload["entries"]
-    torch_entries = torch_manifest_payload["entries"]
-    assert (
-        numpy_entries[0]["identity_sha256"]
-        == numpy_contiguous_payload["entries"][0]["identity_sha256"]
-    )
-    assert (
-        torch_entries[0]["identity_sha256"]
-        == torch_contiguous_payload["entries"][0]["identity_sha256"]
-    )
+    assert identity(numpy_noncontiguous) == identity(numpy_contiguous)
+    assert identity(torch_noncontiguous) == identity(torch_contiguous)
 
 
 def test_noise_manifest_covers_effective_parameters_seed_and_runtime_contract() -> None:
-    smoothgrad: dict[int, AttributionPayload] = {
-        0: np.ones((1, 2, 2), dtype=np.float32),
-        1: np.ones((1, 2, 2), dtype=np.float32) * 2,
-    }
+    smoothgrad = _noise_payload()
     record = _record(
         gradient={},
         gradient_input={},
@@ -587,11 +488,15 @@ def test_noise_manifest_covers_effective_parameters_seed_and_runtime_contract() 
     )
 
 
-def test_load_rejects_noise_seed_mismatch(tmp_path: Path) -> None:
-    smoothgrad: dict[int, AttributionPayload] = {
+def _noise_payload() -> dict[int, AttributionPayload]:
+    return {
         0: np.ones((1, 2, 2), dtype=np.float32),
         1: np.ones((1, 2, 2), dtype=np.float32) * 2,
     }
+
+
+def test_load_rejects_noise_seed_mismatch(tmp_path: Path) -> None:
+    smoothgrad = _noise_payload()
     record = _record(
         gradient={},
         gradient_input={},
@@ -602,21 +507,14 @@ def test_load_rejects_noise_seed_mismatch(tmp_path: Path) -> None:
     record.export(str(tmp_path))
     artifact = _read_artifact(tmp_path)
     artifact.payload["saliency_noise_seeds"]["SmoothGrad"] = 5678
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert (
         loaded.saliency_integrity_reason is SaliencyIntegrityReason.NOISE_SEED_MISMATCH
     )
 
 
 def test_noise_payload_without_seed_fails_closed_before_publication() -> None:
-    smoothgrad: dict[int, AttributionPayload] = {
-        0: np.ones((1, 2, 2), dtype=np.float32),
-        1: np.ones((1, 2, 2), dtype=np.float32) * 2,
-    }
+    smoothgrad = _noise_payload()
 
     with pytest.raises(SaliencyArtifactIntegrityError) as error:
         _record(
@@ -636,11 +534,7 @@ def test_json_parameter_tampering_keeps_metrics_but_closes_saliency(
     artifact.payload["saliency_method_parameters"]["Gradient"] = {
         "value": "not-supported"
     }
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     np.testing.assert_array_equal(loaded.label, np.array([0, 1]))
     assert (
         loaded.saliency_integrity_reason is SaliencyIntegrityReason.PARAMETER_MISMATCH
@@ -650,20 +544,7 @@ def test_json_parameter_tampering_keeps_metrics_but_closes_saliency(
 def test_payload_manifest_uses_bounded_exact_hash_chunks(monkeypatch) -> None:
     chunk_bytes = 64
     source = np.arange(4096, dtype=np.float32).reshape(64, 64).T
-    seen_chunk_bytes: list[int] = []
-    original_chunk_view = provenance._numpy_chunk_as_byte_view
-
-    def checked_chunk_view(chunk: np.ndarray) -> memoryview:
-        seen_chunk_bytes.append(int(chunk.nbytes))
-        assert chunk.nbytes <= chunk_bytes
-        return original_chunk_view(chunk)
-
-    monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
-    monkeypatch.setattr(
-        provenance,
-        "_numpy_chunk_as_byte_view",
-        checked_chunk_view,
-    )
+    seen_chunk_bytes = observe_numpy_hash_chunks(monkeypatch, chunk_bytes)
 
     build_saliency_artifact_manifest(
         {"Gradient": {0: source, 1: source + 1}},

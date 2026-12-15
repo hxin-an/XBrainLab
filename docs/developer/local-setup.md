@@ -248,10 +248,10 @@ ibus-daemon --daemonize --xim
 從 Windows PowerShell 在 repository root 執行：
 
 ```powershell
-$env:XBRAINLAB_REPO_WIN = (Get-Location).Path
 & .\scripts\launchers\xbrainlab_wsl_launcher.cmd
 ```
 
+預設使用啟動器所在的 checkout。`XBRAINLAB_REPO_WIN` 可明確指定其他 checkout。
 launcher 會在 Qt 啟動前設定 `QT_IM_MODULE=ibus`、`GTK_IM_MODULE=ibus` 及
 `XMODIFIERS=@im=ibus`，並檢查 IBus 是否可使用。它仍預設使用 XCB；不要為了輸入法自行改成
 Wayland。

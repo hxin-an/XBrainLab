@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-import torch
+from torch import LongTensor
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.study import Study
@@ -26,7 +24,6 @@ from XBrainLab.llm.core.model_catalog import (
     PRIMARY_LOCAL_MODEL_ID,
     local_model_spec,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
 _INPUT_TOO_LONG_ERROR = (
     "The current request is too long for the local model input limit. "
@@ -99,9 +96,7 @@ class _DeterministicContextTokenizer:
     ) -> _TensorBatch:
         assert return_tensors == "pt"
         assert add_special_tokens is False
-        return _TensorBatch(
-            input_ids=torch.tensor([self._token_ids(prompt)], dtype=torch.long)
-        )
+        return _TensorBatch(input_ids=LongTensor([self._token_ids(prompt)]))
 
 
 @pytest.fixture(scope="module")
@@ -110,15 +105,7 @@ def context_boundary_tokenizer():
 
 
 def _loaded_backend(tokenizer) -> tuple[LocalBackend, MagicMock]:
-    backend = LocalBackend(
-        cast(
-            LLMConfig,
-            SimpleNamespace(
-                model_name=PRIMARY_LOCAL_MODEL_ID,
-                device="cpu",
-            ),
-        )
-    )
+    backend = LocalBackend(LLMConfig(model_name=PRIMARY_LOCAL_MODEL_ID, device="cpu"))
     model = MagicMock()
     model.device = "cpu"
     backend.is_loaded = True
@@ -137,7 +124,7 @@ def _template_token_ids(tokenizer, messages: list[dict[str, str]]) -> list[int]:
 
 def test_host_template_messages_keep_policy_then_one_user_generation_turn() -> None:
     latest_request = "Why is that useful? " + "😀" * 8_000
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     for index in range(4):
         assembler.add_context(f"context-{index} " + ("z" * 5_000))
     messages = assembler.get_messages(
@@ -195,7 +182,7 @@ def test_host_template_boundary_keeps_untrusted_context_non_authoritative() -> N
     )
     backend = LocalBackend(LLMConfig())
 
-    policy = ContextAssembler(ToolRegistry(), Study()).build_system_prompt()
+    policy = ContextAssembler({}, Study()).build_system_prompt()
     processed = backend._process_messages_for_template(
         [
             {"role": "system", "content": policy},
@@ -220,7 +207,7 @@ def test_host_template_boundary_keeps_untrusted_context_non_authoritative() -> N
 def test_optional_context_trim_keeps_entire_current_request_and_state(
     context_boundary_tokenizer,
 ):
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     assembler.add_context("OPTIONAL_REFERENCE " + "z" * 1500)
     messages = assembler.get_messages(
         [{"role": "user", "content": "Apply a bandpass from 8 to 30 Hz."}],
@@ -257,7 +244,7 @@ def test_optional_context_trim_keeps_entire_current_request_and_state(
 def test_required_request_overflow_never_infers(
     context_boundary_tokenizer,
 ):
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     messages = assembler.get_messages(
         [{"role": "user", "content": "Explain " + "龘" * 10_000}],
     )
@@ -360,8 +347,10 @@ def test_assembler_byte_budget_keeps_only_unchanged_whole_examples(monkeypatch):
         for rank in range(2)
     ]
     # Use the actual sanitized records as retrieval would supply them.
-    examples = list(decode_untrusted_context(encode_untrusted_context(examples)))
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    decoded = decode_untrusted_context(encode_untrusted_context(examples))
+    assert decoded is not None
+    examples = list(decoded)
+    assembler = ContextAssembler({}, Study())
     history = [{"role": "user", "content": "What is a bandpass?"}]
     required = assembler.get_messages(history)
     one_example = {"role": "user", "content": encode_untrusted_context(examples[:1])}
@@ -440,20 +429,15 @@ def test_generate_stream_removes_untrusted_context_before_tokenization_truncatio
 
 
 @pytest.mark.parametrize(
-    ("request_id", "current_request"),
-    (
-        ("emoji", "😀" * 14_000),
-        ("cjk", "龘" * 16_384),
-    ),
+    "current_request",
+    ("😀" * 14_000, "龘" * 16_384),
     ids=("emoji", "cjk"),
 )
 def test_generate_stream_rejects_oversized_current_request_before_model_generate(
     context_boundary_tokenizer,
-    request_id: str,
     current_request: str,
 ) -> None:
-    _ = request_id
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     for index in range(4):
         assembler.add_context(f"context-{index} " + ("z" * 5_000))
     messages = assembler.get_messages([{"role": "user", "content": current_request}])
@@ -494,41 +478,17 @@ def test_generate_stream_rejects_oversized_current_request_before_model_generate
     streamer_factory.assert_not_called()
 
 
+@pytest.mark.parametrize("shadow_validate", [False, True])
 def test_generate_stream_revalidates_forged_non_finite_output_budget(
-    context_boundary_tokenizer,
+    context_boundary_tokenizer, shadow_validate
 ) -> None:
     forged_options = object.__new__(ResolvedGenerationOptions)
     object.__setattr__(forged_options, "max_new_tokens", float("nan"))
     object.__setattr__(forged_options, "do_sample", False)
     object.__setattr__(forged_options, "temperature", None)
     object.__setattr__(forged_options, "top_p", None)
-    backend, model = _loaded_backend(context_boundary_tokenizer)
-    streamer_factory = MagicMock(return_value=_EmptyStreamer())
-
-    with (
-        patch("transformers.TextIteratorStreamer", streamer_factory),
-        pytest.raises(ValueError, match="positive integer"),
-    ):
-        list(
-            backend.generate_stream(
-                [{"role": "user", "content": "😀" * 16_384}],
-                options=forged_options,
-            )
-        )
-
-    model.generate.assert_not_called()
-    streamer_factory.assert_not_called()
-
-
-def test_generate_stream_uses_unshadowable_exact_class_validation(
-    context_boundary_tokenizer,
-) -> None:
-    forged_options = object.__new__(ResolvedGenerationOptions)
-    object.__setattr__(forged_options, "max_new_tokens", float("nan"))
-    object.__setattr__(forged_options, "do_sample", False)
-    object.__setattr__(forged_options, "temperature", None)
-    object.__setattr__(forged_options, "top_p", None)
-    object.__setattr__(forged_options, "validate", lambda: None)
+    if shadow_validate:
+        object.__setattr__(forged_options, "validate", lambda: None)
     backend, model = _loaded_backend(context_boundary_tokenizer)
     streamer_factory = MagicMock(return_value=_EmptyStreamer())
 

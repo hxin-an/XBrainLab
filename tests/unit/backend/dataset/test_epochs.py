@@ -9,52 +9,32 @@ import pytest
 import scipy.io
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.dataset import Epochs
-from XBrainLab.backend.load_data import Raw
+from tests.unit.backend import recording_fixtures
+from tests.unit.backend.recording_fixtures import (
+    block_size,
+    ch_names,
+    epoch_duration,
+    event_id,
+    fs,
+    n_class,
+    n_trial,
+    session_list,
+    subject_list,
+)
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.resample import Resample
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.preprocessor.window_epoch import WindowEpoch
 
-epoch_duration = 3
-n_class = 2
-n_trial = 3
-fs = 5
-block_size = n_class * n_trial
-subject_list = ["1", "2", "3"]
-session_list = ["1", "2"]
-event_id = {"c1": 0, "c2": 1}
-ch_names = ["O1", "O2"]
+epochs = recording_fixtures.epochs
+preprocessed_data_list = recording_fixtures.preprocessed_data_list
 
 
-@pytest.fixture
-def preprocessed_data_list():
-    events = np.zeros((n_class * n_trial, 3), dtype=int)
-    events[:, 0] = np.arange(events.shape[0])
-    events[:, 2] = np.arange(n_class).repeat(n_trial)
-
-    ch_types = "eeg"
-
-    result = []
-    for subject in subject_list:
-        for session in session_list:
-            base = int(subject) * 100000 + int(session) * 1000
-            info = mne.create_info(ch_names=ch_names, sfreq=fs, ch_types=ch_types)
-            data = np.zeros((len(events), len(ch_names), epoch_duration * fs))
-            for i in range(len(events)):
-                data[i, :, :] = base + events[i, 0]
-            epochs = mne.EpochsArray(
-                data, info, events=events, tmin=0, event_id=event_id
-            )
-            raw = Raw(f"test/sub-{subject}_ses-{session}.fif", epochs)
-            raw.set_subject_name(subject)
-            raw.set_session_name(session)
-            result.append(raw)
-    return result
-
-
-@pytest.fixture
-def epochs(preprocessed_data_list):
-    return Epochs(preprocessed_data_list)
+def _mne_epochs(source: Raw) -> mne.BaseEpochs:
+    data = source.get_mne()
+    assert isinstance(data, mne.BaseEpochs)
+    return data
 
 
 def test_epochs_args_error():
@@ -65,38 +45,23 @@ def test_epochs_args_error():
         Epochs([raw])
 
 
-def test_epochs_subject_attributes(epochs):
-    for subject in range(len(subject_list)):
-        for session in range(len(session_list)):
-            i = subject * len(session_list) + session
-            assert (
-                epochs.get_subject_list()[i * block_size : (i + 1) * block_size]
-                == subject
-            ).all()
+def test_epoch_axes_follow_subject_session_then_class(epochs):
+    subjects, sessions = len(subject_list), len(session_list)
+    np.testing.assert_array_equal(
+        epochs.get_subject_list(), np.repeat(np.arange(subjects), sessions * block_size)
+    )
+    np.testing.assert_array_equal(
+        epochs.get_session_list(),
+        np.tile(np.repeat(np.arange(sessions), block_size), subjects),
+    )
+    np.testing.assert_array_equal(
+        epochs.get_label_list(),
+        np.tile(np.repeat(np.arange(n_class), n_trial), subjects * sessions),
+    )
     assert set(epochs.get_subject_map().values()) == set(subject_list)
-    assert epochs.get_subject_index_list() == list(range(len(subject_list)))
-
-
-def test_epochs_session_attributes(epochs):
-    for subject in range(len(subject_list)):
-        for session in range(len(session_list)):
-            i = subject * len(session_list) + session
-            assert (
-                epochs.get_session_list()[i * block_size : (i + 1) * block_size]
-                == session
-            ).all()
+    assert epochs.get_subject_index_list() == list(range(subjects))
     assert set(epochs.get_session_map().values()) == set(session_list)
-
-
-def test_epochs_label_attributes(epochs):
-    for subject in range(len(subject_list)):
-        for session in range(len(session_list)):
-            i = subject * len(session_list) + session
-            assert (
-                epochs.get_label_list()[i * block_size : (i + 1) * block_size]
-                == np.arange(n_class).repeat(n_trial)
-            ).all()
-    assert set(epochs.get_label_map().values()) == set(event_id.keys())
+    assert set(epochs.get_label_map().values()) == set(event_id)
 
 
 def test_epochs_remaps_each_file_by_event_name_not_numeric_shape() -> None:
@@ -121,36 +86,50 @@ def test_epochs_remaps_each_file_by_event_name_not_numeric_shape() -> None:
 
     assert merged.event_id == {"left": 0, "right": 1}
     assert merged.label.tolist() == [0, 1, 0, 1]
+    for source in (first, second):
+        assert source.event_id == merged.event_id
+        np.testing.assert_array_equal(source.events[:, 2], [0, 1])
+        assert not np.shares_memory(merged.get_data(), source.get_data(copy=False))
     assert merged.label_map == {0: "left", 1: "right"}
 
 
-def test_epochs_rejects_channel_order_mismatch_before_concatenation() -> None:
-    reference_info = mne.create_info(
-        ch_names=["C3", "C4"],
-        sfreq=10,
-        ch_types="eeg",
-    )
-    swapped_info = mne.create_info(
-        ch_names=["C4", "C3"],
-        sfreq=10,
-        ch_types="eeg",
-    )
-    events = np.asarray([[0, 0, 1]])
-    reference = mne.EpochsArray(
-        np.zeros((1, 2, 10)),
-        reference_info,
-        events=events,
-        event_id={"class": 1},
-        verbose=False,
-    )
-    swapped = mne.EpochsArray(
-        np.zeros((1, 2, 10)),
-        swapped_info,
-        events=events,
-        event_id={"class": 1},
-        verbose=False,
-    )
+@pytest.mark.parametrize(
+    ("second_map", "error"),
+    [({"right": 3, "alias": 3}, "unique source"), ({"right": 8}, "missing from")],
+)
+def test_later_event_error_keeps_earlier_recording_intact(second_map, error):
+    info = mne.create_info(["Cz"], 10.0, "eeg")
+    recordings = []
+    for name, code in [("left", 7), ("right", 3)]:
+        data = mne.EpochsArray(
+            np.zeros((1, 1, 10)),
+            info,
+            events=np.array([[10, 0, code]]),
+            event_id={name: code},
+            verbose=False,
+        )
+        recordings.append(Raw(f"{name}-epo.fif", data))
+    first, second = recordings
+    second.set_event(_mne_epochs(second).events.copy(), second_map)
+    with pytest.raises(ValueError, match=error):
+        Epochs(recordings)
 
+    assert first.get_event_list()[1] == _mne_epochs(first).event_id == {"left": 7}
+    np.testing.assert_array_equal(_mne_epochs(first).events, [[10, 0, 7]])
+
+
+def test_epochs_rejects_channel_order_mismatch_before_concatenation() -> None:
+    def source(names):
+        return mne.EpochsArray(
+            np.zeros((1, 2, 10)),
+            mne.create_info(names, 10, "eeg"),
+            events=np.asarray([[0, 0, 1]]),
+            event_id={"class": 1},
+            verbose=False,
+        )
+
+    reference = source(["C3", "C4"])
+    swapped = source(["C4", "C3"])
     with pytest.raises(ValueError, match="channel names or order"):
         Epochs([Raw("reference-epo.fif", reference), Raw("swapped-epo.fif", swapped)])
 
@@ -207,32 +186,24 @@ def test_epochs_copy(epochs):
     assert epochs.sfreq == old_sfreq
 
 
+def _event_array(*event_samples, samples=10, tmin=0.0):
+    return mne.EpochsArray(
+        np.zeros((len(event_samples), 1, samples)),
+        mne.create_info(["Cz"], 10.0, "eeg"),
+        events=np.array([[sample, 0, 1] for sample in event_samples]),
+        event_id={"event": 1},
+        tmin=tmin,
+        verbose=False,
+    )
+
+
 def test_epochs_preserve_multi_file_source_window_provenance():
-    info = mne.create_info(ch_names=["Cz"], sfreq=10.0, ch_types="eeg")
-
-    def make_epochs(event_samples):
-        events = np.column_stack(
-            (
-                np.asarray(event_samples),
-                np.zeros(len(event_samples), dtype=int),
-                np.ones(len(event_samples), dtype=int),
-            ),
-        )
-        return mne.EpochsArray(
-            np.zeros((len(event_samples), 1, 20)),
-            info,
-            events=events,
-            event_id={"event": 1},
-            tmin=-0.2,
-            verbose=False,
-        )
-
     source_a = "recordings/source-a-epo.fif"
     source_b = "recordings/source-b-epo.fif"
     epoch_data = Epochs(
         [
-            Raw(source_a, make_epochs([100, 200])),
-            Raw(source_b, make_epochs([100])),
+            Raw(source_a, _event_array(100, 200, samples=20, tmin=-0.2)),
+            Raw(source_b, _event_array(100, samples=20, tmin=-0.2)),
         ],
     )
 
@@ -262,20 +233,8 @@ def test_epochs_preserve_multi_file_source_window_provenance():
 def test_epochs_array_fif_reload_does_not_upgrade_unknown_coordinates(
     tmp_path,
 ) -> None:
-    info = mne.create_info(ch_names=["Cz"], sfreq=100.0, ch_types="eeg")
-    events = np.column_stack(
-        (
-            np.asarray([100, 250, 400, 550, 700, 850]),
-            np.zeros(6, dtype=int),
-            np.asarray([1, 2, 1, 2, 1, 2]),
-        ),
-    )
-    source_epochs = mne.EpochsArray(
-        np.zeros((6, 1, 100)),
-        info,
-        events=events,
-        event_id={"left": 1, "right": 2},
-        verbose=False,
+    source_epochs = recording_fixtures.unverified_epochs_array(
+        [100, 250, 400, 550, 700, 850], {"left": 1, "right": 2}
     )
     before = Epochs(
         [Raw(str(tmp_path / "source-array-epo.fif"), source_epochs)],
@@ -410,16 +369,8 @@ def test_stale_serialized_provenance_fails_closed_after_reload(
 @pytest.mark.parametrize("changed_axis", ["time", "rate", "metadata_end"])
 @pytest.mark.parametrize("resample", [False, True])
 def test_stale_live_epoch_timing_is_not_verified(changed_axis, resample):
-    source = Raw(
-        "reviewed-source.fif",
-        mne.io.RawArray(
-            np.zeros((1, 500)),
-            mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
-    data = TimeEpoch([source]).data_preprocess(None, None, 0.0, 0.99)[0].get_mne()
+    data = _mne_epochs(recording_fixtures.reviewed_rest_epoch())
+    assert data.metadata is not None
     metadata = data.metadata.copy()
     if changed_axis == "time":
         data.shift_time(0.02, relative=True)
@@ -445,21 +396,17 @@ def test_stale_live_epoch_timing_is_not_verified(changed_axis, resample):
         not item.source_coordinates_verified
         for item in Epochs(candidate).get_epoch_window_provenance()
     )
-    assert candidate[0].get_mne().metadata.equals(metadata)
+    preserved = _mne_epochs(candidate[0]).metadata
+    assert preserved is not None and preserved.equals(metadata)
 
 
 def test_noninteger_rate_off_grid_epoch_provenance_survives_fif(tmp_path):
     sfreq = 128.3
-    source = Raw(
-        "reviewed-source.fif",
-        mne.io.RawArray(
-            np.zeros((1, 1000)),
-            mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
-    produced = TimeEpoch([source]).data_preprocess(None, None, -1 / sfreq, 0.99)
+    produced = [
+        recording_fixtures.reviewed_rest_epoch(
+            sfreq=sfreq, samples=1000, tmin=-1 / sfreq
+        )
+    ]
     resampled = Resample(produced).data_preprocess(sfreq / 2)[0]
     before = Epochs([resampled]).get_epoch_window_provenance()
     path = tmp_path / "noninteger-off-grid-epo.fif"
@@ -479,7 +426,7 @@ def test_noninteger_rate_off_grid_epoch_provenance_survives_fif(tmp_path):
     final = Resample([reloaded]).data_preprocess(32.075)
     after = Epochs(final)
     assert (
-        epochs_module.read_verified_epoch_window_provenance(final[0].get_mne())
+        epochs_module.read_verified_epoch_window_provenance(_mne_epochs(final[0]))
         == after.get_epoch_window_provenance()
     )
     assert all(
@@ -524,16 +471,20 @@ def test_real_epoch_producer_resample_and_fif_preserve_source_coordinates(
     resampled = Resample(produced).data_preprocess(50.0)[0]
     aggregate = Epochs([resampled])
     before = aggregate.get_epoch_window_provenance()
-    assert all(item.source_coordinates_verified for item in before)
-    assert {item.source_recording_id for item in before} == {
-        "content-sha256:" + "e" * 64
-    }
-    assert [item.window_start_sample for item in before] == expected_starts
-    assert [item.window_end_sample_exclusive for item in before] == [
-        start + 100 for start in expected_starts
-    ]
-    assert {item.source_sfreq for item in before} == {100.0}
-    assert {item.epoch_sfreq for item in before} == {50.0}
+
+    def check_coordinates(windows, rate):
+        assert all(item.source_coordinates_verified for item in windows)
+        assert {item.source_recording_id for item in windows} == {
+            "content-sha256:" + "e" * 64
+        }
+        assert [item.window_start_sample for item in windows] == expected_starts
+        assert [item.window_end_sample_exclusive for item in windows] == [
+            start + 100 for start in expected_starts
+        ]
+        assert {item.source_sfreq for item in windows} == {100.0}
+        assert {item.epoch_sfreq for item in windows} == {rate}
+
+    check_coordinates(before, 50.0)
     np.testing.assert_array_equal(raw.get_mne().get_data(), samples)
     np.testing.assert_array_equal(raw.get_event_list()[0], events)
     assert raw.get_preprocess_history() == []
@@ -550,15 +501,7 @@ def test_real_epoch_producer_resample_and_fif_preserve_source_coordinates(
     )
     resampled_reload = Resample([reloaded]).data_preprocess(25.0)[0]
     retained = Epochs([resampled_reload]).get_epoch_window_provenance()
-    assert [item.source_recording_id for item in retained] == [
-        item.source_recording_id for item in before
-    ]
-    assert [item.window_start_sample for item in retained] == expected_starts
-    assert [item.window_end_sample_exclusive for item in retained] == [
-        start + 100 for start in expected_starts
-    ]
-    assert {item.epoch_sfreq for item in retained} == {25.0}
-    assert all(item.source_coordinates_verified for item in retained)
+    check_coordinates(retained, 25.0)
 
 
 @pytest.mark.parametrize("producer", ["event", "window"])
@@ -615,33 +558,21 @@ def test_display_history_cannot_verify_imported_epoch_coordinates(history):
         not item.source_coordinates_verified
         for item in Epochs([source]).get_epoch_window_provenance()
     )
-    assert source.get_mne().metadata is None
+    assert _mne_epochs(source).metadata is None
 
 
 def test_epoch_source_identity_uses_the_canonical_path_fingerprint(
     tmp_path,
     monkeypatch,
 ):
-    info = mne.create_info(ch_names=["Cz"], sfreq=10.0, ch_types="eeg")
-
-    def make_epochs(event_sample):
-        events = np.asarray([[event_sample, 0, 1]])
-        return mne.EpochsArray(
-            np.zeros((1, 1, 10)),
-            info,
-            events=events,
-            event_id={"event": 1},
-            verbose=False,
-        )
-
     source_path = tmp_path / "participant-secret-source.fif"
     other_path = tmp_path / "participant-secret-source-copy.fif"
     monkeypatch.chdir(tmp_path)
     epoch_data = Epochs(
         [
-            Raw(source_path.name, make_epochs(100)),
-            Raw(str(source_path), make_epochs(200)),
-            Raw(str(other_path), make_epochs(300)),
+            Raw(source_path.name, _event_array(100)),
+            Raw(str(source_path), _event_array(200)),
+            Raw(str(other_path), _event_array(300)),
         ],
     )
 
@@ -656,26 +587,26 @@ def test_epoch_source_identity_uses_the_canonical_path_fingerprint(
     assert str(tmp_path) not in "".join(source_ids)
 
 
+def _raw_event_epochs(sample=100, *, rate=10.0, start=0.0, end=0.9):
+    info = mne.create_info(["Cz"], rate, "eeg")
+    raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose=False)
+    return mne.Epochs(
+        raw,
+        np.asarray([[sample, 0, 1]]),
+        event_id={"event": 1},
+        tmin=start,
+        tmax=end,
+        baseline=None,
+        preload=True,
+        verbose=False,
+    )
+
+
 def test_epoch_source_identity_prefers_reviewed_content_over_copy_path() -> None:
-    info = mne.create_info(ch_names=["Cz"], sfreq=10.0, ch_types="eeg")
-
-    def make_epochs(event_sample: int) -> mne.BaseEpochs:
-        raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose=False)
-        return mne.Epochs(
-            raw,
-            np.asarray([[event_sample, 0, 1]]),
-            event_id={"event": 1},
-            tmin=0.0,
-            tmax=0.9,
-            baseline=None,
-            preload=True,
-            verbose=False,
-        )
-
     shared_digest = "a" * 64
-    original = Raw("/recordings/original.fif", make_epochs(100))
-    copied = Raw("/other/location/copied.fif", make_epochs(100))
-    different = Raw("/recordings/different.fif", make_epochs(100))
+    original = Raw("/recordings/original.fif", _raw_event_epochs())
+    copied = Raw("/other/location/copied.fif", _raw_event_epochs())
+    different = Raw("/recordings/different.fif", _raw_event_epochs())
     for raw in (original, copied):
         raw.set_source_content_identity(
             {"algorithm": "sha256", "sha256": shared_digest, "file_bytes": 42},
@@ -717,22 +648,7 @@ def test_raw_rejects_malformed_reviewed_content_identity(identity) -> None:
 
 
 def test_malformed_runtime_source_identity_fails_closed() -> None:
-    info = mne.create_info(ch_names=["Cz"], sfreq=10.0, ch_types="eeg")
-    mne_raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose=False)
-    mne_epochs = mne.Epochs(
-        mne_raw,
-        np.asarray([[100, 0, 1]]),
-        event_id={"event": 1},
-        tmin=0.0,
-        tmax=0.9,
-        baseline=None,
-        preload=True,
-        verbose=False,
-    )
-    source = Raw(
-        "/recordings/source.fif",
-        mne_epochs,
-    )
+    source = Raw("/recordings/source.fif", _raw_event_epochs())
     source.set_runtime_detail(
         "source_content_identity",
         {"algorithm": "sha256", "sha256": "broken", "file_bytes": 42},
@@ -745,29 +661,12 @@ def test_malformed_runtime_source_identity_fails_closed() -> None:
 
 
 def test_blank_and_invalid_source_paths_are_unverified_and_do_not_merge():
-    info = mne.create_info(ch_names=["Cz"], sfreq=100.0, ch_types="eeg")
-
-    def make_epochs(event_sample):
-        raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose=False)
-        return mne.Epochs(
-            raw,
-            np.asarray([[event_sample, 0, 1]]),
-            event_id={"event": 1},
-            tmin=0.0,
-            tmax=0.99,
-            baseline=None,
-            preload=True,
-            verbose=False,
-        )
-
     epoch_data = Epochs(
         [
-            Raw("", make_epochs(100)),
-            Raw("   ", make_epochs(120)),
-            Raw("\x00", make_epochs(140)),
-        ],
+            Raw(path, _raw_event_epochs(sample, rate=100, end=0.99))
+            for path, sample in [("", 100), ("   ", 120), ("\x00", 140)]
+        ]
     )
-
     provenance = epoch_data.get_epoch_window_provenance()
     source_ids = [item.source_recording_id for item in provenance]
 
@@ -781,18 +680,7 @@ def test_blank_and_invalid_source_paths_are_unverified_and_do_not_merge():
 
 
 def test_epochs_use_mne_source_sfreq_after_epoch_resampling():
-    info = mne.create_info(ch_names=["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose=False)
-    mne_epochs = mne.Epochs(
-        raw,
-        np.asarray([[100, 0, 1]]),
-        event_id={"event": 1},
-        tmin=-0.1,
-        tmax=0.89,
-        baseline=None,
-        preload=True,
-        verbose=False,
-    )
+    mne_epochs = _raw_event_epochs(rate=100, start=-0.1, end=0.89)
     mne_epochs.resample(50.0)
 
     source = Raw("recordings/resampled-source.fif", mne_epochs)
@@ -808,18 +696,7 @@ def test_epochs_use_mne_source_sfreq_after_epoch_resampling():
 
 
 def test_epochs_accept_mne_array_source_sfreq_without_deprecation_warning():
-    info = mne.create_info(ch_names=["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose=False)
-    mne_epochs = mne.Epochs(
-        raw,
-        np.asarray([[100, 0, 1]]),
-        event_id={"event": 1},
-        tmin=0.0,
-        tmax=0.99,
-        baseline=None,
-        preload=True,
-        verbose=False,
-    )
+    mne_epochs = _raw_event_epochs(rate=100, end=0.99)
     mne_epochs._raw_sfreq = np.asarray([100.0])
 
     with warnings.catch_warnings():
@@ -843,7 +720,7 @@ def test_epochs_get_by_mask(epochs):
     assert np.allclose(
         epochs.get_label_list_by_mask(mask), np.arange(n_class).repeat(n_trial)
     )
-    assert np.allclose(epochs.get_idx_list_by_mask(mask), np.arange(block_size))
+    assert np.allclose(epochs.idx[mask], np.arange(block_size))
 
     mask &= False
     count = block_size * len(session_list)
@@ -858,8 +735,7 @@ def test_epochs_get_by_index(epochs):
     for idx, name in enumerate(session_list):
         assert epochs.get_session_name(idx) == name
 
-    for idx, name in enumerate(event_id):
-        assert epochs.get_label_name(idx) == name
+    assert epochs.get_label_map() == dict(enumerate(event_id))
 
 
 def test_epochs_info(epochs):
@@ -881,39 +757,25 @@ def test_epochs_info(epochs):
         len(ch_names),
         epoch_duration * fs,
     )
-    # Verify data content (not just shape)
-    # The data was initialized with base + events[i, 0]
-    # We can check if the first epoch's data is consistent
-    assert (
-        epochs.get_data()[0, 0, 0] == 101000 + 0
-    )  # subject 1 (idx 0) * 100000 + session 1 (idx 0) * 1000 + event 0
-
+    assert epochs.get_data()[0, 0, 0] == 101000
     assert epochs.get_label_number() == len(event_id)
     assert epochs.get_channel_names() == ch_names
     assert np.isclose(epochs.get_epoch_duration(), epoch_duration)
 
 
-def test_epochs_set_channel(epochs):
-    original_data = epochs.get_data().copy()
-    new_ch_names = ["O2"]
-    channel_position = np.random.rand(1, 3).tolist()
-    epochs.set_channels(new_ch_names, channel_position)
-    assert epochs.get_channel_names() == new_ch_names
-    np.testing.assert_array_equal(epochs.get_montage_position(), channel_position)
-    np.testing.assert_array_equal(epochs.get_data(), original_data[:, [1], :])
-
-
-def test_epochs_set_channels_reorders_data_with_channel_identity(epochs):
-    epochs.data[:, 0, :] = 1.0
-    epochs.data[:, 1, :] = 2.0
-    original_data = epochs.get_data().copy()
-    positions = [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)]
-
-    epochs.set_channels(["O2", "O1"], positions)
-
-    assert epochs.get_channel_names() == ["O2", "O1"]
-    assert epochs.get_montage_position() == positions
-    np.testing.assert_array_equal(epochs.get_data(), original_data[:, [1, 0], :])
+@pytest.mark.parametrize(
+    ("indices", "positions"),
+    [([1], [[0.1, 0.2, 0.3]]), ([1, 0], [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)])],
+)
+def test_set_channels_selects_data_and_positions_together(epochs, indices, positions):
+    epochs.data[:] = np.arange(epochs.data.size).reshape(epochs.data.shape)
+    expected = epochs.get_data()[:, indices, :].copy()
+    names = [ch_names[i] for i in indices]
+    expected_positions = [tuple(p) for p in positions]
+    epochs.set_channels(names.copy(), positions)
+    assert epochs.get_channel_names() == names
+    assert epochs.get_montage_position() == expected_positions
+    np.testing.assert_array_equal(epochs.get_data(), expected)
 
 
 def test_epochs_set_channel_positions_preserves_channel_axis_for_partial_layout(epochs):
@@ -926,11 +788,6 @@ def test_epochs_set_channel_positions_preserves_channel_axis_for_partial_layout(
     assert epochs.get_channel_names() == original_names
     np.testing.assert_array_equal(epochs.get_data(), original_data)
     assert epochs.get_montage_position() == [None, (0.1, 0.2, 0.3)]
-
-
-def test_epochs_partial_layout_keeps_model_context_unpositioned_channels(epochs):
-    epochs.set_channel_positions({"O2": (0.1, 0.2, 0.3)})
-
     channel_info = epochs.get_model_args()["chs_info"]
 
     assert channel_info[0]["ch_name"] == "O1"

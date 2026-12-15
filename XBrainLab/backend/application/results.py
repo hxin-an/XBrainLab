@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import math
-import os
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
-from typing import Any, cast
+from typing import Any
 
 from XBrainLab.backend.utils.public_diagnostics import (
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
@@ -16,7 +15,16 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_diagnostic_value,
 )
 
+from .serialization import serialize_json_value
 from .state import ApplicationStateSnapshot
+
+HandlerResult = str | tuple[str, dict[str, Any]]
+
+
+def unpack_handler_result(result: HandlerResult) -> tuple[str, dict[str, Any]]:
+    """Unpack the optional diagnostics returned by application command handlers."""
+    return result if isinstance(result, tuple) else (result, {})
+
 
 _UNSAFE_VALUE = object()
 _SAFE_PATH_TYPES = (PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
@@ -63,6 +71,37 @@ class ChangedState:
     interpretation_changed: bool = False
     error_changed: bool = False
     state_unknown: bool = False
+
+    @classmethod
+    def between(
+        cls,
+        before: ApplicationStateSnapshot,
+        after: ApplicationStateSnapshot,
+    ) -> ChangedState:
+        def changed(left: object, right: object) -> bool:
+            # Paths, NumPy values and tuples compare as published JSON.
+            return serialize_json_value(left) != serialize_json_value(right)
+
+        return cls(
+            raw_changed=changed(before.raw, after.raw),
+            preprocessed_changed=changed(before.preprocessed, after.preprocessed),
+            epoch_changed=changed(before.epoch, after.epoch),
+            datasets_changed=changed(before.dataset, after.dataset),
+            training_changed=changed(before.training, after.training),
+            evaluation_changed=changed(before.evaluation, after.evaluation),
+            visualization_changed=changed(before.visualization, after.visualization),
+            interpretation_changed=changed(before.interpretation, after.interpretation),
+            error_changed=changed(before.last_error, after.last_error),
+        )
+
+    def merged_with(self, other: ChangedState) -> ChangedState:
+        """Keep every changed area from either phase of synchronous training."""
+        return ChangedState(
+            **{
+                f.name: getattr(self, f.name) or getattr(other, f.name)
+                for f in fields(self)
+            }
+        )
 
     def any_changed(self) -> bool:
         """Return whether any tracked state area changed."""
@@ -183,7 +222,7 @@ class CommandResult:
             "status": self.status.value,
             "command_name": self.command_name,
             "message": self.message,
-            "state": _serialize_result_state(self.state),
+            "state": _copy_result_state(self.state, serialize=True),
             "changed_state": self.changed_state.to_dict(),
             "error_type": self.error_type.value,
             "recoverable": self.recoverable,
@@ -212,16 +251,28 @@ class CommandResult:
         }
 
 
-def _copy_result_state(value: Any) -> Any:
-    if type(value) is ApplicationStateSnapshot:
-        return deepcopy(value)
-    cloned = _clone_exact_json_value(value)
-    return cloned if cloned is not _UNSAFE_VALUE else {}
+def rejected_precondition(
+    *,
+    command_name: str,
+    message: str,
+    state: ApplicationStateSnapshot,
+    diagnostics: dict[str, Any],
+) -> CommandResult:
+    """A recoverable rejection against an unchanged state snapshot."""
+    return CommandResult.failure_result(
+        command_name=command_name,
+        message=message,
+        state=state,
+        changed_state=ChangedState(),
+        error_type=ErrorType.PRECONDITION,
+        recoverable=True,
+        diagnostics=diagnostics,
+    )
 
 
-def _serialize_result_state(value: Any) -> Any:
+def _copy_result_state(value: Any, *, serialize: bool = False) -> Any:
     if type(value) is ApplicationStateSnapshot:
-        return value.to_dict()
+        return value.to_dict() if serialize else deepcopy(value)
     cloned = _clone_exact_json_value(value)
     return cloned if cloned is not _UNSAFE_VALUE else {}
 
@@ -240,60 +291,40 @@ def _copy_json_diagnostic_fields(values: Any) -> dict[str, Any]:
     return diagnostics
 
 
-def _clone_exact_json_value(
-    value: Any,
-    *,
-    _active: set[int] | None = None,
-    _depth: int = 0,
-) -> Any:
+def _clone_exact_json_value(value: Any, ancestors: tuple[int, ...] = ()) -> Any:
+    """Clone only known types without invoking user-defined conversion protocols."""
     value_type = type(value)
     if value_type is float:
-        numeric_value = cast(float, value)
-        return numeric_value if math.isfinite(numeric_value) else _UNSAFE_VALUE
-    if value is None or value_type in {str, bool, int}:
+        return value if math.isfinite(value) else _UNSAFE_VALUE
+    if value is None or value_type is str or value_type is bool or value_type is int:
         return value
-    if value_type in _SAFE_PATH_TYPES:
-        path = os.fspath(cast(os.PathLike[str] | os.PathLike[bytes], value))
-        return os.fsdecode(path)
-    if value_type not in {dict, list, tuple} or _depth >= 32:
+    if any(value_type is path_type for path_type in _SAFE_PATH_TYPES):
+        return str(value)
+    if value_type is not dict and value_type is not list and value_type is not tuple:
+        return _UNSAFE_VALUE
+    if len(ancestors) >= 32 or id(value) in ancestors:
         return _UNSAFE_VALUE
 
-    container = cast(dict[Any, Any] | list[Any] | tuple[Any, ...], value)
-    active = _active if _active is not None else set()
-    identity = id(container)
-    if identity in active:
-        return _UNSAFE_VALUE
-    active.add(identity)
-    try:
-        if value_type is dict:
-            cloned_mapping: dict[str, Any] = {}
-            for key, item in dict.items(cast(dict[Any, Any], container)):
-                public_key = _exact_mapping_key(key)
-                if public_key is None:
-                    return _UNSAFE_VALUE
-                cloned_item = _clone_exact_json_value(
-                    item,
-                    _active=active,
-                    _depth=_depth + 1,
-                )
-                if cloned_item is _UNSAFE_VALUE:
-                    return _UNSAFE_VALUE
-                cloned_mapping[public_key] = cloned_item
-            return cloned_mapping
-
-        cloned_items: list[Any] = []
-        for item in cast(list[Any] | tuple[Any, ...], container):
-            cloned_item = _clone_exact_json_value(
-                item,
-                _active=active,
-                _depth=_depth + 1,
-            )
-            if cloned_item is _UNSAFE_VALUE:
+    ancestors = (*ancestors, id(value))
+    if value_type is dict:
+        mapping: dict[str, Any] = {}
+        for key, item in value.items():
+            public_key = _exact_mapping_key(key)
+            if public_key is None:
                 return _UNSAFE_VALUE
-            cloned_items.append(cloned_item)
-        return cloned_items
-    finally:
-        active.remove(identity)
+            cloned = _clone_exact_json_value(item, ancestors)
+            if cloned is _UNSAFE_VALUE:
+                return _UNSAFE_VALUE
+            mapping[public_key] = cloned
+        return mapping
+
+    items: list[Any] = []
+    for item in value:
+        cloned = _clone_exact_json_value(item, ancestors)
+        if cloned is _UNSAFE_VALUE:
+            return _UNSAFE_VALUE
+        items.append(cloned)
+    return items
 
 
 def _exact_mapping_key(value: Any) -> str | None:
@@ -301,7 +332,7 @@ def _exact_mapping_key(value: Any) -> str | None:
         return value
     if type(value) is bool:
         return "true" if value else "false"
-    if type(value) in {int, float}:
+    if type(value) is int or type(value) is float:
         try:
             rendered = str(value)
         except (OverflowError, ValueError):

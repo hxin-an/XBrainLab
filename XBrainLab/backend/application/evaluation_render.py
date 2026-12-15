@@ -4,13 +4,29 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.evaluation.folds import (
+    EvaluationTargets,
+    admitted_cross_fold_runs,
+    run_class_labels,
+    run_finished,
+)
+from XBrainLab.backend.evaluation.metrics import per_class_metrics
+from XBrainLab.backend.evaluation.results import (
+    EVALUATION_SPLITS,
+    EvaluationCrossFoldChoice,
+    EvaluationCrossFoldIdentity,
+    EvaluationPlanIdentity,
+    EvaluationRunIdentity,
+    EvaluationSelectionIdentity,
+    EvaluationSummaryIdentity,
+)
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.logger import logger
 
 from .errors import PreconditionError
@@ -18,137 +34,17 @@ from .owned_work import (
     OwnedOperationCancelledError,
     owned_work_checkpoint,
 )
+from .render_arrays import readonly_array, readonly_concatenate
 from .training_runtime import TrainingProjectionReadPort
-from .view_publication import ApplicationViewPublication
-
-AVAILABLE_EVALUATION_SPLITS = frozenset({"training", "validation", "test"})
+from .view_publication import (
+    ApplicationViewPublication,
+    render_split_provenance,
+    stale_render_error,
+    validate_render_source,
+)
 
 if TYPE_CHECKING:
     from torch import nn
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationPlanIdentity:
-    """Stable plan index within one application publication generation."""
-
-    plan_index: int
-
-    def __post_init__(self) -> None:
-        if (
-            isinstance(self.plan_index, bool)
-            or not isinstance(self.plan_index, int)
-            or self.plan_index < 0
-        ):
-            raise ValueError("plan_index must be a non-negative integer")
-
-    def to_dict(self) -> dict[str, int]:
-        return {"plan_index": self.plan_index}
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationRunIdentity:
-    """Stable run index nested beneath one Evaluation plan identity."""
-
-    plan: EvaluationPlanIdentity
-    run_index: int
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.plan, EvaluationPlanIdentity):
-            raise TypeError("plan must be an EvaluationPlanIdentity")
-        if (
-            isinstance(self.run_index, bool)
-            or not isinstance(self.run_index, int)
-            or self.run_index < 0
-        ):
-            raise ValueError("run_index must be a non-negative integer")
-
-    def to_dict(self) -> dict[str, int]:
-        return {
-            "plan_index": self.plan.plan_index,
-            "run_index": self.run_index,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationCrossFoldIdentity:
-    """One exact repeat represented across a validated fold cohort."""
-
-    members: tuple[EvaluationRunIdentity, ...]
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.members, tuple) or len(self.members) < 2:
-            raise ValueError("cross-fold identity requires at least two run members")
-        if any(
-            not isinstance(member, EvaluationRunIdentity) for member in self.members
-        ):
-            raise TypeError("cross-fold members must be EvaluationRunIdentity values")
-        plan_indexes = tuple(member.plan.plan_index for member in self.members)
-        if len(set(plan_indexes)) != len(plan_indexes):
-            raise ValueError("cross-fold members must reference unique folds")
-        if plan_indexes != tuple(sorted(plan_indexes)):
-            raise ValueError("cross-fold members must use canonical fold order")
-        run_indexes = {member.run_index for member in self.members}
-        if len(run_indexes) != 1:
-            raise ValueError("cross-fold members must reference the same run index")
-
-    @property
-    def run_index(self) -> int:
-        return self.members[0].run_index
-
-    def to_dict(self) -> dict[str, list[dict[str, int]]]:
-        return {"members": [member.to_dict() for member in self.members]}
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationCrossFoldChoice:
-    """Backend-admitted cross-fold result available to product consumers."""
-
-    identity: EvaluationCrossFoldIdentity
-    display_name: str
-    run_label: str
-    evaluation_splits: tuple[str, ...]
-    fold_count: int
-    sample_count: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "identity": self.identity.to_dict(),
-            "display_name": self.display_name,
-            "run_label": self.run_label,
-            "evaluation_splits": list(self.evaluation_splits),
-            "fold_count": self.fold_count,
-            "sample_count": self.sample_count,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationSummaryIdentity:
-    """Plan or exact run whose model summary may be requested."""
-
-    plan: EvaluationPlanIdentity
-    run: EvaluationRunIdentity | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.plan, EvaluationPlanIdentity):
-            raise TypeError("plan must be an EvaluationPlanIdentity")
-        if self.run is not None:
-            if not isinstance(self.run, EvaluationRunIdentity):
-                raise TypeError("run must be an EvaluationRunIdentity or None")
-            if self.run.plan != self.plan:
-                raise ValueError(
-                    "summary run and summary plan must reference the same plan"
-                )
-
-    def to_dict(self) -> dict[str, int | None]:
-        return {
-            "plan_index": self.plan.plan_index,
-            "run_index": self.run.run_index if self.run is not None else None,
-        }
-
-
-EvaluationSelectionIdentity = (
-    EvaluationPlanIdentity | EvaluationRunIdentity | EvaluationCrossFoldIdentity
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,19 +118,12 @@ class EvaluationRenderRequest:
             or self.publication_generation < 1
         ):
             raise ValueError("publication_generation must be a positive integer")
-        if not isinstance(
-            self.selection,
-            (
-                EvaluationPlanIdentity,
-                EvaluationRunIdentity,
-                EvaluationCrossFoldIdentity,
-            ),
-        ):
+        if not isinstance(self.selection, EvaluationSelectionIdentity):
             raise TypeError(
                 "selection must be an Evaluation plan, run, or cross-fold identity"
             )
         normalized_split = str(self.split or "").strip().casefold()
-        if normalized_split not in AVAILABLE_EVALUATION_SPLITS:
+        if normalized_split not in EVALUATION_SPLITS:
             raise ValueError("split must be training, validation, or test")
         object.__setattr__(self, "split", normalized_split)
         if (
@@ -254,17 +143,36 @@ class EvaluationRenderRequest:
         ):
             raise ValueError("split_epoch_revision must be positive")
 
+    @classmethod
+    def from_publication(
+        cls,
+        publication: ApplicationViewPublication,
+        selection: EvaluationSelectionIdentity,
+        *,
+        split: str,
+    ) -> EvaluationRenderRequest:
+        """Bind desktop and script selections to the same published result origin."""
+        dataset = publication.state.dataset
+        trainer = publication.training_boundary.trainer_identity
+        fingerprint = dataset.split_specification_fingerprint
+        revision = dataset.split_epoch_revision
+        if not publication.usable or not trainer or not fingerprint or revision is None:
+            raise PreconditionError(
+                "A completed training result is required for evaluation."
+            )
+        return cls(
+            publication.generation, selection, trainer, fingerprint, revision, split
+        )
+
+    def same_target(self, other: EvaluationRenderRequest | None) -> bool:
+        """Unrelated publication progress does not change the selected result."""
+        return other is not None and self == replace(
+            other, publication_generation=self.publication_generation
+        )
+
 
 MetricScalar = int | float
 EvaluationMetrics = Mapping[int | str, Mapping[str, MetricScalar]]
-
-
-def _copy_array_readonly(value: Any) -> np.ndarray:
-    source = np.asarray(value)
-    if source.dtype.hasobject:
-        raise TypeError("Evaluation render arrays must not contain Python objects")
-    immutable_buffer = source.tobytes(order="C")
-    return np.frombuffer(immutable_buffer, dtype=source.dtype).reshape(source.shape)
 
 
 def _metric_scalar(value: Any) -> MetricScalar:
@@ -324,14 +232,12 @@ def _freeze_class_labels(
     return MappingProxyType(copied)
 
 
-def _require_finite_real_array(value: np.ndarray, *, field_name: str) -> None:
+def _require_real_array(value: np.ndarray, *, field_name: str) -> None:
     if not (
         np.issubdtype(value.dtype, np.integer)
         or np.issubdtype(value.dtype, np.floating)
     ):
         raise TypeError(f"Evaluation {field_name} must contain real numeric values")
-    if not bool(np.isfinite(value).all()):
-        raise ValueError(f"Evaluation {field_name} must contain only finite values")
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,7 +296,7 @@ class EvaluationNumericSummary:
         count = int(value.size)
         finite_count = int(np.count_nonzero(np.isfinite(value)))
         if count < 1 or finite_count != count:
-            raise ValueError("Evaluation numeric summary requires finite values")
+            raise ValueError("Evaluation outputs must contain only finite values")
         minimum = float(np.min(value))
         maximum = float(np.max(value))
         if not math.isfinite(minimum) or not math.isfinite(maximum):
@@ -431,9 +337,9 @@ class EvaluationRenderData:
 
     def __post_init__(self) -> None:
         owned_work_checkpoint("Copying evaluation labels")
-        labels = _copy_array_readonly(self.labels)
+        labels = readonly_array(self.labels, field_name="Evaluation render arrays")
         owned_work_checkpoint("Copying evaluation predictions")
-        outputs = _copy_array_readonly(self.outputs)
+        outputs = readonly_array(self.outputs, field_name="Evaluation render arrays")
         if labels.ndim != 1:
             raise ValueError("Evaluation labels must be one-dimensional")
         if outputs.ndim != 2:
@@ -442,8 +348,11 @@ class EvaluationRenderData:
             raise ValueError("Evaluation labels and outputs must have matching samples")
         if outputs.shape[1] < 1:
             raise ValueError("Evaluation outputs must contain at least one class")
-        _require_finite_real_array(labels, field_name="labels")
-        _require_finite_real_array(outputs, field_name="outputs")
+        _require_real_array(labels, field_name="labels")
+        if not bool(np.isfinite(labels).all()):
+            raise ValueError("Evaluation labels must contain only finite values")
+        _require_real_array(outputs, field_name="outputs")
+        output_summary = EvaluationNumericSummary.from_finite_array(outputs)
         if np.issubdtype(labels.dtype, np.floating) and not bool(
             np.equal(labels, np.trunc(labels)).all()
         ):
@@ -472,11 +381,7 @@ class EvaluationRenderData:
             ),
         )
         object.__setattr__(self, "evaluation_split", evaluation_split)
-        object.__setattr__(
-            self,
-            "output_numeric_summary",
-            EvaluationNumericSummary.from_finite_array(outputs),
-        )
+        object.__setattr__(self, "output_numeric_summary", output_summary)
         owned_work_checkpoint("Freezing evaluation render")
 
 
@@ -501,23 +406,11 @@ class EvaluationRenderPublication:
             raise TypeError("training_boundary must be a TrainingReadBoundary")
         if not isinstance(self.data, EvaluationRenderData):
             raise TypeError("data must be EvaluationRenderData")
-        if self.operation_id is not None and (
-            not isinstance(self.operation_id, str) or not self.operation_id.strip()
-        ):
-            raise TypeError("operation_id must be a non-empty string or None")
-        if self.split_specification_fingerprint is not None and (
-            not isinstance(self.split_specification_fingerprint, str)
-            or not self.split_specification_fingerprint.strip()
-        ):
-            raise TypeError(
-                "split_specification_fingerprint must be a non-empty string or None"
-            )
-        if self.split_epoch_revision is not None and (
-            isinstance(self.split_epoch_revision, bool)
-            or not isinstance(self.split_epoch_revision, int)
-            or self.split_epoch_revision < 1
-        ):
-            raise TypeError("split_epoch_revision must be a positive integer or None")
+        validate_render_source(
+            operation_id=self.operation_id,
+            split_specification_fingerprint=self.split_specification_fingerprint,
+            split_epoch_revision=self.split_epoch_revision,
+        )
 
 
 class EvaluationRenderPublisher:
@@ -544,11 +437,17 @@ class EvaluationRenderPublisher:
         owned_work_checkpoint("Capturing evaluation identity")
         before_publication = self._get_publication()
         before_boundary = self._capture_training_boundary()
-        self._validate_guard(
-            request,
-            publication=before_publication,
-            boundary=before_boundary,
-        )
+        if not self._request_origin_matches(
+            request, before_publication, before_boundary
+        ):
+            raise stale_render_error(
+                "Evaluation",
+                request.publication_generation,
+                before_publication,
+                before_publication,
+                before_boundary,
+                before_boundary,
+            )
         selected_targets = self._selected_targets(
             request.selection, split=request.split
         )
@@ -563,55 +462,28 @@ class EvaluationRenderPublisher:
         owned_work_checkpoint("Verifying evaluation identity")
         after_boundary = self._capture_training_boundary()
         after_publication = self._get_publication()
-        if (
-            not after_publication.usable
-            or not self._request_origin_matches(
-                request, after_publication, after_boundary
-            )
-            or not _same_selected_targets(
-                self._selected_targets(request.selection, split=request.split),
-                selected_targets,
-            )
+        if not self._request_origin_matches(
+            request, after_publication, after_boundary
+        ) or not _same_selected_targets(
+            self._selected_targets(request.selection, split=request.split),
+            selected_targets,
         ):
-            raise self._stale_error(
-                request,
+            raise stale_render_error(
+                "Evaluation",
+                request.publication_generation,
                 before_publication=before_publication,
                 after_publication=after_publication,
                 before_boundary=before_boundary,
                 after_boundary=after_boundary,
             )
-        self._validate_guard(
-            request,
-            publication=after_publication,
-            boundary=after_boundary,
-        )
-        split_fingerprint, split_epoch_revision = _split_provenance(after_publication)
         return EvaluationRenderPublication(
             request=request,
             generation=request.publication_generation,
             training_boundary=after_boundary,
             data=data,
-            split_specification_fingerprint=split_fingerprint,
-            split_epoch_revision=split_epoch_revision,
+            split_specification_fingerprint=request.split_specification_fingerprint,
+            split_epoch_revision=request.split_epoch_revision,
         )
-
-    def _validate_guard(
-        self,
-        request: EvaluationRenderRequest,
-        *,
-        publication: ApplicationViewPublication,
-        boundary: TrainingReadBoundary,
-    ) -> None:
-        if not publication.usable or not self._request_origin_matches(
-            request, publication, boundary
-        ):
-            raise self._stale_error(
-                request,
-                before_publication=publication,
-                after_publication=publication,
-                before_boundary=boundary,
-                after_boundary=boundary,
-            )
 
     @staticmethod
     def _request_origin_matches(
@@ -620,9 +492,16 @@ class EvaluationRenderPublisher:
         boundary: TrainingReadBoundary,
     ) -> bool:
         """Bind queued work to semantic origin, not unrelated progress generations."""
-        if boundary.trainer_identity != request.trainer_identity:
+        if (
+            not publication.usable
+            or boundary.trainer_identity != request.trainer_identity
+        ):
             return False
-        fingerprint, revision = _split_provenance(publication)
+        fingerprint, revision = render_split_provenance(publication)
+        if fingerprint is None or revision is None:
+            raise EvaluationRenderPublisher._target_error(
+                "Evaluation split provenance is unavailable"
+            )
         return (
             request.split_specification_fingerprint == fingerprint
             and request.split_epoch_revision == revision
@@ -633,7 +512,7 @@ class EvaluationRenderPublisher:
         selection: EvaluationSelectionIdentity,
         *,
         split: str,
-    ) -> tuple[tuple[Any, Any, Any], ...]:
+    ) -> EvaluationTargets:
         """Capture exact selected plan/run/record objects for stale-read rejection."""
         plans = _iterable_items(
             self._training_runtime.training_plan_holders(), "Training plan collection"
@@ -643,58 +522,47 @@ class EvaluationRenderPublisher:
                 raise self._split_unavailable_error(
                     "Cross-fold summaries are available only for saved test predictions"
                 )
-            if selection not in {
-                choice.identity for choice in build_evaluation_cross_fold_choices(plans)
-            }:
-                raise self._target_error(
-                    "The selected cross-fold result is no longer available"
-                )
-        if isinstance(
-            selection, EvaluationPlanIdentity
-        ) and selection.plan_index >= len(plans):
+            for choice, targets in admitted_cross_fold_runs(plans, _plan_runs):
+                owned_work_checkpoint("Selecting evaluation predictions")
+                if choice.identity == selection:
+                    return targets
+            raise self._target_error(
+                "The selected cross-fold result is no longer available"
+            )
+
+        plan_id = (
+            selection.plan
+            if isinstance(selection, EvaluationRunIdentity)
+            else selection
+        )
+        if plan_id.plan_index >= len(plans):
             raise self._target_error(
                 "The selected training plan is no longer available"
             )
-        members = (
-            selection.members
-            if isinstance(selection, EvaluationCrossFoldIdentity)
-            else (
-                (selection,)
-                if isinstance(selection, EvaluationRunIdentity)
-                else tuple(
-                    EvaluationRunIdentity(selection, index)
-                    for index, run in enumerate(_plan_runs(plans[selection.plan_index]))
-                    if _run_finished(run)
-                )
-            )
-        )
-        result = []
-        for index, member in enumerate(members):
-            owned_work_checkpoint(
-                "Selecting evaluation predictions",
-                completed=index,
-                total=len(members),
-            )
-            if member.plan.plan_index >= len(plans):
-                raise self._target_error(
-                    "The selected training plan is no longer available"
-                )
-            plan = plans[member.plan.plan_index]
-            runs = _plan_runs(plan)
-            if member.run_index >= len(runs) or not _run_finished(
-                runs[member.run_index]
-            ):
+        plan = plans[plan_id.plan_index]
+        runs = _plan_runs(plan)
+        if isinstance(selection, EvaluationRunIdentity):
+            index = selection.run_index
+            if index >= len(runs) or not run_finished(runs[index]):
                 raise self._target_error("The selected training run is not complete")
-            record = self._record_for_split(runs[member.run_index], split)
+            selected = [runs[index]]
+        else:
+            selected = [run for run in runs if run_finished(run)]
+        result = []
+        for index, run in enumerate(selected):
+            owned_work_checkpoint(
+                "Selecting evaluation predictions", completed=index, total=len(selected)
+            )
+            record = run.get_evaluation_record_for_split(split)
             if record is None:
                 raise self._split_unavailable_error(
                     f"The selected training run has no saved {split} predictions"
                 )
-            result.append((plan, runs[member.run_index], record))
+            result.append((plan, run, record))
         owned_work_checkpoint(
             "Selecting evaluation predictions",
-            completed=len(members),
-            total=len(members),
+            completed=len(selected),
+            total=len(selected),
         )
         return tuple(result)
 
@@ -703,15 +571,9 @@ class EvaluationRenderPublisher:
         selection: EvaluationSelectionIdentity,
         *,
         split: str,
-        selected_targets: tuple[tuple[Any, Any, Any], ...],
+        selected_targets: EvaluationTargets,
     ) -> EvaluationRenderData:
         owned_work_checkpoint("Reading evaluation plans")
-        if isinstance(selection, EvaluationCrossFoldIdentity):
-            return self._copy_cross_fold_render_data(
-                selected_targets,
-                split=split,
-            )
-
         if isinstance(selection, EvaluationRunIdentity):
             selected_plan, selected_run, eval_record = selected_targets[0]
             labels = getattr(eval_record, "label", None)
@@ -724,86 +586,48 @@ class EvaluationRenderPublisher:
                 labels=np.asarray(labels),
                 outputs=np.asarray(outputs),
                 metrics=_record_metrics(eval_record),
-                class_labels=_class_labels(selected_run, selected_plan),
-                summary_identity=EvaluationSummaryIdentity(
-                    plan=selection.plan,
-                    run=selection,
-                ),
+                class_labels=run_class_labels(selected_run, selected_plan),
+                summary_identity=EvaluationSummaryIdentity.for_selection(selection),
                 evaluation_split=split,
             )
 
-        label_sources: list[tuple[Any, Any]] = []
-        selected_records: list[Any] = []
-        total_runs = len(selected_targets)
-        for index, (plan, run, record) in enumerate(selected_targets):
-            owned_work_checkpoint(
-                "Checking completed evaluation runs",
-                completed=index,
-                total=total_runs or None,
-            )
-            label_sources.append((run, plan))
-            selected_records.append(record)
-        if total_runs:
-            owned_work_checkpoint(
-                "Checking completed evaluation runs",
-                completed=total_runs,
-                total=total_runs,
-            )
-        if not selected_records:
+        if not selected_targets:
             raise self._target_error(
                 "The selected training plan has no completed evaluation results"
             )
-        labels, outputs, metrics = self._pool_evaluation_records(selected_records)
-        return EvaluationRenderData(
-            labels=labels,
-            outputs=outputs,
-            metrics=metrics,
-            class_labels=self._consistent_class_labels(label_sources),
-            summary_identity=EvaluationSummaryIdentity(plan=selection),
-            evaluation_split=split,
+        progress = (
+            "Collecting evaluation folds"
+            if isinstance(selection, EvaluationCrossFoldIdentity)
+            else "Checking completed evaluation runs"
         )
-
-    def _copy_cross_fold_render_data(
-        self,
-        selected_targets: tuple[tuple[Any, Any, Any], ...],
-        *,
-        split: str,
-    ) -> EvaluationRenderData:
-        selected_records: list[Any] = []
-        label_sources: list[tuple[Any, Any]] = []
-        total_members = len(selected_targets)
-        for index, (plan, run, record) in enumerate(selected_targets):
-            owned_work_checkpoint(
-                "Collecting evaluation folds",
-                completed=index,
-                total=total_members,
+        mappings = []
+        total = len(selected_targets)
+        for index, (plan, run, _) in enumerate(selected_targets):
+            owned_work_checkpoint(progress, completed=index, total=total)
+            mappings.append(dict(run_class_labels(run, plan)))
+        owned_work_checkpoint(progress, completed=total, total=total)
+        if any(mapping != mappings[0] for mapping in mappings[1:]):
+            raise self._target_error(
+                "Class label mappings differ across training folds"
             )
-            selected_records.append(record)
-            label_sources.append((run, plan))
-        owned_work_checkpoint(
-            "Collecting evaluation folds",
-            completed=total_members,
-            total=total_members,
-        )
-
-        labels, outputs, metrics = self._pool_evaluation_records(selected_records)
+        labels, outputs, metrics = self._pool_evaluation_records(selected_targets)
         return EvaluationRenderData(
             labels=labels,
             outputs=outputs,
             metrics=metrics,
-            class_labels=self._consistent_class_labels(label_sources),
-            summary_identity=None,
+            class_labels=mappings[0],
+            summary_identity=EvaluationSummaryIdentity.for_selection(selection),
             evaluation_split=split,
         )
 
     def _pool_evaluation_records(
         self,
-        records: list[Any],
+        records: EvaluationTargets,
     ) -> tuple[np.ndarray, np.ndarray, Mapping[Any, Any]]:
         label_parts: list[Any] = []
         output_parts: list[Any] = []
         total_records = len(records)
-        for index, record in enumerate(records):
+        for index, (_, _, record) in enumerate(records):
             owned_work_checkpoint(
                 "Pooling evaluation predictions",
                 completed=index,
@@ -817,12 +641,9 @@ class EvaluationRenderPublisher:
             total=total_records,
         )
         try:
-            labels = np.concatenate(label_parts)
-            outputs = np.concatenate(output_parts)
-            from XBrainLab.backend.training.record import EvalRecord  # noqa: PLC0415
-
-            pooled_record = EvalRecord(labels, outputs, {}, {}, {}, {}, {})
-            metrics = pooled_record.get_per_class_metrics()
+            labels = readonly_concatenate(tuple(map(np.asarray, label_parts)))
+            outputs = readonly_concatenate(tuple(map(np.asarray, output_parts)))
+            metrics = per_class_metrics(outputs, labels)
         except OwnedOperationCancelledError:
             raise
         except Exception as exc:
@@ -831,22 +652,6 @@ class EvaluationRenderPublisher:
             ) from exc
         owned_work_checkpoint("Computing evaluation metrics")
         return labels, outputs, metrics
-
-    def _consistent_class_labels(
-        self,
-        sources: list[tuple[Any, Any]],
-    ) -> Mapping[Any, Any]:
-        mappings = [dict(_class_labels(run, plan)) for run, plan in sources]
-        expected = mappings[0] if mappings else {}
-        if any(mapping != expected for mapping in mappings[1:]):
-            raise self._target_error(
-                "Class label mappings differ across training folds"
-            )
-        return expected
-
-    @staticmethod
-    def _record_for_split(run: Any, split: str) -> Any | None:
-        return run.get_evaluation_record_for_split(split)
 
     @staticmethod
     def _split_unavailable_error(message: str) -> PreconditionError:
@@ -867,54 +672,6 @@ class EvaluationRenderPublisher:
                 "retryable": True,
             },
         )
-
-    @staticmethod
-    def _stale_error(
-        request: EvaluationRenderRequest,
-        *,
-        before_publication: ApplicationViewPublication,
-        after_publication: ApplicationViewPublication,
-        before_boundary: TrainingReadBoundary,
-        after_boundary: TrainingReadBoundary,
-    ) -> PreconditionError:
-        return PreconditionError(
-            "Evaluation results changed while render data was being read. "
-            "Refresh Evaluation and try again.",
-            diagnostics={
-                "evaluation_render_stale": True,
-                "training_state_changed": (
-                    before_boundary != after_boundary or not after_boundary.stable
-                ),
-                "retryable": True,
-                "publication_generation_before": request.publication_generation,
-                "publication_generation_after": after_publication.generation,
-                "observed_publication_generation_before": (
-                    before_publication.generation
-                ),
-                "training_generation_before": before_boundary.token.generation,
-                "training_generation_after": after_boundary.token.generation,
-                "trainer_identity_changed": (
-                    before_boundary.trainer_identity != after_boundary.trainer_identity
-                ),
-            },
-        )
-
-
-def build_evaluation_model_summary_result(
-    training_runtime: TrainingProjectionReadPort,
-    identity: EvaluationSummaryIdentity,
-) -> EvaluationModelSummary:
-    """Build one model summary together with explicit readiness semantics."""
-    if not isinstance(identity, EvaluationSummaryIdentity):
-        raise TypeError("identity must be an EvaluationSummaryIdentity")
-    owned_work_checkpoint("Reading model summary plans")
-    plans = _iterable_items(
-        training_runtime.training_plan_holders(),
-        "Training plan collection",
-    )
-    owned_work_checkpoint("Model summary plans ready")
-    preparation = prepare_evaluation_model_summary(plans, identity)
-    return build_prepared_evaluation_model_summary(preparation)
 
 
 def prepare_evaluation_model_summary(
@@ -941,7 +698,7 @@ def prepare_evaluation_model_summary(
             )
         selected_run = runs[identity.run.run_index]
         owned_work_checkpoint("Selected model summary run")
-        if not _run_finished(selected_run):
+        if not run_finished(selected_run):
             return EvaluationModelSummaryPreparation(
                 identity=identity,
                 selected_plan=selected_plan,
@@ -1017,18 +774,37 @@ def build_prepared_evaluation_model_summary(
     owned_work_checkpoint("Model summary input shape ready")
     try:
         owned_work_checkpoint("Loading detailed model summary")
+        import torch  # noqa: PLC0415
         from torchinfo import summary  # noqa: PLC0415
+        from torchinfo.torchinfo import clear_cached_forward_pass  # noqa: PLC0415
 
         try:
             owned_work_checkpoint("Building detailed model summary")
-            summary_text = str(
-                summary(
-                    cast("nn.Module", model_instance),
-                    input_size=input_shape,
-                    mode="eval",
-                    verbose=0,
-                )
+            model = cast("nn.Module", model_instance)
+            tensor: torch.Tensor | None = next(model.parameters(), None)
+            if tensor is None:
+                tensor = next(model.buffers(), None)
+            # With only input_size, torchinfo moves the live model to CUDA when
+            # available. Supplying an input leaves the model on its own device.
+            sample = torch.zeros(  # pyright: ignore[reportPrivateImportUsage]
+                input_shape,
+                device=tensor.device if tensor is not None else "cpu",
+                dtype=tensor.dtype
+                if tensor is not None and tensor.is_floating_point()
+                else torch.float32,  # pyright: ignore[reportPrivateImportUsage]
             )
+            # torchinfo restores only the top-level mode, which would turn
+            # deliberately frozen BatchNorm layers back to training mode.
+            modes = [(layer, layer.training) for layer in model.modules()]
+            try:
+                summary_text = str(
+                    summary(model, input_data=sample, mode="eval", verbose=0)
+                )
+            finally:
+                for layer, training in modes:
+                    layer.training = training
+                # torchinfo 1.8 retains the model even with cache reads off.
+                clear_cached_forward_pass()
             owned_work_checkpoint("Detailed model summary ready")
         except OwnedOperationCancelledError:
             raise
@@ -1131,14 +907,9 @@ def _plan_runs(plan: Any) -> list[Any]:
     return _iterable_items(getter(), "Training run collection")
 
 
-def _run_finished(run: Any) -> bool:
-    checker = getattr(run, "is_finished", None)
-    return bool(checker()) if callable(checker) else False
-
-
 def _same_selected_targets(
-    current: tuple[tuple[Any, Any, Any], ...],
-    expected: tuple[tuple[Any, Any, Any], ...],
+    current: EvaluationTargets,
+    expected: EvaluationTargets,
 ) -> bool:
     """Require object identity; result arrays must never use equality here."""
     return len(current) == len(expected) and all(
@@ -1164,163 +935,11 @@ def _record_metrics(eval_record: Any) -> Mapping[Any, Any]:
     return metrics
 
 
-def _split_provenance(
-    publication: ApplicationViewPublication,
-) -> tuple[str, int]:
-    """Require the saved split identity from the exact verified publication."""
-    state = getattr(publication, "state", None)
-    dataset = getattr(state, "dataset", None)
-    fingerprint = getattr(dataset, "split_specification_fingerprint", None)
-    revision = getattr(dataset, "split_epoch_revision", None)
-    if (
-        not isinstance(fingerprint, str)
-        or not fingerprint.strip()
-        or isinstance(revision, bool)
-        or not isinstance(revision, int)
-        or revision < 1
-    ):
-        raise EvaluationRenderPublisher._target_error(
-            "Evaluation split provenance is unavailable"
-        )
-    return fingerprint, revision
-
-
-def _class_labels(run: Any, plan: Any) -> Mapping[Any, Any]:
-    dataset = getattr(run, "dataset", None) or getattr(plan, "dataset", None)
-    epoch_getter = getattr(dataset, "get_epoch_data", None)
-    if not callable(epoch_getter):
-        return {}
-    epoch_data = epoch_getter()
-    labels = getattr(epoch_data, "label_map", {})
-    return labels if isinstance(labels, Mapping) else {}
-
-
 def build_evaluation_cross_fold_choices(
     plans: Iterable[Any],
 ) -> tuple[EvaluationCrossFoldChoice, ...]:
     """Return exact test-only cross-fold runs admitted by backend evidence."""
-    indexed_plans = list(enumerate(plans))
-    cohorts: dict[tuple[int, int, str, str], list[tuple[int, Any]]] = {}
-    for plan_index, plan in indexed_plans:
-        dataset = getattr(plan, "dataset", None)
-        epoch_data = getattr(dataset, "epoch_data", None)
-        config = getattr(dataset, "config", None)
-        cohort_id = getattr(dataset, "cross_validation_cohort_id", None)
-        training_round_id = getattr(plan, "training_round_id", None)
-        if (
-            dataset is None
-            or epoch_data is None
-            or config is None
-            or not isinstance(cohort_id, str)
-            or not cohort_id
-            or getattr(config, "is_cross_validation", False) is not True
-        ):
-            continue
-        round_key = (
-            training_round_id
-            if isinstance(training_round_id, str) and training_round_id
-            else "legacy-training-round"
-        )
-        cohorts.setdefault(
-            (id(epoch_data), id(config), cohort_id, round_key),
-            [],
-        ).append((plan_index, plan))
-
-    admitted_cohorts = [
-        cohort
-        for cohort in sorted(cohorts.values(), key=lambda value: value[0][0])
-        if len(cohort) >= 2
-    ]
-    choices: list[EvaluationCrossFoldChoice] = []
-    for cohort_position, cohort in enumerate(admitted_cohorts, start=1):
-        run_lists = [_plan_runs(plan) for _plan_index, plan in cohort]
-        common_run_count = min((len(runs) for runs in run_lists), default=0)
-        display_name = (
-            "All Folds" if len(admitted_cohorts) == 1 else f"Fold Set {cohort_position}"
-        )
-        for run_index in range(common_run_count):
-            members = tuple(
-                EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(plan_index=plan_index),
-                    run_index=run_index,
-                )
-                for plan_index, _plan in cohort
-            )
-            sample_count = _cross_fold_sample_count(
-                cohort,
-                run_lists,
-                run_index=run_index,
-            )
-            if sample_count is None:
-                continue
-            choices.append(
-                EvaluationCrossFoldChoice(
-                    identity=EvaluationCrossFoldIdentity(members=members),
-                    display_name=display_name,
-                    run_label=f"Run {run_index + 1}",
-                    evaluation_splits=("test",),
-                    fold_count=len(members),
-                    sample_count=sample_count,
-                )
-            )
-    return tuple(choices)
-
-
-def _cross_fold_sample_count(
-    cohort: list[tuple[int, Any]],
-    run_lists: list[list[Any]],
-    *,
-    run_index: int,
-) -> int | None:
-    masks: list[np.ndarray] = []
-    output_width: int | None = None
-    class_labels: dict[Any, Any] | None = None
-    mask_shape: tuple[int, ...] | None = None
-    sample_count = 0
-    for (_plan_index, plan), runs in zip(cohort, run_lists, strict=True):
-        run = runs[run_index]
-        if not _run_finished(run):
-            return None
-        plan_dataset = getattr(plan, "dataset", None)
-        dataset = getattr(run, "dataset", None) or plan_dataset
-        if dataset is not plan_dataset:
-            return None
-        mask = np.asarray(getattr(dataset, "test_mask", None))
-        if mask.ndim != 1 or mask.dtype.kind != "b" or not mask.any():
-            return None
-        if mask_shape is None:
-            mask_shape = mask.shape
-        elif mask.shape != mask_shape:
-            return None
-        record = EvaluationRenderPublisher._record_for_split(run, "test")
-        if record is None:
-            return None
-        labels = np.asarray(getattr(record, "label", None))
-        outputs = np.asarray(getattr(record, "output", None))
-        expected_count = int(np.count_nonzero(mask))
-        if (
-            labels.ndim != 1
-            or outputs.ndim != 2
-            or labels.shape[0] != expected_count
-            or outputs.shape[0] != expected_count
-        ):
-            return None
-        if output_width is None:
-            output_width = int(outputs.shape[1])
-        elif outputs.shape[1] != output_width:
-            return None
-        current_labels = dict(_class_labels(run, plan))
-        if not current_labels or len(current_labels) != output_width:
-            return None
-        if class_labels is None:
-            class_labels = current_labels
-        elif current_labels != class_labels:
-            return None
-        if any(np.any(mask & previous) for previous in masks):
-            return None
-        masks.append(mask)
-        sample_count += expected_count
-    return sample_count if sample_count > 0 else None
+    return tuple(choice for choice, _ in admitted_cross_fold_runs(plans, _plan_runs))
 
 
 __all__ = [
@@ -1337,7 +956,6 @@ __all__ = [
     "EvaluationSelectionIdentity",
     "EvaluationSummaryIdentity",
     "build_evaluation_cross_fold_choices",
-    "build_evaluation_model_summary_result",
     "build_prepared_evaluation_model_summary",
     "prepare_evaluation_model_summary",
 ]

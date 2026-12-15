@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from XBrainLab.backend.training.lifecycle import DATA_SPLITTING_REQUIREMENT
+
 from .training_runtime import TrainingProjectionReadPort
 
 
@@ -31,6 +33,9 @@ class TrainingStateReadModel:
             model_name = getattr(target_model, "__name__", "Unknown model")
             is_active_plan = training and current_index == plan_idx
             records = list(plan.get_plans())
+            current_repeat = (
+                plan.get_training_repeat() if is_active_plan and records else None
+            )
             for run_idx, record in enumerate(records):
                 history.append(
                     {
@@ -42,11 +47,8 @@ class TrainingStateReadModel:
                         "run_name": f"{run_idx + 1}",
                         "model_name": str(model_name),
                         "is_active": is_active_plan,
-                        "is_current_run": self._is_current_run(
-                            plan,
-                            record,
-                            is_active_plan,
-                        ),
+                        "is_current_run": is_active_plan
+                        and current_repeat == getattr(record, "repeat", None),
                     },
                 )
         return history
@@ -55,26 +57,9 @@ class TrainingStateReadModel:
         context = self._training_runtime.resource_context()
         missing: list[str] = []
         if not context.datasets:
-            missing.append("Data Splitting")
+            missing.append(DATA_SPLITTING_REQUIREMENT)
         if context.model_holder is None:
             missing.append("Model Selection")
         if context.training_option is None:
             missing.append("Training Settings")
         return missing
-
-    @staticmethod
-    def _is_current_run(plan: Any, record: Any, is_active_plan: bool) -> bool:
-        if not is_active_plan:
-            return False
-        current_repeat = plan.get_training_repeat()
-        return current_repeat == getattr(record, "repeat", None)
-
-
-class EvaluationStateReadModel:
-    """Read evaluation plan state without materializing the evaluation controller."""
-
-    def __init__(self, training_runtime: TrainingProjectionReadPort) -> None:
-        self._training_runtime = training_runtime
-
-    def get_plans(self) -> list[Any]:
-        return list(self._training_runtime.training_plan_holders())

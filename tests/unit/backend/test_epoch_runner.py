@@ -1,210 +1,103 @@
-"""Unit tests for :class:`~XBrainLab.backend.training.epoch_runner.EpochRunner`."""
+"""Training, validation, checkpoint, and stop behavior at an epoch boundary."""
 
-from __future__ import annotations
+from inspect import Parameter, signature
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
-import threading
-from inspect import signature
-from unittest.mock import MagicMock, patch
-
+import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
 from XBrainLab.backend.training.epoch_runner import EpochRunner
-from XBrainLab.backend.training.evaluator import Evaluator
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+from XBrainLab.backend.training.record import RecordKey
 
 
-def _make_loader(n_samples: int = 8, n_features: int = 4, n_classes: int = 2):
-    """Create a tiny DataLoader for testing."""
-    X = torch.randn(n_samples, n_features)
-    y = torch.randint(0, n_classes, (n_samples,))
-    ds = TensorDataset(X, y)
-    return DataLoader(ds, batch_size=4)
+@pytest.fixture
+def batch():
+    features = torch.FloatTensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 1.0]])
+    return features, torch.LongTensor([0, 1, 0, 0])
 
 
-def _make_simple_model(n_features: int = 4, n_classes: int = 2):
-    """Return a trivial linear model."""
-    return torch.nn.Linear(n_features, n_classes)
+@pytest.fixture
+def record(tmp_path):
+    [record] = tiny_cpu_plan(tmp_path, "epoch").get_plans()
+    record.optim.param_groups[0]["lr"] = 0.05
+    return record
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def run_epoch(batch, record):
+    loader = DataLoader(TensorDataset(*batch), batch_size=len(batch[1]))
 
-
-class TestEpochRunner:
-    """Validates the extracted epoch runner."""
-
-    def test_run_completes_without_error(self):
-        """A basic training epoch should complete successfully."""
-        interrupt = threading.Event()
-        runner = EpochRunner(interrupt=interrupt)
-
-        model = _make_simple_model()
-        loader = _make_loader()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        criterion = torch.nn.CrossEntropyLoss()
-        record = MagicMock()
-        record.get_epoch.return_value = 1
-
-        runner.run(
-            model,
+    def run(*, interrupt=None, validation=None, interval=0):
+        EpochRunner(interrupt=interrupt or Event(), checkpoint_epoch=interval).run(
+            record.model,
             loader,
-            None,
-            optimizer,
-            criterion,
+            loader if validation is not None else None,
+            record.optim,
+            record.criterion,
             record,
-            torch.nn.CrossEntropyLoss(),
+            validation if validation is not None else torch.nn.CrossEntropyLoss(),
         )
 
-        record.update_train.assert_called_once()
-        record.update_statistic.assert_called_once()
-        record.step.assert_called_once()
+    return run
 
-    def test_interrupt_stops_training(self):
-        """Setting the interrupt event should abort the batch loop."""
-        interrupt = threading.Event()
-        interrupt.set()  # pre-set → should bail out immediately
-        runner = EpochRunner(interrupt=interrupt)
 
-        model = _make_simple_model()
-        loader = _make_loader()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        criterion = torch.nn.CrossEntropyLoss()
-        record = MagicMock()
+def test_interrupt_preserves_weights_and_skips_the_epoch_record(run_epoch, record):
+    weight = record.model.linear.weight
+    original = weight.detach().clone()
+    stopped = Event()
+    stopped.set()
+    run_epoch(interrupt=stopped)
+    torch.testing.assert_close(weight, original, atol=0, rtol=0)
+    assert record.get_epoch() == 0
+    assert not any(record.train.values())
 
-        runner.run(
-            model,
-            loader,
-            None,
-            optimizer,
-            criterion,
-            record,
-            torch.nn.CrossEntropyLoss(),
+    stopped.clear()
+    run_epoch(interrupt=stopped)
+    assert not weight.equal(original)
+    assert record.get_epoch() == 1
+    assert len(record.train[RecordKey.LOSS]) == 1
+
+
+def test_recorded_validation_uses_the_validation_loss(run_epoch, record, batch):
+    criterion = torch.nn.CrossEntropyLoss(weight=torch.FloatTensor([1.0, 9.0]))
+    run_epoch(validation=criterion)
+    with torch.no_grad():
+        outputs = record.model(batch[0])
+        expected = criterion(outputs, batch[1]).item()
+        assert expected != pytest.approx(
+            torch.nn.functional.cross_entropy(outputs, batch[1]).item()
         )
+    assert record.val[RecordKey.LOSS] == pytest.approx([expected])
 
-        # Should have returned early — no record updates
-        record.update_train.assert_not_called()
-        record.step.assert_not_called()
 
-    def test_validation_loader_triggers_eval(self):
-        """Providing a val_loader should invoke Evaluator.evaluate_metrics."""
-        interrupt = threading.Event()
-        runner = EpochRunner(interrupt=interrupt)
+@pytest.mark.parametrize(
+    ("interval", "epoch", "writes"), [(2, 2, 1), (2, 3, 0), (0, 10, 0)]
+)
+def test_checkpoint_schedule(run_epoch, record, interval, epoch, writes):
+    record.epoch = epoch - 1
+    with patch.object(
+        record, "export_checkpoint", wraps=record.export_checkpoint
+    ) as export:
+        run_epoch(interval=interval)
+    assert record.get_epoch() == epoch
+    assert export.call_count == writes
+    assert (Path(record.target_path) / "record").is_file() is bool(writes)
 
-        model = _make_simple_model()
-        train_loader = _make_loader()
-        val_loader = _make_loader()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        criterion = torch.nn.CrossEntropyLoss()
-        record = MagicMock()
-        record.get_epoch.return_value = 1
 
-        with (
-            patch.object(Evaluator, "compute_auc", return_value=0.5),
-            patch.object(
-                Evaluator,
-                "evaluate_metrics",
-                return_value={"loss": 0.1, "accuracy": 90.0, "auc": 0.5},
-            ) as test_model,
-        ):
-            validation_criterion = torch.nn.CrossEntropyLoss()
-            runner.run(
-                model,
-                train_loader,
-                val_loader,
-                optimizer,
-                criterion,
-                record,
-                validation_criterion,
-            )
-            test_model.assert_called_once()
-            assert test_model.call_args.args[2] is validation_criterion
-            record.update_validation.assert_called_once()
+def test_epoch_checkpoint_selection_excludes_test_loader():
+    parameters = signature(EpochRunner.run).parameters
+    assert "test_loader" not in parameters
+    assert parameters["validation_criterion"].default is Parameter.empty
 
-    def test_checkpoint_called_at_interval(self):
-        """Checkpoint should be exported when epoch matches interval."""
-        interrupt = threading.Event()
-        runner = EpochRunner(interrupt=interrupt, checkpoint_epoch=2)
 
-        model = _make_simple_model()
-        loader = _make_loader()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        criterion = torch.nn.CrossEntropyLoss()
-        record = MagicMock()
-        record.get_epoch.return_value = 2  # divisible by 2
-
-        with patch.object(Evaluator, "compute_auc", return_value=0.5):
-            runner.run(
-                model,
-                loader,
-                None,
-                optimizer,
-                criterion,
-                record,
-                torch.nn.CrossEntropyLoss(),
-            )
-
-        record.export_checkpoint.assert_called_once()
-
-    def test_no_checkpoint_when_disabled(self):
-        """Checkpoint should not be called when checkpoint_epoch is 0."""
-        interrupt = threading.Event()
-        runner = EpochRunner(interrupt=interrupt, checkpoint_epoch=0)
-
-        model = _make_simple_model()
-        loader = _make_loader()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        criterion = torch.nn.CrossEntropyLoss()
-        record = MagicMock()
-        record.get_epoch.return_value = 10
-
-        with patch.object(Evaluator, "compute_auc", return_value=0.5):
-            runner.run(
-                model,
-                loader,
-                None,
-                optimizer,
-                criterion,
-                record,
-                torch.nn.CrossEntropyLoss(),
-            )
-
-        record.export_checkpoint.assert_not_called()
-
-    def test_public_api_does_not_accept_test_loader(self):
-        """Epoch-level checkpoint selection must never inspect the test split."""
-        assert "test_loader" not in signature(EpochRunner.run).parameters
-        assert (
-            signature(EpochRunner.run).parameters["validation_criterion"].default
-            is signature(EpochRunner.run).empty
-        )
-
-    def test_run_does_not_flush_cuda_allocator_after_each_epoch(self):
-        """Allocator cache is retained between epochs and cleared at run boundaries."""
-        interrupt = threading.Event()
-        runner = EpochRunner(interrupt=interrupt)
-        model = _make_simple_model()
-        loader = _make_loader()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        criterion = torch.nn.CrossEntropyLoss()
-        record = MagicMock()
-        record.get_epoch.return_value = 1
-
-        with patch(
-            "XBrainLab.backend.training.epoch_runner.torch.cuda.empty_cache"
-        ) as empty_cache:
-            runner.run(
-                model,
-                loader,
-                None,
-                optimizer,
-                criterion,
-                record,
-                torch.nn.CrossEntropyLoss(),
-            )
-
-        empty_cache.assert_not_called()
+def test_run_keeps_cuda_allocator_between_epochs(run_epoch, record):
+    weight = record.model.linear.weight
+    original = weight.detach().clone()
+    with patch.object(torch.cuda, "empty_cache") as empty_cache:
+        run_epoch()
+    assert not weight.equal(original)
+    empty_cache.assert_not_called()
