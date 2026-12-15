@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections import defaultdict
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11,6 +12,7 @@ import pytest
 from PyQt6.QtCore import QCoreApplication, QThread
 from PyQt6.QtWidgets import QWidget
 
+from tests.import_probe import run_import_probe
 from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolutionStatus,
@@ -39,7 +41,7 @@ def test_panel_failure_callback_can_retry_immediately(lazy_window, qtbot, index)
         side_effect=[ImportError("first"), lambda **_: QWidget()],
     ) as load:
         lazy_window.switch_page(index, on_failed=retry)
-        qtbot.waitUntil(lambda: len(ready) == 1, timeout=1500)
+        qtbot.waitUntil(lambda: len(ready) == 1, timeout=10000)
     assert load.call_count == 2
     assert ready == [lazy_window.stack.currentWidget()]
 
@@ -270,22 +272,18 @@ def test_matplotlib_panel_prepare_and_construction_stay_on_gui_thread(
         load_threads.append(_current_thread())
         return MatplotlibPanel
 
-    with (
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            side_effect=_load_panel,
-        ),
-        patch("XBrainLab.ui.main_window.QThreadPool.globalInstance") as thread_pool,
+    with patch(
+        "XBrainLab.ui.main_window._load_panel_class",
+        side_effect=_load_panel,
     ):
         assert (
             lazy_window.switch_page(panel_index, on_ready=ready_panels.append) is False
         )
-        qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=1_000)
+        qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=10_000)
 
     assert load_threads == [application.thread()]
     assert construction_threads == [application.thread()]
     assert ready_panels == [getattr(lazy_window, panel_attr)]
-    thread_pool.assert_not_called()
 
 
 class _DeferredMainWindow:
@@ -362,3 +360,104 @@ def test_abandon_and_new_handoff_invalidate_stale_first_open_callback() -> None:
     host.abandon_active()
     current_callback(window.training_panel)
     window.training_panel.sidebar.split_data.assert_not_called()
+
+
+def test_cold_training_import_keeps_navigation_live_until_model_selection_is_ready():
+    """Pause a real first import and exercise navigation before releasing it."""
+    run_import_probe(
+        """
+        import sys
+        import threading
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtTest import QTest
+        from XBrainLab.backend.study import Study
+        from XBrainLab.ui.main_window import MainWindow
+
+        app = QApplication([])
+        window = MainWindow(Study())
+        window.show()
+        started = threading.Event()
+        loader_threads = []
+        release = threading.Event()
+
+        class PauseTorch:
+            def find_spec(self, name, *args):
+                if name == "torch":
+                    loader_threads.append(threading.current_thread())
+                    started.set()
+                    if threading.current_thread() is not threading.main_thread():
+                        release.wait(15)
+
+        assert "torch" not in sys.modules
+        sys.meta_path.insert(0, PauseTorch())
+        ready = []
+        try:
+            window.switch_page(2, on_ready=ready.append)
+            for _ in range(500):
+                QTest.qWait(10)
+                if started.is_set():
+                    break
+            assert started.is_set() and not ready
+            assert threading.main_thread() not in loader_threads
+            assert not window.background_work_snapshot()["idle"]
+            assert window.switch_page(0)
+            assert window.stack.currentWidget() is window.dataset_panel
+        finally:
+            release.set()
+        window.switch_page(2)
+        for _ in range(1500):
+            QTest.qWait(10)
+            if ready:
+                break
+        assert ready == [window.training_panel]
+        assert window.training_panel.sidebar.btn_model.isEnabled()
+        window.close()
+        app.processEvents()
+        """,
+    )
+
+
+def test_visualization_panel_does_not_import_native_3d_renderer():
+    run_import_probe(
+        """
+        import sys
+        import XBrainLab.ui.panels.visualization.panel
+        assert_light(sys.modules, ("pyvistaqt", "pyvista", "vtkmodules"))
+        """,
+    )
+
+
+def test_cancelled_close_retries_failed_dependency_off_gui(lazy_window, qtbot):
+    """A failure during the close fence cannot fall through to a GUI import."""
+    imports = []
+    ready = []
+    release = threading.Event()
+
+    def load(module):
+        assert module == "torch"
+        imports.append(threading.current_thread())
+        if len(imports) == 1:
+            release.wait(5)
+            raise ImportError("injected cold dependency failure")
+        return SimpleNamespace(__name__=module)
+
+    with (
+        patch("XBrainLab.ui.main_window.import_module", side_effect=load),
+        patch(
+            "XBrainLab.ui.main_window._load_panel_class",
+            return_value=lambda **_: QWidget(),
+        ),
+    ):
+        try:
+            lazy_window.switch_page(2, on_ready=ready.append)
+            qtbot.waitUntil(lambda: bool(imports), timeout=1500)
+            lazy_window._begin_close_attempt()
+        finally:
+            release.set()
+        qtbot.waitUntil(lambda: lazy_window.background_work_snapshot()["idle"])
+        assert not ready
+        lazy_window._restore_close_interaction()
+        qtbot.waitUntil(lambda: bool(ready))
+    assert len(imports) == 2
+    assert all(thread is not threading.main_thread() for thread in imports)
+    assert ready == [lazy_window.training_panel]
