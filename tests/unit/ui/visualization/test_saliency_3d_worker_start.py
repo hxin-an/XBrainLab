@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import pyvistaqt
 from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtGui import QCloseEvent
@@ -168,7 +169,7 @@ def test_3d_cancelled_commit_cannot_create_a_scene(widget, monkeypatch):
     widget.set_render_commit_guard(guard)
     request_id = _start_engine_for_publication(widget, publication)
     create_interactor = MagicMock()
-    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", create_interactor)
+    monkeypatch.setattr(pyvistaqt, "QtInteractor", create_interactor)
 
     workers[0].signals.result.emit((object(), 1))
     workers[0].signals.finished.emit()
@@ -209,7 +210,7 @@ def _flush_deferred_deletes() -> None:
 
 @pytest.fixture
 def widget(qtbot, monkeypatch):
-    monkeypatch.setattr(plot_3d_view, "pyvistaqt", MagicMock())
+    monkeypatch.setattr(pyvistaqt, "QtInteractor", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
     qtbot.addWidget(instance)
     owner = instance._worker_pool_owner
@@ -268,7 +269,7 @@ def test_3d_engine_start_failure_releases_worker_and_allows_retry(
     if failed_workers:
         [failed_worker] = failed_workers
         with patch.object(
-            plot_3d_view.pyvistaqt,
+            pyvistaqt,
             "QtInteractor",
             side_effect=AssertionError("failed starts must not retain callbacks"),
         ):
@@ -524,7 +525,7 @@ def test_3d_geometry_handoff_failure_is_typed_and_cleaned_once(
     with (
         patch.object(widget, "show_error", wraps=widget.show_error) as show_error,
         patch.object(
-            plot_3d_view.pyvistaqt,
+            pyvistaqt,
             "QtInteractor",
             side_effect=RuntimeError("OpenGL context initialization failed"),
         ),
@@ -597,7 +598,7 @@ def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
     assert widget._engine_request_id == current_request_id
     assert widget._current_publication_generation == current_publication.generation
     with patch.object(
-        plot_3d_view.pyvistaqt,
+        pyvistaqt,
         "QtInteractor",
         side_effect=AssertionError("stale engine result must not build geometry"),
     ):
@@ -726,7 +727,7 @@ def test_new_plot_state_invalidates_old_engine_completion(
     assert widget._current_publication_generation is None
 
     with (
-        patch.object(plot_3d_view.pyvistaqt, "QtInteractor") as interactor,
+        patch.object(pyvistaqt, "QtInteractor") as interactor,
         patch.object(widget, "show_error") as stale_error,
     ):
         old_worker.signals.result.emit((MagicMock(), 1))
@@ -820,7 +821,7 @@ def test_close_invalidates_engine_completion_before_geometry_initialization(
     closed_request_id = widget._engine_request_id
 
     with (
-        patch.object(plot_3d_view.pyvistaqt, "QtInteractor") as interactor,
+        patch.object(pyvistaqt, "QtInteractor") as interactor,
         patch.object(widget, "_do_3d_plot_if_alive") as render,
         patch.object(widget, "show_error") as show_error,
     ):
@@ -931,7 +932,7 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
 def test_deferred_delete_is_consumed_when_native_interactor_close_fails(
     monkeypatch,
 ):
-    monkeypatch.setattr(plot_3d_view, "pyvistaqt", MagicMock())
+    monkeypatch.setattr(pyvistaqt, "QtInteractor", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
 
     plotter = NativeInteractor(instance, failure="close")

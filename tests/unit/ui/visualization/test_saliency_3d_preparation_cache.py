@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import pyvistaqt
 from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtWidgets import QWidget
 
@@ -249,7 +250,7 @@ def test_cached_engine_failure_releases_scene_key_for_identical_retry(
     publication = _publication(generation=33)
     prepared = (object(), 2)
     widget._active_scene_key = ("previous-scene",)
-    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", QWidget)
+    monkeypatch.setattr(pyvistaqt, "QtInteractor", QWidget)
     monkeypatch.setattr(
         widget,
         "_cached_prepared_engine",
