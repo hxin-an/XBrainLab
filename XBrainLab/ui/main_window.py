@@ -9,8 +9,10 @@ import sys
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from threading import RLock
+from types import ModuleType
 from typing import Any, cast
 from uuid import uuid4
 
@@ -70,8 +72,13 @@ from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
     present_unexpected_error,
 )
-from XBrainLab.ui.core.worker import Worker, worker_error_details
-from XBrainLab.ui.panel_navigation import PanelPreparationFailure
+from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, worker_error_details
+from XBrainLab.ui.panel_navigation import (
+    PANEL_DATASET,
+    PANEL_PREPROCESS,
+    PANEL_TRAINING,
+    PanelPreparationFailure,
+)
 from XBrainLab.ui.product_language import workflow_stage_hint
 from XBrainLab.ui.refresh_coordinator import refresh_after_navigation
 from XBrainLab.ui.status import transient_status_remaining_ms
@@ -120,6 +127,7 @@ class _PanelSpec:
     module: str
     class_name: str
     background_import_safe: bool = True
+    dependency: str | None = None
 
 
 _PANEL_SPECS: tuple[_PanelSpec, ...] = (
@@ -141,6 +149,7 @@ _PANEL_SPECS: tuple[_PanelSpec, ...] = (
         "XBrainLab.ui.panels.training.panel",
         "TrainingPanel",
         background_import_safe=False,
+        dependency="torch",
     ),
     _PanelSpec(
         "evaluation_panel",
@@ -155,6 +164,7 @@ _PANEL_SPECS: tuple[_PanelSpec, ...] = (
         "XBrainLab.ui.panels.visualization.panel",
         "VisualizationPanel",
         background_import_safe=False,
+        dependency="scipy.signal",
     ),
 )
 
@@ -166,7 +176,7 @@ _LAZY_IMPORT_LOCK = RLock()
 
 
 def _load_panel_class(module_name: str, class_name: str) -> Any:
-    """Load a workflow panel class only when the panel is first opened."""
+    """Import a panel class without constructing its widgets."""
     with _LAZY_IMPORT_LOCK:
         module = import_module(module_name)
     return getattr(module, class_name)
@@ -239,6 +249,7 @@ class _PanelPreparation(QObject):
         self.index = index
         self._window_ref = weakref.ref(window)
         self.worker: Worker | None = None
+        self.speculative = False
         self._failure: tuple | None = None
         self._panel_class: Any = None
 
@@ -294,7 +305,7 @@ class _PanelPreparation(QObject):
         if (window := self._active_window()) is not None:
             window._panel_preparation = None
             QTimer.singleShot(0, window._start_next_panel_prepare)
-            if self._failure is not None:
+            if self._failure is not None and not self.speculative:
                 window._on_panel_prepare_error(self.index, self._failure)
             elif self._panel_class is not None:
                 window._on_panel_prepare_result(self.index, self._panel_class)
@@ -350,6 +361,8 @@ class MainWindow(QMainWindow):
 
         self.agent_manager = None
         self._loaded_panel_indices: set[int] = set()
+        self._dependency_workers: dict[int, PythonThreadWorker] = {}
+        self._ready_dependencies: set[str] = set()
         self._startup_prewarm_worker = None
         self._panel_preparation: _PanelPreparation | None = None
         self._panel_prepare_queue: list[int] = []
@@ -702,8 +715,8 @@ class MainWindow(QMainWindow):
             return
 
         refresh_after_navigation(self, index)
-        self._repaint_navigation_surface()
-        QTimer.singleShot(0, self._repaint_navigation_surface)
+        # Let Qt coalesce navigation, panel and chart invalidations in one paint.
+        self.stack.update()
         if has_real_application_context(self):
             self._restore_application_publication_status()
         elif self.agent_manager is None:
@@ -721,24 +734,90 @@ class MainWindow(QMainWindow):
             self._schedule_panel_materialization(index)
             return
         pending = self._panel_preparation
-        if index in self._panel_prepare_queue or (
-            pending is not None and pending.index == index
+        if pending is not None and pending.index == index:
+            pending.speculative = False
+            return
+        if index in self._panel_prepare_queue:
+            return
+        self._panel_prepare_queue.append(index)
+        self._start_next_panel_prepare()
+
+    def _prewarm_analysis(self) -> None:
+        """Use the time after data import, without constructing hidden widgets."""
+        current = self._last_rendered_application_publication
+        if (
+            self._closing_in_progress
+            or current is None
+            or not current.usable
+            or not current.state.raw.loaded
         ):
             return
-        if self._startup_prewarm_worker is not None or pending is not None:
-            self._panel_prepare_queue.append(index)
-            return
-        self._start_panel_prepare(index)
+        self._warm_panel_dependency(PANEL_TRAINING)
+        # Preprocess already loads scipy.signal for both PSD and Visualization.
+        if (
+            self.stack.currentIndex() == PANEL_DATASET
+            and self._panel_preparation is None
+            and not self._panel_prepare_queue
+            and self._startup_prewarm_worker is None
+            and PANEL_PREPROCESS not in self._loaded_panel_indices
+            and PANEL_PREPROCESS not in self._prepared_panel_classes
+        ):
+            self._start_panel_prepare(PANEL_PREPROCESS, speculative=True)
 
-    def _start_panel_prepare(self, index: int) -> None:
+    def _warm_panel_dependency(self, index: int) -> None:
+        """Prepare CPU libraries independently, never importing widgets here."""
+        module = _PANEL_SPECS[index].dependency
+        if (
+            not module
+            or self._closing_in_progress
+            or index in self._dependency_workers
+            or module in self._ready_dependencies
+        ):
+            return
+        try:
+            # PyTorch autograd can crash when PyQt reuses a pool thread for import.
+            worker = PythonThreadWorker(import_module, module, name=f"load-{module}")
+            worker.signals.result.connect(self._dependency_loaded)
+            worker.signals.finished.connect(partial(self._dependency_finished, index))
+            self._dependency_workers[index] = worker
+            worker.start()
+        except Exception as exc:
+            self._dependency_workers.pop(index, None)
+            if index in self._panel_prepare_queue:
+                self._panel_prepare_queue.remove(index)
+                self._on_panel_prepare_error(index, (type(exc), exc))
+            else:
+                logger.debug("Could not prewarm %s", module, exc_info=True)
+
+    @pyqtSlot(object)
+    def _dependency_loaded(self, module: ModuleType) -> None:
+        # sys.modules also contains imports still executing in another thread.
+        self._ready_dependencies.add(module.__name__)
+
+    def _dependency_finished(self, index: int) -> None:
+        """Only the requesting page waits. Failed imports remain retryable."""
+        self._dependency_workers.pop(index)
+        if sip.isdeleted(self) or self._closing_in_progress:
+            return
+        module = _PANEL_SPECS[index].dependency
+        if (
+            module not in self._ready_dependencies
+            and index in self._panel_prepare_queue
+        ):
+            self._panel_prepare_queue.remove(index)
+            self._show_panel_prepare_failure(index)
+        self._start_next_panel_prepare()
+
+    def _start_panel_prepare(self, index: int, *, speculative: bool = False) -> None:
         """Serialize imports and release ownership even if submission fails."""
         preparation = _PanelPreparation(self, index)
+        preparation.speculative = speculative
         self._panel_preparation = preparation
         try:
             preparation.start()
         except Exception as exc:
+            preparation.handle_error((type(exc), exc))
             preparation.handle_finished()
-            self._on_panel_prepare_error(index, (type(exc), exc))
 
     def _start_next_panel_prepare(self) -> None:
         """Start the next valid first-open request after prior ownership ends."""
@@ -748,8 +827,17 @@ class MainWindow(QMainWindow):
             or self._panel_preparation is not None
         ):
             return
-        while self._panel_prepare_queue:
-            index = self._panel_prepare_queue.pop(0)
+        for index in tuple(self._panel_prepare_queue):
+            if index in self._dependency_workers:
+                continue
+            module = _PANEL_SPECS[index].dependency
+            if module and module not in self._ready_dependencies:
+                # Submission can fail and its callback can immediately re-enter.
+                # Revisit other pages with a fresh queue, never a stale snapshot.
+                QTimer.singleShot(0, self._start_next_panel_prepare)
+                self._warm_panel_dependency(index)
+                return
+            self._panel_prepare_queue.remove(index)
             if (
                 index in self._loaded_panel_indices
                 or index in self._panel_materialization_pending
@@ -757,8 +845,7 @@ class MainWindow(QMainWindow):
             ):
                 continue
             self._start_panel_prepare(index)
-            if self._panel_preparation is not None:
-                return
+            return
 
     def _on_panel_prepare_result(self, index: int, panel_class: Any) -> None:
         """Cache a prepared class and queue QWidget creation on the GUI thread."""
@@ -843,19 +930,6 @@ class MainWindow(QMainWindow):
 
         QTimer.singleShot(0, _materialize_if_alive)
 
-    def _repaint_navigation_surface(self) -> None:
-        """Flush page and navigation paints after a stacked-page transition."""
-        for button in self.nav_btns:
-            button.updateGeometry()
-            button.repaint()
-        current = self.stack.currentWidget()
-        if current is not None:
-            current.updateGeometry()
-            current.repaint()
-            for right_panel in current.findChildren(QWidget, "RightPanel"):
-                if right_panel.isVisible():
-                    right_panel.repaint()
-
     def _render_application_view_publication(
         self,
         publication: ApplicationViewPublication,
@@ -871,7 +945,14 @@ class MainWindow(QMainWindow):
             return False
         shell_rendered = self._show_application_publication_status(publication)
         if shell_rendered:
+            previous = self._last_rendered_application_publication
             self._last_rendered_application_publication = publication
+            if (
+                publication.usable
+                and publication.state.raw.loaded
+                and not (previous and previous.usable and previous.state.raw.loaded)
+            ):
+                QTimer.singleShot(0, self._prewarm_analysis)
         panels_rendered = all(
             self._panel_rendered_application_revision(index, publication.revision)
             for index in tuple(self._loaded_panel_indices)
@@ -914,7 +995,7 @@ class MainWindow(QMainWindow):
         transient_remaining_ms = transient_status_remaining_ms(status_bar)
         if transient_remaining_ms > 0:
             self._application_status_restore_timer.start(transient_remaining_ms + 1)
-            status_bar.repaint()
+            status_bar.update()
             return True
         self._application_status_restore_timer.stop()
         message = self._application_publication_status_message(
@@ -922,7 +1003,7 @@ class MainWindow(QMainWindow):
             training_page=self.stack.currentIndex() == 2,
         )
         status_bar.showMessage(message)
-        status_bar.repaint()
+        status_bar.update()
         return status_bar.currentMessage() == message
 
     @staticmethod
@@ -1713,6 +1794,7 @@ class MainWindow(QMainWindow):
         remaining_workers = (
             startup_workers
             + panel_workers
+            + len(self._dependency_workers)
             + command_workers
             + int(not visualization_idle)
             + evaluation_workers

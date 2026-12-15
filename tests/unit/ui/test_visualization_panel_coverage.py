@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import pyvistaqt
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QRunnable, QSignalBlocker, Qt, QThreadPool
 from PyQt6.QtWidgets import QApplication, QLabel
@@ -842,7 +843,7 @@ def _select_recorded_3d_tab(panel, monkeypatch):
         "_interactive_3d_runtime_available",
         staticmethod(lambda: (True, "")),
     )
-    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", RecordingInteractor)
+    monkeypatch.setattr(pyvistaqt, "QtInteractor", RecordingInteractor)
     with QSignalBlocker(panel.tabs):
         panel.tabs.setCurrentIndex(3)
 

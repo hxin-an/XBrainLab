@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import pyvistaqt
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QLabel, QPushButton
@@ -515,9 +516,7 @@ class TestSaliency3DPlotWidget:
         plotter = MagicMock()
         with (
             patch.object(Saliency3D, "prepare_engine") as prepare,
-            patch(
-                "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head.pv.Plotter"
-            ) as new_plotter,
+            patch("pyvista.Plotter") as new_plotter,
         ):
             scene = Saliency3D(
                 plotter=plotter,
@@ -550,17 +549,13 @@ class TestSaliency3DPlotWidget:
         assert plotter.add_mesh.call_count == 2
 
     def test_creates(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             w = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(w)
             assert isinstance(w, Saliency3DPlotWidget)
 
     def test_render_data_does_not_replace_application_coverage(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             with patch.object(widget, "_start_3d_engine_worker") as start_engine:
@@ -638,9 +633,7 @@ class TestSaliency3DPlotWidget:
         assert widget.plot_layout.count() == 0
 
     def test_3d_scene_actions_are_owned_by_the_sidebar(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             widget.resize(900, 600)
@@ -651,9 +644,7 @@ class TestSaliency3DPlotWidget:
         assert widget.time_slider.parentWidget() is widget.scene_controls
 
     def test_terminal_publication_starts_one_3d_scene_update(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             publication = single_channel_publication()
@@ -680,9 +671,7 @@ class TestSaliency3DPlotWidget:
         self,
         qtbot,
     ):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             classes = [
@@ -721,9 +710,7 @@ class TestSaliency3DPlotWidget:
 
     def test_update_plot_blocks_offscreen_before_qtinteractor(self, qtbot, monkeypatch):
         monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ) as pyvistaqt:
+        with patch("pyvistaqt.QtInteractor") as interactor:
             from PyQt6.QtWidgets import QLabel
 
             w = Saliency3DPlotWidget(parent=None)
@@ -732,7 +719,7 @@ class TestSaliency3DPlotWidget:
 
             w.update_plot(single_channel_publication(), False)
 
-            pyvistaqt.QtInteractor.assert_not_called()
+            interactor.assert_not_called()
             visible_labels = [
                 label.text()
                 for label in w.findChildren(QLabel)
@@ -745,9 +732,7 @@ class TestSaliency3DPlotWidget:
     @pytest.fixture
     def class_selector(self, qtbot):
         with (
-            patch(
-                "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-            ),
+            patch("pyvistaqt.QtInteractor"),
             patch.object(
                 Saliency3DPlotWidget,
                 "_interactive_3d_runtime_available",
@@ -831,7 +816,7 @@ class TestSaliency3DPlotWidget:
             return plotter
 
         monkeypatch.setattr(plot_3d_view, "subprocess", SimpleNamespace(run=probe))
-        monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", create_interactor)
+        monkeypatch.setattr(pyvistaqt, "QtInteractor", create_interactor)
         widget = plot_3d_view.Saliency3DPlotWidget(parent=None)
         qtbot.addWidget(widget)
         widget.set_saliency_coverage(method_coverage())
@@ -887,9 +872,7 @@ class TestSaliency3DPlotWidget:
         np.testing.assert_allclose(absolute, [2.0] * 3)
 
     def test_do_3d_plot_reports_scene_failure_without_raw_details(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             from PyQt6.QtWidgets import QLabel, QWidget
 
             class FailedSaliency:
@@ -938,9 +921,7 @@ class TestSaliency3DPlotWidget:
             )
 
     def test_exact_3d_plot_ignores_deleted_widget(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             from PyQt6.QtWidgets import QWidget
 
             w = Saliency3DPlotWidget(parent=None)
@@ -962,9 +943,7 @@ class TestSaliency3DPlotWidget:
                 )
 
     def test_superseded_3d_request_cannot_render_into_newer_plotter(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             from PyQt6.QtWidgets import QWidget
 
             widget = Saliency3DPlotWidget(parent=None)
@@ -991,9 +970,7 @@ class TestSaliency3DPlotWidget:
             assert widget.plot_layout.indexOf(newer_plotter) >= 0
 
     def test_do_3d_plot_passes_exact_prepared_engine_to_scene(self, qtbot):
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
-        ):
+        with patch("pyvistaqt.QtInteractor"):
             from PyQt6.QtWidgets import QWidget
 
             captured_kwargs = {}

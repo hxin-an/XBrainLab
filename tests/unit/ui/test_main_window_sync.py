@@ -48,6 +48,7 @@ from XBrainLab.ui.application_publication_renderer import (
     DesktopApplicationPublicationRenderer,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
+from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
 
@@ -1057,7 +1058,8 @@ def test_cancelled_close_resumes_pending_panel_request(lazy_window, stage, qtbot
     def panel(**kwargs):
         return QWidget(kwargs["parent"])
 
-    index = 2 if stage == "gui" else 1
+    # Evaluation uses GUI-only preparation without a compute prerequisite.
+    index = 3 if stage == "gui" else 1
     with (
         _capture_worker_starts() as start,
         patch("XBrainLab.ui.main_window._load_panel_class", return_value=panel),
@@ -1956,7 +1958,7 @@ def test_navigation_refreshes_first_open_on_gui_thread_without_blocking(
         assert ready_panels == [(panel, panel, "Refreshed")]
 
 
-@pytest.mark.parametrize("index", [1, 2], ids=["background", "gui"])
+@pytest.mark.parametrize("index", [1, 3], ids=["background", "gui"])
 def test_panel_prepare_result_is_dropped_after_window_deletion(
     lazy_window, qtbot, index
 ):
@@ -2082,3 +2084,74 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
     assert second_manager.chat_dock.isVisible() is True
     assert window.agent_manager is second_manager
     assert window.ai_btn.isChecked() is True
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
+    lazy_window, qtbot, requested
+):
+    window = lazy_window
+    state = ApplicationStateSnapshot.empty()
+    state = replace(state, raw=replace(state.raw, loaded=True, count=1))
+    publication = ApplicationViewPublication(1, state, build_capability_policy(state))
+    failures = []
+    with (
+        _capture_worker_starts() as start,
+        patch.object(PythonThreadWorker, "start", autospec=True) as dependency,
+    ):
+        window._render_application_view_publication(publication)
+        window._render_application_view_publication(publication)
+        qtbot.waitUntil(lambda: start.called and dependency.called)
+        assert window.stack.currentIndex() == 0
+        assert not window._loaded_panel_indices
+        status = window.statusBar().currentMessage()
+        if requested:
+            window.switch_page(1, on_failed=failures.append)
+        start.assert_called_once()
+        dependency.assert_called_once()
+        for worker in (start.call_args.args[0], dependency.call_args.args[0]):
+            worker.signals.error.emit((ImportError, ImportError("unavailable")))
+            worker.signals.finished.emit()
+        assert window.background_work_snapshot()["idle"]
+        if requested:
+            assert [failure.panel_index for failure in failures] == [1]
+        else:
+            assert window.statusBar().currentMessage() == status
+        window.switch_page(1)
+        assert start.call_count == 2
+        retry = start.call_args.args[0]
+        retry.signals.result.emit(lambda **kwargs: QWidget(kwargs["parent"]))
+        retry.signals.finished.emit()
+        qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices)
+        assert window.stack.currentWidget() is window.preprocess_panel
+
+
+def test_dependency_submission_failure_allows_immediate_retry_with_another_page_queued(
+    lazy_window, qtbot
+):
+    window = lazy_window
+    ready = []
+    window._startup_prewarm_worker = object()
+    window.switch_page(
+        2, on_failed=lambda _: window.switch_page(2, on_ready=ready.append)
+    )
+    window.switch_page(3)
+    with (
+        patch.object(PythonThreadWorker, "start", autospec=True) as start,
+        patch(
+            "XBrainLab.ui.main_window._load_panel_class",
+            return_value=lambda **_: QWidget(),
+        ),
+    ):
+        start.side_effect = [RuntimeError("thread unavailable"), None]
+        window._startup_prewarm_worker = None
+        window._start_next_panel_prepare()
+        qtbot.waitUntil(lambda: start.call_count == 2)
+        retry = start.call_args.args[0]
+        retry.signals.result.emit(SimpleNamespace(__name__="torch"))
+        retry.signals.finished.emit()
+        qtbot.waitUntil(lambda: bool(ready))
+    assert ready == [window.training_panel]
+    assert window.stack.currentWidget() is window.training_panel
+    assert 3 in window._prepared_panel_classes
+    assert window.background_work_snapshot()["idle"]

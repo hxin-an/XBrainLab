@@ -10,7 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar, cast
 
-import pyvistaqt
 from PyQt6 import sip
 from PyQt6.QtCore import (
     QEvent,
@@ -886,6 +885,8 @@ class Saliency3DPlotWidget(QWidget):
                     request_id, publication_generation
                 ):
                     return
+                import pyvistaqt  # noqa: PLC0415
+
                 self.plotter_widget = cast(
                     QWidget,
                     pyvistaqt.QtInteractor(self.plot_container),

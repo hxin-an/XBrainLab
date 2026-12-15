@@ -1,13 +1,18 @@
-import contextlib
-from typing import Any, cast
+from __future__ import annotations
 
-import pyvista as pv
+import contextlib
+from typing import TYPE_CHECKING, Any, cast
+
 from matplotlib import colormaps
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
 from XBrainLab.ui.styles.theme import Theme
+
+if TYPE_CHECKING:
+    import pyvista as pv
+
+    from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
 
 bgcolor = Theme.BACKGROUND_MID
 mesh_scale_scalar = 0.8
@@ -47,6 +52,10 @@ class Saliency3D:
         method="Gradient",
         absolute=False,
     ) -> tuple[Saliency3DEngine, int]:
+        from XBrainLab.backend.visualization.saliency_3d_engine import (  # noqa: PLC0415
+            Saliency3DEngine,
+        )
+
         engine = Saliency3DEngine(mesh_scale_scalar=mesh_scale_scalar)
         channel_count = engine.process_data(
             render_data,
@@ -57,6 +66,8 @@ class Saliency3D:
         return engine, int(channel_count)
 
     def _init_actors(self):
+        import pyvista as pv  # noqa: PLC0415
+
         # Create channel spheres
         if self.engine.pos_on_3d is None:
             self.chs = []
