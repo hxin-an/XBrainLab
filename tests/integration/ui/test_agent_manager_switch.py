@@ -21,14 +21,16 @@ def test_navigation_completion_ignores_cancelled_turn_but_reports_live_rejection
     manager = test_app.agent_manager
     assert manager is not None
     runtime = manager.assistant_runtime
-    callbacks = []
+    requests = []
     notices = []
     terminals = []
-    monkeypatch.setattr(
-        manager,
-        "_open_assistant_panel_target",
-        lambda _target, *, view_mode, on_terminal: callbacks.append(on_terminal),
-    )
+
+    def defer_navigation(
+        target, *, view_mode, auto_accept_resource_warning, on_terminal
+    ):
+        requests.append((target, view_mode, auto_accept_resource_warning, on_terminal))
+
+    monkeypatch.setattr(manager, "_open_assistant_panel_target", defer_navigation)
     monkeypatch.setattr(manager, "_show_low_priority_notice", notices.append)
     try:
         assert runtime.start_diagnostics()
@@ -41,7 +43,11 @@ def test_navigation_completion_ignores_cancelled_turn_but_reports_live_rejection
             False,
             "",
         )
-        qtbot.waitUntil(lambda: len(callbacks) == 1)
+        qtbot.waitUntil(lambda: len(requests) == 1)
+        target, view_mode, skip_warning, complete = requests[0]
+        assert target is AssistantPanelTarget.VISUALIZATION
+        assert view_mode == "3d_plot"
+        assert skip_warning is False
         if cancel_before_completion:
             manager.stop_generation()
             qtbot.waitUntil(lambda: len(terminals) == 1 and not runtime.turn_in_flight)
@@ -53,7 +59,7 @@ def test_navigation_completion_ignores_cancelled_turn_but_reports_live_rejection
                 runtime.dispatcher, "resolve_panel_navigation", lambda *_a, **_k: False
             )
 
-        callbacks[0](True)
+        complete(True)
 
         if cancel_before_completion:
             assert notices == []
