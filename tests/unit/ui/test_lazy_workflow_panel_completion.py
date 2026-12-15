@@ -370,12 +370,15 @@ def test_cold_training_import_keeps_navigation_live_until_model_selection_is_rea
         import threading
         from PyQt6.QtWidgets import QApplication
         from PyQt6.QtTest import QTest
+        from scripts.validation.ui_navigation import open_workflow_panel
         from XBrainLab.backend.study import Study
         from XBrainLab.ui.main_window import MainWindow
 
         app = QApplication([])
         window = MainWindow(Study())
         window.show()
+        # Reuse of the previous PyQt worker crashed torch autograd on Linux.
+        open_workflow_panel(window, 1, timeout_ms=15000)
         started = threading.Event()
         loader_threads = []
         release = threading.Event()

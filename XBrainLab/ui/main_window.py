@@ -72,7 +72,7 @@ from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
     present_unexpected_error,
 )
-from XBrainLab.ui.core.worker import Worker, worker_error_details
+from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, worker_error_details
 from XBrainLab.ui.panel_navigation import (
     PANEL_DATASET,
     PANEL_PREPROCESS,
@@ -361,7 +361,7 @@ class MainWindow(QMainWindow):
 
         self.agent_manager = None
         self._loaded_panel_indices: set[int] = set()
-        self._dependency_workers: dict[int, Worker] = {}
+        self._dependency_workers: dict[int, PythonThreadWorker] = {}
         self._ready_dependencies: set[str] = set()
         self._startup_prewarm_worker = None
         self._panel_preparation: _PanelPreparation | None = None
@@ -775,11 +775,12 @@ class MainWindow(QMainWindow):
         ):
             return
         try:
-            worker = Worker(import_module, module)
+            # PyTorch autograd can crash when PyQt reuses a pool thread for import.
+            worker = PythonThreadWorker(import_module, module, name=f"load-{module}")
             worker.signals.result.connect(self._dependency_loaded)
             worker.signals.finished.connect(partial(self._dependency_finished, index))
             self._dependency_workers[index] = worker
-            _require_global_thread_pool().start(worker)
+            worker.start()
         except Exception as exc:
             self._dependency_workers.pop(index, None)
             if index in self._panel_prepare_queue:

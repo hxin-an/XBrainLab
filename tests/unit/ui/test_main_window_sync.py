@@ -48,6 +48,7 @@ from XBrainLab.ui.application_publication_renderer import (
     DesktopApplicationPublicationRenderer,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
+from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
 
@@ -2094,19 +2095,21 @@ def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
     state = replace(state, raw=replace(state.raw, loaded=True, count=1))
     publication = ApplicationViewPublication(1, state, build_capability_policy(state))
     failures = []
-    with _capture_worker_starts() as start:
+    with (
+        _capture_worker_starts() as start,
+        patch.object(PythonThreadWorker, "start", autospec=True) as dependency,
+    ):
         window._render_application_view_publication(publication)
         window._render_application_view_publication(publication)
-        qtbot.waitUntil(lambda: start.call_count >= 2)
-        assert start.call_count == 2
+        qtbot.waitUntil(lambda: start.called and dependency.called)
         assert window.stack.currentIndex() == 0
         assert not window._loaded_panel_indices
         status = window.statusBar().currentMessage()
         if requested:
             window.switch_page(1, on_failed=failures.append)
-        assert start.call_count == 2
-        for call in start.call_args_list:
-            worker = call.args[0]
+        start.assert_called_once()
+        dependency.assert_called_once()
+        for worker in (start.call_args.args[0], dependency.call_args.args[0]):
             worker.signals.error.emit((ImportError, ImportError("unavailable")))
             worker.signals.finished.emit()
         assert window.background_work_snapshot()["idle"]
@@ -2115,7 +2118,7 @@ def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
         else:
             assert window.statusBar().currentMessage() == status
         window.switch_page(1)
-        assert start.call_count == 3
+        assert start.call_count == 2
         retry = start.call_args.args[0]
         retry.signals.result.emit(lambda **kwargs: QWidget(kwargs["parent"]))
         retry.signals.finished.emit()
@@ -2134,13 +2137,13 @@ def test_dependency_submission_failure_allows_immediate_retry_with_another_page_
     )
     window.switch_page(3)
     with (
-        _capture_worker_starts() as start,
+        patch.object(PythonThreadWorker, "start", autospec=True) as start,
         patch(
             "XBrainLab.ui.main_window._load_panel_class",
             return_value=lambda **_: QWidget(),
         ),
     ):
-        start.side_effect = [RuntimeError("pool unavailable"), None]
+        start.side_effect = [RuntimeError("thread unavailable"), None]
         window._startup_prewarm_worker = None
         window._start_next_panel_prepare()
         qtbot.waitUntil(lambda: start.call_count == 2)
