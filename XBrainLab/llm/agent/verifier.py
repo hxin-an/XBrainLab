@@ -11,6 +11,8 @@ from typing import Any, NamedTuple
 
 from XBrainLab.llm.tools.result_contract import redact_public_text
 
+from .response_presentation import panel_supports_view
+
 logger = logging.getLogger(__name__)
 
 
@@ -467,6 +469,15 @@ class VerificationLayer:
         result = self._schema.validate(name, params)
         if result.is_valid and name == "apply_bandpass_filter":
             result = _verify_bandpass_range(params)
+        if (
+            result.is_valid
+            and name == "switch_panel"
+            and "view_mode" in params
+            and not panel_supports_view(params.get("panel_name"), params["view_mode"])
+        ):
+            result = VerificationResult(
+                False, "That view is not available in this panel."
+            )
         if result.is_valid:
             return result
 

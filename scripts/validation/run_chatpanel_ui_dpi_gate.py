@@ -235,13 +235,14 @@ def _validate_dpi_content_record(
     confirmation = _mapping(record.get("confirmation"))
     if (
         confirmation.get("visible") is not True
-        or not str(confirmation.get("title") or "").strip()
-        or not (
-            str(confirmation.get("values") or "").strip()
-            or str(confirmation.get("impact") or "").strip()
-        )
+        or confirmation.get("title") != "Start training"
+        or tuple(_sequence(confirmation.get("actions"))) != ("Cancel", "Start training")
+        or confirmation.get("values") != ""
+        or confirmation.get("impact") != ""
     ):
-        failures.append(f"{width}px DPI evidence confirmation card is missing")
+        failures.append(
+            f"{width}px DPI evidence confirmation card is missing or incorrect"
+        )
     regions = _mapping(_mapping(record.get("render_content")).get("regions"))
     if set(regions) != DPI_CONTENT_REGIONS or not render_content_passed(
         {"file": filename, "render_content": record.get("render_content")}

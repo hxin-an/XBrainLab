@@ -273,6 +273,8 @@ def workflow_ui_handoff_route_for(
 
 def build_tool_workflow_handoff(
     params: Mapping[str, object],
+    *,
+    auto_accept_resource_warning: bool = False,
 ) -> WorkflowUiHandoffRequest | None:
     """Validate an untrusted tool request against the registered UI contract."""
     tool_name = params.get("tool_name")
@@ -298,7 +300,9 @@ def build_tool_workflow_handoff(
     route = workflow_ui_handoff_route_for(command)
     if route is not None and route.surface_kind is WorkflowUiHandoffSurfaceKind.ACTION:
         return WorkflowUiHandoffRequest.for_action(
-            command, tool_name=contract.canonical_tool
+            command,
+            tool_name=contract.canonical_tool,
+            auto_accept_resource_warning=auto_accept_resource_warning,
         )
     return WorkflowUiHandoffRequest.for_decision(
         command,
@@ -316,6 +320,7 @@ class WorkflowUiHandoffRequest:
     request_id: str = field(default_factory=lambda: uuid4().hex)
     tool_name: str = ""
     decision_fields: tuple[str, ...] = ()
+    auto_accept_resource_warning: bool = False
 
     def __post_init__(self) -> None:
         _require_typed_enum(
@@ -381,6 +386,7 @@ class WorkflowUiHandoffRequest:
         *,
         tool_name: str = "",
         request_id: str | None = None,
+        auto_accept_resource_warning: bool = False,
     ) -> WorkflowUiHandoffRequest:
         """Build a parameter-free request for one existing product UI action."""
         command = (
@@ -398,6 +404,7 @@ class WorkflowUiHandoffRequest:
             )
         return cls(
             kind=WorkflowUiHandoffKind.ACTION_REQUESTED,
+            auto_accept_resource_warning=auto_accept_resource_warning,
             command=command,
             request_id=uuid4().hex if request_id is None else str(request_id).strip(),
             tool_name=tool_name,

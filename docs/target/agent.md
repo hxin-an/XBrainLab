@@ -272,7 +272,7 @@ semantic rescue 隱藏。
 
 ### Direct preprocessing tools
 
-下列五個工具直接走既有 Preprocess command owner。Raw data 保留，因此不加 Assistant confirmation；
+下列五個工具直接走既有 Preprocess command owner。Raw data 保留，因此 Standard 不加 Assistant confirmation；
 缺少必要參數時用`respond_to_user`請重新提供完整要求，不保存值、不套default、不改走GUI或standard bundle。
 Backend 仍負責 Nyquist、range、state、resource 與 scientific precondition。
 
@@ -299,6 +299,23 @@ Host不得用歷史、RAG、預設或舊receipt補齊；bare值不是沿用上�
 缺值／數值是否屬於要求由模型判斷，Host仍驗參數契約和後端安全邊界，不代替語意判分。
 舊Host補值、bandpass排序、草稿與跨輪來源DTO退出產品路徑；原實驗保留歷史版本身分。
 
+### Assistant 操作確認
+
+Assistant Settings 的 Action confirmation 由使用者設定，模型無法指定。下列工具的個別確認
+描述以 Standard 為準。舊設定或無效值採 Standard。每次要求僅在通過既有准入後適用。
+
+- Always 在每個工具執行或開窗之前詢問。純回覆（含 `respond_to_user`）不詢問。
+- Standard 沿用工具與後端能力指定的確認，包含開始／停止訓練、計算 Saliency、重設前處理和清除訓練紀錄。
+- Never 直接執行，也自動接受訓練和 Saliency 可繼續的資源警告。只准以當次有效憑證重送一次。
+  硬性阻擋、無效憑證或再次警告不得自動繼續。Assistant 開啟 3D Plot 時也略過 GPU 記憶體提醒。
+
+確認卡顯示操作名稱、適用參數及按鈕。重設前處理和清除訓練紀錄以紅色標示並說明後果。
+資源警告及工作流程變更提示仍依實際狀態顯示。
+
+模式不取代 GUI 內的必要選項或手動操作確認，不改變發佈版本、訓練身分與資料檢查。
+送出時鎖定該次要求的設定。已送出的確認仍須處理，不因設定改變而自動放行。
+無模型的工具診斷腳本仍依原本的 Standard 規則執行。
+
 ### Lifecycle tools
 
 | Tool | Parameters | Published stage | Confirmation／terminal |
@@ -323,7 +340,7 @@ Confirmation、resource receipt、generation token與 filesystem path 都由 tru
 `compute_saliency`是唯一可由Assistant提出的analysis execution tool：
 
 - 參數固定為空object，只在`trained`stage發布。
-- 一律先使用既有Assistant confirmation card；取消後不得執行或continuation。
+- Standard 與 Always 先使用既有Assistant confirmation card；取消後不得執行或continuation。
 - 批准後開啟Visualization的Saliency Map，使用該panel當下合法的completed run、method與settings；
   模型不選擇也不保存這些值。
 - 執行仍由既有VisualizationPanel、ApplicationService／AnalysisService與resource confirmation擁有；

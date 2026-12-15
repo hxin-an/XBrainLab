@@ -32,10 +32,11 @@ class AgentConfirmationResolutionStatus(str, Enum):
 
 
 _COMMAND_IMPACT_TEXT = {
-    "start_training": (
-        "Starts a potentially long GPU or CPU job using the configured resources. "
-        "You can stop it after it starts."
+    "reset_preprocessing": (
+        "Removes preprocessing steps and derived results. "
+        "Keeps the original recordings."
     ),
+    "clear_training_history": "Removes all training plans and runs from this study.",
 }
 _HIGH_IMPACT_DECISION_BOUNDARIES = frozenset(
     {"high_impact", "high_impact_setting_change"}
@@ -116,7 +117,7 @@ class AgentConfirmationRisk:
             if typed_high_impact and not decision_boundary
             else decision_boundary
         )
-        impact_text = _COMMAND_IMPACT_TEXT.get(command)
+        impact_text = _COMMAND_IMPACT_TEXT.get(command) if destructive else None
         return cls(
             destructive=destructive,
             high_impact=typed_high_impact,
@@ -209,7 +210,13 @@ class AgentConfirmationRequest:
         command = _require_text(command_name, "Confirmation command")
         if not isinstance(destructive, bool):
             raise TypeError("Confirmation destructive flag must be a boolean.")
-        typed_risk = risk or AgentConfirmationRisk(destructive=destructive)
+        typed_risk = risk or AgentConfirmationRisk.from_policy(
+            command_name=command,
+            destructive=destructive,
+            high_impact=False,
+            long_running=False,
+            decision_boundary=None,
+        )
         if not isinstance(typed_risk, AgentConfirmationRisk):
             raise TypeError("Confirmation risk must use the typed risk contract.")
         if typed_risk.destructive is not destructive:

@@ -171,6 +171,21 @@ def test_registered_gui_tools_reach_their_existing_surface(
     attrgetter(expected_method)(window).assert_called_once_with()
 
 
+def test_auto_approval_scoped_to_saliency_handoff():
+    window = _main_window()
+    host = WorkflowUiHandoffHost(window)
+    compute = window.visualization_panel.compute_saliency
+    host.open(
+        WorkflowUiHandoffRequest.for_action(
+            "saliency", auto_accept_resource_warning=True
+        )
+    )
+    compute.assert_called_once_with(auto_accept_resource_warning=True)
+    compute.reset_mock()
+    host.open(WorkflowUiHandoffRequest.for_action("saliency"))
+    compute.assert_called_once_with()
+
+
 def test_host_route_table_is_derived_from_typed_handoff_descriptors() -> None:
     host = WorkflowUiHandoffHost(_main_window())
 

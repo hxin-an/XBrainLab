@@ -77,7 +77,7 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffResolutionStatus,
 )
 from XBrainLab.llm.agent.verifier import VerificationResult
-from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.tools import application_surface
 from XBrainLab.llm.tools.application_surface import (
     CapabilityPolicyUnavailableError,
@@ -101,9 +101,15 @@ def _response(tool_name, parameters):
     return json.dumps({"tool_name": tool_name, "parameters": parameters})
 
 
-def _submit_user_turn(ctrl: Any, text: str) -> None:
+def _submit_user_turn(
+    ctrl: Any, text: str, mode: ActionConfirmation = ActionConfirmation.STANDARD
+) -> None:
     """Enter controller behavior through the host-admitted turn contract."""
-    ctrl.handle_user_turn(AssistantTurnRequest(correlation=_FIRST_TURN, text=text))
+    ctrl.handle_user_turn(
+        AssistantTurnRequest(
+            correlation=_FIRST_TURN, text=text, action_confirmation=mode
+        )
+    )
 
 
 def _use_execution_study(ctrl: Any, study: object) -> None:
@@ -946,7 +952,7 @@ class TestToolDispatch:
         )
 
 
-# --- _handle_tool_result_logic ---
+# --- _dispatch_ui_request ---
 class TestHandleToolResultLogic:
     @pytest.mark.parametrize(
         ("tool_name", "command", "decision_fields"),
@@ -975,7 +981,7 @@ class TestHandleToolResultLogic:
         command,
         decision_fields,
     ):
-        result = ctrl._handle_tool_result_logic(
+        result = ctrl._dispatch_ui_request(
             UiRequest(
                 UiRequestKind.WORKFLOW_HANDOFF,
                 {
@@ -997,7 +1003,7 @@ class TestHandleToolResultLogic:
         assert activity.command_name == tool_name
 
     def test_workflow_handoff_rejects_forged_contract_fields(self, ctrl):
-        result = ctrl._handle_tool_result_logic(
+        result = ctrl._dispatch_ui_request(
             UiRequest(
                 UiRequestKind.WORKFLOW_HANDOFF,
                 {
@@ -1014,7 +1020,7 @@ class TestHandleToolResultLogic:
         assert presentation.kind is AssistantResponseKind.BLOCKED
 
     def test_compute_saliency_handoff_is_a_correlated_action(self, ctrl):
-        result = ctrl._handle_tool_result_logic(
+        result = ctrl._dispatch_ui_request(
             UiRequest(
                 UiRequestKind.WORKFLOW_HANDOFF,
                 {
@@ -1080,7 +1086,7 @@ class TestHandleToolResultLogic:
         params,
         expected_text,
     ):
-        result = ctrl._handle_tool_result_logic(
+        result = ctrl._dispatch_ui_request(
             UiRequest(
                 UiRequestKind.SWITCH_PANEL,
                 params,
@@ -1156,22 +1162,29 @@ class TestHandleToolResultLogic:
         ],
     )
     def test_switch_panel_rejects_unavailable_product_surface(self, ctrl, params):
-        result = ctrl._handle_tool_result_logic(
-            UiRequest(UiRequestKind.SWITCH_PANEL, params)
+        ctrl._present_tool_execution_outcome(
+            ToolAttemptDecision(ToolAttemptAction.EXECUTE, "switch_panel", params),
+            ToolExecutionOutcome(True, UiRequest(UiRequestKind.SWITCH_PANEL, params)),
         )
 
-        assert result is False
+        assert ctrl.observed.turn_finished[-1].outcome == "blocked"
         assert not ctrl.observed.panel_navigation_requested
         presentation = ctrl.observed.response_presentation_ready[-1]
         assert presentation.kind is AssistantResponseKind.BLOCKED
         assert "not available" in presentation.text
 
     def test_failure_is_presented_by_terminal_path_not_ui_handoff(self, ctrl):
-        result = ctrl._handle_tool_result_logic(
-            ToolCommandResult.failure("test", "some error"),
+        ctrl._present_tool_execution_outcome(
+            ToolAttemptDecision(ToolAttemptAction.EXECUTE, "start_training", {}),
+            ToolExecutionOutcome(
+                False, ToolCommandResult.failure("start_training", "some error")
+            ),
         )
-        assert not result
-        assert not ctrl.observed.response_presentation_ready
+        assert not ctrl.observed.workflow_ui_handoff_requested
+        assert not ctrl.observed.panel_navigation_requested
+        [response] = ctrl.observed.response_presentation_ready
+        assert response.kind is AssistantResponseKind.ERROR
+        assert ctrl.observed.turn_finished[-1].outcome == "failed"
 
     def test_finalize_after_tool_emits_visible_summary(self, ctrl):
         ctrl._tool_attempt_session.visible_response_sent = False
@@ -2607,6 +2620,83 @@ class TestOnUserConfirmed:
 
 # --- HITL: _process_tool_call confirmation gate ---
 class TestProcessToolCallsConfirmation:
+    @pytest.mark.parametrize(
+        ("tool", "params"),
+        [
+            ("import_eeg_data", {}),
+            ("compute_saliency", {}),
+            ("switch_panel", {"panel_name": "visualization", "view_mode": "3d_plot"}),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "approve", [True, False, None], ids=["approve", "cancel", "never"]
+    )
+    def test_view_requests_follow_turn_approval(
+        self, idle_controller, tool, params, approve
+    ):
+        ctrl = idle_controller
+        mode = (
+            ActionConfirmation.NEVER if approve is None else ActionConfirmation.ALWAYS
+        )
+        _submit_user_turn(ctrl, "Open the requested view.", mode)
+        _set_context_reader(ctrl)
+        _publish_tool(ctrl, tool)
+        ctrl._process_tool_call((tool, params), _response(tool, params))
+        requests = (
+            ctrl.observed.panel_navigation_requested
+            if tool == "switch_panel"
+            else ctrl.observed.workflow_ui_handoff_requested
+        )
+        if approve is not None:
+            assert not requests
+            _answer_confirmation(ctrl, approved=approve)
+            if not approve:
+                assert not requests
+                _assert_terminal(ctrl, "cancelled")
+                return
+        else:
+            assert not ctrl.observed.confirmation_requested
+        [request] = requests
+        assert request.auto_accept_resource_warning is (
+            mode is ActionConfirmation.NEVER and tool != "import_eeg_data"
+        )
+
+    @pytest.mark.parametrize("mode", list(ActionConfirmation))
+    def test_invalid_panel_view_is_blocked_before_confirmation(
+        self, idle_controller, mode
+    ):
+        ctrl = idle_controller
+        _submit_user_turn(ctrl, "Show the 3D plot.", mode)
+        _set_context_reader(ctrl)
+        _publish_tool(ctrl, "switch_panel")
+        params = {"panel_name": "training", "view_mode": "3d_plot"}
+        ctrl._process_tool_call(
+            ("switch_panel", params), _response("switch_panel", params)
+        )
+        assert not ctrl.observed.confirmation_requested
+        assert not ctrl.observed.panel_navigation_requested
+        assert (
+            ctrl.observed.response_presentation_ready[-1].kind
+            is AssistantResponseKind.BLOCKED
+        )
+        _assert_terminal(ctrl, "blocked")
+
+    def test_never_rejects_state_change_before_destructive_command(
+        self, idle_controller
+    ):
+        ctrl = idle_controller
+        _submit_user_turn(ctrl, "Reset preprocessing.", ActionConfirmation.NEVER)
+        context = _enabled_tool_context("reset_preprocessing", confirmation=True)
+        _set_context_reader(ctrl, context, refreshed=replace(context, generation=2))
+        _publish_tool(ctrl, "reset_preprocessing")
+        ctrl._process_tool_call(
+            ("reset_preprocessing", {}), _response("reset_preprocessing", {})
+        )
+        assert not ctrl.observed.confirmation_requested
+        assert not ctrl.observed.application_command_completed
+        assert not ctrl.observed.interaction_resolved
+        _assert_terminal(ctrl, "blocked")
+
     def test_backend_resource_warning_without_receipt_stays_blocked(
         self, ctrl, blocked_attempt
     ):

@@ -41,9 +41,18 @@ inventing a path, frequency, label, file name, or setting.
 
 ## Confirmation and desktop dialogs
 
-Some actions require confirmation. Review the action and parameters before approving
-it. If the workflow changed after the request was created, XBrainLab blocks the stale
-confirmation instead of applying it to new state.
+In **Assistant Settings**, choose **Action confirmation** and save your changes.
+The setting applies to new requests. Replies never need approval.
+
+| Mode | When the Assistant asks |
+| --- | --- |
+| **Always** | Before every action, including switching panels and opening dialogs. |
+| **Standard** (default) | Before starting or stopping training, computing saliency, resetting preprocessing or clearing training history. |
+| **Never** | No approval prompts, even for resets, clearing history or resource warnings. |
+
+**Never** can start memory-intensive work or discard derived results immediately.
+Blocking resource checks and workflow validation still apply. Manual desktop actions
+keep their usual warnings.
 
 Import, channel selection, montage, epoch, split, model, and training configuration use
 the existing desktop dialogs. The Assistant can open the correct surface, but you make

@@ -34,7 +34,7 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
 )
-from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchResolution,
     AssistantRuntimeLaunchSpec,
@@ -569,3 +569,26 @@ def test_debug_dispatch_reserves_and_reports_exact_turn_correlation(delivery) ->
 
     assert second.status is RuntimeCommandAdmissionStatus.BUSY
     assert dispatcher.calls.count("debug") == 1
+
+
+def test_same_model_uses_saved_confirmation_for_next_turn_only():
+    dispatcher = _DeliveryDispatcher()
+    lifecycle, controller = _ready_lifecycle(dispatcher, resolver=_LaunchResolver())
+    try:
+        config = lifecycle.load_config()
+        config.action_confirmation = ActionConfirmation.NEVER
+        lifecycle.activate(config)
+        assert lifecycle.submit("Start training.").accepted
+        config.action_confirmation = ActionConfirmation.ALWAYS
+        lifecycle.activate(config)
+        [first] = dispatcher.turn_requests
+        assert first.action_confirmation is ActionConfirmation.NEVER
+        controller.turn_finished.emit(
+            AssistantTurnTerminal(first.correlation, "completed")
+        )
+        assert lifecycle.submit("Open the import wizard.").accepted
+        assert (
+            dispatcher.turn_requests[1].action_confirmation is ActionConfirmation.ALWAYS
+        )
+    finally:
+        lifecycle.close()

@@ -55,7 +55,7 @@ class AuthoritativeConfirmationParameter(str):
 
 @dataclass(frozen=True, slots=True)
 class StartTrainingConfirmationTruth:
-    """Backend-owned values that must be shown before training starts."""
+    """Backend settings bound to the training confirmation fingerprint."""
 
     output_directory: str
     checkpoint_epoch: int

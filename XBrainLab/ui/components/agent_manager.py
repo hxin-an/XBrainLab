@@ -796,6 +796,7 @@ class AgentManager(QObject):
         target: AssistantPanelTarget,
         *,
         view_mode: str = "",
+        auto_accept_resource_warning: bool = False,
         on_terminal: Any | None = None,
     ) -> int:
         """Open one typed existing main-window panel without mutating workflow."""
@@ -814,7 +815,11 @@ class AgentManager(QObject):
             nonlocal ready_callback_delivered
             ready_callback_delivered = True
             if view_mode:
-                self._switch_sub_view(panel_index, view_mode)
+                self._switch_sub_view(
+                    panel_index,
+                    view_mode,
+                    auto_accept_resource_warning=auto_accept_resource_warning,
+                )
             if status_bar:
                 status_bar.showMessage(f"Opened {target.value.title()} panel.")
             if on_terminal is not None:
@@ -1223,12 +1228,14 @@ class AgentManager(QObject):
             self._open_assistant_panel_target(
                 payload.target,
                 view_mode=payload.view_mode or "",
+                auto_accept_resource_warning=payload.auto_accept_resource_warning,
                 on_terminal=_resolve,
             )
         elif payload.view_mode:
             self._open_assistant_panel_target(
                 payload.target,
                 view_mode=payload.view_mode,
+                auto_accept_resource_warning=payload.auto_accept_resource_warning,
             )
         else:
             self._open_assistant_panel_target(payload.target)
@@ -1388,7 +1395,9 @@ class AgentManager(QObject):
             return False
         return self._presentation.confirmation_context_changed(request, publication)
 
-    def _switch_sub_view(self, panel_index, view_mode):
+    def _switch_sub_view(
+        self, panel_index, view_mode, *, auto_accept_resource_warning: bool = False
+    ):
         """Open the requested Visualization tab once the panel is materialized."""
         if panel_index != PANEL_VISUALIZATION:
             return
@@ -1401,7 +1410,10 @@ class AgentManager(QObject):
         if target_tab_index is not None:
             target_panel = self.main_window.stack.widget(panel_index)
             if hasattr(target_panel, "tabs"):
-                target_panel.tabs.setCurrentIndex(target_tab_index)
+                with self.vram_checker.assistant_navigation(
+                    skip_warning=auto_accept_resource_warning
+                ):
+                    target_panel.tabs.setCurrentIndex(target_tab_index)
                 logger.info(
                     "Switched sub-view to %s (Tab %d)",
                     redact_public_text(view_mode),

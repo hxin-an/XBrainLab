@@ -768,7 +768,7 @@ def build_assistant_interaction_contract_review(phases: _AssistantPhases) -> _Ro
 def _confirmation_card(phase_name: str, interaction: _Row) -> Iterator[str]:
     if (
         not interaction.get("card_opened")
-        or interaction.get("card_title") != "High-risk confirmation"
+        or interaction.get("card_title") != "Reset preprocessing"
         or not interaction.get("request_correlated")
         or not str(interaction.get("card_request_id") or "")
     ):

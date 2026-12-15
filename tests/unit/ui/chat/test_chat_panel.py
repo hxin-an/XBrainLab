@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QBoxLayout,
     QLabel,
+    QScrollArea,
     QToolButton,
     QWidget,
 )
@@ -448,7 +449,6 @@ class TestChatPanelInit:
         assert card.isVisibleTo(chat_panel)
         assert card.title_label.text() == request.action_label
         assert card.proposal_rows[0].label.text() == "Batch size"
-        assert card.proposal_rows[0].proposed_caption.text() == "Details"
         assert card.proposal_rows[0].proposed_value.text() == "16"
         assert card.context_warning.isHidden()
 
@@ -475,10 +475,8 @@ class TestChatPanelInit:
 
         card = chat_panel.confirmation_card_widget
         assert card.title_label.text() == "Compute saliency"
-        assert card.description_label.isHidden()
-        assert card.reason_title.isHidden()
-        assert card.reason_label.text() == request.description
-        assert card.reason_label.isVisibleTo(chat_panel)
+        assert card.impact_label.isHidden()
+        assert not card.proposal_rows
         assert card.secondary_button.text() == "Cancel"
         assert card.primary_button.text() == "Compute saliency"
 
@@ -586,9 +584,7 @@ class TestChatPanelInit:
         _wait_for_layout(qtbot, chat_panel)
 
         card = chat_panel.confirmation_card_widget
-        scrollbar = card.proposal_scroll.verticalScrollBar()
-        assert scrollbar.maximum() == 0
-        assert card.proposal_scroll.horizontalScrollBar().maximum() == 0
+        assert not card.findChildren(QScrollArea)
         assert chat_panel.transcript_view.horizontalScrollBar().maximum() == 0
         assert chat_panel.transcript_view.verticalScrollBar().maximum() > 0
         visible_value_labels = [row.proposed_value for row in card.proposal_rows]
@@ -657,7 +653,7 @@ class TestChatPanelInit:
         card = chat_panel.confirmation_card_widget
 
         assert card.request_id == second.request_id
-        assert card.title_label.text() == "High-risk confirmation"
+        assert card.title_label.text() == second.action_label
         assert card.secondary_button.text() == "Cancel"
         card.primary_button.click()
         card.primary_button.click()

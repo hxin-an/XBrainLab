@@ -422,7 +422,9 @@ class TestPerUserSettingsBoundary:
         legacy_path.parent.mkdir(parents=True)
         legacy_model = "microsoft/Phi-3.5-mini-instruct"
         legacy_path.write_text(
-            json.dumps(_settings_payload(legacy_model)),
+            json.dumps(
+                dict(_settings_payload(legacy_model), action_confirmation="never")
+            ),
             encoding="utf-8",
         )
         original_legacy = legacy_path.read_bytes()
@@ -439,6 +441,7 @@ class TestPerUserSettingsBoundary:
         assert first is not None
         assert second is not None
         product_model = LLMConfig.default_local_model_id()
+        assert first.action_confirmation == second.action_confirmation == "standard"
         assert first.model_name == product_model
         assert second.model_name == product_model
         assert user_path.is_file()
@@ -601,3 +604,11 @@ def test_settings_require_an_object(tmp_path, payload):
     target = tmp_path / "invalid.json"
     target.write_text(json.dumps(payload), encoding="utf-8")
     assert LLMConfig.load_from_file(str(target)) is None
+
+
+@pytest.mark.parametrize("value", [None, "NEVER", True, ["never"]])
+def test_action_confirmation_invalid_settings_use_standard(tmp_path, value):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"action_confirmation": value}), encoding="utf-8")
+    loaded = LLMConfig.load_from_file(str(path))
+    assert loaded is not None and loaded.action_confirmation == "standard"

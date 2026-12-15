@@ -462,16 +462,6 @@ ACTION_CARD_TITLE_STYLE = f"""
     }}
 """
 
-ACTION_CARD_LABEL_STYLE = f"""
-    QLabel#AssistantActionCardLabel {{
-        color: {Theme.TEXT_SECONDARY};
-        background: transparent;
-        border: none;
-        font-size: 11px;
-        font-weight: 700;
-    }}
-"""
-
 ACTION_CARD_TEXT_STYLE = f"""
     QLabel {{
         color: {Theme.TEXT_MUTED};
@@ -493,24 +483,11 @@ ACTION_CARD_CONTEXT_WARNING_STYLE = f"""
 """
 
 ACTION_CARD_PROPOSAL_ROW_STYLE = f"""
-    QFrame#AssistantProposalRow {{
-        background-color: {Theme.BACKGROUND_DARK};
-        border: 1px solid {Theme.METRICS_TABLE_GRID};
-        border-radius: 5px;
-    }}
     QLabel#AssistantProposalLabel {{
-        color: {Theme.TEXT_PRIMARY};
+        color: {Theme.TEXT_MUTED};
         background: transparent;
         border: none;
-        font-size: 12px;
-        font-weight: 700;
-    }}
-    QLabel#AssistantProposalCaption {{
-        color: {Theme.GRAY_MUTED};
-        background: transparent;
-        border: none;
-        font-size: 10px;
-        font-weight: 600;
+        font-size: 13px;
     }}
     QLabel#AssistantProposalValue {{
         color: {Theme.TEXT_PRIMARY};

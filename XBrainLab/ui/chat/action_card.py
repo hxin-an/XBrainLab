@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Mapping
 
-from PyQt6.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QRect, Qt, pyqtSignal
 from PyQt6.QtGui import QContextMenuEvent, QKeyEvent, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -28,7 +27,6 @@ from .styles import (
     ACTION_CARD_CONTEXT_WARNING_STYLE,
     ACTION_CARD_DESTRUCTIVE_BUTTON_STYLE,
     ACTION_CARD_FRAME_STYLE,
-    ACTION_CARD_LABEL_STYLE,
     ACTION_CARD_PRIMARY_BUTTON_STYLE,
     ACTION_CARD_PROPOSAL_ROW_STYLE,
     ACTION_CARD_SECONDARY_BUTTON_STYLE,
@@ -45,6 +43,12 @@ _PARAMETER_LABELS = {
     "epoch": "Training epochs",
     "evaluation option": "Model selection",
     "learning rate": "Learning rate",
+    "low freq": "Low cutoff",
+    "high freq": "High cutoff",
+    "freq": "Frequency",
+    "rate": "Sampling rate",
+    "panel name": "Panel",
+    "view mode": "View",
     "model": "Model",
     "model name": "Model",
     "optimizer": "Optimizer",
@@ -52,6 +56,11 @@ _PARAMETER_LABELS = {
     "output directory": "Output folder",
     "repeat": "Training runs",
     "save checkpoints every": "Checkpoint interval",
+}
+_ACTION_BUTTONS = {
+    "apply_bandpass_filter": "Apply filter",
+    "apply_notch_filter": "Apply filter",
+    "clear_training_history": "Clear history",
 }
 _DISPLAY_ACRONYMS = {
     "amsgrad": "AMSGrad",
@@ -67,6 +76,9 @@ _DISPLAY_VALUES = {
     "adamw": "AdamW",
     "cpu": "CPU",
     "cuda": "CUDA",
+    "average": "Average",
+    "min-max": "Min-max",
+    "z-score": "Z-score",
     "false": "No",
     "last_epoch": "Last training epoch",
     "none": "Not set",
@@ -98,7 +110,7 @@ def _add_soft_wrap_opportunities(text: str) -> str:
 
 def _normalized_words(text: str) -> list[str]:
     normalized = re.sub(r"[_\-.]+", " ", str(text or "").strip())
-    return [word for word in normalized.split() if word]
+    return normalized.split()
 
 
 def _humanize_parameter_label(label: str) -> str:
@@ -178,7 +190,7 @@ class _SoftWrappingValueLabel(QLabel):
         self.setAccessibleDescription(text)
 
     def fit_height_to_current_width(self) -> None:
-        """Recompute wrapped text height after the proposal viewport settles."""
+        """Recompute wrapped text height after the parameter row is sized."""
         if not self.isVisible() or not self.text():
             self.setMinimumHeight(0)
             return
@@ -226,55 +238,57 @@ class _SoftWrappingValueLabel(QLabel):
         clipboard.setText(selected.replace(_SOFT_WRAP_MARK, "").replace("\u2029", "\n"))
 
 
-class _ProposalRow(QFrame):
-    """One readable action-detail field."""
+class _ProposalRow(QWidget):
+    """A parameter and its value share one line whenever they fit."""
 
-    def __init__(
-        self,
-        label: str,
-        proposed: str,
-        parent: QWidget,
-    ) -> None:
+    def __init__(self, label: str, proposed: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setObjectName("AssistantProposalRow")
         self.setStyleSheet(ACTION_CARD_PROPOSAL_ROW_STYLE)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(4)
-
+        self.fields = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self.fields.setContentsMargins(0, 0, 0, 0)
         self.label = _SoftWrappingValueLabel(self)
-        self.label.setObjectName("AssistantProposalLabel")
-        self.label.set_wrapped_text(label)
-        self.label.setWordWrap(True)
-        layout.addWidget(self.label)
-
-        values = QWidget(self)
-        values.setStyleSheet("background: transparent; border: none;")
-        values_layout = QBoxLayout(QBoxLayout.Direction.TopToBottom, values)
-        values_layout.setContentsMargins(0, 0, 0, 0)
-        values_layout.setSpacing(5)
-
-        proposed_display = _format_display_value(proposed)
-
-        proposed_group = QWidget(values)
-        proposed_group.setStyleSheet("background: transparent; border: none;")
-        proposed_layout = QVBoxLayout(proposed_group)
-        proposed_layout.setContentsMargins(0, 0, 0, 0)
-        proposed_layout.setSpacing(1)
-        self.proposed_caption = QLabel("Details", proposed_group)
-        self.proposed_caption.setObjectName("AssistantProposalCaption")
-        proposed_layout.addWidget(self.proposed_caption)
-        self.proposed_value = _SoftWrappingValueLabel(proposed_group)
-        self.proposed_value.setObjectName("AssistantProposalValue")
-        self.proposed_value.set_wrapped_text(proposed_display)
-        self.proposed_value.setWordWrap(True)
+        self.proposed_value = _SoftWrappingValueLabel(self)
+        for field, name, text in (
+            (self.label, "AssistantProposalLabel", label),
+            (self.proposed_value, "AssistantProposalValue", proposed),
+        ):
+            field.setObjectName(name)
+            field.setTextFormat(Qt.TextFormat.PlainText)
+            field.set_wrapped_text(text)
+            field.setWordWrap(True)
+            self.fields.addWidget(field)
         self.proposed_value.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
-        proposed_layout.addWidget(self.proposed_value)
-        values_layout.addWidget(proposed_group, 1)
-        layout.addWidget(values)
+
+    def fit_width(self, width: int) -> int:
+        self.setFixedWidth(width)
+        fields = (self.label, self.proposed_value)
+        stacked = (
+            any("\n" in field.text() for field in fields)
+            or sum(
+                field.fontMetrics().horizontalAdvance(field.text()) for field in fields
+            )
+            + 12
+            > width
+        )
+        self.fields.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if stacked
+            else QBoxLayout.Direction.LeftToRight
+        )
+        self.fields.setSpacing(2 if stacked else 12)
+        self.proposed_value.setAlignment(
+            Qt.AlignmentFlag.AlignLeft if stacked else Qt.AlignmentFlag.AlignRight
+        )
+        for field in fields:
+            field.setMinimumHeight(0)
+        self.fields.activate()
+        for field in fields:
+            field.fit_height_to_current_width()
+        self.fields.activate()
+        return self.fields.sizeHint().height()
 
 
 class AssistantConfirmationCard(QFrame):
@@ -299,21 +313,13 @@ class AssistantConfirmationCard(QFrame):
         self.title_label = QLabel("Confirmation required")
         self.title_label.setObjectName("AssistantActionCardTitle")
         self.title_label.setStyleSheet(ACTION_CARD_TITLE_STYLE)
+        self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
-
-        self.description_label = QLabel("")
-        self.description_label.setObjectName("AssistantActionCardDescription")
-        self.description_label.setStyleSheet(ACTION_CARD_TEXT_STYLE)
-        self.description_label.setWordWrap(True)
-        self.description_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Minimum,
-        )
-        layout.addWidget(self.description_label)
 
         self.impact_label = QLabel("")
         self.impact_label.setObjectName("AssistantActionCardImpact")
         self.impact_label.setStyleSheet(ACTION_CARD_TEXT_STYLE)
+        self.impact_label.setTextFormat(Qt.TextFormat.PlainText)
         self.impact_label.setWordWrap(True)
         self.impact_label.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -343,51 +349,10 @@ class AssistantConfirmationCard(QFrame):
         self.proposal_rows_layout.setSpacing(6)
         self.proposal_rows: list[_ProposalRow] = []
 
-        self.details_title = QLabel("Action details")
-        self.details_title.setObjectName("AssistantActionCardLabel")
-        self.details_title.setStyleSheet(ACTION_CARD_LABEL_STYLE)
-        layout.addWidget(self.details_title)
-
-        self.proposal_scroll = QScrollArea(self)
-        self.proposal_scroll.setObjectName("AssistantProposalScroll")
-        self.proposal_scroll.setWidgetResizable(True)
-        self.proposal_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.proposal_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        self.proposal_rows_widget.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
-        self.proposal_scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.proposal_scroll.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.proposal_scroll.setStyleSheet("background: transparent; border: none;")
-        self.proposal_scroll.setWidget(self.proposal_rows_widget)
-        proposal_viewport = self.proposal_scroll.viewport()
-        if proposal_viewport is not None:
-            proposal_viewport.installEventFilter(self)
-        self._proposal_reflow_timer = QTimer(self)
-        self._proposal_reflow_timer.setSingleShot(True)
-        self._proposal_reflow_timer.timeout.connect(
-            self._update_proposal_viewport_height
-        )
-        layout.addWidget(self.proposal_scroll)
-
-        self.reason_title = QLabel("Reason")
-        self.reason_title.setObjectName("AssistantActionCardLabel")
-        self.reason_title.setStyleSheet(ACTION_CARD_LABEL_STYLE)
-        layout.addWidget(self.reason_title)
-
-        self.reason_label = QLabel("")
-        self.reason_label.setObjectName("AssistantActionCardReason")
-        self.reason_label.setStyleSheet(ACTION_CARD_TEXT_STYLE)
-        self.reason_label.setWordWrap(True)
-        self.reason_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Minimum,
-        )
-        layout.addWidget(self.reason_label)
+        layout.addWidget(self.proposal_rows_widget)
 
         button_row = QWidget(self)
         button_row.setObjectName("AssistantActionCardButtons")
@@ -401,6 +366,7 @@ class AssistantConfirmationCard(QFrame):
         button_layout.setSpacing(8)
 
         self.secondary_button = QPushButton("Cancel")
+        self.secondary_button.setAccessibleName(self.secondary_button.text())
         self.secondary_button.setObjectName("AssistantActionCardSecondary")
         self.secondary_button.setStyleSheet(ACTION_CARD_SECONDARY_BUTTON_STYLE)
         self.secondary_button.setMinimumHeight(34)
@@ -414,7 +380,8 @@ class AssistantConfirmationCard(QFrame):
         )
         button_layout.addWidget(self.secondary_button)
 
-        self.primary_button = QPushButton("Confirm")
+        self._action_text = ""
+        self.primary_button = QPushButton()
         self.primary_button.setObjectName("AssistantActionCardPrimary")
         self.primary_button.setStyleSheet(ACTION_CARD_PRIMARY_BUTTON_STYLE)
         self.primary_button.setMinimumHeight(34)
@@ -426,8 +393,7 @@ class AssistantConfirmationCard(QFrame):
         self.primary_button.clicked.connect(lambda _checked=False: self._resolve(True))
         button_layout.addWidget(self.primary_button)
         layout.addWidget(button_row)
-        self.details_title.setVisible(False)
-        self.proposal_scroll.setVisible(False)
+        self.proposal_rows_widget.hide()
         self.setVisible(False)
 
     @property
@@ -454,34 +420,14 @@ class AssistantConfirmationCard(QFrame):
         self.setProperty("riskHighImpact", request.high_impact)
         self.setProperty("riskLongRunning", request.long_running)
         self.setProperty("decisionBoundary", request.decision_boundary)
-        compact_long_running = request.long_running and not request.destructive
-        ordinary_confirmation = not any(
-            (
-                request.destructive,
-                request.high_impact,
-                compact_long_running,
-            )
-        )
-        self.title_label.setText(
-            "High-risk confirmation"
-            if request.destructive
-            else request.action_label
-            if compact_long_running
-            else "High-impact confirmation"
-            if request.high_impact
-            else request.action_label
-        )
-        self.description_label.setText(request.action_label)
-        self.description_label.setVisible(
-            not compact_long_running and not ordinary_confirmation
-        )
-        self.impact_label.setText(request.impact_text or "")
-        self.impact_label.setVisible(bool(request.impact_text))
-        self.reason_label.setText(request.description)
-        self.reason_title.setVisible(
-            not compact_long_running and not ordinary_confirmation
-        )
-        self.reason_label.setVisible(not compact_long_running)
+        self.title_label.setText(request.action_label)
+        impact = request.impact_text
+        if request.confirmation_kind == "resource_preflight" or (
+            not impact and (request.destructive or request.high_impact)
+        ):
+            impact = request.description
+        self.impact_label.setText(impact or "")
+        self.impact_label.setVisible(bool(impact))
         self.context_warning.setText(
             "The workflow changed after this suggestion. XBrainLab will validate "
             "the action again before applying it."
@@ -490,33 +436,21 @@ class AssistantConfirmationCard(QFrame):
         )
         self.context_warning.setVisible(current_context_changed)
         self._render_proposal_rows(request)
-        if compact_long_running:
-            self.details_title.setVisible(False)
-            self.proposal_rows_widget.setVisible(False)
-            self.proposal_scroll.setVisible(False)
-
-        if compact_long_running:
-            primary_label, secondary_label = "Confirm", "Cancel"
-        else:
-            primary_label = tool_action_label(request.command_name)
-            secondary_label = "Cancel"
-        self.primary_button.setText(primary_label)
-        self.primary_button.setAccessibleName(primary_label)
+        self._action_text = _ACTION_BUTTONS.get(
+            request.command_name, tool_action_label(request.command_name)
+        )
         self.primary_button.setAccessibleDescription(request.action_label)
         self.primary_button.setToolTip(
-            request.action_label if request.action_label != primary_label else ""
+            request.action_label if request.action_label != self._action_text else ""
         )
         self.primary_button.setStyleSheet(
             ACTION_CARD_DESTRUCTIVE_BUTTON_STYLE
             if request.destructive
             else ACTION_CARD_PRIMARY_BUTTON_STYLE
         )
-        self.secondary_button.setText(secondary_label)
-        self.secondary_button.setAccessibleName(secondary_label)
         self.set_submitting(False)
         self._update_button_layout_direction()
         self.setVisible(True)
-        self._proposal_reflow_timer.start(0)
         style = self.style()
         if style is not None:
             style.unpolish(self)
@@ -531,85 +465,46 @@ class AssistantConfirmationCard(QFrame):
             row = self.proposal_rows.pop()
             self.proposal_rows_layout.removeWidget(row)
             row.deleteLater()
-        for raw_label, proposed in request.parameter_rows:
+        rows = request.parameter_rows
+        if request.command_name == "start_training":
+            rows = ()
+        elif request.command_name == "apply_bandpass_filter":
+            rows = tuple(sorted(rows, key=lambda pair: pair[0] != "Low freq"))
+        for raw_label, proposed in rows:
             label = _humanize_parameter_label(raw_label)
-            row = _ProposalRow(
-                label,
-                proposed,
-                self.proposal_rows_widget,
-            )
+            if request.command_name == "set_reference" and proposed != "average":
+                # Only lowercase "average" is a method. Channel IDs are literal.
+                label, value = "Channel", proposed
+            elif request.command_name == "switch_panel":
+                value = proposed.replace("_", " ").title()
+            else:
+                value = _format_display_value(proposed)
+                if raw_label in {"Low freq", "High freq", "Freq", "Rate"}:
+                    value += " Hz"
+            row = _ProposalRow(label, value, self.proposal_rows_widget)
             self.proposal_rows.append(row)
             self.proposal_rows_layout.addWidget(row)
-        has_rows = bool(self.proposal_rows)
-        self.details_title.setVisible(has_rows)
-        self.proposal_rows_widget.setVisible(has_rows)
-        self.proposal_scroll.setVisible(has_rows)
-        self._update_proposal_viewport_height()
+        self.proposal_rows_widget.setVisible(bool(self.proposal_rows))
+        self._layout_proposal_rows()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Stack actions when both labels cannot remain readable."""
         super().resizeEvent(event)
-        self._update_proposal_viewport_height()
-        self._proposal_reflow_timer.start(0)
+        self._layout_proposal_rows()
         self._update_button_layout_direction()
 
-    def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        """Reflow rows from the real scroll viewport, not its pre-show default."""
-        proposal_scroll = getattr(self, "proposal_scroll", None)
-        if (
-            proposal_scroll is not None
-            and watched is proposal_scroll.viewport()
-            and event is not None
-            and event.type() is QEvent.Type.Resize
-        ):
-            self._proposal_reflow_timer.start(0)
-        return super().eventFilter(watched, event)
-
-    def _update_proposal_viewport_height(self) -> None:
+    def _layout_proposal_rows(self) -> None:
         """Give proposal rows their natural height; the transcript owns scrolling."""
         if not self.proposal_rows:
             return
-        card_layout = self.layout()
-        margins = card_layout.contentsMargins() if card_layout is not None else None
-        horizontal_margins = (
-            margins.left() + margins.right() if margins is not None else 0
-        )
-        viewport = self.proposal_scroll.viewport()
-        viewport_width = viewport.width() if viewport is not None else 0
-        row_width = max(
-            viewport_width
-            if viewport_width > 0
-            else self.width()
-            - horizontal_margins
-            - (2 * self.proposal_scroll.frameWidth()),
-            80,
-        )
-        self.proposal_rows_widget.setFixedWidth(row_width)
-        row_heights: list[int] = []
-        for row in self.proposal_rows:
-            row.setFixedWidth(row_width)
-            row_layout = row.layout()
-            if row_layout is not None:
-                row_layout.activate()
-            for label in (row.label, row.proposed_value):
-                label.setMinimumHeight(0)
-            if row_layout is not None:
-                row_layout.activate()
-            for label in (row.label, row.proposed_value):
-                label.fit_height_to_current_width()
-            if row_layout is not None:
-                row_layout.activate()
-            row.adjustSize()
-            row_heights.append(max(row.sizeHint().height(), row.height(), 56))
-        rows_height = sum(row_heights)
-        spacing_height = self.proposal_rows_layout.spacing() * max(
-            len(self.proposal_rows) - 1,
-            0,
-        )
-        frame_height = self.proposal_scroll.frameWidth() * 2
-        content_height = rows_height + spacing_height
-        self.proposal_rows_widget.setFixedHeight(content_height)
-        self.proposal_scroll.setFixedHeight(content_height + frame_height)
+        layout = self.layout()
+        if layout is None:
+            return
+        margins = layout.contentsMargins()
+        width = max(self.contentsRect().width() - margins.left() - margins.right(), 80)
+        height = sum(row.fit_width(width) for row in self.proposal_rows)
+        spacing = self.proposal_rows_layout.spacing() * (len(self.proposal_rows) - 1)
+        self.proposal_rows_widget.setFixedHeight(height + spacing)
 
     def _update_button_layout_direction(self) -> None:
         """Choose the action layout from rendered labels, not a viewport guess."""
@@ -642,21 +537,9 @@ class AssistantConfirmationCard(QFrame):
         """Prevent duplicate decisions while the runtime accepts the response."""
         self.primary_button.setEnabled(not submitting)
         self.secondary_button.setEnabled(not submitting)
-        if submitting:
-            label = "Working..."
-            self.primary_button.setText(label)
-            self.primary_button.setAccessibleName(label)
-        elif self._request is not None:
-            compact_long_running = (
-                self._request.long_running and not self._request.destructive
-            )
-            label = (
-                "Confirm"
-                if compact_long_running
-                else tool_action_label(self._request.command_name)
-            )
-            self.primary_button.setText(label)
-            self.primary_button.setAccessibleName(label)
+        label = "Working..." if submitting else self._action_text
+        self.primary_button.setText(label)
+        self.primary_button.setAccessibleName(label)
         self._update_button_layout_direction()
 
     def clear(self) -> None:

@@ -16,6 +16,7 @@ from XBrainLab.chat_contract import (
     MAX_CHAT_MESSAGE_CONTENT_LENGTH,
     bounded_chat_string,
 )
+from XBrainLab.llm.core.config import ActionConfirmation
 from XBrainLab.llm.core.generation import GenerationProfile
 
 
@@ -222,8 +223,11 @@ class AssistantTurnRequest:
 
     correlation: AssistantTurnCorrelation
     text: str
+    action_confirmation: ActionConfirmation = ActionConfirmation.STANDARD
 
     def __post_init__(self) -> None:
+        if not isinstance(self.action_confirmation, ActionConfirmation):
+            raise TypeError("Assistant turns require a valid confirmation mode.")
         if not isinstance(self.correlation, AssistantTurnCorrelation):
             raise TypeError("Assistant turn requests require typed correlation.")
         object.__setattr__(

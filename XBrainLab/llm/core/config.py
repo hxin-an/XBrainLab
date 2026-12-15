@@ -14,6 +14,7 @@ import os
 import tempfile
 import warnings
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,6 +29,14 @@ from XBrainLab.platform_paths import (
     SETTINGS_FILENAME,
     UserPaths,
 )
+
+
+class ActionConfirmation(str, Enum):
+    """Local user preference for assistant actions, independent of model settings."""
+
+    ALWAYS = "always"
+    STANDARD = "standard"
+    NEVER = "never"
 
 
 def _cuda_available() -> bool:
@@ -88,6 +97,7 @@ class LLMConfig:
 
     local_model_enabled: bool = True  # Whether local model features are enabled
     local_runtime_notice_acknowledged: bool = False
+    action_confirmation: ActionConfirmation = ActionConfirmation.STANDARD
 
     def __post_init__(self) -> None:
         """Migrate any remote runtime request to the local product runtime."""
@@ -264,6 +274,7 @@ class LLMConfig:
             filepath = self._default_settings_path()
         target_path = Path(filepath)
         data = {
+            "action_confirmation": self.action_confirmation.value,
             "local": {
                 "model_name": self.model_name,
                 "enabled": self.local_model_enabled,
@@ -316,6 +327,12 @@ class LLMConfig:
             if not isinstance(data, dict):
                 return None
             config = cls()
+            try:
+                config.action_confirmation = ActionConfirmation(
+                    data.get("action_confirmation")
+                )
+            except ValueError:
+                config.action_confirmation = ActionConfirmation.STANDARD
             if "local" in data:
                 config.model_name = data["local"].get("model_name", config.model_name)
                 config.local_model_enabled = data["local"].get("enabled", True)
@@ -385,6 +402,8 @@ class LLMConfig:
         if legacy_path != target_path and legacy_path.is_file():
             migrated_config = cls._load_existing_file(legacy_path)
             if migrated_config is not None:
+                # Repository settings predate per-user permission to skip approvals.
+                migrated_config.action_confirmation = ActionConfirmation.STANDARD
                 migrated_config._normalize_unsupported_product_model()
                 if migrated_config.save_to_file(str(target_path)):
                     logging.getLogger(__name__).info(

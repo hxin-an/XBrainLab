@@ -2046,7 +2046,9 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
     assert displayed_message(current_widget) == ("Computing saliency...")
 
 
-def _request_saliency(panel, monkeypatch, *, approve=False, **extra_params):
+def _request_saliency(
+    panel, monkeypatch, *, approve=False, automatic=False, **extra_params
+):
     """Click Compute, then hold the backend reply at the command boundary."""
     _publish_run_for_settings(panel)
     generation = panel.saliency_settings_generation()
@@ -2065,7 +2067,10 @@ def _request_saliency(panel, monkeypatch, *, approve=False, **extra_params):
 
     monkeypatch.setattr(panel_module, "execute_application_command_async", submit)
     monkeypatch.setattr(ModalAlertDialog, "exec", answer)
-    panel.compute_saliency_btn.click()
+    if automatic:
+        panel.compute_saliency(auto_accept_resource_warning=True)
+    else:
+        panel.compute_saliency_btn.click()
 
     submit.assert_called_once()
     initial = submit.call_args.args[1]
@@ -2091,6 +2096,20 @@ def _saliency_success(**diagnostics):
 @pytest.fixture(name="panel")
 def preflight_panel(qtbot):
     return render_panel(qtbot)
+
+
+def test_saliency_never_mode_accepts_one_bound_warning(panel, monkeypatch):
+    submit, question = _request_saliency(panel, monkeypatch, automatic=True)
+    receipt = "trusted"
+    warning = _saliency_resource_failure(
+        "warning", receipt_id=receipt, message="Low RAM"
+    )
+    submit.call_args.kwargs["on_result"](warning)
+    assert submit.call_count == 2
+    assert submit.call_args.args[1].resource_preflight_token == receipt
+    submit.call_args.kwargs["on_result"](warning)
+    assert submit.call_count == 2
+    assert not question
 
 
 def test_saliency_resource_preflight_safe_dispatches_once_without_confirmation(

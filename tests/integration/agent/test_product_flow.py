@@ -30,6 +30,10 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import PromptToolPublication
+from XBrainLab.llm.agent.confirmation import (
+    AgentConfirmationResolution,
+    AgentConfirmationResolutionStatus,
+)
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
@@ -42,6 +46,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnCorrelation,
     AssistantTurnRequest,
 )
+from XBrainLab.llm.core.config import ActionConfirmation
 from XBrainLab.ui.chat.controller import ChatController
 
 
@@ -66,7 +71,13 @@ class ProductHarness:
             if message["role"] == "assistant"
         )
 
-    def send(self, user_text: str, model_text: str | None = None) -> None:
+    def send(
+        self,
+        user_text: str,
+        model_text: str | None = None,
+        *,
+        mode: ActionConfirmation = ActionConfirmation.STANDARD,
+    ) -> None:
         self.turn_sequence += 1
         self.chat.add_user_message(user_text)
         self.controller.handle_user_turn(
@@ -76,6 +87,7 @@ class ProductHarness:
                     turn_id=self.turn_sequence,
                 ),
                 text=user_text,
+                action_confirmation=mode,
             )
         )
         if model_text is not None:
@@ -164,13 +176,59 @@ def _assert_no_raw_tool_language(text: str) -> None:
     assert re.search(r"\b[a-z]+_[a-z_]+\b", text) is None
 
 
-def test_greeting_flow_is_friendly_and_does_not_call_tools(product_harness):
+def test_preprocessing_confirmations_apply_to_the_current_turn(
+    product_harness, tmp_path
+):
+    controller = product_harness.controller
+    _load_tiny_raw_via_command_spine(controller.study, tmp_path)
+    requests, results = [], []
+    controller.confirmation_requested.connect(requests.append)
+    controller.application_command_completed.connect(results.append)
+
+    product_harness.send(
+        "Resample to 64 Hz.",
+        _tool_json("resample_data", {"rate": 64}),
+        mode=ActionConfirmation.ALWAYS,
+    )
+    assert not results
+    assert len(requests) == 1 and requests[0].command_name == "resample_data"
+    controller.on_user_confirmation_resolved(
+        AgentConfirmationResolution.for_request(
+            requests[0], status=AgentConfirmationResolutionStatus.APPROVED
+        )
+    )
+    assert results[-1].ok
+    assert controller.study.preprocessed_data_list[0].get_mne().info["sfreq"] == 64
+
+    reset = _tool_json("reset_preprocessing", {})
+    product_harness.send("Reset preprocessing.", reset)
+    assert len(requests) == 2 and requests[-1].command_name == "reset_preprocessing"
+    controller.on_user_confirmation_resolved(
+        AgentConfirmationResolution.for_request(
+            requests[-1], status=AgentConfirmationResolutionStatus.CANCELLED
+        )
+    )
+    assert controller.study.preprocessed_data_list[0].get_mne().info["sfreq"] == 64
+
+    product_harness.send("Reset preprocessing.", reset, mode=ActionConfirmation.NEVER)
+    assert len(requests) == 2
+    assert len(results) == 2 and results[-1].ok
+    assert (
+        not get_application_service(controller.study)
+        .get_state()
+        .preprocessed.operations
+    )
+
+
+@pytest.mark.parametrize("mode", list(ActionConfirmation))
+def test_greeting_flow_is_friendly_and_does_not_call_tools(product_harness, mode):
     product_harness.send(
         "hello",
         _tool_json(
             "respond_to_user",
             {"message": "Hello! I can help you work through your EEG workflow."},
         ),
+        mode=mode,
     )
 
     visible = product_harness.visible_assistant_text

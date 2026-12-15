@@ -1461,8 +1461,14 @@ class VisualizationPanel(BasePanel):
             and publication.data.selected_subject_id == request.subject_id
         )
 
-    def compute_saliency(self) -> InteractionOutcome:
+    def compute_saliency(
+        self, *, auto_accept_resource_warning: bool = False
+    ) -> InteractionOutcome:
         """Start Compute Saliency using the current reviewed panel selection."""
+        compute = partial(
+            self._compute_saliency_from_action_bar,
+            auto_accept_resource_warning=auto_accept_resource_warning,
+        )
         if (
             not self._saliency_compute_in_progress
             and not self._saliency_settings_review_required
@@ -1472,14 +1478,14 @@ class VisualizationPanel(BasePanel):
             # Panel materialization precedes the asynchronous result catalog.
             # Own a fresh read in this interaction before interpreting an empty
             # selection as stale settings; its callback chains the real compute.
-            if self._refresh_application_query(
-                view="summary", on_ready=self._compute_saliency_from_action_bar
-            ):
+            if self._refresh_application_query(view="summary", on_ready=compute):
                 return InteractionOutcome.accepted("Loading saliency results...")
             return InteractionOutcome.blocked(_SALIENCY_PUBLICATION_UNAVAILABLE_MESSAGE)
-        return self._compute_saliency_from_action_bar()
+        return compute()
 
-    def _compute_saliency_from_action_bar(self) -> InteractionOutcome:
+    def _compute_saliency_from_action_bar(
+        self, *, auto_accept_resource_warning: bool = False
+    ) -> InteractionOutcome:
         """Compute saliency for the current run using a product-friendly default."""
         if self._training_is_running():
             return InteractionOutcome.blocked(
@@ -1526,6 +1532,7 @@ class VisualizationPanel(BasePanel):
                 current_generation,
                 current_widget,
                 attempt_key,
+                auto_accept_resource_warning=auto_accept_resource_warning,
             ):
                 return InteractionOutcome.accepted("Saliency computation started.")
         else:
@@ -1717,6 +1724,7 @@ class VisualizationPanel(BasePanel):
         attempt_key: tuple[object, ...],
         *,
         resource_preflight_token: str | None = None,
+        auto_accept_resource_warning: bool = False,
     ) -> bool:
         """Only the preflight fields can change on a confirmed retry."""
         operation_id: str | None = None
@@ -1748,6 +1756,7 @@ class VisualizationPanel(BasePanel):
                 current_widget=current_widget,
                 retry=retry,
                 resource_confirmation_replayed=resource_preflight_token is not None,
+                auto_accept_resource_warning=auto_accept_resource_warning,
             )
 
         def handle_error(error: tuple) -> None:
@@ -2025,6 +2034,7 @@ class VisualizationPanel(BasePanel):
         current_widget=None,
         retry: Callable[..., bool] | None = None,
         resource_confirmation_replayed: bool = False,
+        auto_accept_resource_warning: bool = False,
     ) -> InteractionOutcome:
         fail = partial(
             self._finish_saliency_compute_failure,
@@ -2068,7 +2078,12 @@ class VisualizationPanel(BasePanel):
             return InteractionOutcome.completed(result.message)
 
         return self._reject_saliency_command(
-            result, attempt_key, current_widget, retry, resource_confirmation_replayed
+            result,
+            attempt_key,
+            current_widget,
+            retry,
+            resource_confirmation_replayed,
+            auto_accept_resource_warning,
         )
 
     def _reject_saliency_command(
@@ -2078,6 +2093,7 @@ class VisualizationPanel(BasePanel):
         current_widget,
         retry: Callable[..., bool] | None,
         resource_confirmation_replayed: bool,
+        auto_accept_resource_warning: bool,
     ) -> InteractionOutcome:
         """Ask once, then replay only the exact backend-issued saliency receipt."""
         fail = partial(
@@ -2127,7 +2143,7 @@ class VisualizationPanel(BasePanel):
         ):
             return fail(message=_SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE)
         message = preflight.message or result.message
-        if not ask_confirmation(
+        if not auto_accept_resource_warning and not ask_confirmation(
             self,
             severity=AlertSeverity.WARNING,
             title=_SALIENCY_RESOURCE_DIALOG_TITLE,

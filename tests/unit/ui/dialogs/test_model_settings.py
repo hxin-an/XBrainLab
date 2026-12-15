@@ -15,7 +15,7 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
 )
-from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.core.downloader import (
     MODEL_DOWNLOAD_TIMEOUT_PUBLIC_MESSAGE,
     ModelDownloadFailureCode,
@@ -436,9 +436,15 @@ class TestModelSettingsInit:
         reopened.check_local_model_status()
         assert lifecycle.inspection_requests[-1].load_persisted_config
         lifecycle.complete_inspection(
-            resolved_config=LLMConfig(device="cpu", temperature=0.6)
+            resolved_config=LLMConfig(
+                device="cpu",
+                temperature=0.6,
+                action_confirmation=ActionConfirmation.ALWAYS,
+            )
         )
         assert reopened.config.temperature == 0.6
+        assert reopened.action_confirmation_control.isEnabled()
+        assert reopened.action_confirmation_control.selected_key() == "always"
         assert reopened.disable_assistant_btn.isEnabled()
 
     def test_immediate_disable_failure_does_not_leave_dialog_busy(
@@ -1204,11 +1210,14 @@ class TestActivateAndSave:
         dialog.check_local_model_status()
         dialog.download_lifecycle.complete_inspection()
         dialog.temperature_spin.setValue(0.4)
+        assert dialog.action_confirmation_control.selected_key() == "standard"
+        dialog.action_confirmation_control.set_selected("never", emit=True)
         dialog.on_activate_clicked()
 
         persisted = LLMConfig.load_from_file(str(target))
         assert persisted is not None
         assert persisted.model_name == dialog.config.model_name
+        assert persisted.action_confirmation == "never"
         assert persisted.temperature == dialog.config.temperature == 0.4
         assert persisted.local_runtime_notice_acknowledged
         assert persisted.local_model_enabled
