@@ -64,7 +64,9 @@ def _payload(scale: float = 1.25) -> dict:
             confirmation={
                 "visible": True,
                 "title": "Start training",
-                "impact": "Starts a potentially long GPU or CPU job.",
+                "impact": "",
+                "values": "",
+                "actions": ["Cancel", "Start training"],
             },
         )
         for width, filename in zip(
@@ -196,6 +198,25 @@ def test_scale_payload_requires_full_window_dock_and_narrow_records():
 
 
 @pytest.mark.parametrize(
+    "field, value",
+    [
+        ("title", "Confirmation required"),
+        ("actions", ["Start training"]),
+        ("impact", "Start training?"),
+    ],
+)
+def test_scale_record_rejects_incorrect_compact_training_card(field, value):
+    payload = _payload()
+    screen = next(
+        row for row in payload["screens"] if row["file"] == DPI_CONTENT_SCREENSHOTS[0]
+    )
+    assert not dpi_gate._scale_record(payload, 1.25, 0)["failures"]
+    screen["confirmation"][field] = value
+    record = dpi_gate._scale_record(payload, 1.25, 0)
+    assert any("confirmation card" in failure for failure in record["failures"])
+
+
+@pytest.mark.parametrize(
     "width, name", zip((320, 420, 760), DPI_CONTENT_SCREENSHOTS, strict=True)
 )
 def test_scale_record_checks_and_retains_the_same_observation(width, name):
@@ -213,7 +234,7 @@ def test_scale_record_checks_and_retains_the_same_observation(width, name):
         f"{name}: physical capture size does not reflect observed DPR",
         f"{name}: capture DPR does not match observed Qt DPR",
         f"{width}px DPI evidence has no warning/error message",
-        f"{width}px DPI evidence confirmation card is missing",
+        f"{width}px DPI evidence confirmation card is missing or incorrect",
     ]
     retained = next(
         item for item in record["dpi_content"] if item["source_file"] == name

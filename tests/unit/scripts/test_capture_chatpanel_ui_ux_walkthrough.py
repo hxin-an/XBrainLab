@@ -139,7 +139,7 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         assert dpi["logical_size"][0] == ordinary["logical_size"][0] == width
         assert dpi["message_kinds"] == ["user", "error"]
         for screen, title, primary in (
-            (dpi, "Start training", "Confirm"),
+            (dpi, "Start training", "Start training"),
             (ordinary, "Compute saliency", "Compute saliency"),
         ):
             assert screen["confirmation"]["visible"] is True
@@ -731,9 +731,10 @@ def test_confirmation_card_labels_participate_in_overflow_evidence(qapp, panel) 
     panel.set_runtime_state("ready")
     panel.show_confirmation_request(
         AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={"batch_size": 16},
-            action_label="Apply change",
+            command_name="start_training",
+            params={},
+            action_label="Start training",
+            confirmation_kind="resource_preflight",
             description="Reduce GPU memory pressure before training.",
             destructive=False,
             publication_generation=7,
@@ -741,12 +742,12 @@ def test_confirmation_card_labels_participate_in_overflow_evidence(qapp, panel) 
     )
     panel.show()
     qapp.processEvents()
-    panel.confirmation_card_widget.reason_label.setFixedHeight(1)
+    panel.confirmation_card_widget.impact_label.setFixedHeight(1)
     qapp.processEvents()
 
     overflow, _ = human_evidence.assistant_text_evidence(panel)
 
-    assert "confirmation_card/reason_label" in overflow
+    assert "confirmation_card/impact_label" in overflow
 
 
 def test_wordwrapped_label_reports_unbreakable_token_overflow(qapp) -> None:

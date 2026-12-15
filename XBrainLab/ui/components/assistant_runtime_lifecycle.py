@@ -33,7 +33,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.ui_handoff import WorkflowUiHandoffResolution
-from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchResolution,
     AssistantRuntimeLaunchResolver,
@@ -284,6 +284,7 @@ class AssistantRuntimeLifecycle(QObject):
             self._dispatcher = dispatcher
         self._connect_dispatcher_signals()
         self._config_loader = config_loader or self._default_config_loader
+        self._action_confirmation = ActionConfirmation.STANDARD
         self._resolver = resolver or AssistantRuntimeLaunchResolver()
         self._coordinator = AssistantRuntimeCoordinator(
             self.runtime_snapshot_changed.emit,
@@ -478,6 +479,7 @@ class AssistantRuntimeLifecycle(QObject):
         config: LLMConfig,
     ) -> RuntimeActivationResult:
         """Start or reconcile the active controller with persisted settings."""
+        self._action_confirmation = config.action_confirmation
         if self._diagnostic_only:
             return RuntimeActivationResult(
                 RuntimeActivationStatus.ALREADY_READY,
@@ -561,7 +563,9 @@ class AssistantRuntimeLifecycle(QObject):
                 RuntimeActivationStatus.UNAVAILABLE, self.current.error
             )
         if launch_spec is None:
-            resolution = self.preview_launch(self.load_config())
+            config = self.load_config()
+            self._action_confirmation = config.action_confirmation
+            resolution = self.preview_launch(config)
             if resolution.failure is not None:
                 self.mark_unavailable(resolution.failure.message)
                 return self._unavailable_result(resolution.failure)
@@ -1020,7 +1024,9 @@ class AssistantRuntimeLifecycle(QObject):
 
         return self._dispatch_turn(
             AssistantTurnRequest(
-                correlation=self._next_turn_correlation(generation), text=normalized
+                correlation=self._next_turn_correlation(generation),
+                text=normalized,
+                action_confirmation=self._action_confirmation,
             )
         )
 

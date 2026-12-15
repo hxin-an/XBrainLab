@@ -935,7 +935,11 @@ def _assistant_labels(panel: Any) -> Iterator[tuple[str, QLabel]]:
     card = getattr(panel, "confirmation_card_widget", None)
     if card is None or not card.isVisible():
         return
-    for name in ("title_label", "description_label", "reason_title", "reason_label"):
+    for name in (
+        "title_label",
+        "impact_label",
+        "context_warning",
+    ):
         label = getattr(card, name, None)
         if isinstance(label, QLabel):
             yield f"confirmation_card/{name}", label

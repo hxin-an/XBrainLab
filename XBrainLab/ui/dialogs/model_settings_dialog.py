@@ -40,7 +40,7 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
 )
-from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.core.downloader import (
     ModelDownloadFailureCode,
     ModelDownloadOutcome,
@@ -536,6 +536,22 @@ class ModelSettingsDialog(BaseDialog):
         )
         layout.addWidget(self.response_length_control)
 
+        layout.addWidget(self._section_label("Action confirmation"))
+        self.action_confirmation_control = AssistantSegmentedControl(
+            tuple((mode.value, mode.value.title()) for mode in ActionConfirmation),
+            descriptions={
+                "always": "Ask before every action, including opening a dialog.",
+                "standard": "Ask before training, saliency, resets and deletions.",
+                "never": "Skip all approvals, including resets and resource warnings.",
+            },
+            parent=self,
+        )
+        self.action_confirmation_control.set_selected(
+            self.config.action_confirmation.value
+        )
+        self.action_confirmation_control.setEnabled(not self._persisted_config_pending)
+        layout.addWidget(self.action_confirmation_control)
+
         self.advanced_toggle = QToolButton(self)
         self.advanced_toggle.setObjectName("AssistantAdvancedToggle")
         self.advanced_toggle.setText("Advanced")
@@ -1012,6 +1028,10 @@ class ModelSettingsDialog(BaseDialog):
             self.temperature_spin.setValue(self.config.temperature)
             self.top_p_spin.setValue(self.config.top_p)
             self.max_tokens_spin.setValue(self.config.max_new_tokens)
+            self.action_confirmation_control.set_selected(
+                self.config.action_confirmation.value
+            )
+            self.action_confirmation_control.setEnabled(True)
         self._sync_response_presets_from_exact_values()
 
     def _update_model_migration_notice(self) -> None:
@@ -1418,6 +1438,10 @@ class ModelSettingsDialog(BaseDialog):
         candidate = self.config.for_local_model(model_id)
         candidate.local_model_enabled = True
         candidate.local_runtime_notice_acknowledged = True
+        candidate.action_confirmation = ActionConfirmation(
+            self.action_confirmation_control.selected_key()
+            or ActionConfirmation.STANDARD
+        )
         candidate.temperature = self.temperature_spin.value()
         candidate.top_p = self.top_p_spin.value()
         candidate.max_new_tokens = self.max_tokens_spin.value()

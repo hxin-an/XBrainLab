@@ -20,6 +20,7 @@ from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptRequest,
 )
 from XBrainLab.llm.agent.verifier import VerificationResult
+from XBrainLab.llm.core.config import ActionConfirmation
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
     ToolAvailabilityContext,
@@ -159,11 +160,11 @@ def test_unpublished_actions_block_before_context_or_verifier(
         "reset_preprocessing",
     ],
 )
-def test_stale_prompt_generation_blocks_immediate_execution(name):
+@pytest.mark.parametrize("mode", list(ActionConfirmation))
+def test_stale_prompt_generation_blocks_immediate_execution(name, mode):
     probe = _Probe(_context(name, generation=22))
-    decision = probe.coordinator.evaluate(
-        _request(name, text="Run the requested action.")
-    )
+    request = _request(name, text="Run the requested action.")
+    decision = probe.coordinator.evaluate(replace(request, action_confirmation=mode))
     assert probe.calls == [("context", name)]
     result = _blocked_result(decision, ToolAttemptAction.PUBLICATION_BLOCKED)
     assert result.error_type == "stale_publication"
@@ -346,7 +347,20 @@ def test_confirmation_fields_are_owned_by_coordinator() -> None:
     assert params == {"append": True}
 
 
-def test_resource_warning_becomes_training_bound_typed_confirmation() -> None:
+@pytest.mark.parametrize(
+    ("risk", "automatic", "blocked"),
+    [
+        (None, False, False),
+        (None, True, True),
+        ("blocking", False, True),
+        ("blocking", True, True),
+        ("warning", True, False),
+        ("unknown", True, False),
+    ],
+)
+def test_training_receipt_requires_an_eligible_risk_for_auto_approval(
+    risk, automatic, blocked
+) -> None:
     context = _context("start_training", command_name="train", long_running=True)
     initial = _evaluate(context, "Start training", {"append": True})
     assert initial.action is ToolAttemptAction.CONFIRMATION_REQUIRED
@@ -357,6 +371,7 @@ def test_resource_warning_becomes_training_bound_typed_confirmation() -> None:
         error_type="confirmation_required",
         diagnostics={
             "resource_preflight": {
+                **({"risk_level": risk} if risk else {}),
                 "requires_confirmation": True,
                 "confirmation_token": "receipt-1",
                 "confirmation_command": "start_training",
@@ -368,9 +383,18 @@ def test_resource_warning_becomes_training_bound_typed_confirmation() -> None:
         },
     )
 
-    confirmation = ToolAttemptCoordinator.resource_confirmation(initial, warning)
-
+    confirmation = ToolAttemptCoordinator.resource_confirmation(
+        replace(initial, auto_approve=automatic), warning
+    )
     assert confirmation is not None
+    if blocked:
+        result = _blocked_result(
+            confirmation, ToolAttemptAction.RESOURCE_CONFIRMATION_BLOCKED
+        )
+        assert result.error_type == "precondition"
+        assert confirmation.resource_preflight_receipt is None
+        return
+    assert confirmation.auto_approve is automatic
     assert confirmation.action is ToolAttemptAction.CONFIRMATION_REQUIRED
     assert confirmation.confirmation_kind == "resource_preflight"
     assert confirmation.resource_preflight_receipt == ResourceConfirmationChallenge(

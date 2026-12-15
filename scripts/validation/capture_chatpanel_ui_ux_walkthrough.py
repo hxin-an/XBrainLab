@@ -381,13 +381,12 @@ def _confirm_training(panel: ChatPanel) -> None:
         destructive=False,
         publication_generation=1,
         request_id=f"dpi-start-training-{panel.width()}",
-        risk=AgentConfirmationRisk(
+        risk=AgentConfirmationRisk.from_policy(
+            command_name="start_training",
+            destructive=False,
+            high_impact=False,
             long_running=True,
             decision_boundary="long_running",
-            impact_text=(
-                "Starts a potentially long GPU or CPU job using the configured resources. "
-                "You can stop it after it starts."
-            ),
         ),
     )
     panel.show_confirmation_request(request)
@@ -656,7 +655,7 @@ SCENARIOS = (
             ),
             required_kinds=("user", "error"),
             expected_confirmation_title="Start training",
-            expected_confirmation_actions=("Cancel", "Confirm"),
+            expected_confirmation_actions=("Cancel", "Start training"),
         )
         for width in DPI_CONTENT_WIDTHS
     ),
@@ -886,9 +885,7 @@ def _screen_evidence(
     confirmation = {
         "visible": confirmation_card.isVisibleTo(panel),
         "title": confirmation_card.title_label.text(),
-        "description": confirmation_card.description_label.text(),
         "values": confirmation_values,
-        "reason": confirmation_card.reason_label.text(),
         "impact": confirmation_card.impact_label.text(),
         "actions": (
             confirmation_card.secondary_button.text(),

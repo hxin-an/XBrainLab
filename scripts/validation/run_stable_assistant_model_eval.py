@@ -80,7 +80,7 @@ from XBrainLab.llm.agent.verifier import (
     ToolSchemaValidator,
     VerificationLayer,
 )
-from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.core.engine import LLMEngine
 from XBrainLab.llm.core.generation import (
     GenerationProfile,
@@ -639,6 +639,8 @@ class _EvaluatorControllerHarness:
         registry: Mapping[str, BaseTool],
         runtime: _EvaluatorApplicationRuntime,
     ) -> None:
+        # Replay must not inherit a desktop user's approval preference.
+        self._action_confirmation = ActionConfirmation.STANDARD
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._turn_orchestrator.active_publication = PromptToolPublication.empty()
         self._tool_attempt_session = AssistantToolAttemptSession()

@@ -1056,7 +1056,10 @@ class TestAgentManagerMethods:
         (record,) = agent_mgr.chat_controller.get_typed_history()
         assert record.presentation_kind is expected_kind
 
-    def test_panel_navigation_defers_sub_view_until_materialization(self, agent_mgr):
+    @pytest.mark.parametrize("automatic", [True, False])
+    def test_panel_navigation_defers_sub_view_until_materialization(
+        self, agent_mgr, automatic
+    ):
         callbacks = []
 
         def _switch_page(index, *, on_ready=None):
@@ -1075,12 +1078,15 @@ class TestAgentManagerMethods:
         for label in ("Saliency", "Spectrogram", "Topography", "3D"):
             panel.tabs.addTab(QWidget(), label)
         changes = QSignalSpy(panel.tabs.currentChanged)
+        agent_mgr.vram_checker.check = Mock()
+        panel.tabs.currentChanged.connect(agent_mgr.vram_checker.on_viz_tab_changed)
         agent_mgr._switch_sub_view = Mock(wraps=agent_mgr._switch_sub_view)
 
         agent_mgr.handle_panel_navigation(
             AssistantPanelNavigationRequest(
                 AssistantPanelTarget.VISUALIZATION,
                 view_mode="3d_plot",
+                auto_accept_resource_warning=automatic,
             )
         )
 
@@ -1097,7 +1103,10 @@ class TestAgentManagerMethods:
         assert changes[0] == [3]
         assert panel.tabs.currentIndex() == 3
 
-        agent_mgr._switch_sub_view.assert_called_once_with(4, "3d_plot")
+        assert agent_mgr.vram_checker.check.call_count == int(not automatic)
+        panel.tabs.setCurrentIndex(0)
+        panel.tabs.setCurrentIndex(3)
+        assert agent_mgr.vram_checker.check.call_count == int(not automatic) + 1
         assert agent_mgr.main_window.statusBar().currentMessage() == (
             "Opened Visualization panel."
         )

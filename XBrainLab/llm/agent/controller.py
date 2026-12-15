@@ -20,6 +20,7 @@ from XBrainLab.chat_contract import LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
 )
+from XBrainLab.llm.core.config import ActionConfirmation
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
 from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
@@ -302,6 +303,7 @@ class LLMController(QObject):
 
         # The model proposes commands; this deterministic policy boundary owns
         # publication, provenance, schema, capability, and confirmation.
+        self._action_confirmation = ActionConfirmation.STANDARD
         self._tool_attempt_coordinator = ToolAttemptCoordinator(
             registry=self.registry,
             verifier=self.verifier,
@@ -437,6 +439,7 @@ class LLMController(QObject):
                 return rejection
             self._turn_orchestrator.bind_correlation(payload.correlation)
             if isinstance(payload, AssistantTurnRequest):
+                self._action_confirmation = payload.action_confirmation
                 self._handle_admitted_user_input(payload.text)
             else:
                 self._execute_admitted_debug_tool(payload)
@@ -936,6 +939,7 @@ class LLMController(QObject):
                 params=params,
                 publication=publication,
                 latest_user_text=latest_user_text,
+                action_confirmation=self._action_confirmation,
             )
         )
         self._observe_decision(
@@ -1006,9 +1010,12 @@ class LLMController(QObject):
         self,
         decision: ToolAttemptDecision,
     ) -> None:
-        """Pause one proposal at its backend or tool confirmation boundary."""
+        """Apply the turn preference without synthesizing a user interaction."""
         cmd = decision.command_name
         request = self._tool_attempt_coordinator.build_confirmation_request(decision)
+        if decision.auto_approve:
+            self._execute_approved_attempt(decision, request)
+            return
         self.pending_interactions.begin_confirmation(decision, request)
         self.status_update.emit(f"Waiting for confirmation: {cmd}")
         self._publish_activity(
@@ -1086,9 +1093,12 @@ class LLMController(QObject):
         if resource_boundary is not None:
             self._request_tool_confirmation(resource_boundary)
             return
-        if self._handle_tool_result_logic(result):
-            # Completion belongs to the correlated UI callback even if it has
-            # already consumed the pending request by the time emit returns.
+        if isinstance(result, UiRequest):
+            # Only an accepted handoff can complete via a correlated UI callback.
+            if not self._dispatch_ui_request(
+                result, auto_approve=decision.auto_approve
+            ):
+                self._finalize_turn_after_tool("blocked")
             return
         self._finalize_turn_after_tool(terminal_outcome_for_result(success, result))
 
@@ -1211,6 +1221,16 @@ class LLMController(QObject):
             self._finish_interaction(interaction_outcome)
             return
 
+        self._execute_approved_attempt(pending, request, interaction_outcome)
+
+    def _execute_approved_attempt(
+        self,
+        pending: ToolAttemptDecision,
+        request: AgentConfirmationRequest,
+        interaction_outcome: AgentInteractionOutcome | None = None,
+    ) -> None:
+        """Revalidate both kinds of approval against the same live context."""
+        cmd = pending.command_name
         current_context = self._tool_attempt_coordinator.context_for(cmd)
         execution_context = self._tool_attempt_coordinator.confirmation_context(
             pending, request, current_context
@@ -1220,14 +1240,15 @@ class LLMController(QObject):
                 "Workflow state changed while this confirmation was open. "
                 "Review the action again before continuing."
             )
-            self.interaction_resolved.emit(
-                AgentInteractionOutcome(
-                    status=AgentInteractionStatus.BLOCKED,
-                    command_name=cmd,
-                    request_id=request.request_id,
-                    message=message,
+            if interaction_outcome is not None:
+                self.interaction_resolved.emit(
+                    AgentInteractionOutcome(
+                        status=AgentInteractionStatus.BLOCKED,
+                        command_name=cmd,
+                        request_id=request.request_id,
+                        message=message,
+                    )
                 )
-            )
             self._handle_tool_attempt_blocked(
                 cmd,
                 ToolCommandResult.failure(
@@ -1243,8 +1264,9 @@ class LLMController(QObject):
             )
             return
 
-        logger.info("User confirmed assistant action: %s", cmd)
-        self.interaction_resolved.emit(interaction_outcome)
+        if interaction_outcome is not None:
+            logger.info("User confirmed assistant action: %s", cmd)
+            self.interaction_resolved.emit(interaction_outcome)
         try:
             confirmed_params = self._tool_attempt_coordinator.approved_params(pending)
         except ValueError as exc:
@@ -1390,15 +1412,17 @@ class LLMController(QObject):
         self._publish_response(response_text)
         self._finish_ready_turn()
 
-    def _handle_tool_result_logic(
+    def _dispatch_ui_request(
         self,
-        result: ToolCommandResult | UiRequest,
+        result: UiRequest,
+        *,
+        auto_approve: bool = False,
     ) -> bool:
-        """Only a typed UI request can defer completion to a correlated callback."""
-        if not isinstance(result, UiRequest):
-            return False
+        """Return whether a correlated GUI callback now owns completion."""
         if result.kind is UiRequestKind.WORKFLOW_HANDOFF:
-            request = build_tool_workflow_handoff(result.params)
+            request = build_tool_workflow_handoff(
+                result.params, auto_accept_resource_warning=auto_approve
+            )
             if request is None:
                 self._publish_response(
                     "That XBrainLab settings surface is not available.",
@@ -1425,6 +1449,7 @@ class LLMController(QObject):
                     str(result.params.get("panel", "")).strip().lower()
                 ),
                 view_mode=result.params.get("view_mode"),
+                auto_accept_resource_warning=auto_approve,
                 correlation=self._require_active_turn_correlation(),
             )
         except (TypeError, ValueError):

@@ -712,9 +712,15 @@ class WorkflowUiHandoffHost:
         self,
         _request: WorkflowSurfaceRequest,
     ) -> WorkflowSurfaceResult:
-        return self._surface_result(
-            self._main_window.visualization_panel.compute_saliency()
-        )
+        active = self.active_request
+        compute = self._main_window.visualization_panel.compute_saliency
+        if (
+            active is not None
+            and active.request_id == _request.request_id
+            and active.auto_accept_resource_warning
+        ):
+            return self._surface_result(compute(auto_accept_resource_warning=True))
+        return self._surface_result(compute())
 
     def _open_montage(
         self,

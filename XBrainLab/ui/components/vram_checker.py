@@ -7,7 +7,8 @@ and enable independent testing.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from XBrainLab.llm.agent.runtime_state import AssistantRuntimeSnapshot
@@ -42,6 +43,17 @@ class VRAMConflictChecker:
     ) -> None:
         self.main_window = main_window
         self._get_runtime_snapshot = runtime_snapshot_ref
+        self._skip_tab_warning = False
+
+    @contextmanager
+    def assistant_navigation(self, *, skip_warning: bool) -> Iterator[None]:
+        """Limit the preference to the synchronous tab change, even on failure."""
+        previous = self._skip_tab_warning
+        self._skip_tab_warning = skip_warning
+        try:
+            yield
+        finally:
+            self._skip_tab_warning = previous
 
     # ------------------------------------------------------------------
     # Public API
@@ -54,7 +66,7 @@ class VRAMConflictChecker:
             index: Newly selected tab index.
 
         """
-        if index == VISUALIZATION_TAB_3D_PLOT:
+        if index == VISUALIZATION_TAB_3D_PLOT and not self._skip_tab_warning:
             self.check(switching_to_3d=True)
 
     def check(

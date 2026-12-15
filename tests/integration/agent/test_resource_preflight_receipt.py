@@ -6,8 +6,15 @@ from typing import Any
 
 import pytest
 
+from tests.integration.agent.runtime_workflow_support import OfflineWorker
+from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from tests.split_data import configured_trial_split
-from XBrainLab.backend.application import training_service as training_service_module
+from XBrainLab.backend.application import (
+    get_application_service,
+)
+from XBrainLab.backend.application import (
+    training_service as training_service_module,
+)
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
 from XBrainLab.backend.application.resource_preflight import (
     RESOURCE_PREFLIGHT_SCHEMA_VERSION,
@@ -22,12 +29,19 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
+from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ApplicationToolContextSource,
     ToolAttemptAction,
     ToolAttemptCoordinator,
     ToolAttemptDecision,
 )
+from XBrainLab.llm.agent.turn import (
+    AssistantGenerationDispatchPhase,
+    AssistantTurnCorrelation,
+    AssistantTurnRequest,
+)
+from XBrainLab.llm.core.config import ActionConfirmation
 from XBrainLab.llm.tools.application_surface import (
     execute_application_tool_command,
 )
@@ -74,13 +88,9 @@ class _TrainingProbe(StudyTrainingRuntime):
         return self._terminal_outcome
 
 
-def _training_receipt_runtime(
+def _warning_study(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[
-    Study,
-    ToolAttemptDecision,
-    _TrainingProbe,
-]:
+) -> tuple[Study, _TrainingProbe]:
     study = Study()
     service = configured_trial_split(study, training_mode="individual")
     probe = _TrainingProbe(study)
@@ -111,6 +121,61 @@ def _training_receipt_runtime(
         "check_training_resource_preflight",
         warning_preflight,
     )
+    return study, probe
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_never_replays_real_training_preflight_once(monkeypatch, qtbot, changed):
+    study, probe = _warning_study(monkeypatch)
+    controller = LLMController(
+        study, worker_factory=OfflineWorker, rag_lifecycle=EmptyRagLifecycle()
+    )
+    cards, results = [], []
+    controller.confirmation_requested.connect(cards.append)
+
+    def on_result(result):
+        results.append(result)
+        if changed and len(results) == 1:
+            probe.preflight_revision += 1
+
+    controller.application_command_completed.connect(on_result)
+    try:
+        controller.handle_user_turn(
+            AssistantTurnRequest(
+                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
+                text="Start training.",
+                action_confirmation=ActionConfirmation.NEVER,
+            )
+        )
+        turn = controller._turn_orchestrator
+        qtbot.waitUntil(
+            lambda: turn.dispatch_phase is AssistantGenerationDispatchPhase.STARTED
+        )
+        controller.current_response = '{"tool_name":"start_training","parameters":{}}'
+        generation_id = turn.active_generation_id
+        assert generation_id is not None
+        controller._on_generation_finished(generation_id, [])
+        assert not cards
+        assert len(results) == 2
+        assert results[0].error_type == "confirmation_required"
+        assert not controller.is_processing
+        if changed:
+            assert results[1].error_type == "confirmation_required"
+            assert probe.start_count == 0
+        else:
+            assert results[1].ok
+            preflight = results[1].diagnostics["resource_preflight"]
+            assert preflight["confirmation_receipt_reused"] is True
+            assert probe.start_count == 1
+    finally:
+        close_controller_and_wait(controller, qtbot)
+
+
+def _training_receipt_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Study, ToolAttemptDecision, _TrainingProbe]:
+    study, probe = _warning_study(monkeypatch)
+    service = get_application_service(study)
     context_source = ApplicationToolContextSource(study)
     context = context_source.get_context("start_training")
     assert context is not None

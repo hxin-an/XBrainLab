@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Protocol
 
@@ -19,6 +19,7 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightView,
 )
 from XBrainLab.backend.training.state import TrainingRunIdentity
+from XBrainLab.llm.core.config import ActionConfirmation
 from XBrainLab.llm.tools.application_surface import (
     TOOL_TO_COMMAND,
     CapabilityPolicyUnavailableError,
@@ -107,6 +108,7 @@ class ToolAttemptRequest:
     publication: PromptToolPublication
     latest_user_text: str
     enforce_direct_parameter_origins: bool = True
+    action_confirmation: ActionConfirmation = ActionConfirmation.STANDARD
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,7 @@ class ToolAttemptDecision:
     message: str | None = None
     tool: BaseTool | None = None
     confirmation_kind: str | None = None
+    auto_approve: bool = False
     resource_preflight_receipt: ResourceConfirmationChallenge | None = None
     feedback: ToolAttemptFeedback = ToolAttemptFeedback.SYSTEM_REJECTION
 
@@ -338,7 +341,8 @@ class ToolAttemptCoordinator:
         params = dict(params)
         action = (
             ToolAttemptAction.CONFIRMATION_REQUIRED
-            if _needs_confirmation(tool, context.availability)
+            if request.action_confirmation is ActionConfirmation.ALWAYS
+            or _needs_confirmation(tool, context.availability)
             else ToolAttemptAction.EXECUTE
         )
         return ToolAttemptDecision(
@@ -347,6 +351,7 @@ class ToolAttemptCoordinator:
             params,
             context=context,
             tool=tool,
+            auto_approve=request.action_confirmation is ActionConfirmation.NEVER,
         )
 
     def context_for(self, command_name: str) -> ToolAvailabilityContext:
@@ -457,7 +462,7 @@ class ToolAttemptCoordinator:
 
     @staticmethod
     def approved_params(decision: ToolAttemptDecision) -> dict[str, Any]:
-        """Inject backend confirmation fields only after explicit user approval."""
+        """Supply only backend-required fields after manual or configured approval."""
         confirmed = dict(decision.params)
         context = decision.context
         availability = context.availability if context is not None else None
@@ -517,6 +522,22 @@ class ToolAttemptCoordinator:
             )
         if preflight is None or not preflight.requires_confirmation:
             return None
+        # A receipt can require manual review without a risk classification.
+        # Automatic approval is limited to the first overridable warning.
+        if preflight.risk_level == "blocking" or (
+            decision.auto_approve
+            and (
+                preflight.risk_level not in {"warning", "unknown"}
+                or decision.resource_preflight_receipt is not None
+            )
+        ):
+            return ToolAttemptCoordinator._resource_confirmation_blocked(
+                decision,
+                result,
+                message="Training stopped at the resource check. Review the settings.",
+                error_type="precondition",
+                contract_reason="resource_approval_unavailable",
+            )
         receipt = preflight.challenge
         contract_error = (
             _resource_receipt_contract_error(decision.command_name, receipt)
@@ -524,8 +545,6 @@ class ToolAttemptCoordinator:
             else "Backend resource confirmation did not provide a receipt."
         )
         if contract_error is not None:
-            receipt = None
-        if receipt is None:
             message = (
                 "Backend resource confirmation did not provide a complete "
                 "command-bound receipt. "
@@ -537,14 +556,12 @@ class ToolAttemptCoordinator:
                 message=message,
                 contract_reason="missing_receipt",
             )
-        return ToolAttemptDecision(
+        return replace(
+            decision,
             action=ToolAttemptAction.CONFIRMATION_REQUIRED,
-            command_name=decision.command_name,
             params=dict(decision.params),
-            context=decision.context,
             result=result,
             message=result.message,
-            tool=decision.tool,
             confirmation_kind="resource_preflight",
             resource_preflight_receipt=receipt,
             feedback=ToolAttemptFeedback.TOOL_OUTPUT,
@@ -557,6 +574,7 @@ class ToolAttemptCoordinator:
         *,
         message: str,
         contract_reason: str,
+        error_type: str = "contract",
     ) -> ToolAttemptDecision:
         return ToolAttemptDecision(
             action=ToolAttemptAction.RESOURCE_CONFIRMATION_BLOCKED,
@@ -569,7 +587,7 @@ class ToolAttemptCoordinator:
                 command_name=result.command_name,
                 state=result.state,
                 capability=result.capability,
-                error_type="contract",
+                error_type=error_type,
                 recoverable=False,
                 diagnostics={
                     **dict(result.diagnostics),

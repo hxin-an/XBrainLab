@@ -93,7 +93,7 @@ def terminal_outcome_for_interaction(outcome: AgentInteractionOutcome) -> str:
     return outcome.status.value
 
 
-_PANEL_VIEW_MODES: dict[AssistantPanelTarget, frozenset[str]] = {
+_PANEL_VIEW_MODES: dict[str, frozenset[str]] = {
     AssistantPanelTarget.VISUALIZATION: frozenset(
         {
             "saliency_map",
@@ -105,6 +105,15 @@ _PANEL_VIEW_MODES: dict[AssistantPanelTarget, frozenset[str]] = {
 }
 
 
+def panel_supports_view(panel_name: object, view_mode: object) -> bool:
+    """Use the same panel/view pairs at proposal and GUI dispatch time."""
+    if not isinstance(panel_name, str) or not isinstance(view_mode, str):
+        return False
+    return view_mode.strip().lower() in _PANEL_VIEW_MODES.get(
+        panel_name.strip().lower(), frozenset()
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class AssistantPanelNavigationRequest:
     """One validated request to open an existing product panel or sub-view."""
@@ -112,6 +121,7 @@ class AssistantPanelNavigationRequest:
     target: AssistantPanelTarget
     view_mode: str | None = None
     correlation: AssistantTurnCorrelation | None = None
+    auto_accept_resource_warning: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.target, AssistantPanelTarget):
@@ -126,8 +136,7 @@ class AssistantPanelNavigationRequest:
         if not isinstance(self.view_mode, str):
             raise TypeError("Assistant panel view mode must be a string.")
         normalized = self.view_mode.strip().lower()
-        allowed = _PANEL_VIEW_MODES.get(self.target, frozenset())
-        if normalized not in allowed:
+        if not panel_supports_view(self.target, normalized):
             raise ValueError(
                 f"View mode {normalized or '(empty)'} is not available for "
                 f"{self.target.value}."

@@ -31,7 +31,9 @@ def _request_for(tool_name: str, availability: ToolAvailability):
     return ToolAttemptCoordinator.build_confirmation_request(decision)
 
 
-def test_start_training_confirmation_preserves_policy_risk_and_impact() -> None:
+def test_start_training_confirmation_preserves_policy_risk_without_a_repeated_question() -> (
+    None
+):
     request = _request_for(
         "start_training",
         ToolAvailability(
@@ -54,10 +56,7 @@ def test_start_training_confirmation_preserves_policy_risk_and_impact() -> None:
         high_impact=False,
         long_running=True,
         decision_boundary="long_running",
-        impact_text=(
-            "Starts a potentially long GPU or CPU job using the configured "
-            "resources. You can stop it after it starts."
-        ),
+        impact_text=None,
     )
     assert request.long_running is True
     assert request.destructive is False
