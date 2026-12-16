@@ -776,93 +776,96 @@ class ApplicationService(Observable):
                 self._commit_python_study(source)
         self._publish_committed_view()
 
-    def _take_recording_services(self) -> dict[str, Any]:
-        """Detach cached handlers whose receipts belong to the outgoing recordings."""
-        handlers = vars(self)
+    def _detach_recording_handlers(self) -> dict[str, Any]:
+        """Discard only cached handlers that carry recording-specific receipts."""
+        cache = vars(self)
         names = (
             "interpretation",
             "dataset_generation",
             "training_commands",
             "analysis",
         )
-        return {name: handlers.pop(name) for name in names if name in handlers}
+        return {name: cache.pop(name) for name in names if name in cache}
+
+    @contextmanager
+    def _transfer_recordings(self, source: ApplicationService) -> Iterator[None]:
+        """Keep both pipelines recoverable until the caller verifies publication."""
+        destination = self.pipeline_transaction
+        previous = destination.capture()
+        staged = source.pipeline_transaction.capture()
+        review = source.interpretation.state
+        with (
+            source.training_runtime.replace_study_training() as completed,
+            self.training_runtime.replace_study_training(completed),
+            self.training_recommendation.adopt_for_new_session(
+                source.training_recommendation
+            ),
+            review.transfer_session_state() as incoming,
+            ExitStack() as rollback,
+        ):
+            old_handlers = self._detach_recording_handlers()
+            # On failure discard handlers materialized below before restoring old ones.
+            rollback.callback(vars(self).update, old_handlers)
+            rollback.callback(self._detach_recording_handlers)
+            prior = old_handlers.get("interpretation")
+            generation = (
+                prior.state.session_identity().session_generation
+                if prior is not None
+                else 0
+            )
+
+            exchange = self.bids_montage_preparation.exchange_completed_layout
+            exchange(source.bids_montage_preparation)
+            rollback.callback(exchange, source.bids_montage_preparation)
+
+            rollback.callback(destination.restore, previous)
+            destination.restore(staged)
+            if "dataset_generation" in vars(source):
+                self.dataset_generation.adopt_study_split(source.dataset_generation)
+            self.interpretation.state.publish_staged_session_state(
+                replace(incoming, session_generation=generation + 1)
+            )
+            rollback.callback(source.pipeline_transaction.restore, staged)
+            source.study.data_manager.clean_raw_data()
+
+            yield
+            rollback.pop_all()
+        source._detach_recording_handlers()
 
     def _commit_python_study(self, source: ApplicationService) -> None:
-        transaction = self.pipeline_transaction
-        prior_pipeline = transaction.capture()
-        working_pipeline = source.pipeline_transaction.capture()
         prior_publication = self._view_coordinator.committed()
         source_publication = source._view_coordinator.committed()
         prior_error = self._last_error
-        with self._defer_publication_delivery():
-            self._mutation_in_progress = True
+        with (
+            self._defer_publication_delivery(),
+            self._mutation(),
+        ):
             try:
                 self._view_coordinator.mark_stale(
                     "Publishing the completed Python study."
                 )
-                source_state = source.interpretation.state
-                with (
-                    source.training_runtime.replace_study_training() as completed,
-                    self.training_runtime.replace_study_training(completed),
-                    self.training_recommendation.adopt_for_new_session(
-                        source.training_recommendation
-                    ),
-                    source_state.transfer_session_state() as source_review,
-                    ExitStack() as rollback,
-                ):
-                    previous_handlers = self._take_recording_services()
-                    # Restore old handlers after discarding any created during transfer.
-                    rollback.callback(vars(self).update, previous_handlers)
-                    rollback.callback(self._take_recording_services)
-                    previous_interpretation = previous_handlers.get("interpretation")
-                    previous_generation = (
-                        previous_interpretation.state.session_identity().session_generation
-                        if previous_interpretation is not None
-                        else 0
-                    )
-
-                    self.bids_montage_preparation.exchange_completed_layout(
-                        source.bids_montage_preparation
-                    )
-                    rollback.callback(
-                        self.bids_montage_preparation.exchange_completed_layout,
-                        source.bids_montage_preparation,
-                    )
-                    new_review = replace(
-                        source_review, session_generation=previous_generation + 1
-                    )
-
-                    rollback.callback(transaction.restore, prior_pipeline)
-                    transaction.restore(working_pipeline)
-                    if "dataset_generation" in vars(source):
-                        self.dataset_generation.adopt_study_split(
-                            source.dataset_generation
-                        )
-                    self.interpretation.state.publish_staged_session_state(new_review)
-                    rollback.callback(
-                        source.pipeline_transaction.restore, working_pipeline
-                    )
-                    source.study.data_manager.clean_raw_data()
+                with self._transfer_recordings(source):
                     self._last_error = None
                     source._view_coordinator.mark_stale(
                         "The working session was transferred."
                     )
                     self._verify_script_replacement()
-                    rollback.pop_all()
-                source._take_recording_services()
             except BaseException:
                 self._last_error = prior_error
-                _, restored = self._view_coordinator.restore_control_flow_if_unchanged(
-                    prior_publication
-                )
-                if not restored:
-                    self._view_coordinator.refresh_opportunistic()
-                source._view_coordinator.restore_control_flow_if_unchanged(
-                    source_publication
-                )
+                try:
+                    _, restored = (
+                        self._view_coordinator.restore_control_flow_if_unchanged(
+                            prior_publication
+                        )
+                    )
+                    if not restored:
+                        self._view_coordinator.refresh_opportunistic()
+                finally:
+                    # A second destination read failure must not strand the source.
+                    source._view_coordinator.restore_control_flow_if_unchanged(
+                        source_publication
+                    )
                 raise
-            finally:
-                self._mutation_in_progress = False
 
     def _verify_script_replacement(self) -> None:
         # Moving from the fenced, unavailable publication to verified EEG advances

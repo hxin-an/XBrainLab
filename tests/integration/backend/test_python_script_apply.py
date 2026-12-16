@@ -91,6 +91,34 @@ def test_run_admission_and_verification_preserve_live_data(studies, monkeypatch)
     assert not live.get_python_script_preview()[1]
 
 
+def test_failed_destination_recovery_does_not_strand_working_session(
+    studies, monkeypatch
+):
+    live, staged = studies
+    generation = live.get_view_publication().generation
+    prepared = staged.get_view_publication().generation
+    original = live.study.loaded_data_list[0]
+    incoming = staged.study.preprocessed_data_list[0]
+
+    def unavailable(**kwargs):
+        raise RuntimeError("destination unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(live.state_snapshot, "build", unavailable)
+        with pytest.raises(RuntimeError, match="destination unavailable"):
+            scripts.apply_script(live, staged, generation)
+        assert not live.get_view_publication().usable
+
+    # Check admission directly. A view refresh could silently repair a stale source.
+    staged.check_python_script_run(expected_publication_generation=prepared)
+    assert live.study.loaded_data_list[0] is original
+    assert staged.study.preprocessed_data_list[0] is incoming
+    recovered = live.get_view_publication()
+    assert recovered.usable
+    scripts.apply_script(live, staged, recovered.generation)
+    assert live.study.preprocessed_data_list[0] is incoming
+
+
 def test_run_rejects_pending_review_or_busy_destination(studies):
     live, staged = studies
     generation = live.get_view_publication().generation
