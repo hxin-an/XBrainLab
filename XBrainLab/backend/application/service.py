@@ -213,6 +213,27 @@ def _uses_preparation(command: object) -> TypeGuard[_PreparedCommand]:
     )
 
 
+def _preparation_stages(command: _PreparedCommand) -> tuple[str, str, str]:
+    """Progress at admission, revalidation, and publication for each workflow."""
+    if isinstance(command, DiscoveryCommand):
+        return (
+            "Preparing selected EEG data",
+            "Checking selected EEG data",
+            "Application state is changing while Data Import discovery commits.",
+        )
+    if isinstance(command, ApplyInterpretationCommand):
+        return (
+            "Preparing reviewed EEG import",
+            "Admitting prepared interpretation apply",
+            "Application state is changing while prepared data commits.",
+        )
+    return (
+        "Admitting EEG preprocessing",
+        "Admitting prepared EEG preprocessing",
+        "Application state is changing while prepared EEG data commits.",
+    )
+
+
 class ApplicationService(Observable):
     """Command spine composed from Study-owned domain ports."""
 
@@ -1873,7 +1894,9 @@ class ApplicationService(Observable):
             owned_work_checkpoint("Admitting Evaluation model summary")
             with self._defer_publication_delivery():
                 admission = self._admit_preparation(
-                    command, name, expected_publication_generation
+                    command,
+                    command_access(command, name),
+                    expected_publication_generation,
                 )
                 if isinstance(admission, CommandResult):
                     return admission
@@ -1987,7 +2010,7 @@ class ApplicationService(Observable):
     def _admit_preparation(
         self,
         command: _PreparedCommand | EvaluateCommand,
-        name: CommandName,
+        access: CommandAccess,
         expected_generation: int | None,
         reviewed_revision: int | None = None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
@@ -1996,7 +2019,6 @@ class ApplicationService(Observable):
         rejection = self._shutdown_rejection(command, mutation=True)
         if rejection is not None:
             return rejection
-        access = command_access(command, name)
         publication = self._command_publication(access)
         rejection = self._expected_publication_rejection(
             command, expected_generation, publication
@@ -2019,7 +2041,7 @@ class ApplicationService(Observable):
                 return rejection
             if not allowed:
                 return rejection
-        before = self._state_before_command(name, access)
+        before = self._state_before_command(command.name, access)
         if isinstance(before, CommandResult):
             return before
         return before, publication
@@ -2027,7 +2049,7 @@ class ApplicationService(Observable):
     def _begin_preparation(
         self,
         command: _PreparedCommand,
-        name: CommandName,
+        access: CommandAccess,
         before: ApplicationStateSnapshot,
         publication: ApplicationViewPublication,
     ) -> _Preparation | CommandResult:
@@ -2054,11 +2076,11 @@ class ApplicationService(Observable):
             )
         except Exception as exc:
             return self._handler_failure_result(
-                name,
+                command.name,
                 before,
                 publication,
                 exc,
-                origin=command_access(command, name),
+                origin=access,
             )
 
     def _execute_prepared_command(
@@ -2069,56 +2091,56 @@ class ApplicationService(Observable):
         reviewed_preprocess_boundary: PreparedCommandBoundary | None,
     ) -> CommandResult:
         """Admit and publish under lock, preparing EEG data outside it."""
-        if isinstance(command, DiscoveryCommand):
-            admission = "Preparing selected EEG data"
-            checking = "Checking selected EEG data"
-            committing = (
-                "Application state is changing while Data Import discovery commits."
-            )
-        elif isinstance(command, ApplyInterpretationCommand):
-            admission = "Preparing reviewed EEG import"
-            checking = "Admitting prepared interpretation apply"
-            committing = "Application state is changing while prepared data commits."
-        else:
-            admission = "Admitting EEG preprocessing"
-            checking = "Admitting prepared EEG preprocessing"
-            committing = (
-                "Application state is changing while prepared EEG data commits."
-            )
-
-        name = command_name(command)
+        admission, checking, committing = _preparation_stages(command)
+        name = command.name
+        access = command_access(command, name)
         with self._command_lock:
             owned_work_checkpoint(admission)
             admitted = self._admit_preparation(
                 command,
-                name,
+                access,
                 expected_generation,
                 reviewed_revision,
                 reviewed_preprocess_boundary,
             )
             if isinstance(admitted, CommandResult):
                 return admitted
-            plan = self._begin_preparation(command, name, *admitted)
+            plan = self._begin_preparation(command, access, *admitted)
             if isinstance(plan, CommandResult):
                 return plan
 
         try:
             commit = self._prepare_commit(plan)
         except Exception as exc:
-            return self._prepared_command_failed(command, exc, plan)
+            # A detached failure also needs a freshness check before publication.
+            commit = exc
 
         with self._command_lock:
-            owned_work_checkpoint(checking)
-            rejection = self._shutdown_rejection(command, mutation=True)
-            if rejection is not None:
-                return rejection
-            access = command_access(command, name)
+            if not isinstance(commit, Exception):
+                owned_work_checkpoint(checking)
+                rejection = self._shutdown_rejection(command, mutation=True)
+                if rejection is not None:
+                    return rejection
             state = self._state_before_command(name, access)
             if isinstance(state, CommandResult):
                 return state
             publication = self._command_publication(access)
-            if not self._can_commit_preparation(
-                plan, state, publication, expected_generation, reviewed_revision
+            current = self._preparation_is_current(plan, state, publication)
+            if isinstance(commit, Exception):
+                return self._handler_failure_result(
+                    name,
+                    state if current else publication.state,
+                    publication,
+                    commit,
+                    origin=access if current else "superseded",
+                )
+            # Only a successful, reviewed import may cross this montage update.
+            if not current and not (
+                isinstance(command, ApplyInterpretationCommand)
+                and state == publication.state
+                and self._is_reviewed_montage_transition(
+                    publication, expected_generation, reviewed_revision
+                )
             ):
                 return self._stale_prepared_result(
                     command, publication, plan.application
@@ -2213,57 +2235,11 @@ class ApplicationService(Observable):
             return preprocess_boundary_matches(
                 plan, current_state=state, publication=publication
             )
-        if publication.state != state:
+        if not publication.usable or publication.state != state:
             return False
         if isinstance(plan, InterpretationDiscoveryPlan):
-            return publication.usable and self.interpretation.discovery_plan_is_current(
-                plan
-            )
+            return self.interpretation.discovery_plan_is_current(plan)
         return publication.matches_boundary(plan.application)
-
-    def _can_commit_preparation(
-        self,
-        plan: _Preparation,
-        state: ApplicationStateSnapshot,
-        publication: ApplicationViewPublication,
-        expected_generation: int | None,
-        reviewed_revision: int | None,
-    ) -> bool:
-        if not publication.usable:
-            return False
-        if self._preparation_is_current(plan, state, publication):
-            return True
-        # Only a successful, reviewed import may cross this precise montage update.
-        return (
-            isinstance(plan.command, ApplyInterpretationCommand)
-            and state == publication.state
-            and self._is_reviewed_montage_transition(
-                publication, expected_generation, reviewed_revision
-            )
-        )
-
-    def _prepared_command_failed(
-        self, command: Command, error: Exception, plan: _Preparation
-    ) -> CommandResult:
-        """Keep errors from superseded work out of the current study."""
-        name = command_name(command)
-        with self._command_lock:
-            access = command_access(command, name)
-            state = self._state_before_command(name, access)
-            if isinstance(state, CommandResult):
-                return state
-            publication = self._command_publication(access)
-            if self._preparation_is_current(plan, state, publication):
-                return self._handler_failure_result(
-                    name,
-                    state,
-                    publication,
-                    error,
-                    origin=access,
-                )
-            return self._handler_failure_result(
-                name, publication.state, publication, error, origin="superseded"
-            )
 
     def _is_reviewed_montage_transition(
         self,
