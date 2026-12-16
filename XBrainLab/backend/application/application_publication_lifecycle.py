@@ -30,7 +30,8 @@ from .training_publication_lifecycle import (
     TrainingPublicationLifecycleCoordinator,
 )
 from .training_runtime import TrainingRuntimePort
-from .view_publication import ApplicationViewPublication
+from .view_event_publisher import ApplicationViewEventPublisher
+from .view_publication import ApplicationViewCoordinator, ApplicationViewPublication
 
 _ObserverCleanup = Callable[[], None]
 
@@ -59,10 +60,8 @@ class ApplicationPublicationLifecycle:
         is_closed: Callable[[], bool],
         is_mutation_in_progress: Callable[[], bool],
         is_shutdown_fenced: Callable[[], bool],
-        refresh_training_publication: Callable[[], ApplicationStateSnapshot],
-        committed_view_publication: Callable[[], ApplicationViewPublication],
-        publish_view_changed: Callable[[ApplicationViewPublication], bool],
-        view_revision_delivered: Callable[[int], bool],
+        views: ApplicationViewCoordinator,
+        events: ApplicationViewEventPublisher,
     ) -> None:
         self._training_events = training_events
         self._training_runtime = training_runtime
@@ -73,10 +72,8 @@ class ApplicationPublicationLifecycle:
         self._is_closed = is_closed
         self._is_mutation_in_progress = is_mutation_in_progress
         self._is_shutdown_fenced = is_shutdown_fenced
-        self._refresh_training_publication = refresh_training_publication
-        self._committed_view_publication = committed_view_publication
-        self._publish_view_changed = publish_view_changed
-        self._view_revision_delivered = view_revision_delivered
+        self._views = views
+        self._events = events
 
         self.coordinator = TrainingPublicationLifecycleCoordinator(
             publish_training_terminal=self._publish_acknowledged_training_terminal,
@@ -171,14 +168,14 @@ class ApplicationPublicationLifecycle:
             boundary = self._state_snapshot.capture_training_read_boundary()
             if not boundary.stable:
                 return
-            state = self._refresh_training_publication()
+            state = self._views.refresh_strict()
             if not state.state_reliable:
                 logger.debug(
                     "Skipped an unstable live training publication; a later "
                     "training event will retry."
                 )
             else:
-                publication = self._committed_view_publication()
+                publication = self._views.committed()
         except Exception:
             logger.debug(
                 "Could not publish live training state; keeping the last verified "
@@ -188,7 +185,7 @@ class ApplicationPublicationLifecycle:
         finally:
             self._command_lock.release()
         if publication is not None:
-            self._publish_view_changed(publication)
+            self._events.publish(publication)
 
     def publish_training_terminal_state(
         self,
@@ -198,15 +195,15 @@ class ApplicationPublicationLifecycle:
         """Commit terminal training truth from the backend monitor thread."""
         try:
             with self._command_lock:
-                state = self._refresh_training_publication()
-                publication = self._committed_view_publication()
+                state = self._views.refresh_strict()
+                publication = self._views.committed()
                 event = self._terminal_event(publication, state)
         except Exception:
             logger.exception("Could not publish terminal training state")
             return False
         if event is None:
             return not state.training.terminal_outcome.is_terminal
-        view_delivered = self._publish_view_changed(publication)
+        view_delivered = self._events.publish(publication)
         # Retain the terminal event even when the renderer has not acknowledged.
         terminal_delivered = self.coordinator.publish_training_terminal(event)
         return view_delivered and terminal_delivered
@@ -242,7 +239,7 @@ class ApplicationPublicationLifecycle:
     ) -> object:
         """Notify terminal observers only after the matching view was rendered."""
         revision = event.publication_revision
-        if revision is not None and not self._view_revision_delivered(revision):
+        if revision is not None and not self._events.has_delivered_revision(revision):
             return False
         return self._training_events.publish_training_terminal(event)
 
@@ -332,16 +329,16 @@ class ApplicationPublicationLifecycle:
         if self._training_runtime.saliency_status() != status:
             return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
 
-        publication = self._committed_view_publication()
+        publication = self._views.committed_summary()
         state = publication.state
         event = None
         if state.visualization.post_training_saliency == status:
             event = self._terminal_event(publication, state)
         if event is None:
-            state = self._refresh_training_publication()
+            state = self._views.refresh_strict()
             if state.visualization.post_training_saliency != status:
                 return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
-            event = self._terminal_event(self._committed_view_publication(), state)
+            event = self._terminal_event(self._views.committed_summary(), state)
         if event is None:
             return SaliencyTerminalDeliveryPlan(Disposition.RETRY)
         return SaliencyTerminalDeliveryPlan(Disposition.DELIVER, event)
@@ -354,7 +351,7 @@ class ApplicationPublicationLifecycle:
         if self._is_closed():
             return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
         current = self._training_runtime.saliency_status()
-        publication = self._committed_view_publication()
+        publication = self._views.committed_summary()
         retired_cancellation = (
             notification.status.phase is PostTrainingSaliencyPhase.CANCELLED
             and current.phase is PostTrainingSaliencyPhase.IDLE
@@ -388,7 +385,7 @@ class ApplicationPublicationLifecycle:
             return True
         if self._is_mutation_in_progress():
             return False
-        if not self._publish_view_changed(self._committed_view_publication()):
+        if not self._events.publish(self._views.committed()):
             return False
         if notification is not None:
             generation = notification.visualization_batch_generation

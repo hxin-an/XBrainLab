@@ -211,7 +211,7 @@ def test_generation_bound_state_query_returns_one_atomic_publication() -> None:
         revision=reviewed.revision + 1,
     )
     committed_read = MagicMock(side_effect=[reviewed, later])
-    service._view_coordinator.committed = committed_read
+    service._view_coordinator.committed_summary = committed_read
     service._publish_committed_view = MagicMock(return_value=True)
 
     result = service.execute(

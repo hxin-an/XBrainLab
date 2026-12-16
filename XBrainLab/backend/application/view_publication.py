@@ -321,10 +321,15 @@ class ApplicationViewStore:
         with self._lock:
             return deepcopy(self._publication.state)
 
-    def read(self) -> ApplicationViewPublication:
-        """Return an isolated copy of the committed publication."""
+    def read(self, *, include_rows: bool = True) -> ApplicationViewPublication:
+        """Detach the requested fields from a single committed revision."""
         with self._lock:
-            return deepcopy(self._publication)
+            publication = self._publication
+            if not include_rows:
+                publication = replace(
+                    publication, training_history=None, data_summary_rows=None
+                )
+            return deepcopy(publication)
 
     def publish(
         self,
@@ -485,8 +490,12 @@ class ApplicationViewCoordinator:
         return self._store.read_state()
 
     def committed(self) -> ApplicationViewPublication:
-        """Return an isolated copy of the current atomic publication."""
+        """Return a complete, isolated publication for delivery or recovery."""
         return self._store.read()
+
+    def committed_summary(self) -> ApplicationViewPublication:
+        """Read state and metadata atomically without copying either table."""
+        return self._store.read(include_rows=False)
 
     def _refresh(self, *, publish: bool) -> ApplicationStateSnapshot:
         state, boundary, history, rows = self._build_with_stable_training_boundary()

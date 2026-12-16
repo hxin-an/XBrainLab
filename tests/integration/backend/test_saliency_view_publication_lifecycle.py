@@ -1841,8 +1841,8 @@ def _release_fence_during_retry(
 ):
     # A manager retry may run while another thread legitimately owns the
     # service locks during fence release. Exercise that schedule explicitly.
-    lifecycle = service.shutdown_lifecycle
-    original_refresh = lifecycle._refresh_training_publication
+    views = service._view_coordinator
+    original_refresh = views.refresh_strict
 
     def blocked_refresh():
         refresh_entered.set()
@@ -1850,9 +1850,7 @@ def _release_fence_during_retry(
         return original_refresh()
 
     with monkeypatch.context() as refresh_patch:
-        refresh_patch.setattr(
-            lifecycle, "_refresh_training_publication", blocked_refresh
-        )
+        refresh_patch.setattr(views, "refresh_strict", blocked_refresh)
         release_results: list[bool] = []
 
         def release_fence():

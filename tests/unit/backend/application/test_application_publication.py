@@ -552,8 +552,8 @@ def test_saliency_delivery_requires_a_current_acknowledged_view(
         "saliency_changed", lambda *args: changes.append(args)
     )
     monkeypatch.setattr(
-        service.publication_lifecycle,
-        "_publish_view_changed",
+        service._view_event_publisher,
+        "publish",
         publish_view,
     )
 
@@ -589,14 +589,14 @@ def test_invalid_terminal_identity_prevents_view_and_terminal_delivery(
             ),
         )
     lifecycle = service.publication_lifecycle
-    monkeypatch.setattr(lifecycle, "_refresh_training_publication", lambda: state)
-    monkeypatch.setattr(lifecycle, "_committed_view_publication", lambda: publication)
+    monkeypatch.setattr(service._view_coordinator, "refresh_strict", lambda: state)
+    monkeypatch.setattr(service._view_coordinator, "committed", lambda: publication)
     publications = []
 
     def forbidden_publish(*args, **kwargs):
         pytest.fail("invalid identity reached the publication boundary")
 
-    monkeypatch.setattr(lifecycle, "_publish_view_changed", forbidden_publish)
+    monkeypatch.setattr(service._view_event_publisher, "publish", forbidden_publish)
     service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, publications.append)
     terminal_events = []
     service.training.subscribe("training_terminal_published", terminal_events.append)
