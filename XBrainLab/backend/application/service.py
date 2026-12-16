@@ -1854,29 +1854,13 @@ class ApplicationService(Observable):
                 )
         if not synchronous or not result.ok:
             return result
-        generation = training.handoff_generation(result)
-        if generation is None:
-            return training.background_delivery_failure(
-                result,
-                reason=(
-                    "Training completed, but its terminal handoff identity "
-                    "was unavailable."
-                ),
-                invalid_handoff=True,
-            )
-        if not self.wait_for_background_tasks(
-            timeout=_SYNCHRONOUS_BACKGROUND_WAIT_SECONDS,
-            training_handoff_generation=generation,
-        ):
-            return training.background_delivery_failure(
-                result,
-                reason=(
-                    "Training completed, but its final application updates "
-                    "could not be delivered. Retry after the application "
-                    "becomes idle."
-                ),
-            )
-        return result
+        return training.verify_delivery(
+            result,
+            lambda generation: self.wait_for_background_tasks(
+                timeout=_SYNCHRONOUS_BACKGROUND_WAIT_SECONDS,
+                training_handoff_generation=generation,
+            ),
+        )
 
     def _execute_evaluation_summary_two_phase(
         self,

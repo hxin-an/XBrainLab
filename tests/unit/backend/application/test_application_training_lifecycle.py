@@ -783,36 +783,50 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
     service._execute_serialized.assert_not_called()
 
 
-@pytest.mark.parametrize("delivered", [False, True])
+@pytest.mark.parametrize(
+    ("generation", "delivered"),
+    [
+        (61, True),
+        (61, False),
+        *((v, False) for v in (None, True, False, 0, -1, 1.5, "17")),
+    ],
+)
 def test_synchronous_train_requires_exact_terminal_delivery(
-    monkeypatch, delivered
+    monkeypatch, generation, delivered
 ) -> None:
     service = ApplicationService(Study())
     expected = CommandResult.success_result(
         command_name=CommandName.TRAIN.value,
         message="Training completed.",
         state=service.get_view_publication().state,
-        changed_state=ChangedState(),
+        changed_state=ChangedState(datasets_changed=True),
         diagnostics={
             "training_completed": True,
-            "training_handoff_generation": 61,
+            "training_handoff_generation": generation,
         },
     )
-    wait = MagicMock(return_value=delivered)
+    waits = []
+
+    def wait(*, timeout, training_handoff_generation):
+        waits.append((timeout, training_handoff_generation))
+        return delivered
+
     monkeypatch.setattr(service, "_execute_serialized", lambda _command: expected)
     monkeypatch.setattr(service, "wait_for_background_tasks", wait)
-
     result = service.execute(TrainCommand(interactive=False))
 
-    wait.assert_called_once_with(timeout=300.0, training_handoff_generation=61)
+    assert waits == ([(300.0, 61)] if generation == 61 else [])
     if delivered:
         assert result is expected
-    else:
-        assert result.failed is True
-        assert result.error_type is ErrorType.INTERNAL
-        assert result.recoverable is True
-        assert result.diagnostics["background_delivery_incomplete"] is True
-        assert result.diagnostics["training_completed"] is True
+        return
+    assert result.failed and result.recoverable
+    assert result.error_type is ErrorType.INTERNAL
+    assert result.changed_state == expected.changed_state
+    assert result.diagnostics == {
+        **expected.diagnostics,
+        "background_delivery_incomplete": True,
+        **({"training_handoff_generation_invalid": True} if generation != 61 else {}),
+    }
 
 
 def test_interactive_train_retries_terminal_delivery_without_waiting(

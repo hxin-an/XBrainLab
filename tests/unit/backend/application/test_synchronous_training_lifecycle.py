@@ -13,7 +13,6 @@ from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.results import (
     ChangedState,
     CommandResult,
-    CommandStatus,
     ErrorType,
 )
 from XBrainLab.backend.application.service import ApplicationService
@@ -334,39 +333,6 @@ def test_completion_resolution_failures_use_normal_handler_failure_mapping(
         [17] if worker_complete and handoff_generation == 17 else []
     )
     assert runtime.calls == (0 if handoff_generation is None else 1)
-
-
-def test_background_delivery_failure_keeps_completion_evidence() -> None:
-    started = _started_result()
-
-    result = SynchronousTrainingLifecycleCoordinator.background_delivery_failure(
-        started,
-        reason="Terminal delivery could not be verified.",
-        invalid_handoff=True,
-    )
-
-    assert result.status is CommandStatus.FAILED
-    assert result.error_type is ErrorType.INTERNAL
-    assert result.recoverable is True
-    assert result.changed_state == started.changed_state
-    assert result.diagnostics == {
-        **started.diagnostics,
-        "background_delivery_incomplete": True,
-        "training_handoff_generation_invalid": True,
-    }
-
-
-@pytest.mark.parametrize("value", [None, True, False, 0, -1, 1.5, "17"])
-def test_handoff_generation_rejects_invalid_values(value: object) -> None:
-    result = _started_result(handoff_generation=value)
-
-    assert SynchronousTrainingLifecycleCoordinator.handoff_generation(result) is None
-
-
-def test_handoff_generation_accepts_positive_integer() -> None:
-    result = _started_result(handoff_generation=23)
-
-    assert SynchronousTrainingLifecycleCoordinator.handoff_generation(result) == 23
 
 
 def test_terminal_notification_can_be_recovered_without_unbounded_wait() -> None:

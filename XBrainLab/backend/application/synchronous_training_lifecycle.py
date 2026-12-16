@@ -222,18 +222,25 @@ class SynchronousTrainingLifecycleCoordinator:
             return None
         return generation
 
-    @staticmethod
-    def background_delivery_failure(
-        result: CommandResult,
-        *,
-        reason: str,
-        invalid_handoff: bool = False,
+    def verify_delivery(
+        self, result: CommandResult, wait: Callable[[int], bool]
     ) -> CommandResult:
-        """Turn an unverified synchronous terminal handoff into a safe failure."""
-        diagnostics = dict(result.diagnostics)
-        diagnostics["background_delivery_incomplete"] = True
-        if invalid_handoff:
+        """Require delivery for this run only, after releasing the startup lock."""
+        generation = self.handoff_generation(result)
+        if generation is not None and wait(generation):
+            return result
+        diagnostics = {**result.diagnostics, "background_delivery_incomplete": True}
+        if generation is None:
             diagnostics["training_handoff_generation_invalid"] = True
+            reason = (
+                "Training completed, but its terminal handoff identity was unavailable."
+            )
+        else:
+            reason = (
+                "Training completed, but its final application updates "
+                "could not be delivered. Retry after the application "
+                "becomes idle."
+            )
         return replace(
             result,
             status=CommandStatus.FAILED,
