@@ -37,6 +37,53 @@ def studies(tmp_path):
         yield live, staged
 
 
+def _configure_training(session, tmp_path):
+    session.configure_training(
+        model="EEGNet",
+        epochs=3,
+        batch_size=2,
+        learning_rate=0.002,
+        seed=42,
+        device="cpu",
+        output_dir=tmp_path / "training",
+    )
+
+
+@pytest.mark.parametrize("target", ["live", "staged"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_scan_from_before_script_transfer_cannot_publish_afterwards(
+    tmp_path, monkeypatch, target, failed
+):
+    path = tmp_path / "previous-raw.fif"
+    scripts.write_eeg(path)
+    with scripts.analysis() as (_, live), scripts.analysis() as (working, staged):
+        _configure_training(working, tmp_path)
+        service = live if target == "live" else staged
+        prepare = service.interpretation.prepare_interpretation_discovery
+
+        def transfer_before_commit(plan):
+            result = prepare(plan)
+            scripts.apply_script(live, staged, live.get_view_publication().generation)
+            if failed:
+                raise OSError("Superseded scan failed")
+            return result
+
+        monkeypatch.setattr(
+            service.interpretation,
+            "prepare_interpretation_discovery",
+            transfer_before_commit,
+        )
+        result = service.execute(ScanSourceCommand(str(path)))
+        diagnostic = (
+            "detached_prepare_failed_after_concurrent_change"
+            if failed
+            else "stale_prepared_interpretation_discovery"
+        )
+        assert result.failed and result.diagnostics.get(diagnostic), result.message
+        assert service.get_state().interpretation.latest_scan_id is None
+        scripts.execute(service, ScanSourceCommand(str(path)))
+
+
 def test_run_replaces_recordings_in_existing_service_and_fences_old_actions(studies):
     live, staged = studies
     generation = live.get_view_publication().generation
@@ -297,15 +344,7 @@ def test_configured_study_before_import_roundtrips_and_cannot_silently_clear_eeg
     tmp_path,
 ):
     with scripts.analysis() as (configured, origin):
-        configured.configure_training(
-            model="EEGNet",
-            epochs=3,
-            batch_size=2,
-            learning_rate=0.002,
-            seed=42,
-            device="cpu",
-            output_dir=tmp_path / "training",
-        )
+        _configure_training(configured, tmp_path)
         configured.configure_saliency(
             methods=["SmoothGrad"], method_params={"SmoothGrad": {"nt_samples": 2}}
         )

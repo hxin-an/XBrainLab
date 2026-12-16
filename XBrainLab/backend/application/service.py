@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from functools import cached_property
+from functools import cached_property, partial
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard
@@ -764,17 +764,16 @@ class ApplicationService(Observable):
                 )
             if blocker:
                 raise PreconditionError(blocker)
-            origin = source.interpretation.state.import_replay_source()
-            if origin is None:
-                if prepared.loaded_data_list:
-                    raise PreconditionError(
-                        "The script returned recordings without an import origin."
-                    )
-                if self.study.loaded_data_list and not confirmed:
-                    raise ConfirmationRequiredError(
-                        "Open a new study to run this settings-only script without "
-                        "removing the current recordings."
-                    )
+            # The verified preview already requires an origin for any recordings.
+            if (
+                not prepared.loaded_data_list
+                and self.study.loaded_data_list
+                and not confirmed
+            ):
+                raise ConfirmationRequiredError(
+                    "Open a new study to run this settings-only script without "
+                    "removing the current recordings."
+                )
             with (
                 source.owned_work.reserve_idle_study(),
                 self.owned_work.reserve_idle_study(),
@@ -796,45 +795,39 @@ class ApplicationService(Observable):
     @contextmanager
     def _transfer_recordings(self, source: ApplicationService) -> Iterator[None]:
         """Keep both pipelines recoverable until the caller verifies publication."""
-        destination = self.pipeline_transaction
-        previous = destination.capture()
-        staged = source.pipeline_transaction.capture()
-        review = source.interpretation.state
+        review = vars(source).get("interpretation")
         with (
             source.training_runtime.replace_study_training() as completed,
             self.training_runtime.replace_study_training(completed),
             self.training_recommendation.adopt_for_new_session(
                 source.training_recommendation
             ),
-            review.transfer_session_state() as incoming,
+            (
+                review.state.transfer_session_state()
+                if review is not None
+                else nullcontext()
+            ) as incoming,
             ExitStack() as rollback,
         ):
             old_handlers = self._detach_recording_handlers()
             # On failure discard handlers materialized below before restoring old ones.
             rollback.callback(vars(self).update, old_handlers)
             rollback.callback(self._detach_recording_handlers)
-            prior = old_handlers.get("interpretation")
-            generation = (
-                prior.state.session_identity().session_generation
-                if prior is not None
-                else 0
-            )
+            if incoming is not None:
+                self.interpretation.state.publish_staged_session_state(incoming)
 
             exchange = self.bids_montage_preparation.exchange_completed_layout
             exchange(source.bids_montage_preparation)
             rollback.callback(exchange, source.bids_montage_preparation)
 
-            rollback.callback(destination.restore, previous)
-            destination.restore(staged)
-            if "dataset_generation" in vars(source):
-                self.dataset_generation.adopt_study_split(source.dataset_generation)
-            self.interpretation.state.publish_staged_session_state(
-                replace(incoming, session_generation=generation + 1)
-            )
-            rollback.callback(source.pipeline_transaction.restore, staged)
-            source.study.data_manager.clean_raw_data()
-
-            yield
+            split = vars(source).get("dataset_generation")
+            with self.pipeline_transaction.transfer_from(
+                source.pipeline_transaction,
+                adopt_split=partial(self.dataset_generation.adopt_study_split, split)
+                if split is not None
+                else None,
+            ):
+                yield
             rollback.pop_all()
         source._detach_recording_handlers()
 

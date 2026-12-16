@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -149,6 +149,29 @@ class PipelineStateTransaction:
         data_manager.datasets = list(snapshot.datasets)
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
+
+    @contextmanager
+    def transfer_from(
+        self,
+        source: PipelineStateTransaction,
+        *,
+        adopt_split: Callable[[], None] | None,
+    ) -> Iterator[None]:
+        """Move recordings between two reserved studies until publication succeeds."""
+        previous = self.capture()
+        staged = source.capture()
+        try:
+            self.restore(staged)
+            # Validate both owners against the same epochs before releasing the source.
+            if adopt_split is not None:
+                adopt_split()
+            source._study.data_manager.clean_raw_data()
+            yield
+        except BaseException as exc:
+            restore_after_failure(
+                exc, partial(source.restore, staged), partial(self.restore, previous)
+            )
+            raise
 
     def publish_dataset_candidate(
         self,
