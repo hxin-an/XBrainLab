@@ -39,6 +39,7 @@ from XBrainLab.backend.application import (
     EvaluateCommand,
     QueryStateCommand,
     SaliencyCommand,
+    ScanSourceCommand,
     StopTrainingCommand,
     VisualizeCommand,
 )
@@ -434,6 +435,31 @@ def test_query_rejects_training_generation_change_during_read(
     assert result.error_type is ErrorType.PRECONDITION
     assert result.recoverable is True
     assert result.diagnostics["training_state_changed"] is True
+
+
+def test_reentrant_command_cannot_relabel_a_completed_catalog(tmp_path, monkeypatch):
+    service = ApplicationService()
+    service.study.training_manager.trainer = Trainer(
+        [_evaluated_plan(tmp_path, "Original")]
+    )
+    service.get_state()
+    initial = service.get_view_publication()
+    evaluate = service.analysis.handle_evaluate
+
+    def evaluate_then_scan(command):
+        catalog = evaluate(command)
+        # A nested write publishes a new error without changing the trainer.
+        service.execute(ScanSourceCommand(source_path=str(tmp_path / "missing.fif")))
+        return catalog
+
+    monkeypatch.setattr(service.analysis, "handle_evaluate", evaluate_then_scan)
+    result = service.execute(EvaluateCommand())
+    current = service.get_view_publication()
+
+    assert current.generation > initial.generation
+    assert current.state.last_error is not None
+    assert result.ok and result.state == initial.state
+    assert result.diagnostics["evaluation_publication_generation"] == initial.generation
 
 
 def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(

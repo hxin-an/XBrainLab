@@ -2538,7 +2538,7 @@ class ApplicationService(Observable):
             )
             diagnostics = {
                 **diagnostics,
-                publication_key: self._view_coordinator.generation,
+                publication_key: publication.generation,
             }
         return message, diagnostics
 

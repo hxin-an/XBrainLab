@@ -570,26 +570,22 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
     )
     assert command.summary_identity is not None
     preparation = service.prepare_evaluate(command.summary_identity)
-    assert preparation.terminal == EvaluationModelSummary(
+    summary = service.build_prepared_model_summary(preparation)
+    assert summary == EvaluationModelSummary(
         status="unavailable" if finished else "pending"
     )
 
     plans.append(_Plan("Unrelated", [_Run(finished=False)]))
-    refreshed = service.revalidate_prepared_evaluate(
-        command, preparation, preparation.terminal
-    )
+    refreshed = service.revalidate_prepared_evaluate(command, preparation, summary)
     assert refreshed is not None
-    assert refreshed[1]["model_summary"]["status"] == preparation.terminal.status
+    assert refreshed[1]["model_summary"]["status"] == summary.status
     assert [entry["name"] for entry in refreshed[1]["plans"]] == [
         "Selected",
         "Unrelated",
     ]
 
     plan._runs.clear()
-    assert (
-        service.revalidate_prepared_evaluate(command, preparation, preparation.terminal)
-        is None
-    )
+    assert service.revalidate_prepared_evaluate(command, preparation, summary) is None
 
 
 def test_analysis_service_reports_training_active_without_facade() -> None:
