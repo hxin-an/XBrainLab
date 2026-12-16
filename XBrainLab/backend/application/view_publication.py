@@ -28,6 +28,28 @@ PUBLIC_VIEW_UNAVAILABLE_MESSAGE = "Workflow state is temporarily unavailable."
 _STABLE_CAPTURE_ATTEMPTS = 3
 
 
+def training_read_diagnostics(boundary: TrainingReadBoundary) -> dict[str, Any]:
+    return {
+        "training_read_verified": True,
+        "training_read_generation": boundary.token.generation,
+        "training_read_trainer_identity": boundary.trainer_identity,
+    }
+
+
+def training_change_diagnostics(
+    before: TrainingReadBoundary, after: TrainingReadBoundary | None
+) -> dict[str, Any]:
+    return {
+        "training_generation_before": before.token.generation,
+        "training_generation_after": (
+            after.token.generation if after is not None else None
+        ),
+        "trainer_identity_changed": (
+            after is not None and before.trainer_identity != after.trainer_identity
+        ),
+    }
+
+
 def stale_render_error(
     surface: Literal["Evaluation", "Visualization"],
     requested_generation: int,
@@ -54,11 +76,7 @@ def stale_render_error(
             "publication_generation_before": requested_generation,
             "publication_generation_after": after_publication.generation,
             "observed_publication_generation_before": before_publication.generation,
-            "training_generation_before": before_boundary.token.generation,
-            "training_generation_after": after_boundary.token.generation,
-            "trainer_identity_changed": (
-                before_boundary.trainer_identity != after_boundary.trainer_identity
-            ),
+            **training_change_diagnostics(before_boundary, after_boundary),
         },
     )
 
@@ -298,10 +316,20 @@ class ApplicationViewStore:
         with self._lock:
             return self._publication.revision
 
-    def read(self) -> ApplicationViewPublication:
-        """Return an isolated copy of the committed publication."""
+    def read_state(self) -> ApplicationStateSnapshot:
+        """Detach only the state needed for a control or cancellation result."""
         with self._lock:
-            return deepcopy(self._publication)
+            return deepcopy(self._publication.state)
+
+    def read(self, *, include_rows: bool = True) -> ApplicationViewPublication:
+        """Detach the requested fields from a single committed revision."""
+        with self._lock:
+            publication = self._publication
+            if not include_rows:
+                publication = replace(
+                    publication, training_history=None, data_summary_rows=None
+                )
+            return deepcopy(publication)
 
     def publish(
         self,
@@ -457,9 +485,17 @@ class ApplicationViewCoordinator:
         """Check for an unseen version without copying history or dataset rows."""
         return self._store.revision
 
+    def committed_state(self) -> ApplicationStateSnapshot:
+        """Read the stored state without copying history or data-table rows."""
+        return self._store.read_state()
+
     def committed(self) -> ApplicationViewPublication:
-        """Return an isolated copy of the current atomic publication."""
+        """Return a complete, isolated publication for delivery or recovery."""
         return self._store.read()
+
+    def committed_summary(self) -> ApplicationViewPublication:
+        """Read state and metadata atomically without copying either table."""
+        return self._store.read(include_rows=False)
 
     def _refresh(self, *, publish: bool) -> ApplicationStateSnapshot:
         state, boundary, history, rows = self._build_with_stable_training_boundary()

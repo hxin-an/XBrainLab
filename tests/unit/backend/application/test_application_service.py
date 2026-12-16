@@ -141,11 +141,37 @@ def test_serialized_query_uses_committed_state_when_fresh_builder_is_unavailable
     service.state_snapshot.build.assert_not_called()
 
 
-def test_stop_control_uses_detached_publication_and_preserves_concurrent_error() -> (
-    None
-):
+def test_queries_and_stop_use_detached_state_without_copying_published_rows() -> None:
     service = ApplicationService(Study())
+    copies = []
+
+    class TrackingRow(dict):
+        def __deepcopy__(self, memo):
+            copies.append(self["source"])
+            return dict(self)
+
     committed = service.get_view_publication()
+    service._view_coordinator._store.publish(
+        committed.state,
+        committed.training_boundary,
+        owned_training_history=(TrackingRow(source="history"),),
+        owned_data_summary_rows=(TrackingRow(source="data"),),
+    )
+    # Rendering still needs both tables. Once acknowledged, command results
+    # should only read state and metadata from that same publication.
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
+    service.execute(QueryStateCommand(query="state"))
+    (publication,) = delivered
+    assert publication.training_history == ({"source": "history"},)
+    assert publication.data_summary_rows == ({"source": "data"},)
+    assert service.acknowledge_view_publication_delivery(publication.revision)
+    copies.clear()
+    for query in ("state", "data_summary"):
+        read = service.execute(QueryStateCommand(query=query))
+        assert read.ok and read.state == committed.state
+        read.state.read_errors.append("caller edit")
+    assert copies == []
     retained_error = ErrorSnapshot(
         error_type=ErrorType.INTERNAL.value,
         message="concurrent command failure",
@@ -163,6 +189,10 @@ def test_stop_control_uses_detached_publication_and_preserves_concurrent_error()
     assert result.changed_state == ChangedState()
     assert service._last_error is retained_error
     service.state_snapshot.build.assert_not_called()
+    assert copies == []
+    result.state.read_errors.append("caller edit")
+    assert service.get_view_publication().state == committed.state
+    assert sorted(copies) == ["data", "history"]
 
 
 def test_handler_error_and_refresh_failure_fails_closed_without_retry() -> None:
@@ -188,7 +218,9 @@ def test_handler_error_and_refresh_failure_fails_closed_without_retry() -> None:
     assert result.state.pipeline_stage == "unavailable"
 
 
-def test_handler_failure_does_not_execute_hostile_exception_metaclass() -> None:
+def test_handler_failure_does_not_execute_hostile_exception_metaclass(
+    monkeypatch,
+) -> None:
     class HostileMeta(type):
         def __getattribute__(cls, name: str) -> object:
             if name == "__name__":
@@ -204,7 +236,7 @@ def test_handler_failure_does_not_execute_hostile_exception_metaclass() -> None:
     def fail(_command: ConfigureTrainingCommand) -> Any:
         raise HostileHandlerError("/srv/Clinical Records/Mary Example")
 
-    service._command_handlers[CommandName.CONFIGURE_TRAINING] = fail
+    monkeypatch.setattr(service.training_commands, "handle_configure_training", fail)
 
     result = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
 
@@ -215,7 +247,9 @@ def test_handler_failure_does_not_execute_hostile_exception_metaclass() -> None:
     assert "Mary Example" not in repr(result.to_public_dict())
 
 
-def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
+def test_unexpected_handler_failure_is_logged_at_the_command_boundary(
+    monkeypatch,
+) -> None:
     service = ApplicationService(Study())
 
     class InjectedTrainingFailure(Exception):
@@ -226,7 +260,7 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
     def fail(_command: ConfigureTrainingCommand) -> Any:
         raise failure
 
-    service._command_handlers[CommandName.CONFIGURE_TRAINING] = fail
+    monkeypatch.setattr(service.training_commands, "handle_configure_training", fail)
 
     with patch(
         "XBrainLab.backend.application.service.logger.error",
@@ -242,13 +276,15 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
     )
 
 
-def test_legacy_training_output_namespace_is_an_actionable_precondition() -> None:
+def test_legacy_training_output_namespace_is_an_actionable_precondition(
+    monkeypatch,
+) -> None:
     service = ApplicationService(Study())
 
     def fail(_command: TrainCommand) -> Any:
         raise LegacyOutputNamespaceError("private legacy namespace detail")
 
-    service._command_handlers[CommandName.TRAIN] = fail
+    monkeypatch.setattr(service.training_commands, "handle_train", fail)
     service._ensure_command_allowed = MagicMock()
 
     result = service.execute(TrainCommand(confirmed=True))
@@ -264,9 +300,9 @@ def test_legacy_training_output_namespace_is_an_actionable_precondition() -> Non
     assert "private legacy namespace detail" not in repr(result.to_public_dict())
 
 
-def test_explicit_state_unknown_handler_failure_fails_closed_when_state_is_readable() -> (
-    None
-):
+def test_explicit_state_unknown_handler_failure_fails_closed_when_state_is_readable(
+    monkeypatch,
+) -> None:
     service = ApplicationService(Study())
 
     def fail_with_partial_rollback(_command: Any) -> Any:
@@ -281,8 +317,10 @@ def test_explicit_state_unknown_handler_failure_fails_closed_when_state_is_reada
             },
         )
 
-    service._command_handlers[CommandName.CONFIGURE_TRAINING] = (
-        fail_with_partial_rollback
+    monkeypatch.setattr(
+        service.training_commands,
+        "handle_configure_training",
+        fail_with_partial_rollback,
     )
 
     result = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))

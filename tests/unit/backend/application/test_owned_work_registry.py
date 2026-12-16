@@ -53,6 +53,29 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.backend.training.trainer import Trainer
 
 
+@pytest.mark.parametrize("cancel_before_registration", [False, True])
+def test_retry_after_worker_rejects_cancellation(cancel_before_registration):
+    registry = OwnedWorkRegistry()
+    operation_id = registry.begin(OwnedWorkKind.TRAINING, cancellable=True).operation_id
+    registry.claim_start(operation_id)
+    attempts = []
+
+    def stop():
+        attempts.append(registry.snapshot(operation_id).phase)
+        if len(attempts) == 1:
+            raise RuntimeError("Worker not ready")
+
+    if cancel_before_registration:
+        assert registry.cancel(operation_id)
+    registry.on_cancel(operation_id, stop)
+    if not cancel_before_registration:
+        assert registry.cancel(operation_id)
+    assert registry.cancel_all() == (operation_id,)
+    assert attempts == [OwnedWorkPhase.CANCELLING] * 2
+    registry.finish_cancelled(operation_id)
+    assert not registry.cancel(operation_id)
+
+
 def test_service_bulk_cancel_preserves_committed_and_terminal_operations() -> None:
     service = ApplicationService(Study())
     registry = service.owned_work
@@ -226,6 +249,25 @@ def test_cancellation_is_lock_independent_and_reaches_bound_operation() -> None:
     thread.join(timeout=2.0)
     assert not thread.is_alive()
     assert cancelled.is_set()
+
+
+def test_failed_nested_binding_releases_only_the_inner_operation():
+    service = ApplicationService()
+    command = EvaluateCommand()
+    outer = service.begin_owned_operation(command)
+    inner = service.begin_owned_operation(command)
+    registry = service.owned_work
+    registry.claim_start(outer.operation_id)
+    with registry.bind(outer.operation_id):
+        with pytest.raises(RuntimeError, match="already bound"):
+            service.execute(command, operation_id=inner.operation_id)
+        assert registry.snapshot(inner.operation_id).phase is OwnedWorkPhase.FAILED
+        assert registry.active_snapshots() == (registry.snapshot(outer.operation_id),)
+        current = owned_work_checkpoint("outer still running")
+        assert current is not None and current.operation_id == outer.operation_id
+    registry.complete(outer.operation_id)
+    assert registry.wait_for_idle(timeout=0)
+    service.close()
 
 
 def test_stop_cannot_be_cancelled_and_completed_work_rejects_cancellation() -> None:
@@ -523,7 +565,7 @@ def test_application_rejects_invalid_operation_before_handler(
     assert service.wait_for_background_tasks(timeout=0.0)
 
 
-def test_stop_training_control_does_not_wait_for_command_lock(monkeypatch) -> None:
+def test_stop_training_control_does_not_wait_for_command_lock() -> None:
     service = ApplicationService(Study())
     lock_held = Event()
     release_lock = Event()
@@ -536,19 +578,17 @@ def test_stop_training_control_does_not_wait_for_command_lock(monkeypatch) -> No
     holder = Thread(target=hold_command_lock)
     holder.start()
     assert lock_held.wait(timeout=1.0)
-    monkeypatch.setattr(
-        service.training_runtime,
-        "stop_training",
-        lambda *, wait_timeout=None: False,
-    )
+    try:
+        started_at = monotonic()
+        result = service.execute(StopTrainingCommand(wait_timeout=0.0))
+        elapsed = monotonic() - started_at
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
 
-    started_at = monotonic()
-    result = service.execute(StopTrainingCommand(wait_timeout=0.0))
-    elapsed = monotonic() - started_at
-    release_lock.set()
-    holder.join(timeout=2.0)
-
+    assert not holder.is_alive()
     assert result.ok
+    assert result.diagnostics["stopped"] is False
     assert result.diagnostics["control_path"] == "lock_independent"
     assert elapsed < 0.1
 
@@ -736,6 +776,15 @@ def test_old_monitor_does_not_join_new_worker_on_same_trainer():
     trainer.run(interact=True)
     try:
         assert plan.started.wait(timeout=2)
+        # Cancelling the next queued start must not stop this live run.
+        command = TrainCommand(confirmed=True, interactive=True)
+        queued = service.begin_owned_operation(command)
+        assert service.cancel_owned_operation(queued.operation_id)
+        assert not trainer.interrupt
+        assert (
+            service.execute(command, operation_id=queued.operation_id).error_type
+            is ErrorType.CANCELLED
+        )
         service.training_operation_monitor.start_training(
             operation.operation_id, previous, 1
         )

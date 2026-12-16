@@ -316,6 +316,7 @@ def test_resource_confirmation_preserves_a_previous_real_error(
 
 def test_confirmation_cannot_hide_an_unexpected_domain_mutation(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     eeg_path = _write_raw_fif(tmp_path / "mutated-before-confirmation_raw.fif")
     service = ApplicationService(Study())
@@ -330,8 +331,8 @@ def test_confirmation_cannot_hide_an_unexpected_domain_mutation(
             _warning_import_preflight([str(eeg_path)])
         )
 
-    service._command_handlers[ResetSessionCommand().name] = (
-        mutate_then_require_confirmation
+    monkeypatch.setattr(
+        service.lifecycle, "handle_reset_session", mutate_then_require_confirmation
     )
 
     result = service.execute(ResetSessionCommand(confirmed=True))

@@ -44,6 +44,13 @@ class TrainingOperationMonitor:
         generation: object,
     ) -> OwnedOperationSnapshot:
         """Keep explicit saliency owned until generation-bound delivery ends."""
+        if type(generation) is int and generation >= 0:
+            self._registry.on_cancel(
+                operation_id,
+                lambda: self._training_runtime.cancel_saliency_job(
+                    expected_generation=generation
+                ),
+            )
         self._registry.update(
             operation_id,
             stage="Computing saliency",

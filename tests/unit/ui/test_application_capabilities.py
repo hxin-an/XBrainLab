@@ -598,8 +598,6 @@ def test_ui_stale_publication_rejection_does_not_execute_handler(qtbot):
     reviewed_publication = service.get_view_publication()
     raw = _minimal_raw(Path("stale.fif"), channel_names=("C3", "C4"))
     study.set_loaded_data_list([raw], force_update=True)
-    handler = MagicMock(wraps=service._command_handlers[CommandName.RESET_SESSION])
-    service._command_handlers[CommandName.RESET_SESSION] = handler
     service.get_state()
     current_publication = service.get_view_publication()
 
@@ -618,7 +616,7 @@ def test_ui_stale_publication_rejection_does_not_execute_handler(qtbot):
     assert result.diagnostics["current_publication_generation"] == (
         current_publication.generation
     )
-    handler.assert_not_called()
+    assert service.get_view_publication() == current_publication
     assert study.loaded_data_list == [raw]
 
 
@@ -1045,6 +1043,31 @@ def test_async_terminal_cleanup_survives_busy_callback_failure(
 
     assert application_command_registry().active_count(widget) == 0
     assert busy_states == [True, False]
+
+
+@pytest.mark.parametrize("command", [QueryStateCommand(), EvaluateCommand()])
+def test_rejected_operation_callback_leaves_no_queued_work(
+    qtbot, monkeypatch, runtime, command
+):
+    widget, busy = _busy_widget(qtbot)
+    workers = _capture_queued_workers(monkeypatch)
+    operations = []
+
+    def reject(operation_id):
+        operations.append(operation_id)
+        raise RuntimeError("callback failed before scheduling")
+
+    assert not execute_application_command_async(
+        widget,
+        command,
+        on_result=lambda _result: None,
+        runtime=runtime,
+        on_operation_started=reject,
+    )
+    assert not workers and not busy
+    (operation_id,) = operations
+    assert runtime.get_owned_operation(operation_id).phase is OwnedWorkPhase.FAILED
+    assert get_application_service(runtime.study).owned_work.wait_for_idle(timeout=0)
 
 
 @pytest.mark.parametrize("failure", ["missing", "lookup", "start"])

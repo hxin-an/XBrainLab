@@ -598,14 +598,22 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
         assert hashed == [(eeg, len(payload), hashlib.sha256(payload).hexdigest())]
 
 
-def test_cancelled_command_fails_closed_when_rollback_state_does_not_match(
-    tmp_path: Path,
+@pytest.mark.parametrize("verification", ["changed", "unavailable"])
+def test_cancelled_command_requires_positive_rollback_evidence(
+    tmp_path: Path, monkeypatch, verification: str
 ) -> None:
     service = ApplicationService(Study())
     before_apply = service.get_view_publication()
     service._view_coordinator.mark_stale("ApplyInterpretation mutation in progress")
-    changed_raw = _minimal_raw(tmp_path / "unreverted-cancel.fif")
-    service.study.set_loaded_data_list([changed_raw], force_update=True)
+    if verification == "changed":
+        changed_raw = _minimal_raw(tmp_path / "unreverted-cancel.fif")
+        service.study.set_loaded_data_list([changed_raw], force_update=True)
+    else:
+
+        def unavailable(**_kwargs):
+            raise RuntimeError("verification unavailable")
+
+        monkeypatch.setattr(service.state_snapshot, "build", unavailable)
 
     result = service._handler_failure_result(
         CommandName.APPLY_INTERPRETATION,
@@ -618,12 +626,19 @@ def test_cancelled_command_fails_closed_when_rollback_state_does_not_match(
     )
 
     assert result.failed
-    assert result.error_type is ErrorType.CANCELLED
+    assert result.diagnostics["state_preserved"] is False
     assert "control_flow_outcome" not in result.diagnostics
     assert result.changed_state != ChangedState()
     assert result.state != before_apply.state
-    assert service._last_error is not None
-    assert service._last_error.error_type == ErrorType.CANCELLED.value
+    if verification == "changed":
+        assert result.error_type is ErrorType.CANCELLED
+        assert service._last_error is not None
+        assert service._last_error.error_type == ErrorType.CANCELLED.value
+    else:
+        assert result.error_type is ErrorType.INTERNAL
+        assert result.changed_state.state_unknown
+        assert result.diagnostics["handler_error_type"] == ErrorType.CANCELLED.value
+        assert not result.recoverable
 
 
 def test_failed_replacement_restores_raw_interpretation_and_recipe(

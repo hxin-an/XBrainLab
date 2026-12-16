@@ -11,9 +11,8 @@ from XBrainLab.backend.training.state import PostTrainingSaliencyStatus
 from XBrainLab.backend.utils.logger import logger
 
 from .application_publication_lifecycle import ApplicationPublicationLifecycle
-from .state import ApplicationStateSnapshot
 from .training_runtime import TrainingRuntimePort
-from .view_publication import ApplicationViewPublication
+from .view_publication import ApplicationViewCoordinator
 
 _TRAINING_CLOSE_WAIT_SECONDS = 2.0
 
@@ -49,8 +48,7 @@ class ApplicationShutdownLifecycleCoordinator:
         training_runtime: TrainingRuntimePort,
         dataset_split_preview: _DatasetPreviewCancellationPort,
         publication_lifecycle: ApplicationPublicationLifecycle,
-        refresh_training_publication: Callable[[], ApplicationStateSnapshot],
-        committed_view_publication: Callable[[], ApplicationViewPublication],
+        views: ApplicationViewCoordinator,
         wait_for_synchronous_training_quiescence: Callable[[float], bool],
     ) -> None:
         self._command_admission_lock = command_admission_lock
@@ -60,8 +58,7 @@ class ApplicationShutdownLifecycleCoordinator:
         self._training_runtime = training_runtime
         self._dataset_split_preview = dataset_split_preview
         self._publication_lifecycle = publication_lifecycle
-        self._refresh_training_publication = refresh_training_publication
-        self._committed_view_publication = committed_view_publication
+        self._views = views
         self._wait_for_synchronous_training_quiescence = (
             wait_for_synchronous_training_quiescence
         )
@@ -220,9 +217,9 @@ class ApplicationShutdownLifecycleCoordinator:
                 if not self._shutdown_fenced:
                     return True
                 release_generation = self._shutdown_fence_generation
-                before = self._committed_view_publication()
-                refreshed_state = self._refresh_training_publication()
-                after = self._committed_view_publication()
+                before_visualization = self._views.committed_state().visualization
+                refreshed_state = self._views.refresh_strict()
+                after = self._views.committed_summary()
                 if (
                     not refreshed_state.state_reliable
                     or not after.usable
@@ -230,7 +227,6 @@ class ApplicationShutdownLifecycleCoordinator:
                     or after.state != refreshed_state
                 ):
                     return False
-                before_visualization = before.state.visualization
                 after_visualization = after.state.visualization
                 publication_changed = (
                     before_visualization.post_training_saliency
@@ -280,7 +276,7 @@ class ApplicationShutdownLifecycleCoordinator:
             and not self._publication_lifecycle.notify_saliency_publication_changed()
         ):
             return False
-        publication = self._committed_view_publication()
+        publication = self._views.committed_summary()
         if (
             not publication.usable
             or publication.refresh_error is not None
@@ -295,7 +291,7 @@ class ApplicationShutdownLifecycleCoordinator:
         status = self._training_runtime.saliency_status()
         if not status.phase.terminal:
             return None
-        visualization_state = self._committed_view_publication().state.visualization
+        visualization_state = self._views.committed_state().visualization
         publication_status = visualization_state.post_training_saliency
         if publication_status.generation > status.generation:
             return None

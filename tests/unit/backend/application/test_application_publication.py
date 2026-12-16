@@ -27,9 +27,11 @@ from XBrainLab.backend.application import (
     ChangedState,
     CommandName,
     CommandResult,
+    ConfigureTrainingCommand,
     ErrorType,
     NewSessionCommand,
     QueryStateCommand,
+    ResetSessionCommand,
     ScanSourceCommand,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
@@ -98,6 +100,36 @@ def test_shutdown_owner_exists_before_lifecycle_observers_can_publish(
 
     assert observed_callbacks
     assert service.is_closed is False
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_nested_command_cannot_publish_an_unfinished_outer_change(
+    service, success, monkeypatch
+):
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
+    original = service.lifecycle.handle_new_session
+    observed = []
+
+    def run_nested(command):
+        inner = service.execute(
+            ResetSessionCommand(confirmed=True)
+            if success
+            else ConfigureTrainingCommand(model_name="not-a-real-model")
+        )
+        observed.append(
+            (inner.ok, service.get_view_publication().usable, len(delivered))
+        )
+        return original(command)
+
+    monkeypatch.setattr(service.lifecycle, "handle_new_session", run_nested)
+    result = service.execute(NewSessionCommand(confirmed=True))
+
+    assert result.ok
+    assert observed == [(success, False, 0)]
+    final = service.get_view_publication()
+    assert final.usable and final.state == result.state
+    assert delivered == [final]
 
 
 def test_application_service_serializes_commands_across_calling_threads(
@@ -375,8 +407,9 @@ def test_auto_catalog_only_scan_missing_path_fails_without_partial_interpretatio
 
     assert result.failed is True
     after = service.get_view_publication()
-    assert after.state.interpretation == before.state.interpretation
-    assert after.state.raw == before.state.raw
+    assert result.diagnostics["read_only_query"] is True
+    assert result.diagnostics["state_preserved"] is True
+    assert after == before
 
 
 def test_view_publication_consumers_cannot_mutate_committed_state_or_policy(
@@ -520,8 +553,8 @@ def test_saliency_delivery_requires_a_current_acknowledged_view(
         "saliency_changed", lambda *args: changes.append(args)
     )
     monkeypatch.setattr(
-        service.publication_lifecycle,
-        "_publish_view_changed",
+        service._view_event_publisher,
+        "publish",
         publish_view,
     )
 
@@ -557,14 +590,14 @@ def test_invalid_terminal_identity_prevents_view_and_terminal_delivery(
             ),
         )
     lifecycle = service.publication_lifecycle
-    monkeypatch.setattr(lifecycle, "_refresh_training_publication", lambda: state)
-    monkeypatch.setattr(lifecycle, "_committed_view_publication", lambda: publication)
+    monkeypatch.setattr(service._view_coordinator, "refresh_strict", lambda: state)
+    monkeypatch.setattr(service._view_coordinator, "committed", lambda: publication)
     publications = []
 
     def forbidden_publish(*args, **kwargs):
         pytest.fail("invalid identity reached the publication boundary")
 
-    monkeypatch.setattr(lifecycle, "_publish_view_changed", forbidden_publish)
+    monkeypatch.setattr(service._view_event_publisher, "publish", forbidden_publish)
     service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, publications.append)
     terminal_events = []
     service.training.subscribe("training_terminal_published", terminal_events.append)

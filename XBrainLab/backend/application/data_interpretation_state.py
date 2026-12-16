@@ -73,9 +73,8 @@ class ImportReplaySource:
 
 @dataclass(frozen=True)
 class InterpretationSessionCheckpoint:
-    """Complete review/session state for a generation-bound detached prepare."""
+    """Complete review/session state for a revision-bound detached prepare."""
 
-    session_generation: int = 0
     session_revision: int = 0
     scans: dict[str, ScanResult] = field(default_factory=dict)
     recipe_paths_by_scan: dict[str, str] = field(default_factory=dict)
@@ -128,9 +127,10 @@ class StagedInterpretationSessionState:
 
 @dataclass(frozen=True, slots=True)
 class InterpretationSessionIdentity:
-    """Immutable scalar identity for one interpretation-session revision."""
+    """A revision belongs to one review owner, even after a reset."""
 
-    session_generation: int
+    owner: object = field(repr=False)
+
     session_revision: int
 
 
@@ -139,6 +139,7 @@ class DataInterpretationSessionState:
 
     def __init__(self, *, data_filepath: Callable[[Any], str]) -> None:
         self._data_filepath = data_filepath
+        self._owner = object()
         self._session = InterpretationSessionCheckpoint()
 
     def next_id(self, prefix: str) -> str:
@@ -160,7 +161,6 @@ class DataInterpretationSessionState:
         """Detach just the selected inputs. Archived reviews stay with the session."""
         current = self._session
         work = InterpretationSessionCheckpoint(
-            session_generation=current.session_generation,
             session_revision=current.session_revision,
             interpretation_counter=current.interpretation_counter,
             latest_scan_id=current.latest_scan_id,
@@ -236,7 +236,7 @@ class DataInterpretationSessionState:
     def session_identity(self) -> InterpretationSessionIdentity:
         """Capture the current lifecycle identity without copying its payloads."""
         return InterpretationSessionIdentity(
-            session_generation=self._session.session_generation,
+            owner=self._owner,
             session_revision=self._session.session_revision,
         )
 
@@ -247,10 +247,7 @@ class DataInterpretationSessionState:
         """Return whether no interpretation-session mutation followed identity."""
         if not isinstance(identity, InterpretationSessionIdentity):
             raise TypeError("identity must be InterpretationSessionIdentity")
-        return (
-            self._session.session_generation == identity.session_generation
-            and self._session.session_revision == identity.session_revision
-        )
+        return identity == self.session_identity()
 
     def stage_session_state(self) -> InterpretationSessionCheckpoint:
         """Detach the complete session dictionaries for an ownership transfer."""
@@ -263,7 +260,6 @@ class DataInterpretationSessionState:
         session = self._session
         yield session
         self._session = InterpretationSessionCheckpoint(
-            session_generation=session.session_generation,
             session_revision=session.session_revision + 1,
         )
 
@@ -503,16 +499,13 @@ class DataInterpretationSessionState:
             recipe_path=self._session.latest_recipe_path,
         )
 
-    def clear(self, *, advance_generation: bool = True) -> None:
+    def clear(self, *, force_revision: bool = True) -> None:
         """Invalidate the review while keeping the lifecycle ID sequence."""
         session = self._session
         changed = (
-            advance_generation
-            or session.has_review()
-            or session.edited_import is not None
+            force_revision or session.has_review() or session.edited_import is not None
         )
         self._session = InterpretationSessionCheckpoint(
-            session_generation=session.session_generation + int(advance_generation),
             session_revision=session.session_revision + int(changed),
             interpretation_counter=session.interpretation_counter,
         )
@@ -540,7 +533,7 @@ class DataInterpretationSessionState:
         """Drop interpretation truth that no longer describes the active raw data."""
         had_lifecycle_state = self._session.has_review()
         origin = self.import_replay_source() if edit is not None else None
-        self.clear(advance_generation=had_lifecycle_state)
+        self.clear(force_revision=False)
         if origin is not None and edit is not None:
             self._session = replace(
                 self._session,

@@ -23,7 +23,8 @@ from XBrainLab.backend.utils.public_diagnostics import (
 )
 
 from .owned_work import OwnedOperationCancelledError
-from .results import ErrorType
+from .results import ChangedState, CommandResult, ErrorType
+from .state import ApplicationStateSnapshot, ErrorSnapshot
 
 SAFE_INTERNAL_ERROR_MESSAGE = "An unexpected application error occurred."
 _SAFE_BUILTIN_EXCEPTION_TYPES = frozenset(
@@ -60,6 +61,27 @@ class ApplicationError(Exception):
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self)!r})"
+
+    def snapshot(self) -> ErrorSnapshot:
+        """Project the same public error as the command result into study state."""
+        return ErrorSnapshot(self.error_type.value, str(self), self.recoverable)
+
+    def to_result(
+        self,
+        name: str,
+        state: ApplicationStateSnapshot,
+        changed: ChangedState,
+    ) -> CommandResult:
+        """Attach the caller's verified state without deciding whether it changed."""
+        return CommandResult.failure_result(
+            command_name=name,
+            message=str(self),
+            state=state,
+            changed_state=changed,
+            error_type=self.error_type,
+            recoverable=self.recoverable,
+            diagnostics=self.diagnostics,
+        )
 
 
 class PreconditionError(ApplicationError):
@@ -143,24 +165,15 @@ def map_exception(exc: Exception) -> ApplicationError:
             recoverable=True,
             diagnostics={"legacy_training_output_namespace": True},
         )
-    if type(exc) is UnsupportedFormatError:
-        return ApplicationError(
-            message=_raw_exception_message(exc),
-            error_type=ErrorType.UNSUPPORTED_FORMAT,
-            recoverable=True,
-        )
-    if type(exc) is FileCorruptedError:
-        return ApplicationError(
-            message=_raw_exception_message(exc),
-            error_type=ErrorType.FILE_CORRUPTED,
-            recoverable=True,
-        )
-    if type(exc) is DataMismatchError:
-        return ApplicationError(
-            message=_raw_exception_message(exc),
-            error_type=ErrorType.DATA_MISMATCH,
-            recoverable=True,
-        )
+    for exception_type, error_type in (
+        (UnsupportedFormatError, ErrorType.UNSUPPORTED_FORMAT),
+        (FileCorruptedError, ErrorType.FILE_CORRUPTED),
+        (DataMismatchError, ErrorType.DATA_MISMATCH),
+    ):
+        if type(exc) is exception_type:
+            return ApplicationError(
+                message=_raw_exception_message(exc), error_type=error_type
+            )
     if type(exc) is StaleSaliencyUpdateError:
         return ApplicationError(
             message=_raw_exception_message(exc),

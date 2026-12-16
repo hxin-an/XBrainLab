@@ -7,10 +7,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
-from threading import Condition, Event, RLock
+from threading import Condition, RLock
 from time import monotonic
 from uuid import uuid4
 
+from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.public_diagnostics import public_diagnostic_text
 
 _MAX_RETAINED_TERMINAL_OPERATIONS = 256
@@ -72,9 +73,8 @@ class OwnedOperationSnapshot:
 @dataclass(slots=True)
 class _OwnedOperation:
     snapshot: OwnedOperationSnapshot
-    cancel_event: Event
     command_identity: str
-    claimed: bool = False
+    cancel_worker: Callable[[], object] | None = None
 
 
 class OwnedOperationCancelledError(RuntimeError):
@@ -172,10 +172,8 @@ class OwnedWorkRegistry:
             )
             self._operations[operation_id] = _OwnedOperation(
                 snapshot,
-                Event(),
                 public_diagnostic_text(command_identity),
             )
-            self._prune_terminal_operations_locked(excluding=operation_id)
             self._condition.notify_all()
             return snapshot
 
@@ -198,7 +196,7 @@ class OwnedWorkRegistry:
                     "terminal_replay",
                     snapshot=snapshot,
                 )
-            if operation.claimed:
+            if snapshot.started_at_monotonic is not None:
                 raise OwnedOperationClaimError(
                     operation_id,
                     "already_claimed",
@@ -232,18 +230,16 @@ class OwnedWorkRegistry:
                     "command_mismatch",
                     snapshot=rejected,
                 )
-            operation.claimed = True
             phase = (
                 OwnedWorkPhase.CANCELLING
-                if operation.cancel_event.is_set()
+                if operation.snapshot.cancel_requested
                 else OwnedWorkPhase.RUNNING
             )
             now = monotonic()
             operation.snapshot = replace(
                 snapshot,
                 phase=phase,
-                cancel_requested=operation.cancel_event.is_set(),
-                started_at_monotonic=snapshot.started_at_monotonic or now,
+                started_at_monotonic=now,
                 updated_at_monotonic=now,
             )
             self._condition.notify_all()
@@ -275,12 +271,6 @@ class OwnedWorkRegistry:
                 completed=completed,
                 total=total,
                 indeterminate=completed is None or total is None,
-                cancel_requested=operation.cancel_event.is_set(),
-                phase=(
-                    OwnedWorkPhase.CANCELLING
-                    if operation.cancel_event.is_set()
-                    else snapshot.phase
-                ),
                 updated_at_monotonic=monotonic(),
                 message=public_diagnostic_text(message),
             )
@@ -288,37 +278,56 @@ class OwnedWorkRegistry:
             return operation.snapshot
 
     @staticmethod
-    def _request_cancel_locked(operation: _OwnedOperation) -> bool:
-        snapshot = operation.snapshot
-        if snapshot.phase.terminal or not snapshot.cancellable:
-            return False
-        operation.cancel_event.set()
-        operation.snapshot = replace(
-            snapshot,
-            phase=OwnedWorkPhase.CANCELLING,
-            cancel_requested=True,
-            updated_at_monotonic=monotonic(),
-        )
-        return True
+    def _forward_cancel(cancel_worker: Callable[[], object] | None) -> None:
+        if cancel_worker is not None:
+            try:
+                cancel_worker()
+            except Exception:
+                logger.warning(
+                    "Could not forward owned worker cancellation.", exc_info=True
+                )
+
+    def on_cancel(self, operation_id: str, cancel_worker: Callable[[], object]) -> None:
+        """Bind the exact worker, including cancellation during startup."""
+        with self._condition:
+            operation = self._require(operation_id)
+            if operation.snapshot.phase.terminal:
+                return
+            operation.cancel_worker = cancel_worker
+            if not operation.snapshot.cancel_requested:
+                return
+        self._forward_cancel(cancel_worker)
 
     def cancel(self, operation_id: str) -> bool:
-        with self._condition:
-            operation = self._operations.get(operation_id)
-            if operation is None or not self._request_cancel_locked(operation):
-                return False
-            self._condition.notify_all()
-            return True
+        return bool(self._request_cancel((operation_id,)))
 
     def cancel_all(self) -> tuple[str, ...]:
-        """Request cancellation for every active cancellable operation."""
-        cancelled: list[str] = []
+        return self._request_cancel(None)
+
+    def _request_cancel(self, ids: tuple[str, ...] | None) -> tuple[str, ...]:
+        """Mark the whole batch before invoking any worker outside the lock."""
+        pending: dict[str, Callable[[], object] | None] = {}
         with self._condition:
-            for operation_id, operation in self._operations.items():
-                if self._request_cancel_locked(operation):
-                    cancelled.append(operation_id)
-            if cancelled:
+            for identity in self._operations if ids is None else ids:
+                operation = self._operations.get(identity)
+                if operation is None:
+                    continue
+                snapshot = operation.snapshot
+                if snapshot.phase.terminal or not snapshot.cancellable:
+                    continue
+                operation.snapshot = replace(
+                    snapshot,
+                    phase=OwnedWorkPhase.CANCELLING,
+                    cancel_requested=True,
+                    updated_at_monotonic=monotonic(),
+                )
+                # Keep the binding until termination so a failed stop can be retried.
+                pending[identity] = operation.cancel_worker
+            if pending:
                 self._condition.notify_all()
-        return tuple(cancelled)
+        for cancel_worker in pending.values():
+            self._forward_cancel(cancel_worker)
+        return tuple(pending)
 
     def checkpoint(
         self,
@@ -328,16 +337,11 @@ class OwnedWorkRegistry:
         completed: int | None = None,
         total: int | None = None,
     ) -> OwnedOperationSnapshot:
-        snapshot = self.update(
-            operation_id,
-            stage=stage,
-            completed=completed,
-            total=total,
-        )
-        with self._condition:
-            operation = self._require(operation_id)
-            if operation.cancel_event.is_set():
-                raise OwnedOperationCancelledError(operation_id, snapshot.stage)
+        self.update(operation_id, stage=stage, completed=completed, total=total)
+        # Publishing progress can itself trigger cancellation.
+        snapshot = self.snapshot(operation_id)
+        if snapshot.cancel_requested:
+            raise OwnedOperationCancelledError(operation_id, snapshot.stage)
         return snapshot
 
     def enter_commit(
@@ -350,15 +354,10 @@ class OwnedWorkRegistry:
     ) -> OwnedOperationSnapshot:
         """Atomically reject prior cancellation or close cancel admission."""
         with self._condition:
-            snapshot = self.update(
-                operation_id,
-                stage=stage,
-                completed=completed,
-                total=total,
+            snapshot = self.checkpoint(
+                operation_id, stage, completed=completed, total=total
             )
             operation = self._require(operation_id)
-            if operation.cancel_event.is_set():
-                raise OwnedOperationCancelledError(operation_id, snapshot.stage)
             if snapshot.phase.terminal:
                 return snapshot
             operation.snapshot = replace(
@@ -375,7 +374,7 @@ class OwnedWorkRegistry:
             operation = self._require(operation_id)
             phase = (
                 OwnedWorkPhase.CANCELLED
-                if operation.cancel_event.is_set()
+                if operation.snapshot.cancel_requested
                 else OwnedWorkPhase.COMPLETED
             )
             return self._finish(operation, phase)
@@ -457,10 +456,10 @@ class OwnedWorkRegistry:
         snapshot = operation.snapshot
         if snapshot.phase.terminal:
             return snapshot
+        operation.cancel_worker = None
         operation.snapshot = replace(
             snapshot,
             phase=phase,
-            cancel_requested=operation.cancel_event.is_set(),
             updated_at_monotonic=monotonic(),
             message=public_diagnostic_text(message),
         )
@@ -472,21 +471,15 @@ class OwnedWorkRegistry:
 
     def _prune_terminal_operations_locked(self, *, excluding: str) -> None:
         """Bound receipt history without ever discarding active or newest truth."""
-        terminal_ids = [
-            operation_id
-            for operation_id, operation in self._operations.items()
-            if operation_id != excluding and operation.snapshot.phase.terminal
+        if len(self._operations) <= _MAX_RETAINED_TERMINAL_OPERATIONS:
+            return
+        older = [
+            key
+            for key, item in self._operations.items()
+            if key != excluding and item.snapshot.phase.terminal
         ]
-        excess = (
-            len(terminal_ids)
-            + int(
-                excluding in self._operations
-                and self._operations[excluding].snapshot.phase.terminal
-            )
-            - _MAX_RETAINED_TERMINAL_OPERATIONS
-        )
-        for operation_id in terminal_ids[: max(0, excess)]:
-            self._operations.pop(operation_id, None)
+        for key in older[: max(0, len(older) + 1 - _MAX_RETAINED_TERMINAL_OPERATIONS)]:
+            del self._operations[key]
 
     def _require(self, operation_id: str) -> _OwnedOperation:
         operation = self._operations.get(str(operation_id))

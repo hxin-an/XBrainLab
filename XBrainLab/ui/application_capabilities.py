@@ -1042,43 +1042,36 @@ def execute_application_command_async(
         logger.exception("Could not allocate async application operation")
         return False
 
-    completion_callbacks = prepare_interaction_command_callbacks(
-        context=context,
-        command_name=command.name.value,
-        on_result=on_result,
-        on_error=on_error,
-    )
-    if operation_id is not None and on_operation_started is not None:
-        try:
-            # Publish the backend-owned identity before worker scheduling.  A
-            # cold Qt pool (or another slow scheduler boundary) must not leave
-            # the visible product surface looking idle after the user action.
+    completion_callbacks = None
+    try:
+        completion_callbacks = prepare_interaction_command_callbacks(
+            context=context,
+            command_name=command.name.value,
+            on_result=on_result,
+            on_error=on_error,
+        )
+        if operation_id is not None and on_operation_started is not None:
+            # Expose the identity before the scheduler may block or run the worker.
             on_operation_started(operation_id)
-        except Exception:
-            cancel_application_operation(
-                context,
-                operation_id,
-                runtime=application_runtime,
-            )
-            logger.exception("Async operation-start callback failed")
-            completion_callbacks.mark_started(False)
-            return False
-    started = QtApplicationCommandRunner(
-        context=context,
-        command=command,
-        execute=lambda: _execute_runtime_command(
-            application_runtime,
-            command,
-            expected_publication_generation=expected_publication_generation,
-            operation_id=operation_id,
-        ),
-        on_result=completion_callbacks.on_result,
-        on_error=completion_callbacks.on_error,
-        on_finished=completion_callbacks.on_finished,
-        busy_target=busy_target,
-        allow_during_shutdown=allow_during_shutdown,
-        python_thread_name=_PYTHON_OWNED_COMMAND_THREADS.get(command.name),
-    ).start()
+        started = QtApplicationCommandRunner(
+            context=context,
+            command=command,
+            execute=lambda: _execute_runtime_command(
+                application_runtime,
+                command,
+                expected_publication_generation=expected_publication_generation,
+                operation_id=operation_id,
+            ),
+            on_result=completion_callbacks.on_result,
+            on_error=completion_callbacks.on_error,
+            on_finished=completion_callbacks.on_finished,
+            busy_target=busy_target,
+            allow_during_shutdown=allow_during_shutdown,
+            python_thread_name=_PYTHON_OWNED_COMMAND_THREADS.get(command.name),
+        ).start()
+    except Exception:
+        logger.exception("Could not schedule async application command")
+        started = False
     if not started and operation_id is not None:
         fail_application_operation(
             context,
@@ -1086,5 +1079,6 @@ def execute_application_command_async(
             runtime=application_runtime,
             message="The interface worker could not be scheduled.",
         )
-    completion_callbacks.mark_started(started)
+    if completion_callbacks is not None:
+        completion_callbacks.mark_started(started)
     return started

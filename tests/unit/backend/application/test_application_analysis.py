@@ -39,6 +39,7 @@ from XBrainLab.backend.application import (
     EvaluateCommand,
     QueryStateCommand,
     SaliencyCommand,
+    ScanSourceCommand,
     StopTrainingCommand,
     VisualizeCommand,
 )
@@ -334,8 +335,73 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
     assert results[0].diagnostics["model_summary"]["text"] == "Summary"
 
 
+def test_replaced_summary_target_takes_priority_over_inspection_error(monkeypatch):
+    service = _model_summary_service(lambda _args: torch.nn.Identity())
+    command = EvaluateCommand(
+        summary_identity=EvaluationSummaryIdentity(
+            plan=EvaluationPlanIdentity(plan_index=0)
+        )
+    )
+
+    def replace_then_fail(preparation):
+        preparation.selected_plan.model_holder = SimpleNamespace()
+        raise RuntimeError("obsolete inspection error")
+
+    monkeypatch.setattr(
+        service.analysis, "build_prepared_model_summary", replace_then_fail
+    )
+    result = service.execute(command)
+
+    assert result.error_type is ErrorType.PRECONDITION
+    assert result.diagnostics["stale_evaluation_summary"]
+    assert "obsolete inspection error" not in str(result.to_dict())
+    assert service.get_state().last_error is None
+
+
+@pytest.mark.parametrize("failure", ["generation", "catalog"])
+def test_model_summary_requires_a_consistent_final_catalog(failure, monkeypatch):
+    service = _model_summary_service(lambda _args: torch.nn.Identity())
+    monkeypatch.setattr("torchinfo.summary", lambda *_args, **_kwargs: "Summary")
+    command = EvaluateCommand(
+        summary_identity=EvaluationSummaryIdentity(
+            plan=EvaluationPlanIdentity(plan_index=0)
+        )
+    )
+    catalog = service.analysis._build_evaluation_catalog
+
+    def interrupted_catalog(command, plans):
+        if failure == "catalog":
+            raise RuntimeError("Failed to read /private/subjects/secret.fif")
+        value = catalog(command, plans)
+        trainer = service.study.training_manager.trainer
+        trainer.set_interrupt()
+        trainer.clear_interrupt()
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            service.analysis, "_build_evaluation_catalog", interrupted_catalog
+        )
+        result = service.execute(command)
+
+    assert result.failed
+    assert result.diagnostics["state_preserved"]
+    assert "model_summary" not in result.diagnostics
+    assert service.get_state().last_error is None
+    if failure == "generation":
+        assert result.diagnostics["training_state_changed"]
+        assert result.diagnostics["retryable"]
+    else:
+        assert result.diagnostics["read_only_query"]
+        assert result.error_type is ErrorType.INTERNAL
+        assert "/private/subjects" not in result.message
+    assert service.execute(command).diagnostics["model_summary"]["text"] == "Summary"
+
+
 @pytest.mark.parametrize("query", ["evaluate", "visualize", "training_history"])
-def test_query_rejects_training_generation_change_during_read(query, tmp_path):
+def test_query_rejects_training_generation_change_during_read(
+    query, tmp_path, monkeypatch
+):
     service = ApplicationService(Study())
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
@@ -358,8 +424,10 @@ def test_query_rejects_training_generation_change_during_read(query, tmp_path):
             _configure_eegnet(service)
             command = VisualizeCommand(view="summary")
             handler = service.analysis.handle_visualize
-        service._command_handlers[CommandName(query)] = (
-            lambda command: change_generation(handler(command))
+        monkeypatch.setattr(
+            service.analysis,
+            handler.__name__,
+            lambda command: change_generation(handler(command)),
         )
 
     result = service.execute(command)
@@ -367,6 +435,31 @@ def test_query_rejects_training_generation_change_during_read(query, tmp_path):
     assert result.error_type is ErrorType.PRECONDITION
     assert result.recoverable is True
     assert result.diagnostics["training_state_changed"] is True
+
+
+def test_reentrant_command_cannot_relabel_a_completed_catalog(tmp_path, monkeypatch):
+    service = ApplicationService()
+    service.study.training_manager.trainer = Trainer(
+        [_evaluated_plan(tmp_path, "Original")]
+    )
+    service.get_state()
+    initial = service.get_view_publication()
+    evaluate = service.analysis.handle_evaluate
+
+    def evaluate_then_scan(command):
+        catalog = evaluate(command)
+        # A nested write publishes a new error without changing the trainer.
+        service.execute(ScanSourceCommand(source_path=str(tmp_path / "missing.fif")))
+        return catalog
+
+    monkeypatch.setattr(service.analysis, "handle_evaluate", evaluate_then_scan)
+    result = service.execute(EvaluateCommand())
+    current = service.get_view_publication()
+
+    assert current.generation > initial.generation
+    assert current.state.last_error is not None
+    assert result.ok and result.state == initial.state
+    assert result.diagnostics["evaluation_publication_generation"] == initial.generation
 
 
 def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(
@@ -686,6 +779,18 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
             assert result.ok is True
             assert result.diagnostics["operation_phase"] == "running"
             assert compute_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+            generation = service.training_runtime.saliency_status().generation
+            service.training_runtime.cancel_saliency_job(
+                expected_generation=generation - 1
+            )
+            assert service.training_runtime.saliency_status().generation == generation
+            queued = service.begin_owned_operation(command)
+            assert service.cancel_owned_operation(queued.operation_id)
+            assert (
+                service.execute(command, operation_id=queued.operation_id).error_type
+                is ErrorType.CANCELLED
+            )
+            assert not service.training_runtime.saliency_status().phase.terminal
             cancel_thread.start()
             assert cancel_returned.wait(timeout=THREAD_WATCHDOG_SECONDS)
             assert cancel_errors == []

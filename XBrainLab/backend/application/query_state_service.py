@@ -5,16 +5,29 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
+from XBrainLab.backend.utils.public_diagnostics import safe_exception_type_name
 
-from .commands import Command, QueryStateCommand
-from .errors import PreconditionError
+from .commands import Command, CommandName, QueryStateCommand
+from .errors import PreconditionError, map_exception
 from .pipeline_stage import pipeline_stage_readiness_summary
-from .results import ChangedState, CommandResult, ErrorType, HandlerResult
+from .results import (
+    ChangedState,
+    CommandResult,
+    ErrorType,
+    HandlerResult,
+    rejected_precondition,
+)
 from .state import ApplicationStateSnapshot
 
 if TYPE_CHECKING:
+    from XBrainLab.backend.training.state import TrainingReadBoundary
+
     from .state_service import StateSnapshotService
     from .view_publication import ApplicationViewPublication
+
+
+_QUERY_BUSY_MESSAGE = "Application state is changing. Retry this query shortly."
+_PUBLISHED_QUERIES = {"state", "data_summary"}
 
 
 class QueryStateCommandService:
@@ -29,6 +42,55 @@ class QueryStateCommandService:
         self.dataset = dataset
         self.state_builder = state_builder
 
+    @staticmethod
+    def published_query(command: QueryStateCommand) -> QueryStateCommand | None:
+        """Select the queries served entirely by one immutable publication."""
+        query = str(command.query or "state").lower()
+        return QueryStateCommand(query=query) if query in _PUBLISHED_QUERIES else None
+
+    def verify_read(
+        self, command: QueryStateCommand, publication: ApplicationViewPublication
+    ) -> TrainingReadBoundary | None:
+        if not publication.usable:
+            raise PreconditionError(
+                publication.unavailable_reason
+                or "Application state could not be verified. Retry shortly."
+            )
+        if str(command.query or "").lower() != "training_history":
+            return None
+        self.state_builder.verified_training_read(publication.training_boundary)
+        return publication.training_boundary
+
+    @staticmethod
+    def rejected_read(
+        command: QueryStateCommand,
+        publication: ApplicationViewPublication,
+        error: Exception | None = None,
+    ) -> CommandResult:
+        """Reject an unavailable live read without refreshing the study."""
+        message = _QUERY_BUSY_MESSAGE
+        diagnostics: dict[str, Any] = {"application_busy": True}
+        if error is not None:
+            mapped = map_exception(error)
+            message = str(mapped) or message
+            diagnostics = {**mapped.diagnostics, "read_only_query": True}
+        diagnostics.update(
+            query=command.query,
+            publication_generation=publication.generation,
+            publication_revision=publication.revision,
+        )
+        if error is not None:
+            diagnostics.update(
+                publication_usable=publication.usable,
+                exception_type=safe_exception_type_name(error),
+            )
+        return rejected_precondition(
+            command_name=CommandName.QUERY_STATE.value,
+            message=message,
+            state=publication.state,
+            diagnostics=diagnostics,
+        )
+
     def published_result(
         self, command: QueryStateCommand, publication: ApplicationViewPublication
     ) -> CommandResult:
@@ -36,7 +98,7 @@ class QueryStateCommandService:
         state = publication.state
         # The public serializer spends a shared node budget in insertion order.
         # Keep the state and capabilities ahead of publication metadata.
-        if command.query not in {"state", "data_summary"}:
+        if command.query not in _PUBLISHED_QUERIES:
             raise ValueError(f"Unknown published query: {command.query}")
         is_state = command.query == "state"
         diagnostics: dict[str, Any] = (
@@ -95,7 +157,7 @@ class QueryStateCommandService:
             raise TypeError("Invalid command for query_state")
 
         query = str(command.query or "state").lower()
-        if query in {"state", "data_summary"}:
+        if query in _PUBLISHED_QUERIES:
             raise PreconditionError(
                 "Published queries must use ApplicationService publication routing.",
             )

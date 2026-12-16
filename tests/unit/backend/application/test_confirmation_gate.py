@@ -12,7 +12,6 @@ import pytest
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
-    CommandName,
     ErrorType,
     QueryStateCommand,
     ResetSessionCommand,
@@ -77,7 +76,9 @@ def test_command_gate_rejects_non_boolean_resource_preflight_confirmation(
     load.assert_not_called()
 
 
-def test_expected_publication_is_checked_after_command_lock_acquisition() -> None:
+def test_expected_publication_is_checked_after_command_lock_acquisition(
+    monkeypatch,
+) -> None:
     """A queued destructive command cannot execute after publication A becomes B."""
     service = ApplicationService(Study())
     publication_a = service.get_view_publication()
@@ -92,7 +93,7 @@ def test_expected_publication_is_checked_after_command_lock_acquisition() -> Non
     )
     service.state_snapshot.build = MagicMock(return_value=changed_state)
     handler = MagicMock(return_value="Session reset.")
-    service._command_handlers[CommandName.RESET_SESSION] = handler
+    monkeypatch.setattr(service.lifecycle, "handle_reset_session", handler)
     started = Event()
     results = []
 
@@ -131,11 +132,11 @@ def test_expected_publication_is_checked_after_command_lock_acquisition() -> Non
     handler.assert_not_called()
 
 
-def test_expected_publication_rejects_an_unusable_committed_view() -> None:
+def test_expected_publication_rejects_an_unusable_committed_view(monkeypatch) -> None:
     service = ApplicationService(Study())
     publication = service.get_view_publication()
     handler = MagicMock(return_value="Session reset.")
-    service._command_handlers[CommandName.RESET_SESSION] = handler
+    monkeypatch.setattr(service.lifecycle, "handle_reset_session", handler)
     service._view_coordinator.mark_stale("state refresh failed")
 
     result = service.execute(
@@ -210,7 +211,7 @@ def test_generation_bound_state_query_returns_one_atomic_publication() -> None:
         revision=reviewed.revision + 1,
     )
     committed_read = MagicMock(side_effect=[reviewed, later])
-    service._view_coordinator.committed = committed_read
+    service._view_coordinator.committed_summary = committed_read
     service._publish_committed_view = MagicMock(return_value=True)
 
     result = service.execute(
