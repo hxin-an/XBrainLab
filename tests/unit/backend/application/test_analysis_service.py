@@ -575,15 +575,21 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
     )
 
     plans.append(_Plan("Unrelated", [_Run(finished=False)]))
-    refreshed = service.revalidate_prepared_evaluate(command, preparation)
+    refreshed = service.revalidate_prepared_evaluate(
+        command, preparation, preparation.terminal
+    )
     assert refreshed is not None
+    assert refreshed[1]["model_summary"]["status"] == preparation.terminal.status
     assert [entry["name"] for entry in refreshed[1]["plans"]] == [
         "Selected",
         "Unrelated",
     ]
 
     plan._runs.clear()
-    assert service.revalidate_prepared_evaluate(command, preparation) is None
+    assert (
+        service.revalidate_prepared_evaluate(command, preparation, preparation.terminal)
+        is None
+    )
 
 
 def test_analysis_service_reports_training_active_without_facade() -> None:

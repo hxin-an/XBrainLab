@@ -91,6 +91,7 @@ class AnalysisCommandService:
         self,
         command: EvaluateCommand,
         preparation: EvaluationModelSummaryPreparation,
+        inspection: EvaluationModelSummary | Exception,
     ) -> tuple[str, dict[str, Any]] | None:
         """Return the fresh catalog only while the exact summary target remains."""
         plans = self._evaluation_plans()
@@ -107,7 +108,24 @@ class AnalysisCommandService:
             or current.terminal != preparation.terminal
         ):
             return None
-        return self._build_evaluation_catalog(command, plans)
+        if command.summary_identity != preparation.identity:
+            return None
+        if isinstance(inspection, Exception):
+            raise inspection
+        if not isinstance(inspection, EvaluationModelSummary):
+            raise TypeError("model_summary must be an EvaluationModelSummary")
+        message, diagnostics = self._build_evaluation_catalog(command, plans)
+        return (
+            message,
+            {
+                **diagnostics,
+                "model_summary": {
+                    "identity": preparation.identity.to_dict(),
+                    "status": inspection.status,
+                    "text": inspection.text,
+                },
+            },
+        )
 
     @staticmethod
     def build_prepared_model_summary(
@@ -115,30 +133,6 @@ class AnalysisCommandService:
     ) -> EvaluationModelSummary:
         """Perform model construction and torchinfo inspection for one target."""
         return build_prepared_evaluation_model_summary(preparation)
-
-    @staticmethod
-    def complete_prepared_evaluate(
-        result: tuple[str, dict[str, Any]],
-        command: EvaluateCommand,
-        model_summary: EvaluationModelSummary,
-    ) -> tuple[str, dict[str, Any]]:
-        """Attach one verified summary to its already captured catalog."""
-        if command.summary_identity is None:
-            raise TypeError("EvaluateCommand.summary_identity must be provided")
-        if not isinstance(model_summary, EvaluationModelSummary):
-            raise TypeError("model_summary must be an EvaluationModelSummary")
-        message, diagnostics = result
-        return (
-            message,
-            {
-                **diagnostics,
-                "model_summary": {
-                    "identity": command.summary_identity.to_dict(),
-                    "status": model_summary.status,
-                    "text": model_summary.text,
-                },
-            },
-        )
 
     def _build_evaluation_catalog(
         self,

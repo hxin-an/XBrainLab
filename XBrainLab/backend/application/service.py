@@ -1897,16 +1897,15 @@ class ApplicationService(Observable):
                         name, before, before_publication, exc, origin="query"
                     )
 
-        summary_error: Exception | None = None
         try:
             owned_work_checkpoint("Preparing Evaluation model summary")
-            summary = self.analysis.build_prepared_model_summary(preparation)
+            inspection = self.analysis.build_prepared_model_summary(preparation)
             owned_work_checkpoint("Evaluation model summary prepared")
         except OwnedOperationCancelledError:
             raise
         except Exception as exc:
-            summary = None
-            summary_error = exc
+            # Report inspection errors only if the target is still current.
+            inspection = exc
 
         owned_work_checkpoint("Admitting Evaluation model summary publication")
         with self._command_lock, self._defer_publication_delivery():
@@ -1916,42 +1915,32 @@ class ApplicationService(Observable):
             publication = self._view_coordinator.committed()
             try:
                 boundary = self.state_snapshot.capture_training_read_boundary()
+                result = None
+                if (
+                    publication.usable
+                    and boundary.stable
+                    and boundary.trainer_identity == training_boundary.trainer_identity
+                ):
+                    result = self.analysis.revalidate_prepared_evaluate(
+                        command, preparation, inspection
+                    )
+                if result is None:
+                    return self._stale_evaluation_summary_result(
+                        before_publication=before_publication,
+                        current_publication=publication,
+                        before_boundary=training_boundary,
+                        current_boundary=boundary,
+                    )
+                # Updates during detached inspection may be unrelated. The final
+                # catalog itself must come from one stable training generation.
+                self.state_snapshot.verified_training_read(boundary)
+            except OwnedOperationCancelledError:
+                raise
             except Exception as exc:
                 return self._handler_failure_result(
                     name, publication.state, publication, exc, origin="query"
                 )
-            # Reject superseded work before reporting a detached inspection error.
-            target_readable = (
-                publication.usable
-                and boundary.trainer_identity == training_boundary.trainer_identity
-                and boundary.stable
-            )
-            prepared_result = (
-                self.analysis.revalidate_prepared_evaluate(command, preparation)
-                if target_readable
-                else None
-            )
-            if prepared_result is None:
-                return self._stale_evaluation_summary_result(
-                    before_publication=before_publication,
-                    current_publication=publication,
-                    before_boundary=training_boundary,
-                    current_boundary=boundary,
-                )
-            if summary is None:
-                error = (
-                    summary_error
-                    if summary_error is not None
-                    else RuntimeError("Evaluation model summary result was unavailable")
-                )
-                return self._handler_failure_result(
-                    name, publication.state, publication, error, origin="query"
-                )
-            message, diagnostics = self.analysis.complete_prepared_evaluate(
-                prepared_result,
-                command,
-                summary,
-            )
+            message, diagnostics = result
             return CommandResult.success_result(
                 command_name=name.value,
                 message=message,

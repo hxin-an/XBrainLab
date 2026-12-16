@@ -334,6 +334,69 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
     assert results[0].diagnostics["model_summary"]["text"] == "Summary"
 
 
+def test_replaced_summary_target_takes_priority_over_inspection_error(monkeypatch):
+    service = _model_summary_service(lambda _args: torch.nn.Identity())
+    command = EvaluateCommand(
+        summary_identity=EvaluationSummaryIdentity(
+            plan=EvaluationPlanIdentity(plan_index=0)
+        )
+    )
+
+    def replace_then_fail(preparation):
+        preparation.selected_plan.model_holder = SimpleNamespace()
+        raise RuntimeError("obsolete inspection error")
+
+    monkeypatch.setattr(
+        service.analysis, "build_prepared_model_summary", replace_then_fail
+    )
+    result = service.execute(command)
+
+    assert result.error_type is ErrorType.PRECONDITION
+    assert result.diagnostics["stale_evaluation_summary"]
+    assert "obsolete inspection error" not in str(result.to_dict())
+    assert service.get_state().last_error is None
+
+
+@pytest.mark.parametrize("failure", ["generation", "catalog"])
+def test_model_summary_requires_a_consistent_final_catalog(failure, monkeypatch):
+    service = _model_summary_service(lambda _args: torch.nn.Identity())
+    monkeypatch.setattr("torchinfo.summary", lambda *_args, **_kwargs: "Summary")
+    command = EvaluateCommand(
+        summary_identity=EvaluationSummaryIdentity(
+            plan=EvaluationPlanIdentity(plan_index=0)
+        )
+    )
+    catalog = service.analysis._build_evaluation_catalog
+
+    def interrupted_catalog(command, plans):
+        if failure == "catalog":
+            raise RuntimeError("Failed to read /private/subjects/secret.fif")
+        value = catalog(command, plans)
+        trainer = service.study.training_manager.trainer
+        trainer.set_interrupt()
+        trainer.clear_interrupt()
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            service.analysis, "_build_evaluation_catalog", interrupted_catalog
+        )
+        result = service.execute(command)
+
+    assert result.failed
+    assert result.diagnostics["state_preserved"]
+    assert "model_summary" not in result.diagnostics
+    assert service.get_state().last_error is None
+    if failure == "generation":
+        assert result.diagnostics["training_state_changed"]
+        assert result.diagnostics["retryable"]
+    else:
+        assert result.diagnostics["read_only_query"]
+        assert result.error_type is ErrorType.INTERNAL
+        assert "/private/subjects" not in result.message
+    assert service.execute(command).diagnostics["model_summary"]["text"] == "Summary"
+
+
 @pytest.mark.parametrize("query", ["evaluate", "visualize", "training_history"])
 def test_query_rejects_training_generation_change_during_read(
     query, tmp_path, monkeypatch
