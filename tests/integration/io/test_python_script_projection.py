@@ -282,7 +282,7 @@ def test_complete_script_replays_epochs_split_training_and_saliency(
             runs = publication.state.visualization.saliency_coverage
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    service._view_coordinator, "committed", lambda: publication
+                    service._view_coordinator, "committed_summary", lambda: publication
                 )
                 runs.reverse()
                 assert scripts.export(service) == exported

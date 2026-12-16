@@ -43,7 +43,7 @@ from .capabilities import (
     RECOVERY_COMMAND_NAMES,
     CapabilityPolicy,
 )
-from .command_gate import ensure_command_allowed
+from .command_gate import CommandAccess, command_access, ensure_command_allowed
 from .commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
@@ -56,7 +56,6 @@ from .commands import (
     ReloadInterpretationRecipeCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
-    ScanSourceCommand,
     StopTrainingCommand,
     TableEdit,
     TrainCommand,
@@ -672,7 +671,7 @@ class ApplicationService(Observable):
                 or not self.training_resource_preview.wait_for_idle(timeout=0)
             ):
                 raise PreconditionError("Wait for the active operation to finish.")
-            publication = self._view_coordinator.committed()
+            publication = self._view_coordinator.committed_summary()
             if not publication.usable:
                 raise PreconditionError(
                     "The current study has no verified publication."
@@ -887,7 +886,7 @@ class ApplicationService(Observable):
         with self._idle_query(busy=busy, changing=busy):
             if self.owned_work.active_snapshots():
                 raise PreconditionError(busy)
-            publication = self._view_coordinator.committed()
+            publication = self._view_coordinator.committed_summary()
             if not publication.usable:
                 raise PreconditionError(
                     "The study has no verified publication available for export."
@@ -1169,7 +1168,7 @@ class ApplicationService(Observable):
         ):
             if expected_identity is not None:
                 expected_identity.require_publication(
-                    self._view_coordinator.committed()
+                    self._view_coordinator.committed_summary()
                 )
             review = self.interpretation.current_review()
             if expected_identity is not None:
@@ -1584,20 +1583,14 @@ class ApplicationService(Observable):
                 ),
             }
         except Exception as exc:
-            app_error = map_exception(exc)
-            return CommandResult.failure_result(
-                command_name=CommandName.STOP_TRAINING.value,
-                message=str(app_error),
-                state=before,
-                changed_state=ChangedState(),
-                error_type=app_error.error_type,
-                recoverable=app_error.recoverable,
-                diagnostics={
-                    **app_error.diagnostics,
-                    "control_path": "lock_independent",
-                    "exception_type": safe_exception_type_name(exc),
-                    "state_preserved": True,
-                },
+            error = map_exception(exc)
+            error.diagnostics.update(
+                control_path="lock_independent",
+                exception_type=safe_exception_type_name(exc),
+                state_preserved=True,
+            )
+            return error.to_result(
+                CommandName.STOP_TRAINING.value, before, ChangedState()
             )
 
         return CommandResult.success_result(
@@ -1996,6 +1989,12 @@ class ApplicationService(Observable):
             },
         )
 
+    def _command_publication(self, access: CommandAccess) -> ApplicationViewPublication:
+        """Writes may need the full publication to verify a rollback."""
+        if access == "query":
+            return self._view_coordinator.committed_summary()
+        return self._view_coordinator.committed()
+
     def _admit_preparation(
         self,
         command: _PreparedCommand | EvaluateCommand,
@@ -2008,7 +2007,8 @@ class ApplicationService(Observable):
         rejection = self._shutdown_rejection(command, mutation=True)
         if rejection is not None:
             return rejection
-        publication = self._view_coordinator.committed()
+        access = command_access(command, name)
+        publication = self._command_publication(access)
         rejection = self._expected_publication_rejection(
             command, expected_generation, publication
         )
@@ -2030,7 +2030,7 @@ class ApplicationService(Observable):
                 return rejection
             if not allowed:
                 return rejection
-        before = self._state_before_command(name)
+        before = self._state_before_command(name, access)
         if isinstance(before, CommandResult):
             return before
         return before, publication
@@ -2064,7 +2064,13 @@ class ApplicationService(Observable):
                 command, application_boundary=boundary
             )
         except Exception as exc:
-            return self._handler_failure_result(name, before, publication, exc)
+            return self._handler_failure_result(
+                name,
+                before,
+                publication,
+                exc,
+                origin=command_access(command, name),
+            )
 
     def _execute_prepared_command(
         self,
@@ -2117,17 +2123,18 @@ class ApplicationService(Observable):
             rejection = self._shutdown_rejection(command, mutation=True)
             if rejection is not None:
                 return rejection
-            state = self._state_before_command(name)
+            access = command_access(command, name)
+            state = self._state_before_command(name, access)
             if isinstance(state, CommandResult):
                 return state
-            publication = self._view_coordinator.committed()
+            publication = self._command_publication(access)
             if not self._can_commit_preparation(
                 plan, state, publication, expected_generation, reviewed_revision
             ):
                 return self._stale_prepared_result(
                     command, publication, plan.application
                 )
-            if isinstance(command, ScanSourceCommand) and command.catalog_only:
+            if access == "query":
                 # Catalog discovery must not invalidate an open import review.
                 return self._execute_read(command, name, state, publication, commit)
             with self._defer_publication_delivery():
@@ -2252,12 +2259,19 @@ class ApplicationService(Observable):
         """Keep errors from superseded work out of the current study."""
         name = command_name(command)
         with self._command_lock:
-            state = self._state_before_command(name)
+            access = command_access(command, name)
+            state = self._state_before_command(name, access)
             if isinstance(state, CommandResult):
                 return state
-            publication = self._view_coordinator.committed()
+            publication = self._command_publication(access)
             if self._preparation_is_current(plan, state, publication):
-                return self._handler_failure_result(name, state, publication, error)
+                return self._handler_failure_result(
+                    name,
+                    state,
+                    publication,
+                    error,
+                    origin=access,
+                )
             return self._handler_failure_result(
                 name, publication.state, publication, error, origin="superseded"
             )
@@ -2403,11 +2417,12 @@ class ApplicationService(Observable):
             name = command_name(command)
         except Exception as exc:
             return self._unsupported_command_result(self._state_fallback(exc), exc)
-        before = self._state_before_command(name, allow_recovery=True)
+        access = command_access(command, name)
+        before = self._state_before_command(name, access)
         if isinstance(before, CommandResult):
             return before
-        publication = self._view_coordinator.committed()
-        if self._is_read_only_command(command, name):
+        publication = self._command_publication(access)
+        if access == "query":
             return self._execute_read(command, name, before, publication)
         return self._execute_mutation(
             command,
@@ -2628,27 +2643,29 @@ class ApplicationService(Observable):
         origin: Literal["mutation", "query", "superseded"] = "mutation",
     ) -> CommandResult:
         """Map one handler failure and fail closed when post-state is uncertain."""
-        app_error = map_exception(exc)
-        if origin != "superseded" and app_error.error_type is ErrorType.INTERNAL:
+        error = map_exception(exc)
+        if origin != "superseded" and error.error_type is ErrorType.INTERNAL:
             logger.error("%s command failed unexpectedly", name.value, exc_info=exc)
-        public_message = str(app_error)
-        diagnostics = {
-            **app_error.diagnostics,
-            "exception_type": safe_exception_type_name(exc),
-            "handler_error_type": app_error.error_type.value,
-            "handler_error_message": public_message,
-            "handler_error_recoverable": app_error.recoverable,
-        }
+        diagnostics = error.diagnostics
+        diagnostics.update(
+            exception_type=safe_exception_type_name(exc),
+            handler_error_type=error.error_type.value,
+            handler_error_message=str(error),
+            handler_error_recoverable=error.recoverable,
+        )
 
-        after = before
-        preserved_reason = None
         if origin == "superseded":
-            preserved_reason = "detached_prepare_failed_after_concurrent_change"
-        elif origin == "query" or name is CommandName.QUERY_STATE:
-            preserved_reason = "read_only_query"
-        elif self._is_control_flow_failure(name, app_error):
+            diagnostics["detached_prepare_failed_after_concurrent_change"] = True
+        elif origin == "query":
+            diagnostics["read_only_query"] = True
+        elif not self._is_control_flow_failure(name, error):
+            return self._record_mutation_failure(name, before, error)
+        else:
+            # Cancellation alone does not prove rollback. Only a verified
+            # restoration can confirm the state-preserved claim.
+            diagnostics["state_preserved"] = False
             try:
-                after, unchanged = (
+                restored, unchanged = (
                     self._view_coordinator.restore_control_flow_if_unchanged(
                         before_publication
                     )
@@ -2660,47 +2677,40 @@ class ApplicationService(Observable):
                     diagnostics=diagnostics,
                     error=refresh_error,
                 )
-            if unchanged:
-                preserved_reason = "control_flow_outcome"
+            if not unchanged:
+                return self._record_mutation_failure(name, before, error)
+            before = restored
+            diagnostics["control_flow_outcome"] = True
 
-        if preserved_reason is not None:
-            changed = ChangedState()
-            diagnostics[preserved_reason] = True
-            diagnostics.update(
-                state_preserved=True,
-                publication_generation=before_publication.generation,
-                publication_revision=before_publication.revision,
-            )
-            # Keep cancellation detail after the bounded public revision.
-            if origin == "superseded" and app_error.error_type is ErrorType.CANCELLED:
-                diagnostics["control_flow_outcome"] = True
-        else:
-            self._last_error = ErrorSnapshot(
-                error_type=app_error.error_type.value,
-                message=public_message,
-                recoverable=app_error.recoverable,
-            )
-            verified = self._verified_post_state(name, diagnostics)
-            if isinstance(verified, CommandResult):
-                return verified
-            after = verified
-            changed = ChangedState.between(before, after)
-            if app_error.diagnostics.get("state_unknown"):
-                read_errors = list(after.read_errors)
-                if public_message not in read_errors:
-                    read_errors.append(public_message)
-                after = replace(after, state_reliable=False, read_errors=read_errors)
-                changed = replace(changed, state_unknown=True)
-
-        return CommandResult.failure_result(
-            command_name=name.value,
-            message=public_message,
-            state=after,
-            changed_state=changed,
-            error_type=app_error.error_type,
-            recoverable=app_error.recoverable,
-            diagnostics=diagnostics,
+        diagnostics.update(
+            state_preserved=True,
+            publication_generation=before_publication.generation,
+            publication_revision=before_publication.revision,
         )
+        if origin == "superseded" and error.error_type is ErrorType.CANCELLED:
+            diagnostics["control_flow_outcome"] = True
+        return error.to_result(name.value, before, ChangedState())
+
+    def _record_mutation_failure(
+        self,
+        name: CommandName,
+        before: ApplicationStateSnapshot,
+        error: ApplicationError,
+    ) -> CommandResult:
+        """Record a failed write and describe any observable partial effects."""
+        self._last_error = error.snapshot()
+        after = self._verified_post_state(name, error.diagnostics)
+        if isinstance(after, CommandResult):
+            return after
+        changed = ChangedState.between(before, after)
+        if error.diagnostics.get("state_unknown"):
+            read_errors = list(after.read_errors)
+            message = str(error)
+            if message not in read_errors:
+                read_errors.append(message)
+            after = replace(after, state_reliable=False, read_errors=read_errors)
+            changed = replace(changed, state_unknown=True)
+        return error.to_result(name.value, after, changed)
 
     def _result_after_mutation(
         self,
@@ -2790,14 +2800,14 @@ class ApplicationService(Observable):
         return self._view_coordinator.committed_state().unavailable(message)
 
     def _state_before_command(
-        self, name: CommandName, *, allow_recovery: bool = False
+        self, name: CommandName, access: CommandAccess
     ) -> ApplicationStateSnapshot | CommandResult:
         """Only serialized recovery commands can proceed with an unknown state."""
         try:
             return self.get_state()
         except Exception as exc:
             fallback = self._state_fallback(exc)
-            if allow_recovery and name.value in RECOVERY_COMMAND_NAMES:
+            if name.value in RECOVERY_COMMAND_NAMES:
                 return fallback
             return self._unverified_state_result(
                 name.value,
@@ -2807,6 +2817,7 @@ class ApplicationService(Observable):
                     "exception_type": safe_exception_type_name(exc),
                     "state_read_failed": True,
                 },
+                read_only=access == "query",
             )
 
     def _unverified_state_result(
@@ -2815,18 +2826,20 @@ class ApplicationService(Observable):
         state: ApplicationStateSnapshot,
         message: str,
         diagnostics: dict[str, Any],
+        *,
+        read_only: bool = False,
     ) -> CommandResult:
-        self._last_error = ErrorSnapshot(
-            error_type=ErrorType.INTERNAL.value, message=message, recoverable=False
+        error = ApplicationError(
+            message, ErrorType.INTERNAL, recoverable=False, diagnostics=diagnostics
         )
-        return CommandResult.failure_result(
-            command_name=name,
-            message=message,
-            state=replace(state, last_error=self._last_error, state_reliable=False),
-            changed_state=ChangedState(error_changed=True, state_unknown=True),
-            error_type=ErrorType.INTERNAL,
-            recoverable=False,
-            diagnostics=diagnostics,
+        if read_only:
+            error.diagnostics["read_only_query"] = True
+        else:
+            self._last_error = error.snapshot()
+        return error.to_result(
+            name,
+            replace(state, last_error=self._last_error, state_reliable=False),
+            ChangedState(error_changed=not read_only, state_unknown=True),
         )
 
     def _execute_allowed(self, command: Command, name: CommandName) -> HandlerResult:
@@ -2899,44 +2912,18 @@ class ApplicationService(Observable):
         before: ApplicationStateSnapshot,
         exc: Exception,
     ) -> CommandResult:
-        message = public_exception_message(exc)
-        self._last_error = ErrorSnapshot(
-            error_type=ErrorType.UNSUPPORTED_COMMAND.value,
-            message=message,
-            recoverable=True,
-        )
-        after, refresh_error = self._state_after_command()
-        diagnostics = {"exception_type": safe_exception_type_name(exc)}
-        if refresh_error is not None:
-            diagnostics.update(
-                {
-                    "state_refresh_error": public_exception_message(refresh_error),
-                    "state_refresh_exception_type": safe_exception_type_name(
-                        refresh_error
-                    ),
-                },
-            )
-        return CommandResult.failure_result(
-            command_name=ErrorType.UNSUPPORTED_COMMAND.value,
-            message=message,
-            state=after,
-            changed_state=ChangedState.between(before, after),
+        error = ApplicationError(
+            public_exception_message(exc),
             error_type=ErrorType.UNSUPPORTED_COMMAND,
-            recoverable=True,
-            diagnostics=diagnostics,
+            diagnostics={"exception_type": safe_exception_type_name(exc)},
         )
-
-    @staticmethod
-    def _is_read_only_command(command: Command, name: CommandName) -> bool:
-        if name in {
-            CommandName.QUERY_STATE,
-            CommandName.EVALUATE,
-            CommandName.VISUALIZE,
-        }:
-            return True
-        return (
-            name == CommandName.SALIENCY
-            and isinstance(command, SaliencyCommand)
-            and not command.method
-            and not command.params
+        self._last_error = error.snapshot()
+        after, refresh_error = self._state_after_command()
+        if refresh_error is not None:
+            error.diagnostics.update(
+                state_refresh_error=public_exception_message(refresh_error),
+                state_refresh_exception_type=safe_exception_type_name(refresh_error),
+            )
+        return error.to_result(
+            error.error_type.value, after, ChangedState.between(before, after)
         )

@@ -2,14 +2,43 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from .capabilities import (
     SALIENCY_TRAINING_ACTIVE_REASON,
     build_capability_policy,
 )
-from .commands import Command, SaliencyCommand, command_name
+from .commands import (
+    Command,
+    CommandName,
+    SaliencyCommand,
+    ScanSourceCommand,
+    command_name,
+)
 from .errors import ApplicationError, ConfirmationRequiredError, PreconditionError
 from .results import ErrorType
 from .state import ApplicationStateSnapshot
+
+CommandAccess = Literal["query", "mutation"]
+
+
+def command_access(command: Command, name: CommandName) -> CommandAccess:
+    """Use one classification for admission, detached work and completion."""
+    if name in {
+        CommandName.QUERY_STATE,
+        CommandName.EVALUATE,
+        CommandName.VISUALIZE,
+    }:
+        return "query"
+    if isinstance(command, ScanSourceCommand) and command.catalog_only:
+        return "query"
+    if (
+        isinstance(command, SaliencyCommand)
+        and not command.method
+        and not command.params
+    ):
+        return "query"
+    return "mutation"
 
 
 def ensure_command_allowed(

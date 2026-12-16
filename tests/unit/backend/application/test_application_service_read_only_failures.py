@@ -63,6 +63,25 @@ def test_mutating_failure_records_error_while_later_queries_preserve_it() -> Non
     assert after_queries == after_train
 
 
+def test_failed_query_snapshot_cannot_replace_a_previous_command_error(monkeypatch):
+    service = ApplicationService()
+    last_error = service.execute(TrainCommand()).state.last_error
+    assert last_error is not None
+
+    def unavailable(**_kwargs):
+        raise RuntimeError("snapshot unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.state_snapshot, "build", unavailable)
+        result = service.execute(EvaluateCommand())
+
+    assert result.failed and not result.state.state_reliable
+    assert result.changed_state == ChangedState(state_unknown=True)
+    assert result.diagnostics["state_read_failed"]
+    assert result.state.last_error == last_error
+    assert service.get_state().last_error == last_error
+
+
 def test_configuring_saliency_failure_still_records_application_error() -> None:
     service = ApplicationService(Study())
 

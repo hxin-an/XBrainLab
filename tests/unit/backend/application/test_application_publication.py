@@ -407,8 +407,9 @@ def test_auto_catalog_only_scan_missing_path_fails_without_partial_interpretatio
 
     assert result.failed is True
     after = service.get_view_publication()
-    assert after.state.interpretation == before.state.interpretation
-    assert after.state.raw == before.state.raw
+    assert result.diagnostics["read_only_query"] is True
+    assert result.diagnostics["state_preserved"] is True
+    assert after == before
 
 
 def test_view_publication_consumers_cannot_mutate_committed_state_or_policy(
