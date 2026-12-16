@@ -523,7 +523,7 @@ def test_application_rejects_invalid_operation_before_handler(
     assert service.wait_for_background_tasks(timeout=0.0)
 
 
-def test_stop_training_control_does_not_wait_for_command_lock(monkeypatch) -> None:
+def test_stop_training_control_does_not_wait_for_command_lock() -> None:
     service = ApplicationService(Study())
     lock_held = Event()
     release_lock = Event()
@@ -536,19 +536,17 @@ def test_stop_training_control_does_not_wait_for_command_lock(monkeypatch) -> No
     holder = Thread(target=hold_command_lock)
     holder.start()
     assert lock_held.wait(timeout=1.0)
-    monkeypatch.setattr(
-        service.training_runtime,
-        "stop_training",
-        lambda *, wait_timeout=None: False,
-    )
+    try:
+        started_at = monotonic()
+        result = service.execute(StopTrainingCommand(wait_timeout=0.0))
+        elapsed = monotonic() - started_at
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
 
-    started_at = monotonic()
-    result = service.execute(StopTrainingCommand(wait_timeout=0.0))
-    elapsed = monotonic() - started_at
-    release_lock.set()
-    holder.join(timeout=2.0)
-
+    assert not holder.is_alive()
     assert result.ok
+    assert result.diagnostics["stopped"] is False
     assert result.diagnostics["control_path"] == "lock_independent"
     assert elapsed < 0.1
 

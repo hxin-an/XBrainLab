@@ -598,8 +598,6 @@ def test_ui_stale_publication_rejection_does_not_execute_handler(qtbot):
     reviewed_publication = service.get_view_publication()
     raw = _minimal_raw(Path("stale.fif"), channel_names=("C3", "C4"))
     study.set_loaded_data_list([raw], force_update=True)
-    handler = MagicMock(wraps=service._command_handlers[CommandName.RESET_SESSION])
-    service._command_handlers[CommandName.RESET_SESSION] = handler
     service.get_state()
     current_publication = service.get_view_publication()
 
@@ -618,7 +616,7 @@ def test_ui_stale_publication_rejection_does_not_execute_handler(qtbot):
     assert result.diagnostics["current_publication_generation"] == (
         current_publication.generation
     )
-    handler.assert_not_called()
+    assert service.get_view_publication() == current_publication
     assert study.loaded_data_list == [raw]
 
 

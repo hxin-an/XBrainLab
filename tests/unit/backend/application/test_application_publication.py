@@ -27,9 +27,11 @@ from XBrainLab.backend.application import (
     ChangedState,
     CommandName,
     CommandResult,
+    ConfigureTrainingCommand,
     ErrorType,
     NewSessionCommand,
     QueryStateCommand,
+    ResetSessionCommand,
     ScanSourceCommand,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
@@ -98,6 +100,36 @@ def test_shutdown_owner_exists_before_lifecycle_observers_can_publish(
 
     assert observed_callbacks
     assert service.is_closed is False
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_nested_command_cannot_publish_an_unfinished_outer_change(
+    service, success, monkeypatch
+):
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
+    original = service.lifecycle.handle_new_session
+    observed = []
+
+    def run_nested(command):
+        inner = service.execute(
+            ResetSessionCommand(confirmed=True)
+            if success
+            else ConfigureTrainingCommand(model_name="not-a-real-model")
+        )
+        observed.append(
+            (inner.ok, service.get_view_publication().usable, len(delivered))
+        )
+        return original(command)
+
+    monkeypatch.setattr(service.lifecycle, "handle_new_session", run_nested)
+    result = service.execute(NewSessionCommand(confirmed=True))
+
+    assert result.ok
+    assert observed == [(success, False, 0)]
+    final = service.get_view_publication()
+    assert final.usable and final.state == result.state
+    assert delivered == [final]
 
 
 def test_application_service_serializes_commands_across_calling_threads(

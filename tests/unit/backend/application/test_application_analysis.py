@@ -335,7 +335,9 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
 
 
 @pytest.mark.parametrize("query", ["evaluate", "visualize", "training_history"])
-def test_query_rejects_training_generation_change_during_read(query, tmp_path):
+def test_query_rejects_training_generation_change_during_read(
+    query, tmp_path, monkeypatch
+):
     service = ApplicationService(Study())
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
@@ -358,8 +360,10 @@ def test_query_rejects_training_generation_change_during_read(query, tmp_path):
             _configure_eegnet(service)
             command = VisualizeCommand(view="summary")
             handler = service.analysis.handle_visualize
-        service._command_handlers[CommandName(query)] = (
-            lambda command: change_generation(handler(command))
+        monkeypatch.setattr(
+            service.analysis,
+            handler.__name__,
+            lambda command: change_generation(handler(command)),
         )
 
     result = service.execute(command)

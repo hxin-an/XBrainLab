@@ -65,6 +65,7 @@ from .training_snapshot import (
     model_params_snapshot,
     training_option_snapshot,
 )
+from .view_publication import training_change_diagnostics
 
 
 class StateSnapshotService:
@@ -605,6 +606,26 @@ class StateSnapshotService:
     def capture_training_read_boundary(self) -> TrainingReadBoundary:
         """Return the identity/generation guarding an object-bearing read."""
         return self.training_runtime.capture_read_boundary()
+
+    def verified_training_read(
+        self, expected: TrainingReadBoundary | None = None
+    ) -> TrainingReadBoundary:
+        """Require a stable snapshot and, on recheck, the same trainer and version."""
+        current = self.capture_training_read_boundary()
+        if current.stable and (
+            expected is None or (expected.stable and expected == current)
+        ):
+            return current
+        before, after = (current, None) if expected is None else (expected, current)
+        raise PreconditionError(
+            "Training state changed while results were being read. Retry after "
+            "the current training update finishes.",
+            diagnostics={
+                "training_state_changed": True,
+                "retryable": True,
+                **training_change_diagnostics(before, after),
+            },
+        )
 
     @staticmethod
     def data_summary_from_published_state(
