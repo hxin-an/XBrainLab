@@ -53,6 +53,29 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.backend.training.trainer import Trainer
 
 
+@pytest.mark.parametrize("cancel_before_registration", [False, True])
+def test_retry_after_worker_rejects_cancellation(cancel_before_registration):
+    registry = OwnedWorkRegistry()
+    operation_id = registry.begin(OwnedWorkKind.TRAINING, cancellable=True).operation_id
+    registry.claim_start(operation_id)
+    attempts = []
+
+    def stop():
+        attempts.append(registry.snapshot(operation_id).phase)
+        if len(attempts) == 1:
+            raise RuntimeError("Worker not ready")
+
+    if cancel_before_registration:
+        assert registry.cancel(operation_id)
+    registry.on_cancel(operation_id, stop)
+    if not cancel_before_registration:
+        assert registry.cancel(operation_id)
+    assert registry.cancel_all() == (operation_id,)
+    assert attempts == [OwnedWorkPhase.CANCELLING] * 2
+    registry.finish_cancelled(operation_id)
+    assert not registry.cancel(operation_id)
+
+
 def test_service_bulk_cancel_preserves_committed_and_terminal_operations() -> None:
     service = ApplicationService(Study())
     registry = service.owned_work

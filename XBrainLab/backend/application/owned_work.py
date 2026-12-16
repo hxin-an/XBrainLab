@@ -293,8 +293,8 @@ class OwnedWorkRegistry:
             operation = self._require(operation_id)
             if operation.snapshot.phase.terminal:
                 return
+            operation.cancel_worker = cancel_worker
             if not operation.snapshot.cancel_requested:
-                operation.cancel_worker = cancel_worker
                 return
         self._forward_cancel(cancel_worker)
 
@@ -321,10 +321,8 @@ class OwnedWorkRegistry:
                     cancel_requested=True,
                     updated_at_monotonic=monotonic(),
                 )
-                pending[identity], operation.cancel_worker = (
-                    operation.cancel_worker,
-                    None,
-                )
+                # Keep the binding until termination so a failed stop can be retried.
+                pending[identity] = operation.cancel_worker
             if pending:
                 self._condition.notify_all()
         for cancel_worker in pending.values():
