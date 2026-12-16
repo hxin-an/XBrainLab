@@ -779,6 +779,18 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
             assert result.ok is True
             assert result.diagnostics["operation_phase"] == "running"
             assert compute_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+            generation = service.training_runtime.saliency_status().generation
+            service.training_runtime.cancel_saliency_job(
+                expected_generation=generation - 1
+            )
+            assert service.training_runtime.saliency_status().generation == generation
+            queued = service.begin_owned_operation(command)
+            assert service.cancel_owned_operation(queued.operation_id)
+            assert (
+                service.execute(command, operation_id=queued.operation_id).error_type
+                is ErrorType.CANCELLED
+            )
+            assert not service.training_runtime.saliency_status().phase.terminal
             cancel_thread.start()
             assert cancel_returned.wait(timeout=THREAD_WATCHDOG_SECONDS)
             assert cancel_errors == []

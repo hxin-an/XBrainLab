@@ -1045,6 +1045,31 @@ def test_async_terminal_cleanup_survives_busy_callback_failure(
     assert busy_states == [True, False]
 
 
+@pytest.mark.parametrize("command", [QueryStateCommand(), EvaluateCommand()])
+def test_rejected_operation_callback_leaves_no_queued_work(
+    qtbot, monkeypatch, runtime, command
+):
+    widget, busy = _busy_widget(qtbot)
+    workers = _capture_queued_workers(monkeypatch)
+    operations = []
+
+    def reject(operation_id):
+        operations.append(operation_id)
+        raise RuntimeError("callback failed before scheduling")
+
+    assert not execute_application_command_async(
+        widget,
+        command,
+        on_result=lambda _result: None,
+        runtime=runtime,
+        on_operation_started=reject,
+    )
+    assert not workers and not busy
+    (operation_id,) = operations
+    assert runtime.get_owned_operation(operation_id).phase is OwnedWorkPhase.FAILED
+    assert get_application_service(runtime.study).owned_work.wait_for_idle(timeout=0)
+
+
 @pytest.mark.parametrize("failure", ["missing", "lookup", "start"])
 def test_async_pool_failure_releases_all_ui_ownership(
     qtbot, monkeypatch, failure, runtime, execute

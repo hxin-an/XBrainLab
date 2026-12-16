@@ -174,7 +174,9 @@ class PostTrainingSaliencyRuntimePort(Protocol):
 
     def wait_for_saliency_job(self, *, timeout: float | None = None) -> bool: ...
 
-    def cancel_saliency_job(self) -> None: ...
+    def cancel_saliency_job(
+        self, *, expected_generation: int | None = None
+    ) -> None: ...
 
     def wait_for_saliency_delivery(self, *, timeout: float | None = None) -> bool: ...
 
@@ -460,8 +462,8 @@ class StudyTrainingRuntime:
     def wait_for_saliency_job(self, *, timeout: float | None = None) -> bool:
         return bool(self._manager.wait_for_saliency_job(timeout=timeout))
 
-    def cancel_saliency_job(self) -> None:
-        self._manager.cancel_saliency_job()
+    def cancel_saliency_job(self, *, expected_generation: int | None = None) -> None:
+        self._manager.cancel_saliency_job(expected_generation=expected_generation)
 
     def wait_for_saliency_delivery(self, *, timeout: float | None = None) -> bool:
         return bool(

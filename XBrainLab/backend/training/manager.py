@@ -1318,9 +1318,11 @@ class TrainingManager:
                 if thread.is_alive():
                     return False
 
-    def cancel_saliency_job(self) -> None:
-        """Request cancellation without blocking the caller's thread."""
-        self._cancel_post_training_saliency(wait=False)
+    def cancel_saliency_job(self, *, expected_generation: int | None = None) -> None:
+        """Cancel one scheduled generation, or all pending work on shutdown."""
+        self._cancel_post_training_saliency(
+            wait=False, request_generation=expected_generation
+        )
 
     def _publish_saliency_params(self, params: dict) -> None:
         """Replace manager parameters inside the shared publication boundary."""

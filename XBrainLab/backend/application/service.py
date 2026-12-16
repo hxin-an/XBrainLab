@@ -1296,6 +1296,7 @@ class ApplicationService(Observable):
                 command,
                 expected_publication_generation=expected_publication_generation,
                 reviewed_preprocess_boundary=reviewed_preprocess_boundary,
+                operation_id=operation_id,
             )
 
         if operation_id is None:
@@ -1357,58 +1358,63 @@ class ApplicationService(Observable):
             )
         except OwnedOperationClaimError as exc:
             return self._owned_operation_claim_rejected_result(command, exc)
-        with self.owned_work.bind(operation_id):
-            try:
+        try:
+            with self.owned_work.bind(operation_id):
                 owned_work_checkpoint("Waiting for product command admission")
                 result = run()
-            except OwnedOperationCancelledError:
-                snapshot = self.owned_work.finish_cancelled(operation_id)
-                return self._owned_operation_cancelled_result(command, snapshot)
-            except BaseException as exc:
-                self.owned_work.fail(
-                    operation_id,
-                    message=public_exception_message(exc),
-                )
-                raise
+                return self._finish_owned_command(command, operation_id, result)
+        except OwnedOperationCancelledError:
+            snapshot = self.owned_work.snapshot(operation_id)
+            return self._owned_operation_cancelled_result(command, snapshot)
+        except BaseException as exc:
+            self.owned_work.fail(operation_id, message=public_exception_message(exc))
+            raise
 
-            if result.error_type is ErrorType.CANCELLED:
-                snapshot = self.owned_work.finish_cancelled(operation_id)
-            elif not result.ok:
-                snapshot = self.owned_work.fail(operation_id, message=result.message)
-            elif (
-                isinstance(command, TrainCommand)
-                and command.interactive
-                and result.diagnostics.get("training_trainer_identity")
-            ):
-                snapshot = self.training_operation_monitor.start_training(
-                    operation_id,
-                    result.state.training.terminal_outcome.run,
-                    result.diagnostics.get("training_handoff_generation"),
-                )
-            elif (
-                isinstance(command, SaliencyCommand)
-                and result.diagnostics.get("action") == "schedule"
-            ):
-                schedule = result.diagnostics.get("post_training_saliency_schedule")
-                status = schedule.get("status") if isinstance(schedule, dict) else None
-                generation = (
-                    status.get("generation") if isinstance(status, dict) else None
-                )
-                snapshot = self.training_operation_monitor.start_saliency(
-                    operation_id,
-                    generation,
-                )
-            else:
-                snapshot = self.owned_work.complete(operation_id)
-                if snapshot.phase is OwnedWorkPhase.CANCELLED:
-                    return self._owned_operation_cancelled_result(command, snapshot)
-            return replace(
-                result,
-                diagnostics={
-                    **result.diagnostics,
-                    **owned_operation_diagnostics(snapshot),
-                },
+    def _finish_owned_command(
+        self, command: Command, operation_id: str, result: CommandResult
+    ) -> CommandResult:
+        """Complete immediate work or hand the exact job to its monitor."""
+        if result.error_type is ErrorType.CANCELLED or (
+            isinstance(command, TrainCommand)
+            and result.error_type is ErrorType.TRAINING
+            and result.diagnostics.get("terminal_outcome")
+            == TrainingOutcomeState.CANCELLED.value
+        ):
+            snapshot = self.owned_work.finish_cancelled(operation_id)
+        elif not result.ok:
+            snapshot = self.owned_work.fail(operation_id, message=result.message)
+        elif (
+            isinstance(command, TrainCommand)
+            and command.interactive
+            and result.diagnostics.get("training_trainer_identity")
+        ):
+            snapshot = self.training_operation_monitor.start_training(
+                operation_id,
+                result.state.training.terminal_outcome.run,
+                result.diagnostics.get("training_handoff_generation"),
             )
+        elif (
+            isinstance(command, SaliencyCommand)
+            and result.diagnostics.get("action") == "schedule"
+        ):
+            schedule = result.diagnostics.get("post_training_saliency_schedule")
+            status = schedule.get("status") if isinstance(schedule, dict) else None
+            generation = status.get("generation") if isinstance(status, dict) else None
+            snapshot = self.training_operation_monitor.start_saliency(
+                operation_id,
+                generation,
+            )
+        else:
+            snapshot = self.owned_work.complete(operation_id)
+            if snapshot.phase is OwnedWorkPhase.CANCELLED:
+                return self._owned_operation_cancelled_result(command, snapshot)
+        return replace(
+            result,
+            diagnostics={
+                **result.diagnostics,
+                **owned_operation_diagnostics(snapshot),
+            },
+        )
 
     def _execute_command(
         self,
@@ -1417,6 +1423,7 @@ class ApplicationService(Observable):
         expected_publication_generation: int | None = None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         reviewed_interpretation_revision: int | None = None,
+        operation_id: str | None = None,
     ) -> CommandResult:
         """Execute one command after any async operation ownership is bound."""
         closed = self._shutdown_rejection(command)
@@ -1459,6 +1466,7 @@ class ApplicationService(Observable):
                 result = self._execute_at_command_boundary(
                     command,
                     completion=completion,
+                    operation_id=operation_id,
                     expected_publication_generation=expected_publication_generation,
                     reviewed_preprocess_boundary=reviewed_preprocess_boundary,
                     reviewed_interpretation_revision=reviewed_interpretation_revision,
@@ -1485,26 +1493,7 @@ class ApplicationService(Observable):
 
     def cancel_owned_operation(self, operation_id: str) -> bool:
         """Request cooperative cancellation without acquiring the command lock."""
-        cancelled = self.owned_work.cancel(operation_id)
-        if cancelled:
-            snapshot = self.owned_work.snapshot(operation_id)
-            if snapshot.kind is OwnedWorkKind.TRAINING:
-                try:
-                    self.training_runtime.stop_training(wait_timeout=0.0)
-                except Exception:
-                    logger.warning(
-                        "Could not forward owned training cancellation.",
-                        exc_info=True,
-                    )
-            elif snapshot.kind is OwnedWorkKind.SALIENCY:
-                try:
-                    self.training_runtime.cancel_saliency_job()
-                except Exception:
-                    logger.warning(
-                        "Could not forward owned saliency cancellation.",
-                        exc_info=True,
-                    )
-        return cancelled
+        return self.owned_work.cancel(operation_id)
 
     def get_owned_operation(self, operation_id: str) -> OwnedOperationSnapshot:
         """Return immutable operation truth without acquiring the command lock."""
@@ -1528,11 +1517,7 @@ class ApplicationService(Observable):
 
     def cancel_all_owned_operations(self) -> tuple[str, ...]:
         """Cancel every cooperative operation without taking the command lock."""
-        return tuple(
-            operation.operation_id
-            for operation in self.owned_work.active_snapshots()
-            if self.cancel_owned_operation(operation.operation_id)
-        )
+        return self.owned_work.cancel_all()
 
     def _execute_stop_training_control(
         self,
@@ -1792,6 +1777,7 @@ class ApplicationService(Observable):
         command: Command | Any,
         *,
         completion: ExitStack,
+        operation_id: str | None,
         expected_publication_generation: int | None = None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         reviewed_interpretation_revision: int | None = None,
@@ -1816,7 +1802,7 @@ class ApplicationService(Observable):
                 expected_publication_generation=expected_publication_generation,
             )
         return self._execute_with_training_lifecycle(
-            command, expected_publication_generation, completion
+            command, expected_publication_generation, completion, operation_id
         )
 
     def _execute_with_training_lifecycle(
@@ -1824,6 +1810,7 @@ class ApplicationService(Observable):
         command: Command,
         expected_publication_generation: int | None,
         completion: ExitStack,
+        operation_id: str | None,
     ) -> CommandResult:
         """Serialize training startup and deliver completion outside the lock."""
         training = self.synchronous_training_lifecycle
@@ -1850,6 +1837,15 @@ class ApplicationService(Observable):
             if deferred:
                 completion.callback(training.admit_deferred_completion())
 
+        if is_train and operation_id is not None and result.ok:
+            run = result.state.training.terminal_outcome.run
+            if run is not None:
+                self.owned_work.on_cancel(
+                    operation_id,
+                    lambda: self.training_runtime.stop_training(
+                        wait_timeout=0.0, expected_run=run
+                    ),
+                )
         if deferred:
             result = training.complete_deferred(result)
         if not self.shutdown_lifecycle.is_closed:

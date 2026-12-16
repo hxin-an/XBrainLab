@@ -30,6 +30,7 @@ from XBrainLab.backend.application import (
     TrainCommand,
     get_application_service,
 )
+from XBrainLab.backend.application.owned_work import OwnedWorkPhase
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
@@ -66,6 +67,72 @@ def _train_synchronously(service):
             resource_preflight_confirmed=True,
         ),
     )
+
+
+def test_unowned_training_does_not_belong_to_an_outer_study() -> None:
+    outer = ApplicationService(Study())
+    inner = _configured_training_service()
+    plan = _RecoveryBlockingPlan()
+    _use_trainer_for_plan_generation(inner, Trainer([cast(TrainingPlanHolder, plan)]))
+    command = TrainCommand(
+        confirmed=True, interactive=True, resource_preflight_confirmed=True
+    )
+    operation_id = outer.begin_owned_operation(command).operation_id
+    outer.owned_work.claim_start(operation_id)
+    try:
+        with outer.owned_work.bind(operation_id):
+            assert inner.execute(command).ok
+        assert plan.started.wait(THREAD_WATCHDOG_SECONDS)
+        assert outer.cancel_owned_operation(operation_id)
+        assert not plan.interrupt_requested.is_set()
+    finally:
+        outer.owned_work.finish_cancelled(operation_id)
+        plan.set_interrupt()
+        inner.wait_for_background_tasks(timeout=THREAD_WATCHDOG_SECONDS)
+
+
+@pytest.mark.parametrize("during_startup", [False, True])
+def test_cancel_synchronous_training_owns_only_the_started_run(
+    monkeypatch, during_startup
+):
+    service = _configured_training_service()
+    plan = _RecoveryBlockingPlan()
+    _use_trainer_for_plan_generation(service, Trainer([cast(TrainingPlanHolder, plan)]))
+    command = TrainCommand(
+        confirmed=True, interactive=False, resource_preflight_confirmed=True
+    )
+    operation_id = service.begin_owned_operation(command).operation_id
+    results = []
+    register = service.owned_work.on_cancel
+    registered = Event()
+
+    def bind_worker(identity, cancel):
+        if during_startup:
+            assert service.cancel_owned_operation(operation_id)
+        register(identity, cancel)
+        registered.set()
+
+    monkeypatch.setattr(service.owned_work, "on_cancel", bind_worker)
+    worker = Thread(
+        target=lambda: results.append(
+            service.execute(command, operation_id=operation_id)
+        )
+    )
+    worker.start()
+    try:
+        assert registered.wait(THREAD_WATCHDOG_SECONDS)
+        if not during_startup:
+            assert plan.started.wait(THREAD_WATCHDOG_SECONDS)
+            assert service.cancel_owned_operation(operation_id)
+        assert plan.interrupt_requested.wait(THREAD_WATCHDOG_SECONDS)
+    finally:
+        plan.set_interrupt()
+        worker.join(THREAD_WATCHDOG_SECONDS)
+    assert not worker.is_alive()
+    assert results[0].error_type is ErrorType.TRAINING
+    assert results[0].diagnostics["terminal_outcome"] == "cancelled"
+    assert service.get_owned_operation(operation_id).phase is OwnedWorkPhase.CANCELLED
+    assert service.wait_for_background_tasks(timeout=THREAD_WATCHDOG_SECONDS)
 
 
 def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() -> None:

@@ -228,6 +228,25 @@ def test_cancellation_is_lock_independent_and_reaches_bound_operation() -> None:
     assert cancelled.is_set()
 
 
+def test_failed_nested_binding_releases_only_the_inner_operation():
+    service = ApplicationService()
+    command = EvaluateCommand()
+    outer = service.begin_owned_operation(command)
+    inner = service.begin_owned_operation(command)
+    registry = service.owned_work
+    registry.claim_start(outer.operation_id)
+    with registry.bind(outer.operation_id):
+        with pytest.raises(RuntimeError, match="already bound"):
+            service.execute(command, operation_id=inner.operation_id)
+        assert registry.snapshot(inner.operation_id).phase is OwnedWorkPhase.FAILED
+        assert registry.active_snapshots() == (registry.snapshot(outer.operation_id),)
+        current = owned_work_checkpoint("outer still running")
+        assert current is not None and current.operation_id == outer.operation_id
+    registry.complete(outer.operation_id)
+    assert registry.wait_for_idle(timeout=0)
+    service.close()
+
+
 def test_stop_cannot_be_cancelled_and_completed_work_rejects_cancellation() -> None:
     service = ApplicationService(Study())
     start = service.begin_owned_operation(TrainCommand())
@@ -734,6 +753,15 @@ def test_old_monitor_does_not_join_new_worker_on_same_trainer():
     trainer.run(interact=True)
     try:
         assert plan.started.wait(timeout=2)
+        # Cancelling the next queued start must not stop this live run.
+        command = TrainCommand(confirmed=True, interactive=True)
+        queued = service.begin_owned_operation(command)
+        assert service.cancel_owned_operation(queued.operation_id)
+        assert not trainer.interrupt
+        assert (
+            service.execute(command, operation_id=queued.operation_id).error_type
+            is ErrorType.CANCELLED
+        )
         service.training_operation_monitor.start_training(
             operation.operation_id, previous, 1
         )
