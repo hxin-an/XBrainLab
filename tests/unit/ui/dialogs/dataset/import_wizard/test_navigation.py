@@ -375,8 +375,8 @@ def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
         decision="safe",
     )
 
-    assert dialog._file_count() == 2
-    assert dialog._label_carrier_count() == 0
+    values = dialog.step_stack.widget(0).findChildren(QLabel, "DataImportMetricValue")
+    assert [label.text() for label in values][2:4] == ["2", "0"]
     assert dialog.file_tree.topLevelItemCount() == 2
 
 

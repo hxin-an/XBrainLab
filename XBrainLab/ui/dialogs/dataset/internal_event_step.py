@@ -129,22 +129,15 @@ class InternalEventStepMixin(WizardStepHost):
         evidence_column = action_column + 1
         headers.extend(["Action", "Source evidence"])
         for column, header in enumerate(headers):
-            label = QLabel(header)
-            label.setObjectName("DataImportPairingHeaderLabel")
-            label.setWordWrap(column in {1, evidence_column})
-            label.setMinimumWidth(0)
-            if label.wordWrap():
-                label.setSizePolicy(
-                    QSizePolicy.Policy.Ignored,
-                    QSizePolicy.Policy.Preferred,
-                )
-            grid.addWidget(label, 0, column)
+            label = self._grid_text(
+                grid, 0, column, header, word_wrap=column in {1, evidence_column}
+            )
             if column == evidence_column:
                 self._register_match_advanced_widget(label)
 
         for row_index, row in enumerate(rows, start=1):
             code = str(row.get("code") or "").strip()
-            self._grid_text(grid, row_index, 0, code, primary=True)
+            self._grid_text(grid, row_index, 0, code)
             self._grid_text(
                 grid, row_index, 1, "Training class" if training else "EEG event only"
             )
@@ -184,13 +177,16 @@ class InternalEventStepMixin(WizardStepHost):
         column: int,
         text: str,
         *,
-        primary: bool = False,
         word_wrap: bool | None = None,
     ) -> QLabel:
         label = QLabel(text)
-        label.setObjectName(
-            "DataImportPairingFile" if primary else "DataImportSourceDetail"
-        )
+        if row == 0:
+            label.setObjectName("DataImportPairingHeaderLabel")
+        else:
+            label.setObjectName(
+                "DataImportPairingFile" if column == 0 else "DataImportSourceDetail"
+            )
+            label.setMinimumHeight(24)
         should_wrap = column in {1, 2} if word_wrap is None else word_wrap
         label.setWordWrap(should_wrap)
         label.setMinimumWidth(0)
@@ -199,7 +195,6 @@ class InternalEventStepMixin(WizardStepHost):
                 QSizePolicy.Policy.Ignored,
                 QSizePolicy.Policy.Preferred,
             )
-        label.setMinimumHeight(24)
         grid.addWidget(label, row, column)
         return label
 
@@ -257,15 +252,15 @@ class InternalEventStepMixin(WizardStepHost):
             )
         return "Selection preview: no EEG events are selected yet."
 
-    @staticmethod
-    def _event_code_list_text(codes: Iterable[str], *, limit: int = 6) -> str:
+    @classmethod
+    def _event_code_list_text(cls, codes: Iterable[str], *, limit: int = 6) -> str:
         values = [str(code).strip() for code in codes if str(code).strip()]
-        if not values:
-            return ""
-        if len(values) <= limit:
-            return ", ".join(values)
-        visible = ", ".join(values[:limit])
-        return f"{visible} +{len(values) - limit} more"
+        return cls._list_preview(values[:limit], total=len(values))
+
+    @staticmethod
+    def _list_preview(values: list[str], *, total: int) -> str:
+        remaining = total - len(values)
+        return ", ".join(values) + (f" +{remaining} more" if remaining else "")
 
     def _build_bids_source_card(self, layout: QVBoxLayout) -> None:
         layout.addWidget(
@@ -334,26 +329,28 @@ class InternalEventStepMixin(WizardStepHost):
             and (row.get("path") or row.get("name"))
         ]
 
+    @staticmethod
+    def _event_grid(name: str, headers: Sequence[str]) -> tuple[QFrame, QGridLayout]:
+        table = QFrame()
+        table.setObjectName(name)
+        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        grid = QGridLayout(table)
+        grid.setContentsMargins(10, 7, 10, 8)
+        for column, header in enumerate(headers):
+            label = QLabel(header)
+            label.setObjectName("DataImportPairingHeaderLabel")
+            grid.addWidget(label, 0, column)
+        return table, grid
+
     def _event_rules_table(
         self,
         headers: Sequence[str],
         rows: Sequence[Sequence[str]],
     ) -> QWidget:
-        table = QFrame()
-        table.setObjectName("DataImportEventRulesTable")
-        table.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
+        table, grid = self._event_grid("DataImportEventRulesTable", headers)
         table.setMinimumHeight(32 + max(len(rows), 1) * 24)
-        grid = QGridLayout(table)
-        grid.setContentsMargins(10, 7, 10, 8)
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(5)
-        for column, header in enumerate(headers):
-            label = QLabel(header)
-            label.setObjectName("DataImportPairingHeaderLabel")
-            grid.addWidget(label, 0, column)
         for row_index, row in enumerate(rows, start=1):
             for column, value in enumerate(row):
                 label = QLabel(value)
@@ -411,11 +408,13 @@ class InternalEventStepMixin(WizardStepHost):
             parts.append("Event names need review")
         return " · ".join(parts)
 
-    def _internal_event_rows(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    def _internal_event_rows(
+        self, names: dict[str, str]
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         payload = self._internal_event_preview_payload()
         training: list[dict[str, str]] = []
         other: list[dict[str, str]] = []
-        for code, raw, candidate in self._preview_event_rows(payload):
+        for code, raw, candidate in self._preview_event_rows(payload, names):
             role = self._internal_event_user_roles.get(code)
             selected = role == "class label" if role else candidate
             if selected != candidate:
@@ -456,7 +455,7 @@ class InternalEventStepMixin(WizardStepHost):
         }
 
     def _preview_event_rows(
-        self, payload: dict[str, Any]
+        self, payload: dict[str, Any], names: dict[str, str]
     ) -> Iterable[tuple[str, dict[str, Any], bool]]:
         """Read both source buckets before applying the user's role changes."""
         training = payload.get("candidate_label_events") or payload.get(
@@ -468,7 +467,7 @@ class InternalEventStepMixin(WizardStepHost):
             or payload.get("excluded_events")
         )
         if not other and not (isinstance(training, list) and training):
-            for code, name in self._class_map_for_current_label_source().items():
+            for code, name in names.items():
                 yield code, {"class_name": name, "evidence": "Existing class map"}, True
             return
         for rows, candidate in ((training, True), (other, False)):

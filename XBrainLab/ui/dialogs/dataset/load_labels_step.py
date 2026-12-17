@@ -200,11 +200,9 @@ class LoadLabelsStepMixin(WizardStepHost):
         self._set_skip_labels(False)
         self._refresh_label_source_rows()
         self._refresh_label_detection()
-        self._sync_label_placement_after_label_sources_changed()
-        if select_loaded and self._carrier_plans:
-            self._set_combo_current_data(
-                self.label_source_mode_combo, "loaded_label_files"
-            )
+        self._sync_label_placement_after_label_sources_changed(
+            select_loaded=select_loaded
+        )
         self.label_sources_label.setText(message)
         self.label_sources_label.setVisible(bool(message))
         self._sync_scroll_policy()

@@ -124,10 +124,9 @@ class CarrierPlacementDraft:
         self,
         rule: dict[str, str],
         *,
-        placement: str,
-        duration_field: str,
-        time_model: str,
-        target_codes: list[str],
+        displayed_anchor: str,
+        selection: list[str] | None,
+        defaults: list[str],
         decisions: dict[str, Any] | None,
     ) -> dict[str, Any]:
         current = {
@@ -136,13 +135,21 @@ class CarrierPlacementDraft:
         }
         current["role"] = current["role"] or "external labels"
         current.update(rule)
-        current.update(
-            target_file=self.target,
-            placement_method=placement,
-            duration_field=duration_field,
-        )
-        if target_codes and current["anchor"] not in target_codes:
-            current["anchor"] = target_codes[0]
+        current["target_file"] = self.target
+        placement = rule["placement_method"]
+        target_codes = []
+        fallback = self._original_value("time_model") or "trial_order"
+        if placement == "eeg_event":
+            time_model = fallback
+            target_codes = self.event_targets(selection, defaults)
+            if target_codes and current["anchor"] not in target_codes:
+                current["anchor"] = target_codes[0]
+        else:
+            time_model = rule.get("time_model") or self.anchor_time_model(
+                displayed_anchor, self.original, fallback=fallback
+            )
+        if placement == "time_field":
+            current["time_model"] = time_model
         changed: dict[str, Any] = {
             key: value
             for key, value in current.items()
@@ -150,12 +157,6 @@ class CarrierPlacementDraft:
         }
         if decisions:
             changed["value_decisions"] = decisions
-        if (
-            placement == "time_field"
-            and time_model
-            and time_model != self._original_value("time_model")
-        ):
-            changed["time_model"] = time_model
         if target_codes and (
             changed
             or target_codes

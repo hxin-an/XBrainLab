@@ -415,8 +415,10 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     qtbot.wait(0)
 
     assert dialog._label_placement_needs_review() is False
-    assert dialog._match_labels_need_fresh_review() is True
     assert dialog.next_button.isEnabled()
+    with qtbot.waitSignal(dialog.accepted):
+        dialog.next_button.click()
+    assert dialog.get_result()["resume_step"] == "Review and Import"
 
 
 def _embedded_event_dialog(qtbot, *, mapped=True):
@@ -1463,3 +1465,27 @@ def _tree_text(tree) -> str:
             if text:
                 values.append(text)
     return "\n".join(values)
+
+
+def test_unread_bids_retains_staged_roles_until_the_preview_is_refreshed(qtbot):
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_bids_scan(["/tmp/sub-01_eeg.fif"], []),
+        preview={
+            "class_map_source": "user_choices",
+            "class_map": {"1": "Left", "2": "Right"},
+        },
+        choices={"event_roles": {"2": "not a label"}},
+        decision="blocked",
+    )
+    _show_step(dialog, "Match Labels", qtbot, show=True)
+    assert dialog.internal_event_card.isHidden()
+    assert dialog.next_button.text() == "Refresh label preview"
+    dialog.next_button.click()
+    result = dialog.get_result()
+    assert result["resume_step"] == "Match Labels"
+    assert result["choices"]["internal_event_selection"] == {
+        "label_event_codes": ["1"],
+        "not_label_event_codes": ["2"],
+        "class_map": {},
+    }

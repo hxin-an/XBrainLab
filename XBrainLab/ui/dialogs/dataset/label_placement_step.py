@@ -38,7 +38,9 @@ class LabelPlacementStepMixin(WizardStepHost):
     placement_method_buttons: dict[str, QRadioButton]
     target_event_buttons: dict[str, QCheckBox]
 
-    def _sync_label_placement_after_label_sources_changed(self) -> None:
+    def _sync_label_placement_after_label_sources_changed(
+        self, *, select_loaded: bool
+    ) -> None:
         """Refresh Match Labels state after Load Labels mutates label sources."""
         self._label_carrier_remap_widgets.clear()
         self._load_carrier_plans()
@@ -51,16 +53,20 @@ class LabelPlacementStepMixin(WizardStepHost):
         )
         if self.event_value_editor is not None:
             self.event_value_editor.set_carrier_plans(self._event_value_carrier_plans())
-        if hasattr(self, "label_pairing_rows_layout"):
-            self._populate_pairing_rows()
-        if hasattr(self, "label_source_mode_combo") and not self._carrier_plans:
-            self._set_combo_current_data(
-                self.label_source_mode_combo,
-                "internal_events",
-            )
-        if hasattr(self, "pairing_status_label"):
-            self._refresh_pairing_status()
-        self._refresh_label_source_mode()
+        self._populate_pairing_rows()
+        # The rows already reflect the current pairing. Set the mode before the
+        # single editor rebuild so an intermediate mode cannot reset edits.
+        with QSignalBlocker(self.label_source_mode_combo):
+            if not self._carrier_plans:
+                self._set_combo_current_data(
+                    self.label_source_mode_combo, "internal_events"
+                )
+            elif select_loaded:
+                self._set_combo_current_data(
+                    self.label_source_mode_combo, "loaded_label_files"
+                )
+        self._refresh_label_rule_status()
+        self._handle_label_source_mode_changed()
 
     def _build_label_values_card(self, layout: QVBoxLayout) -> None:
         self.rule_label_field_combo = self._rule_combo(
@@ -217,13 +223,9 @@ class LabelPlacementStepMixin(WizardStepHost):
         self._refresh_pairing_badges(reason)
 
     def _should_show_label_table_fallback(self) -> bool:
-        if not hasattr(self, "label_source_mode_combo"):
-            return False
-        if self._label_source_mode() != "loaded_label_files":
-            return False
-        if not self._carrier_plans:
-            return False
-        return bool(self._label_table_fallback_reason())
+        return self._label_source_mode() == "loaded_label_files" and bool(
+            self._label_table_fallback_reason()
+        )
 
     def _label_table_fallback_reason(self) -> str:
         if not self._carrier_plans:
@@ -1236,7 +1238,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             return str(int(value))
         return f"{value:g}"
 
-    def _refresh_label_rule_status(self, fallback_reason: str) -> None:
+    def _refresh_label_rule_status(self) -> None:
         self._refresh_label_values_status()
         self.target_event_status_label.setText(self._target_event_status_text())
         self._refresh_time_field_review()
@@ -1244,7 +1246,6 @@ class LabelPlacementStepMixin(WizardStepHost):
         self.placement_status_label.setText(status_text)
         self.placement_status_label.setVisible(bool(status_text))
         self._sync_placement_detail_stack()
-        self._refresh_label_table_fallback(fallback_reason)
 
     def _rule_control(self, label: str, selector: QComboBox) -> QFrame:
         frame = QFrame()
@@ -1488,7 +1489,8 @@ class LabelPlacementStepMixin(WizardStepHost):
 
     def _apply_label_rule_to_preview(self) -> None:
         self._label_rule_controls_changed = True
-        self._refresh_label_rule_status(self._label_table_fallback_reason())
+        self._refresh_label_rule_status()
+        self._refresh_label_table_fallback(self._label_table_fallback_reason())
         self._sync_next_button_state()
 
     def _set_combo_current_data(self, selector: QComboBox, value: str) -> None:

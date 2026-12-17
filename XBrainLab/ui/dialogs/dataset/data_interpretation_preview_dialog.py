@@ -281,46 +281,23 @@ class DataInterpretationPreviewDialog(
     def _build_source_step(self, title: str, layout: QVBoxLayout) -> None:
         source_path = str(self.scan_result.get("source_path", ""))
         layout.addWidget(self._panel_header(title))
-        source_overview_layout = QGridLayout()
-        source_overview_layout.setContentsMargins(0, 0, 0, 0)
-        source_overview_layout.setHorizontalSpacing(8)
-        source_overview_layout.setVerticalSpacing(6)
-        source_overview_layout.addWidget(
-            self._metric_card(
-                "Selected scope",
-                self._source_selection_text(),
-                self._source_file_preview_text(),
-            ),
-            0,
-            0,
-            1,
-            2,
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        scope = self._metric_card(
+            "Selected scope",
+            self._source_selection_text(),
+            self._source_file_preview_text(),
         )
-        source_overview_layout.addWidget(
-            self._metric_card("Scan location", source_path or "Unknown source"),
-            0,
-            2,
-            1,
-            2,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("EEG files", str(self._file_count())),
-            1,
-            0,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("Label carriers", str(self._label_carrier_count())),
-            1,
-            1,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("BIDS", self._bids_status()),
-            1,
-            2,
-            1,
-            2,
-        )
-        layout.addLayout(source_overview_layout)
+        location = self._metric_card("Scan location", source_path or "Unknown source")
+        carriers = self._preview_count("label_carrier_count", "label_carriers")
+        grid.addWidget(scope, 0, 0, 1, 2)
+        grid.addWidget(location, 0, 2, 1, 2)
+        grid.addWidget(self._metric_card("EEG files", str(self._file_count())), 1, 0)
+        grid.addWidget(self._metric_card("Label carriers", str(carriers)), 1, 1)
+        grid.addWidget(self._metric_card("BIDS", self._bids_status()), 1, 2, 1, 2)
+        layout.addLayout(grid)
         if self._is_bids_source():
             bids_source_card, bids_source_layout = self._card("BIDS folder import")
             self._build_bids_source_card(bids_source_layout)
@@ -581,22 +558,14 @@ class DataInterpretationPreviewDialog(
         layout.setSpacing(2)
         title_label = QLabel(title)
         title_label.setObjectName("DataImportMetricTitle")
-        value_label = QLabel(value)
-        value_label.setObjectName("DataImportMetricValue")
-        value_label.setWordWrap(True)
-        value_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
         layout.addWidget(title_label)
-        layout.addWidget(value_label)
+        fields = [(value, "DataImportMetricValue")]
         if detail:
-            detail_label = QLabel(detail)
-            detail_label.setObjectName("DataImportMetricDetail")
-            detail_label.setWordWrap(True)
-            detail_label.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
-            layout.addWidget(detail_label)
+            fields.append((detail, "DataImportMetricDetail"))
+        for text, name in fields:
+            label = self._wrapped_label(text)
+            label.setObjectName(name)
+            layout.addWidget(label)
         return card
 
     def _build_label_source_mode_card(self, layout: QVBoxLayout) -> None:
@@ -733,21 +702,22 @@ class DataInterpretationPreviewDialog(
             and self.event_value_editor is not None
             and self.event_value_editor.has_rows()
         )
-        # Source and role changes rebuild both groups. Class name edits only
-        # change the editor text, so submission can reuse the sorted codes.
-        training, other = self._internal_event_rows() if internal else ([], [])
+        # An unread BIDS preview may still carry staged roles. Keep the reviewed
+        # codes even when no class editors are mounted until the next refresh.
+        names = {} if value_editor else self._class_map_for_current_label_source()
+        training, other = self._internal_event_rows(names) if internal else ([], [])
         self._internal_event_codes = (
             tuple(row["code"].strip() for row in training),
             tuple(row["code"].strip() for row in other),
         )
         if not value_editor and not unread_bids:
-            names = self._class_map_for_current_label_source()
             if names:
-                self._original_class_names = dict(
-                    sorted(names.items(), key=lambda item: item[0].casefold())
-                )
+                if not internal:
+                    names = dict(
+                        sorted(names.items(), key=lambda item: item[0].casefold())
+                    )
+                self._original_class_names = names
             elif not training:
-                # The role tree is only used if there are no training rows.
                 self._populate_event_tree()
         self._configure_tree(self.event_tree)
         self._fit_event_tree_height()
@@ -830,19 +800,13 @@ class DataInterpretationPreviewDialog(
             )
         unassigned_labels = self._unassigned_label_files()
         if unassigned_labels:
+            names = [self._label_file_display(row) for row in unassigned_labels[:4]]
             unassigned = QLabel(
                 "Unused label file(s): "
-                + ", ".join(
-                    self._label_file_display(row) for row in unassigned_labels[:4]
-                )
-                + (
-                    f" +{len(unassigned_labels) - 4} more"
-                    if len(unassigned_labels) > 4
-                    else ""
-                )
+                + self._list_preview(names, total=len(unassigned_labels))
             )
-            unassigned.setObjectName("DataImportPairingNotice")
             unassigned.setWordWrap(True)
+            unassigned.setObjectName("DataImportPairingNotice")
             self.label_pairing_rows_layout.addWidget(unassigned)
 
     def _pairing_header_row(self) -> QFrame:
@@ -934,7 +898,8 @@ class DataInterpretationPreviewDialog(
                     selector.setCurrentIndex(index)
         reason = self._label_table_fallback_reason()
         self.pairing_status_label.setText(self._pairing_summary_text(reason))
-        self._refresh_label_rule_status(reason)
+        self._refresh_label_rule_status()
+        self._refresh_label_table_fallback(reason)
 
     def _refresh_pairing_badges(self, fallback: str) -> None:
         paired = ("Needs setup", "review") if fallback else ("Paired", "matched")
@@ -1028,37 +993,27 @@ class DataInterpretationPreviewDialog(
         """
 
     def _go_next_step(self) -> None:
-        self._sync_next_button_state()
+        refresh = self._sync_next_button_state()
         if not self.next_button.isEnabled():
             return
-        if self._label_sources_need_rescan_before_matching():
-            self._resume_step_after_accept = "Review Metadata"
-            self.accept()
-            return
         current = self.step_stack.currentIndex()
-        if current == self._review_target_indices["Match Labels"]:
-            if self._label_preview_requires_backend_refresh():
-                self._resume_step_after_accept = "Match Labels"
-                self.accept()
-                return
-            if self._match_labels_need_fresh_review():
-                self._resume_step_after_accept = "Review and Import"
-                self.accept()
-                return
-        self._go_to_step(current + 1)
+        title = self._step_titles[current]
+        if title == "Load Labels" and self._label_sources.changed:
+            self._resume_step_after_accept = "Review Metadata"
+        elif refresh:
+            self._resume_step_after_accept = "Match Labels"
+        elif title == "Match Labels" and self._all_review_actions_edited():
+            self._resume_step_after_accept = "Review and Import"
+        else:
+            self._go_to_step(current + 1)
+            return
+        self.accept()
 
     def _go_previous_step(self) -> None:
         self._go_to_step(self.step_stack.currentIndex() - 1)
 
     def _go_to_step(self, index: int) -> None:
         bounded_index = max(0, min(index, self.step_stack.count() - 1))
-        if bounded_index == self.step_stack.currentIndex():
-            self._reset_step_scroll_position()
-            self._sync_step_state()
-            self.step_stack.updateGeometry()
-            self._sync_scroll_policy()
-            QTimer.singleShot(0, self._reset_step_scroll_position)
-            return
         self.step_stack.setCurrentIndex(bounded_index)
         self.step_stack.updateGeometry()
         self._reset_step_scroll_position()
@@ -1084,8 +1039,6 @@ class DataInterpretationPreviewDialog(
         self.back_button.setEnabled(current > 0)
         final_step = current == total - 1
         self.next_button.setVisible(not final_step)
-        if not final_step and current + 1 < total:
-            self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
         self.apply_button.setVisible(final_step)
         self._fit_step_trees()
         # Populate the review only once all replacement selectors are mounted.
@@ -1148,9 +1101,9 @@ class DataInterpretationPreviewDialog(
             projected_height = max(
                 1, original_viewport_height + target_height - original_height
             )
-            self._sync_scroll_policy_for_height(projected_height)
+            self._sync_scroll_policy(projected_height)
             self.resize_preserving_center(QSize(self.width(), target_height))
-            self._sync_scroll_policy_for_height(projected_height)
+            self._sync_scroll_policy(projected_height)
 
     def _step_content_height(self, current_page: QWidget) -> int:
         """Return the settled content height for scroll and window sizing."""
@@ -1272,24 +1225,15 @@ class DataInterpretationPreviewDialog(
         QTimer.singleShot(0, self._sync_step_dialog_geometry)
         QTimer.singleShot(0, self._sync_scroll_policy)
 
-    def _sync_scroll_policy(self) -> None:
-        if not hasattr(self, "scroll_area") or not hasattr(self, "step_stack"):
-            return
-        current = self.step_stack.currentWidget()
-        if current is None:
-            return
-        viewport = self.scroll_area.viewport()
-        if viewport is None:
-            return
-        viewport_height = viewport.height()
-        if viewport_height <= 0:
-            return
-        self._sync_scroll_policy_for_height(viewport_height)
-
-    def _sync_scroll_policy_for_height(self, viewport_height: int) -> None:
+    def _sync_scroll_policy(self, viewport_height: int | None = None) -> None:
         """Apply scrolling against an actual or projected viewport height."""
-        if not hasattr(self, "scroll_area") or not hasattr(self, "step_stack"):
+        if not hasattr(self, "scroll_area"):
             return
+        if viewport_height is None:
+            viewport = self.scroll_area.viewport()
+            if viewport is None:
+                return
+            viewport_height = int(viewport.height())
         current = self.step_stack.currentWidget()
         if current is None or viewport_height <= 0:
             return
@@ -1361,15 +1305,6 @@ class DataInterpretationPreviewDialog(
                 "training remain limited until labels or events are added."
             )
         return ""
-
-    def _label_sources_need_rescan_before_matching(self) -> bool:
-        if not hasattr(self, "step_stack"):
-            return False
-        load_labels_index = self._review_target_indices["Load Labels"]
-        return (
-            self.step_stack.currentIndex() == load_labels_index
-            and self._label_sources.changed
-        )
 
     def _add_label_file(self) -> None:
         paths, _selected_filter = QFileDialog.getOpenFileNames(
@@ -1555,32 +1490,20 @@ class DataInterpretationPreviewDialog(
             viewport.setAutoFillBackground(True)
 
     def _file_count(self) -> int:
-        preview_count = self.preview.get("file_count")
-        if preview_count is not None:
-            return int(preview_count or 0)
-        files = self.scan_result.get("eeg_files", []) or []
-        if isinstance(files, list):
-            return len(files)
-        return 0
+        return self._preview_count("file_count", "eeg_files")
 
-    def _label_carrier_count(self) -> int:
-        preview_count = self.preview.get("label_carrier_count")
-        if preview_count is not None:
-            return int(preview_count or 0)
-        carriers = self.scan_result.get("label_carriers", []) or []
-        if isinstance(carriers, list):
-            return len(carriers)
-        return 0
+    def _preview_count(self, count_key: str, rows_key: str) -> int:
+        count = self.preview.get(count_key)
+        if count is not None:
+            return int(count or 0)
+        rows = self.scan_result.get(rows_key)
+        return len(rows) if isinstance(rows, list) else 0
 
     def _source_file_preview_text(self) -> str:
         files = list(self._recording_keys.values())
         if not files:
             return "No EEG files discovered yet."
-        visible = files[:3]
-        suffix = (
-            f" +{len(files) - len(visible)} more" if len(files) > len(visible) else ""
-        )
-        return ", ".join(visible) + suffix
+        return self._list_preview(files[:3], total=len(files))
 
     def _selected_eeg_paths(self) -> list[str]:
         selected_files = self.preview.get("selected_eeg_files")
@@ -1715,37 +1638,28 @@ class DataInterpretationPreviewDialog(
         return roles
 
     def _build_class_map_rows_widget(self) -> QWidget:
-        container = QFrame()
-        container.setObjectName("DataImportClassMapTable")
-        container.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
+        container, grid = self._event_grid(
+            "DataImportClassMapTable", ["Code", "Class name"]
         )
         container.setMinimumHeight(34 + max(len(self._original_class_names), 1) * 30)
-        grid = QGridLayout(container)
-        grid.setContentsMargins(10, 7, 10, 8)
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(6)
-
-        code_header = QLabel("Code")
-        code_header.setObjectName("DataImportPairingHeaderLabel")
-        grid.addWidget(code_header, 0, 0)
-        name_header = QLabel("Class name")
-        name_header.setObjectName("DataImportPairingHeaderLabel")
-        grid.addWidget(name_header, 0, 1)
-
-        for index, code in enumerate(self._original_class_names):
-            code_label = QLabel(code)
-            code_label.setObjectName("DataImportPairingFile")
-            code_label.setMinimumHeight(24)
-            grid.addWidget(code_label, index + 1, 0)
-
-            visible_selector = self._class_name_editor(code, container)
-            visible_selector.setMinimumHeight(24)
-            grid.addWidget(visible_selector, index + 1, 1)
+        for index, code in enumerate(self._original_class_names, start=1):
+            self._grid_text(grid, index, 0, code)
+            selector = self._class_name_editor(code, container)
+            selector.setMinimumHeight(24)
+            grid.addWidget(selector, index, 1)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 6)
         return container
+
+    @staticmethod
+    def _carrier_key(carrier: dict[str, Any]) -> str:
+        return str(carrier.get("path") or carrier.get("name") or "").strip()
+
+    def _value_decision_edits(self) -> dict[str, Any]:
+        editor = self.event_value_editor
+        return editor.changed_decisions_by_carrier() if editor is not None else {}
 
     def _load_carrier_plans(self) -> None:
         carriers = self._label_sources.visible_carriers()
@@ -1753,24 +1667,14 @@ class DataInterpretationPreviewDialog(
         previous = self._carrier_plans
         self._carrier_plans = {}
         saved = self._initial_choices.get("label_carrier_choices")
-        saved = (
-            bind_file_choices(
-                saved,
-                (
-                    str(row.get("path") or row.get("name") or "").strip()
-                    for row in self._label_sources.all_carriers
-                ),
-            )
-            if isinstance(saved, dict)
-            else {}
+        # Keep excluded carriers in the scope for ambiguous basename resolution.
+        saved = bind_file_choices(
+            saved if isinstance(saved, dict) else {},
+            (self._carrier_key(row) for row in self._label_sources.all_carriers),
         )
-        edits = (
-            self.event_value_editor.changed_decisions_by_carrier()
-            if self.event_value_editor
-            else {}
-        )
+        edits = self._value_decision_edits()
         for carrier in carriers:
-            key = str(carrier.get("path") or carrier.get("name") or "").strip()
+            key = self._carrier_key(carrier)
             if not key:
                 continue
             if key in previous:
@@ -1790,18 +1694,16 @@ class DataInterpretationPreviewDialog(
 
     def _edited_choices(self) -> dict[str, Any]:
         choices: dict[str, Any] = {}
-        metadata_overrides = self.file_tree.edited_fields()
-        if metadata_overrides:
-            choices["metadata_overrides"] = metadata_overrides
-        eeg_file_remap = self._remap_choices(self._eeg_file_remap_widgets)
-        if eeg_file_remap:
-            choices["eeg_file_remap"] = eeg_file_remap
+        if metadata := self.file_tree.edited_fields():
+            choices["metadata_overrides"] = metadata
+        if remap := self._remap_choices(self._eeg_file_remap_widgets):
+            choices["eeg_file_remap"] = remap
         if (
             self._label_sources.skip_labels
             or self._resume_step_after_accept == "Load Labels"
         ):
             return choices
-        internal_event_selection = None
+
         event_roles = self._event_role_overrides()
         internal = self._label_source_mode() == "internal_events"
         # Older reviews can carry only a class map. Once an event changes
@@ -1813,25 +1715,23 @@ class DataInterpretationPreviewDialog(
                 and self._class_map_for_current_label_source()
             )
         ):
-            internal_event_selection = self._current_internal_event_selection()
-            class_map = dict(internal_event_selection["class_map"])
-            event_roles.update(selected_event_roles(internal_event_selection))
+            selection = self._current_internal_event_selection()
+            choices["internal_event_selection"] = selection
+            class_map = dict(selection["class_map"])
+            event_roles.update(selected_event_roles(selection))
         else:
             class_map = self._class_map_overrides()
         if class_map:
             choices["class_map"] = class_map
         if event_roles:
             choices["event_roles"] = event_roles
-        if self._label_sources.excluded_carriers:
-            choices["excluded_label_carriers"] = list(
-                self._label_sources.excluded_carriers
-            )
+        if excluded := self._label_sources.excluded_carriers:
+            choices["excluded_label_carriers"] = list(excluded)
+
         if internal and (
-            internal_event_selection is not None or self._has_embedded_event_evidence()
+            "internal_event_selection" in choices or self._has_embedded_event_evidence()
         ):
             choices["label_carrier"] = "embedded_events"
-            if internal_event_selection is not None:
-                choices["internal_event_selection"] = internal_event_selection
             run_mappings = self._initial_choices.get("run_event_mappings")
             if isinstance(run_mappings, dict) and run_mappings:
                 choices["run_event_mappings"] = dict(run_mappings)
@@ -1839,12 +1739,10 @@ class DataInterpretationPreviewDialog(
             required = self._initial_choices.get("required_label_carriers")
             if isinstance(required, list) and required:
                 choices["required_label_carriers"] = list(required)
-            label_carriers = self._label_carrier_choices()
-            if label_carriers:
-                choices["label_carrier_choices"] = label_carriers
-        label_carrier_remap = self._remap_choices(self._label_carrier_remap_widgets)
-        if label_carrier_remap:
-            choices["label_carrier_remap"] = label_carrier_remap
+            if carriers := self._label_carrier_choices():
+                choices["label_carrier_choices"] = carriers
+        if remap := self._remap_choices(self._label_carrier_remap_widgets):
+            choices["label_carrier_remap"] = remap
         return choices
 
     def _has_embedded_event_evidence(self) -> bool:
@@ -1952,49 +1850,37 @@ class DataInterpretationPreviewDialog(
 
     def _label_carrier_choices(self) -> dict[str, dict[str, Any]]:
         choices: dict[str, dict[str, Any]] = {}
-        value_decisions = (
-            self.event_value_editor.changed_decisions_by_carrier()
-            if self.event_value_editor is not None
-            else {}
-        )
-        global_rules = {
-            "label_field": self._combo_current_data(self.rule_label_field_combo),
-            "granularity": self._label_granularity,
-            "role": self._combo_current_data(self.rule_use_as_combo),
-        }
+        value_decisions = self._value_decision_edits()
         placement = self._placement_method
-        duration_field = self._combo_current_data(self.interval_duration_combo)
-        if placement != "eeg_event" or self._target_event_code_selection is not None:
-            global_rules["anchor"] = self._placement_alignment()
+        anchor = self._placement_alignment()
+        rule = {
+            "placement_method": placement,
+            "duration_field": self._combo_current_data(self.interval_duration_combo),
+        }
+        if placement == "time_field":
+            rule["time_model"] = self._combo_current_data(self.rule_time_model_combo)
+        if self._label_rule_controls_changed:
+            rule.update(
+                label_field=self._combo_current_data(self.rule_label_field_combo),
+                granularity=self._label_granularity,
+                role=self._combo_current_data(self.rule_use_as_combo),
+            )
+            if (
+                placement != "eeg_event"
+                or self._target_event_code_selection is not None
+            ):
+                rule["anchor"] = anchor
         defaults = (
             self._event_order_target_codes()
             if placement == "eeg_event" and self._target_choices
             else []
         )
-        rule = global_rules if self._label_rule_controls_changed else {}
-        explicit_time = (
-            self._combo_current_data(self.rule_time_model_combo)
-            if placement == "time_field"
-            else ""
-        )
         for key, draft in self._carrier_plans.items():
-            codes: list[str] = []
-            if placement == "eeg_event":
-                codes = draft.event_targets(self._target_event_code_selection, defaults)
-            fallback = (
-                str(draft.original.get("time_model") or "").strip() or "trial_order"
-            )
-            time_model = explicit_time or fallback
-            if placement != "eeg_event" and not explicit_time:
-                time_model = CarrierPlacementDraft.anchor_time_model(
-                    global_rules["anchor"], draft.original, fallback=fallback
-                )
             changes = draft.edited_choices(
                 rule,
-                placement=placement,
-                duration_field=duration_field,
-                time_model=time_model,
-                target_codes=codes,
+                displayed_anchor=anchor,
+                selection=self._target_event_code_selection,
+                defaults=defaults,
                 decisions=value_decisions.get(key),
             )
             if changes:
@@ -2008,42 +1894,34 @@ class DataInterpretationPreviewDialog(
 
     @staticmethod
     def _remap_choices(selectors: dict[str, QComboBox]) -> dict[str, str]:
-        choices: dict[str, str] = {}
-        for saved, selector in selectors.items():
-            value = selector.currentData()
-            if value is not None and str(value):
-                choices[saved] = str(value)
-        return choices
+        return {
+            saved: str(value)
+            for saved, selector in selectors.items()
+            if (value := selector.currentData()) is not None and str(value)
+        }
 
     def _event_value_decisions_ready_for_recheck(self) -> bool:
         editor = self.event_value_editor
         return bool(editor is not None and editor.is_complete() and editor.has_edits())
 
-    def _match_labels_need_fresh_review(self) -> bool:
-        """Return whether visible edits cover every current actionable review item."""
+    def _all_review_actions_edited(self) -> bool:
+        """Called only after Match Labels has passed the placement check."""
         review = self._validation_review
-        actionable_targets = {item.target_step for item in review.actionable_items}
-        if not review.is_valid or not actionable_targets:
-            return False
-        choices = self._edited_choices()
-        if not actionable_targets.issubset(self._edited_action_targets(choices)):
-            return False
-        selection = choices.get("internal_event_selection")
-        return not self._has_unresolved_required_decisions(
-            self._label_placement_needs_review(selection=selection)
+        targets = {item.target_step for item in review.actionable_items}
+        return bool(
+            review.is_valid
+            and targets
+            and not self._recordings_need_review()
+            and targets <= self._edited_action_targets(self._edited_choices())
         )
 
     def _event_value_carrier_plans(self) -> list[dict[str, Any]]:
         return [draft.reviewed for draft in self._carrier_plans.values()]
 
     def _handle_event_value_decisions_changed(self) -> None:
-        if (
-            hasattr(self, "apply_button")
-            and self.step_stack.currentIndex() == self.step_stack.count() - 1
-        ):
-            self._sync_edited_review()
-        else:
-            self._sync_apply_state()
+        self._sync_apply_state(
+            refresh_review=self.step_stack.currentIndex() == self.step_stack.count() - 1
+        )
 
     def _sync_edited_review(self) -> None:
         self._sync_apply_state(refresh_review=True)
@@ -2066,33 +1944,29 @@ class DataInterpretationPreviewDialog(
         self.apply_button.setEnabled(can_submit)
         self.save_recipe_check.setEnabled(self.apply_button.isEnabledTo(self))
 
-    def _sync_next_button_state(self, needs_review: bool | None = None) -> None:
-        if not hasattr(self, "next_button") or not hasattr(self, "step_stack"):
-            return
-        if self.step_stack.currentIndex() != self._review_target_indices.get(
-            "Match Labels"
-        ):
-            self.next_button.setEnabled(True)
-            self.next_button.setToolTip("")
-            return
-
-        needs_backend_refresh = self._label_preview_requires_backend_refresh()
-        if needs_review is None:
+    def _sync_next_button_state(self, needs_review: bool | None = None) -> bool:
+        """Render Next and report whether it requests a backend refresh."""
+        if not hasattr(self, "next_button"):
+            return False
+        current = self.step_stack.currentIndex()
+        matching = self._step_titles[current] == "Match Labels"
+        refresh = matching and self._label_preview_requires_backend_refresh()
+        if matching and not refresh and needs_review is None:
             needs_review = self._label_placement_needs_review()
-        self.next_button.setEnabled(not needs_review or needs_backend_refresh)
-        if needs_backend_refresh:
+        blocked = matching and not refresh and bool(needs_review)
+        self.next_button.setEnabled(not blocked)
+        tooltip = ""
+        if refresh:
             self.next_button.setText("Refresh label preview")
-            self.next_button.setToolTip(
-                "Refresh the preview using the selected label source and field."
-            )
-        elif needs_review:
-            self.next_button.setText("Next: Review and Import")
-            self.next_button.setToolTip(
-                "Resolve label matching before continuing to Review and Import."
-            )
-        else:
-            self.next_button.setText("Next: Review and Import")
-            self.next_button.setToolTip("")
+            tooltip = "Refresh the preview using the selected label source and field."
+        elif current + 1 < len(self._step_titles):
+            self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
+            if blocked:
+                tooltip = (
+                    "Resolve label matching before continuing to Review and Import."
+                )
+        self.next_button.setToolTip(tooltip)
+        return refresh
 
     def _remember_save_recipe_preference(self, checked: bool) -> None:
         self._save_recipe_preference = bool(checked)

@@ -549,12 +549,8 @@ class ReviewImportStepMixin(WizardStepHost):
         ]
         return resolve_label_file_pairing(plans, list(self._recording_keys))
 
-    def _has_unresolved_required_decisions(self, placement_needs_review: bool) -> bool:
-        return (
-            self.file_tree.has_missing_subject()
-            or self._file_count() <= 0
-            or placement_needs_review
-        )
+    def _recordings_need_review(self) -> bool:
+        return self.file_tree.has_missing_subject() or self._file_count() <= 0
 
     def _review_render(self, choices: dict[str, Any] | None = None) -> _ReviewRender:
         review = self._validation_review
@@ -578,9 +574,8 @@ class ReviewImportStepMixin(WizardStepHost):
         facts = SubmissionFacts(
             validation=review,
             resource_blocked=self._resource_check_blocks_import(),
-            has_unresolved_required_decisions=self._has_unresolved_required_decisions(
-                needs_review
-            ),
+            has_unresolved_required_decisions=needs_review
+            or self._recordings_need_review(),
             has_complete_remap_choices=complete,
             event_values_ready_for_recheck=blocked
             and self._event_value_decisions_ready_for_recheck(),
@@ -885,9 +880,7 @@ class ReviewImportStepMixin(WizardStepHost):
             action_row = QHBoxLayout()
             action_row.setContentsMargins(0, 2, 0, 0)
             action_row.addStretch()
-            button = QPushButton(
-                self._review_action_button_text(target_step, issue, next_action)
-            )
+            button = QPushButton(self._review_action_button_text(target_step))
             button.setObjectName("DataImportInlineAction")
             button.clicked.connect(
                 lambda _checked=False, step=target_step: self._go_to_review_target(step)
@@ -955,14 +948,9 @@ class ReviewImportStepMixin(WizardStepHost):
         return issue.removeprefix("Confirm ").removeprefix("Review ").strip() or issue
 
     @staticmethod
-    def _review_action_button_text(
-        target_step: str,
-        issue: str = "",
-        next_action: str = "",
-    ) -> str:
-        if target_step == "Match Labels":
-            return "Go to Match Labels"
+    def _review_action_button_text(target_step: str) -> str:
         return {
+            "Match Labels": "Go to Match Labels",
             "Choose EEG Data": "Go to EEG Data",
             "Load Labels": "Go to Labels",
             "Review Metadata": "Go to Metadata",
