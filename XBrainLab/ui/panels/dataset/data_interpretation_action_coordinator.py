@@ -144,11 +144,12 @@ class _LoadingSession:
     """UI-only identity for one visible import loading surface.
 
     ApplicationService remains the owner of command state and cancellation.
-    This record only fences the dialog against late asynchronous delivery.
+    The dialog keeps the last verified publication for manual Retry.
     """
 
     dialog: Any
     operation_id: str | None = None
+    retry_identity: InterpretationReviewIdentity | None = None
 
 
 class DataInterpretationActionCoordinator:
@@ -860,28 +861,12 @@ class DataInterpretationActionCoordinator:
     ) -> InteractionOutcome:
         """Dispatch one wizard command and continue from its Qt result callback."""
 
-        def _handle_error(error: tuple) -> None:
+        def default_error(error: tuple) -> None:
             present_unexpected_error(
                 self.panel,
                 unexpected_error_context,
                 error_info=error,
                 title=error_title,
-            )
-
-        def retry(receipt: str) -> InteractionOutcome:
-            # Keep the exact command and generation that produced the challenge.
-            return self._execute_interpretation_command_async(
-                replace(
-                    command,
-                    resource_preflight_confirmed=True,
-                    resource_preflight_token=receipt,
-                ),
-                on_result=on_result,
-                error_title=error_title,
-                loading=loading,
-                expected_publication_generation=expected_publication_generation,
-                on_error=on_error,
-                unexpected_error_context=unexpected_error_context,
             )
 
         def deliver(result) -> InteractionOutcome | None:
@@ -912,49 +897,79 @@ class DataInterpretationActionCoordinator:
             ):
                 return on_result(result)
             resource = self._resource_preflight_outcome(
-                result, retry=retry, command=command.name
+                result, retry=dispatch, command=command.name
             )
             if resource is None:
                 return on_result(result)
-            if loading is not None:
-                if resource.status.value == "cancelled":
-                    self._close_loading_dialog(loading)
-                elif resource.status.value in {"blocked", "failed"}:
-                    self._show_loading_error(loading, resource.message)
-            elif isinstance(command, PreviewInterpretationCommand):
-                self._replace_preparing_status(resource)
+            if loading is not None or isinstance(command, PreviewInterpretationCommand):
+                self._finish_review_preparation(resource, loading)
             return resource
 
-        if isinstance(command, ReviewInterpretationCommand):
-            self._show_status("Preparing selected EEG data...")
-        # Even loading.show() may deliver Stop before we reach the runner.
-        available = self._import_context_is_available(loading)
-        if available and capabilities.execute_application_command_async(
-            self.panel,
-            command,
-            on_result=deliver,
-            on_error=on_error if on_error is not None else _handle_error,
-            # The coordinator's narrow busy surface fences every Dataset
-            # mutation while keeping the visible owned-operation Cancel button
-            # operable.  Passing the panel itself would disable Cancel as a Qt
-            # child and make a cancellable Apply impossible to stop.
-            busy_target=self,
-            expected_publication_generation=expected_publication_generation,
-            on_operation_started=lambda op: self._bind_loading_operation(op, loading),
-        ):
-            return InteractionOutcome.accepted(
-                "Data interpretation command was scheduled."
+        def dispatch(receipt: str | None = None) -> InteractionOutcome:
+            # Resource confirmation always repeats the original request and
+            # generation, independently of the loading dialog's manual Retry.
+            request = command
+            if receipt is not None:
+                request = replace(
+                    command,
+                    resource_preflight_confirmed=True,
+                    resource_preflight_token=receipt,
+                )
+            self._show_review_stage(request, loading)
+            # Even loading.show() may deliver Stop before we reach the runner.
+            available = self._import_context_is_available(loading)
+            if available and capabilities.execute_application_command_async(
+                self.panel,
+                request,
+                on_result=deliver,
+                on_error=on_error if on_error is not None else default_error,
+                # The coordinator's narrow busy surface fences every Dataset
+                # mutation while keeping the visible owned-operation Cancel button
+                # operable.  Passing the panel itself would disable Cancel as a Qt
+                # child and make a cancellable Apply impossible to stop.
+                busy_target=self,
+                expected_publication_generation=expected_publication_generation,
+                on_operation_started=lambda op: self._bind_loading_operation(
+                    op, loading
+                ),
+            ):
+                return InteractionOutcome.accepted(
+                    "Data interpretation command was scheduled."
+                )
+            if self._active_loading_dialog(loading) is not None:
+                self._close_loading_dialog(loading)
+            if not available:
+                return InteractionOutcome.cancelled("Dataset import cancelled")
+            modal_presentation.show_warning(
+                self.panel,
+                "Interpretation Blocked",
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
-        if self._active_loading_dialog(loading) is not None:
-            self._close_loading_dialog(loading)
-        if not available:
-            return InteractionOutcome.cancelled("Dataset import cancelled")
-        modal_presentation.show_warning(
-            self.panel,
-            "Interpretation Blocked",
-            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-        )
-        return InteractionOutcome.blocked(CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)
+            return InteractionOutcome.blocked(
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+            )
+
+        return dispatch()
+
+    def _show_review_stage(self, command, loading: _LoadingSession | None) -> None:
+        """Keep the panel and the loader on the same stage during retries."""
+        dialog = self._active_loading_dialog(loading)
+        if isinstance(command, ReviewInterpretationCommand):
+            if dialog is not None:
+                dialog.set_stage(
+                    "Preparing selected EEG data",
+                    "Scanning the selected EEG data and nearby label files.",
+                )
+            self._show_status("Preparing selected EEG data...")
+        elif (
+            isinstance(command, PreviewInterpretationCommand)
+            and dialog is not None
+            and not command.resource_preflight_confirmed
+        ):
+            dialog.set_stage(
+                "Checking selected EEG data",
+                "Checking the selected label values and EEG events.",
+            )
 
     def _bind_loading_operation(
         self, operation_id: str, loading: _LoadingSession | None
@@ -1012,69 +1027,13 @@ class DataInterpretationActionCoordinator:
         """
         loading: _LoadingSession | None = None
 
-        command: ReviewInterpretationCommand | PreviewInterpretationCommand
-        validation_title = "Interpretation validation failed"
-        if review_state is None:
-            identity = pending_identity
-            title = "Interpretation review failed"
-            fallback = "The import review failed."
-            stage = (
-                "Preparing selected EEG data",
-                "Scanning the selected EEG data and nearby label files.",
-            )
-            command = ReviewInterpretationCommand(
-                source_path=source.path,
-                source_hint=source.hint,
-                label_sources=list(source.labels),
-                choices=choices,
-            )
-        else:
-            identity = pending_identity or review_state.identity
-            title = "Interpretation preview failed"
-            fallback = "The import preview could not be updated."
-            stage = (
-                "Checking selected EEG data",
-                "Checking the selected label values and EEG events.",
-            )
-            command = PreviewInterpretationCommand(
-                scan_id=identity.scan_id, choices=choices
-            )
-
-        def finish(outcome: InteractionOutcome) -> InteractionOutcome:
-            if loading is None:
-                self._replace_preparing_status(outcome)
-            return outcome
-
-        def worker_error(error: tuple, fallback: str) -> None:
-            message = _import_error_message(error, fallback)
-            if loading is not None:
-                self._show_loading_error(loading, message)
-                return
-            modal_presentation.show_warning(
-                self.panel,
-                "Interpretation preview failed",
-                "The import settings could not be revalidated.\n\n"
-                f"{message}\n\nReopen Import EEG Data and review the current settings.",
-            )
-            finish(InteractionOutcome.failed(message))
-
-        def reopen_draft(preserved: _InterpretationReviewState) -> InteractionOutcome:
-            draft = dict(choices)
-            if initial_step == "Load Labels":
-                # The preserved preview still represents a skipped-label candidate.
-                draft["skip_labels"] = True
-            return self._continue_data_interpretation_import(
-                source=source,
-                choices=draft,
-                review_state=preserved,
-                initial_step=initial_step or "Review and Import",
-                pending_identity=identity,
-            )
-
         def handle(
-            result, preview: _InterpretationReviewState | None = None
+            result,
+            *,
+            identity: InterpretationReviewIdentity | None,
+            title: str,
+            preview: _InterpretationReviewState | None = None,
         ) -> InteractionOutcome:
-            nonlocal identity
             if (
                 review_state
                 and result.failed
@@ -1082,91 +1041,101 @@ class DataInterpretationActionCoordinator:
             ):
                 if loading is not None:
                     self._close_loading_dialog(loading)
-                return finish(
-                    self._schedule_cancelled_review_reopen(
-                        partial(reopen_draft, review_state),
-                        cancelled_message="The operation was cancelled.",
-                    )
+                draft = dict(choices)
+                if initial_step == "Load Labels":
+                    # The preserved preview still represents a skipped-label candidate.
+                    draft["skip_labels"] = True
+                return self._schedule_cancelled_review_reopen(
+                    partial(
+                        self._continue_data_interpretation_import,
+                        source=source,
+                        choices=draft,
+                        review_state=review_state,
+                        initial_step=initial_step or "Review and Import",
+                        pending_identity=identity,
+                    ),
+                    cancelled_message="The operation was cancelled.",
                 )
-            failure = self._command_failure(
-                result,
-                validation_title if preview else title,
-                loading=loading,
-            )
+            failure = self._command_failure(result, title, loading=loading)
             if failure is not None:
-                return finish(failure)
-
+                return self._finish_review_preparation(
+                    failure, loading, detail=result.message
+                )
             try:
-                if preview is None:
-                    state = self._review_state_from_review_result(
-                        result, scan=dict(review_state.scan) if review_state else None
-                    )
-                else:
-                    state = replace(
-                        preview,
-                        decision=diagnostic_payload(result, "validation_decision"),
-                        identity=self._published_review_identity(
-                            preview.scan, preview.candidate
-                        ),
-                    )
+                state = self._review_state_from_review_result(
+                    result,
+                    scan=review_state.scan if review_state else None,
+                    validated_preview=preview,
+                )
             except (ApplicationError, ControllerCompatibilityUnavailableError) as exc:
-                if loading is not None:
-                    self._show_loading_error(loading, str(exc))
-                else:
+                if loading is None:
                     modal_presentation.show_warning(
                         self.panel, "Import review changed", str(exc)
                     )
-                return finish(InteractionOutcome.blocked(str(exc)))
-            identity = state.identity
-            if review_state and preview is None:
-                return finish(
-                    self._execute_interpretation_command_async(
-                        ValidateInterpretationCommand(
-                            candidate_id=identity.candidate_id
-                        ),
-                        on_result=lambda validated: handle(validated, state),
-                        loading=loading,
-                        error_title=validation_title,
-                        expected_publication_generation=identity.publication_generation,
-                        on_error=lambda error: worker_error(
-                            error, "The import preview could not be validated."
-                        ),
-                    )
+                return self._finish_review_preparation(
+                    InteractionOutcome.blocked(str(exc)), loading, detail=str(exc)
                 )
 
-            step = initial_step
-            if review_state is None:
-                self._show_status("Import review ready.")
-            elif initial_step is None:
-                step = "Review and Import"
-            else:
-                if initial_step != "Load Labels":
-                    step = self._repreview_step_for_decision(state.decision)
-                self._show_status(f"Import review updated · Continue in {step}")
+            if loading is not None:
+                loading.retry_identity = state.identity
+            if review_state and preview is None:
+                return dispatch(state)
+            step = self._review_step_after_preparation(
+                state.decision, initial_step, edited=review_state is not None
+            )
             return self._continue_data_interpretation_import(
                 source=source,
                 choices=dict(choices),
                 review_state=state,
-                initial_step=step or "",
+                initial_step=step,
                 loading=loading,
             )
 
-        def dispatch() -> InteractionOutcome:
-            dialog = self._active_loading_dialog(loading)
-            if dialog is not None:
-                dialog.set_stage(*stage)
-            return finish(
-                self._execute_interpretation_command_async(
-                    command,
-                    on_result=handle,
-                    loading=loading,
-                    expected_publication_generation=identity.publication_generation
-                    if identity
-                    else None,
-                    error_title=title,
-                    on_error=lambda error: worker_error(error, fallback),
-                )
+        def dispatch(
+            preview: _InterpretationReviewState | None = None,
+        ) -> InteractionOutcome:
+            request: (
+                ReviewInterpretationCommand
+                | PreviewInterpretationCommand
+                | ValidateInterpretationCommand
             )
+            identity = (loading.retry_identity if loading else None) or pending_identity
+            if preview is not None:
+                identity = preview.identity
+                request = ValidateInterpretationCommand(
+                    candidate_id=identity.candidate_id
+                )
+                error_title = "Interpretation validation failed"
+                message = "The import preview could not be validated."
+            elif review_state is not None:
+                identity = identity or review_state.identity
+                request = PreviewInterpretationCommand(
+                    scan_id=identity.scan_id, choices=choices
+                )
+                error_title = "Interpretation preview failed"
+                message = "The import preview could not be updated."
+            else:
+                request = ReviewInterpretationCommand(
+                    source_path=source.path,
+                    source_hint=source.hint,
+                    label_sources=list(source.labels),
+                    choices=choices,
+                )
+                error_title = "Interpretation review failed"
+                message = "The import review failed."
+            started = self._execute_interpretation_command_async(
+                request,
+                on_result=partial(
+                    handle, identity=identity, preview=preview, title=error_title
+                ),
+                loading=loading,
+                expected_publication_generation=identity.publication_generation
+                if identity
+                else None,
+                error_title=error_title,
+                on_error=partial(self._review_worker_error, loading, message),
+            )
+            return self._finish_review_preparation(started, loading)
 
         if initial_step is not None:
             loading = self._open_loading_dialog(
@@ -1174,27 +1143,68 @@ class DataInterpretationActionCoordinator:
             )
         return dispatch()
 
-    @staticmethod
-    def _repreview_step_for_decision(decision: dict[str, Any]) -> str:
+    def _review_worker_error(
+        self, loading: _LoadingSession | None, fallback: str, error: tuple
+    ) -> None:
+        message = _import_error_message(error, fallback)
+        if loading is None:
+            modal_presentation.show_warning(
+                self.panel,
+                "Interpretation preview failed",
+                "The import settings could not be revalidated.\n\n"
+                f"{message}\n\nReopen Import EEG Data and review the current settings.",
+            )
+        self._finish_review_preparation(
+            InteractionOutcome.failed(message), loading, detail=message
+        )
+
+    def _review_step_after_preparation(
+        self, decision: dict[str, Any], initial_step: str | None, *, edited: bool
+    ) -> str:
         """Choose the next wizard task from the fresh typed decision only."""
+        if not edited:
+            self._show_status("Import review ready.")
+            return initial_step or ""
+        if initial_step is None:
+            return "Review and Import"
         from XBrainLab.ui.dialogs.dataset.review_import_presenter import (  # noqa: PLC0415
             adapt_serialized_validation_decision,
         )
 
-        review = adapt_serialized_validation_decision(decision)
-        if review.is_valid and review.decision == "blocked":
-            blocked_items = review.items_with_severity("blocked")
-            if blocked_items:
-                return blocked_items[0].target_step
-        return "Review and Import"
+        step = "Review and Import"
+        if initial_step == "Load Labels":
+            step = initial_step
+        else:
+            review = adapt_serialized_validation_decision(decision)
+            if review.is_valid and review.decision == "blocked":
+                blocked_items = review.items_with_severity("blocked")
+                if blocked_items:
+                    step = blocked_items[0].target_step
+        self._show_status(f"Import review updated · Continue in {step}")
+        return step
 
-    def _replace_preparing_status(self, outcome: InteractionOutcome) -> None:
-        if outcome.status.value == "cancelled":
+    def _finish_review_preparation(
+        self,
+        outcome: InteractionOutcome,
+        loading: _LoadingSession | None,
+        *,
+        detail: str | None = None,
+    ) -> InteractionOutcome:
+        # The modal retains multiline detail; the interaction outcome is single-line.
+        if loading is not None:
+            if outcome.status.value == "cancelled":
+                self._close_loading_dialog(loading)
+            elif outcome.status.value in {"blocked", "failed"}:
+                self._show_loading_error(
+                    loading, detail if detail is not None else outcome.message
+                )
+        elif outcome.status.value == "cancelled":
             self._show_status("Dataset import cancelled")
         elif outcome.status.value == "blocked":
             self._show_status("Dataset import blocked · Review the import settings")
         elif outcome.status.value == "failed":
             self._show_status("Dataset import failed · Review the import settings")
+        return outcome
 
     def _schedule_cancelled_review_reopen(
         self,
@@ -1439,16 +1449,28 @@ class DataInterpretationActionCoordinator:
         return InteractionOutcome.accepted("Confirmed dataset preview was scheduled.")
 
     def _review_state_from_review_result(
-        self, result, *, scan: dict[str, Any] | None = None
+        self,
+        result,
+        *,
+        scan: dict[str, Any] | None = None,
+        validated_preview: _InterpretationReviewState | None = None,
     ) -> _InterpretationReviewState:
         """Preview reuses the admitted scan and awaits a separate Validate."""
+        if validated_preview is not None:
+            return replace(
+                validated_preview,
+                decision=diagnostic_payload(result, "validation_decision"),
+                identity=self._published_review_identity(
+                    validated_preview.scan, validated_preview.candidate
+                ),
+            )
         candidate = diagnostic_payload(result, "candidate")
         decision: dict[str, Any] = {}
         if scan is None:
             scan = diagnostic_payload(result, "scan_result")
             decision = diagnostic_payload(result, "validation_decision")
         return _InterpretationReviewState(
-            scan=scan,
+            scan=dict(scan),
             preview=diagnostic_payload(result, "preview"),
             candidate=candidate,
             decision=decision,
@@ -1485,8 +1507,8 @@ class DataInterpretationActionCoordinator:
         if not result.failed:
             return None
         if loading is not None:
-            self._show_loading_error(loading, result.message)
-        elif capabilities.is_stale_publication_result(result):
+            return self._interaction_failure_outcome(result, result.message)
+        if capabilities.is_stale_publication_result(result):
             modal_presentation.show_warning(
                 self.panel,
                 "Review Data Import Again",

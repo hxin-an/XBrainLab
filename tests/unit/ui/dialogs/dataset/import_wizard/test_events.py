@@ -395,6 +395,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
         ),
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
+    dialog._step_titles[dialog.step_stack.currentIndex()] = "Assign classes"
 
     assert dialog._label_placement_needs_review() is True
     assert dialog.get_result()["confirmed"] is False

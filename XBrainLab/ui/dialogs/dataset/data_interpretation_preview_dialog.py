@@ -997,12 +997,12 @@ class DataInterpretationPreviewDialog(
         if not self.next_button.isEnabled():
             return
         current = self.step_stack.currentIndex()
-        title = self._step_titles[current]
-        if title == "Load Labels" and self._label_sources.changed:
+        targets = self._review_target_indices
+        if current == targets["Load Labels"] and self._label_sources.changed:
             self._resume_step_after_accept = "Review Metadata"
         elif refresh:
             self._resume_step_after_accept = "Match Labels"
-        elif title == "Match Labels" and self._all_review_actions_edited():
+        elif current == targets["Match Labels"] and self._all_review_actions_edited():
             self._resume_step_after_accept = "Review and Import"
         else:
             self._go_to_step(current + 1)
@@ -1949,7 +1949,7 @@ class DataInterpretationPreviewDialog(
         if not hasattr(self, "next_button"):
             return False
         current = self.step_stack.currentIndex()
-        matching = self._step_titles[current] == "Match Labels"
+        matching = current == self._review_target_indices["Match Labels"]
         refresh = matching and self._label_preview_requires_backend_refresh()
         if matching and not refresh and needs_review is None:
             needs_review = self._label_placement_needs_review()

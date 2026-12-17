@@ -736,6 +736,7 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
     dialog.add_label_folder_btn.click()
     assert "external-labels" in _group_text(dialog, "Load Labels")
 
+    dialog._step_titles[dialog.step_stack.currentIndex()] = "Choose label sources"
     button = dialog.skip_labels_btn if skip_labels else dialog.next_button
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
     qtbot.wait(0)

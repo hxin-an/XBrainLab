@@ -74,7 +74,6 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_service,
     get_application_service,
 )
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
@@ -1381,37 +1380,27 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     release_revalidation = Event()
     request.addfinalizer(release_revalidation.set)
 
-    def block_call(original, occurrence):
-        calls = 0
-
-        def run(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == occurrence:
-                revalidation_started.set()
-                if not release_revalidation.wait(timeout=20.0):
-                    raise TimeoutError(
-                        "Timed out waiting to release BIDS revalidation."
-                    )
-            return original(*args, **kwargs)
-
-        return run
-
-    if cancelled_phase == "preview":
-        monkeypatch.setattr(
-            data_interpretation_service,
-            "build_interpretation_candidate",
-            block_call(data_interpretation_service.build_interpretation_candidate, 2),
-        )
-    else:
-        command_service = data_interpretation_service.DataInterpretationCommandService
-        monkeypatch.setattr(
-            command_service,
-            "_prepare_validate_interpretation",
-            block_call(command_service._prepare_validate_interpretation, 1),
-        )
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
+    target = (
+        PreviewInterpretationCommand
+        if cancelled_phase == "preview"
+        else ValidateInterpretationCommand
+    )
+    prepare = service.interpretation.prepare_interpretation_discovery
+
+    def pause_first_revalidation(plan):
+        if isinstance(plan.command, target) and not revalidation_started.is_set():
+            revalidation_started.set()
+            if not release_revalidation.wait(timeout=20.0):
+                raise TimeoutError("Timed out waiting to release BIDS revalidation.")
+        return prepare(plan)
+
+    monkeypatch.setattr(
+        service.interpretation,
+        "prepare_interpretation_discovery",
+        pause_first_revalidation,
+    )
     driver = _WizardDriver(
         resolve_bids_values=True,
         source_picker="folder",
