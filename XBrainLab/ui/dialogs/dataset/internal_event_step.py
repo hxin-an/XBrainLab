@@ -415,7 +415,9 @@ class InternalEventStepMixin(WizardStepHost):
         payload = self._internal_event_preview_payload()
         training: list[dict[str, str]] = []
         other: list[dict[str, str]] = []
-        for code, raw, candidate, selected in self._internal_events(payload):
+        for code, raw, candidate in self._preview_event_rows(payload):
+            role = self._internal_event_user_roles.get(code)
+            selected = role == "class label" if role else candidate
             if selected != candidate:
                 evidence = "Changed by user"
             elif candidate:
@@ -438,31 +440,11 @@ class InternalEventStepMixin(WizardStepHost):
             rows.sort(key=lambda row: event_code_sort_key(row["code"]))
         return training, other
 
-    def _internal_events(
-        self, payload: dict[str, Any]
-    ) -> Iterable[tuple[str, dict[str, Any], bool, bool]]:
-        """Share the role decision without formatting table cells during submission."""
-        for candidate in (True, False):
-            for code, raw in self._preview_event_rows(payload, candidates=candidate):
-                role = self._internal_event_user_roles.get(code)
-                yield code, raw, candidate, role == "class label" if role else candidate
-
     def _current_internal_event_selection(self) -> dict[str, Any]:
-        """Keep the table's sort order, giving training labels priority on overlap."""
-        training: list[str] = []
-        other: list[str] = []
-        for code, _, _, selected in self._internal_events(
-            self._internal_event_preview_payload()
-        ):
-            (training if selected else other).append(code)
-        selected_codes = dict.fromkeys(
-            code.strip() for code in sorted(training, key=event_code_sort_key)
-        )
-        excluded = dict.fromkeys(
-            code.strip()
-            for code in sorted(other, key=event_code_sort_key)
-            if code.strip() not in selected_codes
-        )
+        """Use the displayed row order, giving training labels priority on overlap."""
+        training, other = self._internal_event_codes
+        selected_codes = dict.fromkeys(training)
+        excluded = dict.fromkeys(code for code in other if code not in selected_codes)
         return {
             "label_event_codes": list(selected_codes),
             "not_label_event_codes": list(excluded),
@@ -474,29 +456,28 @@ class InternalEventStepMixin(WizardStepHost):
         }
 
     def _preview_event_rows(
-        self, payload: dict[str, Any], *, candidates: bool
-    ) -> Iterable[tuple[str, dict[str, Any]]]:
-        """Use the same source codes for both sides of a role change."""
+        self, payload: dict[str, Any]
+    ) -> Iterable[tuple[str, dict[str, Any], bool]]:
+        """Read both source buckets before applying the user's role changes."""
+        training = payload.get("candidate_label_events") or payload.get(
+            "candidate_events"
+        )
         other = (
             payload.get("not_used_events")
             or payload.get("non_label_events")
             or payload.get("excluded_events")
         )
-        rows = (
-            (payload.get("candidate_label_events") or payload.get("candidate_events"))
-            if candidates
-            else other
-        )
-        if isinstance(rows, list) and rows:
-            for row in rows:
-                if isinstance(row, dict):
-                    code = internal_event_code_from_row(row)
-                    if code:
-                        yield code, row
-        elif candidates and not other:
-            # A map without event evidence supplies defaults *before* user choices.
+        if not other and not (isinstance(training, list) and training):
             for code, name in self._class_map_for_current_label_source().items():
-                yield code, {"class_name": name, "evidence": "Existing class map"}
+                yield code, {"class_name": name, "evidence": "Existing class map"}, True
+            return
+        for rows, candidate in ((training, True), (other, False)):
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and (
+                        code := internal_event_code_from_row(row)
+                    ):
+                        yield code, row, candidate
 
     def _internal_event_preview_payload(self) -> dict[str, Any]:
         payload = self.preview.get("internal_event_preview") or self.preview.get(

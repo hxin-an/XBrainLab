@@ -341,6 +341,25 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
     }
 
 
+def test_overlapping_event_codes_keep_table_order_and_training_priority(qtbot):
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
+        preview={
+            "internal_event_preview": {
+                "candidate_events": [_event(code, 1) for code in ("T", "10", "2")],
+                "excluded_events": [_event(code, 1) for code in ("9", "2", "3", "9")],
+            }
+        },
+        decision="needs_confirmation",
+    )
+    _show_step(dialog, "Match Labels", qtbot, show=True)
+    assert list(_visible_class_editors(dialog)) == ["2", "10", "T"]
+    selection = dialog.get_result()["choices"]["internal_event_selection"]
+    assert selection["label_event_codes"] == ["2", "10", "T"]
+    assert selection["not_label_event_codes"] == ["3", "9"]
+
+
 def _left_right_events():
     return {
         "candidate_label_events": [_event("769", 72), _event("770", 72)],

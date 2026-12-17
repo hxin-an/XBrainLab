@@ -1078,9 +1078,18 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
     ],
 )
 def test_changed_choices_reopen_fresh_review_without_applying(
-    handler, qtbot, monkeypatch, initial_step, decision, reopened_step
+    loading_import,
+    qtbot,
+    monkeypatch,
+    dismissed_previews,
+    initial_step,
+    decision,
+    reopened_step,
 ):
     """Only intermediate edits transfer the loading dialog to the new review."""
+    _window, handler, status = loading_import
+    messages: list[str] = []
+    status.messageChanged.connect(messages.append)
     coordinator = handler._data_interpretation
     refreshed = _review_state(18)
     if decision == "blocked":
@@ -1116,29 +1125,9 @@ def test_changed_choices_reopen_fresh_review_without_applying(
         ),
         publication=_review_publication(generation=18, candidate_id="candidate-1"),
     )
-    continuation = (
-        InteractionOutcome.cancelled("Preview closed.")
-        if initial_step
-        else InteractionOutcome.accepted("Review reopened.")
-    )
-    with (
-        patch.object(
-            import_flow, "show_status_message", wraps=import_flow.show_status_message
-        ) as status,
-        _record_handoff(
-            "edited-review", "preview_interpretation", enabled=bool(initial_step)
-        ) as terminal,
-        patch.object(
-            coordinator,
-            "_continue_data_interpretation_import",
-            return_value=continuation,
-        ) as reopen,
-        patch.object(
-            coordinator,
-            "_apply_interpretation_async",
-            wraps=coordinator._apply_interpretation_async,
-        ) as apply,
-    ):
+    with _record_handoff(
+        "edited-review", "preview_interpretation", enabled=bool(initial_step)
+    ) as terminal:
         outcome = coordinator._repreview_interpretation_async(
             source=source,
             choices=choices,
@@ -1147,28 +1136,24 @@ def test_changed_choices_reopen_fresh_review_without_applying(
         )
         assert outcome.status is InteractionStatus.ACCEPTED
         session = coordinator._loading_session
-        qtbot.waitUntil(lambda: reopen.called)
         if initial_step:
+            assert session is not None and session.dialog.isVisible()
             qtbot.waitUntil(lambda: bool(terminal))
-    apply.assert_not_called()
-    if initial_step:
-        [completion] = terminal
-        assert completion.status is InteractionCompletionStatus.CANCELLED
-        assert completion.message == "Preview closed."
-        assert session is not None
-        status.assert_called_once_with(
-            handler.panel, f"Import review updated · Continue in {reopened_step}", 7000
-        )
-        assert session.dialog.isVisible()
-    else:
-        assert session is None
-    reopen.assert_called_once_with(
-        source=source,
-        choices=choices,
-        review_state=refreshed,
-        initial_step=reopened_step,
-        loading_token=session.token if session else None,
-    )
+            [completion] = terminal
+            assert completion.status is InteractionCompletionStatus.CANCELLED
+            assert completion.message == "Data interpretation review was cancelled."
+            assert (
+                messages.count(f"Import review updated · Continue in {reopened_step}")
+                == 1
+            )
+        else:
+            assert session is None
+        qtbot.waitUntil(lambda: bool(dismissed_previews))
+
+    assert coordinator._loading_session is None
+    assert dismissed_previews == [
+        (refreshed.scan, refreshed.preview, refreshed.decision, choices, reopened_step)
+    ]
     assert commands == [
         call(
             PreviewInterpretationCommand(scan_id="scan-1", choices=choices),
@@ -1179,7 +1164,6 @@ def test_changed_choices_reopen_fresh_review_without_applying(
             expected_publication_generation=18,
         ),
     ]
-    coordinator._close_loading_dialog()
 
 
 def test_blocked_review_closes_without_a_second_error_dialog(
@@ -2061,6 +2045,34 @@ def active_loader(loading_import):
         yield window, coordinator, token
     finally:
         coordinator._close_loading_dialog(token)
+
+
+def test_loading_cancel_settles_if_worker_finishes_during_request(
+    visible_import, review_service
+):
+    """The presenter's synchronous refresh may deliver the only terminal signal."""
+    _window, handler, status = visible_import
+    coordinator = handler._data_interpretation
+    coordinator._open_loading_dialog(initial_step="", retry=lambda: None)
+    session = coordinator._loading_session
+    assert session is not None
+    registry = review_service.owned_work
+    operation = registry.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)
+    operation_id = operation.operation_id
+    registry.claim_start(operation_id)
+    registry.on_cancel(operation_id, lambda: registry.finish_cancelled(operation_id))
+    session.operation_id = operation_id
+    presenter = coordinator._ensure_operation_presenter()
+    assert presenter is not None
+    presenter.bind(operation_id)
+    messages: list[str] = []
+    status.messageChanged.connect(messages.append)
+
+    session.dialog.cancel_button.click()
+
+    assert presenter.active_operation_id is None
+    assert coordinator._loading_session is None
+    assert messages.count("Dataset import cancelled") == 1
 
 
 def test_loading_dialog_projects_owned_operation_kind(active_loader) -> None:

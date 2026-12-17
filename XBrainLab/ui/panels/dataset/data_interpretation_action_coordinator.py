@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -134,7 +134,6 @@ class _LoadingSession:
     dialog: Any
     token: object
     operation_id: str | None = None
-    cancel_operation_id: str | None = None
 
 
 class DataInterpretationActionCoordinator:
@@ -194,8 +193,13 @@ class DataInterpretationActionCoordinator:
 
     def _cancel_loading_dialog(self, token: object) -> None:
         session = self._loading_session
-        if session is None or session.token is not token:
+        if session is None or session.token is not token or session.dialog is None:
             return
+        # request_cancel() refreshes the presenter synchronously. Detach first
+        # so even a terminal signal delivered inside that call settles this session.
+        dialog = session.dialog
+        session.dialog = None
+        dialog.deleteLater()
         operation_id = session.operation_id
         cancel_requested = False
         if operation_id is not None:
@@ -207,18 +211,8 @@ class DataInterpretationActionCoordinator:
                     self.panel,
                     operation_id,
                 )
-            if cancel_requested:
-                session.cancel_operation_id = operation_id
-        dialog = session.dialog
-        # Retain the session's operation identity until its terminal snapshot
-        # arrives, so a successful modal cancellation still receives exactly
-        # one status outcome without keeping a dead dialog alive.
-        if operation_id is None or not cancel_requested:
+        if not cancel_requested and self._loading_session is session:
             self._loading_session = None
-        else:
-            session.dialog = None
-        if dialog is not None:
-            dialog.deleteLater()
 
     @property
     def is_busy(self) -> bool:
@@ -280,13 +274,15 @@ class DataInterpretationActionCoordinator:
     ) -> None:
         """Settle cancellation initiated from the modal import surface."""
         session = self._loading_session
-        if session is None or operation_id != session.cancel_operation_id:
+        if (
+            session is None
+            or session.dialog is not None
+            or operation_id != session.operation_id
+        ):
             return
-        session.cancel_operation_id = None
+        self._loading_session = None
         if phase == "cancelled":
             self._show_status("Dataset import cancelled")
-        if session.dialog is None:
-            self._loading_session = None
 
     def _close_loading_dialog(self, token: object | None = None) -> None:
         session = self._loading_session
@@ -730,16 +726,13 @@ class DataInterpretationActionCoordinator:
                     decision_reason(review_state.decision)
                 )
 
-            def _retry_cancelled_apply() -> InteractionOutcome:
-                return self.review_current_import(
-                    initial_step="Review and Import",
-                    expected_identity=review_state.identity,
-                )
-
             return self._apply_interpretation_async(
                 review_state,
                 dialog_result,
-                retry_cancelled_apply=_retry_cancelled_apply,
+                retry_cancelled_apply=lambda: self.review_current_import(
+                    initial_step="Review and Import",
+                    expected_identity=review_state.identity,
+                ),
             )
 
         return self._close_accepted_review(dialog, _continue_after_review)
@@ -916,21 +909,17 @@ class DataInterpretationActionCoordinator:
             if presenter is not None:
                 presenter.bind(operation_id, stage="Preparing selected EEG data")
             session = self._loading_session
-            if session is not None and session.token is loading_token:
+            if (
+                session is not None
+                and session.token is loading_token
+                and session.dialog is not None
+            ):
                 session.operation_id = operation_id
                 sidebar = getattr(self.panel, "sidebar", None)
                 cancel_button = getattr(sidebar, "import_cancel_btn", None)
                 if cancel_button is not None:
                     cancel_button.setVisible(False)
-                dialog = session.dialog
-                progress_bar = getattr(dialog, "progress_bar", None)
-                if progress_bar is not None:
-                    progress_bar.setProperty("operationId", operation_id)
-                    progress_bar.setProperty("operationKind", "")
-                    progress_bar.setProperty("stage", "Preparing selected EEG data")
-                    progress_bar.setProperty("progress", "indeterminate")
-                    progress_bar.setProperty("indeterminate", True)
-                    progress_bar.setProperty("operationPhase", "pending")
+                session.dialog.set_operation(operation_id)
 
         # Even loading.show() may deliver Stop before we reach the runner.
         available = self._import_context_is_available(loading_token)
@@ -970,35 +959,18 @@ class DataInterpretationActionCoordinator:
         session = self._loading_session
         if session is None or session.operation_id != operation_id:
             return
-        dialog = session.dialog
+        if session.dialog is None:
+            return
         raw_phase = getattr(snapshot, "phase", "running")
         phase = str(getattr(raw_phase, "value", raw_phase))
         raw_kind = getattr(snapshot, "kind", "")
-        kind = str(getattr(raw_kind, "value", raw_kind) or "")
-        title = self._loading_phase_title(kind)
-        detail = (
-            "Cancelling safely…"
-            if bool(getattr(snapshot, "cancel_requested", False))
-            or phase == "cancelling"
-            else "Working…"
+        session.dialog.set_operation(
+            operation_id,
+            kind=str(getattr(raw_kind, "value", raw_kind) or ""),
+            phase=phase,
+            cancelling=bool(getattr(snapshot, "cancel_requested", False))
+            or phase == "cancelling",
         )
-        set_stage = getattr(dialog, "set_stage", None)
-        if callable(set_stage):
-            set_stage(title, detail)
-        progress_bar = getattr(dialog, "progress_bar", None)
-        if progress_bar is not None:
-            progress_bar.setProperty("operationId", operation_id)
-            progress_bar.setProperty("operationKind", kind)
-            progress_bar.setProperty("stage", title)
-            progress_bar.setProperty("progress", "indeterminate")
-            progress_bar.setProperty("indeterminate", True)
-            progress_bar.setProperty("operationPhase", phase)
-
-    @staticmethod
-    def _loading_phase_title(kind: str) -> str:
-        if kind == "import_apply":
-            return "Importing reviewed EEG data"
-        return "Checking selected EEG data"
 
     def _start_interpretation_review_async(
         self,
@@ -1156,18 +1128,17 @@ class DataInterpretationActionCoordinator:
                 return _terminal(failure)
 
             try:
-                state = self._review_state_from_parts(
-                    scan=scan,
-                    preview=preview_state.preview
-                    if preview_state
-                    else diagnostic_payload(result, "preview"),
-                    candidate=preview_state.candidate
-                    if preview_state
-                    else diagnostic_payload(result, "candidate"),
-                    decision=diagnostic_payload(result, "validation_decision")
-                    if preview_state
-                    else {},
-                )
+                if preview_state is None:
+                    state = self._review_state_from_review_result(result, scan=scan)
+                else:
+                    # Validate publishes a new generation for the same candidate.
+                    state = replace(
+                        preview_state,
+                        decision=diagnostic_payload(result, "validation_decision"),
+                        identity=self._published_review_identity(
+                            scan, preview_state.candidate
+                        ),
+                    )
             except (
                 ApplicationError,
                 ControllerCompatibilityUnavailableError,
@@ -1578,25 +1549,25 @@ class DataInterpretationActionCoordinator:
         return InteractionOutcome.accepted("Confirmed dataset preview was scheduled.")
 
     def _review_state_from_review_result(
-        self,
-        review_result,
+        self, result, *, scan: dict[str, Any] | None = None
     ) -> _InterpretationReviewState:
-        candidate = diagnostic_payload(review_result, "candidate")
-        return self._review_state_from_parts(
-            scan=diagnostic_payload(review_result, "scan_result"),
-            preview=diagnostic_payload(review_result, "preview"),
+        """Preview reuses the admitted scan and awaits a separate Validate."""
+        candidate = diagnostic_payload(result, "candidate")
+        decision: dict[str, Any] = {}
+        if scan is None:
+            scan = diagnostic_payload(result, "scan_result")
+            decision = diagnostic_payload(result, "validation_decision")
+        return _InterpretationReviewState(
+            scan=scan,
+            preview=diagnostic_payload(result, "preview"),
             candidate=candidate,
-            decision=diagnostic_payload(review_result, "validation_decision"),
+            decision=decision,
+            identity=self._published_review_identity(scan, candidate),
         )
 
-    def _review_state_from_parts(
-        self,
-        *,
-        scan: dict[str, Any],
-        preview: dict[str, Any],
-        candidate: dict[str, Any],
-        decision: dict[str, Any],
-    ) -> _InterpretationReviewState:
+    def _published_review_identity(
+        self, scan: dict[str, Any], candidate: dict[str, Any]
+    ) -> InterpretationReviewIdentity:
         scan_id = optional_payload_id(scan, "scan_id")
         candidate_id = optional_payload_id(candidate, "candidate_id")
         if scan_id is None or candidate_id is None:
@@ -1616,13 +1587,7 @@ class DataInterpretationActionCoordinator:
             candidate_id=candidate_id,
         )
         identity.require_publication(publication)
-        return _InterpretationReviewState(
-            scan=scan,
-            preview=preview,
-            candidate=candidate,
-            identity=identity,
-            decision=decision,
-        )
+        return identity
 
     def _command_failure(
         self, result, title: str, *, loading_token: object | None = None
@@ -1737,9 +1702,8 @@ class DataInterpretationActionCoordinator:
         if len(filepaths) == 1:
             return filepaths[0], {}
 
-        parents = [str(Path(path).expanduser().parent) for path in filepaths]
-        unique_parents = sorted(set(parents))
-        source_path = unique_parents[0] if len(unique_parents) == 1 else filepaths[0]
+        parents = {str(Path(path).expanduser().parent) for path in filepaths}
+        source_path = parents.pop() if len(parents) == 1 else filepaths[0]
         return source_path, {"selected_eeg_files": list(filepaths)}
 
     @staticmethod

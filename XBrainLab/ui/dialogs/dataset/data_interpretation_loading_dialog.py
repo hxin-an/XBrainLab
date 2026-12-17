@@ -15,6 +15,8 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
+from XBrainLab.ui.dialogs.dataset.wizard_state import WIZARD_STEPS
+from XBrainLab.ui.status import IMPORT_APPLY_STATUS_LABEL, IMPORT_REVIEW_STATUS_LABEL
 from XBrainLab.ui.styles.theme import Theme
 
 
@@ -22,15 +24,6 @@ class DataInterpretationLoadingDialog(BaseDialog):
     """Keep the wizard visible while source review runs off the UI thread."""
 
     retry_requested = pyqtSignal()
-
-    _STEP_TITLES = (
-        "Choose EEG Data",
-        "Load Labels",
-        "Review Metadata",
-        "Match Labels",
-        "Review and Import",
-    )
-    _COMPACT_STEP_TITLES = ("EEG", "Labels", "Details", "Match", "Review")
 
     def __init__(self, parent=None, *, initial_step: str = "") -> None:
         self.initial_step = str(initial_step or "").strip()
@@ -59,8 +52,15 @@ class DataInterpretationLoadingDialog(BaseDialog):
         steps = QHBoxLayout()
         steps.setContentsMargins(0, 0, 0, 0)
         steps.setSpacing(8)
-        active_index = self._active_step_index()
-        for index, title in enumerate(self._STEP_TITLES):
+        active_index = next(
+            (
+                i
+                for i, (title, _) in enumerate(WIZARD_STEPS)
+                if title == self.initial_step
+            ),
+            0,
+        )
+        for index, (title, _) in enumerate(WIZARD_STEPS):
             label = QLabel(f"{index + 1}. {title}")
             label.setObjectName("DataImportLoadingStep")
             label.setProperty(
@@ -97,12 +97,9 @@ class DataInterpretationLoadingDialog(BaseDialog):
         # MainWindow status surface. Both expose the same public operation
         # properties, but only one is the active user context at a time.
         self.progress_bar.setObjectName("DataImportLoadingProgress")
-        self.progress_bar.setProperty("operationId", "")
-        self.progress_bar.setProperty("operationKind", "")
-        self.progress_bar.setProperty("stage", "Preparing selected EEG data")
+        self.set_operation("")
         self.progress_bar.setProperty("progress", "indeterminate")
         self.progress_bar.setProperty("indeterminate", True)
-        self.progress_bar.setProperty("operationPhase", "pending")
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setMinimumHeight(8)
@@ -186,36 +183,40 @@ class DataInterpretationLoadingDialog(BaseDialog):
         )
         self.retry_requested.emit()
 
-    def _active_step_index(self) -> int:
-        try:
-            return self._STEP_TITLES.index(self.initial_step)
-        except ValueError:
-            return 0
+    def set_operation(
+        self,
+        operation_id: str,
+        *,
+        kind: str | None = None,
+        phase: str = "pending",
+        cancelling: bool = False,
+    ) -> None:
+        """Bind a pending operation or render a presenter snapshot."""
+        title = "Preparing selected EEG data"
+        if kind is not None:
+            title = (
+                IMPORT_APPLY_STATUS_LABEL
+                if kind == "import_apply"
+                else IMPORT_REVIEW_STATUS_LABEL
+            )
+            self.set_stage(title, "Cancelling safely…" if cancelling else "Working…")
+        self.progress_bar.setProperty("operationId", operation_id)
+        self.progress_bar.setProperty("operationKind", kind or "")
+        self.progress_bar.setProperty("stage", title)
+        self.progress_bar.setProperty("operationPhase", phase)
 
     def _sync_step_text(self) -> None:
         if not self.step_labels:
             return
-        full = tuple(
-            f"{index}. {title}" for index, title in enumerate(self._STEP_TITLES, 1)
-        )
-        compact = tuple(
-            f"{index}. {title}"
-            for index, title in enumerate(self._COMPACT_STEP_TITLES, 1)
-        )
+        labels = tuple(zip(self.step_labels, WIZARD_STEPS, strict=True))
         use_compact = any(
             label.contentsRect().width() > 0
-            and label.fontMetrics().horizontalAdvance(text)
+            and label.fontMetrics().horizontalAdvance(f"{index}. {title}")
             > label.contentsRect().width()
-            for label, text in zip(self.step_labels, full, strict=True)
+            for index, (label, (title, _)) in enumerate(labels, 1)
         )
-        for label, full_text, compact_text, title in zip(
-            self.step_labels,
-            full,
-            compact,
-            self._STEP_TITLES,
-            strict=True,
-        ):
-            label.setText(compact_text if use_compact else full_text)
+        for index, (label, (title, compact)) in enumerate(labels, 1):
+            label.setText(f"{index}. {compact if use_compact else title}")
             label.setToolTip(title if use_compact else "")
 
     def _apply_style(self) -> None:

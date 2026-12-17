@@ -11,6 +11,14 @@ from XBrainLab.backend.load_data.path_identity import (
     path_basename,
 )
 
+WIZARD_STEPS = (
+    ("Choose EEG Data", "EEG"),
+    ("Load Labels", "Labels"),
+    ("Review Metadata", "Details"),
+    ("Match Labels", "Match"),
+    ("Review and Import", "Review"),
+)
+
 
 def _source_key(path: str) -> str:
     return normalized_path_identity(path).rstrip("/")
@@ -220,6 +228,9 @@ class WizardStepHost:
 
     if TYPE_CHECKING:
         _label_sources: LabelSourceState
+        _original_class_names: dict[str, str]
+        _target_event_code_selection: list[str] | None
+        _internal_event_codes: tuple[tuple[str, ...], tuple[str, ...]]
 
         def _set_skip_labels(self, skip: bool) -> None: ...
         def _edited_choices(self) -> dict[str, Any]: ...

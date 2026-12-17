@@ -54,7 +54,7 @@ from XBrainLab.ui.dialogs.dataset.review_import_step import (
     ReviewImportStepMixin,
 )
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
-from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
+from XBrainLab.ui.dialogs.dataset.wizard_state import WIZARD_STEPS, LabelSourceState
 from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
 from XBrainLab.ui.styles.theme import Theme
 from XBrainLab.ui.table_sizing import scaled_column_widths
@@ -139,6 +139,7 @@ class DataInterpretationPreviewDialog(
         self._internal_event_user_roles = (
             self._staged_internal_event_roles_from_choices(self._initial_choices)
         )
+        self._internal_event_codes: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
         self._internal_class_name_edits: dict[str, str] = {}
         # An empty selection explicitly clears all targets. None follows defaults.
         self._target_event_code_selection: list[str] | None = None
@@ -190,15 +191,7 @@ class DataInterpretationPreviewDialog(
         stepper_layout = QHBoxLayout()
         stepper_layout.setContentsMargins(0, 0, 0, 0)
         stepper_layout.setSpacing(8)
-        steps = (
-            ("Choose EEG Data", "EEG", self._build_source_step),
-            ("Load Labels", "Labels", self._build_load_labels_step),
-            ("Review Metadata", "Details", self._build_metadata_step),
-            ("Match Labels", "Match", self._build_match_labels_step),
-            ("Review and Import", "Review", self._build_review_step),
-        )
-        self._step_titles = [title for title, _, _ in steps]
-        self._compact_step_titles = [compact for _, compact, _ in steps]
+        self._step_titles = [title for title, _ in WIZARD_STEPS]
         self.step_labels: list[QLabel] = []
         for index, title in enumerate(self._step_titles, start=1):
             step_label = QLabel(f"{index}. {title}")
@@ -214,7 +207,14 @@ class DataInterpretationPreviewDialog(
         self.step_stack = _CurrentStepStackedWidget(self)
         self.step_stack.setObjectName("DataImportWizardSteps")
         self._review_target_indices: dict[str, int] = {}
-        for title, _, build in steps:
+        builders = (
+            self._build_source_step,
+            self._build_load_labels_step,
+            self._build_metadata_step,
+            self._build_match_labels_step,
+            self._build_review_step,
+        )
+        for title, build in zip(self._step_titles, builders, strict=True):
             panel = QWidget()
             panel.setObjectName("DataImportStepPanel")
             layout = QVBoxLayout(panel)
@@ -688,9 +688,7 @@ class DataInterpretationPreviewDialog(
 
         details = self._event_role_items or self._original_class_names
         self.internal_event_card.setVisible(
-            not external
-            and not details
-            and not any(self._internal_events(self._internal_event_preview_payload()))
+            not external and not details and not any(self._internal_event_codes)
         )
         self.event_group.setVisible(
             (bool(details) or self.event_layout.count() > 1)
@@ -735,21 +733,27 @@ class DataInterpretationPreviewDialog(
             and self.event_value_editor is not None
             and self.event_value_editor.has_rows()
         )
-        rows = self._internal_event_rows() if internal and not unread_bids else None
+        # Source and role changes rebuild both groups. Class name edits only
+        # change the editor text, so submission can reuse the sorted codes.
+        training, other = self._internal_event_rows() if internal else ([], [])
+        self._internal_event_codes = (
+            tuple(row["code"].strip() for row in training),
+            tuple(row["code"].strip() for row in other),
+        )
         if not value_editor and not unread_bids:
             names = self._class_map_for_current_label_source()
             if names:
                 self._original_class_names = dict(
                     sorted(names.items(), key=lambda item: item[0].casefold())
                 )
-            elif rows is None or not rows[0]:
+            elif not training:
                 # The role tree is only used if there are no training rows.
                 self._populate_event_tree()
         self._configure_tree(self.event_tree)
         self._fit_event_tree_height()
         self.event_tree.setVisible(bool(self._event_role_items))
-        if rows is not None:
-            self._build_internal_event_rules_view(*rows)
+        if internal and not unread_bids:
+            self._build_internal_event_rules_view(training, other)
             # Newly inserted rows enter the layout on the next Qt event turn.
             if self.isVisible():
                 QTimer.singleShot(0, self._sync_scroll_policy)
@@ -1215,7 +1219,7 @@ class DataInterpretationPreviewDialog(
         for index, (label, title) in enumerate(
             zip(self.step_labels, self._step_titles, strict=True)
         ):
-            caption = self._compact_step_titles[index] if compact else title
+            caption = WIZARD_STEPS[index][1] if compact else title
             text = f"{index + 1}. {caption}"
             label.setText(self._elide_step_label_text(label, text) if compact else text)
             label.setToolTip(title if compact else "")
@@ -1689,17 +1693,18 @@ class DataInterpretationPreviewDialog(
     def _staged_internal_event_roles_from_choices(
         choices: dict[str, Any],
     ) -> dict[str, str]:
-        roles: dict[str, str] = {}
         raw_selection = choices.get("internal_event_selection")
         selection = raw_selection if isinstance(raw_selection, dict) else {}
-        for code in selection.get("label_event_codes", []) or []:
-            code_text = str(code).strip()
-            if code_text:
-                roles[code_text] = "class label"
-        for code in selection.get("not_label_event_codes", []) or []:
-            code_text = str(code).strip()
-            if code_text:
-                roles[code_text] = "not a label"
+        roles = selected_event_roles(
+            {
+                key: [
+                    text
+                    for code in selection.get(key) or []
+                    if (text := str(code).strip())
+                ]
+                for key in ("label_event_codes", "not_label_event_codes")
+            }
+        )
         raw_roles = choices.get("event_roles")
         if isinstance(raw_roles, dict):
             for code, role in raw_roles.items():
