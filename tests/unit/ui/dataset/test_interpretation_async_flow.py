@@ -27,6 +27,7 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     ChangedState,
+    CommandName,
     CommandResult,
     ErrorType,
     PreviewInterpretationCommand,
@@ -274,9 +275,22 @@ def test_catalog_scan_can_be_cancelled_before_worker_starts(
     subjects.assert_not_called()
 
 
-def test_label_source_change_invalidates_decisions_from_previous_carrier_set():
-    choices = DataInterpretationActionCoordinator._choices_after_label_source_change(
+def test_label_source_change_invalidates_decisions_from_previous_carrier_set(
+    pending_import, monkeypatch
+):
+    handler, _, execute = pending_import
+    _submit_preview_dialog(
+        monkeypatch,
         {
+            "label_sources_changed": True,
+            "label_sources": ["/labels/new.mat"],
+            "resume_step": "Match Labels",
+        },
+    )
+    handler._data_interpretation._continue_data_interpretation_import(
+        source=_ReviewSource("/eeg", "bids", ("/labels/old.mat",)),
+        review_state=_review_state(17),
+        choices={
             "skip_labels": True,
             "selected_eeg_files": ["/eeg/A01T.gdf"],
             "metadata_overrides": {"A01T.gdf": {"subject": "01"}},
@@ -289,15 +303,23 @@ def test_label_source_change_invalidates_decisions_from_previous_carrier_set():
             "required_label_carriers": ["/labels/old.mat"],
             "label_carrier_choices": {"/labels/old.mat": {"label_field": "classlabel"}},
             "label_carrier_remap": {"/labels/old.mat": "/labels/new.mat"},
-        }
+        },
     )
 
-    assert choices == {
-        "skip_labels": True,
-        "selected_eeg_files": ["/eeg/A01T.gdf"],
-        "metadata_overrides": {"A01T.gdf": {"subject": "01"}},
-        "excluded_label_carriers": ["/labels/rejected.mat"],
-    }
+    _drain_deferred_deletes()
+    execute.assert_called_once()
+    assert execute.call_args.kwargs["expected_publication_generation"] == 17
+    assert execute.call_args.args[1] == ReviewInterpretationCommand(
+        "/eeg",
+        source_hint="bids",
+        label_sources=["/labels/new.mat"],
+        choices={
+            "skip_labels": True,
+            "selected_eeg_files": ["/eeg/A01T.gdf"],
+            "metadata_overrides": {"A01T.gdf": {"subject": "01"}},
+            "excluded_label_carriers": ["/labels/rejected.mat"],
+        },
+    )
 
 
 def _review_publication(
@@ -737,7 +759,7 @@ def test_edited_review_checks_the_admitted_scan_before_apply(
         }
     _submit_edit(monkeypatch, handler, choices, resume_step)
     execute.assert_called_once()
-    command = execute.call_args.args[0]
+    command = execute.call_args.args[1]
     assert isinstance(command, PreviewInterpretationCommand)
     assert command.scan_id == "scan-1"
     assert command.choices == choices
@@ -748,7 +770,6 @@ def test_edited_review_checks_the_admitted_scan_before_apply(
     if loading:
         assert loading.dialog.isVisible()
         assert loading.dialog.status_title.text() == "Checking selected EEG data"
-    assert (execute.call_args.kwargs["loading_token"] is not None) == bool(resume_step)
 
 
 @pytest.mark.parametrize("resume_step", ["", "Review and Import"])
@@ -792,7 +813,7 @@ def test_review_continuation_survives_gc_before_deferred_delete(
     )
     monkeypatch.setattr(
         coordinator,
-        "_repreview_interpretation_async",
+        "_prepare_review_async",
         lambda **_kwargs: _continued("repreview"),
     )
     outcome = coordinator._continue_data_interpretation_import(
@@ -826,11 +847,9 @@ def pending_import(handler, monkeypatch):
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
+    execute = MagicMock(return_value=True)
     monkeypatch.setattr(
-        handler._data_interpretation,
-        "_execute_interpretation_command_async",
-        execute,
+        application_capabilities, "execute_application_command_async", execute
     )
     yield handler, statuses, execute
     handler._data_interpretation._close_loading_dialog()
@@ -883,7 +902,7 @@ def test_import_review_worker_keeps_private_sources_out_of_loading_text(
 ):
     handler, _, execute = pending_import
     coordinator = handler._data_interpretation
-    coordinator._start_interpretation_review_async("/data", "file", {}, [])
+    coordinator._prepare_review_async(source=_ReviewSource("/data", "file"), choices={})
     execute.call_args.kwargs["on_error"](error)
     dialog = coordinator._loading_session.dialog
     message = dialog.status_detail.text()
@@ -999,22 +1018,24 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
 
     _use_preview_dialog(monkeypatch, ConfirmDraft)
     if cancelled_phase:
-        method = (
-            "_prepare_preview_interpretation"
-            if cancelled_phase == "preview"
-            else "_prepare_validate_interpretation"
-        )
-        prepare = getattr(DataInterpretationCommandService, method)
+        prepare = DataInterpretationCommandService.prepare_interpretation_discovery
         should_cancel = True
 
-        def cancel_once(owner, command):
+        def cancel_once(owner, plan):
             nonlocal should_cancel
-            if should_cancel:
+            if (
+                should_cancel
+                and plan.command.name.value == f"{cancelled_phase}_interpretation"
+            ):
                 should_cancel = False
                 raise OwnedOperationCancelledError("test-cancel", cancelled_phase)
-            return prepare(owner, command)
+            return prepare(owner, plan)
 
-        monkeypatch.setattr(DataInterpretationCommandService, method, cancel_once)
+        monkeypatch.setattr(
+            DataInterpretationCommandService,
+            "prepare_interpretation_discovery",
+            cancel_once,
+        )
 
     review = coordinator._review_state_from_review_result(initial)
     monkeypatch.setattr(service, "execute", record)
@@ -1025,11 +1046,11 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
     observe = pause_eeg_read() if cancelled_phase is None else None
     with _record_handoff("edited-bids", "preview_interpretation") as terminal:
         if entrypoint == "final_review":
-            outcome = coordinator._start_interpretation_review_async(
-                str(root), "bids", original, []
+            outcome = coordinator._prepare_review_async(
+                source=_ReviewSource(str(root), "bids"), choices=original
             )
         else:
-            outcome = coordinator._repreview_interpretation_async(
+            outcome = coordinator._prepare_review_async(
                 **common, choices=revised, initial_step="Review and Import"
             )
     assert outcome.status is InteractionStatus.ACCEPTED
@@ -1128,7 +1149,7 @@ def test_changed_choices_reopen_fresh_review_without_applying(
     with _record_handoff(
         "edited-review", "preview_interpretation", enabled=bool(initial_step)
     ) as terminal:
-        outcome = coordinator._repreview_interpretation_async(
+        outcome = coordinator._prepare_review_async(
             source=source,
             choices=choices,
             review_state=_review_state(17),
@@ -1239,7 +1260,7 @@ def test_repreview_cancel_reopens_the_preserved_label_draft(
     step = "Load Labels" if restoring else "Match Labels"
     review_state = _review_state(17)
     source = _ReviewSource("/data", "bids", ("events.tsv",))
-    outcome = coordinator._repreview_interpretation_async(
+    outcome = coordinator._prepare_review_async(
         source=source,
         choices=deepcopy(choices),
         review_state=deepcopy(review_state),
@@ -1247,32 +1268,12 @@ def test_repreview_cancel_reopens_the_preserved_label_draft(
     )
 
     assert outcome.status is InteractionStatus.ACCEPTED
-    with (
-        patch.object(
-            coordinator,
-            "_schedule_cancelled_review_reopen",
-            wraps=coordinator._schedule_cancelled_review_reopen,
-        ) as reopened,
-        patch.object(
-            coordinator,
-            "_continue_data_interpretation_import",
-            wraps=coordinator._continue_data_interpretation_import,
-        ) as continue_flow,
-    ):
-        cancelled = execute.call_args.kwargs["on_result"](
-            _cancelled_result("preview_interpretation")
-        )
-        assert cancelled.status is InteractionStatus.ACCEPTED
-        assert not dismissed_previews
-        qtbot.waitUntil(lambda: bool(dismissed_previews))
-
-    reopened.assert_called_once()
-    assert (
-        reopened.call_args.kwargs["cancelled_message"] == "The operation was cancelled."
+    cancelled = execute.call_args.kwargs["on_result"](
+        _cancelled_result("preview_interpretation")
     )
-    continue_flow.assert_called_once()
-    assert continue_flow.call_args.kwargs["source"] == source
-    assert continue_flow.call_args.kwargs["pending_identity"] == review_state.identity
+    assert cancelled.status is InteractionStatus.ACCEPTED
+    assert not dismissed_previews
+    qtbot.waitUntil(lambda: bool(dismissed_previews))
     assert dismissed_previews == [
         (
             review_state.scan,
@@ -1315,7 +1316,7 @@ def test_repreview_cancelled_worker_queues_exact_match_labels_reopen(
         _review_state(17),
         decision={"candidate_id": "candidate-1", "decision": "safe", "keep": True},
     )
-    outcome = coordinator._repreview_interpretation_async(
+    outcome = coordinator._prepare_review_async(
         source=_ReviewSource("/data/source", "bids", ("events.tsv",)),
         choices=choices,
         review_state=review_state,
@@ -1638,7 +1639,7 @@ def test_stop_in_modal_does_not_resume_an_abandoned_import(
             )
         )
         return coordinator._resource_preflight_outcome(
-            result, retry=proceed, applying=applying
+            result, retry=proceed, command=CommandName(result.command_name)
         )
 
     returned = []
@@ -1658,7 +1659,7 @@ def test_stop_in_modal_does_not_resume_an_abandoned_import(
 
 
 @pytest.mark.parametrize("stage", ["review", "retry", "reopen"])
-@pytest.mark.parametrize("teardown", ["closing", "deleted"])
+@pytest.mark.parametrize("teardown", ["closing", "deleted", "replaced"])
 @pytest.mark.parametrize("handoff", [True, False])
 def test_deferred_import_stops_when_its_surface_closes(qtbot, stage, teardown, handoff):
     window = QMainWindow()
@@ -1693,15 +1694,22 @@ def test_deferred_import_stops_when_its_surface_closes(qtbot, stage, teardown, h
     else:
         assert schedule(None).status is InteractionStatus.ACCEPTED
     assert terminal == []
-    if teardown == "deleted":
+    if teardown == "replaced":
+        coordinator._open_loading_dialog(initial_step="", retry=lambda: None)
+    elif teardown == "deleted":
         panel.deleteLater()
     else:
         cast(Any, window)._closing_in_progress = True
     _drain_deferred_deletes()
+    if teardown == "replaced":
+        coordinator._close_loading_dialog()
     assert resumed == []
-    assert [event.status for event in terminal] == (
-        [InteractionCompletionStatus.FAILED] if handoff else []
+    expected = (
+        InteractionCompletionStatus.CANCELLED
+        if teardown == "replaced"
+        else InteractionCompletionStatus.FAILED
     )
+    assert [event.status for event in terminal] == ([expected] if handoff else [])
 
 
 def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
@@ -1721,7 +1729,9 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
     monkeypatch.setattr(coordinator, "review_current_import", reopen)
     _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": {}})
     with _record_handoff("cancel-reopen", "apply_interpretation") as terminal:
-        outcome = coordinator._start_interpretation_review_async(source, "bids", {}, [])
+        outcome = coordinator._prepare_review_async(
+            source=_ReviewSource(source, "bids"), choices={}
+        )
     assert outcome.status is InteractionStatus.ACCEPTED
     qtbot.waitUntil(
         lambda: bool(terminal)
@@ -1892,7 +1902,7 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
         def __init__(self, parent, **kwargs):
             current = coordinator._loading_session
             assert current is not None
-            loading_at_preview.append((current.token, current.dialog.isVisible()))
+            loading_at_preview.append((current, current.dialog.isVisible()))
             super().__init__(parent, **kwargs)
 
         def exec(self):
@@ -1919,8 +1929,8 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
             return _successful_review_result()
 
         monkeypatch.setattr(review_service, "execute", late_success)
-    outcome = coordinator._start_interpretation_review_async(
-        str(rest_eeg), "auto", {}, []
+    outcome = coordinator._prepare_review_async(
+        source=_ReviewSource(str(rest_eeg), "auto"), choices={}
     )
     assert outcome.status is InteractionStatus.ACCEPTED
     assert statuses == ["Preparing selected EEG data..."]
@@ -1965,7 +1975,7 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
             == "cancelled"
         )
     else:
-        assert loading_at_preview == [(session.token, True)]
+        assert loading_at_preview == [(session, True)]
         assert coordinator._loading_session is None
         assert statuses == ["Preparing selected EEG data...", "Import review ready."]
 
@@ -2022,8 +2032,8 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
             return {}
 
     _use_preview_dialog(monkeypatch, _SlowPreviewDialog)
-    outcome = handler._data_interpretation._start_interpretation_review_async(
-        str(rest_eeg), "auto", {}, []
+    outcome = handler._data_interpretation._prepare_review_async(
+        source=_ReviewSource(str(rest_eeg), "auto"), choices={}
     )
 
     assert outcome is not None
@@ -2095,7 +2105,7 @@ def _continue_loading_review(coordinator, token):
         source=_ReviewSource("/data", "bids"),
         choices={},
         review_state=_review_state(),
-        loading_token=token,
+        loading=token,
     )
 
 
@@ -2115,7 +2125,7 @@ def test_preview_constructor_failure_keeps_recoverable_loading_error(
 
     assert outcome.status is InteractionStatus.FAILED
     assert coordinator._loading_session is not None
-    assert coordinator._loading_session.token is token
+    assert coordinator._loading_session is token
     assert coordinator._loading_session.dialog is loading
     assert loading.isVisible()
     assert loading.status_title.text() == "Import review could not be prepared"
@@ -2254,8 +2264,11 @@ def test_review_retries_only_with_an_applicable_challenge(
         # Observe the coordinator only. The actual wizard queues layout timers.
         patch.object(import_flow, "QTimer", wraps=QTimer) as timer,
     ):
-        outcome = coordinator._start_interpretation_review_async(
-            initial.source_path, "auto", {}, initial.label_sources
+        outcome = coordinator._prepare_review_async(
+            source=_ReviewSource(
+                initial.source_path, "auto", tuple(initial.label_sources)
+            ),
+            choices={},
         )
         assert outcome.status is InteractionStatus.ACCEPTED
         qtbot.waitUntil(lambda: bool(dismissed_previews) or bool(modal_alerts))
@@ -2567,7 +2580,7 @@ def test_recipe_remap_requires_review_of_replacement_before_import(
 
 
 def test_changed_choices_repreview_retries_with_receipt_before_validation(
-    handler, qtbot, monkeypatch
+    handler, qtbot, monkeypatch, dismissed_previews
 ):
     coordinator = handler._data_interpretation
     expected_receipt = "preview-receipt-1"
@@ -2583,23 +2596,23 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
     )
     questions = _answer_resource_question(monkeypatch)
 
-    accepted = []
-
-    def finish(validated):
-        accepted.append(validated)
-        return InteractionOutcome.accepted("reviewed")
-
-    coordinator._preview_and_validate_interpretation_async(
+    coordinator._prepare_review_async(
+        source=_ReviewSource("/data", "file"),
         choices={"skip_labels": True},
-        scan=state.scan,
-        identity=state.identity,
-        on_validated=finish,
-        retry_cancelled=lambda _state: pytest.fail("Unexpected preview cancellation"),
-        error_title="Interpretation preview failed",
+        review_state=state,
+        initial_step=None,
     )
-    qtbot.waitUntil(lambda: bool(accepted), timeout=3000)
+    qtbot.waitUntil(lambda: bool(dismissed_previews), timeout=3000)
     assert questions == [("Dataset Resource Check", "Continue")]
-    assert accepted == [state]
+    assert dismissed_previews == [
+        (
+            state.scan,
+            state.preview,
+            state.decision,
+            {"skip_labels": True},
+            "Review and Import",
+        )
+    ]
     initial = PreviewInterpretationCommand(
         scan_id=state.identity.scan_id, choices={"skip_labels": True}
     )
@@ -2730,13 +2743,25 @@ def test_apply_resource_callback_is_dropped_after_owner_deletion(
     _assert_only_initial_apply(commands)
 
 
-def test_apply_blocking_resource_result_is_presented_without_resubmit(
-    handler, qtbot, modal_alerts, monkeypatch
+@pytest.mark.parametrize(
+    "wrong_command", [False, True], ids=["blocking", "wrong-command"]
+)
+def test_apply_resource_rejection_is_presented_without_resubmit(
+    handler, qtbot, modal_alerts, monkeypatch, wrong_command
 ):
-    commands = _command_replies(monkeypatch, _resource_blocking_result())
+    questions = _answer_resource_question(monkeypatch, confirm=False)
+    result = (
+        _resource_confirmation_result(
+            "wrong", challenge_command_name="preview_interpretation"
+        )
+        if wrong_command
+        else _resource_blocking_result()
+    )
+    commands = _command_replies(monkeypatch, result)
     assert _apply_review(handler).status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: bool(modal_alerts))
+    qtbot.waitUntil(lambda: bool(modal_alerts) or bool(questions))
     _assert_only_initial_apply(commands)
+    assert not questions
     [alert] = modal_alerts
     assert alert[1:3] == (AlertSeverity.CRITICAL, "Dataset Resource Check")
 
@@ -2836,8 +2861,8 @@ def test_abandoned_import_never_dispatches_after_a_modal(
                 stop()
 
             monkeypatch.setattr(loading_dialog, "show", show_then_stop)
-            outcome = coordinator._start_interpretation_review_async(
-                "/data", "file", {}, []
+            outcome = coordinator._prepare_review_async(
+                source=_ReviewSource("/data", "file"), choices={}
             )
             assert outcome.status is InteractionStatus.CANCELLED
         elif stage in {"source", "subjects"}:
@@ -2912,9 +2937,11 @@ def test_import_dispatch_refusal_dismisses_the_loading_dialog(
         lambda _panel: _review_publication(candidate_id="candidate-1"),
     )
     if stage == "review":
-        coordinator._start_interpretation_review_async("/data", "file", {}, [])
+        coordinator._prepare_review_async(
+            source=_ReviewSource("/data", "file"), choices={}
+        )
     else:
-        coordinator._repreview_interpretation_async(
+        coordinator._prepare_review_async(
             source=_ReviewSource("/data", "file"),
             choices={},
             review_state=_review_state(),
@@ -2926,3 +2953,67 @@ def test_import_dispatch_refusal_dismisses_the_loading_dialog(
     [dialog] = dialogs
     assert not dialog.isVisible()
     assert coordinator._loading_session is None
+
+
+def test_retry_after_failed_validation_uses_the_preview_generation(
+    handler, qtbot, monkeypatch, dismissed_previews
+):
+    coordinator = handler._data_interpretation
+    state = _review_state(18)
+    preview = _success_result("preview_interpretation", candidate=state.candidate)
+    commands = _command_replies(
+        monkeypatch,
+        preview,
+        _recoverable_failure("validate_interpretation", ErrorType.VALIDATION, "Retry"),
+        preview,
+        _success_result("validate_interpretation", validation_decision=state.decision),
+        publication=_review_publication(generation=18, candidate_id="candidate-1"),
+    )
+    coordinator._prepare_review_async(
+        source=_ReviewSource("/data", "file"),
+        choices={},
+        review_state=_review_state(17),
+        initial_step="Match Labels",
+    )
+    retry = coordinator._loading_session.dialog.retry_button
+    qtbot.waitUntil(retry.isVisible)
+    retry.click()
+    qtbot.waitUntil(lambda: bool(dismissed_previews))
+    assert [entry.kwargs["expected_publication_generation"] for entry in commands] == [
+        17,
+        18,
+        18,
+        18,
+    ]
+
+
+@pytest.mark.parametrize("late", ["cancelled", "warning", "success", "queued-reopen"])
+def test_replaced_preview_cannot_interrupt_a_new_import(
+    pending_import, monkeypatch, late, dismissed_previews
+):
+    handler, _, execute = pending_import
+    coordinator = handler._data_interpretation
+    questions = _answer_resource_question(monkeypatch)
+    coordinator._prepare_review_async(
+        source=_ReviewSource("/old", "file"),
+        choices={},
+        review_state=_review_state(17),
+        initial_step="Match Labels",
+    )
+    deliver = execute.call_args.kwargs["on_result"]
+    name = "preview_interpretation"
+    if late == "queued-reopen":
+        assert deliver(_cancelled_result(name)).status is InteractionStatus.ACCEPTED
+    coordinator._prepare_review_async(source=_ReviewSource("/new", "file"), choices={})
+    current = coordinator._loading_session
+    if late != "queued-reopen":
+        result = {
+            "cancelled": _cancelled_result(name),
+            "warning": _resource_confirmation_result("old", command_name=name),
+            "success": _success_result(name, candidate=_review_state().candidate),
+        }[late]
+        assert deliver(result).status is InteractionStatus.CANCELLED
+    _drain_deferred_deletes()
+    assert coordinator._loading_session is current and current.dialog.isVisible()
+    assert not dismissed_previews and not questions
+    assert execute.call_count == 2
