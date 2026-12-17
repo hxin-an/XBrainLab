@@ -265,11 +265,7 @@ def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
     _show_step(dialog, "Choose EEG Data", show=True)
     qtbot.wait(0)
 
-    metric_cards = [
-        card
-        for card in dialog.findChildren(QFrame)
-        if card.objectName() == "DataImportMetricCard"
-    ]
+    metric_cards = dialog.findChildren(QFrame, "DataImportMetricCard")
     assert metric_cards
     assert max(card.height() for card in metric_cards) <= 150
     vertical_scrollbar = dialog.scroll_area.verticalScrollBar()
@@ -375,8 +371,16 @@ def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
         decision="safe",
     )
 
-    values = dialog.step_stack.widget(0).findChildren(QLabel, "DataImportMetricValue")
-    assert [label.text() for label in values][2:4] == ["2", "0"]
+    page = dialog.step_stack.widget(0)
+    assert page is not None
+    counts = {}
+    for card in page.findChildren(QFrame, "DataImportMetricCard"):
+        title = card.findChild(QLabel, "DataImportMetricTitle")
+        value = card.findChild(QLabel, "DataImportMetricValue")
+        assert title is not None and value is not None
+        counts[title.text()] = value.text()
+    assert counts["EEG files"] == "2"
+    assert counts["Label carriers"] == "0"
     assert dialog.file_tree.topLevelItemCount() == 2
 
 
