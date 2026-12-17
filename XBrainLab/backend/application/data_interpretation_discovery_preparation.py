@@ -5,10 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from json import dumps as json_dumps
 from json import loads as json_loads
-from types import MappingProxyType
 from typing import Any
 
-from XBrainLab.backend.load_data.bids_dataset_index import BidsDatasetIndex
 from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
@@ -186,7 +184,6 @@ class InterpretationDiscoveryPlan:
     interpretation_identity: InterpretationSessionIdentity
     staged_state: StagedInterpretationSessionState
     safe_preview_admissions: tuple[tuple[_AdmissionKey, _PreviewResourceAdmission], ...]
-    bids_dataset_indexes: MappingProxyType[str, BidsDatasetIndex]
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +194,6 @@ class PreparedInterpretationDiscovery:
     message: str
     diagnostics_json: str
     safe_preview_admissions: tuple[tuple[_AdmissionKey, _PreviewResourceAdmission], ...]
-    bids_dataset_indexes: MappingProxyType[str, BidsDatasetIndex]
     _staged_state: StagedInterpretationSessionState
 
     @classmethod
@@ -209,7 +205,6 @@ class PreparedInterpretationDiscovery:
         message: str,
         diagnostics: dict[str, Any],
         safe_preview_admissions: dict[_AdmissionKey, _PreviewResourceAdmission],
-        bids_dataset_indexes: MappingProxyType[str, BidsDatasetIndex],
     ) -> PreparedInterpretationDiscovery:
         normalized_message = str(message).strip()
         if not normalized_message:
@@ -223,7 +218,6 @@ class PreparedInterpretationDiscovery:
                 separators=(",", ":"),
             ),
             safe_preview_admissions=tuple(safe_preview_admissions.items()),
-            bids_dataset_indexes=bids_dataset_indexes,
             _staged_state=staged_state,
         )
 

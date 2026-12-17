@@ -87,11 +87,6 @@ def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
     assert service.state.snapshot().has_scan_result is False
 
     monkeypatch.setattr(
-        service.state,
-        "checkpoint_session_state",
-        lambda: pytest.fail("commit copied the live session checkpoint"),
-    )
-    monkeypatch.setattr(
         state_module,
         "deepcopy",
         lambda _value: pytest.fail("commit copied prepared session state"),
@@ -198,29 +193,23 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
     eeg_path = tmp_path / "subject.bdf"
     eeg_path.write_bytes(b"header")
     service = _service()
-    candidate = InterpretationCandidate(
-        candidate_id="candidate-1",
-        scan_id="scan",
-        source_path=str(eeg_path),
-        source_kind="file",
-        selected_eeg_files=[str(eeg_path)],
-        label_carriers=[],
-        content_identity={},
+    _discovery_payload(
+        service,
+        ReviewInterpretationCommand(
+            source_path=str(eeg_path), choices={"skip_labels": True}
+        ),
     )
+    candidate = service.state.resolve_candidate(None)
+    # Force the uncached path even on filesystems with reliable change times.
+    monkeypatch.setattr(service_module, "_stat_change_time_is_reliable", lambda: False)
     stages: list[str] = []
     monkeypatch.setattr(
         service_module,
         "owned_work_checkpoint",
         lambda stage, **_kwargs: stages.append(stage),
     )
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: resource_preflight("safe", paths),
-    )
-
     preflight, reused = service._resolve_apply_resource_preflight(
-        command=ApplyInterpretationCommand(candidate_id="candidate-1"),
+        command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
         candidate=candidate,
     )
 
@@ -577,6 +566,39 @@ def bids_recording(tmp_path):
     eeg.write_bytes(b"header only")
     events.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
     return root, eeg, events
+
+
+@pytest.mark.parametrize("scan_only", [False, True])
+def test_non_bids_reviews_do_not_evict_an_existing_bids_review(
+    bids_recording, tmp_path, scan_only
+):
+    service = _service()
+
+    def review(path):
+        return _discovery_payload(
+            service,
+            ReviewInterpretationCommand(
+                source_path=str(path), source_hint="bids", choices={"skip_labels": True}
+            ),
+        )["candidate"]
+
+    original = review(bids_recording[0])
+    assert original["bids"]["is_bids"]
+    for n in range(4):
+        root = tmp_path / f"folder{n}"
+        root.mkdir()
+        (root / "subject.fif").write_bytes(b"header")
+        if scan_only:
+            result = _discovery_payload(
+                service, ScanSourceCommand(source_path=str(root), source_hint="bids")
+            )["scan_result"]
+        else:
+            result = review(root)
+        assert not result["bids"]["is_bids"]
+    validation = _discovery_payload(
+        service, ValidateInterpretationCommand(candidate_id=original["candidate_id"])
+    )["validation_decision"]
+    assert validation["decision"] != "blocked", validation["blocked_reasons"]
 
 
 def test_review_blocking_bids_preflight_runs_before_events_materialization(

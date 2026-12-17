@@ -351,6 +351,7 @@ def test_bids_catalog_only_scan_preserves_application_publication(
     command = ScanSourceCommand(
         source_path=str(tmp_path), source_hint=source_hint, catalog_only=True
     )
+    session = service.interpretation.state.session_identity()
     for attempt in range(2):
         result = service.execute(command)
         assert result.ok is True
@@ -358,6 +359,7 @@ def test_bids_catalog_only_scan_preserves_application_publication(
             assert result.diagnostics["payload_type"] == "source_classification"
             assert result.diagnostics["source_kind"] == "bids"
         assert result.diagnostics["bids_subject_catalog"]["subject_count"] == 1
+        assert service.interpretation.state.session_identity_is_current(session)
         assert result.state == before.state
         assert service.get_view_publication() == before
         assert delivered == [before]

@@ -10,12 +10,14 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
 from XBrainLab.backend.load_data.applied import (
     AppliedInterpretation,
     InterpretationDecision,
 )
+from XBrainLab.backend.load_data.bids_dataset_index import BidsDatasetIndex
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
 from XBrainLab.backend.load_data.content_identity import rebuild_review_content_identity
 from XBrainLab.backend.load_data.event_values import (
@@ -89,6 +91,32 @@ class InterpretationSessionCheckpoint:
     latest_recipe_path: str | None = None
     interpretation_counter: int = 0
     edited_import: ImportReplaySource | None = None
+    # A review and its directory snapshot must transfer and roll back together.
+    bids_indexes: MappingProxyType[str, BidsDatasetIndex] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False
+    )
+
+    def detached(self) -> InterpretationSessionCheckpoint:
+        # Share only the read-only snapshots. Mutable review payloads stay isolated.
+        return deepcopy(self, {id(self.bids_indexes): self.bids_indexes})
+
+    def with_index(
+        self, index: BidsDatasetIndex | None, *keys: str
+    ) -> MappingProxyType[str, BidsDatasetIndex]:
+        if index is None:
+            return self.bids_indexes
+        bindings = dict(self.bids_indexes)
+        for key in keys:
+            if bindings.get(key) is not index:
+                bindings.pop(key, None)
+                bindings[key] = index
+        # Keep at most four snapshots. Evict all aliases of the oldest together.
+        if len({id(item) for item in bindings.values()}) > 4:
+            oldest = next(iter(bindings.values()))
+            bindings = {
+                key: item for key, item in bindings.items() if item is not oldest
+            }
+        return MappingProxyType(bindings)
 
     @property
     def latest_candidate_id(self) -> str | None:
@@ -155,7 +183,10 @@ class DataInterpretationSessionState:
 
     def checkpoint_session_state(self) -> InterpretationSessionCheckpoint:
         """Give detached preparation its own mutable review payloads."""
-        return deepcopy(self._session)
+        return self._session.detached()
+
+    def bids_index(self, review_id: str) -> BidsDatasetIndex | None:
+        return self._session.bids_indexes.get(review_id)
 
     def stage_command(self, command: Command) -> StagedInterpretationSessionState:
         """Detach just the selected inputs. Archived reviews stay with the session."""
@@ -164,6 +195,7 @@ class DataInterpretationSessionState:
             session_revision=current.session_revision,
             interpretation_counter=current.interpretation_counter,
             latest_scan_id=current.latest_scan_id,
+            bids_indexes=current.bids_indexes,
         )
         if isinstance(command, PreviewInterpretationCommand):
             scan_id = command.scan_id or current.latest_scan_id
@@ -199,7 +231,7 @@ class DataInterpretationSessionState:
                 and candidate.candidate_id == current.latest_candidate_id
             ):
                 work = replace(work, preview=current.preview)
-        return StagedInterpretationSessionState(deepcopy(work))
+        return StagedInterpretationSessionState(work.detached())
 
     def publish_command(
         self, command: Command, staged: InterpretationSessionCheckpoint
@@ -227,6 +259,7 @@ class DataInterpretationSessionState:
             merged = replace(
                 merged,
                 scans=current.scans | staged.scans,
+                bids_indexes=staged.bids_indexes,
                 candidates=current.candidates | staged.candidates,
                 latest_scan_id=staged.latest_scan_id,
                 preview=staged.preview,
@@ -278,12 +311,15 @@ class DataInterpretationSessionState:
         )
         return previous
 
-    def record_scan(self, scan: ScanResult) -> None:
+    def record_scan(
+        self, scan: ScanResult, index: BidsDatasetIndex | None = None
+    ) -> None:
         """Store a scan result and make it the latest review source."""
         self._session.scans[scan.scan_id] = scan
         self._session = replace(
             self._session,
             latest_scan_id=scan.scan_id,
+            bids_indexes=self._session.with_index(index, scan.scan_id),
             preview=None,
             session_revision=self._session.session_revision + 1,
         )
@@ -292,14 +328,30 @@ class DataInterpretationSessionState:
         self,
         candidate: InterpretationCandidate,
         preview: InterpretationPreview,
+        *,
+        scan: ScanResult | None = None,
+        index: BidsDatasetIndex | None = None,
+        decision: ValidationDecision | None = None,
     ) -> None:
-        """Store a candidate/preview pair and make it the latest review state."""
-        self._session.candidates[candidate.candidate_id] = candidate
+        """Keep a subset preview without replacing the full discovery scan."""
+        session = self._session
+        key = candidate.candidate_id
+        bindings = (
+            session.with_index(index, key)
+            if scan is None
+            else session.with_index(index, key, scan.scan_id)
+        )
+        if scan is not None:
+            session.scans[scan.scan_id] = scan
+        if decision is not None:
+            session.validation_decisions[key] = decision
+        session.candidates[key] = candidate
         self._session = replace(
-            self._session,
+            session,
             latest_scan_id=candidate.scan_id,
             preview=preview,
-            session_revision=self._session.session_revision + 1,
+            bids_indexes=bindings,
+            session_revision=session.session_revision + 1,
         )
 
     def record_validation(
@@ -328,36 +380,15 @@ class DataInterpretationSessionState:
         recipe: ImportRecipe,
         *,
         recipe_path: str | None,
+        reloaded_scan_id: str | None = None,
     ) -> None:
-        """Store a saved/reloaded recipe and optional artifact path."""
+        """Keep the original artifact path for every reloaded scan."""
+        if reloaded_scan_id and recipe_path:
+            self._session.recipe_paths_by_scan[reloaded_scan_id] = recipe_path
         self._session = replace(
             self._session,
             recipe=recipe,
             latest_recipe_path=recipe_path or None,
-            session_revision=self._session.session_revision + 1,
-        )
-
-    def record_recipe_reload(
-        self,
-        *,
-        recipe: ImportRecipe,
-        scan: ScanResult,
-        candidate: InterpretationCandidate,
-        preview: InterpretationPreview,
-        decision: ValidationDecision,
-        recipe_path: str,
-    ) -> None:
-        """Store lifecycle objects produced by reloading a recipe."""
-        self._session.scans[scan.scan_id] = scan
-        self._session.recipe_paths_by_scan[scan.scan_id] = recipe_path
-        self._session.candidates[candidate.candidate_id] = candidate
-        self._session.validation_decisions[candidate.candidate_id] = decision
-        self._session = replace(
-            self._session,
-            recipe=recipe,
-            latest_scan_id=scan.scan_id,
-            preview=preview,
-            latest_recipe_path=recipe_path,
             session_revision=self._session.session_revision + 1,
         )
 

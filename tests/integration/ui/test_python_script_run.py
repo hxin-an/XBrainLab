@@ -18,6 +18,7 @@ from tests.integration.ui.script_desktop import (
     wait_for_editor,
 )
 from XBrainLab import Session
+from XBrainLab.backend.application import ValidateInterpretationCommand
 from XBrainLab.ui.main_window import MainWindow
 
 
@@ -196,6 +197,22 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
         "Target 1": [300],
     }
     assert session.study.loaded_data_list[0].get_subject_name() == "01"
+
+    # Script transfer must carry the reviewed snapshot, without rediscovering it.
+    service = scripts.backend(session)
+    validation = service.execute(ValidateInterpretationCommand())
+    assert validation.ok
+    decision = validation.diagnostics["validation_decision"]
+    assert decision["decision"] != "blocked", decision["blocked_reasons"]
+    (root / "task-cvep_eeg.json").write_text('{"RecordingType":"epoched"}')
+    stale = service.execute(ValidateInterpretationCommand())
+    decision = stale.diagnostics["validation_decision"]
+    assert decision["decision"] == "blocked"
+    assert any(
+        "structure changed after preview" in reason
+        for reason in decision["blocked_reasons"]
+    )
+    assert stale.state.raw.count == 1
     window.close()
 
 

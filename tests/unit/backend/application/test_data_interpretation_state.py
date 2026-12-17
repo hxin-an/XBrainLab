@@ -966,13 +966,16 @@ def test_pending_recipe_review_does_not_replace_active_epoch_handoff() -> None:
     pending_preview = _preview(pending_candidate, state.next_id("preview"))
     pending_recipe = _recipe(state, active_applied)
     before = state.session_identity()
-    state.record_recipe_reload(
-        recipe=pending_recipe,
+    state.record_preview(
+        pending_candidate,
+        pending_preview,
         scan=pending_scan,
-        candidate=pending_candidate,
-        preview=pending_preview,
         decision=_decision(pending_candidate),
+    )
+    state.record_recipe(
+        pending_recipe,
         recipe_path="/tmp/xbrainlab/pending.recipe.json",
+        reloaded_scan_id=pending_scan.scan_id,
     )
 
     snapshot = state.snapshot()
