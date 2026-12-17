@@ -7,8 +7,8 @@ import csv
 import io
 import math
 import re
-from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import islice, zip_longest
 from numbers import Real
 from pathlib import Path
@@ -157,7 +157,7 @@ def review_label_carriers(
             rows.append(
                 _label_carrier_plan_for_path(
                     path,
-                    choices,
+                    choices.get(carrier, {}),
                     target_plan=targets[carrier],
                     bounds=paired_bounds.get(carrier, set())
                     if pairing is not None
@@ -183,32 +183,22 @@ def normalize_label_carrier_choices(payload: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(payload, dict):
         return {}
     result: dict[str, dict[str, Any]] = {}
-    allowed = CARRIER_CHOICE_FIELDS.keys() | {
-        "target_files",
-        "target_event_codes",
-        "value_decisions",
-    }
     for carrier_key, carrier_choices in payload.items():
         if not isinstance(carrier_choices, dict):
             continue
         cleaned: dict[str, Any] = {}
         for key, value in carrier_choices.items():
             key_text = str(key)
-            if key_text not in allowed:
-                continue
             if key_text in {"target_event_codes", "target_files"}:
-                values = carrier_targets(value)
-                if values:
-                    cleaned[key_text] = values
+                cleaned_value: Any = carrier_targets(value)
+            elif key_text == "value_decisions":
+                cleaned_value = _normalize_value_decision_choices(value)
+            elif key_text in CARRIER_CHOICE_FIELDS:
+                cleaned_value = str(value).strip()
+            else:
                 continue
-            if key_text == "value_decisions":
-                decisions = _normalize_value_decision_choices(value)
-                if decisions:
-                    cleaned[key_text] = decisions
-                continue
-            value_text = str(value).strip()
-            if value_text:
-                cleaned[key_text] = value_text
+            if cleaned_value:
+                cleaned[key_text] = cleaned_value
         if cleaned:
             result[str(carrier_key)] = cleaned
     return result
@@ -269,7 +259,7 @@ def _bind_label_carrier_choices(
 
 def _label_carrier_plan_for_path(
     path: Path,
-    choices: dict[str, dict[str, Any]],
+    carrier_choice: dict[str, Any],
     *,
     target_plan: dict[str, Any],
     bounds: set[AdmittedRecordingBounds] | None,
@@ -279,33 +269,43 @@ def _label_carrier_plan_for_path(
     label_field_recommendation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     source_path = target_plan["path"]
-    carrier_choice = choices.get(source_path, {})
     carrier_format = label_carrier_format(path)
+    bids = is_bids_events_name(path.name)
+    suffix = path.suffix.lower()
     role = carrier_choice.get("role") or "external labels"
     value_choices = carrier_choice.get("value_decisions")
     if not isinstance(value_choices, dict):
         value_choices = {}
-    mat = _read_mat_preview(path) if path.suffix.lower() == ".mat" else {}
+    mat = _read_mat_preview(path) if suffix == ".mat" else {}
     timing_issues: dict[str | None, str | OverflowError] = {}
     header: tuple[str, ...] = ()
     with contextlib.ExitStack() as inputs:
         records = None
-        if path.suffix.lower() in {".csv", ".tsv"}:
+        if suffix in {".csv", ".tsv"}:
             # Bind field discovery and statistics to the same open stream.
             try:
-                header, records = inputs.enter_context(_tabular_rows(path))
+                header, records = inputs.enter_context(
+                    parsed_cache.open_delimited_rows(
+                        path, delimiter="\t" if suffix == ".tsv" else ","
+                    )
+                )
             except (OSError, UnicodeDecodeError, csv.Error):
                 header, records = (), iter(())
             fields = _tabular_fields(
                 [column.strip() for column in header if column.strip()],
-                bids=is_bids_events_name(path.name),
+                bids=bids,
             )
         else:
             fields = _carrier_fields(path, mat)
         recommendation = dict(label_field_recommendation or {})
         explicit_label = str(carrier_choice.get("label_field") or "").strip()
         if explicit_label:
-            recommendation = _explicit_label_field_recommendation(explicit_label)
+            recommendation = {
+                "field": explicit_label,
+                "source": "explicit_selection",
+                "reason_code": "explicit_selection",
+                "facts": {},
+            }
         recommended_label = str(recommendation.get("field") or "").strip()
         selected_label = carrier_choice.get("label_field") or (
             recommended_label
@@ -382,7 +382,7 @@ def _label_carrier_plan_for_path(
             selected_label,
             sidecar_reader=sidecar_reader,
         )
-        if is_bids_events_name(path.name)
+        if bids
         else {}
     )
     value_review = review_event_values(
@@ -455,7 +455,7 @@ def _label_carrier_plan_for_path(
                     raise error
                 timing_errors[source_path] = error
                 break
-    if recommendation and is_bids_events_name(path.name):
+    if recommendation and bids:
         plan["label_field_recommendation"] = recommendation
     if run_class_map:
         plan["run_class_map"] = run_class_map
@@ -557,15 +557,6 @@ def _bids_label_field_recommendation(
     }
     details = {"reason_code": reason, "facts": dict(facts), "evidence": evidence}
     return summary, details
-
-
-def _explicit_label_field_recommendation(field: str) -> dict[str, Any]:
-    return {
-        "field": str(field).strip(),
-        "source": "explicit_selection",
-        "reason_code": "explicit_selection",
-        "facts": {},
-    }
 
 
 def _label_field_recommendation_facts(
@@ -943,11 +934,6 @@ def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]
     return result
 
 
-def _tabular_rows(path: Path):
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-    return parsed_cache.open_delimited_rows(path, delimiter=delimiter)
-
-
 class _CarrierObservations(NamedTuple):
     labels: dict[str, Any]
     anchor: dict[str, Any]
@@ -991,7 +977,7 @@ def _carrier_observations(rows: Iterable[tuple[Any, Any, Any]]) -> _CarrierObser
     labels: Counter[str] = Counter()
     anchors: Counter[str] = Counter()
     durations: Counter[str] = Counter()
-    pairs: dict[str, Counter[str]] = {}
+    pairs: defaultdict[str, Counter[str]] = defaultdict(Counter)
     preview: list[dict[str, str]] = []
     try:
         for raw_label, raw_anchor, raw_duration in rows:
@@ -1005,7 +991,7 @@ def _carrier_observations(rows: Iterable[tuple[Any, Any, Any]]) -> _CarrierObser
             if length:
                 durations[length] += 1
             if code and value:
-                pairs.setdefault(code, Counter())[value] += 1
+                pairs[code][value] += 1
                 if len(preview) < 3:
                     preview.append({"time": code, "label": value})
     except (OSError, UnicodeDecodeError, csv.Error):
@@ -1064,7 +1050,7 @@ def _review_tabular_timing(
     *,
     choices: dict[str, Any],
     automatic: bool,
-) -> Iterable[dict[str, str]]:
+) -> Iterator[dict[str, str]]:
     """Keep the first issue per label in source order until decisions are known."""
     overrides = normalized_label_decisions(choices)
     if not automatic and not overrides:
@@ -1348,13 +1334,12 @@ def _label_carrier_warnings(
             f"{path.name} events.json does not define Levels for "
             f"{selected_label_field}; class names need confirmation."
         )
-    normalized_columns = {column.lower() for column in fields.bids_columns}
-    if "onset" not in normalized_columns and not fields.times:
+    if not fields.times:
         warnings.append(
             f"{path.name} onset column is missing; event timing cannot be "
             "confirmed from BIDS-style event time."
         )
-    if "duration" not in normalized_columns and not fields.durations:
+    if not fields.durations:
         warnings.append(
             f"{path.name} duration column is missing; EEG epoch windows will need "
             "manual review after import."

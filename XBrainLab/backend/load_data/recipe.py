@@ -89,11 +89,7 @@ class ImportRecipe:
         encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(
             "utf-8",
         )
-        if len(encoded) > IMPORT_RECIPE_MAX_BYTES:
-            raise ImportRecipeTooLargeError(
-                path=target,
-                file_bytes_at_least=len(encoded),
-            )
+        _check_recipe_size(target, encoded)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(encoded)
 
@@ -145,12 +141,16 @@ def load_import_recipe(path: str) -> ImportRecipe:
 def read_import_recipe_bytes(target: Path, handle: BinaryIO) -> bytes:
     """Read at most one byte beyond the limit from the already opened file."""
     encoded = handle.read(IMPORT_RECIPE_MAX_BYTES + 1)
+    _check_recipe_size(target, encoded)
+    return encoded
+
+
+def _check_recipe_size(target: Path, encoded: bytes) -> None:
     if len(encoded) > IMPORT_RECIPE_MAX_BYTES:
         raise ImportRecipeTooLargeError(
             path=target,
             file_bytes_at_least=len(encoded),
         )
-    return encoded
 
 
 def parse_import_recipe(encoded: bytes) -> ImportRecipe:
@@ -271,11 +271,7 @@ def choices_from_import_recipe(recipe: ImportRecipe) -> dict[str, Any]:
     required_label_carriers = required_label_carriers_from_recipe(recipe)
     if required_label_carriers:
         choices["required_label_carriers"] = required_label_carriers
-    label_carrier_choices = _label_carrier_choices_from_recipe(
-        recipe.label_carrier_plan,
-        legacy_class_map=recipe.class_map,
-        label_imports=recipe.label_imports,
-    )
+    label_carrier_choices = _label_carrier_choices_from_recipe(recipe)
     if label_carrier_choices:
         choices["label_carrier_choices"] = label_carrier_choices
     if recipe.event_roles:
@@ -339,14 +335,11 @@ def _choice_mapping(row: dict[str, Any], key: str) -> dict[Any, Any]:
 
 
 def _label_carrier_choices_from_recipe(
-    label_carrier_plan: list[dict[str, Any]],
-    *,
-    legacy_class_map: dict[str, str] | None = None,
-    label_imports: list[dict[str, Any]] | None = None,
+    recipe: ImportRecipe,
 ) -> dict[str, dict[str, Any]]:
     choices: dict[str, dict[str, Any]] = {}
     suggestions: dict[str, str] | None = None
-    for carrier in label_carrier_plan:
+    for carrier in recipe.label_carrier_plan:
         path = str(carrier.get("path") or "").strip()
         if not path:
             continue
@@ -370,9 +363,9 @@ def _label_carrier_choices_from_recipe(
         }
         if value_decisions:
             carrier_choices["value_decisions"] = value_decisions
-        elif legacy_class_map:
+        elif recipe.class_map:
             if suggestions is None:
-                suggestions = nonblank_class_map(legacy_class_map)
+                suggestions = nonblank_class_map(recipe.class_map)
             carrier_choices["value_decisions"] = {
                 raw_value: {
                     "suggested_name": class_name,
@@ -383,7 +376,7 @@ def _label_carrier_choices_from_recipe(
             }
         if carrier_choices:
             choices[path] = carrier_choices
-    _merge_label_import_audit_choices(choices, label_imports or [])
+    _merge_label_import_audit_choices(choices, recipe.label_imports or [])
     return choices
 
 

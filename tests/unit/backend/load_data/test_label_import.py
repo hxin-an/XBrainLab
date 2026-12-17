@@ -41,18 +41,12 @@ def test_timestamp_import():
 
 def test_smart_filter(mock_raw):
     loader = EventLoader(mock_raw)
-    # Mock raw events: ID 1 (100 times), ID 2 (5 times)
-    events = np.zeros((105, 3), dtype=int)
-    events[:100, 2] = 1
-    events[100:, 2] = 2
-
     mock_raw.has_event.return_value = True
-    mock_raw.get_event_list.return_value = (events, {"A": 1, "B": 2})
+    events = np.array([[1, 0, 7], [2, 0, 7], [3, 0, 7], [4, 0, 2]])
+    mock_raw.get_event_list.return_value = (events, {"A": 7, "B": 2})
 
-    # Target count 100 -> Should suggest ID 1
-    suggestions = loader.smart_filter(100)
-    assert suggestions == [1]
-
-    # Target count 5 -> Should suggest ID 2
-    suggestions = loader.smart_filter(5)
-    assert suggestions == [2]
+    assert loader.smart_filter(3) == [7]
+    assert loader.smart_filter(1) == [2]
+    assert loader.smart_filter(2) == [7]  # First observed ID wins a tie.
+    mock_raw.get_event_list.return_value = (events[:0], {})
+    assert loader.smart_filter(3) == []

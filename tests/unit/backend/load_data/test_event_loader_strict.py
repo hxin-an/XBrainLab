@@ -78,6 +78,47 @@ def test_sequence_apply_preserves_selected_rows_and_source_until_commit(as_array
     assert raw.get_event_list()[1] == event_id
 
 
+@pytest.mark.parametrize(
+    "labels", [[9], np.array([[10, 0, 9]])], ids=["sequence", "mne"]
+)
+def test_replaced_timestamp_draft_does_not_attach_on_sequence_apply(labels):
+    raw = _sequence_recording(1)
+    recording = raw.get_mne()
+    assert isinstance(recording, mne.io.BaseRaw)
+    recording.set_annotations(mne.Annotations([0.3], [0.1], ["acquisition"]))
+    original = annotation_rows(recording.annotations)
+    loader = EventLoader(raw)
+    loader.label_list = [{"onset": 0.5, "duration": 0.1, "label": "discarded"}]
+    loader.create_event({})
+
+    loader.label_list = labels
+    loader.create_event({9: "new"})
+    loader.apply()
+
+    assert annotation_rows(recording.annotations) == original
+    events, ids = raw.get_event_list()
+    np.testing.assert_array_equal(events, [[10, 0, 9]])
+    assert ids == {"new": 9}
+
+
+def test_failed_sequence_replacement_keeps_valid_timestamp_draft():
+    raw = _sequence_recording(1)
+    loader = EventLoader(raw)
+    loader.label_list = [{"onset": 0.5, "duration": 0.1, "label": "cue"}]
+    loader.create_event({})
+    loader.label_list = [1, 2]
+    with pytest.raises(ValueError, match="Label count does not match"):
+        loader.create_event({})
+    loader.apply()
+
+    recording = raw.get_mne()
+    assert isinstance(recording, mne.io.BaseRaw)
+    assert annotation_rows(recording.annotations) == [(0.5, 0.1, "cue", ())]
+    events, ids = raw.get_event_list()
+    np.testing.assert_array_equal(events, [[50, 0, 1]])
+    assert ids == {"cue": 1}
+
+
 def test_event_loader_empty_labels_raises():
     loader = EventLoader(_sequence_recording(1))
     loader.label_list = []
@@ -99,8 +140,10 @@ def test_event_loader_filtered_events_empty_raises():
     [
         (["left", "right", "left"], [1, 2, 1]),
         (["769", "770"], [769, 770]),
+        (["cue", "1", "cue", "1"], [1, 2, 1, 2]),
+        (["0", "cue", "0"], [0, 1, 0]),
     ],
-    ids=["categorical-sequential", "preserve-numeric-codes"],
+    ids=["categorical-sequential", "preserve-numeric-codes", "collision", "zero"],
 )
 def test_event_loader_string_labels(labels, codes):
     loader = EventLoader(_sequence_recording(len(labels)))
@@ -427,9 +470,11 @@ def test_timestamp_exact_duplicates_dedupe_but_conflicting_class_placement_block
 def test_event_loader_epochs_fallback_ok():
     """Test that Epochs data still allows artificial timestamps (indices)."""
     raw_mne = _generate_mne_raw()
-    events = np.array([[10, 0, 1], [20, 0, 1]])
+    original = np.array([[10, 0, 1], [20, 0, 1]])
     event_id = {"A": 1}
-    epochs_mne = mne.Epochs(raw_mne, events, event_id, tmin=0, tmax=0.1, baseline=None)
+    epochs_mne = mne.Epochs(
+        raw_mne, original, event_id, tmin=0, tmax=0.1, baseline=None
+    )
 
     raw_epochs = Raw("test.fif", epochs_mne)
 
