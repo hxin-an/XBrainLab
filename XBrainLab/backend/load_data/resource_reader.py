@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import math
-import os
-import stat
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,10 +12,11 @@ from typing import TYPE_CHECKING, Any
 from XBrainLab.backend.application.errors import PreconditionError
 
 from .file_observation import (
+    FileChangedDuringReadError,
     FileObservation,
+    NonRegularFileError,
     content_probe_sha256,
-    file_stat_key,
-    observation_key,
+    open_stable_file,
 )
 from .path_identity import (
     CanonicalPathIdentityScope,
@@ -425,56 +424,19 @@ def _merge_dependencies(
     return {owner: tuple(dict.fromkeys(paths)) for owner, paths in merged.items()}
 
 
-def _require_regular_file(path: Path, status: os.stat_result) -> None:
-    if not stat.S_ISREG(status.st_mode):
+def _current_identity(path: Path) -> FileObservation:
+    try:
+        with open_stable_file(path) as (handle, file_stat, ctime_ns):
+            probe = content_probe_sha256(handle, max(int(file_stat.st_size), 0))
+    except NonRegularFileError as exc:
         raise _resource_error(
             code="interpretation_resource_unavailable",
-            message=f"A selected Data Interpretation path is not a file: {path}.",
+            message=f"A selected Data Interpretation {exc}",
             path=path,
             parse_started=False,
-        )
-
-
-def _current_identity(path: Path) -> FileObservation:
-    descriptor: int | None = None
-    try:
-        entry_stat = path.lstat()
-        file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
-        if stat.S_ISLNK(entry_stat.st_mode) or (
-            file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-        ):
-            raise _resource_error(
-                code="interpretation_resource_unavailable",
-                message=(
-                    "A selected Data Interpretation file was replaced by a symbolic "
-                    f"link or reparse point: {path}."
-                ),
-                path=path,
-                parse_started=False,
-            )
-        _require_regular_file(path, entry_stat)
-        entry_key = observation_key(path, entry_stat)
-        descriptor = os.open(
-            path,
-            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = None
-            file_stat = os.fstat(handle.fileno())
-            _require_regular_file(path, file_stat)
-            if file_stat_key(entry_stat) != file_stat_key(file_stat):
-                raise _identity_changed_while_verifying_error(path)
-            opened_key = observation_key(path, file_stat, descriptor=handle.fileno())
-            probe = content_probe_sha256(
-                handle,
-                max(int(file_stat.st_size), 0),
-            )
-            finished_key = observation_key(
-                path, os.fstat(handle.fileno()), descriptor=handle.fileno()
-            )
-        final_entry_key = observation_key(path, path.lstat())
-    except PreconditionError:
-        raise
+        ) from exc
+    except FileChangedDuringReadError as exc:
+        raise _identity_changed_while_verifying_error(path) from exc
     except OSError as exc:
         raise _resource_error(
             code="interpretation_resource_unavailable",
@@ -483,14 +445,8 @@ def _current_identity(path: Path) -> FileObservation:
             parse_started=False,
             details={"os_error": str(exc)},
         ) from exc
-    finally:
-        if descriptor is not None:
-            with suppress(OSError):
-                os.close(descriptor)
-    if entry_key != final_entry_key or opened_key != finished_key:
-        raise _identity_changed_while_verifying_error(path)
     try:
-        identity = FileObservation.from_stat(file_stat, probe, opened_key[-1])
+        identity = FileObservation.from_stat(file_stat, probe, ctime_ns)
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise _identity_unavailable_error(path) from exc
     if identity.device < 0 or identity.inode <= 0:

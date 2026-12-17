@@ -191,6 +191,61 @@ def test_stable_descriptor_with_different_metadata_is_accepted(
     assert probe_identity == identity
 
 
+@pytest.mark.parametrize("limit", [1, 1024])
+def test_admitted_table_rejects_a_substituted_open_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    path = tmp_path / "events.tsv"
+    other = tmp_path / "other.tsv"
+    path.write_bytes(b"id\n1\n")
+    other.write_bytes(b"id\n2\n")
+    admitted = _current_identity(path)
+    real_open = os.open
+
+    def substitute(target, *args, **kwargs):
+        return real_open(other if target == path else target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", substitute)
+    monkeypatch.setattr(default_parsed_content_cache(), "max_file_bytes", limit)
+    with (
+        data_interpretation_parsed_cache.verified_parsed_content_paths(
+            {str(path): admitted}
+        ),
+        pytest.raises(OSError, match="changed"),
+        data_interpretation_parsed_cache.open_delimited_rows(path),
+    ):
+        pytest.fail("A different table was opened after admission")
+
+
+@pytest.mark.parametrize("on_reopen", [False, True])
+def test_oversized_reparse_point_must_not_enter_streaming_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_reopen: bool
+) -> None:
+    path = tmp_path / "link.tsv"
+    path.write_text("id\n1\n", encoding="utf-8")
+    original = Path.lstat
+
+    def reparse(item):
+        nonlocal on_reopen
+        entry = original(item)
+        if item != path:
+            return entry
+        if on_reopen:
+            on_reopen = False
+            return entry
+        return SimpleNamespace(
+            st_mode=entry.st_mode, st_size=entry.st_size, st_file_attributes=0x400
+        )
+
+    monkeypatch.setattr(Path, "lstat", reparse)
+    monkeypatch.setattr(default_parsed_content_cache(), "max_file_bytes", 1)
+    with (
+        pytest.raises(OSError, match="reparse"),
+        data_interpretation_parsed_cache.open_delimited_rows(path),
+    ):
+        pytest.fail("Unverified link opened for streaming")
+
+
 def test_parsed_cache_rejects_actual_growth_beyond_bounded_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -575,17 +630,15 @@ def test_sidecar_changed_during_read_is_not_retained(tmp_path, monkeypatch):
     ] == {"value": "replacement"}
 
 
-def _track_streams(path, monkeypatch):
+def _track_streams(monkeypatch):
     opened = []
-    real_open = Path.open
+    wrap_text = data_interpretation_parsed_cache.TextIOWrapper
 
-    def track_table(item, mode="r", *args, **kwargs):
-        handle = real_open(item, mode, *args, **kwargs)
-        if item == path and mode == "r":
-            opened.append(handle)
-        return handle
+    def track_table(stream, *args, **kwargs):
+        opened.append(stream)
+        return wrap_text(stream, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", track_table)
+    monkeypatch.setattr(data_interpretation_parsed_cache, "TextIOWrapper", track_table)
     return opened
 
 
@@ -595,7 +648,7 @@ def test_streaming_labels_use_one_table_and_discard_counts_on_invalid_tail(
     path = tmp_path / "labels.csv"
     path.write_bytes(b"onset,labels,duration\n" + b"1,left,-1\n" * 4000 + b"2,\xff,0\n")
     monkeypatch.setattr(default_parsed_content_cache(), "max_file_bytes", 1024)
-    opened = _track_streams(path, monkeypatch)
+    opened = _track_streams(monkeypatch)
     [plan], _, errors = data_interpretation_label_carriers.review_label_carriers(
         [str(path)],
         {path.name: {"label_field": "labels", "anchor": "onset"}},
@@ -625,7 +678,7 @@ def test_label_timing_checks_retained_events_in_one_table_read(
     )
     if streaming:
         monkeypatch.setattr(cache, "max_file_bytes", 1)
-    opened = _track_streams(path, monkeypatch)
+    opened = _track_streams(monkeypatch)
     choices = {
         path.name: {
             "duration_field": "end_time",

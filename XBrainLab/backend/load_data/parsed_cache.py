@@ -13,18 +13,24 @@ import hashlib
 import io
 import json
 import os
-import stat
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from io import TextIOWrapper
 from itertools import islice
 from pathlib import Path
 from threading import RLock
-from typing import Any, BinaryIO, TypeAlias
+from types import MappingProxyType
+from typing import Any, TypeAlias
 
-from .file_observation import FileObservation, content_probe_sha256, observation_key
+from .file_observation import (
+    FileObservation,
+    ParsedContentTooLargeError,
+    content_probe_sha256,
+    open_stable_file,
+)
 from .path_identity import lexical_path_identity
 
 DEFAULT_PARSED_CACHE_MAX_ENTRIES = 128
@@ -33,10 +39,6 @@ DEFAULT_PARSED_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
 PARSED_CONTENT_HASH_ALGORITHM = "sha256"
 DELIMITED_TABLE_PARSER_SCHEMA_VERSION = 1
 _STAT_CHANGE_TIME_IS_RELIABLE = os.name != "nt"
-
-
-class ParsedContentTooLargeError(OSError):
-    """Signal that a caller should use its existing streaming fallback."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,11 +87,11 @@ class _CacheEntry:
     value_kind: str
 
 
-_VERIFIED_PARSED_CONTENT_IDENTITIES: ContextVar[
-    tuple[tuple[str, FileObservation], ...]
-] = ContextVar(
-    "verified_data_interpretation_parsed_content_identities",
-    default=(),
+_VERIFIED_PARSED_CONTENT_IDENTITIES: ContextVar[Mapping[str, FileObservation]] = (
+    ContextVar(
+        "verified_data_interpretation_parsed_content_identities",
+        default=MappingProxyType({}),
+    )
 )
 
 
@@ -266,7 +268,7 @@ class ParsedContentCache:
         value_kind: str,
     ) -> tuple[_CachedValue, ParsedContentKey] | None:
         canonical_path = _canonical_path(path)
-        verified_identity = dict(_VERIFIED_PARSED_CONTENT_IDENTITIES.get()).get(
+        verified_identity = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(
             canonical_path
         )
         binding_key = (canonical_path, *contract)
@@ -275,9 +277,8 @@ class ParsedContentCache:
             if binding is None or binding.value_kind != value_kind:
                 self._path_bindings.pop(binding_key, None)
                 return None
-            freshness_verified = (
-                verified_identity is not None and binding.identity == verified_identity
-            )
+            if verified_identity is not None and binding.identity != verified_identity:
+                return None
             # An admitted resource guard verifies the same path immediately
             # before and after its parser group, so repeated projections inside
             # that group do not need another descriptor probe each.  Standalone
@@ -287,7 +288,7 @@ class ParsedContentCache:
             # still match the full-SHA cache identity, so force a complete read.
             if not _STAT_CHANGE_TIME_IS_RELIABLE:
                 return None
-            if not freshness_verified:
+            if verified_identity is None:
                 try:
                     identity = _path_identity(path)
                 except OSError:
@@ -398,49 +399,14 @@ def _parse_delimited_table(
     )
 
 
-@contextmanager
-def _open_stable_file(
-    path: Path, *, max_file_bytes: int | None = None
-) -> Iterator[tuple[BinaryIO, os.stat_result, int]]:
-    path = path.expanduser()
-    entry = path.lstat()
-    if not stat.S_ISREG(entry.st_mode):
-        raise OSError(f"parsed content source is not a regular file: {path}")
-    if getattr(entry, "st_file_attributes", 0) & getattr(
-        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400
-    ):
-        raise OSError(f"parsed content source is a reparse point: {path}")
-    if max_file_bytes is not None and entry.st_size > max_file_bytes:
-        raise ParsedContentTooLargeError(
-            f"parsed content source exceeds {max_file_bytes} bytes: {path}"
-        )
-    entry_key = observation_key(path, entry)
-    descriptor = os.open(
-        path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = -1
-            opened = os.fstat(handle.fileno())
-            if not stat.S_ISREG(opened.st_mode):
-                raise OSError(f"parsed content source is not a regular file: {path}")
-            opened_key = observation_key(path, opened, descriptor=handle.fileno())
-            yield handle, opened, opened_key[-1]
-            # Some mounted filesystems report different path and descriptor metadata.
-            # Each observation must stay stable on its own channel.
-            if opened_key != observation_key(
-                path, os.fstat(handle.fileno()), descriptor=handle.fileno()
-            ) or entry_key != observation_key(path, path.lstat()):
-                raise OSError(f"parsed content source changed while reading: {path}")
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
 def _stable_file_bytes(
     path: Path, *, max_file_bytes: int
 ) -> tuple[bytes, FileObservation]:
-    with _open_stable_file(path, max_file_bytes=max_file_bytes) as (
+    path = path.expanduser()
+    admitted = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(_canonical_path(path))
+    with open_stable_file(
+        path, max_file_bytes=max_file_bytes, match_entry=False, admitted=admitted
+    ) as (
         handle,
         opened,
         change_time_ns,
@@ -457,7 +423,11 @@ def _stable_file_bytes(
 
 
 def _path_identity(path: Path) -> FileObservation:
-    with _open_stable_file(path) as (handle, opened, change_time_ns):
+    with open_stable_file(path.expanduser(), match_entry=False) as (
+        handle,
+        opened,
+        change_time_ns,
+    ):
         probe = content_probe_sha256(handle, opened.st_size)
         return FileObservation.from_stat(opened, probe, change_time_ns)
 
@@ -538,7 +508,7 @@ def verified_parsed_content_paths(
     verified = dict(_VERIFIED_PARSED_CONTENT_IDENTITIES.get())
     for path, identity in identities.items():
         verified[_canonical_path(Path(path))] = identity
-    token = _VERIFIED_PARSED_CONTENT_IDENTITIES.set(tuple(verified.items()))
+    token = _VERIFIED_PARSED_CONTENT_IDENTITIES.set(MappingProxyType(verified))
     try:
         yield
     finally:
@@ -566,15 +536,25 @@ def open_delimited_rows(
     try:
         table = parsed_delimited_table(path, delimiter=delimiter)
     except ParsedContentTooLargeError:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            yield (
-                tuple(reader.fieldnames or ()),
-                (
-                    {key: value or "" for key, value in row.items() if key}
-                    for row in reader
-                ),
-            )
+        admitted = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(_canonical_path(path))
+        with open_stable_file(path, match_entry=False, admitted=admitted) as (
+            stream,
+            _,
+            _,
+        ):
+            handle = TextIOWrapper(stream, encoding="utf-8-sig", newline="")
+            try:
+                reader = csv.DictReader(handle, delimiter=delimiter)
+                yield (
+                    tuple(reader.fieldnames or ()),
+                    (
+                        {key: value or "" for key, value in row.items() if key}
+                        for row in reader
+                    ),
+                )
+            finally:
+                # The stability check owns the descriptor until the final fstat.
+                handle.detach()
     else:
         yield table.fieldnames, (dict(row) for row in table.rows)
 

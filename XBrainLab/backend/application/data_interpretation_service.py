@@ -39,7 +39,10 @@ from XBrainLab.backend.load_data.candidate import (
 from XBrainLab.backend.load_data.content_identity import (
     identity_paths,
 )
-from XBrainLab.backend.load_data.file_observation import observation_key
+from XBrainLab.backend.load_data.file_observation import (
+    FileChangedDuringReadError,
+    open_stable_file,
+)
 from XBrainLab.backend.load_data.label_resource_reader import (
     AdmittedLabelResourceReader,
     LabelResourceSpec,
@@ -1556,32 +1559,20 @@ class DataInterpretationCommandService:
     def _read_stable_recipe(path: Path) -> bytes:
         """Bind the bounded recipe to both the admitted path and open file."""
         try:
-            path_before = observation_key(path, path.stat())
-            with path.open("rb") as handle:
-                fd = handle.fileno()
-                opened = observation_key(path, os.fstat(fd), descriptor=fd)
-                encoded = read_import_recipe_bytes(path, handle)
-                finished = observation_key(path, os.fstat(fd), descriptor=fd)
-            path_after = observation_key(path, path.stat())
-        except OSError as exc:
-            raise DataInterpretationCommandService._unavailable_recipe_error(
-                path, exc
-            ) from exc
-        # Keep each channel stable, then bind the opened file to the pathname.
-        # A provider can legitimately expose different ctimes on the two channels.
-        if (
-            opened != finished
-            or path_before != path_after
-            or opened[:-1] != path_before[:-1]
-        ):
+            with open_stable_file(path) as (handle, _, _):
+                return read_import_recipe_bytes(path, handle)
+        except FileChangedDuringReadError as exc:
             raise PreconditionError(
                 f"Import recipe changed while it was being identified: {path}.",
                 diagnostics={
                     "code": "interpretation_recipe_changed_during_fingerprint",
                     "path": str(path),
                 },
-            )
-        return encoded
+            ) from exc
+        except OSError as exc:
+            raise DataInterpretationCommandService._unavailable_recipe_error(
+                path, exc
+            ) from exc
 
     @staticmethod
     def _validate_recipe_input(recipe_path: str) -> str:

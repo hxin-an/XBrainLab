@@ -1245,18 +1245,12 @@ def test_reload_reads_recipe_once_for_both_confirmation_and_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _skip_recipe(tmp_path)
-    original = Path.open
-    reads = []
-
-    def observe(path, mode="r", *args, **kwargs):
-        if path == source and "r" in mode:
-            reads.append(mode)
-        return original(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", observe)
+    read = Mock(wraps=service_module.read_import_recipe_bytes)
+    monkeypatch.setattr(service_module, "read_import_recipe_bytes", read)
     payload = _payload(_reload(_service(), source))
     assert payload["recipe"]["recipe_id"] == "recipe-1"
-    assert reads == ["rb"]
+    read.assert_called_once()
+    assert read.call_args.args[0] == source
 
 
 def test_new_scan_avoids_copying_history_but_keeps_old_candidate_addressable(
@@ -1495,8 +1489,6 @@ def test_reload_recipe_reader_blocks_same_size_rewrite_during_parse(
 def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation: str
 ) -> None:
-    import hashlib
-
     monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
@@ -1514,6 +1506,7 @@ def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
         if observation != "stable_skew" and calls != 2:
             return observed
         return SimpleNamespace(
+            st_mode=observed.st_mode,
             st_dev=observed.st_dev,
             st_ino=observed.st_ino,
             st_size=observed.st_size,
@@ -1524,10 +1517,7 @@ def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
     monkeypatch.setattr(owner, method, observe)
     read = DataInterpretationCommandService._read_stable_recipe
     if observation == "stable_skew":
-        assert (
-            hashlib.sha256(read(recipe_path)).hexdigest()
-            == hashlib.sha256(recipe_path.read_bytes()).hexdigest()
-        )
+        assert read(recipe_path) == recipe_path.read_bytes()
     else:
         with pytest.raises(PreconditionError) as raised:
             read(recipe_path)
@@ -1536,6 +1526,32 @@ def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
             == "interpretation_recipe_changed_during_fingerprint"
         )
     assert calls >= 2
+
+
+def test_recipe_rejects_substituted_descriptor_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "recipe.json"
+    other = tmp_path / "other.json"
+    path.write_bytes(b"123")
+    other.write_bytes(b"456")
+    real_open = service_module.os.open
+
+    def substitute(target, *args, **kwargs):
+        return real_open(other if target == path else target, *args, **kwargs)
+
+    monkeypatch.setattr(service_module.os, "open", substitute)
+    monkeypatch.setattr(
+        service_module,
+        "read_import_recipe_bytes",
+        lambda *_: pytest.fail("Read an unreviewed recipe"),
+    )
+    with pytest.raises(PreconditionError) as raised:
+        DataInterpretationCommandService._read_stable_recipe(path)
+    assert (
+        raised.value.diagnostics["code"]
+        == "interpretation_recipe_changed_during_fingerprint"
+    )
 
 
 def test_validate_blocks_when_label_content_changes_after_preview(
