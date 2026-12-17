@@ -18,7 +18,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from XBrainLab.backend.dataset.state import DatasetInterpretationPort
+from XBrainLab.backend.dataset.state import (
+    DatasetInterpretationPort,
+    PreparedDatasetImport,
+)
 from XBrainLab.backend.load_data import bids_dataset_index as bids_index_module
 from XBrainLab.backend.load_data.applied import (
     AppliedInterpretation,
@@ -722,42 +725,13 @@ class DataInterpretationCommandService:
                     },
                 )
 
-            detached_apply = DataInterpretationApplyService(
-                prepared_dataset.loaded_data,
-                data_filepath=self._data_filepath,
-                record_label_import=detached_state.record_label_import_for_recipe,
+            message, diagnostics = self._apply_to_recordings(
+                prepared_dataset, detached_state, candidate, decision, label_resources
             )
-            loaded_files = [
-                self._data_filepath(data) for data in prepared_dataset.loaded_data
-            ]
-            owned_work_checkpoint("Binding reviewed source identity")
-            source_identity_apply = detached_apply.bind_source_content_identity(
-                candidate
-            )
-            owned_work_checkpoint("Applying reviewed channel metadata")
-            channels_apply = detached_apply.apply_bids_channels(candidate)
-            owned_work_checkpoint("Recording interpreted dataset state")
-            interpretation_id = detached_state.next_id("interpretation")
-            applied = self._build_applied_interpretation(
-                interpretation_id=interpretation_id,
-                candidate=candidate,
-                decision=decision,
-                loaded_files=loaded_files,
-            )
-            detached_state.record_applied(applied)
-            owned_work_checkpoint("Applying reviewed recording metadata")
-            metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
-                candidate
-            )
-            owned_work_checkpoint("Applying reviewed label carriers")
-            label_apply = detached_apply.apply_label_carriers(
-                candidate,
-                label_resources,
-            )
-            owned_work_checkpoint("Recording reviewed epoch hints")
-            internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
-            self._ensure_label_apply_succeeded(candidate, label_apply)
-            owned_work_checkpoint("Interpretation apply prepared")
+            diagnostics["resource_preflight"] = {
+                **preflight.to_diagnostics(),
+                "confirmation_receipt_reused": receipt_reused,
+            }
             prepared = PreparedInterpretationApply(
                 plan=plan,
                 dataset=prepared_dataset,
@@ -766,19 +740,87 @@ class DataInterpretationCommandService:
                 staged_state=StagedInterpretationSessionState(
                     detached_state.stage_session_state()
                 ),
-                resource_preflight=preflight,
-                resource_preflight_receipt_reused=receipt_reused,
                 source_files=source_files,
-                source_identity_apply=tuple(deepcopy(source_identity_apply)),
-                channels_apply=tuple(deepcopy(channels_apply)),
-                metadata_apply=tuple(deepcopy(metadata_apply)),
-                label_apply=deepcopy(label_apply),
-                internal_epoch_hints=tuple(deepcopy(internal_epoch_hints)),
+                message=message,
+                diagnostics=diagnostics,
             )
 
             verified = self.verify_prepared_apply_content(prepared)
             ensure_current()
             return verified
+
+    def _apply_to_recordings(
+        self,
+        prepared_dataset: PreparedDatasetImport,
+        detached_state: DataInterpretationSessionState,
+        candidate: InterpretationCandidate,
+        decision: ValidationDecision,
+        label_resources: AdmittedLabelResourceReader | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Annotate the detached recordings and describe the resulting review."""
+        detached_apply = DataInterpretationApplyService(
+            prepared_dataset.loaded_data,
+            data_filepath=self._data_filepath,
+            record_label_import=detached_state.record_label_import_for_recipe,
+        )
+        loaded_files = [
+            self._data_filepath(data) for data in prepared_dataset.loaded_data
+        ]
+        owned_work_checkpoint("Binding reviewed source identity")
+        source_identity_apply = detached_apply.bind_source_content_identity(candidate)
+        owned_work_checkpoint("Applying reviewed channel metadata")
+        channels_apply = detached_apply.apply_bids_channels(candidate)
+        owned_work_checkpoint("Recording interpreted dataset state")
+        detached_state.record_applied(
+            AppliedInterpretation.from_candidate(
+                interpretation_id=detached_state.next_id("interpretation"),
+                candidate=candidate,
+                decision=decision,
+                loaded_files=loaded_files,
+            )
+        )
+        owned_work_checkpoint("Applying reviewed recording metadata")
+        metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
+            candidate
+        )
+        owned_work_checkpoint("Applying reviewed label carriers")
+        label_apply = detached_apply.apply_label_carriers(
+            candidate,
+            label_resources,
+        )
+        owned_work_checkpoint("Recording reviewed epoch hints")
+        internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
+        self._ensure_label_apply_succeeded(candidate, label_apply)
+        owned_work_checkpoint("Interpretation apply prepared")
+        # Build the response before publication. A conversion failure here
+        # must leave the previous dataset and its training history intact.
+        message = (
+            "Applied interpretation and loaded "
+            f"{prepared_dataset.success_count} file(s)."
+        )
+        if label_apply.get("status") == "applied":
+            message += (
+                " Imported reviewed labels for "
+                f"{label_apply.get('success_count', 0)} file(s)."
+            )
+        elif label_apply.get("status") == "failed":
+            message += (
+                " Reviewed labels were not applied: "
+                f"{label_apply.get('reason', 'unknown error')}."
+            )
+        applied = detached_state.resolve_applied_interpretation()
+        return message, {
+            "payload_type": "applied_interpretation",
+            "success_count": prepared_dataset.success_count,
+            "errors": list(prepared_dataset.errors),
+            "applied_interpretation": applied.to_dict(),
+            "metadata_apply": deepcopy(metadata_apply),
+            "source_identity_apply": deepcopy(source_identity_apply),
+            "channels_apply": deepcopy(channels_apply),
+            "label_carriers_pending": list(candidate.label_carriers),
+            "label_apply": deepcopy(label_apply),
+            "internal_epoch_hints": deepcopy(internal_epoch_hints),
+        }
 
     def verify_prepared_apply_content(
         self,
@@ -848,45 +890,10 @@ class DataInterpretationCommandService:
             pipeline_snapshot=plan.pipeline_snapshot,
             restore_session=restore_session,
         )
-        applied_payload = self.state.resolve_applied_interpretation().to_dict()
-        label_message = ""
-        if prepared.label_apply.get("status") == "applied":
-            label_message = (
-                " Imported reviewed labels for "
-                f"{prepared.label_apply.get('success_count', 0)} file(s)."
-            )
-        elif prepared.label_apply.get("status") == "failed":
-            label_message = (
-                " Reviewed labels were not applied: "
-                f"{prepared.label_apply.get('reason', 'unknown error')}."
-            )
-        return (
-            "Applied interpretation and loaded "
-            f"{prepared.dataset.success_count} file(s).{label_message}",
-            {
-                "payload_type": "applied_interpretation",
-                "success_count": prepared.dataset.success_count,
-                "errors": list(prepared.dataset.errors),
-                "applied_interpretation": applied_payload,
-                "metadata_apply": [dict(item) for item in prepared.metadata_apply],
-                "source_identity_apply": [
-                    dict(item) for item in prepared.source_identity_apply
-                ],
-                "channels_apply": [dict(item) for item in prepared.channels_apply],
-                "label_carriers_pending": list(prepared.candidate.label_carriers),
-                "label_apply": deepcopy(prepared.label_apply),
-                "internal_epoch_hints": [
-                    dict(item) for item in prepared.internal_epoch_hints
-                ],
-                "trainer_retired": trainer_retired,
-                "resource_preflight": {
-                    **prepared.resource_preflight.to_diagnostics(),
-                    "confirmation_receipt_reused": (
-                        prepared.resource_preflight_receipt_reused
-                    ),
-                },
-            },
-        )
+        return prepared.message, {
+            **prepared.diagnostics,
+            "trainer_retired": trainer_retired,
+        }
 
     def _ensure_apply_session_is_current(
         self,
@@ -1427,56 +1434,6 @@ class DataInterpretationCommandService:
                 "label_apply": dict(label_apply),
                 "state_preserved": True,
             },
-        )
-
-    @staticmethod
-    def _build_applied_interpretation(
-        *,
-        interpretation_id: str,
-        candidate: InterpretationCandidate,
-        decision: ValidationDecision,
-        loaded_files: list[str],
-    ) -> AppliedInterpretation:
-        confirmations = (
-            list(decision.required_confirmations)
-            if decision.decision == InterpretationDecision.NEEDS_CONFIRMATION.value
-            else []
-        )
-        skip_labels = bool(candidate.choices.get("skip_labels"))
-        label_choices = {} if skip_labels else candidate.choices
-        return AppliedInterpretation(
-            interpretation_id=interpretation_id,
-            candidate_id=candidate.candidate_id,
-            source_path=candidate.source_path,
-            source_kind=candidate.source_kind,
-            loaded_files=list(loaded_files),
-            label_sources=[] if skip_labels else list(candidate.label_sources),
-            label_carriers=list(candidate.label_carriers),
-            bids=dict(candidate.bids),
-            label_carrier_plan=[dict(item) for item in candidate.label_carrier_plan],
-            metadata=list(candidate.metadata),
-            format_capabilities=[dict(item) for item in candidate.format_capabilities],
-            skip_labels=skip_labels,
-            label_carrier=str(label_choices.get("label_carrier") or ""),
-            excluded_label_carriers=[
-                str(item)
-                for item in label_choices.get("excluded_label_carriers", [])
-                if str(item).strip()
-            ],
-            validation_decision=decision.decision,
-            confirmations=confirmations,
-            event_roles=dict(candidate.event_roles),
-            class_map=dict(candidate.class_map),
-            internal_event_selection=dict(candidate.internal_event_selection),
-            run_event_mappings={
-                str(key): dict(value)
-                for key, value in candidate.run_event_mappings.items()
-            },
-            recipe_trace=[
-                *candidate.recipe_trace,
-                f"validation:{decision.decision}",
-                f"applied:{interpretation_id}",
-            ],
         )
 
     def handle_save_interpretation_recipe(self, command: Command) -> HandlerResult:

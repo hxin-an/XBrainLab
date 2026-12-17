@@ -33,7 +33,6 @@ from .data_interpretation_state import (
 from .errors import PreconditionError
 from .owned_work import owned_work_checkpoint
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateSnapshot
-from .resource_guard import ResourcePreflightResult
 from .state import PreparedCommandBoundary
 
 
@@ -109,14 +108,9 @@ class PreparedInterpretationApply:
     candidate: InterpretationCandidate
     decision: ValidationDecision
     staged_state: StagedInterpretationSessionState
-    resource_preflight: ResourcePreflightResult
-    resource_preflight_receipt_reused: bool
     source_files: tuple[SourceFileBoundary, ...]
-    source_identity_apply: tuple[dict[str, Any], ...]
-    channels_apply: tuple[dict[str, Any], ...]
-    metadata_apply: tuple[dict[str, str], ...]
-    label_apply: dict[str, Any]
-    internal_epoch_hints: tuple[dict[str, Any], ...]
+    message: str
+    diagnostics: dict[str, Any]
     verified_scope_sha256: str | None = None
 
     def take_staged_state(self) -> InterpretationSessionCheckpoint:

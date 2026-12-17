@@ -56,6 +56,7 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
 from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data.applied import AppliedInterpretation
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingOption
@@ -128,7 +129,16 @@ def discovery(request: pytest.FixtureRequest, tmp_path: Path):
     return service, command, target_name
 
 
-def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
+@pytest.mark.parametrize(
+    ("owner", "method"),
+    [
+        (DataInterpretationApplyService, "apply_candidate_metadata_to_loaded_data"),
+        (AppliedInterpretation, "to_dict"),
+    ],
+)
+def test_failed_apply_preparation_preserves_all_active_recordings(
+    owner,
+    method,
     tmp_path: Path,
 ) -> None:
     source_dir = tmp_path / "metadata_failure"
@@ -146,18 +156,13 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     service = ApplicationService(study)
     _use_test_raw_factory(service, _minimal_raw(eeg_path))
     _review_rest_recording(service, eeg_path, "subject01")
-    service.dataset.notify = MagicMock(side_effect=RuntimeError("notify failed"))
 
-    with patch.object(
-        DataInterpretationApplyService,
-        "apply_candidate_metadata_to_loaded_data",
-        side_effect=RuntimeError("metadata write failed"),
-    ):
+    with patch.object(owner, method, side_effect=RuntimeError("preparation failed")):
         result = service.execute(ApplyInterpretationCommand(confirmed=True))
 
     assert result.failed is True
     assert result.error_type == ErrorType.INTERNAL
-    assert "metadata write failed" in result.message
+    assert "preparation failed" in result.message
     assert manager.loaded_data_list == [old_raw]
     assert manager.backup_loaded_data_list == [old_backup]
     assert manager.preprocessed_data_list == [old_preprocessed]
