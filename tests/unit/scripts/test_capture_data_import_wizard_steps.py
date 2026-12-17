@@ -151,6 +151,15 @@ def test_capture_specs_cover_responsive_and_semantic_review_evidence(qtbot):
     bids = dialogs["04-match-labels-bids-events.png"]
     assert bids.scan_result["bids"]["is_bids"]
     assert bids.preview["label_carrier_preview"][0]["format"] == "BIDS events"
+    recording = bids.file_tree.topLevelItem(0)
+    assert recording is not None
+    assert [recording.text(column) for column in range(5)] == [
+        "sub-01_task-mi_run-01_raw.fif",
+        "01",
+        "",
+        "mi",
+        "01",
+    ]
     advanced = [spec for spec in wizard_specs if spec.expanded_advanced_details]
     assert [(spec.filename, spec.expected_size) for spec in advanced] == [
         ("04-match-labels-internal-advanced-760px.png", (760, 900))
@@ -462,6 +471,9 @@ def test_real_dialog_frame_meets_capture_contract(spec, qtbot, qapp, tmp_path):
     dialog = spec.dialog_factory()
     qtbot.addWidget(dialog)
     capture_script._prepare_capture(dialog, spec, qapp)
+    if spec.has_wizard_chrome:
+        # The metadata editor must act on the same recordings as the scan.
+        assert dialog.file_tree.recording_paths() == dialog.scan_result["eeg_files"]
     screen = dialog.screen()
     if (
         screen

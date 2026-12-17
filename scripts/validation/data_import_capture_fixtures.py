@@ -8,6 +8,7 @@ from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
     ConvertedLabelTableDialog,
 )
+from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
 
 # A synthetic, intentionally deep path exercises long labels on both platforms.
 DATA_ROOT = "/datasets/examples/motor-imagery/XBrainLab/tests/data"
@@ -58,6 +59,7 @@ def _wizard(
     carriers: list[dict[str, Any]],
     *,
     subjects: tuple[str, ...] = SUBJECTS,
+    metadata_rows: list[dict[str, Any]] | None = None,
     preview: dict[str, Any] | None = None,
     decision: dict[str, Any] | None = None,
 ) -> DataInterpretationPreviewDialog:
@@ -66,6 +68,8 @@ def _wizard(
     summary = f"Found {len(subjects)} EEG file(s)"
     if paths:
         summary += f" and {len(paths)} label/event carrier(s)"
+    if metadata_rows is None:
+        metadata_rows = _metadata_rows(subjects)
     return DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
@@ -86,7 +90,7 @@ def _wizard(
             "source_selection": "1 selected file"
             if len(subjects) == 1
             else f"{len(subjects)} selected file(s)",
-            "metadata_preview": _metadata_rows(subjects),
+            "metadata_preview": metadata_rows,
             **({"label_carrier_preview": carriers} if carriers else {}),
             **(preview or {}),
         },
@@ -153,11 +157,8 @@ def _metadata_rows(subjects: tuple[str, ...] = SUBJECTS) -> list[dict[str, Any]]
 
 
 def converted_label_table_dialog() -> ConvertedLabelTableDialog:
-    style_source = main_dialog()
     dialog = ConvertedLabelTableDialog()
-    dialog.setStyleSheet(style_source.styleSheet())
-    style_source.close()
-    style_source.deleteLater()
+    dialog.setStyleSheet(IMPORT_WIZARD_STYLE)
     return dialog
 
 
@@ -218,21 +219,23 @@ def loaded_label_files_dialog() -> DataInterpretationPreviewDialog:
     return _wizard(
         [_trial_carrier("A01")],
         subjects=("A01",),
-        preview={"internal_event_preview": external_events(coverage="3/3 files")},
+        preview={"internal_event_preview": external_events(coverage="1/1 files")},
     )
 
 
 def bids_events_dialog() -> DataInterpretationPreviewDialog:
     names = {name.lower().replace(" ", "_"): name for name, _ in EVENT_CLASSES.values()}
-    events_path = f"{DATA_ROOT}/bids/sub-01_task-mi_run-01_events.tsv"
+    root = f"{DATA_ROOT}/bids"
+    stem = "sub-01_task-mi_run-01"
+    eeg_path = f"{root}/sub-01/eeg/{stem}_raw.fif"
+    events_name = f"{stem}_events.tsv"
+    events_path = f"{root}/sub-01/eeg/{events_name}"
     return DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
-            "source_path": f"{DATA_ROOT}/bids",
+            "source_path": root,
             "source_kind": "bids",
-            "eeg_files": [
-                f"{DATA_ROOT}/bids/sub-01_task-mi_run-01_raw.fif",
-            ],
+            "eeg_files": [eeg_path],
             "label_carriers": [events_path],
             "bids": {
                 "is_bids": True,
@@ -247,11 +250,19 @@ def bids_events_dialog() -> DataInterpretationPreviewDialog:
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "source_selection": "BIDS folder",
-            "metadata_preview": [_metadata_rows()[0]],
+            "metadata_preview": [
+                {
+                    "file": eeg_path,
+                    "subject": {"value": "01", "decision": "safe"},
+                    "session": {"value": None, "decision": "needs_confirmation"},
+                    "task": {"value": "mi", "decision": "safe"},
+                    "run": {"value": "01", "decision": "safe"},
+                }
+            ],
             "label_carrier_preview": [
                 {
                     "path": events_path,
-                    "name": "sub-01_task-mi_run-01_events.tsv",
+                    "name": events_name,
                     "format": "BIDS events",
                     "bids_event_columns": ["onset", "duration", "trial_type"],
                     "label_candidates": ["trial_type"],
@@ -343,8 +354,8 @@ def review_import_dialog() -> DataInterpretationPreviewDialog:
         row["task"] = {"value": "", "decision": "needs_confirmation"}
     return _wizard(
         [_trial_carrier(subject) for subject in SUBJECTS],
+        metadata_rows=metadata_rows,
         preview={
-            "metadata_preview": metadata_rows,
             "resource_preflight": {
                 "risk_level": "safe",
                 "requires_confirmation": False,
