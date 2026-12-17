@@ -32,7 +32,6 @@ from XBrainLab.backend.load_data.bids import (
 from XBrainLab.backend.load_data.bids_channels import apply_bids_channel_review
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
 from XBrainLab.backend.load_data.choices import carrier_targets, target_event_codes
-from XBrainLab.backend.load_data.content_identity import assert_review_content_unchanged
 from XBrainLab.backend.load_data.event_loader import timestamp_rows_from_sample_index
 from XBrainLab.backend.load_data.event_values import (
     class_map_from_value_decisions,
@@ -225,8 +224,6 @@ class DataInterpretationApplyService:
         self,
         candidate: InterpretationCandidate,
         label_resources: AdmittedLabelResourceReader | None = None,
-        *,
-        recheck_content_identity: bool = True,
     ) -> dict[str, Any]:
         """Apply reviewed label carriers after interpretation apply."""
         if not candidate.label_carrier_plan:
@@ -287,8 +284,6 @@ class DataInterpretationApplyService:
             return {"status": "skipped", "reason": pairing.blocking_reason()}
         file_mapping = pairing.file_mapping
         try:
-            if recheck_content_identity and candidate.content_identity:
-                self.reviewed_content_identity(candidate)
             return self._apply_paired_labels(
                 candidate, applicable, mode, file_mapping, label_resources
             )
@@ -386,21 +381,6 @@ class DataInterpretationApplyService:
         if mode == "timestamp":
             result["bids_placement"] = bids_placement
         return result
-
-    @staticmethod
-    def reviewed_content_identity(
-        candidate: InterpretationCandidate,
-    ) -> dict[str, Any]:
-        """Recheck reviewed bytes together with their label and event bindings."""
-        return assert_review_content_unchanged(
-            expected=candidate.content_identity,
-            label_carrier_plan=candidate.label_carrier_plan,
-            selected_eeg_files=candidate.selected_eeg_files,
-            class_map=candidate.class_map,
-            event_roles=candidate.event_roles,
-            run_event_mappings=candidate.run_event_mappings,
-            candidate_id=candidate.candidate_id,
-        )
 
     @classmethod
     def _not_ready_label_plans(

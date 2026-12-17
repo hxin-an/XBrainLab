@@ -513,7 +513,12 @@ def test_saved_wsl_recording_matches_its_exact_case_below_the_share(
 
 @pytest.mark.parametrize("root", [r"D:\Study", r"\\NAS\Share"])
 def test_saved_windows_recordings_keep_case_insensitive_matching(root: str) -> None:
+    from XBrainLab.backend.load_data.path_identity import normalized_path_identity
+
     stored = root + r"\EEG\Straße.set"
+    assert normalized_path_identity(stored) == normalized_path_identity(
+        root.upper() + r"\eeg\STRASSE.SET"
+    )
     (match,) = resolve_scan_paths([root.upper() + r"\eeg\STRASSE.SET"], [stored])
     assert match.status == "exact"
     assert match.resolved == stored

@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 from XBrainLab.backend.application.errors import PreconditionError
 
 from .choices import choice_strings
-from .content_identity import assert_review_content_unchanged
 from .path_identity import (
     ScanPathMatch,
     normalized_path_identity,
@@ -214,20 +213,10 @@ def validate_interpretation_candidate(
 def _review_content_identity_error(
     candidate: InterpretationCandidate,
 ) -> PreconditionError | None:
-    expected = candidate.content_identity
-    selected_eeg_files = list(candidate.selected_eeg_files)
-    if not expected and not selected_eeg_files:
+    if not candidate.content_identity and not candidate.selected_eeg_files:
         return None
     try:
-        assert_review_content_unchanged(
-            expected=expected,
-            label_carrier_plan=list(candidate.label_carrier_plan),
-            selected_eeg_files=selected_eeg_files,
-            class_map=candidate.class_map,
-            event_roles=candidate.event_roles,
-            run_event_mappings=candidate.run_event_mappings,
-            candidate_id=str(candidate.candidate_id) or None,
-        )
+        candidate.verify_content()
     except PreconditionError as exc:
         return exc
     return None

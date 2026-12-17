@@ -17,7 +17,7 @@ from XBrainLab.backend.load_data.applied import (
     InterpretationDecision,
 )
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
-from XBrainLab.backend.load_data.content_identity import build_review_content_identity
+from XBrainLab.backend.load_data.content_identity import rebuild_review_content_identity
 from XBrainLab.backend.load_data.event_values import (
     external_label_decisions,
 )
@@ -625,7 +625,11 @@ class DataInterpretationSessionState:
             ),
             recipe_trace=[*candidate.recipe_trace, trace],
         )
-        decision = validate_interpretation_candidate(updated)
+        # This is a detached projection. Apply rehashes every reviewed file after
+        # loading and checks the original decisions before it can publish.
+        decision = validate_interpretation_candidate(
+            updated, recheck_content_identity=False
+        )
         # Applying an older candidate by ID must preserve a newer pending review.
         preview = session.preview
         if preview is not None and preview.candidate_id == updated.candidate_id:
@@ -878,34 +882,17 @@ class DataInterpretationSessionState:
     ) -> dict[str, Any]:
         if not candidate.content_identity:
             return {}
-        previous_identity = candidate.content_identity
-        admitted_file_identities = {}
-        files_by_role: dict[str, list[str]] = {}
-        for item in previous_identity.get("files", []):
-            if not isinstance(item, Mapping):
-                continue
-            path = str(item.get("path") or "")
-            role = str(item.get("role") or "")
-            if path.strip() and role != "label_carrier":
-                admitted_file_identities[path] = item
-                files_by_role.setdefault(role, []).append(path)
-        parser_dependencies = {
-            str(item.get("path") or ""): [
-                str(path) for path in item.get("dependencies", []) if str(path).strip()
-            ]
-            for item in previous_identity.get("parser_dependencies", [])
-            if isinstance(item, Mapping)
-            and str(item.get("path") or "").strip()
-            and isinstance(item.get("dependencies"), list)
-        }
-        return build_review_content_identity(
+        files = [
+            row
+            for row in candidate.content_identity.get("files", [])
+            if isinstance(row, dict) and row.get("path") and row.get("role")
+        ]
+        return rebuild_review_content_identity(
+            candidate.content_identity,
+            files=files,
             label_carrier_plan=applied.label_carrier_plan,
             selected_eeg_files=candidate.selected_eeg_files,
-            eeg_parser_dependencies=parser_dependencies,
-            bids_events_json_files=files_by_role.get("bids_events_json", []),
-            bids_eeg_json_files=files_by_role.get("bids_eeg_json", []),
-            bids_channels_files=files_by_role.get("bids_channels", []),
-            admitted_file_identities=admitted_file_identities,
+            admitted_file_identities={row["path"]: row for row in files},
             class_map=applied.class_map,
             event_roles=applied.event_roles,
             run_event_mappings=applied.run_event_mappings,

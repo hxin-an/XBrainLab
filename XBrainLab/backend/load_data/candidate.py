@@ -27,7 +27,10 @@ from .choices import (
     selected_event_roles,
     string_mapping,
 )
-from .content_identity import build_review_content_identity
+from .content_identity import (
+    assert_review_content_unchanged,
+    build_review_content_identity,
+)
 from .eeglab_set_preflight import eeglab_external_data_dependency
 from .event_values import derive_class_views
 from .label_carriers import (
@@ -89,6 +92,18 @@ class InterpretationCandidate:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def verify_content(self) -> dict[str, Any]:
+        """Verify the selected files together with the decisions interpreting them."""
+        return assert_review_content_unchanged(
+            expected=self.content_identity,
+            label_carrier_plan=self.label_carrier_plan,
+            selected_eeg_files=self.selected_eeg_files,
+            class_map=self.class_map,
+            event_roles=self.event_roles,
+            run_event_mappings=self.run_event_mappings,
+            candidate_id=self.candidate_id or None,
+        )
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return a bounded projection for UI, agent, and diagnostics clients."""

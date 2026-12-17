@@ -165,24 +165,16 @@ def build_review_content_identity(
             _path_key(path, path_identity_scope=path_identity_scope),
             (path, "label_carrier"),
         )
-    for raw_path in bids_events_json_files:
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "bids_events_json"),
-        )
-    for raw_path in bids_eeg_json_files:
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "bids_eeg_json"),
-        )
-    for raw_path in bids_channels_files:
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "bids_channels"),
-        )
+    for role, paths in (
+        ("bids_events_json", bids_events_json_files),
+        ("bids_eeg_json", bids_eeg_json_files),
+        ("bids_channels", bids_channels_files),
+    ):
+        for raw_path in paths:
+            path = _path_value(raw_path, path_identity_scope=path_identity_scope)
+            roles_by_identity.setdefault(
+                _path_key(path, path_identity_scope=path_identity_scope), (path, role)
+            )
     admitted_identities = _normalized_admitted_file_identities(
         admitted_file_identities,
         path_identity_scope=path_identity_scope,
@@ -236,6 +228,39 @@ def build_review_content_identity(
         "parser_dependencies": parser_dependencies,
         "bindings": bindings,
     }
+
+
+def rebuild_review_content_identity(
+    previous: Mapping[str, Any],
+    *,
+    files: list[dict[str, Any]],
+    label_carrier_plan: Iterable[Mapping[str, Any]],
+    selected_eeg_files: Iterable[str],
+    class_map: Mapping[str, Any] | None,
+    event_roles: Mapping[str, Any] | None,
+    run_event_mappings: Mapping[str, Mapping[str, Any]] | None,
+    path_identity_scope: CanonicalPathIdentityScope | None = None,
+    admitted_file_identities: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Carry forward the parser dependencies and sidecars of a reviewed source."""
+    by_role: dict[str, list[str]] = {}
+    for row in files:
+        by_role.setdefault(row["role"], []).append(row["path"])
+    return build_review_content_identity(
+        label_carrier_plan=label_carrier_plan,
+        selected_eeg_files=selected_eeg_files,
+        eeg_parser_dependencies=_identity_parser_dependencies(
+            previous, path_identity_scope=path_identity_scope
+        ),
+        bids_events_json_files=by_role.get("bids_events_json", []),
+        bids_eeg_json_files=by_role.get("bids_eeg_json", []),
+        bids_channels_files=by_role.get("bids_channels", []),
+        admitted_file_identities=admitted_file_identities,
+        class_map=class_map,
+        event_roles=event_roles,
+        run_event_mappings=run_event_mappings,
+        path_identity_scope=path_identity_scope,
+    )
 
 
 def assert_review_content_unchanged(
@@ -308,29 +333,12 @@ def assert_review_content_unchanged(
             candidate_id=candidate_id,
         )
 
-    selected_eeg_files = selected_paths
-    parser_dependencies = _identity_parser_dependencies(
-        expected_identity,
-        path_identity_scope=path_identity_scope,
-    )
-
-    sidecar_paths = [
-        row["path"] for row in expected_files if row.get("role") == "bids_events_json"
-    ]
-    channels_paths = [
-        row["path"] for row in expected_files if row.get("role") == "bids_channels"
-    ]
-    eeg_json_paths = [
-        row["path"] for row in expected_files if row.get("role") == "bids_eeg_json"
-    ]
     try:
-        observed = build_review_content_identity(
+        observed = rebuild_review_content_identity(
+            expected_identity,
+            files=expected_files,
             label_carrier_plan=bindings,
-            selected_eeg_files=selected_eeg_files,
-            eeg_parser_dependencies=parser_dependencies,
-            bids_events_json_files=sidecar_paths,
-            bids_eeg_json_files=eeg_json_paths,
-            bids_channels_files=channels_paths,
+            selected_eeg_files=selected_paths,
             class_map=class_map,
             event_roles=event_roles,
             run_event_mappings=run_event_mappings,

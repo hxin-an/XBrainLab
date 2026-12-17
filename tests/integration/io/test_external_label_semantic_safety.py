@@ -14,7 +14,6 @@ from scipy.io import savemat
 
 from tests.eeg_annotations import annotation_rows
 from tests.integration.data_interpretation_support import (
-    apply_reviewed,
     execute_ok,
     import_recording_through_interpretation,
     interval_choices,
@@ -30,6 +29,7 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.load_data import content_identity
 from XBrainLab.backend.load_data.resource_reader import (
     AdmittedResourceReader,
 )
@@ -236,6 +236,7 @@ def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
 def test_sample_index_contract_produces_consistent_events_through_epoch(
     tmp_path: Path,
     request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
     carrier_format: str,
     index_base: str,
     index_origin: str,
@@ -303,7 +304,19 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
 
     execute_ok(service, ScanSourceCommand(str(root)))
     preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
-    apply_reviewed(service)
+    execute_ok(service, ValidateInterpretationCommand())
+    # Only count full reads during Apply. Preview and explicit validation are separate.
+    hashed: list[Path] = []
+    digest = content_identity._stable_stream_sha256
+
+    def measure(path: Path) -> tuple[int, str]:
+        hashed.append(path)
+        return digest(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(content_identity, "_stable_stream_sha256", measure)
+        execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+    assert sorted(hashed) == sorted([eeg_path.resolve(), label_path.resolve()])
 
     plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
     assert plan["placement_review"]["status"] == "ready"

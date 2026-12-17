@@ -7,7 +7,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -1693,40 +1693,28 @@ def test_scan_does_not_cache_warning_resource_admission(
 
 
 @pytest.mark.parametrize("reliable", [False, True])
-def test_windows_reuses_case_insensitive_identity_only_with_reliable_change_time(
-    monkeypatch: pytest.MonkeyPatch,
-    reliable: bool,
+def test_preview_reuses_hash_only_with_reliable_change_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reliable: bool
 ) -> None:
+    from XBrainLab.backend.load_data import content_identity
+
+    eeg = tmp_path / "Run_raw.fif"
+    eeg.write_bytes(b"stable EEG header")
     service = _service()
-    candidate = SimpleNamespace(
-        scan_id="scan-1",
-        content_identity={
-            "files": [
-                {
-                    "path": r"C:\Data\Subject\Run.set",
-                    "file_bytes": 123,
-                    "sha256": "a" * 64,
-                }
-            ]
-        },
-    )
-    monkeypatch.setattr(service.state, "resolve_candidate", lambda _value: candidate)
+    run_discovery(service, ScanSourceCommand(source_path=str(eeg)))
     monkeypatch.setattr(
-        service_module,
-        "_stat_change_time_is_reliable",
-        lambda: reliable,
+        service_module, "_stat_change_time_is_reliable", lambda: reliable
     )
-    admission = SimpleNamespace(
-        resource_reader=SimpleNamespace(
-            admitted_files={r"c:\data\subject\run.set": object()}
-        ),
-        bids_events_json_reader=SimpleNamespace(admitted_files={}),
-    )
-
-    reusable = service._latest_admitted_content_identities(
-        cast(Any, admission),
-        expected_scan_id="scan-1",
-    )
-
-    expected = {r"C:\Data\Subject\Run.set": {"file_bytes": 123, "sha256": "a" * 64}}
-    assert reusable == (expected if reliable else {})
+    command = PreviewInterpretationCommand(choices={"selected_eeg_files": [str(eeg)]})
+    first = _discovery_payload(service, command)
+    digest = Mock(wraps=content_identity._stable_stream_sha256)
+    monkeypatch.setattr(content_identity, "_stable_stream_sha256", digest)
+    alias = eeg.with_name(eeg.name.upper())
+    if alias.exists() and alias.samefile(eeg):
+        command = PreviewInterpretationCommand(
+            choices={"selected_eeg_files": [str(alias)]}
+        )
+    second = _discovery_payload(service, command)
+    assert second["resource_preflight"]["admission_cache_reused"]
+    assert second["preview"]["content_identity"] == first["preview"]["content_identity"]
+    assert digest.call_count == int(not reliable)

@@ -15,6 +15,7 @@ from contextlib import ExitStack
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from XBrainLab.backend.dataset.state import DatasetInterpretationPort
@@ -45,9 +46,7 @@ from XBrainLab.backend.load_data.label_resource_reader import (
 )
 from XBrainLab.backend.load_data.path_identity import (
     CanonicalPathIdentityScope,
-    lexical_path_identity,
     normalized_path_identity,
-    resolved_path_identity,
 )
 from XBrainLab.backend.load_data.placement import placement_messages
 from XBrainLab.backend.load_data.recipe import (
@@ -101,6 +100,9 @@ from .data_interpretation_discovery_preparation import (
     DiscoveryCommand,
     InterpretationDiscoveryPlan,
     PreparedInterpretationDiscovery,
+    _AdmissionKey,
+    _PreviewResourceAdmission,
+    _resource_keys,
 )
 from .data_interpretation_state import (
     DataInterpretationSessionState,
@@ -116,7 +118,6 @@ from .label_resource_admission import admit_label_resources
 from .owned_work import owned_work_checkpoint, owned_work_commit_boundary
 from .pipeline_transaction import PipelineStateTransaction
 from .resource_guard import (
-    RAM_WARNING_RATIO,
     ResourcePreflightResult,
     ResourceRiskLevel,
     available_ram_bytes,
@@ -130,6 +131,11 @@ from .resource_receipt import (
 )
 from .results import ErrorType, HandlerResult
 from .state import InterpretationStateSnapshot, PreparedCommandBoundary
+
+_BIDS_STRUCTURE_CHANGED = (
+    "The BIDS dataset structure changed after preview; preview and "
+    "review the source again before import."
+)
 
 
 def _deduplicate_resource_paths(paths: list[str]) -> list[str]:
@@ -168,34 +174,6 @@ class _PreviewRequest:
     recipe_scope: dict[str, Any] | None = None
 
 
-@dataclass(frozen=True)
-class _PreviewResourceAdmission:
-    """Authoritative preview preflight plus its bounded sidecar reader."""
-
-    preflight: ResourcePreflightResult
-    resource_reader: AdmittedResourceReader
-    bids_events_json_reader: BidsEventsJsonReader
-    resource_scope: InterpretationResourceScope
-    scan_preflight_scope: ScanPreflightScope | None = None
-    confirmation_receipt_reused: bool = False
-    admission_cache_reused: bool = False
-
-    @property
-    def known_label_carriers(self) -> list[str] | None:
-        """Keep discovery identities available after narrowing materialization."""
-        if self.scan_preflight_scope is None:
-            return None
-        return list(self.scan_preflight_scope.label_carriers)
-
-    def to_diagnostics(self) -> dict[str, Any]:
-        diagnostics = self.preflight.to_diagnostics()
-        diagnostics["parser_admission"] = self.resource_reader.diagnostics()
-        diagnostics["bids_events_json"] = self.bids_events_json_reader.diagnostics()
-        diagnostics["confirmation_receipt_reused"] = self.confirmation_receipt_reused
-        diagnostics["admission_cache_reused"] = self.admission_cache_reused
-        return diagnostics
-
-
 class DataInterpretationCommandService:
     """Handle Data Interpretation commands and related recipe state."""
 
@@ -224,10 +202,12 @@ class DataInterpretationCommandService:
             )
         }
         self._safe_preview_admissions: dict[
-            tuple[str, str, tuple[str, ...]],
+            _AdmissionKey,
             _PreviewResourceAdmission,
         ] = {}
-        self._bids_dataset_indexes: dict[str, BidsDatasetIndex] = {}
+        self._bids_dataset_indexes: MappingProxyType[str, BidsDatasetIndex] = (
+            MappingProxyType({})
+        )
 
     def begin_interpretation_discovery(
         self,
@@ -245,7 +225,7 @@ class DataInterpretationCommandService:
             interpretation_identity=self.state.session_identity(),
             staged_state=self.state.stage_command(command),
             safe_preview_admissions=tuple(self._safe_preview_admissions.items()),
-            bids_dataset_indexes=tuple(self._bids_dataset_indexes.items()),
+            bids_dataset_indexes=self._bids_dataset_indexes,
         )
 
     def prepare_interpretation_discovery(
@@ -299,12 +279,11 @@ class DataInterpretationCommandService:
                 },
             )
         safe_preview_admissions = dict(prepared.safe_preview_admissions)
-        bids_dataset_indexes = dict(prepared.bids_dataset_indexes)
         handler_result = prepared.handler_result()
         owned_work_commit_boundary("Publishing Data Import discovery")
         self.state.publish_command(prepared.plan.command, prepared.take_staged_state())
         self._safe_preview_admissions = safe_preview_admissions
-        self._bids_dataset_indexes = bids_dataset_indexes
+        self._bids_dataset_indexes = prepared.bids_dataset_indexes
         return handler_result
 
     def discovery_plan_is_current(
@@ -330,7 +309,7 @@ class DataInterpretationCommandService:
         )
         detached.state.publish_staged_session_state(plan.staged_state.take())
         detached._safe_preview_admissions = dict(plan.safe_preview_admissions)
-        detached._bids_dataset_indexes = dict(plan.bids_dataset_indexes)
+        detached._bids_dataset_indexes = plan.bids_dataset_indexes
         return detached
 
     def _prepare_scan_source(
@@ -366,7 +345,6 @@ class DataInterpretationCommandService:
                     "auto",
                 ),
             )
-            self._remember_bids_index(scope.bids_index)
             diagnostics: dict[str, Any] = {
                 "payload_type": "source_classification",
                 "source_kind": scope.source_kind,
@@ -392,7 +370,6 @@ class DataInterpretationCommandService:
                 command.source_hint,
             ),
         )
-        self._remember_bids_index(scope.bids_index)
         paths = scope.paths
         preflight = check_import_resource_preflight(paths)
         path_identity_scope = CanonicalPathIdentityScope.from_admitted_paths(paths)
@@ -431,11 +408,12 @@ class DataInterpretationCommandService:
                 resource_scope=preview_scope,
                 scan_preflight_scope=scope,
             )
-            self._remember_safe_preview_admission(
+            self._remember_safe_admission(
                 self._preview_admission_cache_key(scan, preview_scope.paths),
                 preview_admission,
             )
         self.state.record_scan(scan)
+        self._bind_bids_index(scope.bids_index, scan_id)
         return (
             f"Scanned source and found {len(scan.eeg_files)} EEG file(s).",
             {
@@ -475,7 +453,15 @@ class DataInterpretationCommandService:
             for path in scan.eeg_files
         }
         selected_scope_changed = not selected_eeg_files.issubset(scanned_eeg_files)
-        if not bool(scan.bids.get("metadata_materialized")) or selected_scope_changed:
+        scan_index = self._bids_dataset_indexes.get(scan.scan_id)
+        if (
+            not scan.bids.get("metadata_materialized")
+            or selected_scope_changed
+            or (
+                scan.bids.get("is_bids")
+                and (scan_index is None or not scan_index.is_current())
+            )
+        ):
             # Keep discovery available when the preview selects a subset.
             replace_scan = not (
                 selected_eeg_files
@@ -490,7 +476,7 @@ class DataInterpretationCommandService:
                 scan, admission = cached_materialization
             else:
                 scan, admission = self._scan_after_resource_preflight(
-                    scan_id=scan.scan_id,
+                    previous_scan=scan,
                     source_path=scan.source_path,
                     source_hint=scan.source_hint,
                     label_sources=list(scan.label_sources),
@@ -540,8 +526,13 @@ class DataInterpretationCommandService:
                 else None
             ),
         )
-        if recipe is None:
-            self._remember_safe_apply_resource_admission(candidate, admission)
+        if recipe is None and _stat_change_time_is_reliable():
+            self._remember_safe_admission(
+                self._apply_admission_key(
+                    candidate, self._candidate_resource_paths(candidate)
+                ),
+                admission,
+            )
         preview = build_interpretation_preview(
             preview_id=preview_id,
             candidate=candidate,
@@ -555,6 +546,16 @@ class DataInterpretationCommandService:
             "preview": preview.to_dict(),
             "resource_preflight": deepcopy(preview.resource_preflight),
         }
+        if scan.bids.get("is_bids"):
+            scope = admission.scan_preflight_scope
+            index = (
+                scope.bids_index
+                if scope
+                else self._bids_dataset_indexes.get(scan.scan_id)
+            )
+            self._bind_bids_index(
+                index, candidate_id, scan.scan_id if replace_scan else None
+            )
         if preview_only:
             if replace_scan:
                 self.state.record_scan(scan)
@@ -690,7 +691,7 @@ class DataInterpretationCommandService:
                 )
             except PreconditionError:
                 # Preserve actionable missing or resized input diagnostics.
-                DataInterpretationApplyService.reviewed_content_identity(candidate)
+                candidate.verify_content()
                 raise
             prepared_dataset = self.dataset.prepare_replacement_import(
                 candidate.selected_eeg_files
@@ -749,7 +750,6 @@ class DataInterpretationCommandService:
             label_apply = detached_apply.apply_label_carriers(
                 candidate,
                 label_resources,
-                recheck_content_identity=False,
             )
             owned_work_checkpoint("Recording reviewed epoch hints")
             internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
@@ -785,9 +785,7 @@ class DataInterpretationCommandService:
         if not isinstance(prepared, PreparedInterpretationApply):
             raise TypeError("prepared must be a PreparedInterpretationApply")
         owned_work_checkpoint("Verifying prepared import content")
-        observed_identity = DataInterpretationApplyService.reviewed_content_identity(
-            prepared.candidate
-        )
+        observed_identity = prepared.candidate.verify_content()
         assert_source_content_boundaries_match(observed_identity, prepared.source_files)
         return replace(
             prepared, verified_scope_sha256=observed_identity["scope_sha256"]
@@ -912,14 +910,18 @@ class DataInterpretationCommandService:
         candidate: InterpretationCandidate,
     ) -> None:
         if reason := self._reviewed_bids_index_change_reason(candidate):
-            raise PreconditionError(
-                reason,
-                diagnostics={
-                    "code": "bids_dataset_structure_changed_after_review",
-                    "state_preserved": True,
-                    "next_action": "preview_and_review_again",
-                },
-            )
+            raise self._stale_bids_review(reason)
+
+    @staticmethod
+    def _stale_bids_review(reason: str) -> PreconditionError:
+        return PreconditionError(
+            reason,
+            diagnostics={
+                "code": "bids_dataset_structure_changed_after_review",
+                "state_preserved": True,
+                "next_action": "preview_and_review_again",
+            },
+        )
 
     def _reviewed_bids_index_change_reason(
         self,
@@ -930,13 +932,9 @@ class DataInterpretationCommandService:
         root = str(candidate.bids.get("root") or candidate.source_path).strip()
         if not root:
             return "The reviewed BIDS dataset root is no longer available."
-        cache_key = resolved_path_identity(root)
-        index = self._bids_dataset_indexes.get(cache_key)
+        index = self._bids_dataset_indexes.get(candidate.candidate_id)
         if index is None or not index.matches_root(root) or not index.is_current():
-            return (
-                "The BIDS dataset structure changed after preview; preview and "
-                "review the source again before import."
-            )
+            return _BIDS_STRUCTURE_CHANGED
         return None
 
     @staticmethod
@@ -989,11 +987,12 @@ class DataInterpretationCommandService:
         owned_work_checkpoint("Binding reviewed import resource scope")
         # Bind the source metadata before estimating, even for a cached admission.
         entries = self._resource_scope_entries(resource_paths)
-        preflight = self._reusable_safe_apply_resource_preflight(
-            candidate=candidate,
-            resource_paths=resource_paths,
+        cached = self._reusable_safe_admission(
+            cache_key=self._apply_admission_key(candidate, resource_paths),
         )
-        if preflight is None:
+        if cached is not None:
+            preflight = cached.preflight
+        else:
             owned_work_checkpoint("Estimating reviewed import resources")
             preflight = check_import_resource_preflight(resource_paths)
         owned_work_checkpoint("Finalizing reviewed import resource preflight")
@@ -1015,79 +1014,6 @@ class DataInterpretationCommandService:
         )
         return preflight, reused
 
-    def _reusable_safe_apply_resource_preflight(
-        self,
-        *,
-        candidate: InterpretationCandidate,
-        resource_paths: list[str],
-    ) -> ResourcePreflightResult | None:
-        """Reuse only the current SAFE admission for this exact preview scope."""
-        if not _stat_change_time_is_reliable():
-            # Windows ctime is creation time, so the bounded stat/content probe
-            # cannot authorize reuse of a header-derived memory estimate.
-            return None
-        cache_key = (
-            "apply_interpretation",
-            candidate.candidate_id,
-            self._normalized_resource_path_set(resource_paths),
-        )
-        cached = self._safe_preview_admissions.get(cache_key)
-        if cached is None or not self._matches_apply_scope(cached, cache_key[2]):
-            return None
-        admission = self._reusable_safe_preview_admission(
-            cache_key=cache_key,
-            scope=cached.resource_scope,
-        )
-        if admission is None:
-            return None
-        return admission.preflight
-
-    def _remember_safe_apply_resource_admission(
-        self,
-        candidate: InterpretationCandidate,
-        admission: _PreviewResourceAdmission,
-    ) -> None:
-        """Bind one SAFE preview admission to the exact candidate it produced."""
-        if (
-            not _stat_change_time_is_reliable()
-            or admission.preflight.risk_level is not ResourceRiskLevel.SAFE
-        ):
-            return
-        paths = self._normalized_resource_path_set(
-            self._candidate_resource_paths(candidate)
-        )
-        if self._matches_apply_scope(admission, paths):
-            self._remember_safe_preview_admission(
-                ("apply_interpretation", candidate.candidate_id, paths), admission
-            )
-
-    @classmethod
-    def _matches_apply_scope(
-        cls, admission: _PreviewResourceAdmission, paths: tuple[str, ...]
-    ) -> bool:
-        """Check both the reader scope and the actual preflight on insert and reuse."""
-        if cls._normalized_resource_path_set(admission.resource_scope.paths) != paths:
-            return False
-        rows = admission.preflight.diagnostics.get("files")
-        if not isinstance(rows, list):
-            return not paths
-        return (
-            cls._normalized_resource_path_set(
-                [str(row.get("path") or "") for row in rows if isinstance(row, dict)]
-            )
-            == paths
-        )
-
-    @staticmethod
-    def _normalized_resource_path_set(paths: list[str]) -> tuple[str, ...]:
-        return tuple(
-            sorted(
-                identity
-                for path in paths
-                if (identity := normalized_path_identity(path))
-            )
-        )
-
     def _resolve_preview_resource_preflight(
         self,
         *,
@@ -1106,7 +1032,7 @@ class DataInterpretationCommandService:
         cache_key = self._preview_admission_cache_key(
             scan, resource_paths, receipt_authority.command_name
         )
-        cached_admission = self._reusable_safe_preview_admission(
+        cached_admission = self._reusable_safe_admission(
             cache_key=cache_key,
             scope=scope,
         )
@@ -1175,8 +1101,7 @@ class DataInterpretationCommandService:
             resource_scope=scope,
             confirmation_receipt_reused=receipt_reused,
         )
-        if preflight.risk_level is ResourceRiskLevel.SAFE:
-            self._remember_safe_preview_admission(cache_key, admission)
+        self._remember_safe_admission(cache_key, admission)
         return admission
 
     @staticmethod
@@ -1184,7 +1109,7 @@ class DataInterpretationCommandService:
         scan: ScanResult,
         paths: list[str],
         command_name: str = CommandName.PREVIEW_INTERPRETATION.value,
-    ) -> tuple[str, str, tuple[str, ...]]:
+    ) -> _AdmissionKey:
         keys = {normalized_path_identity(path) for path in paths}
         keys.discard("")
         return command_name, scan.scan_id, tuple(sorted(keys))
@@ -1199,7 +1124,7 @@ class DataInterpretationCommandService:
         if not scan.bids.get("is_bids"):
             return None
         scope = resolve_interpretation_resource_scope(scan, choices)
-        admission = self._reusable_safe_preview_admission(
+        admission = self._reusable_safe_admission(
             cache_key=self._preview_admission_cache_key(scan, scope.paths), scope=scope
         )
         if admission is None or admission.scan_preflight_scope is None:
@@ -1235,54 +1160,36 @@ class DataInterpretationCommandService:
             ),
         )
 
-    def _reusable_safe_preview_admission(
+    @staticmethod
+    def _apply_admission_key(
+        candidate: InterpretationCandidate, paths: list[str]
+    ) -> _AdmissionKey:
+        return (
+            CommandName.APPLY_INTERPRETATION.value,
+            candidate.candidate_id,
+            _resource_keys(paths),
+        )
+
+    def _reusable_safe_admission(
         self,
         *,
-        cache_key: tuple[str, str, tuple[str, ...]],
-        scope: InterpretationResourceScope,
+        cache_key: _AdmissionKey,
+        scope: InterpretationResourceScope | None = None,
     ) -> _PreviewResourceAdmission | None:
         cached = self._safe_preview_admissions.get(cache_key)
-        if cached is None or cached.preflight.risk_level is not ResourceRiskLevel.SAFE:
+        if cached is None:
             return None
-        diagnostics = dict(cached.preflight.diagnostics)
-        required = diagnostics.get("required_memory_bytes")
-        available = available_ram_bytes()
-        if (
-            isinstance(required, bool)
-            or not isinstance(required, int)
-            or required < 0
-            or available is None
-            or required > available * RAM_WARNING_RATIO
+        if cache_key[0] == CommandName.APPLY_INTERPRETATION.value and (
+            not _stat_change_time_is_reliable()
+            or not cached.matches_apply_scope(cache_key[2])
         ):
-            self._safe_preview_admissions.pop(cache_key, None)
             return None
-        command_bids_reader = cached.bids_events_json_reader.for_command()
-        try:
-            for path in cached.resource_reader.admitted_files:
-                cached.resource_reader.assert_unchanged(
-                    path,
-                    purpose="cached Data Interpretation preview",
-                )
-            command_bids_reader.content_identities(scope.bids_events_json_files)
-        except (ApplicationError, OSError):
+        current = cached.refreshed(
+            scope or cached.resource_scope, available_ram_bytes()
+        )
+        if current is None:
             self._safe_preview_admissions.pop(cache_key, None)
-            return None
-
-        diagnostics["available_memory_bytes"] = available
-        diagnostics["available_ram_bytes"] = available
-        diagnostics["required_to_available_ratio"] = (
-            float(required / available) if available else None
-        )
-        total = diagnostics.get("total_memory_bytes")
-        if isinstance(total, int) and not isinstance(total, bool):
-            diagnostics["used_memory_bytes"] = max(total - available, 0)
-        return replace(
-            cached,
-            preflight=replace(cached.preflight, diagnostics=diagnostics),
-            bids_events_json_reader=command_bids_reader,
-            resource_scope=scope,
-            admission_cache_reused=True,
-        )
+        return current
 
     def _latest_admitted_content_identities(
         self,
@@ -1298,73 +1205,50 @@ class DataInterpretationCommandService:
             return {}
         if candidate.scan_id != expected_scan_id:
             return {}
-        admitted_path_identities = {
-            normalized_path_identity(path)
-            for path in (
-                *admission.resource_reader.admitted_files,
-                *admission.bids_events_json_reader.admitted_files,
-            )
-        }
-        identities: dict[str, dict[str, Any]] = {}
-        for row in candidate.content_identity.get("files", []) or []:
-            if not isinstance(row, dict):
-                continue
-            path = str(row.get("path") or "").strip()
-            file_bytes = row.get("file_bytes")
-            sha256 = str(row.get("sha256") or "").strip()
-            if (
-                normalized_path_identity(path) not in admitted_path_identities
-                or isinstance(file_bytes, bool)
-                or not isinstance(file_bytes, int)
-                or file_bytes < 0
-                or len(sha256) != 64
-            ):
-                continue
-            identities[path] = {
-                "file_bytes": file_bytes,
-                "sha256": sha256,
-            }
-        return identities
+        return admission.admitted_identities(candidate)
 
-    def _remember_safe_preview_admission(
+    def _remember_safe_admission(
         self,
-        cache_key: tuple[str, str, tuple[str, ...]],
+        cache_key: _AdmissionKey,
         admission: _PreviewResourceAdmission,
     ) -> None:
+        if admission.preflight.risk_level is not ResourceRiskLevel.SAFE:
+            return
+        if (
+            cache_key[0] == CommandName.APPLY_INTERPRETATION.value
+            and not admission.matches_apply_scope(cache_key[2])
+        ):
+            return
         self._safe_preview_admissions[cache_key] = admission
         while len(self._safe_preview_admissions) > 8:
             self._safe_preview_admissions.pop(next(iter(self._safe_preview_admissions)))
 
+    @staticmethod
     def _bids_index_for_hint(
-        self,
-        source_path: str,
-        source_hint: str,
+        source_path: str, source_hint: str
     ) -> BidsDatasetIndex | None:
-        normalized_hint = str(source_hint or "auto").strip().casefold()
-        if normalized_hint not in {"auto", "bids"}:
+        if str(source_hint or "auto").strip().casefold() not in {"auto", "bids"}:
             return None
-        path = Path(source_path).expanduser()
-        cache_key = resolved_path_identity(path)
-        cached = self._bids_dataset_indexes.get(cache_key)
-        if cached is not None and cached.matches_root(path) and cached.is_current():
-            return cached
-        self._bids_dataset_indexes.pop(cache_key, None)
-        index = bids_index_module.current_bids_dataset_index_for_path(path)
-        if index is None or not index.matches_root(path):
-            if normalized_hint != "bids":
-                return None
-            index = bids_index_module.build_bids_dataset_index(path)
-        self._remember_bids_index(index)
-        return index
+        return bids_index_module.current_bids_dataset_index_for_path(source_path)
 
-    def _remember_bids_index(self, index: BidsDatasetIndex | None) -> None:
+    def _bind_bids_index(
+        self, index: BidsDatasetIndex | None, review_id: str, scan_id: str | None = None
+    ) -> None:
+        """Share immutable bindings across plans. Only a new review changes them."""
         if index is None:
             return
-        for path in (index.selection_root, index.root):
-            cache_key = lexical_path_identity(path)
-            self._bids_dataset_indexes[cache_key] = index
-        while len({item.root for item in self._bids_dataset_indexes.values()}) > 4:
-            self._bids_dataset_indexes.pop(next(iter(self._bids_dataset_indexes)))
+        bindings = dict(self._bids_dataset_indexes)
+        bindings[review_id] = index
+        if scan_id and bindings.get(scan_id) is not index:
+            bindings.pop(scan_id, None)
+            bindings[scan_id] = index
+        # Evict every alias of the oldest snapshot together, never a newer scan.
+        if len({id(item) for item in bindings.values()}) > 4:
+            oldest = next(iter(bindings.values()))
+            bindings = {
+                key: item for key, item in bindings.items() if item is not oldest
+            }
+        self._bids_dataset_indexes = MappingProxyType(bindings)
 
     def _scan_after_resource_preflight(
         self,
@@ -1373,9 +1257,10 @@ class DataInterpretationCommandService:
         source_path: str,
         source_hint: str,
         label_sources: list[str],
-        scan_id: str | None = None,
+        previous_scan: ScanResult | None = None,
     ) -> tuple[ScanResult, _PreviewResourceAdmission]:
         """Admit scan payloads and metadata before BIDS tables are parsed."""
+        scan_id = previous_scan.scan_id if previous_scan else None
         choices = request.choices
         selected_eeg_files = list(selected_eeg_paths(choices).values())
         if str(source_hint).strip().lower() == "file" and selected_eeg_files:
@@ -1389,10 +1274,22 @@ class DataInterpretationCommandService:
                 source_path=source_path,
                 source_hint=source_hint,
                 label_sources=label_sources,
-                selected_bids_subjects=self._selected_bids_subjects(choices),
+                # Rediscovery must not silently widen a subject selection.
+                selected_bids_subjects=self._selected_bids_subjects(choices)
+                or (
+                    previous_scan.bids.get("selected_subjects")
+                    if previous_scan
+                    else None
+                ),
                 bids_index=self._bids_index_for_hint(source_path, source_hint),
             )
-        self._remember_bids_index(scope.bids_index)
+        if (
+            previous_scan
+            and previous_scan.bids.get("is_bids")
+            and (scope.source_kind != "bids" or not scope.bids.get("is_bids"))
+        ):
+            # Losing a BIDS root must not broaden a subject scan to a folder.
+            raise self._stale_bids_review(_BIDS_STRUCTURE_CHANGED)
         provisional_scan_id = scan_id or "resource-preflight"
         selection_scan = scope.selection_scan_result(scan_id=provisional_scan_id)
         selection_resource_scope = resolve_interpretation_resource_scope(
@@ -1411,8 +1308,8 @@ class DataInterpretationCommandService:
         )
         # Review and Reload use the provisional key. Only Preview looks up a
         # materialized scan ID, and Apply is keyed by candidate ID.
-        if scan_id and admission.preflight.risk_level is ResourceRiskLevel.SAFE:
-            self._remember_safe_preview_admission(
+        if scan_id:
+            self._remember_safe_admission(
                 self._preview_admission_cache_key(scan, admission.resource_scope.paths),
                 admission,
             )
@@ -1514,7 +1411,7 @@ class DataInterpretationCommandService:
             return
         # A rewritten payload may fail materialization before the final hash.
         # Report changed bytes before interpreting this as a placement error.
-        DataInterpretationApplyService.reviewed_content_identity(candidate)
+        candidate.verify_content()
         raise ApplicationError(
             message=(
                 "Failed to apply interpretation without changing the active "
@@ -1778,3 +1675,4 @@ class DataInterpretationCommandService:
         for authority in self._receipts.values():
             authority.clear()
         self._safe_preview_admissions.clear()
+        self._bids_dataset_indexes = MappingProxyType({})

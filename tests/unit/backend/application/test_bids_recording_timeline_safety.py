@@ -307,7 +307,10 @@ def test_candidate_rejects_new_timeline_sidecar_after_preview(tmp_path: Path) ->
         assert validation.state.raw.count == 0
 
 
-def test_apply_rejects_new_timeline_sidecar_after_validation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("refresh", ["none", "catalog"])
+def test_apply_rejects_new_timeline_sidecar_after_validation(
+    tmp_path: Path, refresh: str
+) -> None:
     root = tmp_path / "bids"
     eeg_path, events_path, sidecar = _write_bids_run(
         root,
@@ -315,7 +318,9 @@ def test_apply_rejects_new_timeline_sidecar_after_validation(tmp_path: Path) -> 
         write_sidecar=False,
     )
     with closing(ApplicationService()) as service:
-        assert _preview_run(service, root, eeg_path, events_path).ok
+        preview = _preview_run(service, root, eeg_path, events_path)
+        assert preview.ok
+        candidate_id = preview.diagnostics["candidate"]["candidate_id"]
         assert (
             service.execute(ValidateInterpretationCommand()).diagnostics[
                 "validation_decision"
@@ -327,10 +332,112 @@ def test_apply_rejects_new_timeline_sidecar_after_validation(tmp_path: Path) -> 
             encoding="utf-8",
         )
 
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+        if refresh == "catalog":
+            catalog = service.execute(
+                ScanSourceCommand(str(root), source_hint="bids", catalog_only=True)
+            )
+            assert catalog.ok
+        applied = service.execute(
+            ApplyInterpretationCommand(confirmed=True, candidate_id=candidate_id)
+        )
 
         assert applied.failed is True
         assert (
             applied.diagnostics["code"] == "bids_dataset_structure_changed_after_review"
         )
         assert applied.state.raw.count == 0
+
+
+@pytest.mark.parametrize("refresh", ["first_preview", "same_scan", "new_scan"])
+def test_preview_rechecks_timeline_without_rebinding_older_candidate(
+    tmp_path: Path, refresh: str
+) -> None:
+    root = tmp_path / "bids"
+    eeg, events, sidecar = _write_bids_run(
+        root, recording_type="continuous", write_sidecar=False
+    )
+    other = root / "sub-02" / "eeg" / eeg.name.replace("sub-01", "sub-02")
+    other.parent.mkdir(parents=True)
+    other.write_bytes(eeg.read_bytes())
+
+    def scan_subject(service: ApplicationService) -> PreviewInterpretationCommand:
+        scan = service.execute(
+            ScanSourceCommand(
+                str(root), source_hint="bids", selected_bids_subjects=["01"]
+            )
+        )
+        assert scan.ok
+        return PreviewInterpretationCommand(
+            scan_id=scan.diagnostics["scan_result"]["scan_id"],
+            choices=_timestamp_choices(events),
+        )
+
+    with closing(ApplicationService()) as service:
+        preview_command = scan_subject(service)
+        previous_id = None
+        if refresh != "first_preview":
+            original = service.execute(preview_command)
+            assert original.ok
+            previous_id = original.diagnostics["candidate"]["candidate_id"]
+            initial = service.execute(
+                ValidateInterpretationCommand(candidate_id=previous_id)
+            )
+            assert initial.diagnostics["validation_decision"]["decision"] == "safe"
+
+        sidecar.write_text(
+            json.dumps({"RecordingType": "epoched", "EpochLength": 1.0}),
+            encoding="utf-8",
+        )
+        if refresh == "new_scan":
+            preview_command = scan_subject(service)
+        refreshed = service.execute(preview_command)
+        assert refreshed.ok
+        run = refreshed.diagnostics["preview"]["bids"]["event_validation"]["runs"][0]
+        assert run["recording_timeline"]["recording_type"] == "epoched"
+        assert run["placement"]["status"] == "blocked"
+        assert refreshed.diagnostics["candidate"]["selected_eeg_files"] == [str(eeg)]
+        current = service.execute(ValidateInterpretationCommand())
+        assert current.diagnostics["validation_decision"]["decision"] == "blocked"
+        if previous_id:
+            result = service.execute(
+                ValidateInterpretationCommand(candidate_id=previous_id)
+            )
+            assert result.ok
+            decision = result.diagnostics["validation_decision"]
+            assert decision["decision"] == "blocked"
+            assert any(
+                "structure changed after preview" in item
+                for item in decision["blocked_reasons"]
+            )
+            assert result.state.raw.count == 0
+
+
+def test_auto_preview_does_not_fall_back_to_folder_after_losing_bids_root(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "bids"
+    eeg, events, _ = _write_bids_run(root, recording_type="continuous")
+    other = root / "sub-02" / "eeg" / eeg.name.replace("sub-01", "sub-02")
+    other.parent.mkdir(parents=True)
+    other.write_bytes(eeg.read_bytes())
+    with closing(ApplicationService()) as service:
+        scan = service.execute(
+            ScanSourceCommand(
+                str(root), source_hint="auto", selected_bids_subjects=["01"]
+            )
+        )
+        assert scan.ok
+        command = PreviewInterpretationCommand(choices=_timestamp_choices(events))
+        original = service.execute(command)
+        assert original.ok
+        assert original.diagnostics["candidate"]["selected_eeg_files"] == [str(eeg)]
+        (root / "dataset_description.json").rename(root / "description.removed")
+        refreshed = service.execute(command)
+        assert refreshed.failed, refreshed.diagnostics.get("candidate", {}).get(
+            "selected_eeg_files"
+        )
+        assert (
+            refreshed.diagnostics["code"]
+            == "bids_dataset_structure_changed_after_review"
+        )
+        assert refreshed.state.raw.count == 0
