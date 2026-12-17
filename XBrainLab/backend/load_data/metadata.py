@@ -212,7 +212,9 @@ def bids_summary(
     checkpoint()
     discovered = _canonical_path_keys(discovered_files)
     admitted = _canonical_path_keys(admitted_metadata_files)
-    available_metadata = _intersect_path_scopes(discovered, admitted)
+    available_metadata = discovered if admitted is None else admitted
+    if discovered is not None and admitted is not None:
+        available_metadata = discovered & admitted
     # Formal BIDS discovery has already selected the root. Ancestors outside
     # this scan are never eligible for metadata admission.
     bids_root = scan_root.expanduser().resolve(strict=False)
@@ -221,9 +223,8 @@ def bids_summary(
     events_files = [
         item for item in label_carriers if is_bids_events_name(Path(item).name)
     ]
-    dataset_description_candidate = bids_root / "dataset_description.json"
     dataset_description = _available_regular_file(
-        dataset_description_candidate,
+        bids_root / "dataset_description.json",
         available_metadata,
         containment_root=bids_root,
     )
@@ -252,7 +253,7 @@ def bids_summary(
             if participants_file is not None and is_admitted(participants_file):
                 participants = _read_tsv_rows(participants_file)
         admitted_channels = [
-            Path(item) for item in channels_files if is_admitted(Path(item))
+            path for path in map(Path, channels_files) if is_admitted(path)
         ]
         with read_unit(dataset_description):
             if dataset_description is not None and is_admitted(dataset_description):
@@ -467,36 +468,20 @@ def _canonical_path_keys(
     return {resolved_path_identity(Path(value)) for value in values}
 
 
-def _intersect_path_scopes(*scopes: set[str] | None) -> set[str] | None:
-    active = [scope for scope in scopes if scope is not None]
-    if not active:
-        return None
-    result = set(active[0])
-    for scope in active[1:]:
-        result.intersection_update(scope)
-    return result
-
-
 def _available_regular_file(
     path: Path,
     admitted: set[str] | None,
     *,
-    containment_root: Path | None = None,
+    containment_root: Path,
 ) -> Path | None:
-    if containment_root is not None:
-        try:
-            path.relative_to(containment_root)
-        except ValueError:
-            return None
+    if not path.is_relative_to(containment_root):
+        return None
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if containment_root is not None:
-        try:
-            resolved.relative_to(containment_root)
-        except ValueError:
-            return None
+    if not resolved.is_relative_to(containment_root):
+        return None
     if admitted is not None and resolved_path_identity(resolved) not in admitted:
         return None
     return resolved if resolved.is_file() else None

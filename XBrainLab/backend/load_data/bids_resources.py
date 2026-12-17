@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,8 @@ from .path_identity import lexical_path_identity
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
+
+    from .scan import _ScanBudget
 
 
 BIDS_EVENTS_JSON_READ_BUDGET_BYTES = 1_048_576
@@ -55,7 +57,8 @@ def bids_events_json_candidates(
         return []
     directories, _ = _bids_inheritance_scope(path)
     if indexed_sidecars is not None:
-        return _indexed_events(path, directories, _index_json(indexed_sidecars))
+        matches = _matching_sidecars(path, directories, _index_json(indexed_sidecars))
+        return list(dict.fromkeys(matches))
     from .scan import _ScanBudget  # noqa: PLC0415
 
     return _bids_events_json_candidates_in_directories(
@@ -83,17 +86,15 @@ def _index_json(paths: Iterable[Path], *, eeg: bool = False) -> _JsonIndex:
     return result
 
 
-def _indexed_events(
-    path: Path, directories: list[Path], index: _JsonIndex
-) -> list[Path]:
+def _matching_sidecars(
+    path: Path, directories: Iterable[Path], index: _JsonIndex
+) -> Iterator[Path]:
+    """Match entities within each level, in the caller's inheritance order."""
     entities = _bids_filename_entities(path.name)
-    candidates = (
-        candidate
-        for directory in directories
-        for candidate, required in index.get(lexical_path_identity(directory), [])
-        if required.items() <= entities.items()
-    )
-    return list(dict.fromkeys(candidates))
+    for key in dict.fromkeys(map(lexical_path_identity, directories)):
+        for candidate, required in index.get(key, []):
+            if required.items() <= entities.items():
+                yield candidate
 
 
 def indexed_events_json_by_carrier(
@@ -105,9 +106,8 @@ def indexed_events_json_by_carrier(
     for carrier in carriers:
         path = Path(carrier)
         directories = _bids_inheritance_directories(path.parent, root_key)
-        result[carrier] = tuple(
-            map(str, _indexed_events(path, directories or [], index))
-        )
+        matches = _matching_sidecars(path, directories or [], index)
+        result[carrier] = tuple(map(str, dict.fromkeys(matches)))
     return result
 
 
@@ -115,30 +115,21 @@ def _bids_events_json_candidates_in_directories(
     path: Path,
     directories: Iterable[Path],
     *,
-    scan_budget: Any,
+    scan_budget: _ScanBudget,
 ) -> list[Path]:
     entities = _bids_filename_entities(path.name)
     candidates: list[Path] = []
     for directory in directories:
         entries = scan_budget.directory_entries(directory)
         for candidate in sorted(entries, key=lambda item: item.name.casefold()):
-            if not is_bids_events_json_sidecar(candidate) or not all(
-                entities.get(key) == value
-                for key, value in _bids_filename_entities(candidate.name).items()
-            ):
+            if not is_bids_events_json_sidecar(candidate):
                 continue
-            try:
-                if not stat.S_ISREG(candidate.stat().st_mode):
-                    continue
-            except OSError as exc:
-                raise _resource_error(
-                    code="events_json_sidecar_unavailable",
-                    message=f"BIDS events sidecar could not be inspected: {candidate}.",
-                    path=candidate,
-                    parse_started=False,
-                    details={"os_error": str(exc)},
-                ) from exc
-            if candidate not in candidates:
+            required = _bids_filename_entities(candidate.name)
+            if (
+                required.items() <= entities.items()
+                and _regular_sidecar(candidate)
+                and candidate not in candidates
+            ):
                 candidates.append(candidate)
     scan_budget.revalidate_traversed_directories()
     if scan_budget.warnings:
@@ -150,6 +141,21 @@ def _bids_events_json_candidates_in_directories(
             details={"warnings": list(scan_budget.warnings)},
         )
     return candidates
+
+
+def _regular_sidecar(path: Path, *, allow_missing: bool = False) -> bool:
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError as exc:
+        if allow_missing and isinstance(exc, FileNotFoundError):
+            return False
+        raise _resource_error(
+            code="events_json_sidecar_unavailable",
+            message=f"BIDS events sidecar could not be inspected: {path}.",
+            path=path,
+            parse_started=False,
+            details={"os_error": str(exc)},
+        ) from exc
 
 
 def bids_events_json_resource_paths(label_carriers: Iterable[str]) -> list[str]:
@@ -176,7 +182,7 @@ def bids_events_json_resources_by_carrier(
             if dataset_root is not None
             else None
         )
-        carrier_sidecars: list[str] = []
+        carrier_sidecars: dict[str, None] = {}
         try:
             if root_identity is not None:
                 _canonical_bids_resource_path(
@@ -189,21 +195,9 @@ def bids_events_json_resources_by_carrier(
                 directories,
                 scan_budget=scan_budget,
             ):
-                try:
-                    candidate_stat = candidate.stat()
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    raise _resource_error(
-                        code="events_json_sidecar_unavailable",
-                        message=(
-                            f"BIDS events sidecar could not be inspected: {candidate}."
-                        ),
-                        path=candidate,
-                        parse_started=False,
-                        details={"os_error": str(exc)},
-                    ) from exc
-                if not stat.S_ISREG(candidate_stat.st_mode):
+                # Recheck after directory validation. A vanished candidate is
+                # tolerated here only if it was present during discovery.
+                if not _regular_sidecar(candidate, allow_missing=True):
                     continue
                 canonical_candidate = (
                     _canonical_bids_resource_path(
@@ -214,10 +208,7 @@ def bids_events_json_resources_by_carrier(
                     if root_identity is not None
                     else candidate.expanduser().resolve(strict=False)
                 )
-                key = str(canonical_candidate)
-                if key in carrier_sidecars:
-                    continue
-                carrier_sidecars.append(key)
+                carrier_sidecars[str(canonical_candidate)] = None
         finally:
             if root_identity is not None:
                 root_identity.close()
@@ -251,23 +242,12 @@ def bids_eeg_json_resources_by_recording(
         directories = _bids_inheritance_directories(recording.parent, root_key)
         if directories is None:
             continue
-        entities = _bids_filename_entities(recording.name)
-        candidates: list[str] = []
-        seen: set[str] = set()
-        # Broader sidecars apply before the more specific overrides.
-        for directory in reversed(directories):
-            matching = [
-                (path, required)
-                for path, required in available_by_directory.get(
-                    lexical_path_identity(directory), []
-                )
-                if required.items() <= entities.items()
-                and lexical_path_identity(path) not in seen
-            ]
-            for sidecar, _ in matching:
-                candidates.append(str(sidecar))
-                seen.add(lexical_path_identity(sidecar))
-        result[str(recording)] = tuple(candidates)
+        # The index groups each sidecar under exactly one directory.
+        # Apply broader levels first, retaining same-level duplicates.
+        matches = _matching_sidecars(
+            recording, reversed(directories), available_by_directory
+        )
+        result[str(recording)] = tuple(map(str, matches))
     return result
 
 

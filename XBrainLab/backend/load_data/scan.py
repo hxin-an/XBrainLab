@@ -49,6 +49,7 @@ from .pairing import label_mapping_key
 from .path_identity import lexical_path_identity
 from .resource_reader import AdmittedResourceReader
 
+_BIDS_DATATYPES = {"eeg", "ieeg", "meg", "beh"}
 _MAX_SCAN_DEPTH = 8
 _MAX_SCAN_FILES = 5000
 BIDS_REVIEW_METADATA_STAGE = "Materializing BIDS review metadata"
@@ -606,7 +607,6 @@ def discover_source_preflight_scope(
     else:
         files = _candidate_files(
             resolved,
-            skip_nested_bids_roots=True,
             skipped_bids_roots=skipped_nested_bids_roots,
             budget=scan_budget,
         )
@@ -617,7 +617,7 @@ def discover_source_preflight_scope(
         eeg_files = sorted(
             str(item)
             for item in files
-            if _has_supported_suffix(item, SUPPORTED_EEG_EXTENSIONS)
+            if str(item).lower().endswith(SUPPORTED_EEG_EXTENSIONS)
         )
         auto_label_carriers = _auto_label_carriers_for_source(
             resolved,
@@ -693,7 +693,7 @@ def discover_explicit_file_preflight_scope(
     eeg_files = [
         str(path)
         for path in selected_paths
-        if _has_supported_suffix(path, SUPPORTED_EEG_EXTENSIONS)
+        if str(path).lower().endswith(SUPPORTED_EEG_EXTENSIONS)
     ]
     auto_label_carriers = _dedupe_paths(
         [
@@ -994,69 +994,77 @@ def _stat_time_ns(
 def _candidate_files(
     path: Path,
     *,
-    skip_nested_bids_roots: bool = False,
+    budget: _ScanBudget,
     skipped_bids_roots: list[Path] | None = None,
-    budget: _ScanBudget | None = None,
-    depth: int = 0,
     scan_root: Path | None = None,
 ) -> list[Path]:
-    budget = budget or _ScanBudget()
     if scan_root is None:
         scan_root = (path.parent if path.is_file() else path).resolve(strict=True)
-    if path.is_file():
+    files: list[Path] = []
+    _walk_source_tree(
+        path, scan_root, budget, files=files, nested_roots=skipped_bids_roots
+    )
+    return files
+
+
+def _walk_source_tree(
+    path: Path,
+    scan_root: Path,
+    budget: _ScanBudget,
+    *,
+    files: list[Path] | None,
+    nested_roots: list[Path] | None,
+    depth: int = 0,
+) -> None:
+    """Collect files and/or topmost BIDS roots under the same traversal limits.
+
+    Resolving a container only collects roots, without claiming its files.
+    Label sources collect files even inside nested datasets.
+    """
+    if files is not None and path.is_file():
         substitution_kind = _path_substitution_kind(path)
         if substitution_kind is not None:
             _warn_skipped_substitution(path, substitution_kind, budget)
-            return []
-        if not budget.claim_file(path):
-            return []
-        return [path.resolve()]
+        elif budget.claim_file(path):
+            files.append(path.resolve())
+        return
     if depth >= budget.max_depth:
         budget.warn_once(
             f"depth:{path}",
-            (
-                "Source scan skipped folders deeper than "
-                f"{budget.max_depth} levels: {path}."
-            ),
+            "Source scan skipped folders deeper than "
+            f"{budget.max_depth} levels: {path}.",
         )
-        return []
+        return
     owned_work_checkpoint(
-        "Discovering source files",
+        "Discovering source files"
+        if files is not None
+        else "Resolving nested BIDS root",
         completed=budget.entries_visited,
     )
-    result: list[Path] = []
-    for admitted_item in budget.admitted_children(
-        path, scan_root=scan_root, report_progress=True
+    for child in budget.admitted_children(
+        path, scan_root=scan_root, report_progress=files is not None
     ):
-        if admitted_item.is_file():
-            if not budget.claim_file(admitted_item):
+        if files is not None and child.is_file():
+            if not budget.claim_file(child):
                 break
-            result.append(admitted_item)
+            files.append(child)
             continue
-        if not admitted_item.is_dir():
+        if not child.is_dir():
             continue
         if (
-            skip_nested_bids_roots
-            and _provisional_bids_root(
-                admitted_item,
-                budget,
-                scan_root=scan_root,
-            )[0]
+            nested_roots is not None
+            and _provisional_bids_root(child, budget, scan_root=scan_root)[0]
         ):
-            if skipped_bids_roots is not None:
-                skipped_bids_roots.append(admitted_item)
+            nested_roots.append(child)
             continue
-        result.extend(
-            _candidate_files(
-                admitted_item,
-                skip_nested_bids_roots=skip_nested_bids_roots,
-                skipped_bids_roots=skipped_bids_roots,
-                budget=budget,
-                depth=depth + 1,
-                scan_root=scan_root,
-            )
+        _walk_source_tree(
+            child,
+            scan_root,
+            budget,
+            files=files,
+            nested_roots=nested_roots,
+            depth=depth + 1,
         )
-    return result
 
 
 def _auto_label_carriers_for_source(
@@ -1133,14 +1141,12 @@ def _label_carriers_from_sources(
         if resolved in source_carriers:
             continue
         candidates = _candidate_files(resolved, budget=budget)
-        if resolved.is_file():
-            # An explicitly selected TXT file is user intent. Keep automatic
-            # report-name filtering for folder scans, but do not silently
-            # discard a file the user chose as a label source.
-            carriers = [item for item in candidates if _is_explicit_label_carrier(item)]
-        else:
+        explicit = resolved.is_file()
+        if not explicit:
             folders.append(resolved)
-            carriers = [item for item in candidates if _is_label_carrier(item)]
+        carriers = [
+            item for item in candidates if _is_label_carrier(item, explicit=explicit)
+        ]
         if not carriers:
             warnings.append(
                 "Label source did not contain a supported label/event file: "
@@ -1151,52 +1157,19 @@ def _label_carriers_from_sources(
 
 
 def _dedupe_paths(paths: list[Path]) -> list[Path]:
-    result: list[Path] = []
-    seen: set[str] = set()
-    for path in paths:
-        key = str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(path)
-    return result
+    # Keep case-distinct names even on Windows.
+    return list({str(path): path for path in paths}.values())
 
 
 def _dedupe_strings(paths: list[str]) -> list[str]:
     return list(dict.fromkeys(path for path in paths if path))
 
 
-def _has_supported_suffix(path: Path, suffixes: tuple[str, ...]) -> bool:
-    normalized = str(path).lower()
-    return any(normalized.endswith(suffix) for suffix in suffixes)
-
-
-def _is_raw_bids_eeg_scope_path(path: Path, bids_root: Path) -> bool:
-    """Keep admitted raw subject-level EEG files in the selected BIDS root."""
-    try:
-        # Discovery has already rejected substitutions and resolved both paths
-        # inside the retained directory identity. Re-resolving every file here
-        # repeats expensive WSL/NTFS lstat walks without adding an admission check.
-        parts = path.relative_to(bids_root).parts
-    except ValueError:
+def _is_label_carrier(path: Path, *, explicit: bool = False) -> bool:
+    # Explicit TXT picks may include reports excluded by automatic discovery.
+    if is_bids_metadata_table(path) or (not explicit and is_text_context_sidecar(path)):
         return False
-    if not parts or not parts[0].startswith("sub-") or "derivatives" in parts:
-        return False
-    if len(parts) >= 2 and parts[1] == "eeg":
-        return True
-    return len(parts) >= 3 and parts[1].startswith("ses-") and parts[2] == "eeg"
-
-
-def _is_label_carrier(path: Path) -> bool:
-    if is_bids_metadata_table(path) or is_text_context_sidecar(path):
-        return False
-    return _has_supported_suffix(path, LABEL_CARRIER_EXTENSIONS)
-
-
-def _is_explicit_label_carrier(path: Path) -> bool:
-    if is_bids_metadata_table(path):
-        return False
-    return _has_supported_suffix(path, LABEL_CARRIER_EXTENSIONS)
+    return str(path).lower().endswith(LABEL_CARRIER_EXTENSIONS)
 
 
 def _provisional_bids_root(
@@ -1256,64 +1229,37 @@ def _has_bids_subject_structure_on_disk(
     *,
     scan_root: Path,
 ) -> bool:
-    bids_datatype_dirs = {"eeg", "ieeg", "meg", "beh"}
-    for subject_dir in budget.admitted_children(path, scan_root=scan_root):
-        if not subject_dir.is_dir():
+    def has_datatype(parent: Path) -> bool:
+        return any(
+            child.is_dir() and child.name in _BIDS_DATATYPES
+            for child in budget.admitted_children(parent, scan_root=scan_root)
+        )
+
+    for subject in budget.admitted_children(path, scan_root=scan_root):
+        if not subject.is_dir() or not subject.name.startswith("sub-"):
             continue
-        if not subject_dir.name.startswith("sub-"):
-            continue
-        if _has_admitted_bids_datatype_directory(
-            subject_dir,
-            bids_datatype_dirs=bids_datatype_dirs,
-            scan_root=scan_root,
-            budget=budget,
-        ):
+        if has_datatype(subject):
             return True
-        for session_dir in budget.admitted_children(subject_dir, scan_root=scan_root):
-            if not session_dir.is_dir():
-                continue
-            if _has_admitted_bids_datatype_directory(
-                session_dir,
-                bids_datatype_dirs=bids_datatype_dirs,
-                scan_root=scan_root,
-                budget=budget,
-            ):
+        for session in budget.admitted_children(subject, scan_root=scan_root):
+            if session.is_dir() and has_datatype(session):
                 return True
     return False
-
-
-def _has_admitted_bids_datatype_directory(
-    parent: Path,
-    *,
-    bids_datatype_dirs: set[str],
-    scan_root: Path,
-    budget: _ScanBudget,
-) -> bool:
-    return any(
-        directory.is_dir() and directory.name in bids_datatype_dirs
-        for directory in budget.admitted_children(parent, scan_root=scan_root)
-    )
 
 
 def _has_bids_subject_structure(path: Path, files: list[Path]) -> bool:
     if not path.is_dir():
         return False
-    bids_datatype_dirs = {"eeg", "ieeg", "meg", "beh"}
     root = path.resolve()
     for file_path in files:
         try:
             parts = file_path.relative_to(root).parts
         except ValueError:
             continue
-        subject_indexes = [
-            index for index, part in enumerate(parts) if part.startswith("sub-")
-        ]
-        if any(
-            datatype in parts[subject_index + 1 :]
-            for subject_index in subject_indexes
-            for datatype in bids_datatype_dirs
-        ):
-            return True
+        for index, part in enumerate(parts):
+            if part.startswith("sub-"):
+                if _BIDS_DATATYPES.intersection(parts[index + 1 :]):
+                    return True
+                break
     return False
 
 

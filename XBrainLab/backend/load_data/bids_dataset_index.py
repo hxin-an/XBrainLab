@@ -11,7 +11,7 @@ from functools import cached_property
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.application.owned_work import owned_work_checkpoint
 from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
@@ -24,6 +24,9 @@ from .bids_resources import (
 from .formats import SUPPORTED_EEG_EXTENSIONS
 from .metadata import extract_bids_entity, relative_text
 from .path_identity import lexical_path_identity
+
+if TYPE_CHECKING:
+    from .scan import _ScanBudget
 
 _INDEX_REGISTRY_LIMIT = 4
 _INDEX_REGISTRY_LOCK = RLock()
@@ -387,14 +390,14 @@ class BidsDatasetIndex:
 def build_bids_dataset_index(
     source_path: str | Path,
     *,
-    _scan_budget: Any | None = None,
+    _scan_budget: _ScanBudget | None = None,
 ) -> BidsDatasetIndex:
     """Resolve and walk one unambiguous BIDS root under one shared budget."""
     from .scan import (  # noqa: PLC0415
-        _admit_discovered_child,
         _candidate_files,
         _provisional_bids_root,
         _ScanBudget,
+        _walk_source_tree,
     )
 
     selected = Path(source_path).expanduser()
@@ -416,12 +419,11 @@ def build_bids_dataset_index(
     exact_marker_present = _bids_root_marker_entry_exists(selection_root)
     nested_resolution_blocked = False
     if not looks_like_bids and not exact_marker_present:
-        nested_candidates = _discover_nested_bids_roots(
-            selection_root,
-            budget=budget,
-            admit_child=_admit_discovered_child,
-            provisional_root=_provisional_bids_root,
+        roots: list[Path] = []
+        _walk_source_tree(
+            selection_root, selection_root, budget, files=None, nested_roots=roots
         )
+        nested_candidates = tuple(sorted(roots, key=_path_key))
         if len(nested_candidates) == 1 and budget.traversal_complete:
             root = nested_candidates[0]
             looks_like_bids, root_issue = _provisional_bids_root(
@@ -455,7 +457,6 @@ def build_bids_dataset_index(
         if nested_resolution_blocked
         else _candidate_files(
             root,
-            skip_nested_bids_roots=True,
             skipped_bids_roots=skipped_nested_roots,
             budget=budget,
             scan_root=root,
@@ -604,54 +605,17 @@ def _bids_root_marker_entry_exists(path: Path) -> bool:
     return True
 
 
-def _discover_nested_bids_roots(
-    selection_root: Path,
-    *,
-    budget: Any,
-    admit_child: Any,
-    provisional_root: Any,
-) -> tuple[Path, ...]:
-    """Find topmost formal nested roots without following substitutions."""
-    candidates: list[Path] = []
-
-    def _visit(directory: Path, depth: int) -> None:
-        if depth >= budget.max_depth:
-            budget.warn_once(
-                f"depth:{directory}",
-                (
-                    "Source scan skipped folders deeper than "
-                    f"{budget.max_depth} levels: {directory}."
-                ),
-            )
-            return
-        owned_work_checkpoint(
-            "Resolving nested BIDS root",
-            completed=budget.entries_visited,
-        )
-        for entry in budget.directory_entries(directory):
-            admitted = admit_child(
-                entry,
-                scan_root=selection_root,
-                budget=budget,
-            )
-            if admitted is None or not admitted.is_dir():
-                continue
-            is_formal_root, _issue = provisional_root(
-                admitted,
-                budget,
-                scan_root=selection_root,
-            )
-            if is_formal_root:
-                candidates.append(admitted)
-                continue
-            _visit(admitted, depth + 1)
-
-    _visit(selection_root, 0)
-    return tuple(sorted(candidates, key=lambda path: _path_key(path)))
+def _is_raw_bids_eeg(parts: tuple[str, ...]) -> bool:
+    """Match raw subject or session EEG in the already contained inventory."""
+    if not parts or not parts[0].startswith("sub-") or "derivatives" in parts:
+        return False
+    if len(parts) >= 2 and parts[1] == "eeg":
+        return True
+    return len(parts) >= 3 and parts[1].startswith("ses-") and parts[2] == "eeg"
 
 
 def _classify_inventory(
-    root: Path, discovered: list[Path], budget: Any
+    root: Path, discovered: list[Path], budget: _ScanBudget
 ) -> tuple[
     tuple[str, ...],
     tuple[tuple[str, tuple[str, ...]], ...],
@@ -659,12 +623,6 @@ def _classify_inventory(
     tuple[BidsRecording, ...],
 ]:
     """Classify the bounded inventory once and bind inherited tables per recording."""
-    from .scan import (  # noqa: PLC0415
-        _admit_discovered_child,
-        _has_supported_suffix,
-        _is_raw_bids_eeg_scope_path,
-    )
-
     root_files: list[str] = []
     files_by_subject: dict[str, list[str]] = {}
     recordings_paths: list[Path] = []
@@ -676,9 +634,9 @@ def _classify_inventory(
             root_files.append(file_path)
         elif parts[0].startswith("sub-") and len(parts[0]) > 4:
             files_by_subject.setdefault(parts[0][4:], []).append(file_path)
-        if _has_supported_suffix(
-            path, SUPPORTED_EEG_EXTENSIONS
-        ) and _is_raw_bids_eeg_scope_path(path, root):
+        if file_path.lower().endswith(SUPPORTED_EEG_EXTENSIONS) and _is_raw_bids_eeg(
+            parts
+        ):
             recordings_paths.append(path)
         kind = path.name.rsplit("_", 1)[-1]
         if kind in ("events.tsv", "channels.tsv"):
@@ -687,15 +645,9 @@ def _classify_inventory(
             )
 
     subject_names: set[str] = set(files_by_subject)
-    for entry in budget.directory_entries(root):
-        admitted = _admit_discovered_child(
-            entry,
-            scan_root=root,
-            budget=budget,
-        )
+    for admitted in budget.admitted_children(root, scan_root=root):
         if (
-            admitted is not None
-            and admitted.is_dir()
+            admitted.is_dir()
             and admitted.name.startswith("sub-")
             and len(admitted.name) > 4
         ):
@@ -820,23 +772,14 @@ def _is_projected_bids_eeg_resource(path: Path, root: Path) -> bool:
     if any(datatype in directories for datatype in ("beh", "ieeg", "meg")):
         return False
     name = path.name.casefold()
-    return name in {
+    return name.rsplit("_", 1)[-1] in {
         "events.tsv",
         "channels.tsv",
         "electrodes.tsv",
         "events.json",
         "eeg.json",
         "coordsystem.json",
-    } or name.endswith(
-        (
-            "_events.tsv",
-            "_channels.tsv",
-            "_electrodes.tsv",
-            "_events.json",
-            "_eeg.json",
-            "_coordsystem.json",
-        )
-    )
+    }
 
 
 def _path_key(path: Path) -> str:
