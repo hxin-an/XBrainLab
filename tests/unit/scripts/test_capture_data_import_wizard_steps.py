@@ -132,34 +132,16 @@ def test_canonical_capture_specs_define_unique_complete_inventory():
     ]
 
 
-def test_capture_specs_cover_responsive_and_semantic_review_evidence(qtbot):
+def test_capture_specs_cover_responsive_and_semantic_review_evidence():
     specs = capture_script.CANONICAL_SPECS
     wizard_specs = [spec for spec in specs if spec.has_wizard_chrome]
 
     assert {760, 1040, 1220} <= {spec.expected_size[0] for spec in wizard_specs}
-    dialogs = {
-        spec.filename: spec.dialog_factory()
-        for spec in wizard_specs
-        if "load-labels-many" in spec.filename or "bids-events" in spec.filename
-    }
-    for dialog in dialogs.values():
-        qtbot.addWidget(dialog)
-    for name in ("02-load-labels-many.png", "02-load-labels-many-1040px.png"):
-        carriers = dialogs[name].preview["label_carrier_preview"]
-        assert len(carriers) == 12
-        assert sum(row["source_kind"] == "user_added" for row in carriers) == 6
-    bids = dialogs["04-match-labels-bids-events.png"]
-    assert bids.scan_result["bids"]["is_bids"]
-    assert bids.preview["label_carrier_preview"][0]["format"] == "BIDS events"
-    recording = bids.file_tree.topLevelItem(0)
-    assert recording is not None
-    assert [recording.text(column) for column in range(5)] == [
-        "sub-01_task-mi_run-01_raw.fif",
-        "01",
-        "",
-        "mi",
-        "01",
-    ]
+    assert {
+        "02-load-labels-many.png",
+        "02-load-labels-many-1040px.png",
+        "04-match-labels-bids-events.png",
+    } <= {spec.filename for spec in wizard_specs}
     advanced = [spec for spec in wizard_specs if spec.expanded_advanced_details]
     assert [(spec.filename, spec.expected_size) for spec in advanced] == [
         ("04-match-labels-internal-advanced-760px.png", (760, 900))
@@ -308,15 +290,19 @@ def test_capture_png_normalization_writes_plain_rgb(qapp, tmp_path):
         capture_script.save_capture_png(pixmap, screenshot, optimize=True)
 
 
-def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_path):
+def _show_review(qtbot, size=capture_script.DEFAULT_SIZE):
     dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
-    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
+    dialog.resize(QSize(*size))
     dialog.show()
-    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
+    dialog.resize(QSize(*size))
     dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-    qtbot.wait(1)
+    qtbot.wait(20)
+    return dialog
 
+
+def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_path):
+    dialog = _show_review(qtbot)
     review_specs = {
         spec.primary_action
         for spec in capture_script.CANONICAL_SPECS
@@ -344,12 +330,7 @@ def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_pat
 
 
 def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
-    dialog = capture_script.fixtures.review_import_dialog()
-    qtbot.addWidget(dialog)
-    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
-    dialog.show()
-    dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-    qtbot.wait(20)
+    dialog = _show_review(qtbot)
 
     summary = dialog._review_summary_value_labels["Resource check"]
     layout = dialog._review_import_rows_layout
@@ -387,6 +368,11 @@ def test_capture_step_navigation_resets_hidden_horizontal_scroll(qtbot, tmp_path
     )
 
 
+def _widget_bounds(dialog, widget):
+    top_left = widget.mapTo(dialog, QPoint(0, 0))
+    return widget.rect().translated(top_left).getCoords()
+
+
 def test_capture_pixel_guard_rejects_styled_but_unpainted_step_navigation(
     qtbot,
     tmp_path,
@@ -409,14 +395,8 @@ def test_capture_pixel_guard_rejects_styled_but_unpainted_step_navigation(
     )
     draw = ImageDraw.Draw(image)
     for label in dialog.step_labels:
-        top_left = label.mapTo(dialog, QPoint(0, 0))
         draw.rectangle(
-            (
-                top_left.x(),
-                top_left.y(),
-                top_left.x() + label.width() - 1,
-                top_left.y() + label.height() - 1,
-            ),
+            _widget_bounds(dialog, label),
             fill="#23303a",
             outline="#5b7db1",
         )
@@ -432,24 +412,13 @@ def test_required_region_guard_rejects_large_same_theme_content_erasure(
     qtbot,
     tmp_path,
 ):
-    dialog = capture_script.fixtures.review_import_dialog()
-    qtbot.addWidget(dialog)
-    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
-    dialog.show()
-    dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-    qtbot.wait(20)
+    dialog = _show_review(qtbot)
     screenshot = tmp_path / "erased-content.png"
     capture_script.save_capture_png(dialog.grab(), screenshot, optimize=True)
     with Image.open(screenshot) as captured:
         damaged = captured.convert("RGB")
-    top_left = dialog.scroll_area.mapTo(dialog, QPoint(0, 0))
     ImageDraw.Draw(damaged).rectangle(
-        (
-            top_left.x(),
-            top_left.y(),
-            top_left.x() + dialog.scroll_area.width() - 1,
-            top_left.y() + dialog.scroll_area.height() - 1,
-        ),
+        _widget_bounds(dialog, dialog.scroll_area),
         fill="#1e1e1e",
     )
     damaged.save(screenshot)
@@ -474,6 +443,22 @@ def test_real_dialog_frame_meets_capture_contract(spec, qtbot, qapp, tmp_path):
     if spec.has_wizard_chrome:
         # The metadata editor must act on the same recordings as the scan.
         assert dialog.file_tree.recording_paths() == dialog.scan_result["eeg_files"]
+    if "load-labels-many" in spec.filename:
+        carriers = dialog.preview["label_carrier_preview"]
+        assert len(carriers) == 12
+        assert sum(row["source_kind"] == "user_added" for row in carriers) == 6
+    elif spec.filename == "04-match-labels-bids-events.png":
+        assert dialog.scan_result["bids"]["is_bids"]
+        assert dialog.preview["label_carrier_preview"][0]["format"] == "BIDS events"
+        recording = dialog.file_tree.topLevelItem(0)
+        assert recording is not None
+        assert [recording.text(column) for column in range(5)] == [
+            "sub-01_task-mi_run-01_raw.fif",
+            "01",
+            "",
+            "mi",
+            "01",
+        ]
     screen = dialog.screen()
     if (
         screen
@@ -487,26 +472,15 @@ def test_real_dialog_frame_meets_capture_contract(spec, qtbot, qapp, tmp_path):
 
 
 def test_review_guard_rejects_erased_recipe_summary(qtbot, tmp_path):
-    dialog = capture_script.fixtures.review_import_dialog()
-    qtbot.addWidget(dialog)
-    dialog.resize(QSize(*capture_script.REVIEW_COMPACT_SIZE))
-    dialog.show()
-    dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-    qtbot.wait(1)
+    dialog = _show_review(qtbot, capture_script.REVIEW_COMPACT_SIZE)
 
     screenshot = tmp_path / "erased-recipe.png"
     assert dialog.grab().save(str(screenshot))
     recipe = dialog._review_summary_value_labels["Recipe"]
-    top_left = recipe.mapTo(dialog, QPoint(0, 0))
     with Image.open(screenshot) as captured:
         image = captured.convert("RGB")
     ImageDraw.Draw(image).rectangle(
-        (
-            top_left.x(),
-            top_left.y(),
-            top_left.x() + recipe.width() - 1,
-            top_left.y() + recipe.height() - 1,
-        ),
+        _widget_bounds(dialog, recipe),
         fill="#242424",
     )
     image.save(screenshot)

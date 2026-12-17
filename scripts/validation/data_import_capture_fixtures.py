@@ -431,22 +431,14 @@ def placement_dialog(method: str) -> DataInterpretationPreviewDialog:
         "placement_reviews": reviews,
         "placement_review": reviews[method],
     }
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": DATA_ROOT,
-            "source_kind": "file",
-            "eeg_files": [f"{DATA_ROOT}/A01T.gdf"],
-            "label_carriers": [carrier["path"]],
-        },
+    return _wizard(
+        [carrier],
+        subjects=("A01",),
+        metadata_rows=[],
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "source_selection": "1 selected file",
             "selected_eeg_files": [f"{DATA_ROOT}/A01T.gdf"],
-            "label_carrier_preview": [carrier],
             "internal_event_preview": external_events(),
         },
-        validation_decision={"decision": "needs_confirmation"},
     )
 
 
