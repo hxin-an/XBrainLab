@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from copy import deepcopy
 from typing import Any, TypeVar
 
 from XBrainLab.backend import preprocessor
@@ -41,10 +42,11 @@ from .epoch_context import (
     EPOCH_HINT_KEY,
     EpochDialogContext,
     build_epoch_confirmation_requirement,
-    build_epoching_context,
+    epoch_context_from_hints,
     require_epoch_context_available,
     validated_epoch_handoff,
 )
+from .epoch_hints import EpochHints, event_label_aliases, read_epoch_hints
 from .errors import (
     ConfirmationRequiredError,
     PreconditionError,
@@ -425,22 +427,8 @@ class PreprocessCommandService:
         source_data: Sequence[Raw],
     ) -> tuple[PreparedPreprocessData, HandlerResult]:
         """Validate and materialize epochs against the admitted state snapshot."""
-        preprocessed_data = list(source_data)
-        handoff, epoch_context = self.build_epoch_setup(
-            state,
-            source_data=preprocessed_data,
-        )
-        event_ids = self._event_ids_for_epoch_command(command, handoff=handoff)
-        self._enforce_epoch_confirmation(
-            command,
-            epoch_context=epoch_context,
-            effective_event_ids=event_ids,
-        )
-        boundary_summary, aliases = self._epoch_inputs(
-            command,
-            preprocessed_data,
-            event_ids,
-            handoff,
+        event_ids, boundary_summary, aliases = self._epoch_inputs(
+            command, state, list(source_data)
         )
         prepared = self.preprocess.prepare(
             source_data,
@@ -479,14 +467,26 @@ class PreprocessCommandService:
             )
         return prepared, (message, diagnostics)
 
-    @classmethod
     def _epoch_inputs(
-        cls,
+        self,
         command: CreateEpochCommand,
+        state: ApplicationStateSnapshot,
         preprocessed_data: list[Raw],
-        event_ids: list[str] | dict[str, int] | None,
-        handoff: dict[str, Any],
-    ) -> tuple[EpochBoundarySummary, list[dict[str, str]] | None]:
+    ) -> tuple[
+        list[str] | dict[str, int] | None,
+        EpochBoundarySummary,
+        list[dict[str, str]] | None,
+    ]:
+        handoff, epoch_context, hints = self._review_epoch_setup(
+            state, preprocessed_data
+        )
+        global_aliases = event_label_aliases(handoff.get("event_label_aliases"))
+        event_ids = self._event_ids_for_epoch_command(command, handoff, global_aliases)
+        self._enforce_epoch_confirmation(
+            command,
+            epoch_context=epoch_context,
+            effective_event_ids=event_ids,
+        )
         resource_check = ResourceChecker.check_epoch_materialization_safe(
             preprocessed_data,
             selected_event_names=event_ids,
@@ -506,28 +506,30 @@ class PreprocessCommandService:
             tmin=command.t_min,
             tmax=command.t_max,
         )
-        aliases = cls._event_label_aliases_by_source(handoff, preprocessed_data)
+        aliases = hints.aliases_by_source(handoff, global_aliases)
         if boundary_summary.excluded_event_count:
-            if boundary_summary.remaining_event_count <= 0:
-                raise PreconditionError(
-                    "The selected epoch window exceeds recording bounds for every "
-                    "selected event. Shorten the EEG epoch window before continuing.",
-                    diagnostics={
-                        "epoch_boundary_check": boundary_summary.to_diagnostics()
-                    },
-                )
-            if boundary_summary.excluded_ratio > EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO:
-                raise PreconditionError(
-                    "The selected epoch window would exclude "
-                    f"{boundary_summary.excluded_event_count} of "
-                    f"{boundary_summary.selected_event_count} selected events "
-                    "because they are too close to a recording boundary. Shorten "
-                    "the epoch window or review the selected events.",
-                    diagnostics={
-                        "epoch_boundary_check": boundary_summary.to_diagnostics()
-                    },
-                )
-        return boundary_summary, aliases
+            self._require_usable_boundaries(boundary_summary)
+        return event_ids, boundary_summary, aliases
+
+    @staticmethod
+    def _require_usable_boundaries(summary: EpochBoundarySummary) -> None:
+        if summary.remaining_event_count <= 0:
+            reason = (
+                "The selected epoch window exceeds recording bounds for every "
+                "selected event. Shorten the EEG epoch window before continuing."
+            )
+        elif summary.excluded_ratio > EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO:
+            reason = (
+                "The selected epoch window would exclude "
+                f"{summary.excluded_event_count} of {summary.selected_event_count} "
+                "selected events because they are too close to a recording boundary. "
+                "Shorten the epoch window or review the selected events."
+            )
+        else:
+            return
+        raise PreconditionError(
+            reason, diagnostics={"epoch_boundary_check": summary.to_diagnostics()}
+        )
 
     def epoch_dialog_context(
         self, publication: ApplicationViewPublication, *, changing: bool
@@ -574,44 +576,34 @@ class PreprocessCommandService:
         source_data: list[Raw],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build the one validated epoch setup used by dialog and execution."""
-        handoff = self._epoch_handoff_from_state(state)
-        epoch_context = build_epoching_context(
-            source_data,
-            epoch_handoff=handoff,
-        )
-        require_epoch_context_available(epoch_context)
-        return handoff, epoch_context
+        handoff, setup, _ = self._review_epoch_setup(state, source_data)
+        # The two public payloads must remain independently editable.
+        return deepcopy(handoff), setup
 
+    def _review_epoch_setup(
+        self, state: ApplicationStateSnapshot, source_data: list[Raw]
+    ) -> tuple[dict[str, Any], dict[str, Any], EpochHints]:
+        handoff = self._epoch_handoff_from_state(state)
+        hints = read_epoch_hints(source_data, key=EPOCH_HINT_KEY)
+        setup = epoch_context_from_hints(hints, handoff)
+        require_epoch_context_available(setup)
+        return handoff, setup, hints
+
+    @staticmethod
     def _event_ids_for_epoch_command(
-        self,
-        command: CreateEpochCommand,
-        *,
-        handoff: dict[str, Any],
+        command: CreateEpochCommand, handoff: dict[str, Any], aliases: dict[str, str]
     ) -> list[str] | dict[str, int] | None:
-        if not handoff:
-            return command.event_ids
+        # The admitted handoff already rules out supervised blockers.
         defaults = [
-            str(item)
-            for item in handoff.get("default_epoch_events", [])
-            if str(item).strip()
-        ]
-        blockers = [
-            str(item)
-            for item in handoff.get("supervised_blockers", [])
-            if str(item).strip()
+            name for name in handoff.get("default_epoch_events", []) if name.strip()
         ]
         event_ids = command.event_ids
-        if event_ids is None and blockers:
-            raise PreconditionError("; ".join(blockers))
-        if event_ids is None and defaults:
-            return defaults
+        if event_ids is None:
+            return defaults or None
         if not defaults or not event_ids or not isinstance(event_ids, (list, dict)):
             return event_ids
 
-        targets = reviewed_event_targets(
-            defaults,
-            self._normalized_event_label_aliases(handoff.get("event_label_aliases")),
-        )
+        targets = reviewed_event_targets(defaults, aliases)
         missing = [str(key) for key in event_ids if str(key) not in targets]
         if missing and handoff.get("supervised_ready"):
             raise PreconditionError(
@@ -689,97 +681,6 @@ class PreprocessCommandService:
             "be verified.",
             diagnostics={"epoch_handoff_error": reason},
         )
-
-    @classmethod
-    def _event_label_aliases_by_source(
-        cls,
-        handoff: dict[str, Any],
-        preprocessed_data: list[Raw],
-    ) -> list[dict[str, str]] | None:
-        """Resolve reviewed class names without flattening per-run semantics."""
-        global_aliases = cls._normalized_event_label_aliases(
-            handoff.get("event_label_aliases"),
-        )
-        aliases_by_source: list[dict[str, str]] = []
-        per_run = handoff.get("run_dependent_mapping") is True
-        unresolved = False
-        for data in preprocessed_data:
-            source_aliases: dict[str, str] | None = None
-            getter = getattr(data, "get_runtime_detail", None)
-            if callable(getter):
-                try:
-                    hint = getter(EPOCH_HINT_KEY)
-                except Exception as exc:
-                    if per_run:
-                        raise PreconditionError(
-                            "Creating EEG epochs is unavailable because reviewed "
-                            "per-recording class labels could not be read."
-                        ) from exc
-                else:
-                    if isinstance(hint, Mapping) and "event_label_aliases" in hint:
-                        source_aliases = cls._normalized_event_label_aliases(
-                            hint.get("event_label_aliases"),
-                        )
-            aliases_by_source.append(
-                dict(source_aliases if source_aliases is not None else global_aliases)
-            )
-            if (
-                per_run
-                and not aliases_by_source[-1]
-                and not cls._source_events_are_already_semantic(data, handoff)
-            ):
-                unresolved = True
-
-        if unresolved:
-            raise PreconditionError(
-                "Creating EEG epochs is unavailable because reviewed per-recording "
-                "class labels are incomplete. Review each run's event meanings again."
-            )
-        if not any(aliases_by_source):
-            return None
-        return aliases_by_source
-
-    @staticmethod
-    def _source_events_are_already_semantic(
-        data: Any,
-        handoff: Mapping[str, Any],
-    ) -> bool:
-        reviewed_labels = {
-            str(label).strip()
-            for label in handoff.get("usable_class_labels", [])
-            if str(label).strip()
-        }
-        if not reviewed_labels:
-            return False
-        try:
-            _events, event_id = data.get_event_list()
-        except Exception:
-            return False
-        if not isinstance(event_id, Mapping):
-            return False
-        source_event_names = {
-            str(name).strip() for name in event_id if str(name).strip()
-        }
-        unresolved_targets = {
-            str(name).strip()
-            for name in handoff.get("default_epoch_events", [])
-            if str(name).strip() and str(name).strip() not in reviewed_labels
-        }
-        return bool(source_event_names & reviewed_labels) and not bool(
-            source_event_names & unresolved_targets
-        )
-
-    @staticmethod
-    def _normalized_event_label_aliases(value: object) -> dict[str, str]:
-        if not isinstance(value, Mapping):
-            return {}
-        aliases: dict[str, str] = {}
-        for raw_event, display_label in value.items():
-            event_name = str(raw_event).strip()
-            label_name = str(display_label).strip()
-            if event_name and label_name and event_name != label_name:
-                aliases[event_name] = label_name
-        return aliases
 
     @staticmethod
     def _normalization_result(

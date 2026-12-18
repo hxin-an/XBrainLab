@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import mne
 import numpy as np
@@ -53,16 +54,67 @@ def _write_runs(root: Path, *, same_name: bool = False) -> list[Path]:
     return paths
 
 
-@pytest.mark.parametrize("explicit_run_override", [False, True])
-def test_shared_internal_class_choices_survive_apply_recipe_and_epoch(
-    tmp_path: Path, explicit_run_override: bool
+def _assert_mapping_round_trip(
+    root: Path,
+    paths: list[Path],
+    choices: dict[str, Any],
+    expected: list[dict[str, str]],
+    *,
+    remap: dict[Path, Path] | None = None,
 ) -> None:
-    """Ordinary class choices suffice; explicit recipe overrides still win."""
-    root = tmp_path / "source"
-    paths = _write_runs(root)
-    shared = {"T1": "A", "T2": "B"}
-    override = {"T1": "left fist", "T2": "right fist"}
-    choices = {
+    original = {path: path.read_bytes() for path in paths}
+    recipe = root.parent / "recipe.json"
+    labels = {label for mapping in expected for label in mapping.values()}
+    for replay in (False, True):
+        with closing(ApplicationService()) as service:
+            if replay:
+                for source, destination in (remap or {}).items():
+                    shutil.copy2(source, destination)
+                execute_ok(service, ReloadInterpretationRecipeCommand(str(recipe)))
+                if remap:
+                    replacements = {str(src): str(dst) for src, dst in remap.items()}
+                    execute_ok(
+                        service,
+                        PreviewInterpretationCommand(
+                            choices={**choices, "eeg_file_remap": replacements}
+                        ),
+                    )
+                    paths = [remap.get(path, path) for path in paths]
+            else:
+                execute_ok(
+                    service,
+                    ScanSourceCommand(source_path=str(root), source_hint="folder"),
+                    PreviewInterpretationCommand(choices=choices),
+                )
+            applied = apply_reviewed(service)
+            mappings = dict(zip(paths, expected, strict=True))
+            recordings = service.study.preprocessed_data_list
+            assert len(recordings) == len(mappings)
+            for item in recordings:
+                path = Path(item.get_filepath())
+                mapping = mappings.pop(path)
+                hint = item.get_runtime_detail("data_interpretation_epoch_hint")
+                assert hint["class_map"] == mapping
+                assert hint["event_label_aliases"] == mapping
+                with mne.io.read_raw_fif(path, verbose=False) as source:
+                    np.testing.assert_array_equal(
+                        item.get_mne().get_data(), source.get_data()
+                    )
+                    np.testing.assert_array_equal(
+                        item.get_mne().annotations.onset, source.annotations.onset
+                    )
+            handoff = applied.state.interpretation.epoch_handoff
+            assert set(handoff["usable_class_labels"]) == labels
+            assert handoff["run_dependent_mapping"] is (expected[0] != expected[1])
+            if not replay:
+                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
+            epoch = execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.25))
+            assert set(epoch.state.epoch.event_ids) == labels
+    assert {path: path.read_bytes() for path in original} == original
+
+
+def _shared_choices(shared: dict[str, str]) -> dict[str, Any]:
+    return {
         "label_carrier": "embedded_events",
         "class_map": shared,
         "internal_event_selection": {
@@ -71,45 +123,104 @@ def test_shared_internal_class_choices_survive_apply_recipe_and_epoch(
             "class_map": shared,
         },
     }
-    if explicit_run_override:
-        choices["run_event_mappings"] = {str(paths[0]): override}
-    expected = [override if explicit_run_override else shared, shared]
-    original = {path: path.read_bytes() for path in paths}
-    recipe = tmp_path / "recipe.json"
-    for replay in (False, True):
-        with closing(ApplicationService()) as service:
-            if replay:
-                execute_ok(service, ReloadInterpretationRecipeCommand(str(recipe)))
-            else:
-                scan = service.execute(
-                    ScanSourceCommand(source_path=str(root), source_hint="folder")
-                )
-                assert scan.ok, scan.message
-                preview = service.execute(PreviewInterpretationCommand(choices=choices))
-                assert preview.ok, preview.message
-            applied = apply_reviewed(service)
-            for item, mapping in zip(
-                service.study.preprocessed_data_list, expected, strict=True
-            ):
-                hint = item.get_runtime_detail("data_interpretation_epoch_hint")
-                assert hint["class_map"] == mapping
-                assert hint["event_label_aliases"] == mapping
-                source = mne.io.read_raw_fif(item.get_filepath(), verbose=False)
-                np.testing.assert_array_equal(
-                    item.get_mne().get_data(), source.get_data()
-                )
-                np.testing.assert_array_equal(
-                    item.get_mne().annotations.onset, source.annotations.onset
-                )
-            handoff = applied.state.interpretation.epoch_handoff
-            labels = {label for mapping in expected for label in mapping.values()}
-            assert set(handoff["usable_class_labels"]) == labels
-            assert handoff["run_dependent_mapping"] is explicit_run_override
-            if not replay:
-                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
-            epoch = execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.25))
-            assert set(epoch.state.epoch.event_ids) == labels
-    assert {path: path.read_bytes() for path in paths} == original
+
+
+@pytest.mark.parametrize("run_key", ["none", "path", "posix", "identity"])
+def test_shared_internal_class_choices_survive_apply_recipe_and_epoch(
+    tmp_path: Path, run_key: str
+) -> None:
+    """Ordinary class choices suffice; explicit recipe overrides still win."""
+    root = tmp_path.resolve() / "source"
+    paths = _write_runs(root)
+    shared = {"T1": "A", "T2": "B"}
+    override = {"T1": "left fist", "T2": "right fist"}
+    choices = _shared_choices(shared)
+    if run_key == "identity":
+        override = {"T1": "T1", "T2": "T2"}
+    if run_key != "none":
+        key = paths[0].as_posix() if run_key == "posix" else str(paths[0])
+        choices["run_event_mappings"] = {key: override}
+    expected = [shared if run_key == "none" else override, shared]
+    _assert_mapping_round_trip(root, paths, choices, expected)
+
+
+@pytest.fixture
+def reviewed_runs(tmp_path, service):
+    tmp_path = tmp_path.resolve()
+    first, _ = _write_runs(tmp_path)
+    shared = {"T1": "A", "T2": "B"}
+    override = {"T1": "left", "T2": "right"}
+    execute_ok(
+        service,
+        ReviewInterpretationCommand(
+            str(tmp_path),
+            source_hint="folder",
+            choices={
+                **_shared_choices(shared),
+                "run_event_mappings": {str(first): override},
+            },
+        ),
+    )
+    applied = apply_reviewed(service)
+    assert applied.state.interpretation.epoch_handoff["run_dependent_mapping"]
+    return service, first, shared
+
+
+def test_epoch_dialog_label_edits_remain_detached(reviewed_runs):
+    service, _, _ = reviewed_runs
+    dialog = service.get_epoch_dialog_context()
+    assert dialog.epoch_handoff and dialog.epoch_setup
+    dialog.epoch_handoff["usable_class_labels"].clear()
+    expected = {"A", "B", "left", "right"}
+    assert set(dialog.epoch_setup["epoch_handoff"]["usable_class_labels"]) == expected
+    dialog.epoch_setup["epoch_handoff"]["usable_class_labels"].clear()
+    reopened = service.get_epoch_dialog_context()
+    assert set(reopened.epoch_handoff["usable_class_labels"]) == expected
+
+
+@pytest.mark.parametrize(
+    "fault", ["changed_after_read", "read_failed", "no_aliases", "partial", "other_run"]
+)
+def test_epoch_uses_reviewed_hint_from_each_run_or_preserves_sources(
+    reviewed_runs, monkeypatch, fault
+):
+    service, first, shared = reviewed_runs
+    recordings = service.study.preprocessed_data_list
+    source = next(raw for raw in recordings if Path(raw.get_filepath()) == first)
+    read = source.get_runtime_detail
+    already_read = False
+
+    def change_evidence(key):
+        nonlocal already_read
+        value = read(key)
+        if key == "data_interpretation_epoch_hint":
+            if fault == "read_failed":
+                raise OSError("unreadable event evidence")
+            if fault == "no_aliases":
+                value["event_label_aliases"] = {}
+            elif fault == "partial":
+                del value["event_label_aliases"]["T2"]
+            elif fault == "other_run" or already_read:
+                value["event_label_aliases"] = shared
+            already_read = True
+        return value
+
+    monkeypatch.setattr(source, "get_runtime_detail", change_evidence)
+    result = service.execute(CreateEpochCommand(t_min=0.0, t_max=0.25))
+    if fault == "changed_after_read":
+        assert result.ok, result.message
+        assert set(result.state.epoch.event_ids) == {"A", "B", "left", "right"}
+    else:
+        assert not result.ok
+        reason = (
+            "could not be read"
+            if fault == "read_failed"
+            else "per-recording class labels are incomplete"
+        )
+        assert reason in result.message
+        assert service.study.epoch_data is None
+        assert service.study.preprocessed_data_list is recordings
+        assert all(recording.is_raw() for recording in recordings)
 
 
 def test_recipe_cannot_replace_a_missing_recording_with_its_namesake(
@@ -336,7 +447,6 @@ def test_reviewed_run_mapping_survives_apply_recipe_and_epoch(
     paths = _write_runs(
         root, same_name=mapping_key in {"metadata-run", "partial-path-remap"}
     )
-    original = {path: path.read_bytes() for path in paths}
     expected = [
         {"T1": "left fist", "T2": "right fist"},
         {"T1": "both fists", "T2": "both feet"},
@@ -361,68 +471,11 @@ def test_reviewed_run_mapping_survives_apply_recipe_and_epoch(
             str(path): {"run": run}
             for path, run in zip(paths, ["alpha", "beta"], strict=True)
         }
-    recipe = tmp_path / "recipe.json"
-    for replay in (False, True):
-        with closing(ApplicationService()) as service:
-            if replay:
-                if mapping_key in {"path-remap", "partial-path-remap"}:
-                    moved = [path.with_name(f"renamed_{path.name}") for path in paths]
-                    if mapping_key == "partial-path-remap":
-                        moved[0] = paths[0]
-                    for source, destination in zip(paths, moved, strict=True):
-                        if source != destination:
-                            shutil.copy2(source, destination)
-                execute_ok(service, ReloadInterpretationRecipeCommand(str(recipe)))
-                if mapping_key in {"path-remap", "partial-path-remap"}:
-                    execute_ok(
-                        service,
-                        PreviewInterpretationCommand(
-                            choices={
-                                **choices,
-                                "eeg_file_remap": {
-                                    str(source): str(destination)
-                                    for source, destination in zip(
-                                        paths, moved, strict=True
-                                    )
-                                    if source != destination
-                                },
-                            }
-                        ),
-                    )
-                    paths = moved
-            else:
-                scan = service.execute(
-                    ScanSourceCommand(source_path=str(root), source_hint="folder")
-                )
-                assert scan.ok, scan.message
-                preview = service.execute(PreviewInterpretationCommand(choices=choices))
-                assert preview.ok, preview.message
-            apply_reviewed(service)
-            data = service.study.preprocessed_data_list
-            hints = {
-                str(item.get_filepath()): item.get_runtime_detail(
-                    "data_interpretation_epoch_hint"
-                )["class_map"]
-                for item in data
-            }
-            assert hints == dict(
-                zip([str(path) for path in paths], expected, strict=True)
-            )
-            for item in data:
-                source = mne.io.read_raw_fif(item.get_filepath(), verbose=False)
-                np.testing.assert_array_equal(
-                    item.get_mne().get_data(), source.get_data()
-                )
-                np.testing.assert_array_equal(
-                    item.get_mne().annotations.onset, source.annotations.onset
-                )
-            if not replay:
-                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
-            epoch = execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.25))
-            assert set(epoch.state.epoch.event_ids) == {
-                label for mapping in expected for label in mapping.values()
-            }
-    assert {path: path.read_bytes() for path in original} == original
+    remap = {}
+    if mapping_key in {"path-remap", "partial-path-remap"}:
+        moved = paths if mapping_key == "path-remap" else paths[1:]
+        remap = {path: path.with_name(f"renamed_{path.name}") for path in moved}
+    _assert_mapping_round_trip(root, paths, choices, expected, remap=remap)
 
 
 @pytest.mark.parametrize("alias", ["basename", "run", "basename-remap"])

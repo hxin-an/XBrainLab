@@ -36,6 +36,7 @@ from XBrainLab.backend.load_data.internal_events import (
 from XBrainLab.backend.load_data.label_import import (
     LabelImportService,
     LabelOperation,
+    LabelPayload,
     TimestampLabelOperation,
 )
 from XBrainLab.backend.load_data.label_resource_reader import (
@@ -100,10 +101,43 @@ class _LabelTarget:
     """One recording and its own selection from a possibly shared carrier."""
 
     recording: Raw
-    path: str
+    carrier: str
     plan: dict[str, Any]
     class_map: dict[str, str]
     labels: Any
+
+    def import_args(self) -> tuple[Raw, LabelPayload, dict[Any, str]]:
+        """Build the label operation after any target-specific placement edits."""
+        return (
+            self.recording,
+            self.labels,
+            reviewed_labels.import_mapping(self.class_map),
+        )
+
+
+def _recording_mappings(
+    candidate: InterpretationCandidate, file_mapping: dict[str, str] | None = None
+) -> dict[str, dict[str, str]]:
+    """Resolve aliases in the full reviewed scope, then match loaded paths exactly."""
+    if not candidate.run_event_mappings:
+        return {}
+    carriers = {
+        normalized_path_identity(path): carrier
+        for path, carrier in (file_mapping or {}).items()
+    }
+    resolved = resolve_run_event_mappings(
+        candidate.selected_eeg_files,
+        candidate.run_event_mappings,
+        metadata=candidate.metadata,
+        carrier_targets={
+            path: carriers.get(normalized_path_identity(path), "")
+            for path in candidate.selected_eeg_files
+        }
+        if carriers
+        else None,
+        label_carriers=candidate.label_carriers,
+    )
+    return {normalized_path_identity(path): run for path, run in resolved.items()}
 
 
 class DataInterpretationApplyService:
@@ -201,7 +235,7 @@ class DataInterpretationApplyService:
             return []
         return apply_bids_channel_review(
             review=review,
-            loaded_data=list(self._recordings),
+            loaded_data=self._recordings,
             data_filepath=self._data_filepath,
         )
 
@@ -276,7 +310,7 @@ class DataInterpretationApplyService:
     ) -> dict[str, Any]:
         target_files = list(self._recordings)
         label_map = self._load_reviewed_label_map(applicable, mode, label_resources)
-        targets = self._label_targets(candidate, applicable, file_mapping, label_map)
+        targets = self._label_targets(candidate, file_mapping, label_map)
         selected_event_names: set[str] | None = None
         configs: dict[str, dict[str, Any]] = {}
         bids_placement: list[dict[str, Any]] = []
@@ -289,17 +323,8 @@ class DataInterpretationApplyService:
                 names = reviewed_labels.sequence_target_event_names(target.plan)
                 selected_event_names.update(names)
                 if len(label_map) > 1:
-                    configs[file_mapping[target.path]] = {
-                        "target_event_codes": sorted(names)
-                    }
-                operations.append(
-                    (
-                        target.recording,
-                        target.labels,
-                        reviewed_labels.import_mapping(target.class_map),
-                        names,
-                    )
-                )
+                    configs[target.carrier] = {"target_event_codes": sorted(names)}
+                operations.append((*target.import_args(), names))
             count = LabelImportService().apply_labels_batch_checked(operations)
         else:
             count, bids_placement = self._apply_reviewed_timestamp_label_map(targets)
@@ -334,41 +359,24 @@ class DataInterpretationApplyService:
     def _label_targets(
         self,
         candidate: InterpretationCandidate,
-        plans: list[dict[str, Any]],
         file_mapping: dict[str, str],
-        label_map: dict[str, Any],
+        label_map: dict[str, tuple[dict[str, Any], Any]],
     ) -> list[_LabelTarget]:
-        by_path = {str(plan["path"]).strip(): plan for plan in plans}
-        carriers = {
-            normalized_path_identity(path): carrier
-            for path, carrier in file_mapping.items()
-        }
-        selected = {
-            normalized_path_identity(path): path
-            for path in candidate.selected_eeg_files
-        }
-        runs = resolve_run_event_mappings(
-            candidate.selected_eeg_files,
-            candidate.run_event_mappings,
-            metadata=candidate.metadata,
-            carrier_targets={
-                path: carriers[key] for key, path in selected.items() if key in carriers
-            },
-            label_carriers=candidate.label_carriers,
-        )
+        runs = _recording_mappings(candidate, file_mapping)
         targets = []
         for recording in self._recordings:
             path = self._data_filepath(recording)
             carrier = file_mapping[path]
-            plan = bids_plan_for_target(by_path[carrier], path)
-            run = runs.get(selected.get(normalized_path_identity(path), ""), {})
+            carrier_plan, labels = label_map[carrier]
+            plan = bids_plan_for_target(carrier_plan, path)
+            run = runs.get(normalized_path_identity(path), {})
             targets.append(
                 _LabelTarget(
                     recording,
-                    path,
+                    carrier,
                     plan,
                     reviewed_labels.class_map_for_target(candidate, run, plan),
-                    label_map[carrier],
+                    labels,
                 )
             )
         return targets
@@ -401,22 +409,13 @@ class DataInterpretationApplyService:
         ):
             return []
         selected_events = self._internal_epoch_event_codes(candidate)
-        run_mappings = {
-            normalized_path_identity(path): mapping
-            for path, mapping in resolve_run_event_mappings(
-                candidate.selected_eeg_files,
-                candidate.run_event_mappings,
-                metadata=candidate.metadata,
-            ).items()
-        }
+        run_mappings = _recording_mappings(candidate)
         records: list[dict[str, Any]] = []
         for data in self._recordings:
             mark_gdf_rejected_trials(data)
+            path = self._data_filepath(data)
             class_map = reviewed_labels.class_map_for_target(
-                candidate,
-                run_mappings.get(
-                    normalized_path_identity(self._data_filepath(data)), {}
-                ),
+                candidate, run_mappings.get(normalized_path_identity(path), {})
             )
             hint = {
                 "source": "Labels inside EEG files",
@@ -434,14 +433,12 @@ class DataInterpretationApplyService:
                 "recommended_events": selected_events,
             }
             data.set_runtime_detail(EPOCH_HINT_KEY, hint)
-            records.append(
-                {"file": self._data_filepath(data), "source": hint["source"]}
-            )
+            records.append({"file": path, "source": hint["source"]})
         return records
 
     @staticmethod
     def _internal_epoch_event_codes(candidate: InterpretationCandidate) -> list[str]:
-        selection = dict(candidate.internal_event_selection or {})
+        selection = candidate.internal_event_selection or {}
         values = selection.get("label_event_codes")
         if not isinstance(values, (list, tuple, set)):
             values = [
@@ -457,8 +454,8 @@ class DataInterpretationApplyService:
         label_plans: list[dict[str, Any]],
         mode: str,
         label_resources: AdmittedLabelResourceReader,
-    ) -> dict[str, Any]:
-        label_map: dict[str, Any] = {}
+    ) -> dict[str, tuple[dict[str, Any], Any]]:
+        label_map: dict[str, tuple[dict[str, Any], Any]] = {}
         for carrier in label_plans:
             carrier_path = str(carrier.get("path") or "").strip()
             label_field = str(carrier.get("selected_label_field") or "").strip()
@@ -478,7 +475,7 @@ class DataInterpretationApplyService:
                 labels = reviewed_labels.event_code_rows(labels, carrier)
             elif mode == "sequence":
                 labels = reviewed_labels.filter_reviewed_label_values(labels, carrier)
-            label_map[carrier_path] = labels
+            label_map[carrier_path] = carrier, labels
         return label_map
 
     def _apply_reviewed_timestamp_label_map(
@@ -505,13 +502,7 @@ class DataInterpretationApplyService:
             target.labels = labels
             if placement_record is not None:
                 placement_records.append(placement_record)
-            operations.append(
-                (
-                    target.recording,
-                    labels,
-                    reviewed_labels.import_mapping(target.class_map),
-                )
-            )
+            operations.append(target.import_args())
         count = LabelImportService().apply_timestamp_labels_atomically(operations)
         return count, placement_records
 

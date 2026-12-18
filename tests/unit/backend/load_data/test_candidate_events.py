@@ -684,3 +684,31 @@ def test_brainvision_internal_event_spacing_survives_review_and_usable_class_cou
     assert handoff["event_label_aliases"] == class_map
     assert handoff["usable_class_labels"] == ["NonTarget", "Target"]
     assert handoff["supervised_ready"] is True
+
+
+def test_run_mappings_match_windows_paths_without_crossing_recordings():
+    first = r"D:\a\same.edf"
+    second = r"D:\b\same.edf"
+    third = r"D:\c\same.edf"
+    fourth = r"D:\d\same.edf"
+    labels = data_interpretation_internal_events.resolve_run_event_mappings(
+        [first, second, third, fourth],
+        {
+            first: {"T1": "exact"},
+            "D:/A/same.edf": {"T1": "conflicting spelling"},
+            "D:/B/SAME.EDF": {"T1": "normalized"},
+            "D:/X/SAME.EDF": {"T1": "other directory"},
+            "same.edf": {"T1": "ambiguous"},
+            "D:/LABELS/C.TSV": {"T1": "paired"},
+            "D:/D/SAME.EDF": {"T1": "conflict one"},
+            "d:/d/same.edf": {"T1": "conflict two"},
+        },
+        carrier_targets={second: r"D:\labels\c.tsv", third: r"D:\labels\c.tsv"},
+        label_carriers=[r"D:\labels\c.tsv"],
+    )
+    assert labels == {
+        first: {"T1": "exact"},
+        second: {"T1": "normalized"},
+        third: {"T1": "paired"},
+        fourth: {},
+    }

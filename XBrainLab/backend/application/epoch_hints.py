@@ -12,8 +12,14 @@ from typing import Any, Literal
 
 import numpy as np
 
-from XBrainLab.backend.event_semantics import event_code_sort_key, sorted_event_codes
+from XBrainLab.backend.event_semantics import (
+    event_code_sort_key,
+    internal_event_aliases,
+    sorted_event_codes,
+)
 from XBrainLab.backend.utils.check import finite_float_or_none
+
+from .errors import PreconditionError
 
 _SourceKind = Literal["internal", "bids", "external"]
 _DurationStatus = Literal["invalid", "unknown", "zero", "positive"]
@@ -29,11 +35,46 @@ class _DurationEvidence:
 
 
 @dataclass(frozen=True)
+class _RecordingEvents:
+    names: frozenset[str]
+    # Absent aliases inherit the reviewed defaults. An explicit empty map does not.
+    aliases: dict[str, str] | None
+    internal_classes: Mapping[str, str]
+
+    def consistent(
+        self, aliases: dict[str, str], targets: set[str], labels: set[str]
+    ) -> bool:
+        # Only compare raw codes that this recording actually exposes. External
+        # imports may already have replaced raw codes with semantic class names.
+        codes = self.names & targets & self.internal_classes.keys()
+        expected = internal_event_aliases(codes, self.internal_classes)
+        if any(aliases.get(code, code) != label for code, label in expected.items()):
+            return False
+        return bool(aliases) or (
+            not self.names.isdisjoint(labels)
+            and self.names.isdisjoint(targets - labels)
+        )
+
+
+def event_label_aliases(value: object) -> dict[str, str]:
+    if not isinstance(value, Mapping):
+        return {}
+    aliases: dict[str, str] = {}
+    for raw_event, display_label in value.items():
+        event_name = str(raw_event).strip()
+        label_name = str(display_label).strip()
+        if event_name and label_name and event_name != label_name:
+            aliases[event_name] = label_name
+    return aliases
+
+
+@dataclass(frozen=True)
 class EpochHints:
     """One interpretation of all selected recordings, including incomplete reads."""
 
     available_events: list[dict[str, Any]]
-    recording_count: int
+    recordings: tuple[_RecordingEvents, ...]
+    sampling_frequencies: list[float]
     hint_count: int
     read_failed: bool
     source: str
@@ -46,22 +87,53 @@ class EpochHints:
     recommended_events: list[str]
     semantic_errors: list[str]
 
+    def aliases_by_source(
+        self, handoff: Mapping[str, Any], defaults: dict[str, str]
+    ) -> list[dict[str, str]] | None:
+        """Apply exactly the per-run meanings admitted with this timing evidence."""
+        mappings = [
+            item.aliases if item.aliases is not None else defaults
+            for item in self.recordings
+        ]
+        if handoff.get("run_dependent_mapping") is True:
+            labels = {
+                str(name).strip() for name in handoff.get("usable_class_labels", [])
+            }
+            labels.discard("")
+            targets = {name.strip() for name in handoff.get("default_epoch_events", [])}
+            for source, aliases in zip(self.recordings, mappings, strict=True):
+                if not source.consistent(aliases, targets, labels):
+                    raise PreconditionError(
+                        "Creating EEG epochs is unavailable because reviewed "
+                        "per-recording class labels are incomplete. Review each "
+                        "run's event meanings again."
+                    )
+        return mappings if any(mappings) else None
+
 
 def read_epoch_hints(recordings: list[Any], *, key: str) -> EpochHints:
-    events = _available_events(recordings)
+    events, names_by_source = _available_events(recordings)
     hints: list[dict[str, Any]] = []
+    sources: list[_RecordingEvents] = []
     read_failed = False
-    for data in recordings:
+    for data, names in zip(recordings, names_by_source, strict=True):
         getter = getattr(data, "get_runtime_detail", None)
-        if not callable(getter):
-            continue
         try:
-            hint = getter(key)
+            hint = getter(key) if callable(getter) else None
         except Exception:
             read_failed = True
-            continue
+            hint = None
+        aliases = None
+        classes = {}
         if isinstance(hint, dict) and hint:
-            hints.append(dict(hint))
+            hints.append(hint)
+            if hint.get("placement_method") == "internal_events" and isinstance(
+                hint.get("class_map"), dict
+            ):
+                classes = hint["class_map"]
+            if "event_label_aliases" in hint:
+                aliases = event_label_aliases(hint["event_label_aliases"])
+        sources.append(_RecordingEvents(names, aliases, classes))
 
     def common(field: str) -> str:
         values = {str(hint.get(field) or "").strip() for hint in hints}
@@ -75,7 +147,8 @@ def read_epoch_hints(recordings: list[Any], *, key: str) -> EpochHints:
     duration_field = common("duration_field")
     return EpochHints(
         available_events=events,
-        recording_count=len(recordings),
+        recordings=tuple(sources),
+        sampling_frequencies=sampling_frequencies_hz(recordings),
         hint_count=len(hints),
         read_failed=read_failed,
         source=source,
@@ -256,32 +329,34 @@ def _duration_counts(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _available_events(data_list: list[Any]) -> list[dict[str, Any]]:
+def _available_events(
+    data_list: list[Any],
+) -> tuple[list[dict[str, Any]], list[frozenset[str]]]:
     counts: Counter[str] = Counter()
-    seen: set[str] = set()
+    names_by_source: list[frozenset[str]] = []
     unknown_count_names: set[str] = set()
     for data in data_list:
+        names: set[str] = set()
         with contextlib.suppress(Exception):
             events, event_id = data.get_event_list()
-            if not isinstance(event_id, dict):
-                continue
+            if not isinstance(event_id, Mapping):
+                event_id = {}
             by_code = _event_counts(events)
             for name, event_code in event_id.items():
                 event_name = str(name).strip()
                 if not event_name:
                     continue
-                seen.add(event_name)
+                names.add(event_name)
                 if by_code is None:
                     unknown_count_names.add(event_name)
                 else:
                     counts[event_name] += by_code[event_code]
-    return [
-        {
-            "name": name,
-            "count": None if name in unknown_count_names else counts.get(name, 0),
-        }
-        for name in sorted(seen, key=event_code_sort_key)
+        names_by_source.append(frozenset(names))
+    rows = [
+        {"name": name, "count": None if name in unknown_count_names else counts[name]}
+        for name in sorted(counts.keys() | unknown_count_names, key=event_code_sort_key)
     ]
+    return rows, names_by_source
 
 
 def _event_counts(events: Any) -> Counter[int] | None:

@@ -502,6 +502,16 @@ def _pattern_status(
     return "No internal events detected"
 
 
+def _file_mapping_keys(mappings: Iterable[str]) -> dict[str, str | None]:
+    """Index full paths only. Conflicting spellings still require an exact key."""
+    keys: dict[str, str | None] = {}
+    for key in mappings:
+        if key != path_basename(key):
+            identity = normalized_path_identity(key)
+            keys[identity] = None if identity in keys else key
+    return keys
+
+
 def resolve_run_event_mappings(
     selected_files: list[str],
     mappings: dict[str, dict[str, str]],
@@ -515,19 +525,26 @@ def resolve_run_event_mappings(
     Exact recording paths precede unique basenames, paired carriers, and unique
     run aliases. A basename or run shared by recordings is never an identity.
     """
+    path_keys = _file_mapping_keys(mappings)
+
+    def key_for(path: str) -> str:
+        if path in mappings:
+            return path
+        return path_keys.get(normalized_path_identity(path)) or path
+
     names = Counter(path_basename(path).casefold() for path in selected_files)
     carrier_names = Counter(path_basename(path).casefold() for path in label_carriers)
     runs = _run_tokens_for_files(selected_files, metadata)
     run_counts = Counter(runs.values())
     result: dict[str, dict[str, str]] = {}
     for path in selected_files:
-        keys = [path]
+        keys = [key_for(path)]
         name = path_basename(path)
         if names[name.casefold()] == 1:
             keys.append(name)
         carrier = (carrier_targets or {}).get(path, "")
         if carrier:
-            keys.append(carrier)
+            keys.append(key_for(carrier))
             carrier_name = path_basename(carrier)
             if carrier_names[carrier_name.casefold()] == 1:
                 keys.append(carrier_name)

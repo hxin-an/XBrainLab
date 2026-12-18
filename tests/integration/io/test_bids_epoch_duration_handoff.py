@@ -83,7 +83,11 @@ def _write_duration_review_bids_run(
     return eeg_path.resolve(), events_path.resolve()
 
 
-def _preview_intervals(service, root, recordings, labels=("early_event", "late_event")):
+def _preview_intervals(
+    service, root, recordings, labels=("early_event", "late_event"), *, mappings=None
+):
+    if mappings is None:
+        mappings = [{name: name for name in labels} for _ in recordings]
     return preview_bids(
         service,
         root,
@@ -96,11 +100,9 @@ def _preview_intervals(service, root, recordings, labels=("early_event", "late_e
                     "duration_field": "duration",
                     "time_model": "seconds",
                     "placement_method": "interval",
-                    "value_decisions": class_value_decisions(
-                        {name: name for name in labels}
-                    ),
+                    "value_decisions": class_value_decisions(mapping),
                 }
-                for _, events in recordings
+                for (_, events), mapping in zip(recordings, mappings, strict=True)
             },
         },
     )
@@ -226,6 +228,25 @@ def test_bids_duration_receipt_is_bound_to_reimported_context(
             assert result.state.epoch.epoch_count == 2
         else:
             _assert_stale_receipt(reimported_service, retry)
+
+
+def test_bids_per_run_labels_already_applied_to_events_survive_epoch(tmp_path):
+    root = tmp_path / "bids"
+    runs = [_write_exact_end_bids_run(root, run_id=run) for run in ("01", "02")]
+    mappings = [
+        {"early_event": "left", "late_event": "right"},
+        {"early_event": "A", "late_event": "B"},
+    ]
+    with closing(ApplicationService()) as service:
+        _preview_intervals(service, root, runs, mappings=mappings)
+        applied = apply_reviewed(service)
+        assert applied.state.interpretation.epoch_handoff["run_dependent_mapping"]
+        recordings = service.study.preprocessed_data_list
+        for raw, mapping in zip(recordings, mappings, strict=True):
+            assert set(raw.get_event_list()[1]) == set(mapping.values())
+
+        epoch = execute_ok(service, CreateEpochCommand(t_min=0, t_max=0.4))
+        assert set(epoch.state.epoch.event_ids) == {"left", "right", "A", "B"}
 
 
 def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(

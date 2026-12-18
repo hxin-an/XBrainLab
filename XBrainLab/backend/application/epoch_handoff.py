@@ -53,7 +53,7 @@ def build_epoch_handoff(
     source = applied if applied is not None else candidate
     if source is None:
         return {}
-    plans = [dict(item) for item in source.label_carrier_plan or []]
+    plans = source.label_carrier_plan or []
     imports = (
         [dict(item) for item in applied.label_imports or []]
         if applied is not None
@@ -265,11 +265,15 @@ def _usable_epoch_classes(
     return tuple(default_epoch_events)
 
 
+def _is_bids_events(
+    source: InterpretationCandidate | AppliedInterpretation, plan: dict[str, Any]
+) -> bool:
+    return source.source_kind == "bids" and plan.get("format") == "BIDS events"
+
+
 def _epoch_label_source(source: InterpretationCandidate | AppliedInterpretation) -> str:
     applied = source if isinstance(source, AppliedInterpretation) else None
-    if source.source_kind == "bids" and any(
-        item.get("format") == "BIDS events" for item in source.label_carrier_plan
-    ):
+    if any(_is_bids_events(source, plan) for plan in source.label_carrier_plan):
         return "bids_events"
     if source.internal_event_selection or (
         applied is not None and applied.label_carrier == "embedded_events"
@@ -392,9 +396,10 @@ def label_epoch_hint(
     labels: Any,
     mode: str,
 ) -> dict[str, Any]:
-    bids_duration_evidence = bids_duration_epoch_evidence(plan)
     hint: dict[str, Any] = {
-        "source": _epoch_hint_source(plan, candidate=candidate),
+        "source": "BIDS events.tsv"
+        if _is_bids_events(candidate, plan)
+        else "Loaded label file",
         "placement_method": str(plan.get("placement_method") or "").strip(),
         "label_field": str(plan.get("selected_label_field") or "").strip(),
         "time_field": str(plan.get("selected_anchor") or "").strip(),
@@ -404,37 +409,23 @@ def label_epoch_hint(
         "class_map": class_map,
         "event_roles": dict(candidate.event_roles),
         "recommended_events": [str(value) for value in class_map.values()],
-        "duration_stats": (
-            bids_duration_evidence["duration_stats"]
-            if bids_duration_evidence is not None
-            else _duration_stats_from_loaded_labels(labels)
-            or dict(plan.get("selected_duration_stats") or {})
-        ),
         "label_import_mode": mode,
     }
-    bids_review = plan.get("bids_event_review")
-    if not isinstance(bids_review, dict):
+    evidence = bids_duration_epoch_evidence(plan)
+    if evidence is None:
+        hint["duration_stats"] = _duration_stats_from_loaded_labels(labels) or dict(
+            plan.get("selected_duration_stats") or {}
+        )
         return hint
-    placement = bids_review.get("placement")
-    if not isinstance(placement, dict):
-        return hint
-    if bids_duration_evidence is not None:
-        hint.update(bids_duration_evidence)
-    hint["excluded_event_count"] = int(placement.get("excluded_event_count", 0))
+
+    placement = plan["bids_event_review"].get("placement")
+    if isinstance(placement, dict):
+        hint.update(evidence)
+        hint["excluded_event_count"] = int(placement.get("excluded_event_count", 0))
+    else:
+        # Without placement, keep the statistics but no coverage claims.
+        hint["duration_stats"] = evidence["duration_stats"]
     return hint
-
-
-def _epoch_hint_source(
-    plan: dict[str, Any],
-    *,
-    candidate: InterpretationCandidate,
-) -> str:
-    if (
-        candidate.source_kind == "bids"
-        and str(plan.get("format") or "") == "BIDS events"
-    ):
-        return "BIDS events.tsv"
-    return "Loaded label file"
 
 
 def _duration_stats_from_loaded_labels(labels: Any) -> dict[str, Any]:
@@ -485,7 +476,7 @@ def bids_duration_epoch_evidence(
         if row.get("row") is not None:
             unknown_rows.append(int(row["row"]))
     return {
-        "duration_stats": (_duration_stats_from_values(values)),
+        "duration_stats": _duration_stats_from_values(values),
         "placement_event_count": selected_count,
         "unknown_duration_count": selected_count - len(values),
         "unknown_duration_rows": unknown_rows,

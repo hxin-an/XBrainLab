@@ -17,7 +17,6 @@ from .capabilities import CommandCapability
 from .epoch_hints import (
     EpochHints,
     read_epoch_hints,
-    sampling_frequencies_hz,
     sampling_frequency_warning,
 )
 from .errors import PreconditionError
@@ -338,10 +337,22 @@ def build_epoching_context(
 ) -> dict[str, Any]:
     """Return UI/headless context for creating epochs from preprocessed data."""
     hints = read_epoch_hints(data_list, key=EPOCH_HINT_KEY)
-    sampling_frequencies = sampling_frequencies_hz(data_list)
+    handoff = (
+        validated_epoch_handoff(epoch_handoff or {})
+        if epoch_handoff is not None
+        else None
+    )
+    return epoch_context_from_hints(hints, handoff)
+
+
+def epoch_context_from_hints(
+    hints: EpochHints, validated_handoff: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Project one detached handoff and the recording evidence used at execution."""
+    sampling_frequencies = hints.sampling_frequencies
     rate_warning = sampling_frequency_warning(sampling_frequencies)
-    suggestion = _suggested_window(hints, rate_warning, sampling_frequencies)
-    handoff = validated_epoch_handoff(epoch_handoff or {})
+    suggestion = _suggested_window(hints, rate_warning)
+    handoff = validated_handoff or {}
     blockers = [
         item.strip() for item in handoff.get("supervised_blockers", []) if item.strip()
     ]
@@ -363,7 +374,7 @@ def build_epoching_context(
         "recommended_events": recommended_events,
         **suggestion.to_payload(sampling_frequencies),
         "has_import_hint": bool(hints.hint_count),
-        "epoch_handoff": handoff if epoch_handoff is not None else None,
+        "epoch_handoff": validated_handoff,
         "handoff_ready": bool(handoff.get("ready"))
         and not bool(handoff.get("supervised_blockers")),
         "handoff_blockers": blockers,
@@ -494,7 +505,7 @@ def _evaluate_epoch_context_availability(
     rate_warning: str,
 ) -> EpochContextAvailability:
     unavailable = EpochContextAvailability.unavailable
-    if not hints.recording_count:
+    if not hints.recordings:
         return unavailable(
             EpochContextAvailabilityCode.NO_DATA,
             "EEG epoch setup needs review because no preprocessed EEG data is "
@@ -511,7 +522,7 @@ def _evaluate_epoch_context_availability(
             "EEG epoch setup needs review because imported event timing could not "
             "be read. Reopen Data Import and review the applied interpretation.",
         )
-    if hints.hint_count != hints.recording_count:
+    if hints.hint_count != len(hints.recordings):
         return unavailable(
             EpochContextAvailabilityCode.HINT_MISSING,
             "EEG epoch setup needs review because the applied import does not "
@@ -590,9 +601,7 @@ def _handoff_source_kind(value: object) -> str | None:
     return None
 
 
-def _suggested_window(
-    hints: EpochHints, rate_warning: str, sampling_frequencies: list[float]
-) -> _EpochWindowSuggestion:
+def _suggested_window(hints: EpochHints, rate_warning: str) -> _EpochWindowSuggestion:
     evidence = "standard event-locked review default"
     if hints.placement_method == "interval":
         status = hints.duration.bids_status
@@ -610,7 +619,7 @@ def _suggested_window(
             )
         maximum = hints.duration.maximum
         if maximum is not None and maximum > 0:
-            return _duration_window(hints, maximum, rate_warning, sampling_frequencies)
+            return _duration_window(hints, maximum, rate_warning)
         if status not in {"zero", "unknown"}:
             return _EpochWindowSuggestion(
                 t_min=0.0,
@@ -654,7 +663,6 @@ def _duration_window(
     hints: EpochHints,
     maximum: float,
     rate_warning: str,
-    sampling_frequencies: list[float],
 ) -> _EpochWindowSuggestion:
     is_bids = hints.source_kind == "bids"
     evidence = f"Suggested from imported {hints.duration_field} field."
@@ -674,8 +682,8 @@ def _duration_window(
     if warning:
         messages.append(warning)
     t_max = maximum
-    if is_bids and len(sampling_frequencies) == 1:
-        sfreq = sampling_frequencies[0]
+    if is_bids and len(hints.sampling_frequencies) == 1:
+        sfreq = hints.sampling_frequencies[0]
         t_max = _last_included_sample_offset(maximum, sfreq) / sfreq
     return _EpochWindowSuggestion(
         t_min=0.0,
