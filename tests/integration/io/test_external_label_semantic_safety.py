@@ -13,6 +13,7 @@ import pytest
 from scipy.io import savemat
 
 from tests.eeg_annotations import annotation_rows
+from tests.integration import script_study as scripts
 from tests.integration.data_interpretation_support import (
     execute_ok,
     import_recording_through_interpretation,
@@ -326,6 +327,10 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
     events, event_id = loaded.get_event_list()
     assert events[:, 0].tolist() == [600, 700]
     assert event_id == {"Left": 1, "Right": 2}
+    with scripts.analysis(scripts.export(service)) as (_, replay):
+        repeated, repeated_ids = replay.study.preprocessed_data_list[0].get_event_list()
+        np.testing.assert_array_equal(repeated, events)
+        assert repeated_ids == event_id
     annotations = loaded.get_mne().annotations
     assert annotations.orig_time == acquisition_orig_time
     merged_rows = annotation_rows(annotations)

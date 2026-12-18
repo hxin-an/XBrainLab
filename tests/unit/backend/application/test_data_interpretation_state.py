@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from XBrainLab.backend.application.applied_label_projection import applied_carriers
 from XBrainLab.backend.application.commands import LabelImportPlan
 from XBrainLab.backend.application.data_interpretation_state import (
     DataInterpretationSessionState,
@@ -573,11 +574,18 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
 
 
 @pytest.mark.parametrize(
-    ("own_code", "aggregate_only"),
-    [(None, False), ("20", False), (None, True)],
+    ("own_code", "aggregate_only", "mode"),
+    [
+        (None, False, "sequence"),
+        ("20", False, "sequence"),
+        (None, True, "sequence"),
+        ("20", False, "timestamp"),
+        ("20", False, "event_code"),
+        ("20", False, "anchored"),
+    ],
 )
 def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
-    tmp_path, own_code, aggregate_only
+    tmp_path, own_code, aggregate_only, mode
 ):
     import mne
     import numpy as np
@@ -621,7 +629,7 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
         label_paths=[label],
         mapping={1: "left", 2: "right"},
         file_mapping={second: label},
-        mode="sequence",
+        mode=mode,
     )
     state.record_label_import_for_recipe(
         plan=plan,
@@ -634,14 +642,17 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
     recipe.write_json(str(output))
     reloaded = load_import_recipe(str(output))
     [carrier] = reloaded.label_carrier_plan
-    if own_code:
+    expected_code = own_code if mode == "sequence" else None
+    if expected_code:
         assert choices_from_import_recipe(reloaded)["label_carrier_choices"][label][
             "target_event_codes"
-        ] == [own_code]
+        ] == [expected_code]
     assert carrier["selected_target_files"] == [second]
-    assert carrier["selected_target_event_codes"] == ([own_code] if own_code else [])
+    assert carrier["selected_target_event_codes"] == (
+        [expected_code] if expected_code else []
+    )
     # Without matching evidence the previously reviewed anchor survives.
-    assert carrier["selected_anchor"] == (own_code or "onset")
+    assert carrier["selected_anchor"] == (expected_code or "onset")
 
 
 @pytest.mark.parametrize(
@@ -716,7 +727,7 @@ def test_label_import_carrier_plan_indexes_85_alias_aware_targets_once(
         selected_eeg_files=target_paths,
         label_carriers=label_paths,
     )
-    carrier_plan = DataInterpretationSessionState._applied_carriers(
+    carrier_plan = applied_carriers(
         candidate,
         LabelImportPlan(file_mapping=file_mapping, mode="timestamp"),
         [LabeledRecording(path) for path in target_paths],

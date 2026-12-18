@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -5,16 +6,26 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.load_data.interpretation_fixtures import (
     csv_timestamp_plan,
     eeg_signal,
     reviewed_decision,
+)
+from XBrainLab.backend.application import (
+    ApplicationService,
+    ApplyInterpretationCommand,
+    ReviewInterpretationCommand,
+    SaveInterpretationRecipeCommand,
 )
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
 from XBrainLab.backend.application.data_interpretation_state import (
     DataInterpretationSessionState,
+)
+from XBrainLab.backend.application.epoch_handoff import (
+    bids_duration_epoch_evidence,
 )
 from XBrainLab.backend.application.label_resource_admission import admit_label_resources
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
@@ -184,6 +195,47 @@ def test_per_run_sequence_mapping_applies_as_one_batch(tmp_path, short_second):
             other = "right" if name == "left" else "left"
             assert raw.get_event_list()[1] == {name: 1, other: 2}
             assert raw.get_event_list()[0][:, 0].tolist() == [10, 20]
+
+
+def test_apply_and_recipe_preserve_disjoint_run_classes(tmp_path: Path) -> None:
+    choices = {}
+    expected = {}
+    for run, side in enumerate(("left", "right"), start=1):
+        stem = f"sub-01_task-mi_run-{run}"
+        eeg = tmp_path / f"{stem}_raw.fif"
+        eeg_signal(200).save(eeg, verbose=False)
+        labels = tmp_path / f"{stem}_events.tsv"
+        labels.write_text(
+            f"onset\tduration\ttrial_type\n0.5\t0.1\t{side}\n", encoding="utf-8"
+        )
+        expected[str(eeg)] = {side: f"{side} hand"}
+        choices[str(labels)] = {
+            "label_field": "trial_type",
+            "anchor": "onset",
+            "time_model": "seconds",
+            "granularity": "trial",
+            "value_decisions": class_value_decisions(expected[str(eeg)]),
+        }
+
+    recipe = str(tmp_path / "reviewed.json")
+    with closing(ApplicationService()) as service:
+        review = service.execute(
+            ReviewInterpretationCommand(
+                source_path=str(tmp_path), choices={"label_carrier_choices": choices}
+            )
+        )
+        assert review.ok, review.message
+        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert applied.ok, applied.message
+        saved = service.execute(SaveInterpretationRecipeCommand(recipe_path=recipe))
+        assert saved.ok, saved.message
+
+    assert applied.state.interpretation.epoch_handoff["run_class_maps"] == expected
+    replay = choices_from_import_recipe(load_import_recipe(recipe))
+    carriers = replay["label_carrier_choices"]
+    assert carriers.keys() == choices.keys()
+    for path, fields in carriers.items():
+        assert set(fields["value_decisions"]) == set(choices[path]["value_decisions"])
 
 
 def _timestamp_apply_service(eeg: Path, spec: LabelResourceSpec):
@@ -365,7 +417,7 @@ def test_bids_epoch_duration_evidence_counts_only_selected_class_rows(
         rows.append(row(1, excluded, use_as_class=False, role="artifact"))
 
     plan = {"bids_event_review": {"row_evidence": rows}}
-    evidence = DataInterpretationApplyService._bids_duration_epoch_evidence(plan)
+    evidence = bids_duration_epoch_evidence(plan)
     assert evidence == {
         "duration_stats": {
             "row_count": 1,
