@@ -20,7 +20,8 @@ from XBrainLab.backend.application import (
     ReviewInterpretationCommand,
     ScanSourceCommand,
 )
-from XBrainLab.backend.application import data_interpretation_service as service_module
+from XBrainLab.backend.application import data_interpretation_resources as resources
+from XBrainLab.backend.application import data_interpretation_review as review_module
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
@@ -76,7 +77,7 @@ def _review_with_sidecar_tracking(
     root: Path, observed_sidecars: set[Path], monkeypatch: pytest.MonkeyPatch
 ) -> tuple[CommandResult, set[Path], Counter[Path]]:
     checked_scopes: list[list[str]] = []
-    real_preflight = service_module.check_import_resource_preflight
+    real_preflight = resources.check_import_resource_preflight
 
     def _capture_preflight(paths: list[str]) -> ResourcePreflightResult:
         scope = list(paths)
@@ -93,7 +94,7 @@ def _review_with_sidecar_tracking(
         return real_path_open(path, *args, **kwargs)
 
     monkeypatch.setattr(
-        service_module,
+        resources,
         "check_import_resource_preflight",
         _capture_preflight,
     )
@@ -428,7 +429,7 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
         "parser_admission"
     ]["admitted_path_count"]
     assert calls["_current_identity"] <= max(24, admitted_path_count * 16)
-    if service_module._stat_change_time_is_reliable():
+    if resources.stat_change_time_is_reliable():
         assert calls["_stable_stream_sha256"] == 0
     else:
         assert calls["_stable_stream_sha256"] > 0
@@ -451,7 +452,7 @@ def test_repeated_subset_preview_reuses_materialized_scan_scope(
 
     first = service.execute(command)
     assert first.ok
-    original_resolve_scope = service_module.resolve_interpretation_resource_scope
+    original_resolve_scope = review_module.resolve_interpretation_resource_scope
     scope_resolutions = 0
 
     def _counted_resolve_scope(*args, **kwargs):
@@ -460,12 +461,12 @@ def test_repeated_subset_preview_reuses_materialized_scan_scope(
         return original_resolve_scope(*args, **kwargs)
 
     monkeypatch.setattr(
-        service_module,
+        review_module,
         "discover_source_preflight_scope",
         lambda **_kwargs: pytest.fail("cached subset scope was rediscovered"),
     )
     monkeypatch.setattr(
-        service_module,
+        review_module,
         "resolve_interpretation_resource_scope",
         _counted_resolve_scope,
     )
@@ -606,7 +607,7 @@ def test_oversized_events_json_fails_before_parse_or_state_mutation(
         + b'"}',
     )
     monkeypatch.setattr(
-        service_module,
+        resources,
         "check_import_resource_preflight",
         _safe_preflight,
     )
@@ -634,7 +635,7 @@ def test_events_json_growth_after_admission_fails_closed_before_parse(
         return preflight
 
     monkeypatch.setattr(
-        service_module,
+        resources,
         "check_import_resource_preflight",
         _admit_then_grow,
     )

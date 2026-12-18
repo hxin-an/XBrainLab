@@ -57,7 +57,7 @@ from XBrainLab.backend.application import (
     resource_guard,
 )
 from XBrainLab.backend.application import (
-    data_interpretation_service as service_module,
+    data_interpretation_resources as resources,
 )
 from XBrainLab.backend.load_data import bids as data_interpretation_bids
 from XBrainLab.backend.load_data import (
@@ -401,7 +401,7 @@ def test_bids_description_payload_is_parsed_only_after_resource_admission(
     description = (bids_root / "dataset_description.json").resolve()
     ordering = []
     real_json_loads = data_interpretation_metadata.json.loads
-    real_preflight = service_module.check_import_resource_preflight
+    real_preflight = resources.check_import_resource_preflight
 
     def _observed_loads(payload, *args, **kwargs):
         payload_text = (
@@ -419,7 +419,7 @@ def test_bids_description_payload_is_parsed_only_after_resource_admission(
 
     monkeypatch.setattr(data_interpretation_metadata.json, "loads", _observed_loads)
     monkeypatch.setattr(
-        service_module, "check_import_resource_preflight", _observed_preflight
+        resources, "check_import_resource_preflight", _observed_preflight
     )
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1_000_000_000)
 
@@ -512,7 +512,7 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
     assert review.state.raw == raw_before
     assert review.state.dataset == dataset_before
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1_000_000)
-    monkeypatch.setattr(service_module, "available_ram_bytes", lambda: None)
+    monkeypatch.setattr(resources, "available_ram_bytes", lambda: None)
     loadmat = _observe_reader(
         monkeypatch, data_interpretation_label_carriers, "loadmat"
     )

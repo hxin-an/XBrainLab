@@ -360,11 +360,9 @@ def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
 ) -> None:
     assert service.execute(_catalog_scan(bids_root)).ok
 
-    from XBrainLab.backend.application import data_interpretation_service
+    from XBrainLab.backend.application import data_interpretation_review
 
-    original_build_candidate = (
-        data_interpretation_service.build_interpretation_candidate
-    )
+    original_build_candidate = data_interpretation_review.build_interpretation_candidate
     candidate_started = Event()
     release_candidate = Event()
 
@@ -374,7 +372,7 @@ def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
         return original_build_candidate(*args, **kwargs)
 
     monkeypatch.setattr(
-        data_interpretation_service,
+        data_interpretation_review,
         "build_interpretation_candidate",
         _blocking_build_candidate,
     )

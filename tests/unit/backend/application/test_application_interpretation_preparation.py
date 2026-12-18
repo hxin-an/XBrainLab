@@ -46,7 +46,9 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
-    data_interpretation_service,
+    data_interpretation_resources,
+    data_interpretation_review,
+    label_resource_admission,
 )
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
@@ -83,7 +85,7 @@ def _pause_import_step(
     monkeypatch: pytest.MonkeyPatch,
     target_name: str,
     *,
-    owner=data_interpretation_service,
+    owner=data_interpretation_review,
 ):
     started = Event()
     release = Event()
@@ -498,34 +500,18 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
 
     assert_preserved(operation, results)
 
-    interpretation = service.interpretation
-    original_label_verification = interpretation._ensure_label_apply_succeeded
-    ready_to_commit = Event()
-    release_commit_admission = Event()
-
-    def _block_before_commit(candidate, label_apply):
-        original_label_verification(candidate, label_apply)
-        ready_to_commit.set()
-        assert release_commit_admission.wait(timeout=THREAD_WATCHDOG_SECONDS)
-
-    monkeypatch.setattr(
-        interpretation,
-        "_ensure_label_apply_succeeded",
-        _block_before_commit,
+    # Pause at the actual final content check, after annotation and before commit.
+    ready, release = _pause_import_step(
+        monkeypatch, "verify_prepared_apply_content", owner=service.interpretation
     )
-    with _paused_import(
-        service, command, ready_to_commit, release_commit_admission
-    ) as (commit_operation, commit_results):
+    with _paused_import(service, command, ready, release) as (
+        commit_operation,
+        commit_results,
+    ):
         assert study.data_manager.loaded_data_list == [old_raw]
         assert service.cancel_owned_operation(commit_operation.operation_id) is True
-
     assert_preserved(commit_operation, commit_results)
 
-    monkeypatch.setattr(
-        interpretation,
-        "_ensure_label_apply_succeeded",
-        original_label_verification,
-    )
     retry_operation = service.begin_owned_operation(command)
     retried = service.execute(
         command,
@@ -581,16 +567,18 @@ def test_apply_resource_admission_runs_without_holding_command_lock(
     candidate_id = _review_replacement(service, eeg_path)
     if blocked_phase == "resource_preflight":
         monkeypatch.setattr(
-            data_interpretation_service, "available_ram_bytes", lambda: 0
+            data_interpretation_resources, "available_ram_bytes", lambda: 0
         )
         admission_started, release_admission = _pause_import_step(
-            monkeypatch, "check_import_resource_preflight"
+            monkeypatch,
+            "check_import_resource_preflight",
+            owner=data_interpretation_resources,
         )
     else:
         admission_started, release_admission = _pause_import_step(
             monkeypatch,
-            "_admitted_reviewed_label_resources",
-            owner=service.interpretation,
+            "admit_reviewed_labels",
+            owner=label_resource_admission,
         )
     command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     with _paused_import(service, command, admission_started, release_admission) as (
@@ -796,7 +784,7 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
     processing_started = Event()
     release_processing = Event()
 
-    original_scan = data_interpretation_service.scan_source_path
+    original_scan = data_interpretation_review.scan_source_path
 
     def _failing_scan(*args, **kwargs):
         processing_started.set()
@@ -812,7 +800,7 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
         raise RuntimeError("detached review failed")
 
     monkeypatch.setattr(
-        data_interpretation_service,
+        data_interpretation_review,
         "scan_source_path",
         _failing_scan,
     )
@@ -935,7 +923,7 @@ def test_missing_parent_during_apply_preserves_review_diagnostics(
     _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
     service = ApplicationService(Study())
     command = _replacement_command(service, eeg)
-    admit = service.interpretation._admitted_reviewed_label_resources
+    admit = label_resource_admission.admit_reviewed_labels
 
     def move_after_admission(*args):
         result = admit(*args)
@@ -943,8 +931,8 @@ def test_missing_parent_during_apply_preserves_review_diagnostics(
         return result
 
     monkeypatch.setattr(
-        service.interpretation,
-        "_admitted_reviewed_label_resources",
+        label_resource_admission,
+        "admit_reviewed_labels",
         move_after_admission,
     )
     result = service.execute(command)
@@ -1240,7 +1228,7 @@ def test_apply_never_verifies_a_different_fif_than_it_loaded(
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
     command = _replacement_command(service, eeg)
-    admit = service.interpretation._admitted_reviewed_label_resources
+    admit = label_resource_admission.admit_reviewed_labels
 
     def swap_before_load(*args):
         resources = admit(*args)
@@ -1270,7 +1258,7 @@ def test_apply_never_verifies_a_different_fif_than_it_loaded(
             other.rename(active)
 
     monkeypatch.setattr(
-        service.interpretation, "_admitted_reviewed_label_resources", swap_before_load
+        label_resource_admission, "admit_reviewed_labels", swap_before_load
     )
     monkeypatch.setattr(owner, name, verify_original)
     rejected = service.execute(command)

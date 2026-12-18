@@ -40,7 +40,7 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_service,
+    data_interpretation_resources,
 )
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
@@ -291,7 +291,7 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
 def _force_apply_preflight(monkeypatch, risk):
     # Simulate a host where ctime cannot authorize reuse of the review's estimate.
     monkeypatch.setattr(
-        data_interpretation_service, "_stat_change_time_is_reliable", lambda: False
+        data_interpretation_resources, "stat_change_time_is_reliable", lambda: False
     )
     return track_preflight(monkeypatch, risk=risk)
 
@@ -593,7 +593,7 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
         )
         assert applied.ok
         assert check.call_count == (
-            1 if data_interpretation_service._stat_change_time_is_reliable() else 2
+            1 if data_interpretation_resources.stat_change_time_is_reliable() else 2
         )
         assert hashed == [(eeg, len(payload), hashlib.sha256(payload).hexdigest())]
 

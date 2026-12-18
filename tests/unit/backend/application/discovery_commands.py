@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from XBrainLab.backend.application import data_interpretation_service as service_module
+from XBrainLab.backend.application import data_interpretation_resources as resources
 from XBrainLab.backend.application.commands import (
     PreviewInterpretationCommand,
     ReviewInterpretationCommand,
@@ -64,8 +64,8 @@ def resource_preflight(
 def track_preflight(
     monkeypatch: pytest.MonkeyPatch, *, risk: str | None = None
 ) -> Mock:
-    check = Mock(wraps=service_module.check_import_resource_preflight)
+    check = Mock(wraps=resources.check_import_resource_preflight)
     if risk is not None:
         check.side_effect = lambda paths: resource_preflight(risk, paths)
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", check)
+    monkeypatch.setattr(resources, "check_import_resource_preflight", check)
     return check

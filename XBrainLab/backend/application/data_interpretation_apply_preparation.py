@@ -30,9 +30,10 @@ from .data_interpretation_state import (
     InterpretationSessionIdentity,
     StagedInterpretationSessionState,
 )
-from .errors import PreconditionError
+from .errors import ApplicationError, PreconditionError
 from .owned_work import owned_work_checkpoint
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateSnapshot
+from .results import ErrorType
 from .state import PreparedCommandBoundary
 
 
@@ -116,6 +117,55 @@ class PreparedInterpretationApply:
     def take_staged_state(self) -> InterpretationSessionCheckpoint:
         """Transfer prepared interpretation dictionaries to the live session."""
         return self.staged_state.take()
+
+
+def ensure_complete_import(
+    prepared_dataset: PreparedDatasetImport, expected_count: int
+) -> None:
+    if prepared_dataset.errors or prepared_dataset.success_count != expected_count:
+        errors = list(prepared_dataset.errors)
+        raise ApplicationError(
+            message=(
+                "Failed to apply interpretation without changing the active "
+                f"dataset: loaded {prepared_dataset.success_count}/"
+                f"{expected_count} file(s)" + (f"; errors: {errors}" if errors else ".")
+            ),
+            error_type=ErrorType.RUNTIME,
+            recoverable=True,
+            diagnostics={
+                "errors": errors,
+                "success_count": prepared_dataset.success_count,
+                "expected_count": expected_count,
+                "state_preserved": True,
+            },
+        )
+
+
+def ensure_label_apply_succeeded(
+    candidate: InterpretationCandidate,
+    label_apply: dict[str, Any],
+) -> None:
+    if (
+        not candidate.label_carrier_plan
+        or candidate.choices.get("skip_labels")
+        or label_apply.get("status") == "applied"
+    ):
+        return
+    # A rewritten payload may fail materialization before the final hash.
+    # Report changed bytes before interpreting this as a placement error.
+    candidate.verify_content()
+    raise ApplicationError(
+        message=(
+            "Failed to apply interpretation without changing the active "
+            "dataset: " + str(label_apply.get("reason") or "label application failed")
+        ),
+        error_type=ErrorType.VALIDATION,
+        recoverable=True,
+        diagnostics={
+            "label_apply": dict(label_apply),
+            "state_preserved": True,
+        },
+    )
 
 
 def _source_folders(rows: list[Mapping[str, object]]) -> Iterator[str]:

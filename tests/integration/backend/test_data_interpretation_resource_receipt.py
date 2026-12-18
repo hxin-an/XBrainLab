@@ -13,7 +13,7 @@ from XBrainLab.backend.application import (
     ErrorType,
     ReviewInterpretationCommand,
 )
-from XBrainLab.backend.application import data_interpretation_service as service_module
+from XBrainLab.backend.application import data_interpretation_resources as resources
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
 
 
@@ -41,7 +41,7 @@ def test_review_resource_warning_requires_and_consumes_exact_receipt(
             },
         )
 
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", _warning)
+    monkeypatch.setattr(resources, "check_import_resource_preflight", _warning)
     application = ApplicationService()
     challenged = application.execute(
         ReviewInterpretationCommand(

@@ -19,7 +19,7 @@ from tests.integration.data_interpretation_support import (
 )
 from tests.split_data import split_epochs
 from XBrainLab.backend.application import (
-    data_interpretation_service,
+    data_interpretation_resources,
     training_service,
 )
 from XBrainLab.backend.application.commands import (
@@ -112,7 +112,7 @@ def _prepare_preview(
     assert scanned.ok
     scan_id = str(scanned.diagnostics["scan_result"]["scan_id"])
     monkeypatch.setattr(
-        data_interpretation_service,
+        data_interpretation_resources,
         "check_import_resource_preflight",
         _warning_import_preflight,
     )
@@ -142,7 +142,7 @@ def _prepare_reload(
     ).write_json(str(recipe_path))
     service = ApplicationService(Study())
     monkeypatch.setattr(
-        data_interpretation_service,
+        data_interpretation_resources,
         "check_import_resource_preflight",
         _warning_import_preflight,
     )
@@ -171,12 +171,12 @@ def _prepare_apply(
     )
     assert validated.ok
     monkeypatch.setattr(
-        data_interpretation_service,
+        data_interpretation_resources,
         "check_import_resource_preflight",
         _warning_import_preflight,
     )
     monkeypatch.setattr(
-        data_interpretation_service,
+        data_interpretation_resources,
         "available_ram_bytes",
         lambda: None,
     )

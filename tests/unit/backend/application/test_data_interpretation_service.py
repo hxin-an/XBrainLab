@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -26,10 +28,15 @@ from tests.unit.backend.load_data.interpretation_fixtures import (
     write_opaque_compressed_set,
 )
 from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
-from XBrainLab.backend.application import ApplicationService, resource_guard
 from XBrainLab.backend.application import (
-    data_interpretation_service as service_module,
+    ApplicationService,
+    data_interpretation_service,
+    resource_guard,
 )
+from XBrainLab.backend.application import (
+    data_interpretation_resources as resources,
+)
+from XBrainLab.backend.application import data_interpretation_review as review_module
 from XBrainLab.backend.application import (
     data_interpretation_state as state_module,
 )
@@ -201,10 +208,10 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
     )
     candidate = service.state.resolve_candidate(None)
     # Force the uncached path even on filesystems with reliable change times.
-    monkeypatch.setattr(service_module, "_stat_change_time_is_reliable", lambda: False)
+    monkeypatch.setattr(resources, "stat_change_time_is_reliable", lambda: False)
     stages: list[str] = []
     monkeypatch.setattr(
-        service_module,
+        data_interpretation_service,
         "owned_work_checkpoint",
         lambda stage, **_kwargs: stages.append(stage),
     )
@@ -246,7 +253,7 @@ def _non_bids_interpretation_source(
 def test_resource_admission_deduplicates_cross_host_path_aliases() -> None:
     first_spelling = r"C:\EEG Data\Subject.fif"
 
-    assert service_module._deduplicate_resource_paths(
+    assert resources._deduplicate_resource_paths(
         [
             first_spelling,
             r"c:\eeg data\subject.fif",
@@ -494,7 +501,7 @@ def _blocked_before(monkeypatch, reader, available, action):
     return diagnostics
 
 
-_CANDIDATE_BUILDER = "XBrainLab.backend.application.data_interpretation_service.build_interpretation_candidate"
+_CANDIDATE_BUILDER = "XBrainLab.backend.application.data_interpretation_review.build_interpretation_candidate"
 
 
 def test_review_blocks_external_label_before_candidate_materialization(
@@ -786,7 +793,7 @@ def _record_preflight_scopes(monkeypatch, risk="safe"):
         scopes.append(tuple(paths))
         return resource_preflight(risk, None if risk == "blocking" else paths)
 
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", check)
+    monkeypatch.setattr(resources, "check_import_resource_preflight", check)
     return scopes
 
 
@@ -803,7 +810,7 @@ def test_review_warning_requires_confirmation_before_materializing_deduped_label
     service = _service()
     scopes = _record_preflight_scopes(monkeypatch, "warning")
     build = Mock(wraps=build_interpretation_candidate)
-    monkeypatch.setattr(service_module, "build_interpretation_candidate", build)
+    monkeypatch.setattr(review_module, "build_interpretation_candidate", build)
     challenge = _discovery_challenge(
         service,
         _review(eeg_path, label_sources=[str(label_path), str(source_dir)]),
@@ -842,7 +849,7 @@ def test_review_warning_naked_boolean_and_replay_fail_closed_with_fresh_receipt(
     service = _service()
     track_preflight(monkeypatch, risk="warning")
     build = Mock(wraps=build_interpretation_candidate)
-    monkeypatch.setattr(service_module, "build_interpretation_candidate", build)
+    monkeypatch.setattr(review_module, "build_interpretation_candidate", build)
 
     first_challenge = _discovery_challenge(service, _review(eeg_path))
 
@@ -870,7 +877,7 @@ def test_review_warning_receipt_is_discarded_when_presented_on_safe_retry(
     risk_levels = iter(("warning", "safe", "warning"))
 
     monkeypatch.setattr(
-        service_module,
+        resources,
         "check_import_resource_preflight",
         lambda paths: resource_preflight(next(risk_levels), paths),
     )
@@ -1035,7 +1042,7 @@ def test_preview_warning_receipt_expires_before_candidate_materialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monotonic_now = 100.0
-    monkeypatch.setattr(service_module.time, "monotonic", lambda: monotonic_now)
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic_now)
     service = _service()
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
     track_preflight(monkeypatch, risk="warning")
@@ -1065,7 +1072,7 @@ def test_review_warning_receipt_is_consumed_before_candidate_build_failure(
     challenge = _discovery_challenge(service, _review(eeg_path))
 
     build = Mock(side_effect=RuntimeError("candidate build failed"))
-    monkeypatch.setattr(service_module, "build_interpretation_candidate", build)
+    monkeypatch.setattr(review_module, "build_interpretation_candidate", build)
     with pytest.raises(RuntimeError, match="candidate build failed"):
         run_discovery(service, _review(eeg_path, challenge))
 
@@ -1267,8 +1274,8 @@ def test_reload_reads_recipe_once_for_both_confirmation_and_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _skip_recipe(tmp_path)
-    read = Mock(wraps=service_module.read_import_recipe_bytes)
-    monkeypatch.setattr(service_module, "read_import_recipe_bytes", read)
+    read = Mock(wraps=resources.read_import_recipe_bytes)
+    monkeypatch.setattr(resources, "read_import_recipe_bytes", read)
     payload = _payload(_reload(_service(), source))
     assert payload["recipe"]["recipe_id"] == "recipe-1"
     read.assert_called_once()
@@ -1337,14 +1344,14 @@ def test_reload_admits_recipe_before_json_loader(tmp_path, monkeypatch, oversize
     recipe_path.write_text("{}", encoding="utf-8")
     if oversized:
         with recipe_path.open("ab") as handle:
-            handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 1)
+            handle.truncate(resources.IMPORT_RECIPE_MAX_BYTES + 1)
     else:
         scopes = _record_preflight_scopes(monkeypatch, "blocking")
 
     parser = Mock(
         side_effect=pytest.fail.Exception("recipe JSON loaded before admission")
     )
-    monkeypatch.setattr(service_module, "parse_import_recipe", parser)
+    monkeypatch.setattr(resources, "parse_import_recipe", parser)
     service = _service()
     with pytest.raises(PreconditionError) as raised:
         _reload(service, recipe_path)
@@ -1353,8 +1360,8 @@ def test_reload_admits_recipe_before_json_loader(tmp_path, monkeypatch, oversize
     if oversized:
         diagnostics = raised.value.diagnostics["recipe_input"]
         assert diagnostics["risk_level"] == "blocking"
-        assert diagnostics["file_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES + 1
-        assert diagnostics["max_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES
+        assert diagnostics["file_bytes"] == resources.IMPORT_RECIPE_MAX_BYTES + 1
+        assert diagnostics["max_bytes"] == resources.IMPORT_RECIPE_MAX_BYTES
         assert "smaller recipe" in raised.value.message.lower()
     else:
         assert scopes == [(str(recipe_path.resolve()),)]
@@ -1419,7 +1426,7 @@ def test_preview_warning_receipt_cannot_bypass_new_blocking_preflight(
         )
     )
     monkeypatch.setattr(
-        service_module,
+        resources,
         "check_import_resource_preflight",
         lambda _paths: next(preflights),
     )
@@ -1452,7 +1459,7 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
         admission_calls += 1
         if admission_calls == 1:
             with recipe_path.open("ab") as handle:
-                handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 100)
+                handle.truncate(resources.IMPORT_RECIPE_MAX_BYTES + 100)
         return resource_preflight("safe", paths)
 
     def _guarded_read_text(path: Path, *args, **kwargs):
@@ -1460,7 +1467,7 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
             pytest.fail("authoritative recipe reader used unbounded read_text")
         return original_read_text(path, *args, **kwargs)
 
-    monkeypatch.setattr(service_module, "check_import_resource_preflight", _check)
+    monkeypatch.setattr(resources, "check_import_resource_preflight", _check)
     monkeypatch.setattr(Path, "read_text", _guarded_read_text)
 
     with pytest.raises(PreconditionError) as raised:
@@ -1468,10 +1475,8 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
 
     diagnostics = raised.value.diagnostics["recipe_input"]
     assert diagnostics["risk_level"] == "blocking"
-    assert diagnostics["file_bytes_at_least"] == (
-        service_module.IMPORT_RECIPE_MAX_BYTES + 1
-    )
-    assert diagnostics["max_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES
+    assert diagnostics["file_bytes_at_least"] == (resources.IMPORT_RECIPE_MAX_BYTES + 1)
+    assert diagnostics["max_bytes"] == resources.IMPORT_RECIPE_MAX_BYTES
     assert admission_calls == 1
     assert service.snapshot().has_scan_result is False
 
@@ -1482,7 +1487,7 @@ def test_reload_recipe_reader_blocks_same_size_rewrite_during_parse(
 ) -> None:
     recipe_path = _skip_recipe(tmp_path, recipe_id="recipe-a")
     service = _service()
-    original_loader = service_module.parse_import_recipe
+    original_loader = resources.parse_import_recipe
 
     def _rewrite_then_load(encoded: bytes):
         original = recipe_path.read_text(encoding="utf-8")
@@ -1493,7 +1498,7 @@ def test_reload_recipe_reader_blocks_same_size_rewrite_during_parse(
         replacement.replace(recipe_path)
         return original_loader(encoded)
 
-    monkeypatch.setattr(service_module, "parse_import_recipe", _rewrite_then_load)
+    monkeypatch.setattr(resources, "parse_import_recipe", _rewrite_then_load)
 
     with pytest.raises(PreconditionError) as raised:
         _reload(service, recipe_path)
@@ -1515,7 +1520,7 @@ def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
     path_check = observation == "path_changed"
-    owner, method = (Path, "stat") if path_check else (service_module.os, "fstat")
+    owner, method = (Path, "stat") if path_check else (os, "fstat")
     original = getattr(owner, method)
     calls = 0
 
@@ -1537,7 +1542,7 @@ def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
         )
 
     monkeypatch.setattr(owner, method, observe)
-    read = DataInterpretationCommandService._read_stable_recipe
+    read = resources._read_stable_recipe
     if observation == "stable_skew":
         assert read(recipe_path) == recipe_path.read_bytes()
     else:
@@ -1557,19 +1562,19 @@ def test_recipe_rejects_substituted_descriptor_before_reading(
     other = tmp_path / "other.json"
     path.write_bytes(b"123")
     other.write_bytes(b"456")
-    real_open = service_module.os.open
+    real_open = os.open
 
     def substitute(target, *args, **kwargs):
         return real_open(other if target == path else target, *args, **kwargs)
 
-    monkeypatch.setattr(service_module.os, "open", substitute)
+    monkeypatch.setattr(os, "open", substitute)
     monkeypatch.setattr(
-        service_module,
+        resources,
         "read_import_recipe_bytes",
         lambda *_: pytest.fail("Read an unreviewed recipe"),
     )
     with pytest.raises(PreconditionError) as raised:
-        DataInterpretationCommandService._read_stable_recipe(path)
+        resources._read_stable_recipe(path)
     assert (
         raised.value.diagnostics["code"]
         == "interpretation_recipe_changed_during_fingerprint"
@@ -1652,7 +1657,7 @@ def test_apply_rechecks_resources_when_safe_review_no_longer_applies(
     candidate = service.state.resolve_candidate(None)
     command = ApplyInterpretationCommand(candidate_id=candidate.candidate_id)
     if change == "low_ram":
-        monkeypatch.setattr(service_module, "available_ram_bytes", lambda: 0)
+        monkeypatch.setattr(resources, "available_ram_bytes", lambda: 0)
         check = track_preflight(monkeypatch, risk="blocking")
         with pytest.raises(ApplicationError):
             service._resolve_apply_resource_preflight(
@@ -1661,7 +1666,7 @@ def test_apply_rechecks_resources_when_safe_review_no_longer_applies(
     else:
         if change == "unreliable_ctime":
             monkeypatch.setattr(
-                service_module, "_stat_change_time_is_reliable", lambda: False
+                resources, "stat_change_time_is_reliable", lambda: False
             )
         else:
             candidate = replace(
@@ -1693,7 +1698,7 @@ def test_first_safe_preview_reuses_matching_scan_admission(bids_recording, monke
     )
     check = track_preflight(monkeypatch)
     monkeypatch.setattr(
-        service_module,
+        review_module,
         "discover_source_preflight_scope",
         lambda **_kwargs: pytest.fail("matching BIDS scan scope was rediscovered"),
     )
@@ -1740,9 +1745,7 @@ def test_preview_reuses_hash_only_with_reliable_change_time(
     eeg.write_bytes(b"stable EEG header")
     service = _service()
     run_discovery(service, ScanSourceCommand(source_path=str(eeg)))
-    monkeypatch.setattr(
-        service_module, "_stat_change_time_is_reliable", lambda: reliable
-    )
+    monkeypatch.setattr(resources, "stat_change_time_is_reliable", lambda: reliable)
     command = PreviewInterpretationCommand(choices={"selected_eeg_files": [str(eeg)]})
     first = _discovery_payload(service, command)
     digest = Mock(wraps=content_identity._stable_stream_sha256)

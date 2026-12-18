@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.load_data.candidate import InterpretationCandidate
 from XBrainLab.backend.load_data.label_resource_reader import (
     AdmittedLabelResourceReader,
     LabelResourceSpec,
@@ -22,9 +23,45 @@ from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 from .errors import PreconditionError
 from .owned_work import owned_work_checkpoint
+from .resource_guard import ResourcePreflightResult
 
 NPY_MAGIC = b"\x93NUMPY"
 NPY_SUPPORTED_VERSIONS = frozenset({(1, 0), (2, 0), (3, 0)})
+
+
+def admit_reviewed_labels(
+    candidate: InterpretationCandidate,
+    preflight: ResourcePreflightResult,
+) -> AdmittedLabelResourceReader | None:
+    specs: list[LabelResourceSpec] = []
+    for plan in candidate.label_carrier_plan:
+        path = str(plan.get("path") or "").strip()
+        if not path:
+            continue
+        time_model = str(plan.get("time_model") or "").strip().lower()
+        placement = str(plan.get("placement_method") or "").strip().lower()
+        sequence_only = placement != "event_code" and time_model == "trial_order"
+        anchor = (
+            None
+            if sequence_only
+            else (str(plan.get("selected_anchor") or "").strip() or None)
+        )
+        duration = None
+        if anchor and placement != "event_code":
+            duration = str(plan.get("selected_duration_field") or "").strip() or None
+        specs.append(
+            LabelResourceSpec(
+                path=path,
+                label_field=str(plan.get("selected_label_field") or "").strip() or None,
+                anchor=anchor,
+                duration_field=duration,
+                sequence_only=sequence_only,
+                event_code=placement == "event_code",
+            )
+        )
+    if not specs:
+        return None
+    return admit_label_resources(specs, preflight)
 
 
 def admit_label_resources(
