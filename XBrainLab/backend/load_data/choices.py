@@ -6,6 +6,8 @@ from typing import Any
 
 from XBrainLab.backend.event_semantics import event_code_sort_key, sorted_event_codes
 
+from .path_identity import path_basename, remap_paths, resolve_scan_paths
+
 # Serialized scalar choice name → field on a reviewed label-carrier plan.
 CARRIER_CHOICE_FIELDS = {
     "target_file": "selected_target_file",
@@ -33,6 +35,15 @@ VALUE_DECISION_FIELDS = (
     "provenance",
     "count",
 )
+
+
+def reviewed_carrier_fields(carrier: dict[str, Any]) -> dict[str, str]:
+    """Reconstruct the scalar placement contract for both Recipe and Script."""
+    return {
+        name: text
+        for name, field in CARRIER_CHOICE_FIELDS.items()
+        if (text := str(carrier.get(field) or "").strip())
+    }
 
 
 def choice_strings(values: Any) -> list[str]:
@@ -208,3 +219,62 @@ def _not_label_event_sort_key(row: dict[str, Any]) -> tuple[int, tuple[int, int 
     else:
         rank = 3
     return (rank, event_code_sort_key(row["event_code"]))
+
+
+def remapped_per_file_choices(
+    payload: Any,
+    remap: dict[str, str],
+    *,
+    known_paths: list[str],
+    unavailable: set[str],
+) -> dict[str, dict[str, str]]:
+    if not isinstance(payload, dict) or not (remap or unavailable):
+        return nested_string_mapping(payload)
+    keys = [str(key) for key in payload]
+    ambiguous = {
+        match.requested
+        for match in resolve_scan_paths(
+            [key for key in keys if key == path_basename(key)], known_paths
+        )
+        if match.status == "ambiguous"
+    }
+    # A rename cannot turn an ambiguous alias into consent.
+    eligible = [key for key in keys if key not in unavailable and key not in ambiguous]
+    mapped_paths = remap_paths(eligible, remap, [*known_paths, *keys])
+    result: dict[str, Any] = {}
+    for key, fields in zip(keys, payload.values(), strict=True):
+        if key not in mapped_paths:
+            continue
+        mapped = mapped_paths[key]
+        if mapped == key:
+            result.setdefault(mapped, fields)
+        elif mapped:
+            result[mapped] = fields
+    return nested_string_mapping(result)
+
+
+def choice_recipe_trace(
+    choices: dict[str, Any], had_carrier_choices: bool, *, skip: bool
+) -> list[str]:
+    labels = {} if skip else choices
+    metadata = choices.get("metadata_overrides")
+    # Preserve the order recorded in saved recipes, including empty selections.
+    selected = {
+        "metadata_overrides": isinstance(metadata, dict) and metadata,
+        "class_map": string_mapping(labels.get("class_map")),
+        "event_roles": string_mapping(labels.get("event_roles")),
+        "label_carriers": had_carrier_choices,
+        "label_carrier": str(labels.get("label_carrier") or "").strip(),
+        "label_sources": choice_strings(labels.get("label_sources")),
+        "excluded_label_carriers": choice_strings(
+            labels.get("excluded_label_carriers")
+        ),
+        "skip_labels": skip,
+        "eeg_file_remap": string_mapping(choices.get("eeg_file_remap")),
+        "label_carrier_remap": string_mapping(labels.get("label_carrier_remap")),
+        "run_event_mappings": nested_string_mapping(labels.get("run_event_mappings")),
+        "internal_event_selection": isinstance(
+            labels.get("internal_event_selection"), dict
+        ),
+    }
+    return [f"choices:{key}" for key, value in selected.items() if value]

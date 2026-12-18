@@ -269,3 +269,52 @@ def describe_unresolved_matches(
         if description not in issues:
             issues.append(description)
     return issues
+
+
+def exclude_paths(paths: list[str], excluded: list[str]) -> list[str]:
+    if not excluded:
+        return list(paths)
+    excluded_paths = set(excluded)
+    names = [Path(path).name or path for path in paths]
+    counts = Counter(names)
+    return [
+        path
+        for path, name in zip(paths, names, strict=True)
+        if path not in excluded_paths
+        and not (counts[name] == 1 and name in excluded_paths)
+    ]
+
+
+def remap_paths(
+    paths: list[str], remap: dict[str, str], known: list[str] | None = None
+) -> dict[str, str]:
+    """Resolve saved aliases once per selection, preserving explicit full paths."""
+    if not remap:
+        return {path: path.strip() for path in paths}
+    mapped: dict[str, str] = {}
+    unresolved: list[str] = []
+    for path in paths:
+        key = path.strip()
+        mapped[path] = remap[key] if key and key in remap else key
+        if key and key not in remap:
+            unresolved.append(path)
+    if not unresolved:
+        return mapped
+
+    # A partial remap must not redirect another recording with the same name.
+    identities: dict[str, set[str]] = {}
+    for item in [*(known or paths), *remap]:
+        name = path_basename(item)
+        if name != item:
+            identities.setdefault(name.casefold(), set()).add(
+                normalized_path_identity(item)
+            )
+    for path, match in zip(
+        unresolved, resolve_scan_paths(unresolved, list(remap)), strict=True
+    ):
+        if match.status == "exact" or (
+            match.status == "unique_basename"
+            and len(identities.get(path_basename(path).casefold(), ())) <= 1
+        ):
+            mapped[path] = remap[match.resolved]
+    return mapped

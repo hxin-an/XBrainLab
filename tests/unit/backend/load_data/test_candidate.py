@@ -351,28 +351,39 @@ def test_candidate_blocks_partial_manual_label_pairing(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "complete", [False, True], ids=["missing-second-events", "both-paired"]
+    "second_run", ["missing-recording", "missing-events", "paired"]
 )
-def test_bids_candidate_requires_an_events_file_per_selected_run(tmp_path, complete):
+def test_bids_candidate_requires_events_only_for_scanned_runs(tmp_path, second_run):
     recordings = [str(tmp_path / f"sub-01_task-mi_run-{run}_raw.fif") for run in (1, 2)]
     layout = []
     for run, recording in enumerate(recordings, start=1):
+        if run == 2 and second_run == "missing-recording":
+            continue
         path = tmp_path / f"sub-01_task-mi_run-{run}_events.tsv"
-        if run == 1 or complete:
+        if run == 1 or second_run == "paired":
             path.write_text("onset\ttrial_type\n0.5\tleft\n", encoding="utf-8")
         layout.append(
             {"file": recording, "events_file": str(path) if path.exists() else ""}
         )
-    candidate = _candidate(_bids_runs(layout))
+    choices = (
+        {"selected_eeg_files": recordings} if second_run == "missing-recording" else {}
+    )
+    candidate = _candidate(_bids_runs(layout), choices=choices)
     errors = [
         reason
         for reason in candidate.blocked_reasons
         if "Label carrier pairing is incomplete" in reason
     ]
-    if complete:
-        assert not errors
-    else:
+    if second_run == "missing-events":
         assert any(Path(recordings[1]).name in reason for reason in errors)
+    else:
+        assert not errors
+    if second_run == "missing-recording":
+        assert any(
+            Path(recordings[1]).name in reason
+            and "not found in the current scan" in reason
+            for reason in candidate.blocked_reasons
+        )
 
 
 def test_build_interpretation_candidate_blocks_unresolved_bids_label_values(tmp_path):
