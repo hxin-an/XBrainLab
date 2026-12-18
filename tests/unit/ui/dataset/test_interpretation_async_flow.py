@@ -39,6 +39,7 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.capabilities import (
     CapabilityPolicy,
+    CommandCapability,
     build_capability_policy,
 )
 from XBrainLab.backend.application.owned_work import (
@@ -82,9 +83,14 @@ from XBrainLab.ui.interaction_outcome import (
     InteractionOutcome,
     InteractionStatus,
     bind_interaction_completion,
+    reserve_interaction_continuation,
 )
 from XBrainLab.ui.panels.dataset import (
     data_interpretation_action_coordinator as import_flow,
+)
+from XBrainLab.ui.panels.dataset import (
+    import_commands,
+    import_surface,
 )
 from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
@@ -173,9 +179,16 @@ def _use_preview_dialog(monkeypatch, dialog_type):
 
 def _submit_preview_dialog(monkeypatch, result):
     """Stand in for the modal boundary when testing coordinator continuations."""
-    dialog = data_interpretation_preview_dialog.DataInterpretationPreviewDialog
-    monkeypatch.setattr(dialog, "exec", lambda self: QDialog.DialogCode.Accepted)
-    monkeypatch.setattr(dialog, "get_result", lambda self: result)
+
+    class Submitted(data_interpretation_preview_dialog.DataInterpretationPreviewDialog):
+        def exec(self):
+            self.accept()
+            return self.result()
+
+        def get_result(self):
+            return result
+
+    _use_preview_dialog(monkeypatch, Submitted)
 
 
 @pytest.mark.parametrize("table_enabled", [True, False])
@@ -191,23 +204,23 @@ def test_interpretation_busy_surface_keeps_visible_cancel_enabled(
     cancel.setEnabled(True)
     panel.table.setEnabled(table_enabled)
     try:
-        coordinator.set_busy(True)
-        coordinator.set_busy(True)
+        coordinator.surface.set_busy(True)
+        coordinator.surface.set_busy(True)
         assert coordinator.is_busy
         assert panel.isEnabled()
         assert not panel.sidebar.import_btn.isEnabled()
         assert not panel.table.isEnabled()
         assert cancel.isEnabled()
 
-        coordinator.set_busy(False)
-        coordinator.set_busy(False)
+        coordinator.surface.set_busy(False)
+        coordinator.surface.set_busy(False)
         assert not coordinator.is_busy
         assert panel.sidebar.import_btn.isEnabled()
         assert not panel.sidebar.chan_select_btn.isEnabled()
         assert panel.table.isEnabled() is table_enabled
         assert cancel.isEnabled()
     finally:
-        coordinator.set_busy(False)
+        coordinator.surface.set_busy(False)
         runtime.close()
 
 
@@ -354,8 +367,8 @@ def _review_publication(
 
 
 @pytest.fixture
-def published_review(handler, monkeypatch, review_service):
-    """Drive the two publication reads around the real UI runtime's review read."""
+def published_review(handler, monkeypatch):
+    """Simulate a replacement before or during the backend review read."""
     identity = InterpretationReviewIdentity(9, "scan-1", "candidate-2")
     review = {
         "source_path": "/data/sub-01_task-mi_eeg.edf",
@@ -378,8 +391,13 @@ def published_review(handler, monkeypatch, review_service):
         reads.append(expected_identity)
         return deepcopy(review)
 
-    monkeypatch.setattr(review_service, "get_view_publication", read_publication)
-    monkeypatch.setattr(review_service, "get_interpretation_review", read_review)
+    _use_runtime(
+        monkeypatch,
+        SimpleNamespace(
+            get_view_publication=read_publication,
+            get_interpretation_review=read_review,
+        ),
+    )
     resume = MagicMock(return_value=InteractionOutcome.completed("Applied."))
     monkeypatch.setattr(
         handler._data_interpretation, "_continue_data_interpretation_import", resume
@@ -720,7 +738,7 @@ def test_confirmed_apply_displays_the_owned_operation_through_completion(
     outcome = coordinator._continue_data_interpretation_import(
         source=_ReviewSource(str(root), "bids"),
         choices=choices,
-        review_state=coordinator._review_state_from_review_result(initial),
+        review_state=import_flow.verified_review(handler.panel, initial),
     )
     assert outcome.status is InteractionStatus.ACCEPTED
     _drain_deferred_deletes()
@@ -765,7 +783,7 @@ def test_edited_review_checks_the_admitted_scan_before_apply(
     assert command.choices == choices
     assert execute.call_args.kwargs["expected_publication_generation"] == 17
     assert statuses == []
-    loading = handler._data_interpretation._loading_session
+    loading = handler._data_interpretation.surface.loading
     assert (loading is not None) == bool(resume_step)
     if loading:
         assert loading.dialog.isVisible()
@@ -801,20 +819,13 @@ def test_review_continuation_survives_gc_before_deferred_delete(
 
     _use_preview_dialog(monkeypatch, _Dialog)
 
-    def _continued(kind: str) -> InteractionOutcome:
-        events.append(kind)
-        return InteractionOutcome.accepted("Scheduled.")
+    def record_command(_panel, command, **_kwargs):
+        events.append(command.name.value)
+        return True
 
     coordinator = handler._data_interpretation
     monkeypatch.setattr(
-        coordinator,
-        "_apply_interpretation_async",
-        lambda *_args, **_kwargs: _continued("apply"),
-    )
-    monkeypatch.setattr(
-        coordinator,
-        "_prepare_review_async",
-        lambda **_kwargs: _continued("repreview"),
+        application_capabilities, "execute_application_command_async", record_command
     )
     outcome = coordinator._continue_data_interpretation_import(
         source=_ReviewSource("/data", "bids"),
@@ -822,17 +833,28 @@ def test_review_continuation_survives_gc_before_deferred_delete(
         review_state=_review_state(17),
     )
     gc.collect()
-    assert not {"apply", "repreview"}.intersection(events)
+    assert (
+        "apply_interpretation" not in events and "preview_interpretation" not in events
+    )
     if accepted:
         assert outcome.status is InteractionStatus.ACCEPTED
-        expected = ["destroyed", "repreview" if resume_step else "apply"]
+        expected = [
+            "destroyed",
+            "preview_interpretation" if resume_step else "apply_interpretation",
+        ]
+        if resume_step:
+            qtbot.waitUntil(lambda: coordinator.surface.loading is not None)
+            coordinator.surface.close_loading()
         qtbot.waitUntil(lambda: events == expected, timeout=1_000)
         qtbot.wait(30)
         assert events == expected
     else:
         assert outcome.status is InteractionStatus.CANCELLED
         qtbot.wait(30)
-        assert not {"apply", "repreview"}.intersection(events)
+        assert (
+            "apply_interpretation" not in events
+            and "preview_interpretation" not in events
+        )
 
     gc.collect()
     assert dialogs[0]() is None
@@ -843,8 +865,8 @@ def pending_import(handler, monkeypatch):
     """Let a test deliver a worker result or exception after dispatch."""
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
+        handler._data_interpretation.surface,
+        "status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
     execute = MagicMock(return_value=True)
@@ -852,7 +874,7 @@ def pending_import(handler, monkeypatch):
         application_capabilities, "execute_application_command_async", execute
     )
     yield handler, statuses, execute
-    handler._data_interpretation._close_loading_dialog()
+    handler._data_interpretation.surface.close_loading()
 
 
 def _submit_edit(monkeypatch, handler, choices, resume_step=None):
@@ -904,7 +926,7 @@ def test_import_review_worker_keeps_private_sources_out_of_loading_text(
     coordinator = handler._data_interpretation
     coordinator._prepare_review_async(source=_ReviewSource("/data", "file"), choices={})
     execute.call_args.kwargs["on_error"](error)
-    dialog = coordinator._loading_session.dialog
+    dialog = coordinator.surface.loading.dialog
     message = dialog.status_detail.text()
     assert reason in message
     assert dialog.retry_button.isEnabled()
@@ -954,6 +976,23 @@ def test_confirm_import_resource_check_cancel_replaces_preparing_status(
     assert statuses == [("Dataset import cancelled", 7000)]
 
 
+def _cancel_first_discovery(service, phase, monkeypatch):
+    prepare = service.interpretation.prepare_interpretation_discovery
+
+    cancelled = False
+
+    def cancel_once(plan):
+        nonlocal cancelled
+        if not cancelled and plan.command.name.value == f"{phase}_interpretation":
+            cancelled = True
+            raise OwnedOperationCancelledError("test-cancel", phase)
+        return prepare(plan)
+
+    monkeypatch.setattr(
+        service.interpretation, "prepare_interpretation_discovery", cancel_once
+    )
+
+
 @pytest.mark.parametrize(
     ("entrypoint", "cancelled_phase"),
     [
@@ -975,10 +1014,6 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
     cancelled_phase,
 ) -> None:
     """Confirm through Qt and read the revised class and event from the loaded EEG."""
-    from XBrainLab.backend.application.data_interpretation_service import (
-        DataInterpretationCommandService,
-    )
-
     service, root, events, original, initial = reviewed_bids
     revised = deepcopy(original)
     revised["label_carrier_choices"][str(events)]["value_decisions"]["0"][
@@ -1018,26 +1053,9 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
 
     _use_preview_dialog(monkeypatch, ConfirmDraft)
     if cancelled_phase:
-        prepare = DataInterpretationCommandService.prepare_interpretation_discovery
-        should_cancel = True
+        _cancel_first_discovery(service, cancelled_phase, monkeypatch)
 
-        def cancel_once(owner, plan):
-            nonlocal should_cancel
-            if (
-                should_cancel
-                and plan.command.name.value == f"{cancelled_phase}_interpretation"
-            ):
-                should_cancel = False
-                raise OwnedOperationCancelledError("test-cancel", cancelled_phase)
-            return prepare(owner, plan)
-
-        monkeypatch.setattr(
-            DataInterpretationCommandService,
-            "prepare_interpretation_discovery",
-            cancel_once,
-        )
-
-    review = coordinator._review_state_from_review_result(initial)
+    review = import_flow.verified_review(handler.panel, initial)
     monkeypatch.setattr(service, "execute", record)
     common = {
         "source": _ReviewSource(str(root), "bids"),
@@ -1156,7 +1174,7 @@ def test_changed_choices_reopen_fresh_review_without_applying(
             initial_step=initial_step,
         )
         assert outcome.status is InteractionStatus.ACCEPTED
-        session = coordinator._loading_session
+        session = coordinator.surface.loading
         if initial_step:
             assert session is not None and session.dialog.isVisible()
             qtbot.waitUntil(lambda: bool(terminal))
@@ -1171,7 +1189,7 @@ def test_changed_choices_reopen_fresh_review_without_applying(
             assert session is None
         qtbot.waitUntil(lambda: bool(dismissed_previews))
 
-    assert coordinator._loading_session is None
+    assert coordinator.surface.loading is None
     assert dismissed_previews == [
         (refreshed.scan, refreshed.preview, refreshed.decision, choices, reopened_step)
     ]
@@ -1193,8 +1211,8 @@ def test_blocked_review_closes_without_a_second_error_dialog(
     _submit_preview_dialog(monkeypatch, {"confirmed": False, "choices": {}})
     # Inspect the blocked result itself, before it is consumed by the Qt callback.
     monkeypatch.setattr(
-        handler._data_interpretation,
-        "_close_accepted_review",
+        handler._data_interpretation.surface,
+        "close_review",
         lambda dialog, proceed: proceed(),
     )
     review_state = replace(
@@ -1323,7 +1341,7 @@ def test_repreview_cancelled_worker_queues_exact_match_labels_reopen(
         initial_step="Match Labels",
     )
     assert outcome.status is InteractionStatus.ACCEPTED
-    session = coordinator._loading_session
+    session = coordinator.surface.loading
     assert session is not None
     loading = session.dialog
     assert loading.isVisible()
@@ -1350,11 +1368,10 @@ def test_repreview_cancelled_worker_queues_exact_match_labels_reopen(
     ]
 
 
-def _apply_review(handler, generation=0, *, save_recipe=False, retry=None):
+def _apply_review(handler, generation=0, *, save_recipe=False):
     return handler._data_interpretation._apply_interpretation_async(
         _review_state(generation),
         {"confirmed": True, "save_recipe": save_recipe},
-        retry_cancelled_apply=retry,
     )
 
 
@@ -1537,7 +1554,7 @@ def test_apply_replaces_loading_status_when_the_worker_fails(
     handler, statuses, execute = pending_import
     present_error = MagicMock()
     monkeypatch.setattr(
-        import_flow,
+        import_commands,
         "present_unexpected_error",
         present_error,
     )
@@ -1560,11 +1577,12 @@ def test_apply_owned_cancel_reopens_review_without_presenting_a_failure(
     reopened = []
     _command_replies(monkeypatch, _cancelled_result())
 
-    def retry():
+    def retry(**_kwargs):
         reopened.append(status.currentMessage())
         return InteractionOutcome.accepted("retry scheduled")
 
-    outcome = _apply_review(handler, 17, retry=retry)
+    monkeypatch.setattr(handler._data_interpretation, "review_current_import", retry)
+    outcome = _apply_review(handler, 17)
 
     assert outcome.status is InteractionStatus.ACCEPTED
     qtbot.waitUntil(lambda: bool(reopened))
@@ -1593,7 +1611,7 @@ def test_stop_in_modal_does_not_resume_an_abandoned_import(
     )
 
     def reserve(_result):
-        leases.append(import_flow.reserve_interaction_continuation())
+        leases.append(reserve_interaction_continuation())
         return InteractionOutcome.accepted("Reopening import review")
 
     callbacks = session.prepare_command(
@@ -1638,8 +1656,11 @@ def test_stop_in_modal_does_not_resume_an_abandoned_import(
                 "review-1", command_name="review_interpretation"
             )
         )
-        return coordinator._resource_preflight_outcome(
-            result, retry=proceed, command=CommandName(result.command_name)
+        return import_commands.resource_preflight_outcome(
+            coordinator.surface,
+            result,
+            retry=proceed,
+            command=CommandName(result.command_name),
         )
 
     returned = []
@@ -1674,8 +1695,8 @@ def test_deferred_import_stops_when_its_surface_closes(qtbot, stage, teardown, h
 
     def schedule(_result):
         if stage == "review":
-            return coordinator._close_accepted_review(QDialog(panel), proceed)
-        return coordinator._schedule_import_retry(
+            return coordinator.surface.close_review(QDialog(panel), proceed)
+        return coordinator.surface.schedule_retry(
             proceed, reopen_review=stage == "reopen"
         )
 
@@ -1695,14 +1716,14 @@ def test_deferred_import_stops_when_its_surface_closes(qtbot, stage, teardown, h
         assert schedule(None).status is InteractionStatus.ACCEPTED
     assert terminal == []
     if teardown == "replaced":
-        coordinator._open_loading_dialog(initial_step="", retry=lambda: None)
+        coordinator.surface.open_loading(initial_step="", retry=lambda: None)
     elif teardown == "deleted":
         panel.deleteLater()
     else:
         cast(Any, window)._closing_in_progress = True
     _drain_deferred_deletes()
     if teardown == "replaced":
-        coordinator._close_loading_dialog()
+        coordinator.surface.close_loading()
     assert resumed == []
     expected = (
         InteractionCompletionStatus.CANCELLED
@@ -1767,7 +1788,7 @@ def test_worker_completion_clears_busy_state_after_a_responsive_wait(
     results = []
     error = RuntimeError("scan failed")
     present_error = MagicMock()
-    monkeypatch.setattr(import_flow, "present_unexpected_error", present_error)
+    monkeypatch.setattr(import_commands, "present_unexpected_error", present_error)
     execute = review_service._execute_command
 
     def query(command, **kwargs):
@@ -1778,9 +1799,9 @@ def test_worker_completion_clears_busy_state_after_a_responsive_wait(
         return execute(command, **kwargs)
 
     monkeypatch.setattr(review_service, "_execute_command", query)
-    outcome = handler._data_interpretation._execute_interpretation_command_async(
+    outcome = import_commands.ImportCommand(
         QueryStateCommand(), on_result=results.append, error_title="Review failed"
-    )
+    ).start(handler._data_interpretation.surface)
     assert outcome.status is InteractionStatus.ACCEPTED
 
     resume_after_heartbeat(lambda: bool(results) or present_error.called)
@@ -1820,9 +1841,9 @@ def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
         outcome = _apply_review(handler)
     else:
         delivered = []
-        outcome = handler._data_interpretation._execute_interpretation_command_async(
+        outcome = import_commands.ImportCommand(
             QueryStateCommand(), on_result=delivered.append, error_title="Review failed"
-        )
+        ).start(handler._data_interpretation.surface)
         assert not delivered
 
     assert outcome.status is InteractionStatus.BLOCKED
@@ -1838,10 +1859,10 @@ def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
 
 
 def _save_reviewed_recipe(handler):
-    handler._data_interpretation._save_interpretation_recipe(
-        expected_scan_id="scan-1",
-        expected_candidate_id="candidate-2",
-        expected_interpretation_id="applied",
+    import_commands.save_recipe(
+        handler._data_interpretation.surface,
+        InterpretationReviewIdentity(9, "scan-1", "candidate-2"),
+        "applied",
     )
 
 
@@ -1900,7 +1921,7 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
         data_interpretation_preview_dialog.DataInterpretationPreviewDialog
     ):
         def __init__(self, parent, **kwargs):
-            current = coordinator._loading_session
+            current = coordinator.surface.loading
             assert current is not None
             loading_at_preview.append((current, current.dialog.isVisible()))
             super().__init__(parent, **kwargs)
@@ -1934,7 +1955,7 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
     )
     assert outcome.status is InteractionStatus.ACCEPTED
     assert statuses == ["Preparing selected EEG data..."]
-    session = coordinator._loading_session
+    session = coordinator.surface.loading
     assert session is not None
     loading = session.dialog
     assert loading.isVisible()
@@ -1976,7 +1997,7 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
         )
     else:
         assert loading_at_preview == [(session, True)]
-        assert coordinator._loading_session is None
+        assert coordinator.surface.loading is None
         assert statuses == ["Preparing selected EEG data...", "Import review ready."]
 
 
@@ -1986,28 +2007,17 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
     """A slow constructor must not create a loader-to-preview visibility gap."""
     _window, handler, _status = loading_import
     preview_results: list[int] = []
-    preview_instances: list[QDialog] = []
     release_visibility: list[bool] = []
-    original_close_loading = handler._data_interpretation._close_loading_dialog
-
-    def record_loading_release(token=None) -> None:
-        if token is not None and preview_instances:
-            release_visibility.append(preview_instances[-1].isVisible())
-        original_close_loading(token)
-
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_close_loading_dialog",
-        record_loading_release,
-    )
 
     class _SlowPreviewDialog(QDialog):
         def __init__(self, parent, **_kwargs) -> None:
             super().__init__(parent)
-            preview_instances.append(self)
-            session = handler._data_interpretation._loading_session
+            session = handler._data_interpretation.surface.loading
             assert session is not None
             loading = session.dialog
+            loading.accepted.connect(
+                lambda: release_visibility.append(self.isVisible())
+            )
             progress = getattr(loading, "progress_bar", None)
             assert loading is not None and loading.isVisible()
             assert progress is not None
@@ -2015,7 +2025,7 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
             operation = review_service.get_owned_operation(session.operation_id)
             assert operation.kind is OwnedWorkKind.IMPORT_REVIEW
             time.sleep(5.1)
-            assert handler._data_interpretation._loading_session is session
+            assert handler._data_interpretation.surface.loading is session
             assert loading is session.dialog
             assert loading.isVisible()
             assert progress.property("operationId") == session.operation_id
@@ -2041,7 +2051,7 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
     qtbot.waitUntil(lambda: bool(preview_results), timeout=8_000)
     assert preview_results == [int(QDialog.DialogCode.Rejected)]
     assert release_visibility == [True]
-    assert handler._data_interpretation._loading_session is None
+    assert handler._data_interpretation.surface.loading is None
 
 
 @pytest.fixture
@@ -2049,12 +2059,12 @@ def active_loader(loading_import):
     """A real loader and its owner immediately before opening the review."""
     window, handler, _status = loading_import
     coordinator = handler._data_interpretation
-    token = coordinator._open_loading_dialog(initial_step="", retry=lambda: None)
-    assert coordinator._loading_session is not None
+    token = coordinator.surface.open_loading(initial_step="", retry=lambda: None)
+    assert coordinator.surface.loading is not None
     try:
         yield window, coordinator, token
     finally:
-        coordinator._close_loading_dialog(token)
+        coordinator.surface.close_loading(token)
 
 
 def test_loading_cancel_settles_if_worker_finishes_during_request(
@@ -2063,39 +2073,70 @@ def test_loading_cancel_settles_if_worker_finishes_during_request(
     """The presenter's synchronous refresh may deliver the only terminal signal."""
     _window, handler, status = visible_import
     coordinator = handler._data_interpretation
-    coordinator._open_loading_dialog(initial_step="", retry=lambda: None)
-    session = coordinator._loading_session
+    coordinator.surface.open_loading(initial_step="", retry=lambda: None)
+    session = coordinator.surface.loading
     assert session is not None
     registry = review_service.owned_work
     operation = registry.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)
     operation_id = operation.operation_id
     registry.claim_start(operation_id)
     registry.on_cancel(operation_id, lambda: registry.finish_cancelled(operation_id))
-    session.operation_id = operation_id
-    presenter = coordinator._ensure_operation_presenter()
+    coordinator.surface.bind_operation(operation_id, session)
+    presenter = coordinator.surface.presenter
     assert presenter is not None
-    presenter.bind(operation_id)
     messages: list[str] = []
     status.messageChanged.connect(messages.append)
 
     session.dialog.cancel_button.click()
 
     assert presenter.active_operation_id is None
-    assert coordinator._loading_session is None
+    assert coordinator.surface.loading is None
     assert messages.count("Dataset import cancelled") == 1
+
+
+def test_terminal_refresh_preserves_loading_error_and_retry(
+    visible_import, review_service
+) -> None:
+    """The worker's failure can reach the modal before the presenter's next poll."""
+    _window, handler, _status = visible_import
+    surface = handler._data_interpretation.surface
+    retried = []
+    session = surface.open_loading(initial_step="", retry=lambda: retried.append(True))
+    dialog = session.dialog
+    assert dialog is not None
+    registry = review_service.owned_work
+    operation = registry.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)
+    registry.claim_start(operation.operation_id)
+    surface.bind_operation(operation.operation_id, session)
+    presenter = surface.presenter
+    assert presenter is not None
+    message = "The selected EEG file is unavailable."
+    registry.fail(operation.operation_id, message=message)
+    surface.finish_preparation(InteractionOutcome.failed(message), session)
+    assert dialog.retry_button.isVisible()
+
+    presenter.refresh()
+
+    assert presenter.active_operation_id is None
+    assert dialog.status_detail.text() == message
+    assert not dialog.progress_bar.isVisible()
+    assert dialog.retry_button.isVisible()
+    dialog.retry_button.click()
+    assert retried == [True]
+    surface.close_loading(session)
 
 
 def test_loading_dialog_projects_owned_operation_kind(active_loader) -> None:
     _window, coordinator, _token = active_loader
     registry = OwnedWorkRegistry()
     operation = registry.begin(OwnedWorkKind.IMPORT_APPLY, cancellable=True)
-    coordinator._loading_session.operation_id = operation.operation_id
-    coordinator._present_loading_operation_snapshot(
+    coordinator.surface.loading.operation_id = operation.operation_id
+    coordinator.surface._present_loading_operation_snapshot(
         operation.operation_id, registry.claim_start(operation.operation_id)
     )
 
-    assert coordinator._loading_session is not None
-    loading = coordinator._loading_session.dialog
+    assert coordinator.surface.loading is not None
+    loading = coordinator.surface.loading.dialog
     assert loading is not None
     assert loading.progress_bar.property("operationKind") == "import_apply"
 
@@ -2113,7 +2154,7 @@ def test_preview_constructor_failure_keeps_recoverable_loading_error(
     active_loader, monkeypatch
 ) -> None:
     _window, coordinator, token = active_loader
-    loading = coordinator._loading_session.dialog
+    loading = coordinator.surface.loading.dialog
     assert loading is not None
 
     def fail_preview(*_args, **_kwargs):
@@ -2124,9 +2165,9 @@ def test_preview_constructor_failure_keeps_recoverable_loading_error(
     outcome = _continue_loading_review(coordinator, token)
 
     assert outcome.status is InteractionStatus.FAILED
-    assert coordinator._loading_session is not None
-    assert coordinator._loading_session is token
-    assert coordinator._loading_session.dialog is loading
+    assert coordinator.surface.loading is not None
+    assert coordinator.surface.loading is token
+    assert coordinator.surface.loading.dialog is loading
     assert loading.isVisible()
     assert loading.status_title.text() == "Import review could not be prepared"
     assert loading.retry_button.isVisible()
@@ -2144,14 +2185,14 @@ def test_preview_does_not_exec_after_transition_context_is_invalidated(
     window, coordinator, token = active_loader
     statuses: list[str] = []
     if transition == "owned_cancel":
-        assert coordinator._loading_session is not None
-        coordinator._loading_session.operation_id = "review-1"
+        assert coordinator.surface.loading is not None
+        coordinator.surface.loading.operation_id = "review-1"
         monkeypatch.setattr(
             application_capabilities,
             "cancel_application_operation",
             lambda _panel, operation: operation == "review-1",
         )
-        monkeypatch.setattr(coordinator, "_show_status", statuses.append)
+        monkeypatch.setattr(coordinator.surface, "status", statuses.append)
     exec_calls: list[bool] = []
 
     class _InvalidatingPreviewDialog(QDialog):
@@ -2167,7 +2208,7 @@ def test_preview_does_not_exec_after_transition_context_is_invalidated(
 
         def _invalidate(self):
             if transition in {"cancel", "owned_cancel"}:
-                coordinator._cancel_loading_dialog(token)
+                coordinator.surface._cancel_loading_dialog(token)
             else:
                 monkeypatch.setattr(window, "_closing_in_progress", True, raising=False)
 
@@ -2182,20 +2223,20 @@ def test_preview_does_not_exec_after_transition_context_is_invalidated(
     assert outcome.status is InteractionStatus.CANCELLED
     assert exec_calls == []
     if transition == "owned_cancel":
-        coordinator._handle_owned_operation_terminal("unrelated", "cancelled")
+        coordinator.surface._handle_owned_operation_terminal("unrelated", "cancelled")
         assert statuses == []
-        coordinator._handle_owned_operation_terminal("review-1", "cancelled")
-        coordinator._handle_owned_operation_terminal("review-1", "cancelled")
+        coordinator.surface._handle_owned_operation_terminal("review-1", "cancelled")
+        coordinator.surface._handle_owned_operation_terminal("review-1", "cancelled")
         assert statuses == ["Dataset import cancelled"]
-    assert coordinator._loading_session is None
+    assert coordinator.surface.loading is None
 
 
 def test_loading_dialog_is_not_disabled_with_the_busy_dataset_panel(active_loader):
     window, coordinator, token = active_loader
-    dialog = coordinator._loading_session.dialog
+    dialog = coordinator.surface.loading.dialog
     coordinator.panel.setEnabled(False)
 
-    assert coordinator._active_loading_dialog(token) is dialog
+    assert coordinator.surface.active_dialog(token) is dialog
     assert dialog.parentWidget() is window
     assert dialog.isEnabled()
     assert dialog.cancel_button.isEnabled()
@@ -2262,7 +2303,7 @@ def test_review_retries_only_with_an_applicable_challenge(
             wraps=coordinator._continue_data_interpretation_import,
         ) as resume,
         # Observe the coordinator only. The actual wizard queues layout timers.
-        patch.object(import_flow, "QTimer", wraps=QTimer) as timer,
+        patch.object(import_surface, "QTimer", wraps=QTimer) as timer,
     ):
         outcome = coordinator._prepare_review_async(
             source=_ReviewSource(
@@ -2290,7 +2331,7 @@ def test_review_retries_only_with_an_applicable_challenge(
         assert not resource_questions
         assert not dismissed_previews
         resume.assert_not_called()
-    coordinator._close_loading_dialog()
+    coordinator.surface.close_loading()
 
 
 @pytest.mark.parametrize("warning", [False, True], ids=["slow", "confirmed-retry"])
@@ -2336,7 +2377,7 @@ def test_reload_recipe_resumes_once_after_worker_finishes(
         publication=_review_publication(generation=21, candidate_id="candidate-1"),
         pause_last=hold,
     )
-    with patch.object(import_flow, "QTimer", wraps=QTimer) as timer:
+    with patch.object(import_surface, "QTimer", wraps=QTimer) as timer:
         handler.reload_interpretation_recipe()
         resume_after_heartbeat(lambda: bool(dismissed_previews))
         qtbot.waitUntil(lambda: bool(dismissed_previews))
@@ -2407,7 +2448,7 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
             reviews.append((step, self.scan_result))
             if len(reviews) == 1:
                 self._go_to_step(self._step_titles.index("Load Labels"))
-                self.skip_labels_btn.click()
+                self.labels.skip_labels_btn.click()
             else:
                 self.reject()
             return self.result()
@@ -2773,7 +2814,7 @@ def handler(qtbot, review_service) -> DatasetActionHandler:
     return DatasetActionHandler(panel)
 
 
-@pytest.mark.parametrize("action", ["save", "reload"])
+@pytest.mark.parametrize("action", ["save", "reload", "blocked_reload"])
 def test_recipe_requires_review_before_chooser_and_dispatch(
     handler, review_service, modal_alerts, monkeypatch, action
 ):
@@ -2788,9 +2829,18 @@ def test_recipe_requires_review_before_chooser_and_dispatch(
             _review_publication(interpretation_id="applied"),
             capabilities=CapabilityPolicy({}),
         )
+    elif action == "blocked_reload":
+        name = CommandName.RELOAD_INTERPRETATION_RECIPE
+        capability = CommandCapability(
+            name, enabled=False, reasons=["Recipe reload is unavailable."]
+        )
+        publication = replace(
+            _review_publication(),
+            capabilities=CapabilityPolicy({name.value: capability}),
+        )
     monkeypatch.setattr(review_service, "get_view_publication", lambda: publication)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", unexpected)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", unexpected)
+    method = "getSaveFileName" if action == "save" else "getOpenFileName"
+    monkeypatch.setattr(QtWidgets.QFileDialog, method, unexpected)
     monkeypatch.setattr(
         application_capabilities, "execute_application_command_async", unexpected
     )
@@ -2801,13 +2851,33 @@ def test_recipe_requires_review_before_chooser_and_dispatch(
         handler.reload_interpretation_recipe()
     [alert] = modal_alerts
     assert alert[1] is AlertSeverity.WARNING
+    if action != "save":
+        assert alert[2] == "Recipe Reload Blocked"
+        assert alert[3] == (
+            "Recipe reload is unavailable."
+            if publication is not None
+            else "Data interpretation availability is unavailable right now."
+        )
+
+
+def _abandon_recipe_picker(handler, stage, stop, monkeypatch):
+    def recipe_path(*_args):
+        stop()
+        return "import_recipe.json", ""
+
+    method = "getOpenFileName" if stage == "reload" else "getSaveFileName"
+    monkeypatch.setattr(QtWidgets.QFileDialog, method, recipe_path)
+    if stage == "reload":
+        handler.reload_interpretation_recipe()
+    else:
+        _save_reviewed_recipe(handler)
 
 
 @pytest.mark.usefixtures("allow_real_modals")
 @pytest.mark.parametrize("stage", ["source", "subjects", "save", "reload", "loading"])
 @pytest.mark.parametrize("abandon", ["stop", "shutdown"])
 def test_abandoned_import_never_dispatches_after_a_modal(
-    visible_import, review_service, monkeypatch, stage, abandon
+    visible_import, monkeypatch, stage, abandon
 ) -> None:
     window, handler, _status = visible_import
     coordinator = handler._data_interpretation
@@ -2816,14 +2886,9 @@ def test_abandoned_import_never_dispatches_after_a_modal(
         request_id="abandoned", command_name="scan_source", on_terminal=terminal.append
     )
 
-    def reject_dispatch(*args, **kwargs):
-        pytest.fail("A closed import session attempted to dispatch a command")
-
-    monkeypatch.setattr(
-        application_capabilities, "execute_application_command_async", reject_dispatch
+    commands = _command_replies(
+        monkeypatch, publication=_review_publication(interpretation_id="applied")
     )
-    publication = _review_publication(interpretation_id="applied")
-    monkeypatch.setattr(review_service, "get_view_publication", lambda: publication)
 
     def stop():
         if abandon == "stop":
@@ -2844,10 +2909,6 @@ def test_abandoned_import_never_dispatches_after_a_modal(
         button.click()
         assert dialog.get_result()
         return dialog.result()
-
-    def recipe_path(*_args):
-        stop()
-        return "import_recipe.json", ""
 
     with bind_interaction_completion(session):
         if stage == "loading":
@@ -2891,17 +2952,13 @@ def test_abandoned_import_never_dispatches_after_a_modal(
                     )
             assert outcome.status is InteractionStatus.CANCELLED
         else:
-            method = "getOpenFileName" if stage == "reload" else "getSaveFileName"
-            monkeypatch.setattr(QtWidgets.QFileDialog, method, recipe_path)
-            if stage == "reload":
-                handler.reload_interpretation_recipe()
-            else:
-                _save_reviewed_recipe(handler)
+            _abandon_recipe_picker(handler, stage, stop, monkeypatch)
 
     assert session.is_terminal or getattr(window, "_closing_in_progress", False)
     assert application_command_registry().active_count(handler.panel) == 0
     assert not terminal
-    assert coordinator._loading_session is None
+    assert not commands
+    assert coordinator.surface.loading is None
 
 
 @pytest.mark.parametrize("stage", ["review", "preview", "validate"])
@@ -2923,7 +2980,7 @@ def test_import_dispatch_refusal_dismisses_the_loading_dialog(
             )
             return True
         assert command.name.value == f"{stage}_interpretation"
-        loading = coordinator._loading_session
+        loading = coordinator.surface.loading
         assert loading is not None and loading.dialog.isVisible()
         dialogs.append(loading.dialog)
         return False
@@ -2952,7 +3009,7 @@ def test_import_dispatch_refusal_dismisses_the_loading_dialog(
     assert alert[1] is AlertSeverity.WARNING
     [dialog] = dialogs
     assert not dialog.isVisible()
-    assert coordinator._loading_session is None
+    assert coordinator.surface.loading is None
 
 
 def test_retry_after_failed_validation_uses_the_preview_generation(
@@ -2975,7 +3032,7 @@ def test_retry_after_failed_validation_uses_the_preview_generation(
         review_state=_review_state(17),
         initial_step="Match Labels",
     )
-    retry = coordinator._loading_session.dialog.retry_button
+    retry = coordinator.surface.loading.dialog.retry_button
     qtbot.waitUntil(retry.isVisible)
     retry.click()
     qtbot.waitUntil(lambda: bool(dismissed_previews))
@@ -3005,7 +3062,7 @@ def test_replaced_preview_cannot_interrupt_a_new_import(
     if late == "queued-reopen":
         assert deliver(_cancelled_result(name)).status is InteractionStatus.ACCEPTED
     coordinator._prepare_review_async(source=_ReviewSource("/new", "file"), choices={})
-    current = coordinator._loading_session
+    current = coordinator.surface.loading
     if late != "queued-reopen":
         result = {
             "cancelled": _cancelled_result(name),
@@ -3014,6 +3071,6 @@ def test_replaced_preview_cannot_interrupt_a_new_import(
         }[late]
         assert deliver(result).status is InteractionStatus.CANCELLED
     _drain_deferred_deletes()
-    assert coordinator._loading_session is current and current.dialog.isVisible()
+    assert coordinator.surface.loading is current and current.dialog.isVisible()
     assert not dismissed_previews and not questions
     assert execute.call_count == 2
