@@ -82,19 +82,19 @@ def test_bids_value_decisions_recheck_and_apply(
     qtbot.wait(0)
 
     assert diagnostics["validation_decision"]["decision"] == "blocked"
-    assert dialog.event_value_editor is not None
-    assert dialog.event_value_editor.unresolved_values() == [
+    assert dialog.match.event_value_editor is not None
+    assert dialog.match.event_value_editor.unresolved_values() == [
         "show_stimulus",
         "start_experiment",
     ]
 
-    dialog.event_value_editor.set_value_decision(
+    dialog.match.event_value_editor.set_value_decision(
         "show_stimulus",
         role="stimulus",
         use="class",
         class_name="Stimulus",
     )
-    dialog.event_value_editor.set_value_decision(
+    dialog.match.event_value_editor.set_value_decision(
         "start_experiment",
         role="system",
         use="ignore",

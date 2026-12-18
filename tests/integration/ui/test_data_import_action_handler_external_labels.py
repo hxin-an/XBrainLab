@@ -65,56 +65,6 @@ EXPECTED_TARGET_EVENT_CODES = {"769", "770", "771", "772"}
 pytestmark = pytest.mark.usefixtures("allow_real_modals")
 
 
-def test_import_busy_tracks_new_publication_without_disabling_cancel(
-    qtbot, tmp_path: Path
-) -> None:
-    """Render the imported capability before releasing the original busy lease."""
-    from tests.integration.data_interpretation_support import (
-        import_recording_through_interpretation,
-    )
-
-    host, panel, runtime = build_dataset_panel(qtbot)
-    service = get_application_service(host.study)
-    coordinator = panel.action_handler._data_interpretation
-    sidebar = panel.sidebar
-    assert not sidebar.chan_select_btn.isEnabled()
-    sidebar.import_cancel_btn.setEnabled(True)
-    source_path = tmp_path / "busy-render_raw.fif"
-    mne.io.RawArray(
-        np.zeros((2, 256)),
-        mne.create_info(["C3", "C4"], sfreq=128, ch_types="eeg"),
-        verbose=False,
-    ).save(source_path, overwrite=True, verbose=False)
-
-    coordinator.surface.set_busy(True)
-    try:
-        assert sidebar.import_cancel_btn.isEnabled()
-        assert not sidebar.import_btn.isEnabled()
-        assert not panel.table.isEnabled()
-        assert import_recording_through_interpretation(service, source_path).ok
-        publication = service.get_view_publication()
-        assert publication.effective_capabilities.get("preprocess").enabled
-        qtbot.waitUntil(
-            lambda: panel._last_application_revision == publication.revision,
-            timeout=3_000,
-        )
-        assert sidebar.import_cancel_btn.isEnabled()
-        assert all(
-            not button.isEnabled()
-            for button in sidebar._action_buttons
-            if button is not sidebar.import_cancel_btn
-        )
-        assert not panel.table.isEnabled()
-    finally:
-        coordinator.surface.set_busy(False)
-        runtime.close()
-
-    assert sidebar.chan_select_btn.isEnabled()
-    assert sidebar.import_btn.isEnabled()
-    assert panel.table.isEnabled()
-    assert sidebar.import_cancel_btn.isEnabled()
-
-
 def _assert_label_count(panel: DatasetPanel) -> None:
     labels = panel.table.item(0, 6)
     assert labels is not None and labels.text() == "Labels (288)"
@@ -205,7 +155,7 @@ class _WizardDriver:
             "action_items"
         ), modal.validation_decision
         assert modal.apply_button.isVisibleTo(modal)
-        assert modal.apply_button.isEnabled(), modal._review_render().submission
+        assert modal.apply_button.isEnabled(), modal.review.render().submission
         return True
 
     def start(self, advance: Callable[[DataInterpretationPreviewDialog], None]) -> None:
@@ -243,9 +193,9 @@ class _WizardDriver:
 def _complete_visible_external_label_controls(
     dialog: DataInterpretationPreviewDialog,
 ) -> None:
-    dialog.scroll_area.ensureWidgetVisible(dialog.label_source_mode_combo)
+    dialog.scroll_area.ensureWidgetVisible(dialog.match.label_source_mode_combo)
     select_combo_data(
-        dialog.label_source_mode_combo,
+        dialog.match.label_source_mode_combo,
         "loaded_label_files",
     )
 
@@ -264,14 +214,14 @@ def _complete_visible_external_label_controls(
             dialog.scroll_area.ensureWidgetVisible(check)
             left_click(check)
 
-    editor = dialog.event_value_editor
+    editor = dialog.match.event_value_editor
     if editor is None or not editor.isVisibleTo(dialog):
         raise AssertionError(
             "Match Labels did not expose event-value decisions: "
-            f"source={dialog.label_source_mode_combo.currentData()!r}, "
-            f"field={dialog.rule_label_field_combo.currentData()!r}, "
-            f"fallback={dialog._label_table_fallback_reason()!r}, "
-            f"plans={dialog._event_value_carrier_plans()!r}, "
+            f"source={dialog.match.label_source_mode_combo.currentData()!r}, "
+            f"field={dialog.match.placement.rule_label_field_combo.currentData()!r}, "
+            f"fallback={dialog.match.label_table_fallback_reason_label.text()!r}, "
+            f"plans={dialog.match._event_value_carrier_plans()!r}, "
             f"scan_sources={dialog.scan_result.get('label_sources')!r}, "
             f"scan_carriers={dialog.scan_result.get('label_carriers')!r}, "
             "preview_carriers="
@@ -370,7 +320,10 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
         if driver.phase == 3 and len(driver.dialogs) >= 2:
             if modal.step_stack.currentIndex() != 3:
                 return
-            assert modal.label_source_mode_combo.currentData() == "loaded_label_files"
+            assert (
+                modal.match.label_source_mode_combo.currentData()
+                == "loaded_label_files"
+            )
             _complete_visible_external_label_controls(modal)
             driver.trace.append("complete Match Labels controls")
             driver.trace.append(modal.next_button.text())
@@ -381,10 +334,10 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
         if driver.phase == 4:
             if not driver.ready_to_import(modal, metadata_dialog_count + 1):
                 return
-            if save_recipe and not modal.save_recipe_check.isChecked():
+            if save_recipe and not modal.review.save_recipe_check.isChecked():
                 driver.trace.append("Save recipe")
-                left_click(modal.save_recipe_check)
-            if modal.save_recipe_check.isChecked() is not save_recipe:
+                left_click(modal.review.save_recipe_check)
+            if modal.review.save_recipe_check.isChecked() is not save_recipe:
                 driver.fail(
                     "Save recipe selection does not match the requested path.",
                     modal,

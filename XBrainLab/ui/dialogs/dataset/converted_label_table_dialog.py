@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -18,7 +19,7 @@ from XBrainLab.ui.core.base_dialog import BaseDialog
 class ConvertedLabelTableDialog(BaseDialog):
     """Explain the converted label table format."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget | None = None) -> None:
         self.close_button: QPushButton
         super().__init__(
             parent=parent,

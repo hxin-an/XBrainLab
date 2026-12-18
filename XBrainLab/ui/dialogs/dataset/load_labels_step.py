@@ -49,7 +49,7 @@ class LoadLabelsStep(QObject):
         *,
         bids: bool,
         reviewed_skip: bool,
-    ):
+    ) -> None:
         super().__init__(parent)
         self._dialog = parent
         self._label_sources = sources
@@ -60,6 +60,11 @@ class LoadLabelsStep(QObject):
     def set_skip(self, skip: bool) -> None:
         self._label_sources.skip_labels = skip
         self._sync_skip_labels_action()
+
+    def restore_labels(self) -> None:
+        self.set_skip(False)
+        self.label_sources_label.clear()
+        self.label_sources_label.hide()
 
     def _sync_skip_labels_action(self) -> None:
         self.skip_labels_btn.setText(

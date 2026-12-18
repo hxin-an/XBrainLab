@@ -109,16 +109,16 @@ def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
         )
         is None
     )
-    assert dialog.match_advanced_toggle.isVisibleTo(dialog)
+    assert dialog.match.match_advanced_toggle.isVisibleTo(dialog)
     assert (
-        dialog.match_advanced_toggle.mapTo(
+        dialog.match.match_advanced_toggle.mapTo(
             dialog,
-            dialog.match_advanced_toggle.rect().topRight(),
+            dialog.match.match_advanced_toggle.rect().topRight(),
         ).x()
         <= dialog.contentsRect().right()
     )
 
-    dialog.match_advanced_toggle.click()
+    dialog.match.match_advanced_toggle.click()
     qtbot.wait(0)
 
     tables = [
@@ -190,12 +190,12 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
     )
     _show_step(dialog, "Match Labels")
 
-    assert dialog.label_source_mode_combo.currentData() == "loaded_label_files"
-    assert dialog.placement_method_buttons["interval"].isChecked()
-    assert dialog.interval_duration_combo.currentData() == "duration"
+    assert dialog.match.label_source_mode_combo.currentData() == "loaded_label_files"
+    assert dialog.match.placement.placement_method_buttons["interval"].isChecked()
+    assert dialog.match.placement.interval_duration_combo.currentData() == "duration"
 
-    dialog.interval_duration_combo.setCurrentIndex(
-        dialog.interval_duration_combo.findData("end")
+    dialog.match.placement.interval_duration_combo.setCurrentIndex(
+        dialog.match.placement.interval_duration_combo.findData("end")
     )
     result = dialog.get_result()
 
@@ -210,8 +210,10 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
             "role": "external labels",
         }
     }
-    assert "Label interval" in dialog.placement_status_label.text()
-    assert "duration/end field End" in dialog.placement_status_label.text()
+    assert "Label interval" in dialog.match.placement.placement_status_label.text()
+    assert (
+        "duration/end field End" in dialog.match.placement.placement_status_label.text()
+    )
 
 
 def test_match_labels_loaded_label_files_use_discussed_rule_wording(qtbot):
@@ -267,7 +269,7 @@ def test_match_labels_eeg_event_order_shows_target_event_check(qtbot):
     dialog.show()
     _show_step(dialog, "Match Labels", qtbot)
 
-    assert dialog.placement_method_buttons["eeg_event"].isChecked()
+    assert dialog.match.placement.placement_method_buttons["eeg_event"].isChecked()
     target_checks = _target_checkboxes(dialog)
     assert "768" in target_checks
     assert "checkmark.svg" in dialog.styleSheet()
@@ -422,10 +424,10 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
         "event_code": ("Label event code field", "Start field"),
     }
     for method, (included, excluded) in expectations.items():
-        dialog.placement_method_buttons[method].click()
+        dialog.match.placement.placement_method_buttons[method].click()
         qtbot.wait(0)
         visible_text = _visible_step_text(dialog, "Match Labels")
-        assert dialog.placement_method_buttons[method].isChecked()
+        assert dialog.match.placement.placement_method_buttons[method].isChecked()
         assert included in visible_text
         assert excluded not in visible_text
         assert "Align to" not in visible_text
@@ -435,8 +437,8 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
             )
             assert "Time numbers mean" in visible_text
             time_model_values = [
-                dialog.rule_time_model_combo.itemData(index)
-                for index in range(dialog.rule_time_model_combo.count())
+                dialog.match.placement.rule_time_model_combo.itemData(index)
+                for index in range(dialog.match.placement.rule_time_model_combo.count())
             ]
             assert "trial_order" not in time_model_values
             assert "Preview rows" in visible_text
@@ -445,7 +447,7 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
             assert "Showing first 3 rows from trial_type using onset" in visible_text
             assert [
                 (time.text(), label.text())
-                for time, label in dialog.panels.time_rows[:2]
+                for time, label in dialog.match.placement.panels.time_rows[:2]
             ] == [("0", "left"), ("5.5", "right")]
             assert "Check" in visible_text
             assert "12/12 rows have usable time values" in visible_text
@@ -462,15 +464,15 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
             assert "EEG events not labeled" in visible_text
             assert "Trial timing" in visible_text
             assert "1/2 label event codes were found" in (
-                dialog.placement_status_label.text()
+                dialog.match.placement.placement_status_label.text()
             )
 
-    dialog.event_code_combo.setCurrentIndex(
-        dialog.event_code_combo.findData("event_code")
+    dialog.match.placement.event_code_combo.setCurrentIndex(
+        dialog.match.placement.event_code_combo.findData("event_code")
     )
-    dialog.placement_method_buttons["interval"].click()
-    dialog.interval_duration_combo.setCurrentIndex(
-        dialog.interval_duration_combo.findData("end")
+    dialog.match.placement.placement_method_buttons["interval"].click()
+    dialog.match.placement.interval_duration_combo.setCurrentIndex(
+        dialog.match.placement.interval_duration_combo.findData("end")
     )
     rule = dialog.get_result()["choices"]["label_carrier_choices"][TIMED_LABELS]
     assert (rule["placement_method"], rule["anchor"], rule["duration_field"]) == (
@@ -478,7 +480,7 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
         "onset",
         "end",
     )
-    dialog.placement_method_buttons["event_code"].click()
+    dialog.match.placement.placement_method_buttons["event_code"].click()
     rule = dialog.get_result()["choices"]["label_carrier_choices"][TIMED_LABELS]
     assert (rule["placement_method"], rule["anchor"]) == ("event_code", "event_code")
 
@@ -499,9 +501,9 @@ def test_match_labels_label_time_records_time_base_choice(qtbot):
     dialog.show()
     _show_step(dialog, "Match Labels", qtbot)
 
-    assert dialog.rule_time_model_combo.currentData() == "seconds"
-    dialog.rule_time_model_combo.setCurrentIndex(
-        dialog.rule_time_model_combo.findData("sample_index")
+    assert dialog.match.placement.rule_time_model_combo.currentData() == "seconds"
+    dialog.match.placement.rule_time_model_combo.setCurrentIndex(
+        dialog.match.placement.rule_time_model_combo.findData("sample_index")
     )
     qtbot.wait(0)
 
@@ -612,11 +614,11 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
 
     current = dialog.step_stack.currentWidget()
     assert current is not None
-    assert dialog.label_table_fallback_card.isVisibleTo(current) is False
-    assert dialog.label_values_card.isVisibleTo(current) is True
-    assert dialog.placement_card.isVisibleTo(current) is True
-    assert dialog.event_value_editor is not None
-    assert dialog.event_value_editor.isVisibleTo(current) is True
+    assert dialog.match.label_table_fallback_card.isVisibleTo(current) is False
+    assert dialog.match.label_values_card.isVisibleTo(current) is True
+    assert dialog.match.placement.placement_card.isVisibleTo(current) is True
+    assert dialog.match.event_value_editor is not None
+    assert dialog.match.event_value_editor.isVisibleTo(current) is True
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "Event value decisions" in visible_text
     assert "Target EEG events" in visible_text
@@ -668,7 +670,7 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
             assert carrier["target_event_codes"] == [code]
             assert carrier["anchor"] == code
 
-    field = dialog.rule_label_field_combo
+    field = dialog.match.placement.rule_label_field_combo
     field.setCurrentIndex(field.findData("category"))
     choices = dialog.get_result()["choices"]["label_carrier_choices"]
     for name, code in codes.items():
@@ -678,7 +680,7 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
         assert carrier["target_event_codes"] == [code]
 
     for targets in (["770"], ["769", "770"]):
-        dialog.target_event_buttons["769"].click()
+        dialog.match.placement.target_event_buttons["769"].click()
         choices = dialog.get_result()["choices"]["label_carrier_choices"]
         for path in paths.values():
             assert choices[path]["target_event_codes"] == targets
@@ -710,10 +712,15 @@ def test_repeated_event_code_keeps_first_evidence_before_display_sort(qtbot):
         },
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
-    assert "3 selected EEG events" in dialog.placement_status_label.text()
-    dialog.target_event_buttons["770"].click()
-    assert "unknown count" in dialog.target_event_status_label.text()
-    assert "selected EEG events" not in dialog.placement_status_label.text()
+    assert (
+        "3 selected EEG events" in dialog.match.placement.placement_status_label.text()
+    )
+    dialog.match.placement.target_event_buttons["770"].click()
+    assert "unknown count" in dialog.match.placement.target_event_status_label.text()
+    assert (
+        "selected EEG events"
+        not in dialog.match.placement.placement_status_label.text()
+    )
     assert dialog.get_result()["choices"]["label_carrier_choices"][path][
         "target_event_codes"
     ] == ["769", "770"]
@@ -756,11 +763,14 @@ def test_removing_carrier_updates_inferred_targets_and_label_row_count(qtbot):
         },
     )
     _show_step(dialog, "Load Labels")
-    assert "4 label rows" in dialog.placement_status_label.text()
-    assert all(button.isChecked() for button in dialog.target_event_buttons.values())
+    assert "4 label rows" in dialog.match.placement.placement_status_label.text()
+    assert all(
+        button.isChecked()
+        for button in dialog.match.placement.target_event_buttons.values()
+    )
     _click_button(dialog, "Remove file")
     _show_step(dialog, "Match Labels")
-    assert "2 label rows" in dialog.placement_status_label.text()
-    assert dialog.target_event_buttons["769"].isChecked()
-    assert not dialog.target_event_buttons["770"].isChecked()
+    assert "2 label rows" in dialog.match.placement.placement_status_label.text()
+    assert dialog.match.placement.target_event_buttons["769"].isChecked()
+    assert not dialog.match.placement.target_event_buttons["770"].isChecked()
     assert len(dialog.get_result()["choices"]["excluded_label_carriers"]) == 1

@@ -97,7 +97,7 @@ def test_wizard_controls_never_show_as_independent_windows(
             )
             _show_step(dialog, "Review and Import", show=True)
             qtbot.wait(0)
-            dialog.save_recipe_check.click()
+            dialog.review.save_recipe_check.click()
             qtbot.wait(0)
             dialog.close()
     finally:
@@ -137,11 +137,11 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     assert "Review Metadata" in panel_titles
     assert "Match Labels" in panel_titles
     assert "Review and Import" in panel_titles
-    advanced_header = dialog.match_advanced_toggle.parentWidget()
+    advanced_header = dialog.match.match_advanced_toggle.parentWidget()
     assert advanced_header is not None
     assert advanced_header.objectName() == "DataImportPanelHeader"
-    assert dialog.event_group.title() == ""
-    event_group_text = _label_text(dialog.event_group)
+    assert dialog.match.internal.event_group.title() == ""
+    event_group_text = _label_text(dialog.match.internal.event_group)
     assert "Labels inside EEG files" in event_group_text
     assert dialog.findChild(QLabel, "InterpretationSummary") is None
     scope_text = _group_text(dialog, "Choose EEG Data")
@@ -149,14 +149,14 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     assert "Single file" in scope_text
     assert "Scan location" in scope_text
     assert "Type" not in scope_text
-    assert dialog.confirmation_label.text() == ""
+    assert dialog.review.confirmation_label.text() == ""
     dialog.resize(1040, 760)
     _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(0)
     review_text = _visible_step_text(dialog, "Review and Import")
     assert [
         label.text()
-        for label in dialog.import_review_card.findChildren(
+        for label in dialog.review.import_review_card.findChildren(
             QLabel, "DataImportReviewItem"
         )
         if label.isVisibleTo(dialog)
@@ -236,8 +236,8 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
     assert not dialog.next_button.isVisible()
     assert ok_button.isVisible()
     assert ok_button.text() == "Confirm and Import"
-    assert not dialog.confirmation_label.isVisible()
-    assert dialog.save_recipe_check.isVisible()
+    assert not dialog.review.confirmation_label.isVisible()
+    assert dialog.review.save_recipe_check.isVisible()
 
 
 def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(qtbot):
@@ -329,7 +329,7 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
         == (staged_choices["metadata_overrides"])
     )
     assert dialog.apply_button.isEnabled()
-    assert not dialog.review_actions_panel.isVisibleTo(dialog)
+    assert not dialog.review.review_actions_panel.isVisibleTo(dialog)
 
 
 def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
@@ -457,10 +457,12 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
     dialog._fit_all_tree_columns_to_viewport()
     qtbot.wait(0)
 
-    assert dialog.event_tree.textElideMode() == Qt.TextElideMode.ElideRight
+    assert (
+        dialog.match.internal.event_tree.textElideMode() == Qt.TextElideMode.ElideRight
+    )
     for tree in (
         dialog.file_tree,
-        dialog.event_tree,
+        dialog.match.internal.event_tree,
     ):
         header = tree.header()
         assert header is not None
@@ -477,7 +479,7 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
     assert "#ffffff" not in dialog.styleSheet().lower()
     assert "#000000" not in dialog.styleSheet().lower()
 
-    assert dialog.rule_label_field_combo.currentData() == "trial_type"
+    assert dialog.match.placement.rule_label_field_combo.currentData() == "trial_type"
 
 
 def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot):
@@ -533,7 +535,7 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
 
     for step_title, tree in (
         ("Review Metadata", dialog.file_tree),
-        ("Match Labels", dialog.event_tree),
+        ("Match Labels", dialog.match.internal.event_tree),
     ):
         _show_step(dialog, step_title)
         qtbot.wait(0)
@@ -682,7 +684,7 @@ def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
     )
 
     _show_step(dialog, "Review and Import")
-    label = dialog.review_grid.cells["EEG data"].summary
+    label = dialog.review.review_grid.cells["EEG data"].summary
     assert "BrainVision" not in label.text()
     assert "XDF / LSL: blocked" in label.text()
     details = label.toolTip()

@@ -31,9 +31,9 @@ def test_match_labels_uses_selected_scope_not_scanned_folder(qtbot):
     )
     _show_step(dialog, "Match Labels")
 
-    assert "3/3 EEG files paired" in dialog.pairing.summary.text()
-    assert "13" not in dialog.pairing.summary.text()
-    assert sorted(dialog.pairing.selectors) == [
+    assert "3/3 EEG files paired" in dialog.match.pairing.summary.text()
+    assert "13" not in dialog.match.pairing.summary.text()
+    assert sorted(dialog.match.pairing.selectors) == [
         "A01T.gdf",
         "A02T.gdf",
         "A03T.gdf",
@@ -67,11 +67,11 @@ def test_pair_and_reopen_same_named_recordings(qtbot):
     assert first.model() is second.model()
     first.setCurrentIndex(first.findData(labels[1]))
     assert second.currentData() == ""
-    assert "1/2 EEG files paired" in dialog.pairing.summary.text()
+    assert "1/2 EEG files paired" in dialog.match.pairing.summary.text()
     assert not dialog.next_button.isEnabled()
     first.setCurrentIndex(first.findData(labels[0]))
     second.setCurrentIndex(second.findData(labels[1]))
-    assert "2/2 EEG files paired" in dialog.pairing.summary.text()
+    assert "2/2 EEG files paired" in dialog.match.pairing.summary.text()
     assert dialog.next_button.isEnabled()
     assert "Unused label file(s)" not in _visible_step_text(dialog, "Match Labels")
     dialog.next_button.click()
@@ -139,7 +139,7 @@ def test_shared_external_recipe_preserves_both_recordings(qtbot, tmp_path):
     dialog, submitted_pairing, original = _recipe_pairing_dialog(
         qtbot, tmp_path, ("shared.tsv", "shared.tsv")
     )
-    first, second = dialog.pairing.selectors.values()
+    first, second = dialog.match.pairing.selectors.values()
     assert [first.currentData(), second.currentData()] == list(original.values())
     assert dialog.next_button.isEnabled()
     shared = second.currentData()
@@ -157,7 +157,7 @@ def test_recipe_pairing_can_be_cleared_restored_and_swapped(qtbot, tmp_path):
     )
     eeg = list(original)
     labels = list(original.values())
-    first, second = dialog.pairing.selectors.values()
+    first, second = dialog.match.pairing.selectors.values()
     assert [first.currentData(), second.currentData()] == labels
     first.setCurrentIndex(0)
     assert not dialog.next_button.isEnabled()
@@ -175,7 +175,9 @@ def test_return_from_validation_can_undo_a_pending_swap(qtbot, tmp_path):
     labels = ("a.tsv", "b.tsv")
     dialog, _, original = _recipe_pairing_dialog(qtbot, tmp_path, labels)
     for selector, path in zip(
-        dialog.pairing.selectors.values(), reversed(original.values()), strict=True
+        dialog.match.pairing.selectors.values(),
+        reversed(original.values()),
+        strict=True,
     ):
         selector.setCurrentIndex(selector.findData(path))
 
@@ -184,7 +186,7 @@ def test_return_from_validation_can_undo_a_pending_swap(qtbot, tmp_path):
     )
     assert submitted() == dict(zip(original, reversed(original.values()), strict=True))
     for selector, path in zip(
-        reopened.pairing.selectors.values(), original.values(), strict=True
+        reopened.match.pairing.selectors.values(), original.values(), strict=True
     ):
         selector.setCurrentIndex(selector.findData(path))
     assert reopened.next_button.isEnabled()
@@ -214,11 +216,11 @@ def test_saved_target_outside_scope_requires_explicit_pairing(qtbot):
     row = dialog.findChild(QFrame, "DataImportPairingRow")
     selector = row.findChild(QComboBox)
     assert not selector.currentData()
-    assert "0/1 EEG files paired" in dialog.pairing.summary.text()
-    assert "0/1 EEG files paired" in dialog._review_label_placement_text()
+    assert "0/1 EEG files paired" in dialog.match.pairing.summary.text()
+    assert "0/1 EEG files paired" in dialog.match.placement_text()
     selector.setCurrentIndex(selector.findData(label))
-    assert "1/1 EEG files paired" in dialog.pairing.summary.text()
-    assert "need label" not in dialog._review_label_placement_text()
+    assert "1/1 EEG files paired" in dialog.match.pairing.summary.text()
+    assert "need label" not in dialog.match.placement_text()
     assert (
         dialog.get_result()["choices"]["label_carrier_choices"][label]["target_file"]
         == "run.fif"
@@ -254,10 +256,10 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "Pair by" not in visible_text
     assert "Same base name" not in visible_text
-    assert "2/2 EEG files paired" in dialog.pairing.summary.text()
+    assert "2/2 EEG files paired" in dialog.match.pairing.summary.text()
     pairing_rows = [
         row
-        for row in dialog.pairing.rows.findChildren(
+        for row in dialog.match.pairing.rows.findChildren(
             QFrame,
             "DataImportPairingRow",
         )
@@ -271,11 +273,11 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
     label_selector = first_row.findChildren(QComboBox)[0]
     assert _widget_left(eeg_label, dialog) < _widget_left(label_selector, dialog)
 
-    dialog.rule_label_field_combo.setCurrentIndex(
-        dialog.rule_label_field_combo.findData("target")
+    dialog.match.placement.rule_label_field_combo.setCurrentIndex(
+        dialog.match.placement.rule_label_field_combo.findData("target")
     )
-    dialog.rule_use_as_combo.setCurrentIndex(
-        dialog.rule_use_as_combo.findData("class cue labels")
+    dialog.match.placement.rule_use_as_combo.setCurrentIndex(
+        dialog.match.placement.rule_use_as_combo.findData("class cue labels")
     )
     qtbot.wait(0)
 
@@ -345,7 +347,7 @@ def test_staged_recording_controls_pairing_and_metadata_without_a_full_preview(q
         choices={"selected_eeg_files": [last]},
         preview={"source_selection": "1 selected file", "file_count": 1},
     )
-    assert list(dialog.pairing.selectors) == ["last.fif"]
+    assert list(dialog.match.pairing.selectors) == ["last.fif"]
     assert dialog.file_tree.recording_paths() == [last]
 
 
@@ -357,6 +359,6 @@ def test_explicit_empty_review_supersedes_staged_files_and_scan(qtbot):
         choices={"selected_eeg_files": [path]},
         preview={"selected_eeg_files": []},
     )
-    assert not dialog.pairing.selectors
+    assert not dialog.match.pairing.selectors
     assert not dialog.file_tree.recording_paths()
     assert not dialog.apply_button.isEnabled()

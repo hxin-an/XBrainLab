@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from XBrainLab.ui.components.modal_presentation import show_warning
@@ -35,7 +36,7 @@ class ChannelSelectionDialog(BaseDialog):
 
     """
 
-    def __init__(self, parent, channels: list[str]):
+    def __init__(self, parent: QWidget | None, channels: list[str]) -> None:
         self.channels = [str(channel) for channel in channels]
         self.selected_channels: list[str] = []
 
@@ -51,7 +52,7 @@ class ChannelSelectionDialog(BaseDialog):
             height=500,
         )
 
-    def init_ui(self):
+    def init_ui(self) -> None:
         """Initialize the dialog UI with search bar, channel list, and buttons."""
         self.setObjectName("ChannelSelectionDialog")
         layout = QVBoxLayout(self)
@@ -90,7 +91,7 @@ class ChannelSelectionDialog(BaseDialog):
         layout.addWidget(list_widget, 1)
         self.create_buttons(layout)
 
-    def filter_channels(self, text: str):
+    def filter_channels(self, text: str) -> None:
         """Filter the list widget items based on search text.
 
         Args:
@@ -105,7 +106,7 @@ class ChannelSelectionDialog(BaseDialog):
             if item:
                 item.setHidden(text.lower() not in item.text().lower())
 
-    def create_buttons(self, layout: QVBoxLayout):
+    def create_buttons(self, layout: QVBoxLayout) -> None:
         """Create Select All, Deselect All, and OK/Cancel buttons.
 
         Args:
@@ -139,7 +140,7 @@ class ChannelSelectionDialog(BaseDialog):
         footer.addWidget(buttons)
         layout.addLayout(footer)
 
-    def set_all_checked(self, checked):
+    def set_all_checked(self, checked: bool) -> None:
         """Set the check state for all items in the list.
 
         Args:
@@ -154,7 +155,7 @@ class ChannelSelectionDialog(BaseDialog):
             if item:
                 item.setCheckState(state)
 
-    def accept(self):
+    def accept(self) -> None:
         """Validate selection and accept the dialog."""
         if self.list_widget is None:
             super().accept()
@@ -173,7 +174,7 @@ class ChannelSelectionDialog(BaseDialog):
         self.selected_channels = selected_channels
         super().accept()
 
-    def get_result(self):
+    def get_result(self) -> list[str]:
         """Return the list of selected channel names.
 
         Returns:

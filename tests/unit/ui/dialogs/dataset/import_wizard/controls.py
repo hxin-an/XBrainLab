@@ -4,6 +4,8 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QComboBox,
+    QFileDialog,
+    QFrame,
     QGroupBox,
     QLabel,
     QPushButton,
@@ -22,7 +24,7 @@ def _visible_class_editors(dialog):
         ("DataImportInternalLabelsTable", 3),
         ("DataImportClassMapTable", 1),
     ):
-        table = dialog.event_group.findChild(QWidget, name)
+        table = dialog.match.internal.event_group.findChild(QWidget, name)
         if table is not None:
             grid = table.layout()
             return {
@@ -337,3 +339,96 @@ def _interval_preview(events_path):
             ),
         ],
     }
+
+
+def _open_review(qtbot, dialog):
+    _show_wizard(qtbot, dialog)
+    _show_step(dialog, "Review and Import", qtbot)
+
+
+def _left_hand_preview(*, subject: _Field = "A01", **details):
+    return {
+        "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject=subject)],
+        "class_map": {"769": "left hand"},
+        "event_roles": {"internal_events": "event role candidates"},
+        **details,
+    }
+
+
+def _unlabelled_recording(qtbot):
+    return _make_dialog(
+        qtbot,
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
+        decision="safe",
+    )
+
+
+def _open_labels(qtbot, dialog):
+    _show_step(dialog, "Load Labels", qtbot, show=True)
+
+
+def _choose_file(monkeypatch, path):
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileNames", lambda *_args, **_kwargs: ([path], "")
+    )
+
+
+def _pairing_label_names(dialog):
+    return {
+        combo.itemText(index)
+        for combo in dialog.match.pairing.rows.findChildren(QComboBox)
+        for index in range(combo.count())
+        if combo.itemData(index)
+    }
+
+
+def _nearby_labels(qtbot, count=1, *, summary=True, **fields):
+    folder = "/tmp/source/labels"
+    paths = [f"{folder}/A{index:02}T.mat" for index in range(1, count + 1)]
+    preview: dict[str, object] = {
+        "label_carrier_preview": [
+            {
+                "path": path,
+                "name": Path(path).name,
+                "source_kind": "auto",
+                "source_location": folder,
+                **fields,
+            }
+            for path in paths
+        ]
+    }
+    if summary:
+        preview["summary"] = f"Found 1 EEG file(s) and {count} label/event carrier(s)."
+    return _make_dialog(
+        qtbot,
+        scan_result=_source_scan(["/tmp/source/A01T.gdf"], paths),
+        preview=preview,
+        decision="safe",
+    )
+
+
+def _click_source_row_button(
+    dialog, title: str, button_text: str, *, scope=False
+) -> None:
+    for row in _visible_source_rows(dialog, scope=scope):
+        if title in [label.text() for label in row.findChildren(QLabel)]:
+            [button] = row.findChildren(QPushButton)
+            assert button.text() == button_text
+            button.click()
+            return
+    raise AssertionError(f"No {button_text!r} button found for source row {title!r}")
+
+
+def _visible_group_titles_after_show(qtbot, dialog) -> list[str]:
+    _show_wizard(qtbot, dialog, 960, 640)
+    return _visible_group_titles(dialog)
+
+
+def _visible_source_rows(dialog, *, scope=False) -> list[QFrame]:
+    panel = dialog.step_stack.widget(dialog._step_titles.index("Load Labels"))
+    name = "DataImportSourceScopeRow" if scope else "DataImportSourceRow"
+    return [
+        row
+        for row in dialog.labels.label_source_rows_widget.findChildren(QFrame, name)
+        if row.isVisibleTo(panel)
+    ]

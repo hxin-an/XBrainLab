@@ -312,7 +312,7 @@ def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_pat
     assert review_specs == {dialog.apply_button.text()} == {"Confirm and Import"}
     assert dialog.apply_button.isEnabled()
     assert dialog.apply_button.isVisibleTo(dialog)
-    assert not dialog.review_actions_panel.isVisibleTo(dialog)
+    assert not dialog.review.review_actions_panel.isVisibleTo(dialog)
     vertical = dialog.scroll_area.verticalScrollBar()
     assert vertical is not None
     assert vertical.maximum() == 0
@@ -322,19 +322,19 @@ def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_pat
         tmp_path / "test-review.png",
     )
     assert (
-        dialog.review_grid.cells["Resource check"].summary.text()
+        dialog.review.review_grid.cells["Resource check"].summary.text()
         == "Estimated RAM 2.0 GB / Available RAM 24.0 GB"
     )
     assert "Optional session values were inferred" in (
-        dialog.review_grid.cells["Metadata"].summary.text()
+        dialog.review.review_grid.cells["Metadata"].summary.text()
     )
 
 
 def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
     dialog = _show_review(qtbot)
 
-    summary = dialog.review_grid.cells["Resource check"].summary
-    layout = dialog.review_grid
+    summary = dialog.review.review_grid.cells["Resource check"].summary
+    layout = dialog.review.review_grid
     index = layout.indexOf(summary)
     assert index >= 0
     row = layout.getItemPosition(index)[0]
@@ -343,7 +343,7 @@ def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
     summary.setMinimumHeight(stale_height)
     layout.setRowMinimumHeight(row, stale_height)
 
-    dialog.review_grid.fit_rows()
+    dialog.review.review_grid.fit_rows()
 
     assert summary.minimumHeight() < stale_height
     assert layout.rowMinimumHeight(row) == summary.minimumHeight()
@@ -477,7 +477,7 @@ def test_review_guard_rejects_erased_recipe_summary(qtbot, tmp_path):
 
     screenshot = tmp_path / "erased-recipe.png"
     assert dialog.grab().save(str(screenshot))
-    recipe = dialog.review_grid.cells["Recipe"].summary
+    recipe = dialog.review.review_grid.cells["Recipe"].summary
     with Image.open(screenshot) as captured:
         image = captured.convert("RGB")
     ImageDraw.Draw(image).rectangle(

@@ -27,10 +27,13 @@ from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
 from XBrainLab.ui.dialogs.dataset.internal_event_step import event_count_text
 from XBrainLab.ui.dialogs.dataset.placement_review import PlacementReview
 from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
+    empty_state,
     event_rules_table,
     label_choice_display,
     pairing_header_label,
 )
+
+from .placement_options import TargetEvents
 
 
 class PlacementPanels:
@@ -425,3 +428,74 @@ def _show_format(parent: QWidget) -> None:
     dialog = ConvertedLabelTableDialog(parent)
     dialog.setStyleSheet(parent.styleSheet())
     dialog.exec()
+
+
+FIELD_PAGES = {
+    "time_field": (
+        "Use this when each label row has a time or sample position. "
+        "If rows simply follow EEG events, use EEG event order.",
+        "Time column",
+        "Choose the label-file time field.",
+    ),
+    "interval": (
+        "Use a start field plus duration or end time from the label file.",
+        "Start field",
+        "Choose the interval start field.",
+    ),
+    "event_code": (
+        "Use a code field in the label file to match EEG event codes.",
+        "Label event code field",
+        "Choose the label-file event code field.",
+    ),
+}
+
+
+def field_controls(fields: list[tuple[str, QComboBox]]) -> QGridLayout:
+    controls = QGridLayout()
+    controls.setContentsMargins(0, 0, 0, 0)
+    controls.setHorizontalSpacing(10)
+    controls.setVerticalSpacing(8)
+    for column, (label, combo) in enumerate(fields):
+        controls.addWidget(rule_control(label, combo), 0, column)
+        controls.setColumnStretch(column, 1)
+    return controls
+
+
+def target_page(
+    targets: TargetEvents,
+    selected: set[str],
+    status_text: str,
+    advanced: Callable[[QWidget], None],
+    changed: Callable[[], None],
+) -> tuple[QFrame, dict[str, QCheckBox], QLabel]:
+    page, layout = placement_page(
+        "Target EEG events",
+        "Label rows are assigned in file order across the selected EEG events.",
+    )
+    buttons: dict[str, QCheckBox] = {}
+    choices = targets.choices
+    if choices:
+        layout.addWidget(target_header(advanced))
+        for display, value in choices:
+            row, checkbox = target_row(
+                display,
+                value,
+                value in selected,
+                targets.by_code[value],
+                advanced,
+                changed,
+            )
+            buttons[value] = checkbox
+            layout.addWidget(row)
+    else:
+        layout.addWidget(
+            empty_state(
+                "No EEG event candidates are available yet. Review labels after "
+                "the recording exposes event markers.",
+            )
+        )
+    status = QLabel(status_text)
+    status.setObjectName("DataImportRuleStatus")
+    status.setWordWrap(True)
+    layout.addWidget(status)
+    return page, buttons, status

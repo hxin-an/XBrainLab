@@ -232,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
                 review.resize(QSize(1100, 800))
                 review._go_to_step(review._step_titles.index("Review and Import"))
                 if save:
-                    review.save_recipe_check.setChecked(True)
+                    review.review.save_recipe_check.setChecked(True)
                 _capture(app, review, filename, output_dir=staging_dir)
 
             fixture_evidence_at_end = _fixture_evidence(fixture)

@@ -45,7 +45,7 @@ class SourceSummary:
 
     def __init__(
         self, scan: dict[str, Any], preview: dict[str, Any], choices: dict[str, Any]
-    ):
+    ) -> None:
         self.scan_result = scan
         self.preview = preview
         self.recordings = reviewed_recordings(scan, preview, choices)

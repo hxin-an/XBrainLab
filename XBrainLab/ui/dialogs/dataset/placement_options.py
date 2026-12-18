@@ -18,7 +18,7 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import label_choice_display
 class TargetEvents:
     """Index the recording evidence once, independently of editable roles."""
 
-    def __init__(self, payload: dict[str, Any]):
+    def __init__(self, payload: dict[str, Any]) -> None:
         self.by_code: dict[str, dict[str, Any]] = {}
         # A code may occur in several evidence groups. Retain its first
         # counts but use the highest display priority across the groups.
@@ -123,8 +123,10 @@ class TargetEvents:
 class PlacementOptions:
     """Rebuild derived choices when the user changes the visible carrier set."""
 
-    def __init__(self, plans: dict[str, CarrierPlacementDraft], targets: TargetEvents):
-        self._carrier_plans = plans
+    def __init__(
+        self, plans: dict[str, CarrierPlacementDraft], targets: TargetEvents
+    ) -> None:
+        self.plans = plans
         self.targets = targets
         self.label_rows = self._active_label_row_count()
         self.target_codes = self._default_event_order_target_codes()
@@ -169,7 +171,7 @@ class PlacementOptions:
         selected_field: str,
     ) -> dict[str, Any]:
         first: dict[str, Any] = {}
-        for draft in self._carrier_plans.values():
+        for draft in self.plans.values():
             raw = draft.original.get("label_field_recommendation")
             if (
                 not isinstance(raw, dict)
@@ -232,7 +234,7 @@ class PlacementOptions:
         return copy.get(reason_code, "Recommended from the selected BIDS data.")
 
     def bids_class_names_need_review(self) -> bool:
-        for draft in self._carrier_plans.values():
+        for draft in self.plans.values():
             original = draft.original
             if "selected_label_field_levels_available" in original:
                 semantics_available = (
@@ -305,7 +307,7 @@ class PlacementOptions:
         return choices or [("Needs review", "")]
 
     def inferred_time_model_for_anchor(self, anchor: str) -> str:
-        first = next(iter(self._carrier_plans.values()), None)
+        first = next(iter(self.plans.values()), None)
         common = self.common_carrier_value("time_model")
         allowed = {value for _display, value in self.time_model_choices()}
         return CarrierPlacementDraft.anchor_time_model(
@@ -320,7 +322,7 @@ class PlacementOptions:
         candidate_key: str,
     ) -> list[tuple[str, str]]:
         values: list[str] = []
-        for draft in self._carrier_plans.values():
+        for draft in self.plans.values():
             values.append(str(draft.reviewed.get(selected_key) or ""))
             values.extend(choice_strings(draft.reviewed.get(candidate_key)))
         return [
@@ -341,7 +343,7 @@ class PlacementOptions:
     def _carrier_values(self, field: str) -> set[str]:
         return {
             value
-            for draft in self._carrier_plans.values()
+            for draft in self.plans.values()
             if (value := str(draft.reviewed.get(field) or "").strip())
         }
 
@@ -352,7 +354,7 @@ class PlacementOptions:
     def _active_label_row_count(self) -> int | None:
         counts = [
             count
-            for draft in self._carrier_plans.values()
+            for draft in self.plans.values()
             if (count := int_value(draft.original.get("label_row_count"))) is not None
             and count >= 0
         ]
@@ -361,7 +363,7 @@ class PlacementOptions:
     def _default_event_order_target_codes(self) -> list[str]:
         """Derive defaults only when the set of visible carriers changes."""
         values: dict[str, None] = {}
-        for draft in self._carrier_plans.values():
+        for draft in self.plans.values():
             raw = draft.reviewed.get("selected_target_event_codes")
             if isinstance(raw, (list, tuple, set)):
                 for value in raw:

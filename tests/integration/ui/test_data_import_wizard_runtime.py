@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QComboBox, QFileDialog, QLabel, QLineEdit
 
 from tests.integration.data_interpretation_support import execute_ok
 from tests.integration.ui.data_import_wizard_harness import (
+    build_dataset_panel,
     open_review_dialog,
     replace_line_edit_text,
     select_combo_data,
@@ -24,6 +25,7 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
+    get_application_service,
 )
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
@@ -99,11 +101,11 @@ def test_load_label_folder_rescan_selects_loaded_labels_for_matching(
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
 
-    assert dialog.label_source_mode_combo.currentData() == "loaded_label_files"
-    assert dialog.pairing_card.isVisibleTo(dialog)
-    assert "1/1 EEG files paired" in dialog.pairing.summary.text()
+    assert dialog.match.label_source_mode_combo.currentData() == "loaded_label_files"
+    assert dialog.match.pairing_card.isVisibleTo(dialog)
+    assert "1/1 EEG files paired" in dialog.match.pairing.summary.text()
     assert label_file.name in "\n".join(
-        combo.currentText() for combo in dialog.pairing.selectors.values()
+        combo.currentText() for combo in dialog.match.pairing.selectors.values()
     )
 
 
@@ -148,8 +150,10 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
     _show_step(dialog, "Match Labels")
     # Editing a display title must preserve the backend refresh and resume target.
     dialog._step_titles[dialog.step_stack.currentIndex()] = "Assign classes"
-    dialog.scroll_area.ensureWidgetVisible(dialog.rule_label_field_combo)
-    select_combo_data(dialog.rule_label_field_combo, "value")
+    dialog.scroll_area.ensureWidgetVisible(
+        dialog.match.placement.rule_label_field_combo
+    )
+    select_combo_data(dialog.match.placement.rule_label_field_combo, "value")
     qtbot.mouseClick(dialog.next_button, Qt.MouseButton.LeftButton)
     qtbot.wait(0)
 
@@ -170,7 +174,7 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
             size=None,
         )
         qtbot.wait(0)
-        editor = refreshed.event_value_editor
+        editor = refreshed.match.event_value_editor
         assert editor is not None and editor.isVisibleTo(refreshed)
         values = [
             label.text()
@@ -218,3 +222,53 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
         assert {path: path.read_bytes() for path in source_bytes} == source_bytes
     finally:
         service.close()
+
+
+def test_import_busy_tracks_new_publication_without_disabling_cancel(
+    qtbot, tmp_path: Path
+) -> None:
+    """Render the imported capability before releasing the original busy lease."""
+    from tests.integration.data_interpretation_support import (
+        import_recording_through_interpretation,
+    )
+
+    host, panel, runtime = build_dataset_panel(qtbot)
+    service = get_application_service(host.study)
+    coordinator = panel.action_handler._data_interpretation
+    sidebar = panel.sidebar
+    assert not sidebar.chan_select_btn.isEnabled()
+    sidebar.import_cancel_btn.setEnabled(True)
+    source_path = tmp_path / "busy-render_raw.fif"
+    mne.io.RawArray(
+        np.zeros((2, 256)),
+        mne.create_info(["C3", "C4"], sfreq=128, ch_types="eeg"),
+        verbose=False,
+    ).save(source_path, overwrite=True, verbose=False)
+
+    coordinator.surface.set_busy(True)
+    try:
+        assert sidebar.import_cancel_btn.isEnabled()
+        assert not sidebar.import_btn.isEnabled()
+        assert not panel.table.isEnabled()
+        assert import_recording_through_interpretation(service, source_path).ok
+        publication = service.get_view_publication()
+        assert publication.effective_capabilities.get("preprocess").enabled
+        qtbot.waitUntil(
+            lambda: panel._last_application_revision == publication.revision,
+            timeout=3_000,
+        )
+        assert sidebar.import_cancel_btn.isEnabled()
+        assert all(
+            not button.isEnabled()
+            for button in sidebar._action_buttons
+            if button is not sidebar.import_cancel_btn
+        )
+        assert not panel.table.isEnabled()
+    finally:
+        coordinator.surface.set_busy(False)
+        runtime.close()
+
+    assert sidebar.chan_select_btn.isEnabled()
+    assert sidebar.import_btn.isEnabled()
+    assert panel.table.isEnabled()
+    assert sidebar.import_cancel_btn.isEnabled()

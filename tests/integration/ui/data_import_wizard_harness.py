@@ -351,9 +351,9 @@ class SuggestedLabelWizardDriver:
             if not modal.apply_button.isEnabled():
                 self._fail(
                     "Confirm and Import is disabled for suggested defaults: "
-                    f"submission={modal._review_render().submission!r}; "
+                    f"submission={modal.review.render().submission!r}; "
                     f"choices={modal.get_result().get('choices')!r}; "
-                    f"placement={modal._review_label_placement_text()!r}",
+                    f"placement={modal.match.placement_text()!r}",
                     modal,
                 )
                 return
@@ -371,7 +371,7 @@ def complete_event_values(
     scroll_to_use: bool = False,
 ) -> None:
     """Exercise one visible role, use and class editor for each expected raw value."""
-    editor = dialog.event_value_editor
+    editor = dialog.match.event_value_editor
     assert editor is not None and editor.isVisibleTo(dialog)
     values = [
         decision_value_text(label)
@@ -399,9 +399,9 @@ def complete_event_values(
 
 
 def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> None:
-    if dialog.label_source_mode_combo.currentData() != "loaded_label_files":
-        select_combo_data(dialog.label_source_mode_combo, "loaded_label_files")
-    editor = dialog.event_value_editor
+    if dialog.match.label_source_mode_combo.currentData() != "loaded_label_files":
+        select_combo_data(dialog.match.label_source_mode_combo, "loaded_label_files")
+    editor = dialog.match.event_value_editor
     if editor is None or not editor.isVisibleTo(dialog):
         raise AssertionError("OpenNeuro Match Labels did not expose value decisions.")
     expected = {

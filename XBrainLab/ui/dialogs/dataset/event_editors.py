@@ -55,7 +55,7 @@ class EventEditors:
         preview: dict[str, Any],
         choices: dict[str, Any],
         changed: Callable[[], None],
-    ):
+    ) -> None:
         self.preview = preview
         self._saved_class_names = _nonblank_mapping(choices.get("class_map"))
         self._saved_roles = _nonblank_mapping(choices.get("event_roles"))

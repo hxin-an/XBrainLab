@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtGui import QResizeEvent, QShowEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -365,14 +365,14 @@ class ImportWizardFrame(BaseDialog):
             for label in self.step_labels:
                 label.updateGeometry()
 
-    def resizeEvent(self, event):  # noqa: N802
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._sync_step_label_text()
         if hasattr(self, "scroll_area"):
             self._fit_trees()
             self._sync_scroll_policy()
 
-    def showEvent(self, event):  # noqa: N802
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
         super().showEvent(event)
         self._sync_step_dialog_geometry()
         QTimer.singleShot(0, self._fit_trees)

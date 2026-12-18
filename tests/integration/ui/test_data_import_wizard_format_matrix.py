@@ -65,7 +65,7 @@ def test_real_recording_format_warning_reaches_eeg_review_row(
             choices={"skip_labels": True},
         )
         dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-        summary = dialog.review_grid.cells["EEG data"].summary
+        summary = dialog.review.review_grid.cells["EEG data"].summary
         qtbot.waitUntil(summary.isVisible)
         scroll = dialog.scroll_area
         scroll.ensureWidgetVisible(summary)
@@ -169,7 +169,7 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
         assert visible_step_text(dialog).strip()
         assert _nested_tree_scrollbars_are_disabled(dialog)
         if expected_title == "Match Labels":
-            editor = dialog.event_value_editor
+            editor = dialog.match.event_value_editor
             assert editor is not None
             assert editor.unresolved_values() == [
                 "show_stimulus",

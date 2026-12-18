@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -25,7 +26,9 @@ class DataInterpretationLoadingDialog(BaseDialog):
 
     retry_requested = pyqtSignal()
 
-    def __init__(self, parent=None, *, initial_step: str = "") -> None:
+    def __init__(
+        self, parent: QWidget | None = None, *, initial_step: str = ""
+    ) -> None:
         self.initial_step = str(initial_step or "").strip()
         self.cancelled_by_user = False
         self.step_labels: list[QLabel] = []
@@ -150,11 +153,11 @@ class DataInterpretationLoadingDialog(BaseDialog):
     def get_result(self) -> dict[str, bool]:
         return {"cancelled": self.cancelled_by_user}
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._sync_step_text()
 
-    def showEvent(self, event) -> None:  # noqa: N802
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
         super().showEvent(event)
         self._sync_step_text()
 

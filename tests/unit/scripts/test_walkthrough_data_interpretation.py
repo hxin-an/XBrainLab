@@ -118,19 +118,19 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
     dialog = _review_dialog(
         qtbot, [_RUN_1, _RUN_2], preview, decision="needs_confirmation"
     )
-    tree = dialog.event_tree
+    tree = dialog.match.internal.event_tree
     assert tree.topLevelItemCount() == 1
     role_item = tree.topLevelItem(0)
     assert role_item is not None
     assert role_item.toolTip(0) == "Source event field: trial_type"
     assert role_item.text(0) == "Trial type"
-    role_selector = dialog.event_tree.itemWidget(role_item, 2)
+    role_selector = dialog.match.internal.event_tree.itemWidget(role_item, 2)
     assert isinstance(role_selector, QComboBox)
     assert role_selector.currentData() == "class label candidate"
 
     apply_review_choices(dialog)
 
-    visible_selector = dialog.pairing.selectors[Path(_RUN_2).name]
+    visible_selector = dialog.match.pairing.selectors[Path(_RUN_2).name]
     assert isinstance(visible_selector, QComboBox)
     assert visible_selector.currentData() == _LABEL_PATH
     expected_rows = [["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"]]
@@ -154,7 +154,7 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
         assert dialog.preview["selected_eeg_files"] == [_RUN_2]
     assert role_selector.currentData() == "class label candidate"
     assert ["Trial type", "event use", "Class label candidate"] in tree_rows(
-        dialog.event_tree
+        dialog.match.internal.event_tree
     )
     assert dialog.get_result()["choices"].get("event_roles", {}) == {}
 
@@ -165,7 +165,7 @@ def test_trial_type_role_uses_source_identity_over_display_text(qtbot):
         [_RUN_2],
         {"event_roles": {"trial_type": "ignored", "response": "ignored"}},
     )
-    tree = dialog.event_tree
+    tree = dialog.match.internal.event_tree
     source, other = tree.topLevelItem(0), tree.topLevelItem(1)
     assert source is not None and other is not None
     other.setText(0, "trial_type")
@@ -218,7 +218,7 @@ def _assert_resolved_classes(choices):
 
 def test_walkthrough_does_not_substitute_an_unrelated_label_file(qtbot):
     dialog = _event_review(qtbot, _CLASS_NAMES, count=3, raw_file=_RUN_2, carrier={})
-    selector = dialog.pairing.selectors[Path(_RUN_2).name]
+    selector = dialog.match.pairing.selectors[Path(_RUN_2).name]
     selector.setItemData(selector.findData(_LABEL_PATH), "/tmp/source/other.tsv")
     with pytest.raises(RuntimeError, match=r"events\.tsv"):
         apply_review_choices(dialog)
@@ -260,7 +260,13 @@ def test_apply_review_choices_checks_walkthrough_event_values(qtbot, other_value
             "granularity": "event",
         },
     )
-    editor = dialog.event_value_editor
+    role = dialog.match.placement.rule_use_as_combo
+    assert not role.isVisibleTo(dialog)
+    original = role.currentData()
+    advanced = dialog.match.match_advanced_toggle
+    changes: list[bool] = []
+    advanced.toggled.connect(changes.append)
+    editor = dialog.match.event_value_editor
     assert editor is not None
     assert editor.unresolved_values() == ["left", other_value]
     if other_value != "right":
@@ -270,6 +276,8 @@ def test_apply_review_choices_checks_walkthrough_event_values(qtbot, other_value
         return
 
     apply_review_choices(dialog)
+    assert changes == [True, False]
+    assert role.currentData() == original
     assert editor.unresolved_values() == []
     _assert_resolved_classes(dialog.get_result()["choices"])
 

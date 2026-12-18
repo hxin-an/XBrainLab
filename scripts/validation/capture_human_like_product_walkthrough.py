@@ -963,14 +963,14 @@ class _Walkthrough:
             "data_interpretation_review_and_import",
             lambda: {
                 "apply_enabled": dialog.apply_button.isEnabled(),
-                "save_recipe_selected": dialog.save_recipe_check.isChecked(),
+                "save_recipe_selected": dialog.review.save_recipe_check.isChecked(),
                 "review_summary_rows": review_summary_rows(dialog),
             },
             step="Review and Import",
         )
-        if dialog.save_recipe_check.isChecked():
+        if dialog.review.save_recipe_check.isChecked():
             raise RuntimeError("Save recipe must remain optional by default.")
-        dialog.save_recipe_check.click()
+        dialog.review.save_recipe_check.click()
         if not dialog.get_result().get("save_recipe"):
             raise RuntimeError(
                 "Step 5 did not preserve the explicit Save recipe choice."

@@ -16,7 +16,7 @@ from XBrainLab.backend.load_data.path_identity import (
 class RecordingMetadataTable(QTreeWidget):
     """Keep edits attached to recording identities when filenames are identical."""
 
-    def __init__(self, preview: Any, files: list[str], overrides: Any):
+    def __init__(self, preview: Any, files: list[str], overrides: Any) -> None:
         super().__init__()
         self.setHeaderLabels(["File", *(field.title() for field in RECORDING_ENTITIES)])
         self.setMinimumHeight(160)

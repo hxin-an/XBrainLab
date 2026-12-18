@@ -399,7 +399,7 @@ def _prepare_capture(
     if spec.expanded_advanced_details and isinstance(
         widget, DataInterpretationPreviewDialog
     ):
-        widget.match_advanced_toggle.click()
+        widget.match.match_advanced_toggle.click()
         app.processEvents()
         _settle_window_for_capture(widget)
 

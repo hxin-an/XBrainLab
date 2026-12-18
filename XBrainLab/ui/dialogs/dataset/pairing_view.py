@@ -30,7 +30,7 @@ class PairingView:
         layout: QVBoxLayout,
         recordings: dict[str, str],
         changed: Callable[[], None],
-    ):
+    ) -> None:
         self.selectors: dict[str, QComboBox] = {}
         self.badges: dict[str, QLabel] = {}
         self._recordings = recordings
