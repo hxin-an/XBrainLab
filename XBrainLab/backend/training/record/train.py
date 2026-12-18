@@ -7,13 +7,14 @@ import time
 from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
 
 from ...dataset.dataset import Dataset
 from ...evaluation.results import EVALUATION_SPLITS
+from ...saliency.methods import SALIENCY_METHOD_STORE_NAMES
 from ...splitting.config import DataSplittingConfig
 from ...utils import get_random_state, set_random_state
 from ...utils.filesystem_identity import (
@@ -33,6 +34,7 @@ from ..option import (
 )
 from ._training_metadata import (
     _disabled_early_stopping,
+    _EarlyStopping,
     _normalize_model_identity,
     _off_class_weighting,
     _validate_loaded_model_identity,
@@ -65,7 +67,7 @@ class _TrainingStats(NamedTuple):
     epoch: int
     model_identity: dict[str, str] | None
     class_weighting: dict[str, object]
-    early_stopping: dict[str, object]
+    early_stopping: _EarlyStopping
 
 
 def _serialize_history(
@@ -337,7 +339,7 @@ class TrainRecord:
         for key in RecordKey():
             self.best_record[f"best_val_{key}"] = None
             self.best_record[f"best_val_{key}_epoch"] = None
-        self.early_stopping = {
+        self.early_stopping: _EarlyStopping = {
             **_disabled_early_stopping(),
             "enabled": getattr(self.option, "early_stopping_enabled", False),
             "patience": getattr(self.option, "early_stopping_patience", 3),
@@ -489,21 +491,17 @@ class TrainRecord:
         """
         return (
             self.get_epoch() >= self.option.epoch
-            or bool(
-                getattr(self, "early_stopping", _disabled_early_stopping()).get(
-                    "stopped_early", False
-                )
-            )
+            or bool(getattr(self, "early_stopping", {}).get("stopped_early", False))
         ) and self.eval_record is not None
 
     def _append_record(self, val: Any, arr: list) -> None:
         """Append one value while the caller owns the mutation interval."""
-        while len(arr) < self.epoch:
-            arr.append(None)
         if len(arr) > self.epoch:
             arr[self.epoch] = val
-        elif len(arr) == self.epoch:
-            arr.append(val)
+            return
+        while len(arr) < self.epoch:
+            arr.append(None)
+        arr.append(val)
 
     def update_validation(self, result: dict[str, float | None]) -> None:
         """Capture the model once per epoch, even when several metrics improve."""
@@ -552,8 +550,8 @@ class TrainRecord:
 
     def observe_early_stopping(self) -> bool:
         """Update this repeat's stopping state from its latest validation value."""
-        enabled = cast(bool, self.early_stopping["enabled"])
-        if not enabled:
+        stopping = self.early_stopping
+        if not stopping["enabled"]:
             return False
         metric = self._validation_metric()
         if metric is None or not self.val[metric]:
@@ -561,32 +559,25 @@ class TrainRecord:
         value = self.val[metric][-1]
         if value is None:
             return False
-        best = cast(float | None, self.early_stopping["best_value"])
-        min_delta = cast(float, self.early_stopping["min_delta"])
+        best = stopping["best_value"]
+        min_delta = stopping["min_delta"]
         improves = best is None or (
-            value < float(best) - min_delta
+            value < best - min_delta
             if metric == RecordKey.LOSS
-            else value > float(best) + min_delta
+            else value > best + min_delta
         )
         with self._state_mutation():
             if improves:
-                self.early_stopping["best_value"] = float(value)
-                self.early_stopping["best_epoch"] = self.get_epoch()
-                self.early_stopping["consecutive_non_improvements"] = 0
+                stopping["best_value"] = float(value)
+                stopping["best_epoch"] = self.get_epoch()
+                stopping["consecutive_non_improvements"] = 0
                 return False
-            consecutive_non_improvements = (
-                cast(int, self.early_stopping["consecutive_non_improvements"]) + 1
-            )
-            self.early_stopping["consecutive_non_improvements"] = (
-                consecutive_non_improvements
-            )
-            if consecutive_non_improvements >= cast(
-                int, self.early_stopping["patience"]
-            ):
-                self.early_stopping["stopped_early"] = True
-                self.early_stopping["stop_epoch"] = self.get_epoch()
-                return True
-        return False
+            stopping["consecutive_non_improvements"] += 1
+            if stopping["consecutive_non_improvements"] < stopping["patience"]:
+                return False
+            stopping["stopped_early"] = True
+            stopping["stop_epoch"] = self.get_epoch()
+            return True
 
     def update_train(self, test_result: dict[str, float | None]) -> None:
         """Append training statistics for the current epoch.
@@ -903,13 +894,7 @@ class TrainRecord:
             seen.add(id(candidate))
             if any(
                 bool(getattr(candidate, attribute, None))
-                for attribute in (
-                    "gradient",
-                    "gradient_input",
-                    "smoothgrad",
-                    "smoothgrad_sq",
-                    "vargrad",
-                )
+                for attribute in SALIENCY_METHOD_STORE_NAMES.values()
             ):
                 return candidate
         return self.eval_record

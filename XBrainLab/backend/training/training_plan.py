@@ -35,8 +35,7 @@ from .evaluator import Evaluator
 from .model_holder import ModelHolder
 from .option import (
     TrainingOption,
-    class_weighting_request,
-    resolve_class_weighting,
+    fold_class_weighting,
 )
 from .record import EvalRecord, TrainRecord
 from .saliency_update import PreparedSaliencyUpdate, SaliencySource, SaliencyUpdatePlan
@@ -217,23 +216,13 @@ class TrainingPlanHolder:
             self.dataset.val_mask
         ):
             raise ValueError("Early stopping requires a validation split")
-        epochs = self.dataset.get_epoch_data()
-        class_map = dict(epochs.get_label_map())
-        weighting = resolve_class_weighting(
-            mode=self.option.class_weight_mode,
-            custom_class_weights=self.option.custom_class_weights,
-            class_map_fingerprint_value=self.option.class_map_fingerprint,
-            class_map=class_map,
-            labels=epochs.get_label_list(),
-            train_mask=self.dataset.train_mask,
-        )
-        requested = class_weighting_request(self.option, class_map=class_map)
+        requested, weighting = fold_class_weighting(self.option, self.dataset)
 
         # Human-readable time plus random identity prevents concurrent collisions.
         timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.plan_id = f"{timestamp}-{uuid4().hex[:12]}"
 
-        self.train_record_list = []
+        self.train_record_list: list[TrainRecord] = []
         self._state_tracker: TrainingStateTracker | None = None
         self._interrupt = threading.Event()
         self.error: str | None = None
@@ -241,24 +230,11 @@ class TrainingPlanHolder:
         for i in range(self.option.repeat_num):
             seed = self.option.get_seed_for_repeat(i)
             self._apply_repeat_seed(seed)
-            try:
-                model = self.model_holder.get_model(epochs.get_model_args())
-            except (RuntimeError, ValueError) as e:
-                # Catch both RuntimeError (from PyTorch) and ValueError (from our
-                # validation)
-                if "Output size is too small" in str(
-                    e,
-                ) or "Epoch duration is too short" in str(e):
-                    model_name = self.model_holder.target_model.__name__
-                    raise ValueError(
-                        f"Failed to create model '{model_name}': {e!s}",
-                    ) from e
-                raise
             self.train_record_list.append(
                 TrainRecord(
                     repeat=i,
                     dataset=self.dataset,
-                    model=model,
+                    model=self._create_training_model(),
                     option=self.option,
                     seed=seed,
                     plan_id=self.plan_id,
@@ -267,6 +243,19 @@ class TrainingPlanHolder:
                     class_weighting_requested=requested,
                 ),
             )
+
+    def _create_training_model(self) -> torch.nn.Module:
+        try:
+            return self.model_holder.get_model(
+                self.dataset.get_epoch_data().get_model_args()
+            )
+        except (RuntimeError, ValueError) as exc:
+            if "Output size is too small" in str(
+                exc
+            ) or "Epoch duration is too short" in str(exc):
+                name = self.model_holder.target_model.__name__
+                raise ValueError(f"Failed to create model '{name}': {exc}") from exc
+            raise
 
     @staticmethod
     def _apply_repeat_seed(seed: int) -> None:
@@ -386,11 +375,9 @@ class TrainingPlanHolder:
             for i in range(self.option.repeat_num):
                 if self._interrupt.is_set():
                     break
-                with self._state_mutation():
-                    self.status = Status.INIT.value.format(
-                        self.train_record_list[i].get_name(),
-                    )
                 train_record = self.train_record_list[i]
+                with self._state_mutation():
+                    self.status = Status.INIT.value.format(train_record.get_name())
                 if train_record.is_finished():
                     continue
                 self.train_one_repeat(train_record)
@@ -539,9 +526,7 @@ class TrainingPlanHolder:
         criterion = train_record.criterion
         with self._state_mutation():
             self.status = Status.TRAIN.value.format(train_record.get_name())
-        while train_record.epoch < self.option.epoch:
-            if self._interrupt.is_set():
-                break
+        while train_record.epoch < self.option.epoch and not self._interrupt.is_set():
             if train_loader is None:
                 raise ValueError("train_loader cannot be None during training loop")
             self.train_one_epoch(
@@ -552,9 +537,7 @@ class TrainingPlanHolder:
                 criterion,
                 train_record,
             )
-            if self._interrupt.is_set():
-                break
-            if train_record.observe_early_stopping():
+            if self._interrupt.is_set() or train_record.observe_early_stopping():
                 break
 
         if (
@@ -564,6 +547,16 @@ class TrainingPlanHolder:
             train_record.export_checkpoint()
             return
 
+        self._evaluate_repeat(train_record, train_loader, val_loader, test_loader)
+
+    def _evaluate_repeat(
+        self,
+        train_record: TrainRecord,
+        train_loader: torch_data.DataLoader | None,
+        val_loader: torch_data.DataLoader | None,
+        test_loader: torch_data.DataLoader | None,
+    ) -> None:
+        """Publish all predictions from the same held-out checkpoint."""
         with self._state_mutation():
             self.status = Status.EVAL.value.format(train_record.get_name())
         try:

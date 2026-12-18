@@ -94,16 +94,20 @@ def parse_optimizer_param(
     if isinstance(default, bool):
         raise OptimizerParameterError(parameter_name, "enter True or False.")
 
-    if isinstance(default, tuple):
+    if isinstance(default, tuple) or (default is None and text.startswith("(")):
         return _parse_numeric_tuple(parameter_name, text)
+    return _parse_optimizer_number(parameter_name, text, parameter)
+
+
+def _parse_optimizer_number(
+    parameter_name: str, text: str, parameter: inspect.Parameter
+) -> int | float:
+    default = parameter.default
     if isinstance(default, float) or (
         isinstance(default, int)
         and _optimizer_parameter_accepts_float(parameter.annotation)
     ):
         return _parse_finite_float(parameter_name, text)
-    if default is None and text.startswith("("):
-        return _parse_numeric_tuple(parameter_name, text)
-
     try:
         return int(text)
     except ValueError as exc:

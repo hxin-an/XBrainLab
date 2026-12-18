@@ -107,6 +107,18 @@ class DatasetStateSnapshot:
     last_split_attempt: dict[str, Any] = field(default_factory=dict)
 
 
+def has_validation_samples(dataset: DatasetStateSnapshot) -> bool:
+    """A materialized split supersedes its preview, even when the count is zero."""
+    if dataset.split_materialized:
+        summary, key = dataset.active_split_summary, "val_count"
+    elif dataset.split_spec_saved:
+        summary, key = dataset.split_preview_summary, "validation_count"
+    else:
+        return False
+    count = summary.get(key) if isinstance(summary, dict) else None
+    return type(count) is int and count > 0
+
+
 @dataclass(frozen=True)
 class TrainingStateSnapshot:
     """Snapshot of model/training configuration and runtime status."""

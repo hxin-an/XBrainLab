@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from torch import Generator, randperm
+from torch import Generator, randperm  # pyright: ignore[reportPrivateImportUsage]
 
 from tests.unit.backend.training import plan_fixtures
 from tests.unit.backend.training.plan_fixtures import (
@@ -1683,6 +1683,66 @@ def test_training_plan_holder_init_error(
         TrainingPlanHolder(ModelHolder(fail_model, {}), dataset, training_option, {})
 
 
+def test_early_stop_reopens_selected_checkpoint_and_all_splits(training_option):
+    """A tied validation score stops training but selects the latest checkpoint."""
+    labels = np.array([0, 1, 1, 0, 1, 0, 1])
+    data = plan_fixtures.binary_dataset("early-stop", np.eye(2)[labels, None], labels)
+    data.train_mask[:3] = True
+    data.val_mask[3:5] = True
+    data.test_mask[5:] = True
+    data.remaining_mask[:] = False
+    training_option.repeat_num = 1
+    training_option.bs = 3
+    training_option.evaluation_option = TrainingEvaluation.VAL_ACC
+    training_option.early_stopping_enabled = True
+    training_option.early_stopping_patience = 1
+    training_option.class_weight_mode = ClassWeightMode.BALANCED
+    training_option.class_map_fingerprint = class_map_fingerprint(
+        data.get_epoch_data().get_label_map()
+    )
+    manager = TrainingManager()
+    manager.apply_configuration(
+        model_holder=ModelHolder(plan_fixtures.TinyClassifier, {}),
+        training_option=training_option,
+    )
+    manager.generate_plan([data])
+    manager.train()
+    assert manager.get_training_terminal_outcome().successful
+    (holder,) = manager.get_training_plan_holders_snapshot()
+    (record,) = holder.get_plans()
+    assert record.get_epoch() == 2
+    assert record.early_stopping["best_epoch"] == 1
+    before = record.get_eval_record()
+    assert before is not None
+    assert before.evaluation_split == "test"
+    assert holder.get_saliency_evaluation_split(record) == "test"
+
+    record.load()
+    assert record.is_finished()
+    assert record.early_stopping["stop_epoch"] == 2
+    assert record.criterion.weight is not None
+    assert record.criterion.weight.tolist() == pytest.approx([1.5, 0.75])
+    assert record.get_available_evaluation_splits() == [
+        "test",
+        "training",
+        "validation",
+    ]
+    reopened = record.get_eval_record()
+    assert reopened is not None
+    assert reopened is not before
+    assert reopened is record.get_evaluation_record_for_split("test")
+    assert holder.get_saliency_evaluation_split(record) == "test"
+    np.testing.assert_array_equal(reopened.output, before.output)
+    np.testing.assert_array_equal(reopened.label, [0, 1])
+
+    row = project_training_history_rows(
+        [{"plan": holder, "record": record, "run_name": "Repeat-0"}]
+    )[0]
+
+    assert row["status"] == "Completed early"
+    assert "selected checkpoint epoch 2" in row["status_detail"]
+
+
 def test_early_stopping_strict_min_delta_and_none_auc_hold_counter(base_holder):
     """Early stopping uses validation observations, not checkpoint tie rules."""
     option = base_holder.option
@@ -1712,31 +1772,3 @@ def test_early_stopping_strict_min_delta_and_none_auc_hold_counter(base_holder):
     assert record.observe_early_stopping() is True
     assert record.early_stopping["stopped_early"] is True
     assert record.early_stopping["best_epoch"] == 1
-
-
-def test_early_stop_history_uses_checkpoint_tie_epoch_not_monitor_epoch(base_holder):
-    option = base_holder.option
-    option.evaluation_option = TrainingEvaluation.VAL_LOSS
-    record = base_holder.get_plans()[0]
-    record.early_stopping.update(
-        enabled=True,
-        stopped_early=True,
-        best_value=0.5,
-        best_epoch=1,
-        consecutive_non_improvements=1,
-        stop_epoch=2,
-    )
-    record.update_validation({RecordKey.LOSS: 0.5})
-    record.step()
-    record.update_validation({RecordKey.LOSS: 0.5})
-    record.step()
-    record.eval_record = prediction_record(
-        np.arange(CLASS_NUM), np.eye(CLASS_NUM), split="test"
-    )
-
-    row = project_training_history_rows(
-        [{"plan": base_holder, "record": record, "run_name": "Repeat-0"}]
-    )[0]
-
-    assert row["status"] == "Completed early"
-    assert "selected checkpoint epoch 2" in row["status_detail"]

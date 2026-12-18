@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -175,6 +176,19 @@ def _complete_batch(
     return True
 
 
+def _publication_scope(
+    first: SaliencyUpdatePlan | None,
+) -> AbstractContextManager[bool | None]:
+    """Compare the shared generation at the last moment before publication."""
+    if first is None:
+        return nullcontext()
+    if first.tracker is None:
+        return first.holder._state_mutation()
+    if first.tracker_generation is None:
+        raise StaleSaliencyUpdateError
+    return first.tracker.mutation_if_current(first.tracker_generation)
+
+
 def publish_prepared_saliency_updates(
     updates: list[PreparedSaliencyUpdate],
     *,
@@ -188,27 +202,17 @@ def publish_prepared_saliency_updates(
             "Saliency unavailable: incomplete evaluation coverage."
         )
     manager_params_copy = dict(manager_params or {})
-    if not updates:
-        if publish_manager_params is not None:
-            publish_manager_params(manager_params_copy)
-        return
-
-    first = updates[0].plan
-    if any(update.plan.tracker is not first.tracker for update in updates):
+    first = updates[0].plan if updates else None
+    if first is not None and any(
+        update.plan.tracker is not first.tracker for update in updates
+    ):
         raise RuntimeError("Saliency updates do not share one state tracker")
 
     holder_params = [dict(update.plan.saliency_params) for update in updates]
     for update in updates:
         update.plan.require_current()
 
-    if first.tracker is None:
-        mutation = first.holder._state_mutation()
-    elif first.tracker_generation is not None:
-        mutation = first.tracker.mutation_if_current(first.tracker_generation)
-    else:
-        raise StaleSaliencyUpdateError
-
-    with mutation as current:
+    with _publication_scope(first) as current:
         if current is False:
             raise StaleSaliencyUpdateError
         for update in updates:

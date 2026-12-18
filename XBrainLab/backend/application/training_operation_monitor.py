@@ -148,12 +148,7 @@ class TrainingOperationMonitor:
                     ),
                     message=f"Saliency generation {generation}",
                 )
-            while True:
-                shutdown = self._shutdown_snapshot()
-                if shutdown.fenced or shutdown.closing or shutdown.closed:
-                    break
-                if self._training_runtime.wait_for_saliency_delivery(timeout=0.25):
-                    break
+            self._wait_for_saliency_delivery()
             status = self._training_runtime.saliency_status()
             if status.generation != generation:
                 return OwnedWorkPhase.FAILED, stale
@@ -167,6 +162,15 @@ class TrainingOperationMonitor:
             )
 
         self._finish_monitor(operation_id, wait_for_result)
+
+    def _wait_for_saliency_delivery(self) -> None:
+        """Stop waiting when shutdown fences further observer callbacks."""
+        while True:
+            shutdown = self._shutdown_snapshot()
+            if shutdown.fenced or shutdown.closing or shutdown.closed:
+                return
+            if self._training_runtime.wait_for_saliency_delivery(timeout=0.25):
+                return
 
     def _monitor_training(
         self, operation_id: str, run: TrainingRunIdentity | None

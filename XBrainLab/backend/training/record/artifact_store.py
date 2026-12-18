@@ -96,17 +96,17 @@ def _cleanup_temporary(
 def _encode_json_value(value: object, *, location: str) -> object:
     if isinstance(value, np.generic):
         value = cast(np.generic, value).item()
-    if value is None or isinstance(value, (bool, int, str)):
+    if (
+        value is None
+        or isinstance(value, (bool, int, str))
+        or (isinstance(value, float) and math.isfinite(value))
+    ):
         return value
     if isinstance(value, float):
-        if math.isfinite(value):
-            return value
         if math.isnan(value):
             marker = "nan"
-        elif value > 0:
-            marker = "infinity"
         else:
-            marker = "-infinity"
+            marker = "infinity" if value > 0 else "-infinity"
         return {_RESERVED_FLOAT_TAG: marker}
     if isinstance(value, Mapping):
         encoded: dict[str, object] = {}
@@ -124,18 +124,12 @@ def _encode_json_value(value: object, *, location: str) -> object:
                 location=f"{location}.{key}",
             )
         return encoded
-    if isinstance(value, tuple):
-        return {
-            _RESERVED_TUPLE_TAG: [
-                _encode_json_value(item, location=f"{location}[{index}]")
-                for index, item in enumerate(value)
-            ]
-        }
-    if isinstance(value, list):
-        return [
+    if isinstance(value, (tuple, list)):
+        items = [
             _encode_json_value(item, location=f"{location}[{index}]")
             for index, item in enumerate(value)
         ]
+        return {_RESERVED_TUPLE_TAG: items} if isinstance(value, tuple) else items
     raise ArtifactStoreError(
         f"{location} contains unsupported value type {type(value).__qualname__}."
     )
@@ -213,6 +207,21 @@ def _write_numeric_archive(stream: BinaryIO, arrays: dict[str, np.ndarray]) -> N
         cast(_LegacyNpzWriter, save)(stream, **arrays)
 
 
+def _normalize_arrays(arrays: Mapping[str, object]) -> dict[str, np.ndarray]:
+    normalized_arrays: dict[str, np.ndarray] = {}
+    for name, value in arrays.items():
+        if (
+            not isinstance(name, str)
+            or not name
+            or "/" in name
+            or "\\" in name
+            or name in {"allow_pickle", "file"}
+        ):
+            raise ArtifactStoreError(f"Invalid artifact array name: {name!r}.")
+        normalized_arrays[name] = _numeric_array(value, name=name)
+    return normalized_arrays
+
+
 def write_json_npz_artifact(
     manifest_path: str | Path,
     *,
@@ -230,17 +239,7 @@ def write_json_npz_artifact(
     target = Path(manifest_path)
     array_name = f"{target.name}.npz"
     arrays_path = target.with_name(array_name)
-    normalized_arrays: dict[str, np.ndarray] = {}
-    for name, value in arrays.items():
-        if (
-            not isinstance(name, str)
-            or not name
-            or "/" in name
-            or "\\" in name
-            or name in {"allow_pickle", "file"}
-        ):
-            raise ArtifactStoreError(f"Invalid artifact array name: {name!r}.")
-        normalized_arrays[name] = _numeric_array(value, name=name)
+    normalized_arrays = _normalize_arrays(arrays)
 
     with _verified_parent_access(
         target,
@@ -251,7 +250,6 @@ def write_json_npz_artifact(
         manifest_temp = _temporary_path(target)
         backup_temp: Path | None = None
         preserve_backup = False
-        cleanup_allowed = True
         failure: BaseException | None = None
         try:
             identity.assert_matches(target.parent)
@@ -312,27 +310,31 @@ def write_json_npz_artifact(
                 raise
         except BaseException as exc:
             failure = exc
-            cleanup_allowed = not isinstance(exc, FilesystemIdentityError)
             raise
         finally:
-            if cleanup_allowed:
-                for temporary in (
-                    arrays_temp,
-                    manifest_temp,
-                    None if preserve_backup else backup_temp,
-                ):
-                    if temporary is None:
-                        continue
-                    try:
-                        _cleanup_temporary(temporary, identity)
-                    except (OSError, FilesystemIdentityError) as cleanup_error:
-                        if failure is None:
-                            raise
-                        failure.add_note(
-                            f"Temporary cleanup failed for {temporary.name!r}: "
-                            f"{cleanup_error}"
-                        )
-                        break
+            if not isinstance(failure, FilesystemIdentityError):
+                temporary_files = [arrays_temp, manifest_temp]
+                if backup_temp is not None and not preserve_backup:
+                    temporary_files.append(backup_temp)
+                _cleanup_artifact_files(temporary_files, identity, failure)
+
+
+def _cleanup_artifact_files(
+    paths: list[Path],
+    identity: StableDirectoryIdentity,
+    failure: BaseException | None,
+) -> None:
+    """Keep the original publication failure and stop at the first cleanup error."""
+    for path in paths:
+        try:
+            _cleanup_temporary(path, identity)
+        except (OSError, FilesystemIdentityError) as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(
+                f"Temporary cleanup failed for {path.name!r}: {cleanup_error}"
+            )
+            return
 
 
 def _legacy_message(path: Path, artifact_type: str) -> str:

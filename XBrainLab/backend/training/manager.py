@@ -31,7 +31,6 @@ from .state import (
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
     PostTrainingSaliencyStatus,
-    TrainingOutcomeState,
     TrainingPipelineMutationBoundary,
     TrainingReadBoundary,
     TrainingRunIdentity,
@@ -177,6 +176,14 @@ class _SaliencyRequest:
     methods: tuple[str, ...]
     training_generation: int | None = None
 
+    def invalid_run_reason(self) -> _Reason | None:
+        outcome = read_training_terminal_outcome(self.trainer)
+        if not outcome.successful:
+            return _Reason.TRAINING_NOT_COMPLETED
+        if outcome.run != self.target.run:
+            return _Reason.TRAINING_RUN_CHANGED
+        return None
+
     def supersedes(self, previous: _SaliencyRequest) -> bool:
         if self.target is previous.target:
             return False
@@ -236,62 +243,6 @@ class TrainingStartupRollbackSnapshot:
     saliency_status: PostTrainingSaliencyStatus
     saliency_request_sequence: int
     saliency_cancellation_epoch: int
-
-
-class _PostTrainingSaliencyTerminalBoundary:
-    """Defer typed terminal statuses until the outer command scope exits."""
-
-    def __init__(
-        self,
-        deliver: Callable[[PostTrainingSaliencyStatus], object],
-    ) -> None:
-        self._deliver = deliver
-        self._pending: ContextVar[
-            tuple[
-                list[PostTrainingSaliencyStatus],
-                Callable[[PostTrainingSaliencyStatus], object] | None,
-            ]
-            | None
-        ] = ContextVar(
-            f"xbrainlab_manager_saliency_notifications_{id(self)}",
-            default=None,
-        )
-
-    @contextmanager
-    def capture(
-        self,
-        stage: Callable[[PostTrainingSaliencyStatus], object] | None = None,
-    ) -> Iterator[None]:
-        """Deliver nested statuses only after the outer command has returned."""
-        active = self._pending.get()
-        if active is not None:
-            yield
-            return
-
-        pending: list[PostTrainingSaliencyStatus] = []
-        token = self._pending.set((pending, stage))
-        try:
-            yield
-        finally:
-            self._pending.reset(token)
-            for status in pending:
-                self._deliver(status)
-
-    def publish(self, status: PostTrainingSaliencyStatus) -> None:
-        """Queue in an active command scope or deliver immediately."""
-        if (
-            not isinstance(status, PostTrainingSaliencyStatus)
-            or not status.phase.terminal
-        ):
-            raise TypeError("post-training saliency terminal status is invalid")
-        active = self._pending.get()
-        if active is None:
-            self._deliver(status)
-            return
-        pending, stage = active
-        pending.append(status)
-        if stage is not None:
-            stage(status)
 
 
 _POST_TRAINING_SALIENCY_TARGET: ContextVar[PostTrainingSaliencyTarget | None] = (
@@ -356,8 +307,10 @@ class TrainingManager:
             ),
             delivered=0,
         )
-        self._saliency_terminal_boundary = _PostTrainingSaliencyTerminalBoundary(
-            lambda status: self._terminal_delivery.publish(status.generation, status),
+        self._stage_terminal: ContextVar[
+            Callable[[PostTrainingSaliencyStatus], None] | None
+        ] = ContextVar(
+            f"xbrainlab_manager_saliency_notifications_{id(self)}", default=None
         )
 
     # --- Configuration ---
@@ -479,11 +432,7 @@ class TrainingManager:
             if not append:
                 self._require_replacement_allowed_locked(force_update)
 
-            saliency_params = (
-                deepcopy(self.saliency_params)
-                if isinstance(self.saliency_params, dict)
-                else self.saliency_params
-            )
+            saliency_params = deepcopy(self.saliency_params)
             lease = self._begin_training_operation_locked()
 
         with self._operation_scope(lease):
@@ -657,29 +606,23 @@ class TrainingManager:
     def is_training(self) -> bool:
         """Return whether training is currently running."""
         with self._training_pipeline_lock:
-            if self.trainer:
-                return self.trainer.is_running()
-            return False
+            return self.trainer is not None and self.trainer.is_running()
 
     def get_training_terminal_outcome(self) -> TrainingTerminalOutcome:
         """Return typed terminal truth from one lock-scoped trainer read."""
         with self._training_pipeline_lock:
             return read_training_terminal_outcome(self.trainer)
 
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]:
+    def get_training_plan_holders_snapshot(self) -> tuple[TrainingPlanHolder, ...]:
         """Return the current plan-holder sequence from one trainer generation."""
         with self._training_pipeline_lock:
             trainer = self.trainer
-            if trainer is None:
-                return ()
-            return tuple(trainer.get_training_plan_holders())
+            return () if trainer is None else tuple(trainer.get_training_plan_holders())
 
     def get_current_training_plan_index(self) -> int | None:
         """Return the current plan index without exposing trainer ownership."""
         with self._training_pipeline_lock:
             trainer = self.trainer
-            if trainer is None:
-                return None
             getter = getattr(trainer, "get_current_index", None)
             value = getter() if callable(getter) else None
         if isinstance(value, bool) or not isinstance(value, int):
@@ -731,8 +674,23 @@ class TrainingManager:
         stage: Callable[[PostTrainingSaliencyStatus], object] | None = None,
     ) -> Iterator[None]:
         """Hold synchronous terminal delivery until a command boundary exits."""
-        with self._saliency_terminal_boundary.capture(stage):
+        if self._stage_terminal.get() is not None:
             yield
+            return
+        pending: list[PostTrainingSaliencyStatus] = []
+
+        def enqueue(status: PostTrainingSaliencyStatus) -> None:
+            pending.append(status)
+            if stage is not None:
+                stage(status)
+
+        token = self._stage_terminal.set(enqueue)
+        try:
+            yield
+        finally:
+            self._stage_terminal.reset(token)
+            for status in pending:
+                self._terminal_delivery.publish(status.generation, status)
 
     def set_saliency_params(
         self,
@@ -804,29 +762,24 @@ class TrainingManager:
 
         if trainer is None:
             return self._decline(request, _Reason.TRAINER_UNAVAILABLE)
-        outcome = read_training_terminal_outcome(trainer)
-        if outcome.state is not TrainingOutcomeState.COMPLETED:
-            return self._decline(request, _Reason.TRAINING_NOT_COMPLETED)
-        if outcome.run != target.run:
-            return self._decline(request, _Reason.TRAINING_RUN_CHANGED)
+        reason = request.invalid_run_reason()
+        if reason is not None:
+            return self._decline(request, reason)
 
         try:
             token = trainer.get_state_snapshot_token()
+            if not isinstance(token, TrainingStateToken):
+                return self._decline(
+                    request,
+                    _Reason.TRAINING_STATE_UNAVAILABLE,
+                    TypeError("Trainer returned an invalid training state token"),
+                )
+            request = replace(request, training_generation=token.generation)
+            entries = self._finished_record_entries(trainer) if token.stable else None
         except Exception as exc:
             return self._decline(request, _Reason.TRAINING_STATE_UNAVAILABLE, exc)
-        if not isinstance(token, TrainingStateToken):
-            return self._decline(
-                request,
-                _Reason.TRAINING_STATE_UNAVAILABLE,
-                TypeError("Trainer returned an invalid training state token"),
-            )
-        request = replace(request, training_generation=token.generation)
-        if not token.stable:
+        if entries is None:
             return self._decline(request, _Reason.TRAINING_STATE_UNSTABLE)
-        try:
-            entries = self._finished_record_entries(trainer)
-        except Exception as exc:
-            return self._decline(request, _Reason.TRAINING_STATE_UNAVAILABLE, exc)
         if len(entries) != target.finished_runs_after:
             return self._decline(request, _Reason.FINISHED_RUN_COUNT_CHANGED)
         if not entries:
@@ -856,11 +809,7 @@ class TrainingManager:
             or request.generation != self._saliency_request_sequence + 1
         ):
             return False
-        outcome = read_training_terminal_outcome(request.trainer)
-        if (
-            outcome.state is not TrainingOutcomeState.COMPLETED
-            or outcome.run != request.target.run
-        ):
+        if request.invalid_run_reason() is not None:
             return False
         incumbent = self._saliency_request_owner or self._saliency_job_owner
         if incumbent is None or request.supersedes(incumbent):
@@ -1163,11 +1112,7 @@ class TrainingManager:
             or self.trainer is not trainer
         ):
             return False
-        outcome = read_training_terminal_outcome(trainer)
-        if (
-            outcome.state is not TrainingOutcomeState.COMPLETED
-            or outcome.run != request.target.run
-        ):
+        if request.invalid_run_reason() is not None:
             return False
         token = trainer.get_state_snapshot_token()
         return token.stable and token.generation == request.training_generation
@@ -1183,10 +1128,7 @@ class TrainingManager:
     ) -> PostTrainingSaliencyStatus | None:
         """Compare-and-transition while ``_saliency_job_lock`` is held."""
         current = self._post_training_saliency_status
-        if current.generation != generation or current.phase not in {
-            PostTrainingSaliencyPhase.PENDING,
-            PostTrainingSaliencyPhase.RUNNING,
-        }:
+        if current.generation != generation or not current.phase.active:
             return None
         self._post_training_saliency_status = current.transition(
             generation=generation,
@@ -1207,7 +1149,11 @@ class TrainingManager:
         with self._saliency_job_lock:
             if self._post_training_saliency_status != status:
                 return
-        self._saliency_terminal_boundary.publish(status)
+        stage = self._stage_terminal.get()
+        if stage is None:
+            self._terminal_delivery.publish(status.generation, status)
+        else:
+            stage(status)
 
     def retry_post_training_saliency_terminal_delivery(self) -> None:
         """Retry retained notifications without waiting for an external state change."""
@@ -1310,9 +1256,8 @@ class TrainingManager:
                         thread = worker.thread
             if not events and thread is None:
                 return True
-            for event in events:
-                if not event.wait(timeout=remaining()):
-                    return False
+            if not all(event.wait(timeout=remaining()) for event in events):
+                return False
             if thread is not None:
                 thread.join(timeout=remaining())
                 if thread.is_alive():
@@ -1370,12 +1315,7 @@ class TrainingManager:
         with self._training_pipeline_lock, self._saliency_job_lock:
             boundary = self._capture_pipeline_mutation_boundary_locked()
             trainer = self.trainer
-            if (
-                not boundary.read_boundary.stable
-                or boundary.saliency_work_active
-                or boundary.training_work_active
-                or (trainer is not None and not boundary.terminal_outcome.is_quiescent)
-            ):
+            if not boundary.is_quiescent:
                 raise StaleTrainingPipelineMutationError
             trainer_snapshot = None
             if trainer is not None:
@@ -1535,14 +1475,10 @@ class TrainingManager:
             return self._has_active_saliency_work_locked()
 
     def _has_active_saliency_work_locked(self) -> bool:
-        return bool(
-            self._saliency_request_cleanup_events
+        return (
+            bool(self._saliency_request_cleanup_events)
             or self._saliency_worker is not None
-            or self._post_training_saliency_status.phase
-            in {
-                PostTrainingSaliencyPhase.PENDING,
-                PostTrainingSaliencyPhase.RUNNING,
-            }
+            or self._post_training_saliency_status.phase.active
         )
 
     def retire_trainer_if_current(
@@ -1566,17 +1502,7 @@ class TrainingManager:
         with self._training_pipeline_lock:
             with self._saliency_job_lock:
                 current = self._capture_pipeline_mutation_boundary_locked()
-            if current != expected:
-                raise StaleTrainingPipelineMutationError
-            if (
-                not current.read_boundary.stable
-                or current.saliency_work_active
-                or current.training_work_active
-                or (
-                    current.read_boundary.trainer_identity is not None
-                    and not current.terminal_outcome.is_quiescent
-                )
-            ):
+            if current != expected or not current.is_quiescent:
                 raise StaleTrainingPipelineMutationError
             lease = self._begin_training_operation_locked()
             try:

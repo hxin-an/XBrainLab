@@ -240,15 +240,19 @@ class Trainer:
                     and self._interrupt.is_set()
                 ):
                     outcome_state = TrainingOutcomeState.CANCELLED
-                if outcome_state is TrainingOutcomeState.CANCELLED:
-                    self._retire_cancelled_run_locked()
-                if outcome_state is not TrainingOutcomeState.FAILED:
-                    self.progress_text = Status.PENDING
-                self._terminal_outcome = TrainingTerminalOutcome(
-                    state=outcome_state,
-                    run=run,
-                    detail=outcome_detail,
-                )
+                self._finish_run_locked(run, outcome_state, outcome_detail)
+
+    def _finish_run_locked(
+        self,
+        run: TrainingRunIdentity,
+        state: TrainingOutcomeState,
+        detail: str | None = None,
+    ) -> None:
+        if state is TrainingOutcomeState.CANCELLED:
+            self._retire_cancelled_run_locked()
+        if state is not TrainingOutcomeState.FAILED:
+            self.progress_text = Status.PENDING
+        self._terminal_outcome = TrainingTerminalOutcome(state, run, detail)
 
     def _admit_locked(self) -> TrainingRunIdentity:
         """Assign a run once, before a stop request can reach the worker."""
@@ -310,21 +314,15 @@ class Trainer:
             if thread is not None:
                 with self._state_tracker.mutation(), self._state_lock:
                     if self._interrupt.is_set():
-                        self.progress_text = Status.PENDING
-                        self._retire_cancelled_run_locked()
-                        self._terminal_outcome = TrainingTerminalOutcome(
-                            TrainingOutcomeState.CANCELLED, run
-                        )
+                        self._finish_run_locked(run, TrainingOutcomeState.CANCELLED)
                         return
                     thread.start()
                     self.job_thread = thread
                 return
         except BaseException as exc:
             with self._state_tracker.mutation(), self._state_lock:
-                self._terminal_outcome = TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.FAILED,
-                    run=run,
-                    detail=str(exc) or exc.__class__.__name__,
+                self._finish_run_locked(
+                    run, TrainingOutcomeState.FAILED, str(exc) or exc.__class__.__name__
                 )
             raise
         self._execute(run)

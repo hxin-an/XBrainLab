@@ -51,6 +51,11 @@ class PostTrainingSaliencyPhase(str, Enum):
     CANCELLED = "cancelled"
 
     @property
+    def active(self) -> bool:
+        """Only an admitted, unfinished job can still transition."""
+        return self in _ALLOWED_POST_TRAINING_SALIENCY_TRANSITIONS
+
+    @property
     def terminal(self) -> bool:
         """Return whether this phase cannot transition again."""
         return self in {
@@ -148,20 +153,18 @@ class PostTrainingSaliencyStatus:
         ):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise TypeError(f"{field_name} must be a non-empty string or None")
+        self._validate_phase()
+
+    def _validate_phase(self) -> None:
+        """Validate run identity and diagnostics for this lifecycle phase."""
         if self.phase is PostTrainingSaliencyPhase.IDLE:
             if self.run is not None or self.training_generation is not None:
                 raise ValueError("idle saliency status cannot identify a training run")
         elif self.run is None:
             raise ValueError("non-idle saliency status requires a training run")
         elif (
-            self.phase
-            in {
-                PostTrainingSaliencyPhase.PENDING,
-                PostTrainingSaliencyPhase.RUNNING,
-                PostTrainingSaliencyPhase.SUCCEEDED,
-            }
-            and self.training_generation is None
-        ):
+            self.phase.active or self.phase is PostTrainingSaliencyPhase.SUCCEEDED
+        ) and self.training_generation is None:
             raise ValueError("active saliency status requires a training generation")
         if self.phase is PostTrainingSaliencyPhase.FAILED:
             if self.error_code is None or self.message is None:
@@ -280,11 +283,14 @@ class PostTrainingSaliencyScheduleOutcome:
             raise ValueError(
                 "saliency schedule disposition does not match lifecycle phase"
             )
-        if self.disposition is PostTrainingSaliencyScheduleDisposition.SCHEDULED:
-            if self.reason is not PostTrainingSaliencyScheduleReason.SCHEDULED:
-                raise ValueError("scheduled saliency outcome requires scheduled reason")
-        elif self.reason is PostTrainingSaliencyScheduleReason.SCHEDULED:
-            raise ValueError("terminal saliency outcome requires a rejection reason")
+        if self.scheduled != (
+            self.reason is PostTrainingSaliencyScheduleReason.SCHEDULED
+        ):
+            raise ValueError(
+                "scheduled saliency outcome requires scheduled reason"
+                if self.scheduled
+                else "terminal saliency outcome requires a rejection reason"
+            )
         if (
             self.disposition is PostTrainingSaliencyScheduleDisposition.REJECTED
             and self.status.error_code != self.reason.value
@@ -464,3 +470,16 @@ class TrainingPipelineMutationBoundary:
             raise TypeError("saliency_work_active must be a boolean")
         if not isinstance(self.training_work_active, bool):
             raise TypeError("training_work_active must be a boolean")
+
+    @property
+    def is_quiescent(self) -> bool:
+        """A pipeline commit and startup rollback both require an idle trainer."""
+        return (
+            self.read_boundary.stable
+            and not self.training_work_active
+            and not self.saliency_work_active
+            and (
+                self.read_boundary.trainer_identity is None
+                or self.terminal_outcome.is_quiescent
+            )
+        )

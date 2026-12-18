@@ -6,7 +6,7 @@ import math
 import os
 import secrets
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -21,6 +21,9 @@ from .input_contract import (
     normalize_positive_finite_float,
     normalize_positive_integer,
 )
+
+if TYPE_CHECKING:
+    from ..dataset.dataset import Dataset
 
 MIN_TRAINING_SEED = 0
 MAX_TRAINING_SEED = 0xFFFF_FFFF
@@ -158,6 +161,11 @@ def validate_custom_class_weight_names(
     return normalized
 
 
+def balanced_class_weights(counts: list[int], *, total: int) -> list[float]:
+    """Inverse-frequency criterion shared by fold creation and artifact checks."""
+    return [total / (len(counts) * count) for count in counts]
+
+
 def resolve_class_weighting(
     *,
     mode: ClassWeightMode | str,
@@ -175,10 +183,9 @@ def resolve_class_weighting(
     """
     normalized_mode = normalize_class_weight_mode(mode)
     normalized_map = _normalize_class_map(class_map)
-    actual_fingerprint = class_map_fingerprint(normalized_map)
     if normalized_mode is not ClassWeightMode.OFF and (
         not is_canonical_class_map_fingerprint(class_map_fingerprint_value)
-        or class_map_fingerprint_value != actual_fingerprint
+        or class_map_fingerprint_value != class_map_fingerprint(normalized_map)
     ):
         raise ValueError(
             "Reviewed class mapping changed. Reopen Training Settings before training."
@@ -194,7 +201,7 @@ def resolve_class_weighting(
         raise ValueError("Training split labels are invalid")
     train_labels = label_values[mask_values]
     class_order = list(normalized_map)
-    class_names = [normalized_map[index] for index in class_order]
+    class_names = list(normalized_map.values())
     counts = [int(np.sum(train_labels == index)) for index in class_order]
     missing_names = [
         name for name, count in zip(class_names, counts, strict=True) if count == 0
@@ -205,9 +212,7 @@ def resolve_class_weighting(
         )
 
     if normalized_mode is ClassWeightMode.BALANCED:
-        total = int(train_labels.shape[0])
-        class_count = len(class_order)
-        weights = [total / (class_count * count) for count in counts]
+        weights = balanced_class_weights(counts, total=len(train_labels))
     elif normalized_mode is ClassWeightMode.CUSTOM:
         requested = validate_custom_class_weight_names(
             custom_class_weights,
@@ -225,18 +230,41 @@ def resolve_class_weighting(
     }
 
 
-def class_weighting_request(
-    option: object,
-    *,
-    class_map: dict[int, str] | None = None,
-) -> dict[str, object]:
-    """Detach the complete requested policy persisted with a training run."""
+def fold_class_weighting(
+    option: "TrainingOption",
+    dataset: "Dataset",
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Use the same label order, mask and saved request at admission and execution."""
+    epochs = dataset.get_epoch_data()
+    class_map = dict(epochs.get_label_map())
+    resolved = resolve_class_weighting(
+        mode=option.class_weight_mode,
+        custom_class_weights=option.custom_class_weights,
+        class_map_fingerprint_value=option.class_map_fingerprint,
+        class_map=class_map,
+        labels=epochs.get_label_list(),
+        train_mask=dataset.train_mask,
+    )
+    return class_weighting_request(option, class_map=class_map), resolved
+
+
+def _weighting_settings(option: object) -> tuple[ClassWeightMode, dict[str, float]]:
     mode = normalize_class_weight_mode(getattr(option, "class_weight_mode", "off"))
     custom = (
         normalize_custom_class_weights(getattr(option, "custom_class_weights", None))
         if mode is ClassWeightMode.CUSTOM
         else {}
     )
+    return mode, custom
+
+
+def class_weighting_request(
+    option: object,
+    *,
+    class_map: dict[int, str] | None = None,
+) -> dict[str, object]:
+    """Detach the complete requested policy persisted with a training run."""
+    mode, custom = _weighting_settings(option)
     fingerprint = (
         class_map_fingerprint(class_map)
         if class_map is not None
@@ -441,31 +469,9 @@ class TrainingOption:
             normalized_output_dir = _normalize_output_dir(self.output_dir)
         except ValueError:
             errors.append("Output directory not set")
-        if (
-            not isinstance(self.optim, type)
-            or not issubclass(self.optim, torch.optim.Optimizer)
-            or not isinstance(self.optim_params, dict)
-        ):
-            errors.append("Optimizer not set")
-        if not isinstance(self.use_cpu, bool):
-            errors.append("Device not set")
-        if not self.use_cpu and self.gpu_idx is None:
-            errors.append("Device not set")
-        if not isinstance(self.evaluation_option, TrainingEvaluation):
-            errors.append("Evaluation option not set")
-        if not isinstance(self.early_stopping_enabled, bool):
-            errors.append("Invalid early stopping setting")
-        if self.early_stopping_enabled and (
-            self.evaluation_option is TrainingEvaluation.LAST_EPOCH
-        ):
-            errors.append("Early stopping requires a validation evaluation option")
+        self._validate_configuration(errors)
         try:
-            mode = normalize_class_weight_mode(self.class_weight_mode)
-            custom = (
-                normalize_custom_class_weights(self.custom_class_weights)
-                if mode is ClassWeightMode.CUSTOM
-                else {}
-            )
+            mode, custom = _weighting_settings(self)
             if mode is not ClassWeightMode.OFF and (
                 not is_canonical_class_map_fingerprint(self.class_map_fingerprint)
             ):
@@ -507,6 +513,26 @@ class TrainingOption:
         self.custom_class_weights = custom
         if self.gpu_idx is not None:
             self.gpu_idx = int(normalized["gpu_idx"])
+
+    def _validate_configuration(self, errors: list[str]) -> None:
+        if (
+            not isinstance(self.optim, type)
+            or not issubclass(self.optim, torch.optim.Optimizer)
+            or not isinstance(self.optim_params, dict)
+        ):
+            errors.append("Optimizer not set")
+        if not isinstance(self.use_cpu, bool):
+            errors.append("Device not set")
+        if not self.use_cpu and self.gpu_idx is None:
+            errors.append("Device not set")
+        if not isinstance(self.evaluation_option, TrainingEvaluation):
+            errors.append("Evaluation option not set")
+        if not isinstance(self.early_stopping_enabled, bool):
+            errors.append("Invalid early stopping setting")
+        if self.early_stopping_enabled and (
+            self.evaluation_option is TrainingEvaluation.LAST_EPOCH
+        ):
+            errors.append("Early stopping requires a validation evaluation option")
 
     def _normalize_numeric_fields(self, errors: list[str]) -> dict[str, int | float]:
         """Collect errors in display order before changing any field."""

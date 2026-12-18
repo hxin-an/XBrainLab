@@ -312,8 +312,7 @@ class StudyTrainingRuntime:
 
     def begin_raw_replacement(self) -> TrainingPipelineMutationBoundary:
         """Require an empty, stable training runtime before raw data changes."""
-        boundary = self._manager.capture_pipeline_mutation_boundary()
-        self._ensure_pipeline_mutation_safe(boundary)
+        boundary = self.begin_downstream_replacement()
         if boundary.read_boundary.trainer_identity is not None:
             raise PreconditionError(
                 "Raw EEG data cannot be replaced while training history exists. "
@@ -370,74 +369,55 @@ class StudyTrainingRuntime:
     def _ensure_pipeline_mutation_safe(
         boundary: TrainingPipelineMutationBoundary,
     ) -> None:
+        def blocked(code: str, message: str) -> PreconditionError:
+            return PreconditionError(
+                message, diagnostics={"code": code, "state_preserved": True}
+            )
+
         if not boundary.read_boundary.stable:
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_state_unstable",
                 "Training state is still changing. Wait for training to stop before "
                 "changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_state_unstable",
-                    "state_preserved": True,
-                },
             )
         if boundary.training_work_active:
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_operation_active",
                 "A training lifecycle operation is still in progress. Wait for it "
                 "to finish before changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_operation_active",
-                    "state_preserved": True,
-                },
             )
-        if boundary.terminal_outcome.state in {
+        outcome = boundary.terminal_outcome
+        identity = boundary.read_boundary.trainer_identity
+        if outcome.state in {
             TrainingOutcomeState.RUNNING,
             TrainingOutcomeState.STOP_REQUESTED,
         }:
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_active",
                 "Training is running or still stopping. Wait for it to finish before "
                 "changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_active",
-                    "state_preserved": True,
-                },
             )
-        if (
-            boundary.read_boundary.trainer_identity is not None
-            and boundary.terminal_outcome.state is TrainingOutcomeState.UNKNOWN
-        ):
-            raise PreconditionError(
+        if identity is not None and outcome.state is TrainingOutcomeState.UNKNOWN:
+            raise blocked(
+                "training_pipeline_outcome_unverified",
                 "Training state could not be verified. The data pipeline was not "
                 "changed.",
-                diagnostics={
-                    "code": "training_pipeline_outcome_unverified",
-                    "state_preserved": True,
-                },
             )
-        if boundary.saliency_work_active or boundary.saliency_status.phase in {
-            PostTrainingSaliencyPhase.PENDING,
-            PostTrainingSaliencyPhase.RUNNING,
-        }:
-            raise PreconditionError(
+        if boundary.saliency_work_active or boundary.saliency_status.phase.active:
+            raise blocked(
+                "training_pipeline_saliency_active",
                 "Saliency is still running or cleaning up. Wait for it to "
                 "finish before changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_saliency_active",
-                    "state_preserved": True,
-                },
             )
-        outcome_run = boundary.terminal_outcome.run
-        trainer_identity = boundary.read_boundary.trainer_identity
         if (
-            outcome_run is not None
-            and trainer_identity is not None
-            and outcome_run.trainer_id != trainer_identity
+            outcome.run is not None
+            and identity is not None
+            and outcome.run.trainer_id != identity
         ):
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_identity_mismatch",
                 "Training history identity could not be verified. The data pipeline "
                 "was not changed.",
-                diagnostics={
-                    "code": "training_pipeline_identity_mismatch",
-                    "state_preserved": True,
-                },
             )
 
     def saliency_status(self) -> PostTrainingSaliencyStatus:

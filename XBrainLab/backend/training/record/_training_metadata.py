@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from math import isclose, isfinite
-from typing import Any
+from typing import Any, TypedDict
 
 from ..option import (
     ClassWeightMode,
+    balanced_class_weights,
     class_map_fingerprint,
     is_canonical_class_map_fingerprint,
     normalize_class_weight_mode,
@@ -29,7 +30,18 @@ _CLASS_WEIGHTING_RESOLUTION_FIELDS = {
 }
 
 
-def _disabled_early_stopping() -> dict[str, object]:
+class _EarlyStopping(TypedDict):
+    enabled: bool
+    patience: int
+    min_delta: float
+    stopped_early: bool
+    best_value: float | None
+    best_epoch: int | None
+    consecutive_non_improvements: int
+    stop_epoch: int | None
+
+
+def _disabled_early_stopping() -> _EarlyStopping:
     return {
         "enabled": False,
         "patience": 3,
@@ -42,8 +54,8 @@ def _disabled_early_stopping() -> dict[str, object]:
     }
 
 
-def _normalize_early_stopping(value: object) -> dict[str, object]:
-    if type(value) is not dict or value.keys() != _disabled_early_stopping().keys():
+def _normalize_early_stopping(value: object) -> _EarlyStopping:
+    if type(value) is not dict or value.keys() != _EarlyStopping.__required_keys__:
         raise ArtifactStoreError("Training early-stopping metadata is malformed.")
     enabled = value["enabled"]
     patience = value["patience"]
@@ -171,12 +183,11 @@ def _validate_resolution(
     class_order = resolved["class_order"]
     class_counts = resolved["class_counts"]
     weights = resolved["weights"]
-    if not all(
-        isinstance(items, list)
-        for items in (class_names, class_order, class_counts, weights)
+    fields = (class_names, class_order, class_counts, weights)
+    if (
+        not all(isinstance(items, list) for items in fields)
+        or len({len(items) for items in fields}) != 1
     ):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    if not (len(class_names) == len(class_order) == len(class_counts) == len(weights)):
         raise ArtifactStoreError("Training class-weighting metadata is malformed.")
     if any(
         not isinstance(name, str) or not name or name != name.strip()
@@ -205,22 +216,19 @@ def _validate_resolution(
     elif mode is not ClassWeightMode.OFF or fingerprint is not None:
         raise ArtifactStoreError("Training class-weighting metadata is malformed.")
 
-    if mode is ClassWeightMode.OFF:
-        if any(weight != 1.0 for weight in weights):
-            raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    elif mode is ClassWeightMode.BALANCED:
-        total = sum(class_counts)
-        expected_weights = [
-            total / (len(class_order) * count) for count in class_counts
+    if mode is ClassWeightMode.BALANCED:
+        expected = balanced_class_weights(class_counts, total=sum(class_counts))
+        matches = all(
+            isclose(value, target, rel_tol=1e-12, abs_tol=0.0)
+            for value, target in zip(weights, expected, strict=True)
+        )
+    elif mode is ClassWeightMode.CUSTOM:
+        matches = set(custom) == set(class_names) and weights == [
+            custom[name] for name in class_names
         ]
-        if any(
-            not isclose(weight, expected, rel_tol=1e-12, abs_tol=0.0)
-            for weight, expected in zip(weights, expected_weights, strict=True)
-        ):
-            raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    elif set(custom) != set(class_names) or weights != [
-        custom[name] for name in class_names
-    ]:
+    else:
+        matches = all(weight == 1.0 for weight in weights)
+    if not matches:
         raise ArtifactStoreError("Training class-weighting metadata is malformed.")
 
 
@@ -256,7 +264,7 @@ def _validate_loaded_model_identity(
 
 def decode_training_options(
     data: dict[str, object], version: int
-) -> tuple[dict[str, object], dict[str, object]]:
+) -> tuple[dict[str, object], _EarlyStopping]:
     """Only versions predating a feature can omit its persisted settings."""
     if version == 1:
         if "class_weighting" in data:

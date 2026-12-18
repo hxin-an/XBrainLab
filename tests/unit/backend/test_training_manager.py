@@ -565,26 +565,9 @@ class TestTrain:
     ) -> None:
         cancellation_started = Event()
         release_cancellation = Event()
-        run_started = Event()
-        stop_after_run = Event()
-
+        plan = _RecoveryBlockingPlan()
         manager = TrainingManager()
-        manager.trainer = trainer = Trainer([])
-        run_trainer, stop_trainer = trainer.run, trainer.stop
-
-        def observe_run(*, interact):
-            assert interact is True
-            run_started.set()
-            run_trainer(interact=interact)
-
-        def observe_stop(*, wait_timeout):
-            assert wait_timeout == 0.0
-            if run_started.is_set():
-                stop_after_run.set()
-            return stop_trainer(wait_timeout=wait_timeout)
-
-        monkeypatch.setattr(trainer, "run", observe_run)
-        monkeypatch.setattr(trainer, "stop", observe_stop)
+        manager.trainer = trainer = Trainer([plan])
 
         def block_saliency_cleanup(*, wait: bool) -> None:
             assert wait is True
@@ -606,15 +589,20 @@ class TestTrain:
 
             def release_on_stop(*, timeout):
                 # Hold cleanup until the stop request has reached this admission.
-                assert not run_started.is_set()
+                assert (
+                    trainer.get_terminal_outcome().state
+                    is TrainingOutcomeState.NOT_STARTED
+                )
                 release_cancellation.set()
                 return wait_for_completion(timeout)
 
             monkeypatch.setattr(complete, "wait", release_on_stop)
             assert manager.stop_training(wait_timeout=1.0) is True
 
-        assert run_started.is_set()
-        assert stop_after_run.is_set()
+        outcome = trainer.get_terminal_outcome()
+        assert outcome.run is not None
+        assert outcome.state is TrainingOutcomeState.CANCELLED
+        assert plan.interrupt_requested.is_set()
 
 
 class TestStopTraining:

@@ -151,15 +151,11 @@ class SaliencyDelivery(Generic[_Notification]):
             if self._delivering is not None:
                 return
             self.unavailable = False
-            if not self._pending:
-                self.idle.set()
-                return
-            self._delivering = min(self._pending)
+            generation = self._select_next_locked()
 
-        while True:
+        while generation is not None:
             with self.lock:
-                generation = self._delivering
-                if generation is None:
+                if generation != self._delivering:
                     return
                 notification = self._pending[generation]
             try:
@@ -173,15 +169,21 @@ class SaliencyDelivery(Generic[_Notification]):
                 self._delivering = None
                 if not acknowledged:
                     break
-                self.delivered = generation
-                for old in tuple(self._pending):
-                    if old <= generation:
-                        del self._pending[old]
-                if not self._pending:
-                    self.idle.set()
-                    return
-                self._delivering = min(self._pending)
-        self.schedule()
+                generation = self._select_next_locked(acknowledged=generation)
+        if generation is not None:
+            self.schedule()
+
+    def _select_next_locked(self, *, acknowledged: int | None = None) -> int | None:
+        """Advance the ledger and claim the next generation without a delivery gap."""
+        if acknowledged is not None:
+            self.delivered = acknowledged
+            for old in tuple(self._pending):
+                if old <= acknowledged:
+                    del self._pending[old]
+        self._delivering = min(self._pending, default=None)
+        if self._delivering is None:
+            self.idle.set()
+        return self._delivering
 
     @property
     def active(self) -> bool:
