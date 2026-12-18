@@ -22,13 +22,13 @@ from ..utils.check import validate_type
 from ..utils.cuda_errors import is_cuda_oom_error, release_cuda_cache
 from ..utils.logger import logger
 from ..utils.observer import Observable
+from . import saliency_update
 from .lifecycle import SaliencyDelivery
 from .lifecycle import (
     SaliencyTerminalDeliveryState as PostTrainingSaliencyTerminalDeliveryState,
 )
 from .state import (
     PostTrainingSaliencyPhase,
-    PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
     PostTrainingSaliencyStatus,
     TrainingPipelineMutationBoundary,
@@ -45,9 +45,8 @@ from .state import (
 if TYPE_CHECKING:
     from .model_holder import ModelHolder
     from .option import TrainingOption
-    from .record.train import TrainRecord
-    from .saliency_update import SaliencyUpdatePlan
-    from .trainer import Trainer
+    from .saliency_update import FinishedRecords, SaliencyUpdatePlan
+    from .trainer import Trainer, TrainerStartupSnapshot
     from .training_plan import TrainingPlanHolder
 
 
@@ -60,7 +59,22 @@ _POST_TRAINING_SALIENCY_OOM_MESSAGE = (
     "Saliency could not finish because GPU memory was exhausted."
 )
 _POST_TRAINING_SALIENCY_TERMINAL_EVENT = "post_training_saliency_terminal"
-_POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES = {
+_SCHEDULING_FAILURES = {
+    _Reason.TRAINING_STATE_UNAVAILABLE: (
+        "Saliency could not verify the completed training state."
+    ),
+    _Reason.NO_FINISHED_RECORDS: (
+        "Saliency found no finished evaluation records to compute."
+    ),
+    _Reason.PLAN_PREPARATION_FAILED: (
+        "Saliency could not prepare a safe computation plan."
+    ),
+    _Reason.PREVIOUS_JOB_NOT_CANCELLED: (
+        "Saliency could not start while the previous saliency job is still stopping."
+    ),
+    _Reason.THREAD_START_FAILED: ("Saliency could not start its background worker."),
+}
+_STALE_REQUESTS = {
     _Reason.TRAINER_UNAVAILABLE: (
         "Saliency was not scheduled because its trainer is no longer available."
     ),
@@ -70,20 +84,11 @@ _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES = {
     _Reason.TRAINING_RUN_CHANGED: (
         "Saliency was cancelled because the completed training run changed."
     ),
-    _Reason.TRAINING_STATE_UNAVAILABLE: (
-        "Saliency could not verify the completed training state."
-    ),
     _Reason.TRAINING_STATE_UNSTABLE: (
         "Saliency was cancelled because training state is still changing."
     ),
     _Reason.FINISHED_RUN_COUNT_CHANGED: (
         "Saliency was cancelled because the finished run set changed."
-    ),
-    _Reason.NO_FINISHED_RECORDS: (
-        "Saliency found no finished evaluation records to compute."
-    ),
-    _Reason.PLAN_PREPARATION_FAILED: (
-        "Saliency could not prepare a safe computation plan."
     ),
     _Reason.TRAINING_GENERATION_CHANGED: (
         "Saliency was cancelled because the training generation changed."
@@ -91,13 +96,9 @@ _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES = {
     _Reason.REQUEST_SUPERSEDED: (
         "Saliency was cancelled because a newer request owns the lifecycle."
     ),
-    _Reason.PREVIOUS_JOB_NOT_CANCELLED: (
-        "Saliency could not start while the previous saliency job is still stopping."
-    ),
     _Reason.TRAINER_REPLACED: (
         "Saliency was cancelled because its trainer was replaced."
     ),
-    _Reason.THREAD_START_FAILED: ("Saliency could not start its background worker."),
 }
 
 
@@ -176,6 +177,24 @@ class _SaliencyRequest:
     methods: tuple[str, ...]
     training_generation: int | None = None
 
+    def declined_status(
+        self, reason: _Reason, exc: Exception | None
+    ) -> PostTrainingSaliencyStatus:
+        """Preserve request identity even when it can no longer own publication."""
+        failure = _SCHEDULING_FAILURES.get(reason)
+        return PostTrainingSaliencyStatus(
+            phase=PostTrainingSaliencyPhase.FAILED
+            if failure is not None
+            else PostTrainingSaliencyPhase.CANCELLED,
+            generation=self.generation,
+            run=self.target.run,
+            training_generation=self.training_generation,
+            methods=self.methods,
+            error_code=reason.value if failure is not None else None,
+            message=failure or _STALE_REQUESTS[reason],
+            diagnostic_type=type(exc).__name__ if exc else None,
+        )
+
     def invalid_run_reason(self) -> _Reason | None:
         outcome = read_training_terminal_outcome(self.trainer)
         if not outcome.successful:
@@ -238,8 +257,8 @@ class CompletedStudyTraining:
 class TrainingStartupRollbackSnapshot:
     """Quiescent trainer and saliency truth retained across deferred startup."""
 
-    trainer: object | None
-    trainer_startup_snapshot: object | None
+    trainer: Trainer | None
+    trainer_startup_snapshot: TrainerStartupSnapshot | None
     saliency_status: PostTrainingSaliencyStatus
     saliency_request_sequence: int
     saliency_cancellation_epoch: int
@@ -380,7 +399,11 @@ class TrainingManager:
             validate_type(model_holder, ModelHolder, "model_holder")
             model_holder = deepcopy(model_holder)
         if training_option is not None:
-            training_option = self._validated_training_option_copy(training_option)
+            from .option import TrainingOption  # noqa: PLC0415
+
+            validate_type(training_option, TrainingOption, "training_option")
+            training_option = deepcopy(training_option)
+            training_option.validate()
         if model_holder is not None:
             self._model_holder = model_holder
         if training_option is not None:
@@ -390,18 +413,6 @@ class TrainingManager:
         self._model_holder = None
         self._training_option = None
         self.saliency_params = None
-
-    @staticmethod
-    def _validated_training_option_copy(
-        training_option: TrainingOption | None,
-    ) -> TrainingOption:
-        """Validate and isolate mutable options before state publication."""
-        from .option import TrainingOption  # noqa: PLC0415
-
-        validate_type(training_option, TrainingOption, "training_option")
-        validated_option = deepcopy(cast("TrainingOption", training_option))
-        validated_option.validate()
-        return validated_option
 
     # --- Plan Generation ---
 
@@ -717,16 +728,13 @@ class TrainingManager:
                 lease = self._begin_training_operation_locked()
                 holders = tuple(trainer.get_training_plan_holders())
 
-            from . import saliency_update  # noqa: PLC0415
-
-            updates = [holder.prepare_saliency_update(params) for holder in holders]
-            self._require_finished_selection(
-                trainer, [update.plan for update in updates]
-            )
+            plans = [holder.prepare_saliency_update_plan(params) for holder in holders]
+            updates = saliency_update.compute_saliency_updates(trainer, plans)
             with self._training_pipeline_lock:
                 self._require_operation_current_locked(lease, StaleSaliencyUpdateError)
                 saliency_update.publish_prepared_saliency_updates(
                     updates,
+                    expected_plans=plans,
                     manager_params=params,
                     publish_manager_params=self._publish_saliency_params,
                 )
@@ -775,12 +783,16 @@ class TrainingManager:
                     TypeError("Trainer returned an invalid training state token"),
                 )
             request = replace(request, training_generation=token.generation)
-            entries = self._finished_record_entries(trainer) if token.stable else None
+            entries = (
+                saliency_update.finished_records_by_holder(trainer)
+                if token.stable
+                else None
+            )
         except Exception as exc:
             return self._decline(request, _Reason.TRAINING_STATE_UNAVAILABLE, exc)
         if entries is None:
             return self._decline(request, _Reason.TRAINING_STATE_UNSTABLE)
-        if len(entries) != target.finished_runs_after:
+        if sum(len(records) for _, records in entries) != target.finished_runs_after:
             return self._decline(request, _Reason.FINISHED_RUN_COUNT_CHANGED)
         if not entries:
             return self._decline(request, _Reason.NO_FINISHED_RECORDS)
@@ -828,15 +840,12 @@ class TrainingManager:
         self,
         request: _SaliencyRequest,
         params: dict,
-        entries: list[tuple[TrainingPlanHolder, TrainRecord]],
+        entries: FinishedRecords,
     ) -> PostTrainingSaliencyScheduleOutcome:
-        records_by_holder: dict[TrainingPlanHolder, list[TrainRecord]] = {}
-        for holder, record in entries:
-            records_by_holder.setdefault(holder, []).append(record)
         try:
             plans = [
                 holder.prepare_saliency_update_plan(params, records=records)
-                for holder, records in records_by_holder.items()
+                for holder, records in entries
             ]
         except Exception as exc:
             return self._decline(request, _Reason.PLAN_PREPARATION_FAILED, exc)
@@ -890,11 +899,8 @@ class TrainingManager:
         self._saliency_job_owner = request
         self._saliency_request_owner = None
         self._post_training_saliency_status = status
-        return PostTrainingSaliencyScheduleOutcome(
-            disposition=PostTrainingSaliencyScheduleDisposition.SCHEDULED,
-            reason=_Reason.SCHEDULED,
-            message=status.message or "",
-            status=status,
+        return PostTrainingSaliencyScheduleOutcome._from_status(
+            _Reason.SCHEDULED, status
         )
 
     def _decline(
@@ -917,26 +923,7 @@ class TrainingManager:
         exc: Exception | None = None,
     ) -> PostTrainingSaliencyScheduleOutcome:
         """A stale attempt gets an acknowledgement without overwriting its successor."""
-        failed = reason in {
-            _Reason.TRAINING_STATE_UNAVAILABLE,
-            _Reason.NO_FINISHED_RECORDS,
-            _Reason.PLAN_PREPARATION_FAILED,
-            _Reason.PREVIOUS_JOB_NOT_CANCELLED,
-            _Reason.THREAD_START_FAILED,
-        }
-        message = _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES[reason]
-        status = PostTrainingSaliencyStatus(
-            phase=PostTrainingSaliencyPhase.FAILED
-            if failed
-            else PostTrainingSaliencyPhase.CANCELLED,
-            generation=request.generation,
-            run=request.target.run,
-            training_generation=request.training_generation,
-            methods=request.methods,
-            error_code=reason.value if failed else None,
-            message=message,
-            diagnostic_type=type(exc).__name__ if exc else None,
-        )
+        status = request.declined_status(reason, exc)
         if self._saliency_request_owner is request:
             self._saliency_job_owner = request
             self._saliency_request_owner = None
@@ -947,14 +934,7 @@ class TrainingManager:
         ):
             self._saliency_request_sequence = request.generation
             self._post_training_saliency_status = status
-        return PostTrainingSaliencyScheduleOutcome(
-            disposition=PostTrainingSaliencyScheduleDisposition.REJECTED
-            if failed
-            else PostTrainingSaliencyScheduleDisposition.STALE,
-            reason=reason,
-            message=message,
-            status=status,
-        )
+        return PostTrainingSaliencyScheduleOutcome._from_status(reason, status)
 
     @staticmethod
     def _requested_saliency_methods(params: dict) -> tuple[str, ...]:
@@ -979,8 +959,6 @@ class TrainingManager:
         sequence = request.generation
         terminal_status: PostTrainingSaliencyStatus | None = None
         try:
-            from . import saliency_update  # noqa: PLC0415
-
             request.target.wait_for_command_completion()
             with self._saliency_job_lock:
                 if not self._saliency_job_is_current_locked(request):
@@ -991,16 +969,9 @@ class TrainingManager:
                     message="Saliency is being computed.",
                 )
 
-            epoch_data_fingerprints: dict[int, str] = {}
-            updates = [
-                plan.holder.compute_saliency_update(
-                    plan,
-                    should_cancel=should_cancel,
-                    epoch_data_fingerprints=epoch_data_fingerprints,
-                )
-                for plan in plans
-            ]
-            self._require_finished_selection(request.trainer, plans)
+            updates = saliency_update.compute_saliency_updates(
+                request.trainer, plans, should_cancel=should_cancel
+            )
             with self._saliency_job_lock:
                 if not self._saliency_job_is_current_locked(request):
                     return
@@ -1070,36 +1041,6 @@ class TrainingManager:
                     and self._saliency_worker.thread is current_thread()
                 ):
                     self._saliency_worker = None
-
-    @staticmethod
-    def _finished_record_entries(
-        trainer: Trainer,
-    ) -> list[tuple[TrainingPlanHolder, TrainRecord]]:
-        """Return finished records in stable holder/repeat order."""
-        return [
-            (holder, record)
-            for holder in trainer.get_training_plan_holders()
-            for record in holder.get_plans()
-            if record.is_finished()
-        ]
-
-    def _require_finished_selection(
-        self, trainer: Trainer | None, plans: list[SaliencyUpdatePlan]
-    ) -> None:
-        """Verify membership outside the job lock before the final generation check."""
-        if trainer is None:
-            raise StaleSaliencyUpdateError
-        current = self._finished_record_entries(trainer)
-        captured = [
-            (plan.holder, source.record) for plan in plans for source in plan.records
-        ]
-        if len(current) != len(captured) or any(
-            holder is not previous or record is not expected
-            for (holder, record), (previous, expected) in zip(
-                current, captured, strict=True
-            )
-        ):
-            raise StaleSaliencyUpdateError
 
     def _saliency_job_is_current_locked(self, request: _SaliencyRequest) -> bool:
         worker = self._saliency_worker
@@ -1317,19 +1258,11 @@ class TrainingManager:
             trainer = self.trainer
             if not boundary.is_quiescent:
                 raise StaleTrainingPipelineMutationError
-            trainer_snapshot = None
-            if trainer is not None:
-                capture = getattr(trainer, "capture_startup_snapshot", None)
-                if not callable(capture):
-                    raise RuntimeError(
-                        "Trainer does not support startup rollback snapshots"
-                    )
-                # The trainer snapshot retains holder and evaluation-record
-                # identities, including completed saliency results.
-                trainer_snapshot = capture()
             return TrainingStartupRollbackSnapshot(
                 trainer=trainer,
-                trainer_startup_snapshot=trainer_snapshot,
+                trainer_startup_snapshot=(
+                    trainer.capture_startup_snapshot() if trainer is not None else None
+                ),
                 saliency_status=boundary.saliency_status,
                 saliency_request_sequence=self._saliency_request_sequence,
                 saliency_cancellation_epoch=self._saliency_cancellation_epoch,
@@ -1346,32 +1279,20 @@ class TrainingManager:
             self._require_training_operation_idle_locked()
             if self._has_active_saliency_work_locked():
                 raise StaleTrainingPipelineMutationError
-            current = self.trainer
             lease = self._begin_training_operation_locked()
 
         with self._operation_scope(lease):
-            if current is not None:
-                clean = getattr(current, "clean", None)
-                if not callable(clean):
-                    raise RuntimeError(
-                        "Failed startup trainer does not support cleanup"
-                    )
-                clean(force_update=True)
-
+            if lease.trainer is not None:
+                lease.trainer.clean(force_update=True)
             trainer = snapshot.trainer
             if trainer is not None and snapshot.trainer_startup_snapshot is not None:
-                restore = getattr(trainer, "restore_startup_snapshot", None)
-                if not callable(restore):
-                    raise RuntimeError(
-                        "Trainer does not support startup rollback snapshots"
-                    )
-                restore(snapshot.trainer_startup_snapshot)
+                trainer.restore_startup_snapshot(snapshot.trainer_startup_snapshot)
 
             with self._training_pipeline_lock, self._saliency_job_lock:
                 self._require_operation_current_locked(lease)
                 if self._has_active_saliency_work_locked():
                     raise StaleTrainingPipelineMutationError
-                self.trainer = cast(Any, trainer)
+                self.trainer = trainer
                 self._saliency_request_sequence = snapshot.saliency_request_sequence
                 self._saliency_cancellation_epoch = snapshot.saliency_cancellation_epoch
                 self._post_training_saliency_status = snapshot.saliency_status

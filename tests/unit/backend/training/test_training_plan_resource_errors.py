@@ -15,8 +15,10 @@ def test_training_plan_marks_cuda_oom_as_failed_and_releases_cache(
     holder = tiny_cpu_plan(tmp_path, "oom")
     calls = []
 
-    def raise_oom(record):
-        assert record is holder.get_plans()[0]
+    record = holder.get_plans()[0]
+
+    def raise_oom(optimizer, args, kwargs):
+        assert optimizer is record.optim
         raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
 
     def empty_cache():
@@ -24,10 +26,13 @@ def test_training_plan_marks_cuda_oom_as_failed_and_releases_cache(
         if release_fails:
             raise RuntimeError("CUDA runtime is already shutting down")
 
-    monkeypatch.setattr(holder, "train_one_repeat", raise_oom)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
-    holder.train()
+    with record.optim.register_step_pre_hook(raise_oom):
+        holder.train()
+
+    assert not record.is_finished()
+    assert record.epoch == 0
 
     assert holder.status == "Failed: CUDA out of memory"
     assert holder.error is not None

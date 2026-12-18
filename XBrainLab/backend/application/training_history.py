@@ -309,17 +309,23 @@ def _training_status_detail(
 ) -> str | None:
     """Detach the terminal explanation for the row that actually failed."""
     if status == "Completed early" and early_stopping is not None:
-        metric = getattr(getattr(plan, "option", None), "evaluation_option", None)
-        metric_name = str(getattr(metric, "value", metric) or "validation metric")
-        selected_epoch_key = {
-            "Best validation loss": "best_val_loss_epoch",
-            "Best validation performance": "best_val_accuracy_epoch",
-            "Best validation AUC": "best_val_auc_epoch",
-        }.get(metric_name)
+        # Keep the application projection importable without loading PyTorch.
+        from ..training.option import TrainingEvaluation  # noqa: PLC0415
+        from ..training.record.train import validation_metric  # noqa: PLC0415
+
+        strategy = getattr(getattr(plan, "option", None), "evaluation_option", None)
+        metric_name = str(getattr(strategy, "value", strategy) or "validation metric")
+        if not isinstance(strategy, TrainingEvaluation):
+            # Older history readers supply the serialized enum value.
+            try:
+                strategy = TrainingEvaluation(metric_name)
+            except ValueError:
+                strategy = None
+        metric = validation_metric(strategy) if strategy is not None else None
         best_record = getattr(record, "best_record", {})
         selected_epoch = (
-            best_record.get(selected_epoch_key)
-            if isinstance(best_record, Mapping) and selected_epoch_key is not None
+            best_record.get(f"best_val_{metric}_epoch")
+            if isinstance(best_record, Mapping) and metric is not None
             else None
         )
         if isinstance(selected_epoch, int) and not isinstance(selected_epoch, bool):

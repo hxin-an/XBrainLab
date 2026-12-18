@@ -230,15 +230,11 @@ class TrainingPanel(BasePanel):
                     row.get("is_current_run"),
                     row.get("start_timestamp"),
                     row.get("end_timestamp"),
-                    cls._series_signature(train_metrics, TrainRecordKey.ACC),
-                    cls._series_signature(train_metrics, TrainRecordKey.LOSS),
-                    cls._series_signature(train_metrics, TrainRecordKey.AUC),
-                    cls._series_signature(train_metrics, TrainRecordKey.LR),
-                    cls._series_signature(train_metrics, TrainRecordKey.TIME),
-                    cls._series_signature(validation_metrics, RecordKey.ACC),
-                    cls._series_signature(validation_metrics, RecordKey.LOSS),
-                    cls._series_signature(validation_metrics, RecordKey.AUC),
-                    cls._series_signature(test_metrics, RecordKey.ACC),
+                    cls._plot_series(train_metrics, validation_metrics, test_metrics),
+                    tuple(train_metrics.get(TrainRecordKey.AUC, ())),
+                    tuple(train_metrics.get(TrainRecordKey.LR, ())),
+                    tuple(train_metrics.get(TrainRecordKey.TIME, ())),
+                    tuple(validation_metrics.get(RecordKey.AUC, ())),
                 )
             )
         return tuple(signatures)
@@ -566,7 +562,7 @@ class TrainingPanel(BasePanel):
             self._selection_pinned_by_user = False
         self._render_epoch_logs_for_row(row, force=changed)
         try:
-            signature = self._row_plot_signature(row)
+            signature = self._plot_series(*history_metrics(row))
             if self._last_plot_signature != signature:
                 self._last_plot_signature = signature
                 self.refresh_plot(row)
@@ -599,21 +595,18 @@ class TrainingPanel(BasePanel):
                 break
         return copied_rows
 
-    def _row_plot_signature(self, row):
-        """Return a compact signature for every series rendered in the plots."""
-        train_metrics, validation_metrics, test_metrics = history_metrics(row)
-        return (
-            self._series_signature(train_metrics, TrainRecordKey.ACC),
-            self._series_signature(train_metrics, TrainRecordKey.LOSS),
-            self._series_signature(validation_metrics, RecordKey.ACC),
-            self._series_signature(validation_metrics, RecordKey.LOSS),
-            self._series_signature(test_metrics, RecordKey.ACC),
-        )
-
     @staticmethod
-    def _series_signature(source, key):
-        values = source.get(key, []) if hasattr(source, "get") else []
-        return tuple(repr(value) for value in values)
+    def _plot_series(
+        train: dict, validation: dict, test: dict
+    ) -> tuple[tuple[float | None, ...], ...]:
+        """Snapshot the finite numbers and gaps shared by plot and history updates."""
+        return (
+            tuple(train.get(TrainRecordKey.ACC, ())),
+            tuple(train.get(TrainRecordKey.LOSS, ())),
+            tuple(validation.get(RecordKey.ACC, ())),
+            tuple(validation.get(RecordKey.LOSS, ())),
+            tuple(test.get(RecordKey.ACC, ())),
+        )
 
     def _render_epoch_logs_for_row(self, row, *, force: bool) -> None:
         """Cache only the displayed log. Rebuild it on selection or metric changes."""

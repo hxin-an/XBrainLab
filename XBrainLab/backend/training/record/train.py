@@ -14,7 +14,6 @@ import torch
 
 from ...dataset.dataset import Dataset
 from ...evaluation.results import EVALUATION_SPLITS
-from ...saliency.methods import SALIENCY_METHOD_STORE_NAMES
 from ...splitting.config import DataSplittingConfig
 from ...utils import get_random_state, set_random_state
 from ...utils.filesystem_identity import (
@@ -55,7 +54,17 @@ if TYPE_CHECKING:
     from ..state_tracker import TrainingStateTracker
 
 TRAIN_RECORD_SCHEMA_VERSION = 3
+_VALIDATION_METRICS = {
+    TrainingEvaluation.VAL_LOSS: RecordKey.LOSS,
+    TrainingEvaluation.VAL_ACC: RecordKey.ACC,
+    TrainingEvaluation.VAL_AUC: RecordKey.AUC,
+}
 _History = dict[str, list[float | None]]
+
+
+def validation_metric(strategy: TrainingEvaluation) -> str | None:
+    """Identify the validation series used for stopping and checkpoint selection."""
+    return _VALIDATION_METRICS.get(strategy)
 
 
 class _TrainingStats(NamedTuple):
@@ -532,18 +541,11 @@ class TrainRecord:
                 self.best_record[f"{best_key}_epoch"] = self.get_epoch()
                 setattr(self, f"{best_key}_model", weights)
 
-    def _validation_metric(self) -> str | None:
-        return {
-            TrainingEvaluation.VAL_LOSS: RecordKey.LOSS,
-            TrainingEvaluation.VAL_ACC: RecordKey.ACC,
-            TrainingEvaluation.VAL_AUC: RecordKey.AUC,
-        }.get(self.option.evaluation_option)
-
     def selected_evaluation_state(self) -> dict | None:
         """Use the selected checkpoint for both metrics and attribution."""
         if self.option.evaluation_option == TrainingEvaluation.LAST_EPOCH:
             return self.model.state_dict()
-        metric = self._validation_metric()
+        metric = validation_metric(self.option.evaluation_option)
         if metric is None:
             raise NotImplementedError
         return getattr(self, f"best_val_{metric}_model")
@@ -553,7 +555,7 @@ class TrainRecord:
         stopping = self.early_stopping
         if not stopping["enabled"]:
             return False
-        metric = self._validation_metric()
+        metric = validation_metric(self.option.evaluation_option)
         if metric is None or not self.val[metric]:
             return False
         value = self.val[metric][-1]
@@ -880,21 +882,15 @@ class TrainRecord:
 
     def get_saliency_eval_record(self) -> EvalRecord | None:
         """Return the split record containing saliency without changing metrics."""
-        evaluation_records = self._evaluation_record_store()
-        candidates = [
-            self.eval_record,
-            evaluation_records.get("test"),
-            evaluation_records.get("validation"),
-            evaluation_records.get("training"),
-        ]
-        seen: set[int] = set()
-        for candidate in candidates:
-            if candidate is None or id(candidate) in seen:
-                continue
-            seen.add(id(candidate))
-            if any(
-                bool(getattr(candidate, attribute, None))
-                for attribute in SALIENCY_METHOD_STORE_NAMES.values()
+        records = self._evaluation_record_store()
+        if self.eval_record is not None and self.eval_record.has_saliency_data():
+            return self.eval_record
+        for split in ("test", "validation", "training"):
+            candidate = records.get(split)
+            if (
+                candidate is not None
+                and candidate is not self.eval_record
+                and candidate.has_saliency_data()
             ):
                 return candidate
         return self.eval_record

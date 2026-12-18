@@ -29,6 +29,11 @@ MIN_TRAINING_SEED = 0
 MAX_TRAINING_SEED = 0xFFFF_FFFF
 
 
+def _is_training_seed(value: object) -> bool:
+    """Repeat and loader seeds share the exact unsigned 32-bit domain."""
+    return type(value) is int and MIN_TRAINING_SEED <= value <= MAX_TRAINING_SEED
+
+
 def _normalize_output_dir(value: Any) -> str:
     """Return one non-empty filesystem path string or reject the value."""
     if isinstance(value, os.PathLike):
@@ -590,10 +595,7 @@ class TrainingOption:
             repeat_count = repeat_num if repeat_num is not None else 1
             max_base_seed = MAX_TRAINING_SEED - (repeat_count - 1)
             return secrets.randbelow(max_base_seed + 1)
-        if (
-            type(value) is not int
-            or not MIN_TRAINING_SEED <= value <= MAX_TRAINING_SEED
-        ):
+        if not _is_training_seed(value):
             raise ValueError(
                 "Invalid seed (must be an integer between 0 and 4294967295)"
             )
@@ -619,7 +621,7 @@ class TrainingOption:
         """Return every effective seed derived from the configured base."""
         if type(self.seed) is not int:
             raise RuntimeError("Training base seed is unavailable")
-        return [self.seed + repeat_index for repeat_index in range(self.repeat_num)]
+        return [self.get_seed_for_repeat(i) for i in range(self.repeat_num)]
 
     def get_optim(self, model: torch.nn.Module) -> torch.optim.Optimizer:
         """Create and return an optimizer instance for the given model.

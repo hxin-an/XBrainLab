@@ -396,64 +396,37 @@ def test_explicit_repeat_seed_owns_each_data_loader_rng(seeded_plan):
         assert list(train_loader.sampler) == expected_order
 
 
-def test_each_fresh_repeat_reapplies_seed_before_stochastic_training(seeded_plan):
-    holder = seeded_plan
-    events = []
-    expected_draws = {
-        seed: torch.rand((), generator=Generator().manual_seed(seed)).item()
-        for seed in (8128, 8129)
-    }
+def test_each_fresh_repeat_reapplies_seed_before_stochastic_training(
+    seeded_plan, monkeypatch
+):
+    seeded_plan.option.epoch = 1
+    get_loader = seeded_plan.get_loader
 
-    def apply_seed(*, seed):
-        events.append(("seed", seed))
-        return set_seed(seed=seed)
+    def seeded_loader(record):
+        assert torch.initial_seed() == record.seed
+        return get_loader(record)
 
-    original_get_loader = holder.get_loader
+    draws = []
 
-    def observe_loader_creation(train_record):
-        events.append(("loaders", train_record.repeat, torch.initial_seed()))
-        return original_get_loader(train_record)
+    def random_scale(model, inputs):
+        if model.training:
+            scale = torch.rand(())
+            draws.append(scale.item())
+            return (inputs[0] * scale,)
+        return None
 
-    def observe_training_start(*args):
-        train_record = args[-1]
-        events.append(
-            (
-                "train",
-                train_record.repeat,
-                torch.initial_seed(),
-                torch.rand(()).item(),
-            )
-        )
-        holder.set_interrupt()
-
-    with (
-        patch(
-            "XBrainLab.backend.training.training_plan.set_seed",
-            side_effect=apply_seed,
-        ),
-        patch.object(
-            holder,
-            "get_loader",
-            side_effect=observe_loader_creation,
-        ),
-        patch.object(
-            holder,
-            "train_one_epoch",
-            side_effect=observe_training_start,
-        ),
-    ):
-        for record in reversed(holder.get_plans()):
-            holder.clear_interrupt()
-            holder.train_one_repeat(record)
-
-    assert events == [
-        ("seed", 8129),
-        ("loaders", 1, 8129),
-        ("train", 1, 8129, expected_draws[8129]),
-        ("seed", 8128),
-        ("loaders", 0, 8128),
-        ("train", 0, 8128, expected_draws[8128]),
-    ]
+    monkeypatch.setattr(seeded_plan, "get_loader", seeded_loader)
+    for record in reversed(seeded_plan.get_plans()):
+        draws.clear()
+        torch.manual_seed(0)
+        with record.model.register_forward_pre_hook(random_scale):
+            seeded_plan.train_one_repeat(record)
+        assert record.is_finished()
+        generator = Generator().manual_seed(record.seed)
+        assert draws == [
+            torch.rand((), generator=generator).item()
+            for _ in range(0, seeded_plan.dataset.get_train_len(), BS)
+        ]
 
 
 @pytest.mark.parametrize(
@@ -852,27 +825,22 @@ def test_training_plan_holder_one_epoch(base_holder, interrupt):
 
 
 @pytest.mark.timeout(10)
-def test_training_plan_holder_train_one_repeat(base_holder):
-    train_record = base_holder.train_record_list[0]
+def test_interrupt_during_first_batch_exports_unfinished_repeat(base_holder):
+    record = base_holder.train_record_list[0]
+    steps = []
 
-    def set_interrupt(*args, **kwargs):
+    def interrupt_after_update(optimizer, args, kwargs):
+        steps.append(record.epoch)
         base_holder.set_interrupt()
 
-    with (
-        patch.object(
-            base_holder, "train_one_epoch", side_effect=set_interrupt
-        ) as train_one_epoch_mock,
-        patch.object(
-            train_record, "export_checkpoint", wraps=train_record.export_checkpoint
-        ) as export_checkpoint_mock,
-    ):
-        base_holder.train_one_repeat(train_record)
+    with record.optim.register_step_post_hook(interrupt_after_update):
+        base_holder.train_one_repeat(record)
 
-        train_one_epoch_mock.assert_called_once()
-        export_checkpoint_mock.assert_called_once()
-        assert (Path(train_record.target_path) / "record").is_file()
-        assert train_record.get_epoch() == 0
-        assert train_record.eval_record is None
+    assert steps == [0]
+    assert (Path(record.target_path) / "record").is_file()
+    assert (Path(record.target_path) / "Epoch-0-model").is_file()
+    assert record.get_epoch() == 0
+    assert record.eval_record is None
 
 
 @pytest.mark.timeout(15)
@@ -1514,6 +1482,22 @@ def finished_holders(base_holder):
     return holders
 
 
+def test_manual_saliency_hashes_shared_epochs_once_per_command(finished_holders):
+    manager = TrainingManager()
+    manager.trainer = Trainer(finished_holders)
+    epochs = finished_holders[0].dataset.get_epoch_data()
+    assert finished_holders[1].dataset.get_epoch_data() is epochs
+
+    with patch(
+        "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
+        wraps=fingerprint_saliency_epoch_data,
+    ) as fingerprint:
+        for command in (1, 2):
+            manager.set_saliency_params({"_methods": ["Gradient"]})
+            assert fingerprint.call_count == command
+            assert fingerprint.call_args.args[0] is epochs
+
+
 def test_training_manager_saliency_success_commits_all_holders_once(finished_holders):
     holders = finished_holders
     old_params = {"Gradient": {}}
@@ -1639,14 +1623,8 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
     record = base_holder.get_plans()[0]
     assert record.is_finished() is False
 
-    # With no checkpoint the real get_eval_pair would raise. Guard the
-    # data and inference boundaries as well as checking the published result.
     assert record.selected_evaluation_state() is None
-    with (
-        patch.object(base_holder, "get_loader") as get_loader,
-        patch.object(Evaluator, "evaluate") as evaluate,
-        patch.object(attribution, "evaluate_with_saliency") as evaluate_with_saliency,
-    ):
+    with patch.object(base_holder, "get_loader", side_effect=AssertionError):
         prepared = base_holder.prepare_saliency_update(
             {"SmoothGrad": {"nt_samples": 1}}
         )
@@ -1656,9 +1634,6 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
 
     assert base_holder.saliency_params == {"SmoothGrad": {"nt_samples": 1}}
     assert record.eval_record is None
-    get_loader.assert_not_called()
-    evaluate.assert_not_called()
-    evaluate_with_saliency.assert_not_called()
 
 
 @pytest.mark.parametrize(

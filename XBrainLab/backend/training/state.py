@@ -247,6 +247,15 @@ class PostTrainingSaliencyStatus:
         }
 
 
+_SCHEDULE_DISPOSITIONS = {
+    PostTrainingSaliencyPhase.PENDING: (
+        PostTrainingSaliencyScheduleDisposition.SCHEDULED
+    ),
+    PostTrainingSaliencyPhase.FAILED: PostTrainingSaliencyScheduleDisposition.REJECTED,
+    PostTrainingSaliencyPhase.CANCELLED: PostTrainingSaliencyScheduleDisposition.STALE,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class PostTrainingSaliencyScheduleOutcome:
     """Typed acknowledgement for one explicit saliency scheduling request."""
@@ -255,6 +264,20 @@ class PostTrainingSaliencyScheduleOutcome:
     reason: PostTrainingSaliencyScheduleReason
     message: str
     status: PostTrainingSaliencyStatus
+
+    @classmethod
+    def _from_status(
+        cls,
+        reason: PostTrainingSaliencyScheduleReason,
+        status: PostTrainingSaliencyStatus,
+    ) -> PostTrainingSaliencyScheduleOutcome:
+        """Project the lifecycle status into the scheduling acknowledgement."""
+        return cls(
+            disposition=_SCHEDULE_DISPOSITIONS[status.phase],
+            reason=reason,
+            message=status.message or "",
+            status=status,
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.disposition, PostTrainingSaliencyScheduleDisposition):
@@ -268,18 +291,7 @@ class PostTrainingSaliencyScheduleOutcome:
         if self.status.message != self.message:
             raise ValueError("saliency schedule outcome and status messages must match")
 
-        expected_phase = {
-            PostTrainingSaliencyScheduleDisposition.SCHEDULED: (
-                PostTrainingSaliencyPhase.PENDING
-            ),
-            PostTrainingSaliencyScheduleDisposition.REJECTED: (
-                PostTrainingSaliencyPhase.FAILED
-            ),
-            PostTrainingSaliencyScheduleDisposition.STALE: (
-                PostTrainingSaliencyPhase.CANCELLED
-            ),
-        }[self.disposition]
-        if self.status.phase is not expected_phase:
+        if _SCHEDULE_DISPOSITIONS.get(self.status.phase) is not self.disposition:
             raise ValueError(
                 "saliency schedule disposition does not match lifecycle phase"
             )

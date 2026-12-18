@@ -337,6 +337,38 @@ def test_training_panel_preserves_manual_history_selection_across_publication_up
     assert panel.tab_acc.train_vals == [0.7, 0.8]
 
 
+def test_log_only_updates_preserve_plots_and_changed_series_redraw(
+    qtbot, training_panel
+):
+    panel, ports, _ = training_panel
+    row = _history_row(epochs=(0.7, 0.8))
+    row["metrics"]["validation"] = {"loss": [0.5, None], "auc": [None, None]}
+
+    def publish(revision):
+        ports.publication = replace(
+            ports.publication,
+            revision=revision,
+            generation=revision,
+            training_history=(deepcopy(row),),
+        )
+        assert panel._on_application_view_publication_changed(ports.publication)
+        qtbot.waitUntil(lambda: panel._last_application_revision == revision)
+
+    publish(1)
+    original = panel.tab_loss.val_vals
+    assert original == [0.5, None]
+
+    row["metrics"]["validation"]["auc"][0] = 0.93
+    publish(2)
+    assert "auc=0.93" in panel.log_text.toPlainText()
+    assert panel.tab_loss.val_vals is original
+
+    row["metrics"]["validation"]["loss"][0] = 0.4
+    publish(3)
+    assert panel.tab_loss.val_vals == [0.4, None]
+    assert panel.current_plotting_identity == (0, 0)
+
+
 def test_training_panel_close_releases_metric_canvases(qtbot, training_panel):
     panel, _, _ = training_panel
     panel.show()

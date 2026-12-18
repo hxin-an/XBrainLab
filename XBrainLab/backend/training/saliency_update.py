@@ -15,7 +15,10 @@ if TYPE_CHECKING:
     from ..dataset.epochs import Epochs
     from .record import EvalRecord, TrainRecord
     from .state_tracker import TrainingStateTracker
+    from .trainer import Trainer
     from .training_plan import TrainingPlanHolder
+
+    FinishedRecords = list[tuple[TrainingPlanHolder, tuple[TrainRecord, ...]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +153,48 @@ class PreparedSaliencyUpdate:
 
 class IncompleteSaliencyUpdateError(ValueError):
     """A requested run is missing, repeated or replaced in the result."""
+
+
+def finished_records_by_holder(trainer: Trainer) -> FinishedRecords:
+    """Select only finished runs, preserving both holder and repeat order."""
+    selected = []
+    for holder in trainer.get_training_plan_holders():
+        records = tuple(record for record in holder.get_plans() if record.is_finished())
+        if records:
+            selected.append((holder, records))
+    return selected
+
+
+def compute_saliency_updates(
+    trainer: Trainer | None,
+    plans: list[SaliencyUpdatePlan],
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[PreparedSaliencyUpdate]:
+    """Compute one batch and recheck its selection outside publication locks."""
+    if trainer is None:
+        raise StaleSaliencyUpdateError
+    # Folds may share the same EEG. Never reuse its digest across commands.
+    fingerprints: dict[int, str] = {}
+    updates = [
+        plan.holder.compute_saliency_update(
+            plan, should_cancel=should_cancel, epoch_data_fingerprints=fingerprints
+        )
+        for plan in plans
+    ]
+    captured = [
+        (id(plan.holder), id(source.record))
+        for plan in plans
+        for source in plan.records
+    ]
+    current = [
+        (id(holder), id(record))
+        for holder, records in finished_records_by_holder(trainer)
+        for record in records
+    ]
+    if current != captured:
+        raise StaleSaliencyUpdateError
+    return updates
 
 
 def _complete_batch(

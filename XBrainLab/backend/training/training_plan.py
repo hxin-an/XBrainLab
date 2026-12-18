@@ -35,6 +35,7 @@ from .evaluator import Evaluator
 from .model_holder import ModelHolder
 from .option import (
     TrainingOption,
+    _is_training_seed,
     fold_class_weighting,
 )
 from .record import EvalRecord, TrainRecord
@@ -88,7 +89,7 @@ def to_holder(
         :class:`SharedMemoryDataset`, or ``None`` if ``indices`` is empty.
 
     """
-    if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
+    if not _is_training_seed(seed):
         raise ValueError("DataLoader seed must be an unsigned 32-bit integer")
     if len(indices) == 0:
         return None
@@ -212,9 +213,7 @@ class TrainingPlanHolder:
         self.saliency_params: dict = dict(saliency_params or {})
 
         self.check_data()
-        if getattr(self.option, "early_stopping_enabled", False) and not np.any(
-            self.dataset.val_mask
-        ):
+        if self.option.early_stopping_enabled and not np.any(self.dataset.val_mask):
             raise ValueError("Early stopping requires a validation split")
         requested, weighting = fold_class_weighting(self.option, self.dataset)
 
@@ -259,7 +258,7 @@ class TrainingPlanHolder:
 
     @staticmethod
     def _apply_repeat_seed(seed: int) -> None:
-        if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
+        if not _is_training_seed(seed):
             raise RuntimeError("Configured repeat seed is not a valid 32-bit integer")
         applied = set_seed(seed=seed)
         if type(applied) is not int or applied != seed:
@@ -272,7 +271,7 @@ class TrainingPlanHolder:
         if not any(record is item for item in self.train_record_list):
             raise ValueError("Training record belongs to another training plan")
         seed = self.option.get_seed_for_repeat(record.repeat)
-        if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
+        if not _is_training_seed(seed):
             raise RuntimeError("Configured repeat seed is not a valid 32-bit integer")
         if type(record.seed) is not int or record.seed != seed:
             raise RuntimeError(
@@ -681,6 +680,7 @@ class TrainingPlanHolder:
         option = self.option
         optimizer = option.optim
         evaluation_option = option.evaluation_option
+        split = str(evaluation_split or "unknown")
         pretrained_path = self.model_holder.pretrained_weight_path
         record_model_identity = train_record.model_identity
         if record_model_identity is None:
@@ -703,7 +703,7 @@ class TrainingPlanHolder:
             ),
         }
         split_component = {
-            "evaluation_split": str(evaluation_split or "unknown"),
+            "evaluation_split": split,
             "train_mask": fingerprint_saliency_split_mask(self.dataset.train_mask),
             "validation_mask": fingerprint_saliency_split_mask(self.dataset.val_mask),
             "test_mask": fingerprint_saliency_split_mask(self.dataset.test_mask),
@@ -712,7 +712,7 @@ class TrainingPlanHolder:
             "plan_id": str(train_record.plan_id or self.plan_id),
             "repeat": int(train_record.repeat),
             "seed": int(train_record.seed),
-            "evaluation_split": str(evaluation_split or "unknown"),
+            "evaluation_split": split,
             "training_option": {
                 "epochs": int(option.epoch),
                 "batch_size": int(option.bs),
@@ -725,9 +725,7 @@ class TrainingPlanHolder:
                 ),
                 "optimizer_params": dict(option.optim_params or {}),
                 "evaluation_option": (
-                    f"{evaluation_option.__class__.__module__}."
-                    f"{evaluation_option.__class__.__qualname__}."
-                    f"{evaluation_option.name}"
+                    f"{self._qualified_type_name(evaluation_option)}.{evaluation_option.name}"
                 ),
                 "class_weighting": train_record.class_weighting,
                 "early_stopping": {
@@ -844,13 +842,14 @@ class TrainingPlanHolder:
     ) -> str | None:
         """Prefer test data, falling back only when class coverage is incomplete."""
         evaluation_records = getattr(train_record, "evaluation_records", {})
-        known_incomplete: list[str] = []
-        unknown_coverage: list[str] = []
         test_count = self.dataset.get_test_len()
-        for split, count in (
-            ("test", test_count),
-            ("validation", self.dataset.get_val_len()),
-        ):
+        validation_count = self.dataset.get_val_len()
+        if not test_count and not validation_count:
+            raise FinalEvaluationUnavailableError(
+                "Saliency unavailable: no validation or test split is configured."
+            )
+        fallback = None
+        for split, count in (("test", test_count), ("validation", validation_count)):
             if not count:
                 continue
             eval_record = (
@@ -867,20 +866,11 @@ class TrainingPlanHolder:
                         train_record.get_name(),
                     )
                 return split
-            if coverage is False:
-                known_incomplete.append(split)
-            else:
-                unknown_coverage.append(split)
-
-        # Older checkpoints may not contain split-specific metric records. Keep
-        # their established test-first behavior instead of guessing coverage.
-        if unknown_coverage:
-            return unknown_coverage[0]
-        if known_incomplete:
-            return None
-        raise FinalEvaluationUnavailableError(
-            "Saliency unavailable: no validation or test split is configured."
-        )
+            # Legacy records may have no split-specific metrics. Prefer the first
+            # unknown split only if neither split has verified class coverage.
+            if coverage is None and fallback is None:
+                fallback = split
+        return fallback
 
     @staticmethod
     def _has_complete_model_class_coverage(

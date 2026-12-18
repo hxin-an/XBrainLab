@@ -6,6 +6,7 @@ import pytest
 from XBrainLab.backend.application.training_history import (
     project_training_history_rows,
 )
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.record.eval import EvalRecord
 
 
@@ -70,3 +71,32 @@ def test_completed_history_detaches_metrics_and_class_weighting():
     assert row["metrics"]["train"]["loss"] == [0.5, None]
     assert row["class_weighting"]["requested"]["mode"] == "custom"
     assert row["class_weighting"]["resolved"]["weights"] == [2.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "selected"),
+    [
+        (TrainingEvaluation.VAL_LOSS, 1),
+        (TrainingEvaluation.VAL_ACC, 3),
+        (TrainingEvaluation.VAL_AUC, 5),
+        (TrainingEvaluation.VAL_ACC.value, 3),
+        ("unknown", None),
+        (None, None),
+    ],
+)
+def test_completed_early_reports_selected_checkpoint_as_one_based(strategy, selected):
+    plan = SimpleNamespace(option=SimpleNamespace(epoch=10, evaluation_option=strategy))
+    record = SimpleNamespace(
+        is_finished=lambda: True,
+        early_stopping={"stopped_early": True, "stop_epoch": 8, "patience": 2},
+        best_record={
+            "best_val_loss_epoch": 0,
+            "best_val_accuracy_epoch": 2,
+            "best_val_auc_epoch": 4,
+        },
+    )
+    (row,) = project_training_history_rows(
+        [{"plan": plan, "record": record, "metrics": {}}]
+    )
+    assert row["status"] == "Completed early"
+    assert row["status_detail"].endswith(f"selected checkpoint epoch {selected}.")

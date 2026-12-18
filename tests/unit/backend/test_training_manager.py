@@ -651,15 +651,15 @@ class TestSaliencyParams:
         original = Trainer([holder])
         manager.trainer = original
         params = {"SmoothGrad": {"n_samples": 5}}
-        prepare = holder.prepare_saliency_update
+        compute = holder.compute_saliency_update
 
-        def pause(params):
-            prepared = prepare(params)
+        def pause(plan, **kwargs):
+            prepared = compute(plan, **kwargs)
             compute_started.set()
             assert release_compute.wait(timeout=2.0)
             return prepared
 
-        monkeypatch.setattr(holder, "prepare_saliency_update", pause)
+        monkeypatch.setattr(holder, "compute_saliency_update", pause)
 
         expected = (
             pytest.raises(StaleSaliencyUpdateError)
