@@ -19,7 +19,7 @@ from XBrainLab.backend.application.montage_preparation_lifecycle import (
     MontagePreparationLifecycle,
 )
 from XBrainLab.backend.load_data.bids_dataset_index import build_bids_dataset_index
-from XBrainLab.backend.load_data.scan import _ScanBudget
+from XBrainLab.backend.load_data.scan_walk import _ScanBudget
 
 
 def _write_bids_dataset(root: Path) -> None:

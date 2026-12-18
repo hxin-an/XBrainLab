@@ -7,7 +7,7 @@ from tests.unit.backend.load_data.interpretation_fixtures import admitted_reader
 from tests.unit.backend.resource_fixtures import ObservedReader
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
-from XBrainLab.backend.load_data import scan as scan_module
+from XBrainLab.backend.load_data import scan_walk as scan_module
 from XBrainLab.backend.load_data.candidate import (
     build_interpretation_candidate,
     resolve_interpretation_resource_scope,
@@ -432,7 +432,7 @@ def test_oversized_dataset_description_is_bounded_before_admission(
     description = tmp_path / "dataset_description.json"
     description.write_text("{}", encoding="utf-8")
     with description.open("ab") as handle:
-        handle.truncate(scan_module.DATASET_DESCRIPTION_DISCOVERY_MAX_BYTES + 1)
+        handle.truncate(scan_module.BIDS_METADATA_READ_BUDGET_BYTES + 1)
     original_read_text = Path.read_text
 
     def _guarded_read_text(path: Path, *args, **kwargs):
@@ -451,7 +451,7 @@ def test_oversized_dataset_description_is_bounded_before_admission(
 
     issue = scan.bids["root_validation_issue"]
     assert "exceeds the bounded discovery limit" in issue
-    assert str(scan_module.DATASET_DESCRIPTION_DISCOVERY_MAX_BYTES) in issue
+    assert str(scan_module.BIDS_METADATA_READ_BUDGET_BYTES) in issue
     if expected_surface == "blocked":
         assert any(issue in item for item in scan.blocked_reasons)
     else:
@@ -463,7 +463,7 @@ def test_nested_bids_roots_share_one_metadata_budget_without_payload_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    per_description_bytes = scan_module.DATASET_DESCRIPTION_DISCOVERY_MAX_BYTES // 8
+    per_description_bytes = scan_module.BIDS_METADATA_READ_BUDGET_BYTES // 8
     description_paths: set[Path] = set()
     for index in range(12):
         nested_root = tmp_path / f"nested-{index:02d}"
@@ -500,9 +500,7 @@ def test_nested_bids_roots_share_one_metadata_budget_without_payload_reads(
     assert sum(reader.bytes_read for reader in readers) == 0
     assert discovery["bytes_read"] == 0
     assert discovery["candidate_bytes"] == per_description_bytes * 12
-    assert discovery["budget_bytes"] == (
-        scan_module.DATASET_DESCRIPTION_DISCOVERY_MAX_BYTES
-    )
+    assert discovery["budget_bytes"] == (scan_module.BIDS_METADATA_READ_BUDGET_BYTES)
     assert discovery["budget_exhausted"] is True
     assert any(
         "shared BIDS metadata byte budget" in warning

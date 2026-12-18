@@ -11,22 +11,28 @@ from functools import cached_property
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from XBrainLab.backend.application.owned_work import owned_work_checkpoint
 from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
-from .bids_resources import (
-    _bids_filename_entities,
+from .bids_inheritance import (
+    _Tables,
+    filename_entities,
     indexed_events_json_by_carrier,
-    is_bids_events_file,
+    inherited_tables,
+    is_projected_bids_eeg_resource,
 )
+from .bids_resources import is_bids_events_file
 from .formats import SUPPORTED_EEG_EXTENSIONS
 from .metadata import extract_bids_entity, relative_text
-from .path_identity import absolute_path_value
-
-if TYPE_CHECKING:
-    from .scan import _ScanBudget
+from .path_identity import absolute_path_value as _path_key
+from .scan_walk import (
+    _candidate_files,
+    _provisional_bids_root,
+    _ScanBudget,
+    _walk_source_tree,
+)
 
 _INDEX_REGISTRY_LIMIT = 4
 _INDEX_REGISTRY_LOCK = RLock()
@@ -302,19 +308,7 @@ class BidsDatasetIndex:
         self,
         selected_subjects: list[str] | tuple[str, ...] | None = None,
     ) -> BidsDatasetProjection:
-        available = {subject.subject for subject in self.subjects}
-        requested = _normalize_subjects(selected_subjects)
-        if requested:
-            missing = [subject for subject in requested if subject not in available]
-            if missing:
-                raise ValueError(
-                    "Selected BIDS subject folder was not found: "
-                    + ", ".join(f"sub-{subject}" for subject in missing)
-                )
-            selected = tuple(requested)
-        else:
-            selected = tuple(subject.subject for subject in self.subjects)
-
+        selected = _selected_subjects(self.subjects, selected_subjects)
         root = Path(self.root)
         files_by_subject = dict(self.subject_files)
         projected_subject_files = (
@@ -322,33 +316,14 @@ class BidsDatasetIndex:
             for subject in selected
             for file_path in files_by_subject.get(subject, ())
             if not self.looks_like_bids
-            or _is_projected_bids_eeg_resource(Path(file_path), root)
+            or is_projected_bids_eeg_resource(Path(file_path), root)
         )
         selected_files = _unique_sorted([*self.root_files, *projected_subject_files])
         included = set(selected)
         recordings = tuple(
             recording for recording in self.recordings if recording.subject in included
         )
-        eeg_files = tuple(recording.file for recording in recordings)
-        events: list[str] = []
-        electrodes: list[str] = []
-        coordsystems: list[str] = []
-        sidecars: list[str] = []
-        for text in selected_files:
-            path = Path(text)
-            name = path.name.casefold()
-            kind = name.rsplit("_", 1)[-1]
-            if is_bids_events_file(path):
-                events.append(text)
-            if kind == "electrodes.tsv":
-                electrodes.append(text)
-            if kind == "coordsystem.json":
-                coordsystems.append(text)
-            if (
-                path.suffix.casefold() == ".json"
-                and path.name != "dataset_description.json"
-            ):
-                sidecars.append(text)
+        events, electrodes, coordsystems, sidecars = _group_metadata(selected_files)
         channels_files = _unique_sorted(
             recording.channels_file
             for recording in recordings
@@ -373,7 +348,7 @@ class BidsDatasetIndex:
             root=self.root,
             selected_subjects=selected,
             all_files=selected_files,
-            eeg_files=eeg_files,
+            eeg_files=tuple(recording.file for recording in recordings),
             events_files=tuple(events),
             channels_files=channels_files,
             electrodes_files=tuple(electrodes),
@@ -387,70 +362,43 @@ class BidsDatasetIndex:
         )
 
 
+def _group_metadata(
+    selected_files: tuple[str, ...],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    events: list[str] = []
+    electrodes: list[str] = []
+    coordsystems: list[str] = []
+    sidecars: list[str] = []
+    for text in selected_files:
+        path = Path(text)
+        name = path.name.casefold()
+        kind = name.rsplit("_", 1)[-1]
+        if is_bids_events_file(path):
+            events.append(text)
+        if kind == "electrodes.tsv":
+            electrodes.append(text)
+        if kind == "coordsystem.json":
+            coordsystems.append(text)
+        if (
+            path.suffix.casefold() == ".json"
+            and path.name != "dataset_description.json"
+        ):
+            sidecars.append(text)
+    return events, electrodes, coordsystems, sidecars
+
+
 def build_bids_dataset_index(
     source_path: str | Path,
     *,
     _scan_budget: _ScanBudget | None = None,
 ) -> BidsDatasetIndex:
     """Resolve and walk one unambiguous BIDS root under one shared budget."""
-    from .scan import (  # noqa: PLC0415
-        _candidate_files,
-        _provisional_bids_root,
-        _ScanBudget,
-        _walk_source_tree,
-    )
-
-    selected = Path(source_path).expanduser()
-    if not selected.exists():
-        raise FileNotFoundError(f"Source path does not exist: {source_path}")
-    selection_root = selected.resolve(strict=True)
-    if not selection_root.is_dir():
-        raise ValueError("The selected BIDS source is not a folder.")
-
+    selection_root = _selection_directory(source_path)
     owned_work_checkpoint("Indexing BIDS root")
     budget = _scan_budget or _ScanBudget()
-    root = selection_root
-    looks_like_bids, root_issue = _provisional_bids_root(
-        root,
-        budget,
-        scan_root=root,
+    root, root_issue, nested_candidates, nested_resolution_blocked = _resolve_root(
+        selection_root, budget
     )
-    nested_candidates: tuple[Path, ...] = ()
-    exact_marker_present = _bids_root_marker_entry_exists(selection_root)
-    nested_resolution_blocked = False
-    if not looks_like_bids and not exact_marker_present:
-        roots: list[Path] = []
-        _walk_source_tree(
-            selection_root, selection_root, budget, files=None, nested_roots=roots
-        )
-        nested_candidates = tuple(sorted(roots, key=_path_key))
-        if len(nested_candidates) == 1 and budget.traversal_complete:
-            root = nested_candidates[0]
-            looks_like_bids, root_issue = _provisional_bids_root(
-                root,
-                budget,
-                scan_root=selection_root,
-            )
-        elif len(nested_candidates) > 1:
-            nested_resolution_blocked = True
-            root_issue = (
-                "Multiple nested BIDS roots were found under the selected "
-                "folder; select exactly one dataset root: "
-                + ", ".join(str(path) for path in nested_candidates)
-                + "."
-            )
-        elif not budget.traversal_complete:
-            nested_resolution_blocked = True
-            root_issue = (
-                "A bounded traversal could not prove that the selected folder "
-                "contains exactly one nested BIDS root; choose the exact dataset "
-                "root."
-            )
-        else:
-            root_issue = (
-                "dataset_description.json is missing from the selected BIDS root, "
-                "and no nested formal BIDS root was found."
-            )
     skipped_nested_roots: list[Path] = []
     discovered = (
         []
@@ -475,10 +423,87 @@ def build_bids_dataset_index(
         f"Nested BIDS root was excluded from the selected dataset index: {path}."
         for path in skipped_nested_roots
     )
-    blocked: list[str] = []
-    if root_issue:
-        blocked.append(root_issue)
-    if looks_like_bids and not recordings:
+    completeness, identities, directory_members = _capture_namespace(
+        selection_root, root, budget, root_issue, bool(recordings)
+    )
+    result = BidsDatasetIndex(
+        root=str(root),
+        selection_root=str(selection_root),
+        nested_bids_candidates=tuple(str(path) for path in nested_candidates),
+        root_validation_issue=root_issue,
+        root_files=root_files,
+        subject_files=subject_files,
+        subjects=subjects,
+        recordings=recordings,
+        skipped_nested_bids_roots=tuple(str(path) for path in skipped_nested_roots),
+        metadata_discovery=tuple(budget.metadata_discovery_diagnostics().items()),
+        warnings=tuple(dict.fromkeys(warnings)),
+        completeness=completeness,
+        _identities=tuple(identities),
+        _directory_members=MappingProxyType(directory_members),
+    )
+    if identities:
+        remember_bids_dataset_index(result)
+    return result
+
+
+def _selection_directory(source_path: str | Path) -> Path:
+    selected = Path(source_path).expanduser()
+    if not selected.exists():
+        raise FileNotFoundError(f"Source path does not exist: {source_path}")
+    selection_root = selected.resolve(strict=True)
+    if not selection_root.is_dir():
+        raise ValueError("The selected BIDS source is not a folder.")
+
+    return selection_root
+
+
+def _resolve_root(
+    selected: Path, budget: _ScanBudget
+) -> tuple[Path, str, tuple[Path, ...], bool]:
+    """Only ambiguous or incomplete nested discovery prevents listing files."""
+    valid, issue = _provisional_bids_root(selected, budget, scan_root=selected)
+    if _bids_root_marker_entry_exists(selected) or valid:
+        return selected, issue, (), False
+    roots: list[Path] = []
+    _walk_source_tree(selected, selected, budget, files=None, nested_roots=roots)
+    candidates = tuple(sorted(roots, key=_path_key))
+    if len(candidates) > 1:
+        issue = (
+            "Multiple nested BIDS roots were found under the selected "
+            "folder; select exactly one dataset root: "
+            + ", ".join(map(str, candidates))
+            + "."
+        )
+        return selected, issue, candidates, True
+    if not budget.traversal_complete:
+        issue = (
+            "A bounded traversal could not prove that the selected folder "
+            "contains exactly one nested BIDS root; choose the exact dataset root."
+        )
+        return selected, issue, candidates, True
+    if not candidates:
+        issue = (
+            "dataset_description.json is missing from the selected BIDS root, "
+            "and no nested formal BIDS root was found."
+        )
+        return selected, issue, candidates, False
+    root = candidates[0]
+    _, issue = _provisional_bids_root(root, budget, scan_root=selected)
+    return root, issue, candidates, False
+
+
+def _capture_namespace(
+    selected: Path,
+    root: Path,
+    budget: _ScanBudget,
+    root_issue: str,
+    has_recordings: bool,
+) -> tuple[
+    BidsDatasetCompleteness, list[_IndexedPathIdentity], dict[str, frozenset[str]]
+]:
+    blocked = [root_issue] if root_issue else []
+    if not root_issue and not has_recordings:
         blocked.append("No supported raw EEG recordings were found in this BIDS root.")
     if not budget.traversal_complete:
         blocked.append(
@@ -488,9 +513,7 @@ def build_bids_dataset_index(
     traversal_complete = budget.traversal_complete
     # Directory metadata can stay identical after an insertion or removal.
     # Keep the names actually enumerated; resource admission owns file contents.
-    identity_paths = _unique_sorted(
-        [str(selection_root), str(root), *budget.traversed_directories]
-    )
+    identity_paths = _unique_sorted([selected, root, *budget.traversed_directories])
     identities: list[_IndexedPathIdentity] = []
     for index, identity_path in enumerate(identity_paths, start=1):
         owned_work_checkpoint(
@@ -519,29 +542,12 @@ def build_bids_dataset_index(
         # Never let post-enumeration identities make a stale inventory appear
         # current. An empty seal also prevents registry reuse of this result.
         identities.clear()
-    result = BidsDatasetIndex(
-        root=str(root),
-        selection_root=str(selection_root),
-        nested_bids_candidates=tuple(str(path) for path in nested_candidates),
-        root_validation_issue=root_issue,
-        root_files=root_files,
-        subject_files=subject_files,
-        subjects=subjects,
-        recordings=recordings,
-        skipped_nested_bids_roots=tuple(str(path) for path in skipped_nested_roots),
-        metadata_discovery=tuple(budget.metadata_discovery_diagnostics().items()),
-        warnings=tuple(dict.fromkeys(warnings)),
-        completeness=BidsDatasetCompleteness(
-            complete=not blocked,
-            traversal_complete=traversal_complete,
-            blocked_reasons=tuple(dict.fromkeys(blocked)),
-        ),
-        _identities=tuple(identities),
-        _directory_members=MappingProxyType(directory_members),
+    completeness = BidsDatasetCompleteness(
+        complete=not blocked,
+        traversal_complete=traversal_complete,
+        blocked_reasons=tuple(dict.fromkeys(blocked)),
     )
-    if identities:
-        remember_bids_dataset_index(result)
-    return result
+    return completeness, identities, directory_members
 
 
 def remember_bids_dataset_index(index: BidsDatasetIndex) -> None:
@@ -641,17 +647,15 @@ def _classify_inventory(
         kind = path.name.rsplit("_", 1)[-1]
         if kind in ("events.tsv", "channels.tsv"):
             tables.setdefault(str(path.parent), []).append(
-                (kind, file_path, _bids_filename_entities(path.name))
+                (kind, file_path, filename_entities(path.name))
             )
 
-    subject_names: set[str] = set(files_by_subject)
-    for admitted in budget.admitted_children(root, scan_root=root):
-        if (
-            admitted.is_dir()
-            and admitted.name.startswith("sub-")
-            and len(admitted.name) > 4
-        ):
-            subject_names.add(admitted.name[4:])
+    subject_names = set(files_by_subject)
+    subject_names.update(
+        path.name[4:]
+        for path in budget.admitted_children(root, scan_root=root)
+        if path.is_dir() and path.name.startswith("sub-") and len(path.name) > 4
+    )
 
     by_subject: dict[str, list[BidsRecording]] = {}
     recording_rows: list[BidsRecording] = []
@@ -664,7 +668,6 @@ def _classify_inventory(
         row = _recording_from_path(path, root=root, tables=tables)
         recording_rows.append(row)
         by_subject.setdefault(row.subject, []).append(row)
-    recordings = tuple(recording_rows)
     subjects = tuple(
         _subject_entry(subject, by_subject.get(subject, []))
         for subject in sorted(subject_names, key=_natural_key)
@@ -675,10 +678,7 @@ def _classify_inventory(
             files_by_subject.items(), key=lambda item: _natural_key(item[0])
         )
     )
-    return tuple(root_files), subject_files, subjects, recordings
-
-
-_Tables = dict[str, list[tuple[str, str, dict[str, str]]]]
+    return tuple(root_files), subject_files, subjects, tuple(recording_rows)
 
 
 def _recording_from_path(
@@ -689,25 +689,7 @@ def _recording_from_path(
 ) -> BidsRecording:
     """Resolve both whole TSVs nearest-first, retaining ambiguity at every level."""
     relative = relative_text(path, root)
-    entities = _bids_filename_entities(path.name)
-    selected: dict[str, str] = {}
-    issues: dict[str, list[str]] = {"events.tsv": [], "channels.tsv": []}
-    for directory in path.parents:
-        matches: dict[str, list[str]] = {}
-        for kind, text, required in tables.get(str(directory), []):
-            if required.items() <= entities.items():
-                matches.setdefault(kind, []).append(text)
-        for kind, paths in matches.items():
-            if len(paths) > 1:
-                issues[kind].append(
-                    f"BIDS {kind} inheritance is ambiguous for {path.name}: "
-                    + ", ".join(str(Path(item).relative_to(root)) for item in paths)
-                    + ". Keep one applicable file per directory level."
-                )
-            else:
-                selected.setdefault(kind, paths[0])
-        if directory == root:
-            break
+    selected, issues = inherited_tables(path, root, tables)
     return BidsRecording(
         file=str(path),
         relative_path=relative,
@@ -716,10 +698,8 @@ def _recording_from_path(
         task=extract_bids_entity(relative, "task") or "",
         run=extract_bids_entity(relative, "run") or "",
         datatype="eeg" if "/eeg/" in f"/{relative}/" else "",
-        events_file="" if issues["events.tsv"] else selected.get("events.tsv", ""),
-        channels_file=""
-        if issues["channels.tsv"]
-        else selected.get("channels.tsv", ""),
+        events_file=selected.get("events.tsv", ""),
+        channels_file=selected.get("channels.tsv", ""),
         events_issues=tuple(issues["events.tsv"]),
         channels_issues=tuple(issues["channels.tsv"]),
     )
@@ -745,47 +725,27 @@ def _subject_entry(subject: str, selected: list[BidsRecording]) -> BidsSubjectEn
     )
 
 
-def _normalize_subjects(
+def _selected_subjects(
+    subjects: tuple[BidsSubjectEntry, ...],
     values: list[str] | tuple[str, ...] | None,
-) -> list[str]:
-    result: list[str] = []
+) -> tuple[str, ...]:
+    result: dict[str, None] = {}
     for raw_value in values or ():
         value = str(raw_value).strip()
         if value.casefold().startswith("sub-"):
             value = value[4:]
-        if value and value not in result:
-            result.append(value)
-    return result
-
-
-def _is_projected_bids_eeg_resource(path: Path, root: Path) -> bool:
-    """Keep raw EEG resources and their inherited EEG/events JSON sidecars."""
-    try:
-        parts = path.relative_to(root).parts
-    except ValueError:
-        return False
-    if len(parts) < 2 or not parts[0].startswith("sub-"):
-        return False
-    directories = parts[:-1]
-    if "eeg" in directories:
-        return True
-    if any(datatype in directories for datatype in ("beh", "ieeg", "meg")):
-        return False
-    name = path.name.casefold()
-    return name.rsplit("_", 1)[-1] in {
-        "events.tsv",
-        "channels.tsv",
-        "electrodes.tsv",
-        "events.json",
-        "eeg.json",
-        "coordsystem.json",
-    }
-
-
-def _path_key(path: Path) -> str:
-    # Indexed paths and inheritance candidates are already anchored below the
-    # canonical selected root. Avoid another NTFS lstat chain for every lookup.
-    return absolute_path_value(path)
+        if value:
+            result[value] = None
+    available = tuple(subject.subject for subject in subjects)
+    if not result:
+        return available
+    known = set(available)
+    missing = [f"sub-{name}" for name in result if name not in known]
+    if missing:
+        raise ValueError(
+            "Selected BIDS subject folder was not found: " + ", ".join(missing)
+        )
+    return tuple(result)
 
 
 def _unique_sorted(values: Iterable[str | Path]) -> tuple[str, ...]:
