@@ -529,26 +529,33 @@ class PreviewWidget(QWidget):
         if self._plot_items_attached:
             return True
         bindings_by_plot = self._owned_plot_item_bindings()
-        for plot, bindings in bindings_by_plot:
-            if sip.isdeleted(plot):
-                return False
-            plot_item = plot.getPlotItem()
-            if plot_item is None or sip.isdeleted(plot_item):
-                return False
-            plot_scene = plot.scene()
-            for item, _ignore_bounds in bindings:
-                if sip.isdeleted(item):
-                    return False
-                item_scene = item.scene()
-                if item_scene is not None and item_scene is not plot_scene:
-                    return False
-
+        if not all(self._can_attach(plot, items) for plot, items in bindings_by_plot):
+            return False
         for plot, bindings in bindings_by_plot:
             for item, ignore_bounds in bindings:
                 item_scene = item.scene()
                 if item_scene is None:
                     plot.addItem(item, ignore_bounds)
         self._plot_items_attached = True
+        return True
+
+    @staticmethod
+    def _can_attach(
+        plot: pg.PlotWidget, bindings: tuple[tuple[Any, bool], ...]
+    ) -> bool:
+        if sip.isdeleted(plot):
+            return False
+        plot_item = plot.getPlotItem()
+        if plot_item is None or sip.isdeleted(plot_item):
+            return False
+        plot_scene = plot.scene()
+        for item, _ignore_bounds in bindings:
+            if sip.isdeleted(item):
+                return False
+            item_scene = item.scene()
+            if item_scene is not None and item_scene is not plot_scene:
+                return False
+
         return True
 
     @pyqtSlot()

@@ -136,6 +136,10 @@ class TestEpochingDialog:
         from PyQt6.QtWidgets import QCheckBox
 
         assert isinstance(dlg.baseline_check, QCheckBox)
+        assert all(
+            box.text() != "Apply baseline correction"
+            for box in dlg.findChildren(QCheckBox)
+        )
 
         dlg.show()
         qtbot.wait(0)
@@ -241,13 +245,6 @@ class TestEpochingDialog:
                     else label.fontMetrics().lineSpacing()
                 )
                 assert required_height <= label.contentsRect().height()
-
-    def test_baseline_first_layer_does_not_restore_legacy_checkbox_copy(self):
-        from inspect import getsource
-
-        assert 'QCheckBox("Apply baseline correction")' not in getsource(
-            EpochingDialog.init_ui
-        )
 
     def test_label_backgrounds_are_transparent(self, dlg):
         assert "QLabel {" in dlg.styleSheet()
