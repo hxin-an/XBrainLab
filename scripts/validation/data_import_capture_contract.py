@@ -20,6 +20,14 @@ DATA_IMPORT_STEP_TITLES = (
     "Match Labels",
     "Review and Import",
 )
+REVIEW_ITEMS = (
+    "EEG data",
+    "Metadata",
+    "Label source",
+    "Label placement",
+    "Resource check",
+    "Recipe",
+)
 _COMPACT_STEP_TITLES = (
     "EEG",
     "Labels",

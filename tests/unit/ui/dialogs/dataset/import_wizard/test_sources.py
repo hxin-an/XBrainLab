@@ -67,7 +67,7 @@ def _remove_only_file(dialog):
 def _pairing_label_names(dialog):
     return {
         combo.itemText(index)
-        for combo in dialog.label_pairing_rows_widget.findChildren(QComboBox)
+        for combo in dialog.pairing.rows.findChildren(QComboBox)
         for index in range(combo.count())
         if combo.itemData(index)
     }
@@ -154,7 +154,9 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
     viewport = dialog.scroll_area.viewport()
     assert viewport is not None
     assert viewport.rect().contains(
-        dialog.skip_labels_btn.mapTo(viewport, dialog.skip_labels_btn.rect().center())
+        dialog.labels.skip_labels_btn.mapTo(
+            viewport, dialog.labels.skip_labels_btn.rect().center()
+        )
     )
     row = _visible_source_rows(dialog)[-1]
     dialog.scroll_area.ensureWidgetVisible(row)
@@ -200,7 +202,7 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
     dialog.show()
     qtbot.wait(0)
 
-    assert dialog._eeg_label_widgets[Path(eeg).name].currentData() == label
+    assert dialog.pairing.selectors[Path(eeg).name].currentData() == label
     assert dialog.placement_method_buttons["event_code"].isChecked()
     restored = dialog.get_result()["choices"]["label_carrier_choices"][label]
     for key, value in carrier_choices.items():
@@ -222,13 +224,13 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
         lambda *_args, **_kwargs: "/tmp/external-labels",
     )
 
-    dialog.add_label_folder_btn.click()
+    dialog.labels.add_label_folder_btn.click()
 
     result = dialog.get_result()
     assert result["label_sources"] == ["/tmp/external-labels"]
     assert result["label_sources_changed"] is True
     assert "external-labels" in _group_text(dialog, "Load Labels")
-    assert dialog.label_sources_label.isHidden()
+    assert dialog.labels.label_sources_label.isHidden()
 
 
 def _external_label_folder(qtbot, count):
@@ -294,7 +296,7 @@ def test_removing_last_file_then_restoring_only_that_file(qtbot, monkeypatch):
     assert result["label_sources_changed"]
     assert result["choices"]["excluded_label_carriers"] == [path]
     _choose_file(monkeypatch, path)
-    dialog.add_label_file_btn.click()
+    dialog.labels.add_label_file_btn.click()
     qtbot.waitUntil(lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"))
     result = dialog.get_result()
     assert result["label_sources"] == [path]
@@ -395,13 +397,13 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
     assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
 
     assert dialog.get_result()["choices"]["excluded_label_carriers"] == [auto_label]
-    assert dialog.label_sources_label.text() == "Removed label file."
+    assert dialog.labels.label_sources_label.text() == "Removed label file."
     _show_step(dialog, "Match Labels")
     assert "A01T.mat" not in _pairing_label_names(dialog)
     _show_step(dialog, "Load Labels")
 
     _choose_file(monkeypatch, auto_label)
-    dialog.add_label_file_btn.click()
+    dialog.labels.add_label_file_btn.click()
     qtbot.waitUntil(
         lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"),
         timeout=1000,
@@ -448,7 +450,7 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
     dialog, label_files = _external_label_folder(qtbot, 3)
     _show_step(dialog, "Match Labels")
     target = "A02T.gdf"
-    selector = dialog._eeg_label_widgets[target]
+    selector = dialog.pairing.selectors[target]
     selector.setCurrentIndex(selector.findData(label_files[0]))
     _show_step(dialog, "Load Labels")
     assert _source_row_button_texts(dialog) == [
@@ -478,7 +480,7 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
     assert "A01T.mat" in tree_text
     assert "A02T.mat" not in tree_text
     assert "A03T.mat" in tree_text
-    assert dialog._eeg_label_widgets[target].currentData() == label_files[0]
+    assert dialog.pairing.selectors[target].currentData() == label_files[0]
     persisted = dialog.get_result()["choices"]["label_carrier_choices"]
     assert persisted[label_files[0]]["target_file"] == target
 
@@ -493,7 +495,7 @@ def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch)
     assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
 
     _choose_file(monkeypatch, label_file)
-    dialog.add_label_file_btn.click()
+    dialog.labels.add_label_file_btn.click()
     qtbot.waitUntil(
         lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"),
         timeout=1000,
@@ -542,7 +544,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
     dialog = review([str(outside)])
     _show_step(dialog, "Load Labels", show=True)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(folder))
-    dialog.add_label_folder_btn.click()
+    dialog.labels.add_label_folder_btn.click()
     qtbot.waitUntil(lambda: bool(_source_row_button_texts(dialog, scope=True)))
     dialog.next_button.click()
     assert dialog.result() == QDialog.DialogCode.Accepted
@@ -575,7 +577,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
     assert set(reopened.get_result()["choices"]["excluded_label_carriers"]) == {
         str(path) for path in labels
     }
-    reopened.add_label_folder_btn.click()
+    reopened.labels.add_label_folder_btn.click()
     assert "excluded_label_carriers" not in reopened.get_result()["choices"]
     assert "label_sources_changed" not in reopened.get_result()
 
@@ -590,16 +592,20 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
     _choose_file(monkeypatch, auto_label)
 
     before_rows = len(
-        dialog.label_source_rows_widget.findChildren(QFrame, "DataImportSourceRow")
+        dialog.labels.label_source_rows_widget.findChildren(
+            QFrame, "DataImportSourceRow"
+        )
     )
-    dialog.add_label_file_btn.click()
+    dialog.labels.add_label_file_btn.click()
     after_rows = len(
-        dialog.label_source_rows_widget.findChildren(QFrame, "DataImportSourceRow")
+        dialog.labels.label_source_rows_widget.findChildren(
+            QFrame, "DataImportSourceRow"
+        )
     )
 
     assert before_rows == after_rows == 1
     assert "label_sources" not in dialog.get_result()
-    assert "Already included" in dialog.label_sources_label.text()
+    assert "Already included" in dialog.labels.label_sources_label.text()
 
 
 def test_label_source_identity_does_not_resolve_the_filesystem(monkeypatch):
@@ -673,10 +679,10 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
         lambda *_args, **_kwargs: "/tmp/source/labels",
     )
 
-    dialog.add_label_folder_btn.click()
+    dialog.labels.add_label_folder_btn.click()
 
     assert "label_sources" not in dialog.get_result()
-    assert "Already included" in dialog.label_sources_label.text()
+    assert "Already included" in dialog.labels.label_sources_label.text()
 
 
 @pytest.mark.parametrize("skip_labels", [False, True])
@@ -733,11 +739,11 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
     qtbot.wait(0)
     assert _visible_group_titles(dialog) == ["Load Labels"]
 
-    dialog.add_label_folder_btn.click()
+    dialog.labels.add_label_folder_btn.click()
     assert "external-labels" in _group_text(dialog, "Load Labels")
 
     dialog._step_titles[dialog.step_stack.currentIndex()] = "Choose label sources"
-    button = dialog.skip_labels_btn if skip_labels else dialog.next_button
+    button = dialog.labels.skip_labels_btn if skip_labels else dialog.next_button
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
     qtbot.wait(0)
     assert dialog.result() == QDialog.DialogCode.Accepted
@@ -755,7 +761,7 @@ def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
     dialog.show()
     dialog.next_button.click()
     assert _visible_group_titles(dialog) == ["Load Labels"]
-    qtbot.mouseClick(dialog.skip_labels_btn, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(dialog.labels.skip_labels_btn, Qt.MouseButton.LeftButton)
     assert _visible_group_titles(dialog) == ["Review Metadata"]
     qtbot.mouseClick(dialog.back_button, Qt.MouseButton.LeftButton)
     assert _visible_group_titles(dialog) == ["Load Labels"]
@@ -764,19 +770,19 @@ def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
     assert result["choices"]["skip_labels"] is True
     assert "label_carrier" not in result["choices"]
     assert "label_carrier_choices" not in result["choices"]
-    assert "Skipped" in dialog.label_sources_label.text()
+    assert "Skipped" in dialog.labels.label_sources_label.text()
     assert dialog._review_label_source_text() == "Labels explicitly skipped"
     assert (
         "Supervised epoching and training are unavailable"
         in dialog._review_label_placement_text()
     )
 
-    assert dialog.skip_labels_btn.text() == "Use labels"
-    qtbot.mouseClick(dialog.skip_labels_btn, Qt.MouseButton.LeftButton)
+    assert dialog.labels.skip_labels_btn.text() == "Use labels"
+    qtbot.mouseClick(dialog.labels.skip_labels_btn, Qt.MouseButton.LeftButton)
     assert _visible_group_titles(dialog) == ["Load Labels"]
     assert not dialog.get_result()["choices"].get("skip_labels")
-    assert not dialog.label_sources_label.isVisible()
-    assert dialog.skip_labels_btn.text() == "Continue without labels"
+    assert not dialog.labels.label_sources_label.isVisible()
+    assert dialog.labels.skip_labels_btn.text() == "Continue without labels"
 
 
 @pytest.mark.parametrize(
@@ -809,10 +815,10 @@ def test_skip_labels_only_rechecks_new_label_edits(
     )
     _show_step(dialog, "Load Labels")
     if already_skipped:
-        assert dialog.skip_labels_btn.text() == "Use labels"
+        assert dialog.labels.skip_labels_btn.text() == "Use labels"
         dialog.next_button.click()
     else:
-        dialog.skip_labels_btn.click()
+        dialog.labels.skip_labels_btn.click()
     assert dialog.get_result()["choices"]["skip_labels"] is True
     assert dialog.decision == "blocked"
     assert dialog.get_result()["confirmed"] is can_recheck
@@ -821,7 +827,7 @@ def test_skip_labels_only_rechecks_new_label_edits(
     assert not dialog.get_result()["confirmed"]
     if already_skipped:
         dialog.back_button.click()
-        dialog.skip_labels_btn.click()
+        dialog.labels.skip_labels_btn.click()
         assert dialog.get_result()["choices"]["skip_labels"] is False
 
 
@@ -854,7 +860,7 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
     )
     _open_labels(qtbot, dialog)
 
-    dialog.skip_labels_btn.click()
+    dialog.labels.skip_labels_btn.click()
     qtbot.wait(0)
     assert dialog.get_result()["choices"]["skip_labels"] is True
 
@@ -917,19 +923,19 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
     )
     _open_labels(qtbot, dialog)
 
-    dialog.skip_labels_btn.click()
+    dialog.labels.skip_labels_btn.click()
     qtbot.wait(0)
     assert dialog.get_result()["choices"]["skip_labels"] is True
 
     dialog.back_button.click()
     assert _visible_group_titles(dialog) == ["Load Labels"]
     _choose_file(monkeypatch, auto_label)
-    dialog.add_label_file_btn.click()
+    dialog.labels.add_label_file_btn.click()
     qtbot.wait(0)
 
     result = dialog.get_result()
     assert "skip_labels" not in result["choices"]
-    assert "Already included" in dialog.label_sources_label.text()
+    assert "Already included" in dialog.labels.label_sources_label.text()
     qtbot.waitUntil(
         lambda: _visible_step_text(dialog, "Load Labels").splitlines().count("A01T.mat")
         == 1,
@@ -959,7 +965,7 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
     )
     dialog.show()
     _choose_file(monkeypatch, source)
-    qtbot.mouseClick(dialog.add_label_file_btn, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(dialog.labels.add_label_file_btn, Qt.MouseButton.LeftButton)
     assert dialog.result() == QDialog.DialogCode.Accepted
     result = dialog.get_result()
     assert result.get("resume_step") == "Load Labels"
@@ -970,10 +976,10 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
 def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
     dialog = _unlabelled_recording(qtbot)
 
-    assert dialog.add_label_file_btn.objectName() == "DataImportToolButton"
-    assert dialog.add_label_folder_btn.objectName() == "DataImportToolButton"
-    assert dialog.skip_labels_btn.objectName() == "DataImportTertiaryButton"
-    assert "supervised workflows" in dialog.skip_labels_btn.toolTip()
+    assert dialog.labels.add_label_file_btn.objectName() == "DataImportToolButton"
+    assert dialog.labels.add_label_folder_btn.objectName() == "DataImportToolButton"
+    assert dialog.labels.skip_labels_btn.objectName() == "DataImportTertiaryButton"
+    assert "supervised workflows" in dialog.labels.skip_labels_btn.toolTip()
 
 
 def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
@@ -987,9 +993,9 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     _open_labels(qtbot, dialog)
 
     assert dialog._has_bids_events()
-    assert dialog.skip_labels_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_file_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_folder_btn.isVisibleTo(dialog)
+    assert dialog.labels.skip_labels_btn.isVisibleTo(dialog)
+    assert not dialog.labels.add_label_file_btn.isVisibleTo(dialog)
+    assert not dialog.labels.add_label_folder_btn.isVisibleTo(dialog)
 
     _click_source_row_button(
         dialog,
@@ -1001,9 +1007,9 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     assert not dialog._has_bids_events()
     assert _visible_group_titles(dialog) == ["Load Labels"]
     assert not dialog.get_result()["choices"].get("skip_labels")
-    assert dialog.skip_labels_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_file_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_folder_btn.isVisibleTo(dialog)
+    assert dialog.labels.skip_labels_btn.isVisibleTo(dialog)
+    assert not dialog.labels.add_label_file_btn.isVisibleTo(dialog)
+    assert not dialog.labels.add_label_folder_btn.isVisibleTo(dialog)
     assert "BIDS events.tsv" in _visible_step_text(dialog, "Load Labels")
     _show_step(dialog, "Match Labels", qtbot)
     assert not hasattr(dialog, "bids_event_review_card")
@@ -1034,7 +1040,7 @@ def test_data_interpretation_preview_dialog_shows_label_carrier_matches(qtbot):
     )
 
     assert {
-        eeg: combo.currentData() for eeg, combo in dialog._eeg_label_widgets.items()
+        eeg: combo.currentData() for eeg, combo in dialog.pairing.selectors.items()
     } == {
         "sub-01_task-mi_run-1_raw.fif": events_1,
         "sub-01_task-mi_run-2_raw.fif": events_2,
@@ -1071,7 +1077,7 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
         decision="needs_confirmation",
     )
 
-    visible_selector = dialog._eeg_label_widgets[target_name]
+    visible_selector = dialog.pairing.selectors[target_name]
     assert [
         visible_selector.itemText(index) for index in range(visible_selector.count())
     ] == [
@@ -1080,7 +1086,7 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
     ]
 
     visible_selector.setCurrentIndex(visible_selector.findData(generic_events))
-    assert "1/2 EEG files paired" in dialog.pairing_status_label.text()
+    assert "1/2 EEG files paired" in dialog.pairing.summary.text()
 
     _show_step(dialog, "Review and Import")
     review_text = _visible_step_text(dialog, "Review and Import")
@@ -1112,7 +1118,7 @@ def _visible_source_rows(dialog, *, scope=False) -> list[QFrame]:
     name = "DataImportSourceScopeRow" if scope else "DataImportSourceRow"
     return [
         row
-        for row in dialog.label_source_rows_widget.findChildren(QFrame, name)
+        for row in dialog.labels.label_source_rows_widget.findChildren(QFrame, name)
         if row.isVisibleTo(panel)
     ]
 

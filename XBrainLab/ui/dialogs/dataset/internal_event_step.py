@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any
 
 from PyQt6.QtWidgets import (
@@ -21,9 +21,19 @@ from XBrainLab.backend.event_semantics import (
     internal_event_code_from_row,
 )
 from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
+    grid_text,
+    list_preview,
+    wrapped_label,
+)
 
 
-def _event_count(row: dict[str, Any], keys: tuple[str, ...]) -> int | str | None:
+def event_code_list_text(codes: Iterable[str], *, limit: int = 6) -> str:
+    values = [str(code).strip() for code in codes if str(code).strip()]
+    return list_preview(values[:limit], total=len(values))
+
+
+def event_count(row: dict[str, Any], keys: tuple[str, ...]) -> int | str | None:
     """Keep a digit string's spelling for the preview, including leading zeroes."""
     for key in keys:
         value = row.get(key)
@@ -33,6 +43,18 @@ def _event_count(row: dict[str, Any], keys: tuple[str, ...]) -> int | str | None
         if text.isdigit():
             return text
     return None
+
+
+def event_count_text(row: dict[str, Any]) -> str:
+    count = event_count(row, EVENT_COUNT_KEYS)
+    if count is not None:
+        return f"{count} events"
+    file_counts = row.get("file_counts") or row.get("per_file_counts")
+    if isinstance(file_counts, (dict, list)):
+        counts = file_counts.values() if isinstance(file_counts, dict) else file_counts
+        total = sum(value for value in counts if isinstance(value, int))
+        return f"{total} events" if total >= 0 else ""
+    return ""
 
 
 class InternalEventStepMixin(WizardStepHost):
@@ -53,8 +75,8 @@ class InternalEventStepMixin(WizardStepHost):
         self.event_layout.insertWidget(1, summary)
 
         # The summary describes the source. Only selected rows supply class editors.
-        self._original_class_names = {
-            row["code"]: self._original_class_names.get(row["code"], row["class_name"])
+        self.events.names = {
+            row["code"]: self.events.names.get(row["code"], row["class_name"])
             for row in candidate_rows
         }
 
@@ -129,7 +151,7 @@ class InternalEventStepMixin(WizardStepHost):
         evidence_column = action_column + 1
         headers.extend(["Action", "Source evidence"])
         for column, header in enumerate(headers):
-            label = self._grid_text(
+            label = grid_text(
                 grid, 0, column, header, word_wrap=column in {1, evidence_column}
             )
             if column == evidence_column:
@@ -137,13 +159,13 @@ class InternalEventStepMixin(WizardStepHost):
 
         for row_index, row in enumerate(rows, start=1):
             code = str(row.get("code") or "").strip()
-            self._grid_text(grid, row_index, 0, code)
-            self._grid_text(
+            grid_text(grid, row_index, 0, code)
+            grid_text(
                 grid, row_index, 1, "Training class" if training else "EEG event only"
             )
-            self._grid_text(grid, row_index, 2, row["coverage"])
+            grid_text(grid, row_index, 2, row["coverage"])
             if training:
-                selector = self._class_name_editor(code, table)
+                selector = self.events.editor(code, table)
                 selector.setMinimumHeight(28)
                 grid.addWidget(selector, row_index, 3)
             button = self._internal_event_action_button(
@@ -153,7 +175,7 @@ class InternalEventStepMixin(WizardStepHost):
                 table,
             )
             grid.addWidget(button, row_index, action_column)
-            evidence = self._grid_text(
+            evidence = grid_text(
                 grid,
                 row_index,
                 evidence_column,
@@ -169,34 +191,6 @@ class InternalEventStepMixin(WizardStepHost):
         grid.setColumnStretch(action_column, 0)
         grid.setColumnStretch(evidence_column, 4)
         return table
-
-    def _grid_text(
-        self,
-        grid: QGridLayout,
-        row: int,
-        column: int,
-        text: str,
-        *,
-        word_wrap: bool | None = None,
-    ) -> QLabel:
-        label = QLabel(text)
-        if row == 0:
-            label.setObjectName("DataImportPairingHeaderLabel")
-        else:
-            label.setObjectName(
-                "DataImportPairingFile" if column == 0 else "DataImportSourceDetail"
-            )
-            label.setMinimumHeight(24)
-        should_wrap = column in {1, 2} if word_wrap is None else word_wrap
-        label.setWordWrap(should_wrap)
-        label.setMinimumWidth(0)
-        if should_wrap:
-            label.setSizePolicy(
-                QSizePolicy.Policy.Ignored,
-                QSizePolicy.Policy.Preferred,
-            )
-        grid.addWidget(label, row, column)
-        return label
 
     def _internal_event_action_button(
         self,
@@ -239,8 +233,8 @@ class InternalEventStepMixin(WizardStepHost):
         candidate_rows: list[dict[str, str]],
         not_used_rows: list[dict[str, str]],
     ) -> str:
-        training = self._event_code_list_text(row["code"] for row in candidate_rows)
-        excluded = self._event_code_list_text(row["code"] for row in not_used_rows)
+        training = event_code_list_text(row["code"] for row in candidate_rows)
+        excluded = event_code_list_text(row["code"] for row in not_used_rows)
         if training and excluded:
             return f"Selection preview: train on {training}; other events: {excluded}."
         if training:
@@ -252,74 +246,8 @@ class InternalEventStepMixin(WizardStepHost):
             )
         return "Selection preview: no EEG events are selected yet."
 
-    @classmethod
-    def _event_code_list_text(cls, codes: Iterable[str], *, limit: int = 6) -> str:
-        values = [str(code).strip() for code in codes if str(code).strip()]
-        return cls._list_preview(values[:limit], total=len(values))
-
-    @staticmethod
-    def _list_preview(values: list[str], *, total: int) -> str:
-        remaining = total - len(values)
-        return ", ".join(values) + (f" +{remaining} more" if remaining else "")
-
-    def _build_bids_source_card(self, layout: QVBoxLayout) -> None:
-        layout.addWidget(
-            self._event_rules_table(
-                ["Item", "Detected", "Import behavior"],
-                self._bids_source_rows(),
-            )
-        )
-
-    def _bids_source_rows(self) -> list[tuple[str, str, str]]:
-        return [
-            (
-                "BIDS folder",
-                self._bids_entities_summary_text(),
-                "All detected EEG runs in the selected folder are included.",
-            ),
-            (
-                "events.tsv",
-                self._bids_event_count_text(),
-                "Used as the default label and timing source.",
-            ),
-        ]
-
-    def _bids_entities_summary_text(self) -> str:
-        parts: list[str] = []
-        for key, label in (
-            ("subjects", "subject"),
-            ("sessions", "session"),
-            ("tasks", "task"),
-            ("runs", "run"),
-        ):
-            values = self._bids_values(key)
-            if values:
-                parts.append(f"{len(values)} {label}")
-        return " · ".join(parts) or "Entities pending"
-
-    def _bids_event_count_text(self) -> str:
-        events = self._bids_values("events_files")
-        if not events:
-            return "No events.tsv"
-        file_word = "file" if len(events) == 1 else "files"
-        return f"{len(events)} events.tsv {file_word}"
-
-    def _bids_payload(self) -> dict[str, Any]:
-        bids = self.scan_result.get("bids") or {}
-        return bids if isinstance(bids, dict) else {}
-
-    def _bids_values(self, key: str) -> list[str]:
-        values = self._bids_payload().get(key) or []
-        if not isinstance(values, list):
-            return []
-        return [str(value).strip() for value in values if str(value).strip()]
-
-    def _is_bids_source(self) -> bool:
-        source_kind = str(self.scan_result.get("source_kind") or "").lower()
-        return source_kind == "bids" and bool(self._bids_payload().get("is_bids"))
-
     def _has_bids_events(self) -> bool:
-        return self._is_bids_source() and bool(self._bids_event_carriers())
+        return self.source.is_bids and bool(self._bids_event_carriers())
 
     def _bids_event_carriers(self) -> list[dict[str, Any]]:
         return [
@@ -329,54 +257,19 @@ class InternalEventStepMixin(WizardStepHost):
             and (row.get("path") or row.get("name"))
         ]
 
-    @staticmethod
-    def _event_grid(name: str, headers: Sequence[str]) -> tuple[QFrame, QGridLayout]:
-        table = QFrame()
-        table.setObjectName(name)
-        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        grid = QGridLayout(table)
-        grid.setContentsMargins(10, 7, 10, 8)
-        for column, header in enumerate(headers):
-            label = QLabel(header)
-            label.setObjectName("DataImportPairingHeaderLabel")
-            grid.addWidget(label, 0, column)
-        return table, grid
-
-    def _event_rules_table(
-        self,
-        headers: Sequence[str],
-        rows: Sequence[Sequence[str]],
-    ) -> QWidget:
-        table, grid = self._event_grid("DataImportEventRulesTable", headers)
-        table.setMinimumHeight(32 + max(len(rows), 1) * 24)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(5)
-        for row_index, row in enumerate(rows, start=1):
-            for column, value in enumerate(row):
-                label = QLabel(value)
-                label.setObjectName(
-                    "DataImportPairingFile" if column == 0 else "DataImportSourceDetail"
-                )
-                label.setWordWrap(column == len(row) - 1)
-                label.setMinimumHeight(18)
-                grid.addWidget(label, row_index, column)
-        for column in range(len(headers)):
-            grid.setColumnStretch(column, 2 if column == len(headers) - 1 else 1)
-        return table
-
     def _build_internal_event_card(self, layout: QVBoxLayout) -> None:
-        self.internal_event_status_label = self._wrapped_label(
+        self.internal_event_status_label = wrapped_label(
             self._internal_event_status_text()
         )
         layout.addWidget(self.internal_event_status_label)
 
     def _internal_event_status_text(self) -> str:
-        if self._is_bids_source() and not self._internal_event_preview_payload():
+        if self.source.is_bids and not self._internal_event_preview_payload():
             return (
                 "Use Refresh label preview to read events from the selected EEG "
                 "files, then confirm which events become training labels."
             )
-        if self._event_role_items or self._original_class_names:
+        if self.events.roles or self.events.names:
             return (
                 "Detected event or class information inside the EEG import preview. "
                 "Use the confirmation rows below to keep the choices and names clear."
@@ -389,7 +282,7 @@ class InternalEventStepMixin(WizardStepHost):
 
     def _internal_event_summary_text(self, has_candidates: bool) -> str:
         payload = self._internal_event_preview_payload()
-        file_count = len(self._recording_keys)
+        file_count = len(self.source.recordings)
         parts = [
             f"{file_count} EEG file(s) selected"
             if file_count
@@ -400,7 +293,7 @@ class InternalEventStepMixin(WizardStepHost):
             parts.append(pattern_status)
         elif has_candidates:
             parts.append("Event pattern ready for review")
-        elif self._event_role_items or self._original_class_names:
+        elif self.events.roles or self.events.names:
             parts.append("Internal event information available")
         else:
             parts.append("No internal label events detected yet")
@@ -449,7 +342,7 @@ class InternalEventStepMixin(WizardStepHost):
             "not_label_event_codes": list(excluded),
             "class_map": {
                 code: name
-                for code, name in self._current_class_names().items()
+                for code, name in self.events.current_names().items()
                 if code in selected_codes and name
             },
         }
@@ -491,81 +384,13 @@ class InternalEventStepMixin(WizardStepHost):
             total = row.get("total_files")
             if isinstance(present, int) and isinstance(total, int) and total > 0:
                 coverage = f"{present}/{total} files"
-            elif count := len(self._recording_keys):
+            elif count := len(self.source.recordings):
                 missing = row.get("missing_files")
                 seen = (
                     max(count - len(missing), 0) if isinstance(missing, list) else count
                 )
                 coverage = f"{seen}/{count} files"
-        return " · ".join(filter(None, (self._event_count_text(row), coverage)))
-
-    @staticmethod
-    def _event_count_text(row: dict[str, Any]) -> str:
-        count = _event_count(row, EVENT_COUNT_KEYS)
-        if count is not None:
-            return f"{count} events"
-        file_counts = row.get("file_counts") or row.get("per_file_counts")
-        if isinstance(file_counts, (dict, list)):
-            counts = (
-                file_counts.values() if isinstance(file_counts, dict) else file_counts
-            )
-            total = sum(value for value in counts if isinstance(value, int))
-            return f"{total} events" if total >= 0 else ""
-        return ""
-
-    @staticmethod
-    def _event_count_value(row: dict[str, Any]) -> int | None:
-        # Occurrence and per-file totals are display evidence only, not placement.
-        count = _event_count(
-            row, ("event_count", "total_events", "count", "total_count")
-        )
-        return int(count) if isinstance(count, str) else count
-
-    def _index_target_events(self) -> None:
-        """Index the fixed EEG evidence once, independently of editable roles."""
-        payload = self._internal_event_preview_payload()
-        self._target_rows: list[dict[str, Any]] = []
-        self._target_rows_by_code: dict[str, dict[str, Any]] = {}
-        for key in ("not_used_events", "candidate_label_events", "candidate_events"):
-            rows = payload.get(key)
-            if not isinstance(rows, list):
-                continue
-            for row in rows:
-                if isinstance(row, dict):
-                    self._target_rows.append(row)
-                    # The first evidence for a code wins, before display sorting.
-                    if code := internal_event_code_from_row(row):
-                        self._target_rows_by_code.setdefault(code, row)
-
-        self._target_choices: list[tuple[str, str]] = []
-        for row in sorted(self._target_rows, key=self._target_event_sort_key):
-            code = internal_event_code_from_row(row)
-            if code:
-                use_as = str(row.get("use_as") or row.get("reason") or "").strip()
-                display = " · ".join(
-                    filter(None, (code, use_as, self._event_count_text(row)))
-                )
-                self._target_choices.append((display, code))
-
-    def _target_event_sort_key(self, row: dict[str, Any]) -> tuple[int, str]:
-        use_as = str(row.get("use_as") or row.get("reason") or "").lower()
-        evidence = str(row.get("evidence") or "").lower()
-        if "trial timing" in use_as or "candidate total" in evidence:
-            rank = 0
-        elif "class label" in use_as:
-            rank = 1
-        elif self._event_row_is_excluded(row):
-            rank = 3
-        else:
-            rank = 2
-        return (rank, internal_event_code_from_row(row).casefold())
-
-    @staticmethod
-    def _event_row_is_excluded(row: dict[str, Any]) -> bool:
-        use_as = str(row.get("use_as") or row.get("reason") or "").lower()
-        return any(
-            token in use_as for token in ("artifact", "boundary", "ignore", "system")
-        )
+        return " · ".join(filter(None, (event_count_text(row), coverage)))
 
     @staticmethod
     def _internal_event_class_name(

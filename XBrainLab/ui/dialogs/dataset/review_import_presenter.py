@@ -100,22 +100,13 @@ def adapt_serialized_validation_decision(
             if item is not None:
                 action_items.append(item)
 
-    if decision == "blocked" and not any(
-        item.severity == "blocked" for item in action_items
-    ):
-        errors.append("blocked decision requires a blocked action item")
-    if decision == "needs_confirmation" and not any(
-        item.severity == "needs_confirmation" for item in action_items
-    ):
-        errors.append(
-            "needs_confirmation decision requires a needs_confirmation action item"
-        )
-    if decision == "needs_confirmation" and any(
-        item.severity == "blocked" for item in action_items
-    ):
+    severities = {item.severity for item in action_items}
+    if decision in {"blocked", "needs_confirmation"} and decision not in severities:
+        errors.append(f"{decision} decision requires a {decision} action item")
+    if decision == "needs_confirmation" and "blocked" in severities:
         errors.append("needs_confirmation decision contains a blocked action item")
-    if decision == "safe" and any(
-        item.severity in {"blocked", "needs_confirmation"} for item in action_items
+    if decision == "safe" and severities.intersection(
+        {"blocked", "needs_confirmation"}
     ):
         errors.append("safe decision contains an actionable blocker")
 

@@ -65,7 +65,7 @@ def test_real_recording_format_warning_reaches_eeg_review_row(
             choices={"skip_labels": True},
         )
         dialog._go_to_step(dialog._step_titles.index("Review and Import"))
-        summary = dialog._review_summary_value_labels["EEG data"]
+        summary = dialog.review_grid.cells["EEG data"].summary
         qtbot.waitUntil(summary.isVisible)
         scroll = dialog.scroll_area
         scroll.ensureWidgetVisible(summary)

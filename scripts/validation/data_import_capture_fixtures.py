@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
+from PyQt6.QtWidgets import QWidget
+
+from scripts.validation.data_import_capture_contract import next_step_action
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
     ConvertedLabelTableDialog,
@@ -514,3 +520,125 @@ def placement_reviews() -> dict[str, dict[str, Any]]:
             "summary": "All 4 label event codes match EEG events.",
         },
     }
+
+
+DEFAULT_SIZE = (1220, 1320)
+REVIEW_COMPACT_SIZE = (1220, 560)
+_PLACEMENT_MODE_SCREENSHOTS = {
+    "eeg_event": "match-label-placement-modes/eeg-event-order-full.png",
+    "time_field": "match-label-placement-modes/label-time-full.png",
+    "interval": "match-label-placement-modes/label-interval-full.png",
+    "event_code": "match-label-placement-modes/label-event-code-full.png",
+}
+
+
+@dataclass(frozen=True)
+class CanonicalCaptureSpec:
+    filename: str
+    dialog_factory: Callable[[], QWidget]
+    step_title: str | None
+    expanded_advanced_details: bool = False
+    expected_size: tuple[int, int] = DEFAULT_SIZE
+    placement_mode: str | None = None
+
+    @property
+    def title(self) -> str:
+        return (
+            self.step_title if self.step_title is not None else "XBrainLab label table"
+        )
+
+    @property
+    def primary_action(self) -> str:
+        if self.step_title is None:
+            return "Close"
+        return next_step_action(self.step_title) or "Confirm and Import"
+
+    @property
+    def has_wizard_chrome(self) -> bool:
+        return self.step_title is not None
+
+
+PLACEMENT_SPECS = tuple(
+    CanonicalCaptureSpec(
+        filename,
+        partial(placement_dialog, mode),
+        "Match Labels",
+        placement_mode=mode,
+    )
+    for mode, filename in _PLACEMENT_MODE_SCREENSHOTS.items()
+)
+# Each family gets a fresh interpreter and X server. The public inventory is in
+# numbered wizard order even though source and metadata use the same dialog.
+CAPTURE_FAMILIES = {
+    "source": (
+        CanonicalCaptureSpec(
+            "01-choose-eeg-data-760px.png",
+            main_dialog,
+            "Choose EEG Data",
+            expected_size=(760, 900),
+        ),
+        CanonicalCaptureSpec("01-choose-eeg-data.png", main_dialog, "Choose EEG Data"),
+        CanonicalCaptureSpec("03-review-metadata.png", main_dialog, "Review Metadata"),
+    ),
+    "labels": (
+        CanonicalCaptureSpec(
+            "02-load-labels-many-1040px.png",
+            many_labels_dialog,
+            "Load Labels",
+            expected_size=(1040, 1100),
+        ),
+        CanonicalCaptureSpec(
+            "02-load-labels-many.png", many_labels_dialog, "Load Labels"
+        ),
+    ),
+    "match": (
+        CanonicalCaptureSpec(
+            "04-match-labels-bids-events.png",
+            bids_events_dialog,
+            "Match Labels",
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-conversion-fallback.png",
+            conversion_fallback_dialog,
+            "Match Labels",
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-conversion-table-format-dialog.png",
+            converted_label_table_dialog,
+            None,
+            expected_size=(900, 720),
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-final-loaded-label-files.png",
+            loaded_label_files_dialog,
+            "Match Labels",
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-internal-advanced-760px.png",
+            internal_events_dialog,
+            "Match Labels",
+            expanded_advanced_details=True,
+            expected_size=(760, 900),
+        ),
+    ),
+    "review": (
+        CanonicalCaptureSpec(
+            "05-review-and-import.png",
+            review_import_dialog,
+            "Review and Import",
+            expected_size=REVIEW_COMPACT_SIZE,
+        ),
+    ),
+    "placement": PLACEMENT_SPECS,
+}
+CANONICAL_SPECS = tuple(
+    sorted(
+        (
+            spec
+            for family in CAPTURE_FAMILIES.values()
+            for spec in family
+            if not spec.placement_mode
+        ),
+        key=lambda spec: spec.filename,
+    )
+)

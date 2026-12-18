@@ -12,6 +12,7 @@ from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import QLabel
 
 import scripts.validation.capture_data_import_wizard_steps as capture_script
+from scripts.validation import data_import_capture_fixtures as fixtures
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_matches_reference,
@@ -151,7 +152,7 @@ def test_capture_specs_cover_responsive_and_semantic_review_evidence():
         for spec in wizard_specs
         if spec.step_title == "Review and Import"
     } == {
-        "05-review-and-import.png": capture_script.REVIEW_COMPACT_SIZE,
+        "05-review-and-import.png": fixtures.REVIEW_COMPACT_SIZE,
     }
     assert all(
         f"{spec.expected_size[0]}px" in spec.filename
@@ -290,8 +291,8 @@ def test_capture_png_normalization_writes_plain_rgb(qapp, tmp_path):
         capture_script.save_capture_png(pixmap, screenshot, optimize=True)
 
 
-def _show_review(qtbot, size=capture_script.DEFAULT_SIZE):
-    dialog = capture_script.fixtures.review_import_dialog()
+def _show_review(qtbot, size=fixtures.DEFAULT_SIZE):
+    dialog = fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
     dialog.resize(QSize(*size))
     dialog.show()
@@ -321,19 +322,19 @@ def test_review_import_capture_has_no_unresolved_primary_decision(qtbot, tmp_pat
         tmp_path / "test-review.png",
     )
     assert (
-        dialog._review_summary_value_labels["Resource check"].text()
+        dialog.review_grid.cells["Resource check"].summary.text()
         == "Estimated RAM 2.0 GB / Available RAM 24.0 GB"
     )
     assert "Optional session values were inferred" in (
-        dialog._review_summary_value_labels["Metadata"].text()
+        dialog.review_grid.cells["Metadata"].summary.text()
     )
 
 
 def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
     dialog = _show_review(qtbot)
 
-    summary = dialog._review_summary_value_labels["Resource check"]
-    layout = dialog._review_import_rows_layout
+    summary = dialog.review_grid.cells["Resource check"].summary
+    layout = dialog.review_grid
     index = layout.indexOf(summary)
     assert index >= 0
     row = layout.getItemPosition(index)[0]
@@ -342,16 +343,16 @@ def test_review_import_releases_stale_conservative_summary_row_height(qtbot):
     summary.setMinimumHeight(stale_height)
     layout.setRowMinimumHeight(row, stale_height)
 
-    dialog._sync_review_import_row_heights()
+    dialog.review_grid.fit_rows()
 
     assert summary.minimumHeight() < stale_height
     assert layout.rowMinimumHeight(row) == summary.minimumHeight()
 
 
 def test_capture_step_navigation_resets_hidden_horizontal_scroll(qtbot, tmp_path):
-    dialog = capture_script.fixtures.review_import_dialog()
+    dialog = fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
-    dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
+    dialog.resize(QSize(*fixtures.DEFAULT_SIZE))
     with qtbot.waitExposed(dialog):
         dialog.show()
 
@@ -472,11 +473,11 @@ def test_real_dialog_frame_meets_capture_contract(spec, qtbot, qapp, tmp_path):
 
 
 def test_review_guard_rejects_erased_recipe_summary(qtbot, tmp_path):
-    dialog = _show_review(qtbot, capture_script.REVIEW_COMPACT_SIZE)
+    dialog = _show_review(qtbot, fixtures.REVIEW_COMPACT_SIZE)
 
     screenshot = tmp_path / "erased-recipe.png"
     assert dialog.grab().save(str(screenshot))
-    recipe = dialog._review_summary_value_labels["Recipe"]
+    recipe = dialog.review_grid.cells["Recipe"].summary
     with Image.open(screenshot) as captured:
         image = captured.convert("RGB")
     ImageDraw.Draw(image).rectangle(

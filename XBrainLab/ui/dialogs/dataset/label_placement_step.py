@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Sequence
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
-from PyQt6.QtCore import QSignalBlocker, Qt
+from PyQt6.QtCore import QSignalBlocker
 from PyQt6.QtWidgets import (
-    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
-    QHBoxLayout,
     QLabel,
-    QPushButton,
     QRadioButton,
     QSizePolicy,
     QStackedWidget,
@@ -23,13 +18,27 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.event_semantics import internal_event_code_from_row
-from XBrainLab.backend.load_data.choices import choice_strings
-from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
-    ConvertedLabelTableDialog,
+from XBrainLab.ui.dialogs.dataset.internal_event_step import event_code_list_text
+from XBrainLab.ui.dialogs.dataset.placement_panels import (
+    METHODS,
+    PlacementPanels,
+    method_selector,
+    placement_page,
+    rule_control,
+    set_combo_current_data,
+    sync_options,
+    target_header,
+    target_row,
 )
-from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
+from XBrainLab.ui.dialogs.dataset.placement_review import PlacementReview
 from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
+    combo_current_data,
+    empty_state,
+    label_choice_display,
+    remap_choices,
+    rule_combo,
+)
 
 
 class LabelPlacementStepMixin(WizardStepHost):
@@ -39,44 +48,38 @@ class LabelPlacementStepMixin(WizardStepHost):
     target_event_buttons: dict[str, QCheckBox]
 
     def _sync_label_placement_after_label_sources_changed(
-        self, *, select_loaded: bool
+        self, select_loaded: bool
     ) -> None:
         """Refresh Match Labels state after Load Labels mutates label sources."""
         self._label_carrier_remap_widgets.clear()
         self._load_carrier_plans()
-        # Interval and code summaries depend only on backend carrier evidence.
-        self.interval_check_label.setText(
-            self._interval_check_text(self._placement_review("interval"))
-        )
-        self.event_code_check_label.setText(
-            self._event_code_check_text(self._placement_review("event_code"))
-        )
+        self.panels.refresh_carriers(self._evidence())
         if self.event_value_editor is not None:
             self.event_value_editor.set_carrier_plans(self._event_value_carrier_plans())
-        self._populate_pairing_rows()
+        self.pairing.populate(self._carrier_plans)
         # The rows already reflect the current pairing. Set the mode before the
         # single editor rebuild so an intermediate mode cannot reset edits.
         with QSignalBlocker(self.label_source_mode_combo):
             if not self._carrier_plans:
-                self._set_combo_current_data(
-                    self.label_source_mode_combo, "internal_events"
-                )
+                set_combo_current_data(self.label_source_mode_combo, "internal_events")
             elif select_loaded:
-                self._set_combo_current_data(
+                set_combo_current_data(
                     self.label_source_mode_combo, "loaded_label_files"
                 )
         self._refresh_label_rule_status()
         self._handle_label_source_mode_changed()
 
     def _build_label_values_card(self, layout: QVBoxLayout) -> None:
-        self.rule_label_field_combo = self._rule_combo(
-            self._label_field_rule_choices(),
-            self._common_carrier_value("selected_label_field"),
+        self.rule_label_field_combo = rule_combo(
+            cast(QWidget, self),
+            self._options.label_field_rule_choices(),
+            self._options.common_carrier_value("selected_label_field"),
             "",
         )
-        self.rule_use_as_combo = self._rule_combo(
-            self._label_use_choices(),
-            self._common_carrier_value("role") or "external labels",
+        self.rule_use_as_combo = rule_combo(
+            cast(QWidget, self),
+            self._options.label_use_choices(),
+            self._options.common_carrier_value("role") or "external labels",
             "Choose how these labels will be used downstream.",
         )
 
@@ -84,7 +87,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         values_grid.setContentsMargins(0, 0, 0, 0)
         values_grid.setHorizontalSpacing(10)
         values_grid.setVerticalSpacing(8)
-        label_field_control = self._rule_control(
+        label_field_control = rule_control(
             "Read labels from",
             self.rule_label_field_combo,
         )
@@ -101,7 +104,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             2 if has_value_decisions else 1,
         )
         if not has_value_decisions:
-            carrier_use_control = self._rule_control(
+            carrier_use_control = rule_control(
                 "Use as",
                 self.rule_use_as_combo,
             )
@@ -123,13 +126,16 @@ class LabelPlacementStepMixin(WizardStepHost):
             selector.setEnabled(bool(self._carrier_plans))
 
     def _build_placement_card(self, layout: QVBoxLayout) -> None:
-        self._placement_method = self._default_placement_method()
+        self._placement_method = self._options.default_placement_method()
         self._alignment_selectors: dict[str, QComboBox] = {}
-        self._eeg_event_anchor = self._default_alignment_value("eeg_event")
-        self._label_granularity = self._common_carrier_value("granularity") or "trial"
-        self.rule_time_model_combo = self._rule_combo(
-            self._time_model_choices(),
-            self._default_time_model_value(self._placement_method),
+        self._eeg_event_anchor = self._options.default_alignment_value("eeg_event")
+        self._label_granularity = (
+            self._options.common_carrier_value("granularity") or "trial"
+        )
+        self.rule_time_model_combo = rule_combo(
+            cast(QWidget, self),
+            self._options.time_model_choices(),
+            self._options.default_time_model_value(self._placement_method),
             "Choose how to interpret actual time or sample numbers.",
         )
         self.placement_card = QWidget()
@@ -138,13 +144,17 @@ class LabelPlacementStepMixin(WizardStepHost):
         placement_layout.setContentsMargins(0, 0, 0, 0)
         placement_layout.setSpacing(10)
 
-        placement_layout.addWidget(self._placement_method_selector())
+        selector, self.placement_method_buttons = method_selector(
+            self._placement_method, self._select_placement_method
+        )
+        placement_layout.addWidget(selector)
         self.placement_detail_stack = QStackedWidget()
         self.placement_detail_stack.setObjectName("DataImportPlacementDetailStack")
         self.placement_detail_stack.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
         )
+        self.panels = PlacementPanels()
         self._build_placement_detail_pages()
         placement_layout.addWidget(self.placement_detail_stack)
 
@@ -162,65 +172,12 @@ class LabelPlacementStepMixin(WizardStepHost):
         self.rule_time_model_combo.setEnabled(bool(self._carrier_plans))
         self._sync_placement_detail_stack()
 
-    def _label_table_fallback_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("DataImportConversionActionCard")
-        card.setVisible(False)
-        layout = QGridLayout(card)
-        layout.setContentsMargins(13, 12, 13, 12)
-        layout.setHorizontalSpacing(14)
-        layout.setVerticalSpacing(9)
-
-        text_layout = QVBoxLayout()
-        text_layout.setContentsMargins(0, 0, 0, 0)
-        text_layout.setSpacing(4)
-        title = QLabel("XBrainLab cannot match this label file yet")
-        title.setObjectName("DataImportActionIssue")
-        self.label_table_fallback_reason_label = QLabel("")
-        self.label_table_fallback_reason_label.setObjectName("DataImportActionText")
-        self.label_table_fallback_reason_label.setWordWrap(True)
-        text_layout.addWidget(title)
-        text_layout.addWidget(self.label_table_fallback_reason_label)
-        layout.addLayout(text_layout, 0, 0, 1, 2)
-
-        action_layout = QVBoxLayout()
-        action_layout.setContentsMargins(0, 0, 0, 0)
-        action_layout.setSpacing(6)
-        self.go_to_load_labels_btn = QPushButton("Go to Load Labels")
-        self.go_to_load_labels_btn.setObjectName("DataImportToolButton")
-        self.go_to_load_labels_btn.clicked.connect(
-            lambda: self._go_to_step(self._review_target_indices["Load Labels"])
-        )
-        action_layout.addWidget(self.go_to_load_labels_btn)
-
-        self.view_label_table_format_btn = QPushButton("View required format")
-        self.view_label_table_format_btn.setObjectName("DataImportTertiaryButton")
-        self.view_label_table_format_btn.clicked.connect(
-            self._show_converted_label_table_format
-        )
-        action_layout.addWidget(self.view_label_table_format_btn)
-        layout.addLayout(
-            action_layout,
-            0,
-            2,
-            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-        )
-        layout.setColumnStretch(0, 2)
-        layout.setColumnStretch(1, 1)
-        layout.setColumnStretch(2, 1)
-        return card
-
-    def _show_converted_label_table_format(self) -> None:
-        dialog = ConvertedLabelTableDialog(self)
-        dialog.setStyleSheet(self.styleSheet())
-        dialog.exec()
-
     def _refresh_label_table_fallback(self, reason: str) -> None:
         visible = bool(reason) and self._label_source_mode() == "loaded_label_files"
         self.label_table_fallback_card.setVisible(visible)
         if visible:
             self.label_table_fallback_reason_label.setText(reason)
-        self._refresh_pairing_badges(reason)
+        self.pairing.refresh(reason)
 
     def _should_show_label_table_fallback(self) -> bool:
         return self._label_source_mode() == "loaded_label_files" and bool(
@@ -230,18 +187,15 @@ class LabelPlacementStepMixin(WizardStepHost):
     def _label_table_fallback_reason(self) -> str:
         if not self._carrier_plans:
             return ""
-        label_field = ""
-        if hasattr(self, "rule_label_field_combo"):
-            label_field = self._combo_current_data(self.rule_label_field_combo)
-        if not label_field:
+        # Mixed per-run fields deliberately start on an empty prompt. A
+        # selectable field is sufficient to resolve them in this step.
+        fields = self.rule_label_field_combo
+        if not any(fields.itemData(index) for index in range(fields.count())):
             return (
                 "The file was loaded, but XBrainLab cannot tell which column or "
                 "variable contains the labels."
             )
-        alignment = ""
-        if hasattr(self, "_placement_method"):
-            alignment = self._placement_alignment()
-        if not alignment:
+        if not self._placement_alignment():
             return (
                 "The file was loaded, but XBrainLab cannot tell where each label "
                 "belongs in the EEG."
@@ -251,90 +205,38 @@ class LabelPlacementStepMixin(WizardStepHost):
         # user can select target events, timing, intervals, or event codes.
         return ""
 
-    _METHODS: ClassVar[dict[str, tuple[str, str]]] = {
-        "eeg_event": (
-            "EEG event order",
-            "Use label rows in order across selected EEG events.",
-        ),
-        "time_field": ("Label time", "Use a time column from the label file."),
-        "interval": ("Label interval", "Use onset plus duration or end time."),
-        "event_code": ("Label event code", "Match label rows by event code values."),
-    }
-
-    def _placement_method_selector(self) -> QFrame:
-        frame = QFrame()
-        frame.setObjectName("DataImportPlacementSelector")
-        layout = QGridLayout(frame)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setHorizontalSpacing(8)
-        layout.setVerticalSpacing(8)
-        title = QLabel("Place labels by")
-        title.setObjectName("DataImportRuleLabel")
-        layout.addWidget(title, 0, 0, 1, 4)
-        self.placement_method_buttons = {}
-        group = QButtonGroup(frame)
-        group.setExclusive(True)
-        current = self._placement_method
-        for column, (value, (option_title, hint)) in enumerate(self._METHODS.items()):
-            option = QFrame()
-            option.setObjectName("DataImportPlacementOption")
-            option.setProperty("selected", value == current)
-            option_layout = QVBoxLayout(option)
-            option_layout.setContentsMargins(10, 8, 10, 9)
-            option_layout.setSpacing(4)
-            radio = QRadioButton(option_title)
-            radio.setObjectName("DataImportPlacementRadio")
-            radio.setChecked(value == current)
-            radio.toggled.connect(
-                lambda checked, method=value: (
-                    self._select_placement_method(method) if checked else None
-                )
-            )
-            group.addButton(radio)
-            option_layout.addWidget(radio)
-            detail = QLabel(hint)
-            detail.setObjectName("DataImportPlacementOptionDetail")
-            detail.setWordWrap(True)
-            option_layout.addWidget(detail)
-            layout.addWidget(option, 1, column)
-            self.placement_method_buttons[value] = radio
-        return frame
-
     def _build_placement_detail_pages(self) -> None:
-        for method, (title, _) in self._METHODS.items():
+        for method, (title, _) in METHODS.items():
             if method == "eeg_event":
                 page = self._placement_eeg_event_order_page()
             else:
                 page = self._field_page(method, title)
             self.placement_detail_stack.addWidget(page)
 
-    def _placement_page(self, title: str, detail: str) -> tuple[QFrame, QVBoxLayout]:
-        page = QFrame()
-        page.setObjectName("DataImportPlacementDetail")
-        page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 10, 12, 11)
-        layout.setSpacing(8)
-        layout.addWidget(self._placement_section_title(title, detail))
-        return page, layout
-
     def _placement_eeg_event_order_page(self) -> QFrame:
-        page, layout = self._placement_page(
+        page, layout = placement_page(
             "Target EEG events",
             "Label rows are assigned in file order across the selected EEG events.",
         )
         self.target_event_buttons = {}
-        choices = self._target_choices
+        choices = self._targets.choices
         if choices:
-            layout.addWidget(self._target_event_header_row())
+            layout.addWidget(target_header(self._register_match_advanced_widget))
             selected = set(self._event_order_target_codes())
             for display, value in choices:
-                layout.addWidget(
-                    self._target_event_option_row(display, value, value in selected)
+                row, checkbox = target_row(
+                    display,
+                    value,
+                    value in selected,
+                    self._targets.by_code[value],
+                    self._register_match_advanced_widget,
+                    self._handle_target_event_selection_change,
                 )
+                self.target_event_buttons[value] = checkbox
+                layout.addWidget(row)
         else:
             layout.addWidget(
-                self._empty_state(
+                empty_state(
                     "No EEG event candidates are available yet. Review labels after "
                     "the recording exposes event markers.",
                 )
@@ -365,10 +267,13 @@ class LabelPlacementStepMixin(WizardStepHost):
                 "Choose the label-file event code field.",
             ),
         }[method]
-        page, layout = self._placement_page(title, detail)
-        choices = self._alignment_rule_choices(method)
-        selector = self._rule_combo(
-            choices, self._default_alignment_value(method, choices), tooltip
+        page, layout = placement_page(title, detail)
+        choices = self._options.alignment_rule_choices(method)
+        selector = rule_combo(
+            cast(QWidget, self),
+            choices,
+            self._options.default_alignment_value(method, choices),
+            tooltip,
         )
         self._alignment_selectors[method] = selector
         fields = [(caption, selector)]
@@ -377,9 +282,10 @@ class LabelPlacementStepMixin(WizardStepHost):
             selector.setObjectName("DataImportTimeFieldSelector")
             fields.append(("Time numbers mean", self.rule_time_model_combo))
         elif method == "interval":
-            self.interval_duration_combo = self._rule_combo(
-                self._duration_field_choices(),
-                self._common_carrier_value("selected_duration_field"),
+            self.interval_duration_combo = rule_combo(
+                cast(QWidget, self),
+                self._options.duration_field_choices(),
+                self._options.common_carrier_value("selected_duration_field"),
                 "Choose a duration or end-time field.",
             )
             self.interval_duration_combo.currentIndexChanged.connect(
@@ -399,238 +305,12 @@ class LabelPlacementStepMixin(WizardStepHost):
         controls.setHorizontalSpacing(10)
         controls.setVerticalSpacing(8)
         for column, (label, combo) in enumerate(fields):
-            controls.addWidget(self._rule_control(label, combo), 0, column)
+            controls.addWidget(rule_control(label, combo), 0, column)
             controls.setColumnStretch(column, 1)
         layout.addLayout(controls)
-        if method == "time_field":
-            layout.addWidget(self._time_field_preview_table())
-        layout.addWidget(self._field_review_panel(method))
+        self.panels.add_to(layout, method, self._evidence())
         layout.addStretch(1)
         return page
-
-    def _time_field_preview_table(self) -> QFrame:
-        table = QFrame()
-        table.setObjectName("DataImportTimePreviewTable")
-        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QVBoxLayout(table)
-        layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(6)
-
-        title = QLabel("Preview rows")
-        title.setObjectName("DataImportSourceTitle")
-        layout.addWidget(title)
-
-        header = QFrame()
-        header.setObjectName("DataImportTimePreviewHeader")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(8)
-        time_header = QLabel("Time in EEG")
-        time_header.setObjectName("DataImportPairingHeaderLabel")
-        time_header.setFixedWidth(150)
-        label_header = QLabel("Label value")
-        label_header.setObjectName("DataImportPairingHeaderLabel")
-        header_layout.addWidget(time_header)
-        header_layout.addWidget(label_header, stretch=1)
-        layout.addWidget(header)
-
-        self.time_field_preview_row_labels = []
-        for _row_index in range(3):
-            row = QFrame()
-            row.setObjectName("DataImportTimePreviewRow")
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(9, 5, 9, 5)
-            row_layout.setSpacing(10)
-            time_label = QLabel("")
-            time_label.setObjectName("DataImportTimePreviewTime")
-            time_label.setFixedWidth(150)
-            label_value = QLabel("")
-            label_value.setObjectName("DataImportTimePreviewValue")
-            label_value.setWordWrap(True)
-            row_layout.addWidget(time_label)
-            row_layout.addWidget(label_value, stretch=1)
-            layout.addWidget(row)
-            self.time_field_preview_row_labels.append((time_label, label_value))
-
-        self.time_field_preview_caption_label = QLabel(
-            self._time_field_preview_caption_text()
-        )
-        self.time_field_preview_caption_label.setObjectName("DataImportSourceDetail")
-        self.time_field_preview_caption_label.setWordWrap(True)
-        layout.addWidget(self.time_field_preview_caption_label)
-
-        self.time_field_preview_empty_label = QLabel(
-            "Preview rows will appear after the selected time and label fields can "
-            "be read."
-        )
-        self.time_field_preview_empty_label.setObjectName("DataImportSourceDetail")
-        self.time_field_preview_empty_label.setWordWrap(True)
-        layout.addWidget(self.time_field_preview_empty_label)
-
-        self._refresh_time_field_preview_rows()
-        return table
-
-    def _field_review_panel(self, method: str) -> QFrame:
-        panel = QFrame()
-        panel.setObjectName("DataImportTimeCheckPanel")
-        panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(12, 10, 12, 11)
-        layout.setSpacing(5 if method == "time_field" else 6)
-        title = QLabel(
-            {
-                "time_field": "Check",
-                "interval": "Interval check",
-                "event_code": "Code mapping review",
-            }[method]
-        )
-        title.setObjectName("DataImportSourceTitle")
-        layout.addWidget(title)
-        review = self._placement_review(method)
-        if method == "time_field":
-            status = self.time_field_check_label = QLabel(
-                self._time_field_check_text(review)
-            )
-        elif method == "interval":
-            status = self.interval_check_label = QLabel(
-                self._interval_check_text(review)
-            )
-            layout.addWidget(
-                self._event_rules_table(
-                    ["Field", "Rows", "Review"],
-                    self._interval_review_rows(review),
-                )
-            )
-        else:
-            status = self.event_code_check_label = QLabel(
-                self._event_code_check_text(review)
-            )
-            layout.addWidget(
-                self._event_rules_table(
-                    ["Label code", "Label value", "EEG events", "Review"],
-                    self._event_code_mapping_rows(review),
-                )
-            )
-            unlabeled_rows = self._unlabeled_eeg_event_rows(review)
-            if unlabeled_rows:
-                unlabeled_title = QLabel("EEG events not labeled")
-                unlabeled_title.setObjectName("DataImportSourceTitle")
-                layout.addWidget(unlabeled_title)
-                layout.addWidget(
-                    self._event_rules_table(
-                        ["Event", "Use as", "Occurrences"],
-                        unlabeled_rows,
-                    )
-                )
-        status.setObjectName("DataImportRuleStatus")
-        status.setWordWrap(True)
-        layout.addWidget(status)
-        return panel
-
-    def _placement_section_title(self, title: str, detail: str) -> QWidget:
-        block = QFrame()
-        block.setObjectName("DataImportPlacementSectionTitle")
-        block.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QVBoxLayout(block)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        detail_label = QLabel(detail)
-        detail_label.setObjectName("DataImportSourceDetail")
-        detail_label.setWordWrap(True)
-        layout.addWidget(title_label)
-        layout.addWidget(detail_label)
-        return block
-
-    def _target_event_header_row(self) -> QFrame:
-        header = QFrame()
-        header.setObjectName("DataImportPairingHeader")
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(10, 0, 10, 0)
-        layout.setSpacing(10)
-        layout.addWidget(self._pairing_header_label("Target", 64))
-        layout.addWidget(self._pairing_header_label("Event", 58))
-        layout.addWidget(self._pairing_header_label("Use as"), stretch=2)
-        evidence_header = self._pairing_header_label("Source evidence")
-        layout.addWidget(evidence_header, stretch=3)
-        self._register_match_advanced_widget(evidence_header)
-        layout.addWidget(self._pairing_header_label("Occurrences", 92))
-        return header
-
-    def _target_event_option_row(
-        self, display: str, value: str, selected: bool
-    ) -> QFrame:
-        event = self._target_rows_by_code[value]
-        row = QFrame()
-        row.setObjectName("DataImportTargetEventRow")
-        row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        row.setProperty("selected", selected)
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(10, 7, 10, 7)
-        layout.setSpacing(10)
-        checkbox = QCheckBox("Use")
-        checkbox.setObjectName("DataImportTargetEventCheckbox")
-        checkbox.setProperty("event_code", value)
-        checkbox.setChecked(selected)
-        checkbox.setFixedWidth(64)
-        checkbox.toggled.connect(self._handle_target_event_selection_change)
-        layout.addWidget(checkbox)
-        code = QLabel(value)
-        code.setObjectName("DataImportTargetEventCode")
-        code.setFixedWidth(58)
-        layout.addWidget(code)
-        meaning = QLabel(str(event.get("use_as") or event.get("reason") or display))
-        meaning.setObjectName("DataImportSourceTitle")
-        meaning.setWordWrap(True)
-        layout.addWidget(meaning, stretch=2)
-        evidence = QLabel(str(event.get("evidence") or event.get("reason") or ""))
-        evidence.setObjectName("DataImportSourceDetail")
-        evidence.setWordWrap(True)
-        layout.addWidget(evidence, stretch=3)
-        self._register_match_advanced_widget(evidence)
-        count = QLabel(self._event_count_text(event) or "")
-        count.setObjectName("DataImportPairingBadge")
-        count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        count.setFixedWidth(92)
-        layout.addWidget(count)
-        self.target_event_buttons[value] = checkbox
-        return row
-
-    def _default_placement_method(self) -> str:
-        method = self._common_carrier_value("placement_method")
-        if method:
-            return method
-        time_model = self._common_carrier_value("time_model")
-        granularity = self._common_carrier_value("granularity")
-        if time_model in {"seconds", "relative_time", "sample_index"}:
-            return "interval" if granularity == "segment" else "time_field"
-        return "eeg_event"
-
-    def _duration_field_choices(self) -> list[tuple[str, str]]:
-        choices = [("No duration field", "")]
-        choices.extend(
-            self._carrier_choice_values(
-                "selected_duration_field",
-                "duration_candidates",
-            )
-        )
-        return choices
-
-    @staticmethod
-    def _time_model_choices() -> list[tuple[str, str]]:
-        return [
-            ("Seconds from EEG start", "seconds"),
-            ("Sample index", "sample_index"),
-            ("Other relative time value", "relative_time"),
-        ]
-
-    def _default_time_model_value(self, placement_method: str) -> str:
-        common = self._common_carrier_value("time_model")
-        if common:
-            return common
-        anchor = self._default_alignment_value(placement_method)
-        return self._inferred_time_model_for_anchor(anchor)
 
     def _refresh_label_values_status(self) -> None:
         field = str(self.rule_label_field_combo.currentData() or "").strip()
@@ -640,11 +320,11 @@ class LabelPlacementStepMixin(WizardStepHost):
             message = "No loaded label files are available."
         elif not field:
             message = "Choose the field that contains the label values."
-        elif self._is_bids_source():
-            recommendation = self._bids_label_field_recommendation_text(
-                self._common_label_field_recommendation(field)
+        elif self.source.is_bids:
+            recommendation = self._options.bids_label_field_recommendation_text(
+                self._options.common_label_field_recommendation(field)
             )
-            if self._bids_class_names_need_review():
+            if self._options.bids_class_names_need_review():
                 message = (
                     "Choose which values are training classes and check their names."
                 )
@@ -654,100 +334,6 @@ class LabelPlacementStepMixin(WizardStepHost):
         self.label_values_status_label.setText(message)
         self.label_values_status_label.setVisible(bool(message))
 
-    def _common_label_field_recommendation(
-        self,
-        selected_field: str,
-    ) -> dict[str, Any]:
-        first: dict[str, Any] = {}
-        for draft in self._carrier_plans.values():
-            raw = draft.original.get("label_field_recommendation")
-            if (
-                not isinstance(raw, dict)
-                or str(raw.get("field") or "").strip() != selected_field
-            ):
-                continue
-            if first:
-                if any(
-                    str(raw.get(key) or "") != str(first.get(key) or "")
-                    for key in ("field", "source", "reason_code")
-                ):
-                    return {}
-            else:
-                first = raw
-        return first
-
-    @staticmethod
-    def _bids_label_field_recommendation_text(
-        recommendation: dict[str, Any],
-    ) -> str:
-        source = str(recommendation.get("source") or "").strip()
-        if source == "explicit_selection":
-            return "Kept from your selection or saved recipe."
-        if source != "bids_multi_run_evidence":
-            return ""
-
-        reason_code = str(recommendation.get("reason_code") or "").strip()
-        copy = {
-            "trial_type_over_numeric_value": (
-                "Recommended because Trial type contains the class names."
-            ),
-            "trial_type_has_task_labels": (
-                "Recommended because Trial type contains the task labels."
-            ),
-            "trial_type_is_consistent": (
-                "Recommended because Trial type is consistent across the selected runs."
-            ),
-            "value_is_only_supported_field": (
-                "Recommended because Value is the available label field."
-            ),
-        }
-        if reason_code == "value_has_described_classes":
-            facts = recommendation.get("facts")
-            selected_run_count = 0
-            if isinstance(facts, dict):
-                try:
-                    selected_run_count = max(
-                        int(facts.get("selected_run_count") or 0),
-                        0,
-                    )
-                except (TypeError, ValueError):
-                    selected_run_count = 0
-            if selected_run_count:
-                run_word = "run" if selected_run_count == 1 else "runs"
-                return (
-                    "Recommended from class descriptions across "
-                    f"{selected_run_count} selected {run_word}."
-                )
-            return "Recommended from the BIDS class descriptions."
-        return copy.get(reason_code, "Recommended from the selected BIDS data.")
-
-    def _bids_class_names_need_review(self) -> bool:
-        for draft in self._carrier_plans.values():
-            original = draft.original
-            if "selected_label_field_levels_available" in original:
-                semantics_available = (
-                    original.get("selected_label_field_levels_available") is True
-                )
-            else:
-                semantics_available = (
-                    original.get("events_json_sidecar_present") is not False
-                )
-            if semantics_available:
-                continue
-            decisions = original.get("value_decisions")
-            if not isinstance(decisions, dict):
-                continue
-            for raw_value, raw_decision in decisions.items():
-                if not isinstance(raw_decision, dict):
-                    continue
-                if str(raw_decision.get("decision") or "") == "resolved":
-                    continue
-                suggested_name = str(raw_decision.get("suggested_name") or "").strip()
-                class_name = str(raw_decision.get("class_name") or "").strip()
-                if not class_name and suggested_name in {"", str(raw_value).strip()}:
-                    return True
-        return False
-
     def _target_event_status_text(self) -> str:
         if not self._carrier_plans:
             return "No loaded label files are available."
@@ -756,7 +342,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             return ""
         targets = self._event_order_target_codes()
         if targets:
-            count = self._selected_target_event_count()
+            count = self._targets.selected_count(targets)
             count_text = f"{count} events" if count is not None else "unknown count"
             target_text = ", ".join(targets)
             return f"Target EEG events: {target_text} · {count_text}."
@@ -770,20 +356,24 @@ class LabelPlacementStepMixin(WizardStepHost):
             return "No loaded label files are available."
         placement_method = self._placement_method
         if placement_method == "eeg_event":
-            return "Check: " + self._eeg_event_order_check_text(
-                self._matched_eeg_pair_count(),
-                len(self._recording_keys),
+            paired = (
+                f"{self.pairing.matched_count()}/{len(self.source.recordings)} paired"
+            )
+            return "Check: " + self._options.event_order_check_text(
+                paired,
+                self._event_order_target_codes(),
+                self._placement_alignment_text().strip(),
                 self.rule_label_field_combo.currentText(),
             )
         if placement_method == "time_field":
             return ""
-        review_text = self._backend_placement_review_text(placement_method)
+        review_text = self._evidence().backend_placement_review_text(placement_method)
         if review_text:
             return review_text
         method = self._placement_method_text()
         target = self._placement_alignment_text()
         duration = str(self.interval_duration_combo.currentData() or "").strip()
-        label_rows = self._carrier_label_rows
+        label_rows = self._options.label_rows
         label_rows_text = (
             f" · {label_rows} label rows" if label_rows is not None else ""
         )
@@ -800,553 +390,161 @@ class LabelPlacementStepMixin(WizardStepHost):
             return f"Check: {method} · code field {target}{label_rows_text}."
         return f"Check: {method} · time field {target}{label_rows_text}."
 
-    def _backend_placement_review_text(self, placement_method: str) -> str:
-        reviews = self._active_backend_placement_reviews(placement_method)
-        if not reviews:
-            return ""
-        if len(reviews) == 1:
-            return self._single_backend_placement_review_text(reviews[0])
-        counts = Counter(
-            status
-            for review in reviews
-            if isinstance(status := review.get("status"), str)
+    def _evidence(self) -> PlacementReview:
+        duration = getattr(self, "interval_duration_combo", None)
+        return PlacementReview(
+            self._carrier_plans,
+            self._placement_alignment(),
+            combo_current_data(self.rule_label_field_combo),
+            combo_current_data(self.rule_time_model_combo),
+            self._targets.rows,
+            combo_current_data(duration) if duration is not None else "",
         )
-        parts = [f"Check: {counts['ready']}/{len(reviews)} label file(s) ready"]
-        if needs_review := counts["needs_review"]:
-            parts.append(f"{needs_review} need review")
-        if blocked := counts["blocked"]:
-            parts.append(f"{blocked} blocked")
-        return " · ".join(parts) + "."
-
-    def _active_backend_placement_reviews(
-        self,
-        placement_method: str,
-    ) -> list[dict[str, Any]]:
-        reviews: list[dict[str, Any]] = []
-        for draft in self._carrier_plans.values():
-            original = draft.original
-            raw_reviews = original.get("placement_reviews")
-            review = None
-            if isinstance(raw_reviews, dict):
-                review = raw_reviews.get(placement_method)
-            if not isinstance(review, dict):
-                raw_review = original.get("placement_review")
-                if (
-                    isinstance(raw_review, dict)
-                    and raw_review.get("method") == placement_method
-                ):
-                    review = raw_review
-            if isinstance(review, dict):
-                reviews.append(review)
-        return reviews
-
-    def _single_backend_placement_review_text(self, review: dict[str, Any]) -> str:
-        method = str(review.get("method") or "").strip()
-        summary = str(review.get("summary") or "").strip().rstrip(".")
-        status = str(review.get("status") or "needs_review").replace("_", " ")
-        if method == "time_field":
-            prefix = "Check: Label time"
-        elif method == "interval":
-            start = str(review.get("time_field") or "").strip()
-            duration = str(review.get("duration_field") or "").strip()
-            fields = " + ".join(part for part in (start, duration) if part)
-            prefix = (
-                f"Check: Label interval · {fields}"
-                if fields
-                else "Check: Label interval"
-            )
-        elif method == "event_code":
-            field = str(review.get("event_code_field") or "").strip()
-            prefix = (
-                f"Check: Label event code · {field}"
-                if field
-                else "Check: Label event code"
-            )
-        else:
-            prefix = "Check"
-        if summary:
-            return f"{prefix} · {summary} · {status}."
-        return f"{prefix} · {status}."
-
-    def _placement_review(self, method: str) -> dict[str, Any]:
-        reviews = self._active_backend_placement_reviews(method)
-        if not reviews:
-            return {}
-        if len(reviews) == 1:
-            return reviews[0]
-        if method == "time_field":
-            current = self._placement_alignment()
-            for review in reviews:
-                if str(review.get("time_field") or "").strip() == current:
-                    return review
-
-        # Preserve unknown totals. Read only the columns shown on this page.
-        combined: dict[str, Any] = {"method": method}
-        columns = {
-            "time_field": ("label_rows", "numeric_rows"),
-            "interval": ("label_rows", "numeric_rows", "duration_numeric_rows"),
-            "event_code": (
-                "label_code_count",
-                "matched_code_count",
-                "missing_code_count",
-            ),
-        }
-        for key in columns.get(method, ()):
-            counts = [
-                count
-                for review in reviews
-                if (count := self._int_value(review.get(key))) is not None
-            ]
-            if counts:
-                combined[key] = sum(counts)
-        if method == "time_field":
-            for key, aggregate in (("time_min", min), ("time_max", max)):
-                times = [
-                    time
-                    for review in reviews
-                    if (time := self._float_value(review.get(key))) is not None
-                ]
-                if times:
-                    combined[key] = aggregate(times)
-            models = {
-                model
-                for review in reviews
-                if (model := str(review.get("time_model") or "").strip())
-            }
-            if len(models) == 1:
-                combined["time_model"] = next(iter(models))
-        elif method == "event_code":
-            for key in ("missing_codes", "matched_codes"):
-                codes = [
-                    code
-                    for review in reviews
-                    for code in choice_strings(review.get(key))
-                ]
-                if codes:
-                    combined[key] = list(dict.fromkeys(codes))
-        return combined
-
-    def _interval_review_rows(
-        self, review: dict[str, Any]
-    ) -> list[tuple[str, str, str]]:
-        label_rows = self._int_value(review.get("label_rows"))
-        start_rows = self._int_value(review.get("numeric_rows"))
-        duration_rows = self._int_value(review.get("duration_numeric_rows"))
-        start_field = str(review.get("time_field") or "").strip() or (
-            self._placement_alignment()
-        )
-        duration_field = str(review.get("duration_field") or "").strip() or (
-            self._combo_current_data(self.interval_duration_combo)
-        )
-        return [
-            (
-                "Label rows",
-                self._count_pair_text(label_rows),
-                "Rows that will receive class or event labels.",
-            ),
-            (
-                "Start field",
-                self._count_pair_text(start_rows, label_rows),
-                start_field or "Choose an onset, start, sample, or time field.",
-            ),
-            (
-                "Duration / end",
-                self._count_pair_text(duration_rows, label_rows),
-                duration_field or "Choose duration, end, offset, or stop.",
-            ),
-        ]
-
-    def _interval_check_text(self, review: dict[str, Any]) -> str:
-        summary = str(review.get("summary") or "").strip()
-        status = str(review.get("status") or "needs_review").replace("_", " ")
-        if summary:
-            return (
-                f"{summary.rstrip('.')} · {status}. "
-                "EEG epoch setup will use this timing information."
-            )
-        return "Review interval start and duration/end fields before import."
-
-    def _event_code_review_rows(
-        self, review: dict[str, Any]
-    ) -> list[tuple[str, str, str]]:
-        field = str(review.get("event_code_field") or "").strip() or (
-            self._placement_alignment()
-        )
-        code_count = self._int_value(review.get("label_code_count"))
-        matched_count = self._int_value(review.get("matched_code_count"))
-        missing_count = self._int_value(review.get("missing_code_count"))
-        matched_codes = review.get("matched_codes") or []
-        missing_codes = [
-            str(item).strip()
-            for item in review.get("missing_codes", []) or []
-            if str(item).strip()
-        ]
-        missing_count_text = (
-            str(missing_count)
-            if missing_count is not None
-            else str(len(missing_codes))
-            if missing_codes
-            else "None"
-        )
-        return [
-            (
-                "Code field",
-                field or "Choose field",
-                "Label-file values are matched against EEG event codes.",
-            ),
-            (
-                "Matched codes",
-                self._matched_code_count_text(matched_count, code_count),
-                self._event_code_list_text(matched_codes) or "No matched codes yet.",
-            ),
-            (
-                "Missing codes",
-                missing_count_text,
-                self._event_code_list_text(missing_codes)
-                or "Every label code is present in EEG events.",
-            ),
-        ]
-
-    def _event_code_mapping_rows(
-        self, review: dict[str, Any]
-    ) -> Sequence[tuple[str, ...]]:
-        rows = review.get("code_mappings")
-        if not isinstance(rows, list) or not rows:
-            return self._event_code_review_rows(review)
-        result: list[tuple[str, ...]] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            code = str(row.get("event_code") or "").strip()
-            if not code:
-                continue
-            labels = row.get("label_values") or []
-            label_text = self._event_code_list_text(labels, limit=3) or "Needs review"
-            event_count = self._int_value(row.get("eeg_event_count"))
-            events_text = (
-                f"{event_count} events" if event_count is not None else "Not found"
-            )
-            result.append(
-                (
-                    code,
-                    label_text,
-                    events_text,
-                    str(row.get("review") or self._mapping_status_text(row)),
-                )
-            )
-        return result or self._event_code_review_rows(review)
-
-    def _unlabeled_eeg_event_rows(
-        self, review: dict[str, Any]
-    ) -> list[tuple[str, ...]]:
-        raw_rows = review.get("unlabeled_eeg_events")
-        if isinstance(raw_rows, list) and raw_rows:
-            rows: list[tuple[str, ...]] = []
-            for row in raw_rows[:6]:
-                if not isinstance(row, dict):
-                    continue
-                code = str(row.get("event_code") or "").strip()
-                if not code:
-                    continue
-                count = self._int_value(row.get("event_count"))
-                rows.append(
-                    (
-                        code,
-                        str(row.get("use_as") or "Available EEG event"),
-                        f"{count} events" if count is not None else "Needs review",
-                    )
-                )
-            return rows
-
-        used = {
-            str(value).strip()
-            for key in ("matched_codes", "missing_codes")
-            for value in review.get(key, []) or []
-            if str(value).strip()
-        }
-        result: list[tuple[str, ...]] = []
-        for event in self._target_rows:
-            code = internal_event_code_from_row(event)
-            if not code or code in used:
-                continue
-            result.append(
-                (
-                    code,
-                    str(event.get("use_as") or event.get("reason") or ""),
-                    self._event_count_text(event) or "Needs review",
-                )
-            )
-            if len(result) >= 6:
-                break
-        return result
-
-    @staticmethod
-    def _mapping_status_text(row: dict[str, Any]) -> str:
-        status = str(row.get("status") or "needs_review")
-        if status == "ready":
-            return "Ready."
-        if status == "blocked":
-            return "Blocked."
-        return "Needs review."
-
-    def _event_code_check_text(self, review: dict[str, Any]) -> str:
-        summary = str(review.get("summary") or "").strip()
-        status = str(review.get("status") or "needs_review").replace("_", " ")
-        if summary:
-            return f"{summary.rstrip('.')} · {status}."
-        return "Review label-file code coverage against EEG event codes."
-
-    @staticmethod
-    def _count_pair_text(value: int | None, total: int | None = None) -> str:
-        if value is None:
-            return "Needs review"
-        if total is not None:
-            return f"{value}/{total} rows"
-        return f"{value} rows"
-
-    @staticmethod
-    def _matched_code_count_text(
-        matched: int | None,
-        total: int | None,
-    ) -> str:
-        if matched is None and total is None:
-            return "Needs review"
-        if total is None:
-            return f"{matched or 0} matched"
-        return f"{matched or 0}/{total} codes"
-
-    def _refresh_time_field_review(self) -> None:
-        self.time_field_check_label.setText(
-            self._time_field_check_text(self._placement_review("time_field"))
-        )
-        self.time_field_preview_caption_label.setText(
-            self._time_field_preview_caption_text()
-        )
-        self._refresh_time_field_preview_rows()
-
-    def _refresh_time_field_preview_rows(self) -> None:
-        rows = self._time_label_preview_rows()
-        for index, (time_label, label_value) in enumerate(
-            self.time_field_preview_row_labels
-        ):
-            visible = index < len(rows)
-            frame = time_label.parentWidget()
-            if frame is not None:
-                frame.setVisible(visible)
-            time_label.setText(rows[index]["time"] if visible else "")
-            label_value.setText(rows[index]["label"] if visible else "")
-            time_label.setVisible(visible)
-            label_value.setVisible(visible)
-        self.time_field_preview_empty_label.setVisible(not rows)
-        self.time_field_preview_caption_label.setVisible(bool(rows))
-
-    def _time_field_preview_caption_text(self) -> str:
-        label_field = self._combo_current_data(self.rule_label_field_combo)
-        time_field = self._placement_alignment()
-        if label_field and time_field:
-            return f"Showing first 3 rows from {label_field} using {time_field}."
-        return "Showing first 3 matched label rows."
-
-    def _time_field_check_text(self, review: dict[str, Any]) -> str:
-        numeric_rows = self._int_value(review.get("numeric_rows"))
-        label_rows = self._int_value(review.get("label_rows"))
-        parts: list[str] = []
-        if numeric_rows is None:
-            parts.append("Time values need review.")
-        elif label_rows is not None:
-            parts.append(f"{numeric_rows}/{label_rows} rows have usable time values.")
-        else:
-            parts.append(f"{numeric_rows} rows have usable time values.")
-
-        start = self._float_value(review.get("time_min"))
-        end = self._float_value(review.get("time_max"))
-        if start is not None and end is not None:
-            parts.append(
-                "Range: "
-                f"{self._number_text(start)} to {self._number_text(end)} "
-                f"{self._time_field_unit_text(review)}."
-            )
-        else:
-            parts.append("Range needs review.")
-        parts.append("The EEG epoch window will be set later.")
-        return " ".join(parts)
-
-    def _time_field_unit_text(self, review: dict[str, Any]) -> str:
-        raw = ""
-        if hasattr(self, "rule_time_model_combo"):
-            raw = self._combo_current_data(self.rule_time_model_combo)
-        if not raw:
-            raw = str(review.get("time_model") or "").strip()
-        labels = {
-            "seconds": "seconds",
-            "sample_index": "samples",
-            "relative_time": "relative time units",
-        }
-        return labels.get(raw, "time units")
-
-    def _time_label_preview_rows(self) -> list[dict[str, str]]:
-        current_time_field = self._placement_alignment()
-        current_label_field = self._combo_current_data(self.rule_label_field_combo)
-        rows: list[dict[str, str]] = []
-        for draft in self._carrier_plans.values():
-            original = draft.original
-            original_time_field = str(original.get("selected_anchor") or "").strip()
-            original_label_field = str(
-                original.get("selected_label_field") or ""
-            ).strip()
-            if current_time_field and original_time_field != current_time_field:
-                continue
-            if current_label_field and original_label_field != current_label_field:
-                continue
-            preview_rows = original.get("time_label_preview")
-            if not isinstance(preview_rows, list):
-                continue
-            for row in preview_rows:
-                if not isinstance(row, dict):
-                    continue
-                time_value = str(row.get("time") or "").strip()
-                label_value = str(row.get("label") or "").strip()
-                if not time_value or not label_value:
-                    continue
-                rows.append({"time": time_value, "label": label_value})
-                if len(rows) >= 3:
-                    return rows
-        return rows
-
-    @staticmethod
-    def _int_value(value: Any) -> int | None:
-        if isinstance(value, int):
-            return value
-        text = str(value or "").strip()
-        return int(text) if text.isdigit() else None
-
-    @staticmethod
-    def _float_value(value: Any) -> float | None:
-        if isinstance(value, (int, float)):
-            return float(value)
-        text = str(value or "").strip()
-        if not text:
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            return None
-
-    @staticmethod
-    def _number_text(value: float) -> str:
-        if value.is_integer():
-            return str(int(value))
-        return f"{value:g}"
 
     def _refresh_label_rule_status(self) -> None:
         self._refresh_label_values_status()
         self.target_event_status_label.setText(self._target_event_status_text())
-        self._refresh_time_field_review()
+        self.panels.refresh_time(self._evidence())
         status_text = self._placement_status_text()
         self.placement_status_label.setText(status_text)
         self.placement_status_label.setVisible(bool(status_text))
         self._sync_placement_detail_stack()
 
-    def _rule_control(self, label: str, selector: QComboBox) -> QFrame:
-        frame = QFrame()
-        frame.setObjectName("DataImportRuleControl")
-        frame.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(8, 5, 8, 6)
-        layout.setSpacing(4)
-        title = QLabel(label)
-        title.setObjectName("DataImportRuleLabel")
-        layout.addWidget(title)
-        layout.addWidget(selector)
-        return frame
-
-    def _rule_combo(
-        self,
-        choices: list[tuple[str, str]],
-        current_value: str,
-        tooltip: str,
-    ) -> QComboBox:
-        selector = QComboBox(cast(QWidget, self))
-        self._prepare_table_combo(selector)
-        selector.setToolTip(tooltip)
-        seen_values: set[str] = set()
-        for display, value in choices:
-            if value in seen_values:
-                continue
-            selector.addItem(display, value)
-            seen_values.add(value)
-        if current_value and current_value not in seen_values:
-            selector.addItem(self._label_choice_display(current_value), current_value)
-        current_index = selector.findData(current_value)
-        if current_index >= 0:
-            selector.setCurrentIndex(current_index)
-        elif selector.count() > 0:
-            selector.setCurrentIndex(0)
-        return selector
-
-    def _label_field_rule_choices(self) -> list[tuple[str, str]]:
-        choices = self._carrier_choice_values(
-            "selected_label_field",
-            "label_candidates",
-        )
-        if len(self._carrier_values("selected_label_field")) > 1:
-            return [("Mixed selections - review", ""), *choices]
-        return choices or [("Needs review", "")]
-
-    def _default_alignment_value(
-        self, placement_method: str, choices: list[tuple[str, str]] | None = None
-    ) -> str:
-        current = self._common_carrier_value("selected_anchor")
-        if placement_method == "eeg_event" and current in {"", "trial order"}:
-            event_choices = self._target_choices
-            if event_choices:
-                return event_choices[0][1]
-        choices = choices or self._alignment_rule_choices(placement_method)
-        values = {value for _display, value in choices}
-        if current and current in values:
-            return current
-        if choices:
-            return choices[0][1]
-        return current
-
-    def _alignment_rule_choices(
-        self,
-        placement_method: str | None = None,
-    ) -> list[tuple[str, str]]:
-        method = placement_method or self._placement_method
-        if method == "eeg_event":
-            event_choices = self._target_choices
-            if event_choices:
-                return event_choices
-        candidate_key = {
-            "time_field": "time_field_candidates",
-            "interval": "interval_start_candidates",
-            "event_code": "event_code_candidates",
-        }.get(method, "anchor_candidates")
-        choices = self._carrier_choice_values("selected_anchor", candidate_key)
-        if method in {"time_field", "interval", "event_code"}:
-            choices = [choice for choice in choices if choice[1] != "trial order"]
-        elif not any(value == "trial order" for _, value in choices):
-            choices.append(("Trial order", "trial order"))
-        return choices or [("Needs review", "")]
-
     def _select_placement_method(self, method: str) -> None:
         self._placement_method = method
         if not self._time_model_rule_touched:
             self._sync_time_model_from_current_alignment()
-        self._sync_options(self.placement_method_buttons, {method})
+        sync_options(self.placement_method_buttons, {method})
         self._apply_label_rule_to_preview()
+
+    def _label_edits(self) -> dict[str, Any]:
+        internal = self._label_source_mode() == "internal_events"
+        selection = None
+        if internal and (
+            self._internal_event_preview_payload()
+            or (self._internal_event_user_roles and self.events.class_map())
+        ):
+            selection = self._current_internal_event_selection()
+        choices = self.events.edits(selection)
+        if excluded := self._label_sources.excluded_carriers:
+            choices["excluded_label_carriers"] = list(excluded)
+
+        if internal and (selection is not None or self._has_embedded_event_evidence()):
+            choices["label_carrier"] = "embedded_events"
+            run_mappings = self._initial_choices.get("run_event_mappings")
+            if isinstance(run_mappings, dict) and run_mappings:
+                choices["run_event_mappings"] = dict(run_mappings)
+        else:
+            required = self._initial_choices.get("required_label_carriers")
+            if isinstance(required, list) and required:
+                choices["required_label_carriers"] = list(required)
+            if carriers := self._label_carrier_choices():
+                choices["label_carrier_choices"] = carriers
+        if remap := remap_choices(self._label_carrier_remap_widgets):
+            choices["label_carrier_remap"] = remap
+        return choices
+
+    def _has_embedded_event_evidence(self) -> bool:
+        """Check for recording or role evidence without a selection table."""
+        event_roles = self.preview.get("event_roles")
+        return bool(self.source.recordings) or (
+            isinstance(event_roles, dict)
+            and "internal_events" in {str(key) for key in event_roles}
+        )
+
+    def _label_carrier_choices(self) -> dict[str, dict[str, Any]]:
+        choices: dict[str, dict[str, Any]] = {}
+        value_decisions = self._value_decision_edits()
+        placement = self._placement_method
+        anchor = self._placement_alignment()
+        rule = {
+            "placement_method": placement,
+            "duration_field": combo_current_data(self.interval_duration_combo),
+        }
+        if placement == "time_field":
+            rule["time_model"] = combo_current_data(self.rule_time_model_combo)
+        if self._label_rule_controls_changed:
+            rule.update(
+                label_field=combo_current_data(self.rule_label_field_combo),
+                granularity=self._label_granularity,
+                role=combo_current_data(self.rule_use_as_combo),
+            )
+            if (
+                placement != "eeg_event"
+                or self._target_event_code_selection is not None
+            ):
+                rule["anchor"] = anchor
+        defaults = (
+            self._event_order_target_codes()
+            if placement == "eeg_event" and self._targets.choices
+            else []
+        )
+        for key, draft in self._carrier_plans.items():
+            changes = draft.edited_choices(
+                rule,
+                displayed_anchor=anchor,
+                selection=self._target_event_code_selection,
+                defaults=defaults,
+                decisions=value_decisions.get(key),
+            )
+            if changes:
+                choices[key] = changes
+        return choices
+
+    def _placement_rule_incomplete(self) -> bool:
+        use_as = combo_current_data(self.rule_use_as_combo)
+        granularity = self._label_granularity
+        placement_method = self._placement_method
+        if not (use_as and granularity and placement_method):
+            return True
+        if placement_method == "eeg_event":
+            return not bool(self._event_order_target_codes())
+        anchor = self._placement_alignment()
+        if not anchor:
+            return True
+        if placement_method == "interval":
+            return not bool(combo_current_data(self.interval_duration_combo))
+        if placement_method == "time_field":
+            return not bool(combo_current_data(self.rule_time_model_combo))
+        return placement_method not in {"event_code"}
+
+    def _placement_rule_summary(self, field: str, method_text: str) -> str:
+        method = self._placement_method
+        if method == "eeg_event":
+            targets = event_code_list_text(self._event_order_target_codes())
+            if targets:
+                return f"{field} · {method_text} · target EEG events {targets}"
+            return f"{field} · {method_text} · target EEG events need review"
+        if method == "time_field":
+            time_field = self._placement_alignment_text().strip()
+            time_model = self.rule_time_model_combo.currentText().strip()
+            return f"{field} · {method_text} · {time_field} · {time_model}"
+        if method == "interval":
+            start = self._placement_alignment_text().strip()
+            duration = self.interval_duration_combo.currentText().strip()
+            return f"{field} · {method_text} · start {start} · duration/end {duration}"
+        if method == "event_code":
+            code_field = self._placement_alignment_text().strip()
+            return f"{field} · {method_text} · event code field {code_field}"
+        # An unrecognized saved method still needs its original review wording.
+        total = len(self.source.recordings)
+        matched = self.pairing.matched_count()
+        missing = max(total - matched, 0)
+        suffix = f"{missing} need review" if missing else "all covered"
+        return " · ".join(
+            (
+                f"{matched}/{total} paired",
+                self.rule_label_field_combo.currentText(),
+                f"{self._placement_method_text()} · time field "
+                f"{self._placement_alignment_text()}",
+                self.rule_use_as_combo.currentText(),
+                suffix,
+            )
+        )
 
     def _placement_method_text(self) -> str:
         button = self.placement_method_buttons.get(self._placement_method)
-        return (
-            button.text()
-            if button
-            else self._label_choice_display(self._placement_method)
-        )
+        return button.text() if button else label_choice_display(self._placement_method)
 
     def _placement_alignment(self) -> str:
         method = self._placement_method
@@ -1355,8 +553,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         selector = self._alignment_selectors.get(method)
         if selector is None:
             # Detail panels format their initial checks while the pages are being built.
-            return self._default_alignment_value(method)
-        return self._combo_current_data(selector)
+            return self._options.default_alignment_value(method)
+        return combo_current_data(selector)
 
     def _placement_alignment_text(self) -> str:
         selector = self._alignment_selectors.get(self._placement_method)
@@ -1364,40 +562,27 @@ class LabelPlacementStepMixin(WizardStepHost):
             return selector.currentText()
         anchor = self._placement_alignment()
         return next(
-            (text for text, value in self._alignment_rule_choices() if value == anchor),
-            self._label_choice_display(anchor),
+            (
+                text
+                for text, value in self._options.alignment_rule_choices(
+                    self._placement_method
+                )
+                if value == anchor
+            ),
+            label_choice_display(anchor),
         )
-
-    @staticmethod
-    def _sync_options(
-        buttons: dict[str, QCheckBox] | dict[str, QRadioButton], selected: set[str]
-    ) -> None:
-        for value, button in buttons.items():
-            active = value in selected
-            if active != button.isChecked():
-                with QSignalBlocker(button):
-                    button.setChecked(active)
-            frame = button.parentWidget()
-            if frame is not None and frame.property("selected") != active:
-                frame.setProperty("selected", active)
-                style = frame.style()
-                if style is not None:
-                    style.unpolish(frame)
-                    style.polish(frame)
 
     def _sync_placement_detail_stack(self) -> None:
         if not hasattr(self, "placement_detail_stack"):
             return
         method = self._placement_method
-        if method in self._METHODS:
-            index = tuple(self._METHODS).index(method)
+        if method in METHODS:
+            index = tuple(METHODS).index(method)
             self.placement_detail_stack.setCurrentIndex(index)
             page = self.placement_detail_stack.widget(index)
             if page is not None:
                 self.placement_detail_stack.setFixedHeight(page.sizeHint().height())
-        self._sync_options(
-            self.target_event_buttons, set(self._event_order_target_codes())
-        )
+        sync_options(self.target_event_buttons, set(self._event_order_target_codes()))
 
     def _handle_target_event_selection_change(self) -> None:
         self._target_event_code_selection = [
@@ -1421,55 +606,11 @@ class LabelPlacementStepMixin(WizardStepHost):
     def _sync_time_model_from_current_alignment(self) -> None:
         if not hasattr(self, "rule_time_model_combo"):
             return
-        value = self._inferred_time_model_for_anchor(self._placement_alignment())
-        with QSignalBlocker(self.rule_time_model_combo):
-            self._set_combo_current_data(self.rule_time_model_combo, value)
-
-    def _inferred_time_model_for_anchor(self, anchor: str) -> str:
-        first = next(iter(self._carrier_plans.values()), None)
-        common = self._common_carrier_value("time_model")
-        allowed = {value for _display, value in self._time_model_choices()}
-        return CarrierPlacementDraft.anchor_time_model(
-            anchor,
-            first.original if first else {},
-            fallback=common if common in allowed else "seconds",
+        value = self._options.inferred_time_model_for_anchor(
+            self._placement_alignment()
         )
-
-    def _carrier_choice_values(
-        self,
-        selected_key: str,
-        candidate_key: str,
-    ) -> list[tuple[str, str]]:
-        values: list[str] = []
-        for draft in self._carrier_plans.values():
-            values.append(str(draft.reviewed.get(selected_key) or ""))
-            values.extend(choice_strings(draft.reviewed.get(candidate_key)))
-        return [
-            (self._label_choice_display(value), value)
-            for value in choice_strings(values)
-        ]
-
-    @staticmethod
-    def _label_use_choices() -> list[tuple[str, str]]:
-        return [
-            ("Class labels", "class cue labels"),
-            ("External labels", "external labels"),
-            ("Event markers", "trial anchors"),
-            ("Responses", "response labels"),
-            ("Artifacts", "artifact markers"),
-            ("Ignore", "ignored markers"),
-        ]
-
-    def _carrier_values(self, field: str) -> set[str]:
-        return {
-            value
-            for draft in self._carrier_plans.values()
-            if (value := str(draft.reviewed.get(field) or "").strip())
-        }
-
-    def _common_carrier_value(self, key: str) -> str:
-        values = self._carrier_values(key)
-        return next(iter(values)) if len(values) == 1 else ""
+        with QSignalBlocker(self.rule_time_model_combo):
+            set_combo_current_data(self.rule_time_model_combo, value)
 
     def _label_preview_requires_backend_refresh(self) -> bool:
         """Refresh unread internal events or a changed external label field."""
@@ -1479,7 +620,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             return not bool(self._internal_event_preview_payload())
         if not self._label_rule_controls_changed or not self._carrier_plans:
             return False
-        selected = self._combo_current_data(self.rule_label_field_combo)
+        selected = combo_current_data(self.rule_label_field_combo)
         if not selected:
             return False
         return any(
@@ -1493,140 +634,10 @@ class LabelPlacementStepMixin(WizardStepHost):
         self._refresh_label_table_fallback(self._label_table_fallback_reason())
         self._sync_next_button_state()
 
-    def _set_combo_current_data(self, selector: QComboBox, value: str) -> None:
-        index = selector.findData(value)
-        if index < 0:
-            selector.addItem(
-                self._label_choice_display(value),
-                value,
-            )
-            index = selector.findData(value)
-        if index >= 0:
-            selector.setCurrentIndex(index)
-
-    def _eeg_event_order_check_text(
-        self,
-        matched_file_count: int,
-        total_file_count: int,
-        field: str,
-    ) -> str:
-        label_rows = self._carrier_label_rows
-        target_count = self._selected_target_event_count()
-        excluded = self._excluded_eeg_event_count()
-        parts = [
-            f"{matched_file_count}/{total_file_count} paired",
-            f"{field}",
-            "EEG event order",
-        ]
-        if target_count is None:
-            alignment = self._placement_alignment_text().strip()
-            if alignment and alignment != "Needs review":
-                parts.append(f"at {alignment}")
-        if label_rows is not None:
-            parts.append(f"{label_rows} label rows")
-        if target_count is not None:
-            parts.append(f"{target_count} selected EEG events")
-        if label_rows is not None and target_count is not None:
-            matched = min(label_rows, target_count)
-            parts.append(f"{matched} matched")
-            if target_count > label_rows:
-                difference = target_count - label_rows
-                event_word = "event" if difference == 1 else "events"
-                verb = "has" if difference == 1 else "have"
-                parts.append(f"{difference} selected EEG {event_word} {verb} no label")
-            if label_rows > target_count:
-                difference = label_rows - target_count
-                row_word = "row" if difference == 1 else "rows"
-                verb = "has" if difference == 1 else "have"
-                parts.append(
-                    f"{difference} label {row_word} {verb} no selected EEG event"
-                )
-        if excluded:
-            parts.append(f"{excluded} EEG events excluded")
-        if label_rows is not None and target_count is not None:
-            if target_count > label_rows:
-                parts.append(
-                    "Uncheck extra target events or choose another label field"
-                )
-            elif label_rows > target_count:
-                parts.append("Select more target events or check the label file")
-        return " · ".join(parts)
-
-    def _active_label_row_count(self) -> int | None:
-        counts = [
-            count
-            for draft in self._carrier_plans.values()
-            if (count := self._int_value(draft.original.get("label_row_count")))
-            is not None
-            and count >= 0
-        ]
-        return sum(counts) if counts else None
-
-    def _selected_target_event_count(self) -> int | None:
-        total: int | None = None
-        for code in self._event_order_target_codes():
-            row = self._target_rows_by_code.get(code.strip())
-            if row is None:
-                continue
-            count = self._event_count_value(row)
-            if count is None:
-                return None
-            total = (total or 0) + count
-        return total
-
     def _event_order_target_codes(self) -> list[str]:
         if self._target_event_code_selection is not None:
             return list(self._target_event_code_selection)
-        if self._carrier_target_codes:
-            return list(self._carrier_target_codes)
+        if self._options.target_codes:
+            return list(self._options.target_codes)
         current = self._placement_alignment()
         return [current] if current and current != "trial order" else []
-
-    def _default_event_order_target_codes(self) -> list[str]:
-        """Derive defaults only when the set of visible carriers changes."""
-        values: dict[str, None] = {}
-        for draft in self._carrier_plans.values():
-            raw = draft.reviewed.get("selected_target_event_codes")
-            if isinstance(raw, (list, tuple, set)):
-                for value in raw:
-                    if text := str(value).strip():
-                        values[text] = None
-        if values:
-            return list(values)
-        original_anchor = self._common_carrier_value("selected_anchor")
-        if original_anchor and original_anchor != "trial order":
-            return [original_anchor]
-        label_rows = self._carrier_label_rows
-        if label_rows is None:
-            return []
-        ordered = sorted(self._target_rows, key=self._target_event_sort_key)
-        candidate_rows = [
-            row
-            for row in ordered
-            if "class label" in str(row.get("use_as") or "").lower()
-        ]
-        candidate_codes = [
-            code
-            for row in candidate_rows
-            if (code := internal_event_code_from_row(row))
-        ]
-        candidate_total = sum(
-            self._event_count_value(row) or 0 for row in candidate_rows
-        )
-        if candidate_codes and candidate_total == label_rows:
-            return candidate_codes
-        for row in ordered:
-            if self._event_row_is_excluded(row):
-                continue
-            code = internal_event_code_from_row(row)
-            if code and self._event_count_value(row) == label_rows:
-                return [code]
-        return []
-
-    def _excluded_eeg_event_count(self) -> int:
-        total = 0
-        for row in self._target_rows:
-            if not self._event_row_is_excluded(row):
-                continue
-            total += self._event_count_value(row) or 0
-        return total

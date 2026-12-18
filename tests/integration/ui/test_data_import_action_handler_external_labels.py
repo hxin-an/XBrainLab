@@ -86,7 +86,7 @@ def test_import_busy_tracks_new_publication_without_disabling_cancel(
         verbose=False,
     ).save(source_path, overwrite=True, verbose=False)
 
-    coordinator.set_busy(True)
+    coordinator.surface.set_busy(True)
     try:
         assert sidebar.import_cancel_btn.isEnabled()
         assert not sidebar.import_btn.isEnabled()
@@ -106,7 +106,7 @@ def test_import_busy_tracks_new_publication_without_disabling_cancel(
         )
         assert not panel.table.isEnabled()
     finally:
-        coordinator.set_busy(False)
+        coordinator.surface.set_busy(False)
         runtime.close()
 
     assert sidebar.chan_select_btn.isEnabled()
@@ -306,14 +306,14 @@ def _select_external_label_file(
     if driver.phase == 1 and modal is driver.dialogs[0]:
         if modal.step_stack.currentIndex() != 1:
             return
-        if not modal.add_label_file_btn.isVisibleTo(modal):
+        if not modal.labels.add_label_file_btn.isVisibleTo(modal):
             driver.fail("Load label file is not visible.", modal)
             return
         if restore_labels:
             left_click(_visible_button(modal, "Remove file"))
         driver.trace.append("Load label file")
-        left_click(modal.add_label_file_btn)
-        button = modal.skip_labels_btn if restore_labels else modal.next_button
+        left_click(modal.labels.add_label_file_btn)
+        button = modal.labels.skip_labels_btn if restore_labels else modal.next_button
         driver.trace.append(button.text())
         driver.phase = 20 if restore_labels else 2
         left_click(button)
@@ -323,10 +323,10 @@ def _select_external_label_file(
         assert modal.step_stack.currentIndex() == 2
         _complete_metadata(modal)
         left_click(modal.back_button)
-        assert modal.skip_labels_btn.text() == "Use labels"
+        assert modal.labels.skip_labels_btn.text() == "Use labels"
         driver.trace.append("Use labels")
         driver.phase = 21
-        left_click(modal.skip_labels_btn)
+        left_click(modal.labels.skip_labels_btn)
         return
 
     if driver.phase == 21:
@@ -454,7 +454,7 @@ def _edit_rescanned_label(
         else:
             assert not titles, "Removed label file survived the outer rescan"
             driver.trace.append("re-add label")
-            left_click(modal.add_label_file_btn)
+            left_click(modal.labels.add_label_file_btn)
             driver.phase = 32
         return
     if removing and label.name in titles:
@@ -502,7 +502,7 @@ def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDr
             if modal.step_stack.currentIndex() != 1:
                 return
             driver.trace.append("add label")
-            left_click(modal.add_label_file_btn)
+            left_click(modal.labels.add_label_file_btn)
             driver.phase = 2
             left_click(modal.next_button)
             return

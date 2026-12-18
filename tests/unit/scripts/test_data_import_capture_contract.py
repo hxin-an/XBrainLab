@@ -20,6 +20,12 @@ from scripts.validation.data_import_capture_contract import (
     WIZARD_MANIFEST,
 )
 
+_PLACEMENT_FILES = {
+    "match-label-placement-modes/eeg-event-order-full.png",
+    "match-label-placement-modes/label-time-full.png",
+    "match-label-placement-modes/label-interval-full.png",
+    "match-label-placement-modes/label-event-code-full.png",
+}
 _GENERATED_AT = datetime(2026, 7, 18, 4, 1, tzinfo=UTC)
 
 
@@ -241,7 +247,7 @@ def test_only_placement_child_can_capture_the_placement_batch(
     assert capture_script.main(args) == 0
     assert {
         p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()
-    } == set(capture_script.PLACEMENT_MODE_SCREENSHOTS.values())
+    } == _PLACEMENT_FILES
 
 
 def test_only_preserves_earlier_batches_and_publishes_manifest_last(
@@ -349,7 +355,7 @@ def test_complete_capture_preserves_siblings_and_recovers_previous_output(
         } == {
             MANIFEST_NAME,
             *manifest["screenshots"],
-            *capture_script.PLACEMENT_MODE_SCREENSHOTS.values(),
+            *_PLACEMENT_FILES,
         }
     for sibling in siblings:
         assert (sibling / "sentinel").read_bytes() == b"unrelated"

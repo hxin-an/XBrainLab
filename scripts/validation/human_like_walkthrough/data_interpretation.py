@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.validation.data_import_capture_contract import REVIEW_ITEMS
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 
@@ -26,8 +27,13 @@ def write_synthetic_raw_fif(source_dir: Path, event_rows: tuple[str, ...]) -> Pa
     """Write the two deterministic EEG recordings into this capture's new directory."""
     source_dir.mkdir()
     source_path = source_dir / "sub-01_task-mi_run-1_raw.fif"
-    _write_raw_file(source_path, seed=17)
-    _write_raw_file(source_dir / "sub-01_task-mi_run-2_raw.fif", seed=23)
+    for path, seed in (
+        (source_path, 17),
+        (source_dir / "sub-01_task-mi_run-2_raw.fif", 23),
+    ):
+        write_training_ready_raw_fif(
+            path, seed=seed, duration=6, onsets=(1, 2, 3, 4, 5, 5.5)
+        )
     (source_dir / "events.tsv").write_text(
         "onset\tduration\ttrial_type\n" + "\n".join(event_rows) + "\n",
         encoding="utf-8",
@@ -48,12 +54,6 @@ def write_synthetic_raw_fif(source_dir: Path, event_rows: tuple[str, ...]) -> Pa
         encoding="utf-8",
     )
     return source_path
-
-
-def _write_raw_file(path: Path, *, seed: int) -> None:
-    write_training_ready_raw_fif(
-        path, seed=seed, duration=6, onsets=(1, 2, 3, 4, 5, 5.5)
-    )
 
 
 def _view_geometry(
@@ -152,7 +152,7 @@ def tree_rows(tree: QTreeWidget) -> list[list[str]]:
 
 def review_summary_rows(dialog: DataInterpretationPreviewDialog) -> list[list[str]]:
     """Read the six item, status and summary labels from the displayed review."""
-    layout = dialog._review_import_rows_layout
+    layout = dialog.review_grid
     rows = []
     for row in range(layout.rowCount()):
         first = layout.itemAtPosition(row, 0)
@@ -174,14 +174,7 @@ def review_summary_rows(dialog: DataInterpretationPreviewDialog) -> list[list[st
                 )
             values.append(label.text())
         rows.append(values)
-    if [row[0] for row in rows] != [
-        "EEG data",
-        "Metadata",
-        "Label source",
-        "Label placement",
-        "Resource check",
-        "Recipe",
-    ]:
+    if tuple(row[0] for row in rows) != REVIEW_ITEMS:
         raise RuntimeError("The import review must display all six status rows.")
     return rows
 
@@ -202,18 +195,18 @@ def tree_state(tree: QTreeWidget) -> dict[str, Any]:
 def pairing_rows(dialog: DataInterpretationPreviewDialog) -> list[list[str]]:
     """Return the EEG-to-label rows that are actually visible to the user."""
     return [
-        [key, selector.currentText(), dialog._eeg_label_status_widgets[key].text()]
-        for key, selector in dialog._eeg_label_widgets.items()
+        [key, selector.currentText(), dialog.pairing.badges[key].text()]
+        for key, selector in dialog.pairing.selectors.items()
     ]
 
 
 def pairing_rows_state(dialog: DataInterpretationPreviewDialog) -> dict[str, Any]:
     """Capture geometry and values from the visible file-pairing controls."""
-    widget = dialog.label_pairing_rows_widget
+    widget = dialog.pairing.rows
     overflowing_controls: set[str] = set()
     for eeg_file, control in [
-        *dialog._eeg_label_widgets.items(),
-        *dialog._eeg_label_status_widgets.items(),
+        *dialog.pairing.selectors.items(),
+        *dialog.pairing.badges.items(),
     ]:
         top_left = control.mapTo(widget, QPoint(0, 0))
         if top_left.x() < 0 or top_left.x() + control.width() > widget.width():
@@ -257,7 +250,7 @@ def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
         metadata_item.setText(3, "motor-imagery")
 
     show_dialog_step(dialog, "Match Labels")
-    selectors = dialog._eeg_label_widgets
+    selectors = dialog.pairing.selectors
     if selectors:
         pairing_selector = selectors.get("sub-01_task-mi_run-2_raw.fif")
         if pairing_selector is None:

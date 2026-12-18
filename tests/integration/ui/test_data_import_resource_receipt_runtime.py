@@ -45,8 +45,9 @@ from XBrainLab.ui.interaction_outcome import (
     bind_interaction_completion,
 )
 from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
-from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
+from XBrainLab.ui.panels.dataset.import_review import (
     _InterpretationReviewState,
+    verified_review,
 )
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
@@ -107,9 +108,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
     panel = DatasetPanel(parent=host)
     host.dataset_panel = panel
     handler = DatasetActionHandler(panel)
-    review_state = handler._data_interpretation._review_state_from_review_result(
-        review_result
-    )
+    review_state = verified_review(panel, review_result)
     candidate_id = review_state.identity.candidate_id
     assert candidate_id
 

@@ -400,7 +400,7 @@ def _drive_match_labels(
                 "Internal source refresh is unreachable"
             )
             assert modal.next_button.text() == "Refresh label preview"
-            assert not modal._event_role_items, (
+            assert not modal.events.roles, (
                 "External fields presented as internal events"
             )
             capture_teacher_ui(modal, "bids-internal-source-refresh.png")
@@ -492,8 +492,10 @@ def _advance_wizard(
 def _drive_skip_labels(
     driver: _WizardDriver, modal: DataInterpretationPreviewDialog
 ) -> None:
-    assert modal.skip_labels_btn.isVisibleTo(modal), "Missing Continue without labels"
-    left_click(modal.skip_labels_btn)
+    assert modal.labels.skip_labels_btn.isVisibleTo(modal), (
+        "Missing Continue without labels"
+    )
+    left_click(modal.labels.skip_labels_btn)
     assert modal.get_result()["choices"].get("skip_labels")
     driver.trace.append("continue without labels")
     if not driver.restore_labels:
@@ -501,8 +503,8 @@ def _drive_skip_labels(
     _assert_step_surface(modal, 2)
     left_click(modal.back_button)
     _assert_step_surface(modal, 1)
-    assert modal.skip_labels_btn.text() == "Use labels"
-    left_click(modal.skip_labels_btn)
+    assert modal.labels.skip_labels_btn.text() == "Use labels"
+    left_click(modal.labels.skip_labels_btn)
     _assert_step_surface(modal, 1)
     assert not modal.get_result()["choices"].get("skip_labels")
     driver.trace.append("restore labels")
@@ -1289,7 +1291,7 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
         "candidate_id": review_before["candidate"]["candidate_id"],
         "preview_id": review_before["preview"]["preview_id"],
     }
-    presenter = panel.action_handler._data_interpretation._operation_presenter
+    presenter = panel.action_handler._data_interpretation.surface.presenter
     assert presenter is not None
     cancelled_operation_id = presenter.active_operation_id
     assert isinstance(cancelled_operation_id, str) and cancelled_operation_id
@@ -1418,12 +1420,10 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
         if isinstance(decision, dict)
     }
     assert expected_counts
-    presenter = panel.action_handler._data_interpretation._operation_presenter
-    assert presenter is not None
-    cancelled_operation_id = presenter.active_operation_id
-    assert isinstance(cancelled_operation_id, str) and cancelled_operation_id
     loading = visible_modal_dialog()
     assert isinstance(loading, DataInterpretationLoadingDialog)
+    cancelled_operation_id = loading.progress_bar.property("operationId")
+    assert isinstance(cancelled_operation_id, str) and cancelled_operation_id
     assert loading.cancel_button.isEnabled()
     assert not panel.sidebar.import_cancel_btn.isVisibleTo(panel)
 
@@ -1544,9 +1544,7 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     driver.run_until_blocked(qtbot, panel, metadata_read_started)
     loading = visible_modal_dialog()
     assert isinstance(loading, DataInterpretationLoadingDialog)
-    session = panel.action_handler._data_interpretation._loading_session
-    assert session is not None
-    operation_id = session.operation_id
+    operation_id = loading.progress_bar.property("operationId")
     assert isinstance(operation_id, str) and operation_id
     assert loading.cancel_button.text() == "Cancel Import"
     assert loading.cancel_button.isEnabled()

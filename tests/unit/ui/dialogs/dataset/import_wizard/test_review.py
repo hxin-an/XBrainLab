@@ -218,7 +218,7 @@ def test_review_refresh_replaces_stale_status_and_actions_without_duplicate_rows
             for label in labels
             if label.text().startswith("Backend resource status:")
         ] == [message]
-        badge, button = dialog._review_controls["Resource check"]
+        badge, _, button = dialog.review_grid.cells["Resource check"]
         assert badge in labels
         assert badge.text() == status
         assert badge.objectName() == f"DataImportReviewStatus{tone}"
@@ -474,8 +474,8 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
 
     def row_positions():
         return {
-            item: label.geometry()
-            for item, label in dialog._review_summary_value_labels.items()
+            item: cell.summary.geometry()
+            for item, cell in dialog.review_grid.cells.items()
         }
 
     before = row_positions()
@@ -486,7 +486,7 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
         assert dialog.save_recipe_check.text() == (
             "Cancel save" if saving else "Save recipe"
         )
-        recipe = dialog._review_summary_value_labels["Recipe"]
+        recipe = dialog.review_grid.cells["Recipe"].summary
         assert recipe.text() == (
             "After successful import" if saving else "Reuse import settings"
         )
@@ -543,10 +543,8 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
         choices={"skip_labels": True},
     )
     _show_step(dialog, "Review and Import")
-    assert "A01T.gdf" in dialog._review_summary_value_labels["EEG data"].text()
-    assert (
-        "skipped" in dialog._review_summary_value_labels["Label source"].text().lower()
-    )
+    assert "A01T.gdf" in dialog.review_grid.cells["EEG data"].summary.text()
+    assert "skipped" in dialog.review_grid.cells["Label source"].summary.text().lower()
     assert Path(events).name not in _visible_step_text(dialog, "Review and Import")
     assert not any(
         button.text() == "Go to Match Labels"
@@ -603,7 +601,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
     _show_step(dialog, "Review and Import")
     assert (
         "Missing: subject · 1 file affected"
-        in dialog._review_summary_value_labels["Metadata"].text()
+        in dialog.review_grid.cells["Metadata"].summary.text()
     )
 
 
@@ -663,7 +661,7 @@ def test_metadata_row_groups_file_scoped_warnings(qtbot, issue, impact):
     dialog.show()
 
     assert not dialog.review_actions_panel.isVisibleTo(dialog)
-    summary = dialog._review_summary_value_labels["Metadata"]
+    summary = dialog.review_grid.cells["Metadata"].summary
     assert summary.isVisibleTo(dialog)
     assert "3 files affected" in summary.text()
     for path in files:
@@ -696,7 +694,7 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
     _open_review(qtbot, dialog)
 
     assert not dialog.review_actions_panel.isVisibleTo(dialog)
-    summaries = dialog._review_summary_value_labels
+    summaries = {item: cell.summary for item, cell in dialog.review_grid.cells.items()}
     assert warning in summaries["Label source"].text()
     assert summaries["Label source"].isVisibleTo(dialog)
     assert all(
@@ -928,6 +926,14 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
         button.text() == "Fix Match Labels"
         for button in dialog.review_actions_panel.findChildren(QPushButton)
     )
+    labels_button = next(
+        button
+        for button in dialog.review_actions_panel.findChildren(QPushButton)
+        if button.text() == "Go to Labels"
+    )
+    labels_button.click()
+    assert dialog._step_titles[dialog.step_stack.currentIndex()] == "Load Labels"
+    _open_review(qtbot, dialog)
     match_button = next(
         button
         for button in dialog.review_actions_panel.findChildren(QPushButton)
@@ -1074,10 +1080,10 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
     )
     dialog.show()
 
-    eeg_text = dialog._review_summary_value_labels["EEG data"].text()
+    eeg_text = dialog.review_grid.cells["EEG data"].summary.text()
     assert "selected.fif" in eeg_text
     assert "Neuroscan CNT" not in eeg_text
-    source_text = dialog._review_summary_value_labels["Label source"].text()
+    source_text = dialog.review_grid.cells["Label source"].summary.text()
     assert "Labels inside EEG files" in source_text
     assert "MAT labels" not in source_text
 
@@ -1115,7 +1121,7 @@ def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
     _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(20)
 
-    summary = dialog._review_summary_value_labels["Recipe"]
+    summary = dialog.review_grid.cells["Recipe"].summary
     required_height = summary.heightForWidth(summary.width())
     summary_bottom = summary.mapTo(
         dialog.import_review_card,
@@ -1184,7 +1190,7 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_diff(qtbot):
     )
 
     _show_step(dialog, "Review and Import")
-    recipe = dialog._review_summary_value_labels["Recipe"]
+    recipe = dialog.review_grid.cells["Recipe"].summary
     assert "EEG files changed" in recipe.text()
     assert "missing.fif" not in recipe.text()
     details = recipe.toolTip()
@@ -1316,7 +1322,7 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
 
     eeg_selector = dialog._eeg_file_remap_widgets[old_eeg]
     label_selector = dialog._label_carrier_remap_widgets[old_events]
-    recipe_label = dialog._review_summary_value_labels["Recipe"]
+    recipe_label = dialog.review_grid.cells["Recipe"].summary
     for selector in (eeg_selector, label_selector):
         assert selector.isVisibleTo(dialog)
         assert dialog.import_review_card.isAncestorOf(selector)

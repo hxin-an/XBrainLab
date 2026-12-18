@@ -7,8 +7,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -23,11 +24,184 @@ from XBrainLab.backend.load_data.path_identity import (
     path_basename,
 )
 from XBrainLab.ui.components.presentation import ElidingLabel
-from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
+    card,
+    clear_layout,
+    panel_header,
+    wrapped_label,
+)
 
 
-class LoadLabelsStepMixin(WizardStepHost):
-    """Render and mutation helpers for the Load Labels step."""
+class LoadLabelsStep(QObject):
+    """Present source edits and request navigation from the wizard."""
+
+    changed = pyqtSignal(bool)
+    skipped = pyqtSignal()
+    restore_requested = pyqtSignal()
+    resized = pyqtSignal()
+
+    def __init__(
+        self,
+        parent: QWidget,
+        sources: LabelSourceState,
+        preview: dict[str, Any],
+        *,
+        bids: bool,
+        reviewed_skip: bool,
+    ):
+        super().__init__(parent)
+        self._dialog = parent
+        self._label_sources = sources
+        self._bids = bids
+        self._reviewed_skip = reviewed_skip
+        self._internal = preview.get("internal_event_preview")
+
+    def set_skip(self, skip: bool) -> None:
+        self._label_sources.skip_labels = skip
+        self._sync_skip_labels_action()
+
+    def _sync_skip_labels_action(self) -> None:
+        self.skip_labels_btn.setText(
+            "Use labels"
+            if self._label_sources.skip_labels
+            else "Continue without labels"
+        )
+        self.skip_labels_btn.setToolTip(
+            "Use the selected label sources."
+            if self._label_sources.skip_labels
+            else "Continue without labels; supervised workflows may be limited."
+        )
+
+    def build(self, title: str, layout: QVBoxLayout) -> None:
+        self.skip_labels_btn = QPushButton()
+        self.skip_labels_btn.setObjectName("DataImportTertiaryButton")
+        self._sync_skip_labels_action()
+        self.skip_labels_btn.clicked.connect(self._toggle_skip_labels)
+        layout.addWidget(panel_header(title, action=self.skip_labels_btn))
+        label_sources_card, label_sources_layout = card(
+            "BIDS events.tsv" if self._bids else "Label files"
+        )
+        label_button_layout = QHBoxLayout()
+        label_button_layout.setContentsMargins(0, 0, 0, 0)
+        label_button_layout.setSpacing(8)
+        self.add_label_file_btn = QPushButton("Load label file")
+        self.add_label_file_btn.setObjectName("DataImportToolButton")
+        self.add_label_file_btn.setToolTip("Load a label file from another location.")
+        self.add_label_file_btn.clicked.connect(self._add_label_file)
+        self.add_label_folder_btn = QPushButton("Load label folder")
+        self.add_label_folder_btn.setObjectName("DataImportToolButton")
+        self.add_label_folder_btn.setToolTip(
+            "Load a folder of label files from another location.",
+        )
+        self.add_label_folder_btn.clicked.connect(self._add_label_folder)
+        label_button_layout.addWidget(self.add_label_file_btn)
+        label_button_layout.addWidget(self.add_label_folder_btn)
+        label_button_layout.addStretch()
+        label_sources_layout.addLayout(label_button_layout)
+        self.add_label_file_btn.setVisible(not self._bids)
+        self.add_label_folder_btn.setVisible(not self._bids)
+        self.label_detection_label = wrapped_label("")
+        label_sources_layout.addWidget(self.label_detection_label)
+        self._refresh_label_detection()
+        self.label_sources_label = QLabel(self._label_sources_status_text())
+        self.label_sources_label.setObjectName("DataImportStatusLabel")
+        self.label_sources_label.setWordWrap(True)
+        label_sources_layout.addWidget(self.label_sources_label)
+        self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
+        self.label_source_rows_widget = QWidget()
+        self.label_source_rows_widget.setObjectName("DataImportSourceRows")
+        self.label_source_rows_layout = QVBoxLayout(self.label_source_rows_widget)
+        self.label_source_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.label_source_rows_layout.setSpacing(8)
+        label_sources_layout.addWidget(self.label_source_rows_widget)
+        self._refresh_label_source_rows()
+        layout.addWidget(label_sources_card)
+
+    def _label_detection_text(self) -> str:
+        if (
+            self._label_sources.skip_labels
+            or self._label_sources.extra_sources
+            or self._label_sources.visible_carriers()
+        ):
+            return ""
+        if self._has_internal_event_evidence():
+            return "Events are available inside the EEG files."
+        if self._bids:
+            return (
+                "No events.tsv is selected. Continue without labels for "
+                "inspection and preprocessing, or choose a source with labels."
+            )
+        return "No label file selected."
+
+    def _label_sources_status_text(self) -> str:
+        if self._label_sources.skip_labels:
+            return (
+                "Skipped labels for now. Supervised dataset generation and "
+                "training remain limited until labels or events are added."
+            )
+        return ""
+
+    def _add_label_file(self) -> None:
+        paths, _selected_filter = QFileDialog.getOpenFileNames(
+            self._dialog,
+            "Load label file",
+            "",
+            "Label/Event Files (*.mat *.csv *.tsv *.txt);;All Files (*)",
+        )
+        self._add_label_sources(paths)
+
+    def _add_label_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self._dialog,
+            "Load label folder",
+            "",
+        )
+        self._add_label_sources([path] if path else [], folder=True)
+
+    def _add_label_sources(self, paths: list[str], *, folder: bool = False) -> None:
+        outcomes = self._label_sources.add_sources(paths, folder=folder)
+        skipped_duplicate = "duplicate" in outcomes
+        restored_source = "restored" in outcomes
+        changed = (
+            restored_source
+            or "added" in outcomes
+            or (skipped_duplicate and self._label_sources.skip_labels)
+        )
+        if changed:
+            if (
+                self._label_sources.skip_labels
+                and self._reviewed_skip
+                and not self._label_sources.changed
+            ):
+                self._toggle_skip_labels()
+                return
+            self._refresh_label_sources(
+                "Label source restored."
+                if restored_source
+                else "Already included sources were skipped."
+                if skipped_duplicate
+                else "",
+                select_loaded=True,
+            )
+            return
+        if skipped_duplicate:
+            self.label_sources_label.setText(
+                "Already included. No new label source added."
+            )
+            self.label_sources_label.setVisible(True)
+        self.resized.emit()
+
+    def _toggle_skip_labels(self) -> None:
+        self.set_skip(not self._label_sources.skip_labels)
+        self._refresh_label_detection()
+        self.label_sources_label.setText(self._label_sources_status_text())
+        self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
+        if self._label_sources.skip_labels:
+            self.skipped.emit()
+        elif self._reviewed_skip:
+            # A validated skip preview has no carrier plans to restore locally.
+            self.restore_requested.emit()
 
     def _add_label_source_rows(self, layout: QVBoxLayout) -> None:
         folder_sources, carriers, unmatched_file_sources = (
@@ -75,7 +249,7 @@ class LoadLabelsStepMixin(WizardStepHost):
             )
 
     def _has_internal_event_evidence(self) -> bool:
-        preview = self.preview.get("internal_event_preview")
+        preview = self._internal
         if not isinstance(preview, dict):
             return False
         return any(
@@ -84,27 +258,11 @@ class LoadLabelsStepMixin(WizardStepHost):
         )
 
     def _refresh_label_source_rows(self) -> None:
-        self._clear_layout(self.label_source_rows_layout)
+        clear_layout(self.label_source_rows_layout)
         self._add_label_source_rows(self.label_source_rows_layout)
         self.label_source_rows_widget.setVisible(
             self.label_source_rows_layout.count() > 0
         )
-
-    @staticmethod
-    def _clear_layout(layout: QVBoxLayout, *, keep: QWidget | None = None) -> None:
-        # The event tree stays mounted between the heading and the editable rows.
-        index = 0
-        while index < layout.count():
-            item = layout.itemAt(index)
-            widget = item.widget() if item is not None else None
-            if keep is not None and widget is keep:
-                index += 1
-                continue
-            layout.takeAt(index)
-            if widget is not None:
-                widget.hide()
-                widget.setParent(None)
-                widget.deleteLater()
 
     def _source_scope_row(self, source: str) -> QFrame:
         row = QFrame()
@@ -197,15 +355,13 @@ class LoadLabelsStepMixin(WizardStepHost):
     def _refresh_label_sources(
         self, message: str, *, select_loaded: bool = False
     ) -> None:
-        self._set_skip_labels(False)
+        self.set_skip(False)
         self._refresh_label_source_rows()
         self._refresh_label_detection()
-        self._sync_label_placement_after_label_sources_changed(
-            select_loaded=select_loaded
-        )
+        self.changed.emit(select_loaded)
         self.label_sources_label.setText(message)
         self.label_sources_label.setVisible(bool(message))
-        self._sync_scroll_policy()
+        self.resized.emit()
 
     def _refresh_label_detection(self) -> None:
         message = self._label_detection_text()
@@ -213,18 +369,11 @@ class LoadLabelsStepMixin(WizardStepHost):
         self.label_detection_label.setVisible(bool(message))
 
     @staticmethod
-    def _empty_state(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("DataImportEmptyState")
-        label.setWordWrap(True)
-        return label
-
-    @staticmethod
     def _label_source_details(
         carrier: dict[str, Any], carrier_path: str
     ) -> tuple[str, str]:
         if carrier.get("format") == "BIDS events":
-            paired_name = LoadLabelsStepMixin._bids_paired_eeg_name(carrier)
+            paired_name = LoadLabelsStep._bids_paired_eeg_name(carrier)
             text = (
                 f"Paired with {paired_name}" if paired_name else "Pairing needs review"
             )

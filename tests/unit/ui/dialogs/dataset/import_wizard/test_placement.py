@@ -10,8 +10,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
 )
 
-from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
-    DataInterpretationPreviewDialog,
+from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
+    ConvertedLabelTableDialog,
 )
 
 from .controls import (
@@ -443,10 +443,10 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
             assert "Time in EEG" in visible_text
             assert "Label value" in visible_text
             assert "Showing first 3 rows from trial_type using onset" in visible_text
-            assert dialog.time_field_preview_row_labels[0][0].text() == "0"
-            assert dialog.time_field_preview_row_labels[0][1].text() == "left"
-            assert dialog.time_field_preview_row_labels[1][0].text() == "5.5"
-            assert dialog.time_field_preview_row_labels[1][1].text() == "right"
+            assert [
+                (time.text(), label.text())
+                for time, label in dialog.panels.time_rows[:2]
+            ] == [("0", "left"), ("5.5", "right")]
             assert "Check" in visible_text
             assert "12/12 rows have usable time values" in visible_text
             assert "Range: 0 to 11 seconds" in visible_text
@@ -518,8 +518,8 @@ def test_match_labels_shows_conversion_fallback_when_label_field_is_missing(
     label_path = "/tmp/labels/custom_labels.mat"
     opened = {"value": False}
     monkeypatch.setattr(
-        DataInterpretationPreviewDialog,
-        "_show_converted_label_table_format",
+        ConvertedLabelTableDialog,
+        "exec",
         lambda _dialog: opened.__setitem__("value", True),
     )
     dialog = _external_labels_dialog(
@@ -709,7 +709,7 @@ def test_repeated_event_code_keeps_first_evidence_before_display_sort(qtbot):
             },
         },
     )
-    _show_step(dialog, "Match Labels")
+    _show_step(dialog, "Match Labels", qtbot, show=True)
     assert "3 selected EEG events" in dialog.placement_status_label.text()
     dialog.target_event_buttons["770"].click()
     assert "unknown count" in dialog.target_event_status_label.text()
@@ -717,6 +717,16 @@ def test_repeated_event_code_keeps_first_evidence_before_display_sort(qtbot):
     assert dialog.get_result()["choices"]["label_carrier_choices"][path][
         "target_event_codes"
     ] == ["769", "770"]
+    repeated = [
+        check
+        for check in dialog.findChildren(QCheckBox, "DataImportTargetEventCheckbox")
+        if check.property("event_code") == "769" and check.isVisible()
+    ]
+    repeated[0].click()
+    assert dialog.get_result()["choices"]["label_carrier_choices"][path][
+        "target_event_codes"
+    ] == ["770"]
+    assert len(repeated) == 1
 
 
 def test_removing_carrier_updates_inferred_targets_and_label_row_count(qtbot):

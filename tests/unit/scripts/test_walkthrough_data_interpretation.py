@@ -130,7 +130,7 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
 
     apply_review_choices(dialog)
 
-    visible_selector = dialog._eeg_label_widgets[Path(_RUN_2).name]
+    visible_selector = dialog.pairing.selectors[Path(_RUN_2).name]
     assert isinstance(visible_selector, QComboBox)
     assert visible_selector.currentData() == _LABEL_PATH
     expected_rows = [["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"]]
@@ -218,7 +218,7 @@ def _assert_resolved_classes(choices):
 
 def test_walkthrough_does_not_substitute_an_unrelated_label_file(qtbot):
     dialog = _event_review(qtbot, _CLASS_NAMES, count=3, raw_file=_RUN_2, carrier={})
-    selector = dialog._eeg_label_widgets[Path(_RUN_2).name]
+    selector = dialog.pairing.selectors[Path(_RUN_2).name]
     selector.setItemData(selector.findData(_LABEL_PATH), "/tmp/source/other.tsv")
     with pytest.raises(RuntimeError, match=r"events\.tsv"):
         apply_review_choices(dialog)

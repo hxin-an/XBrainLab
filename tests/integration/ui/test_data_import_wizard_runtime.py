@@ -79,7 +79,7 @@ def test_load_label_folder_rescan_selects_loaded_labels_for_matching(
     )
 
     _show_step(dialog, "Load Labels")
-    dialog.add_label_folder_btn.click()
+    dialog.labels.add_label_folder_btn.click()
     qtbot.wait(0)
     dialog.next_button.click()
     qtbot.wait(0)
@@ -101,9 +101,9 @@ def test_load_label_folder_rescan_selects_loaded_labels_for_matching(
 
     assert dialog.label_source_mode_combo.currentData() == "loaded_label_files"
     assert dialog.pairing_card.isVisibleTo(dialog)
-    assert "1/1 EEG files paired" in dialog.pairing_status_label.text()
+    assert "1/1 EEG files paired" in dialog.pairing.summary.text()
     assert label_file.name in "\n".join(
-        combo.currentText() for combo in dialog._eeg_label_widgets.values()
+        combo.currentText() for combo in dialog.pairing.selectors.values()
     )
 
 

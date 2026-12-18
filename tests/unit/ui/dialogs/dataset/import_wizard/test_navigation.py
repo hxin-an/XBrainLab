@@ -611,7 +611,7 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
     metadata_item.setText(2, "session-01")
 
     _show_step(dialog, "Load Labels")
-    dialog.skip_labels_btn.click()
+    dialog.labels.skip_labels_btn.click()
 
     result = dialog.get_result()
 
@@ -682,7 +682,7 @@ def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
     )
 
     _show_step(dialog, "Review and Import")
-    label = dialog._review_summary_value_labels["EEG data"]
+    label = dialog.review_grid.cells["EEG data"].summary
     assert "BrainVision" not in label.text()
     assert "XDF / LSL: blocked" in label.text()
     details = label.toolTip()

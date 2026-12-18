@@ -13,9 +13,6 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.interpretation_choices import embedded_run_choices
-from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
-    DataInterpretationPreviewDialog,
-)
 
 from .controls import (
     _bids_events,
@@ -675,13 +672,6 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
     assert all("2 occurrences" in label.toolTip() for label in counts)
 
 
-def test_class_name_suggestions_do_not_mix_in_non_class_event_uses() -> None:
-    choices = dict(DataInterpretationPreviewDialog._class_label_choices(""))
-
-    assert "Artifact" not in choices
-    assert "Ignored" not in choices
-
-
 def test_match_labels_internal_source_moves_events_between_sections(qtbot):
     dialog = _make_dialog(
         qtbot,
@@ -829,19 +819,29 @@ def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtb
     assert not dialog.placement_card.isVisibleTo(dialog)
 
 
-def test_bids_value_recommendation_uses_short_product_copy() -> None:
-    text = DataInterpretationPreviewDialog._bids_label_field_recommendation_text(
-        {
-            "field": "value",
-            "source": "bids_multi_run_evidence",
-            "reason_code": "value_has_described_classes",
-            "facts": {"selected_run_count": 3},
-            "reason": (
-                "generic event-role taxonomy; semantic-refinement across untouched runs"
-            ),
-        }
+def test_bids_value_recommendation_uses_short_product_copy(qtbot):
+    events = "/tmp/source/sub-01_events.tsv"
+    recommendation = {
+        "field": "value",
+        "source": "bids_multi_run_evidence",
+        "reason_code": "value_has_described_classes",
+        "facts": {"selected_run_count": 3},
+        "reason": "generic event-role taxonomy; semantic-refinement across untouched runs",
+    }
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_single_run_bids_scan(events),
+        preview={
+            "label_carrier_preview": [
+                _bids_events(
+                    events,
+                    selected_label_field="value",
+                    label_field_recommendation=recommendation,
+                )
+            ]
+        },
     )
-
+    text = dialog.rule_label_field_combo.toolTip()
     assert text == "Recommended from class descriptions across 3 selected runs."
     assert "taxonomy" not in text
     assert "refinement" not in text
@@ -883,11 +883,25 @@ def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
         decision="needs_confirmation",
     )
 
-    _show_step(dialog, "Match Labels")
+    _show_step(dialog, "Match Labels", qtbot, show=True)
+    assert dialog.rule_label_field_combo.isVisible()
+    assert not dialog.next_button.isEnabled()
 
     assert dialog.rule_label_field_combo.currentData() == ""
     assert "Choose the field that contains the label values" in (
         dialog.label_values_status_label.text()
+    )
+
+    combo = dialog.rule_label_field_combo
+    combo.setCurrentIndex(combo.findData("trial_type"))
+    assert dialog.next_button.isEnabled()
+    assert dialog.next_button.text() == "Refresh label preview"
+    dialog.next_button.click()
+    assert (
+        dialog.get_result()["choices"]["label_carrier_choices"][events_files[1]][
+            "label_field"
+        ]
+        == "trial_type"
     )
 
 
@@ -1069,7 +1083,7 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
     )
 
     _show_step(dialog, "Match Labels")
-    before = dialog._review_summary_value_labels["Label placement"]
+    before = dialog.review_grid.cells["Label placement"].summary
     assert not dialog.apply_button.isEnabled()
     assert dialog.event_value_editor is not None
     dialog.event_value_editor.set_value_decision(
@@ -1081,10 +1095,10 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
 
     assert dialog._event_value_decisions_ready_for_recheck() is True
     assert dialog.get_result()["confirmed"] is True
-    assert dialog._review_summary_value_labels["Label placement"] is before
+    assert dialog.review_grid.cells["Label placement"].summary is before
     assert dialog.apply_button.isEnabled()
     _show_step(dialog, "Review and Import")
-    assert "reviewed" in dialog._review_summary_value_labels["Label placement"].text()
+    assert "reviewed" in dialog.review_grid.cells["Label placement"].summary.text()
     assert not dialog.confirmation_label.text()
     assert dialog.apply_button.isEnabled() is True
     assert dialog.get_result()["confirmed"] is True
@@ -1118,9 +1132,9 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
     load_text = _visible_step_text(dialog, "Load Labels")
     assert "Label files" in load_text
     assert "BIDS events.tsv" not in load_text
-    assert dialog.add_label_file_btn.isVisibleTo(dialog)
-    assert dialog.add_label_folder_btn.isVisibleTo(dialog)
-    assert dialog.skip_labels_btn.isVisibleTo(dialog)
+    assert dialog.labels.add_label_file_btn.isVisibleTo(dialog)
+    assert dialog.labels.add_label_folder_btn.isVisibleTo(dialog)
+    assert dialog.labels.skip_labels_btn.isVisibleTo(dialog)
 
     _show_step(dialog, "Match Labels", qtbot)
     assert not hasattr(dialog, "bids_event_review_card")
@@ -1186,13 +1200,13 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     _show_step(dialog, "Load Labels")
     load_text = _visible_step_text(dialog, "Load Labels")
     assert "BIDS events.tsv" in load_text
-    assert dialog.label_detection_label.isHidden()
+    assert dialog.labels.label_detection_label.isHidden()
     assert "Paired with sub-01_task-mi_run-01_raw.fif" in load_text
     assert "Detected nearby" not in load_text
     assert "events.json" not in load_text
-    assert dialog.skip_labels_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_file_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_folder_btn.isVisibleTo(dialog)
+    assert dialog.labels.skip_labels_btn.isVisibleTo(dialog)
+    assert not dialog.labels.add_label_file_btn.isVisibleTo(dialog)
+    assert not dialog.labels.add_label_folder_btn.isVisibleTo(dialog)
 
     _show_step(dialog, "Review Metadata")
     metadata_text = _visible_step_text(dialog, "Review Metadata")
@@ -1213,7 +1227,7 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     assert "Optional field missing: session" in review_text
     assert "BIDS events.tsv" in review_text
     assert "event value" in review_text
-    placement = dialog._review_summary_value_labels["Label placement"].text()
+    placement = dialog.review_grid.cells["Label placement"].summary.text()
     assert placement.count("events.json sidecar is missing.") == 1
     assert "Recipe" in review_text
     action_text = _label_text(dialog.review_actions_panel)
@@ -1335,7 +1349,9 @@ def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions
 
     selector = _visible_class_editors(dialog)["769"]
     assert selector.isEditable()
-    assert [selector.itemText(index) for index in range(selector.count())][:6] == [
+    suggestions = [selector.itemText(index) for index in range(selector.count())]
+    assert {"Ignored", "Artifact"}.isdisjoint(suggestions)
+    assert suggestions[:6] == [
         "Left",
         "Left hand",
         "Right hand",

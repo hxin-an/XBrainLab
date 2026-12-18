@@ -11,6 +11,17 @@ from XBrainLab.backend.load_data.path_identity import (
     path_basename,
 )
 
+if TYPE_CHECKING:
+    from PyQt6.QtWidgets import QComboBox, QPushButton
+
+    from .event_editors import EventEditors
+    from .label_placement_draft import CarrierPlacementDraft
+    from .load_labels_step import LoadLabelsStep
+    from .pairing_view import PairingView
+    from .placement_options import PlacementOptions, TargetEvents
+    from .source_summary import SourceSummary
+    from .wizard_widgets import ReviewGrid
+
 WIZARD_STEPS = (
     ("Choose EEG Data", "EEG"),
     ("Load Labels", "Labels"),
@@ -227,11 +238,24 @@ class WizardStepHost:
     """Host attributes shared by step mixins composed into the Qt wizard."""
 
     if TYPE_CHECKING:
+        preview: dict[str, Any]
+        scan_result: dict[str, Any]
+        _initial_choices: dict[str, Any]
+        _recipe_remaps: dict[str, list[dict[str, Any]]]
+        _eeg_file_remap_widgets: dict[str, QComboBox]
+        _label_carrier_remap_widgets: dict[str, QComboBox]
+        review_grid: ReviewGrid
+        save_recipe_check: QPushButton
+        labels: LoadLabelsStep
         _label_sources: LabelSourceState
-        _original_class_names: dict[str, str]
+        source: SourceSummary
+        pairing: PairingView
+        events: EventEditors
+        _options: PlacementOptions
+        _targets: TargetEvents
+        _carrier_plans: dict[str, CarrierPlacementDraft]
         _target_event_code_selection: list[str] | None
         _internal_event_codes: tuple[tuple[str, ...], tuple[str, ...]]
 
-        def _set_skip_labels(self, skip: bool) -> None: ...
         def _edited_choices(self) -> dict[str, Any]: ...
         def __getattr__(self, name: str) -> Any: ...
