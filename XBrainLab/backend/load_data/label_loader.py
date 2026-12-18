@@ -357,38 +357,14 @@ def _load_csv_tsv(
     duration_field: str | None = None,
     sequence_only: bool = False,
     event_code: bool = False,
-):
-    """Load labels from a CSV or TSV file.
-
-    Detects whether the file contains timestamp data (columns like ``onset``,
-    ``time``, ``latency``) or sequence data (single column of labels).
-
-    Args:
-        source: Path or admitted binary stream for the CSV/TSV file.
-
-    Returns:
-        np.ndarray: 1D label array for Sequence Mode.
-        list[dict]: List of ``{onset, label, duration}`` dicts for
-            Timestamp Mode.
-
-    Raises:
-        ValueError: If reading or parsing the file fails.
-
-    """
+) -> np.ndarray | pd.api.extensions.ExtensionArray | list[dict[str, Any]]:
+    """Read a reviewed table as a label sequence, timestamp rows or event codes."""
     try:
         sep = "\t" if Path(display_path).suffix.lower() == ".tsv" else ","
-        preserve_label_lexemes = event_code or bool(str(label_field or "").strip())
-        df = pd.read_csv(
-            source,
-            sep=sep,
-            **(
-                {"dtype": str, "keep_default_na": False}
-                if preserve_label_lexemes
-                else {}
-            ),
-        )
-
-        # Normalize column names
+        if event_code or str(label_field or "").strip():
+            df = pd.read_csv(source, sep=sep, dtype=str, keep_default_na=False)
+        else:
+            df = pd.read_csv(source, sep=sep)
         df.columns = [c.lower().strip() for c in df.columns]
 
         def column(requested: str | None, defaults: tuple[str, ...]) -> str | None:
