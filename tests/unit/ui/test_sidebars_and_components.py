@@ -1386,7 +1386,6 @@ class TestTrainingSidebar:
             "output_dir": "./saved-output",
             "evaluation_option": "val_loss",
             "validation_samples_available": False,
-            "validation_sample_count": 0,
         }
         suggestions = {
             "epoch": "12",
@@ -1400,6 +1399,22 @@ class TestTrainingSidebar:
         }
         saved = snapshot.copy()
         service = get_application_service(sidebar.panel.main_window.study)
+
+        def inspect_draft(dialog):
+            assert dialog.initial_option == {
+                **saved,
+                "epoch": "12",
+                "batch_size": "64",
+                "learning_rate": "0.0005",
+                "repeat": "4",
+                "optimizer": "SGD",
+                "device": "cuda:0",
+            }
+            assert dialog.output_dir == "./saved-output"
+            assert dialog.epoch_entry.text() == "12"
+            assert dialog.bs_entry.text() == "64"
+            return QDialog.DialogCode.Rejected
+
         with (
             patch.object(
                 service,
@@ -1408,22 +1423,11 @@ class TestTrainingSidebar:
                     state={"training": {"training_option": snapshot}}
                 ),
             ),
-            patch.object(training, "TrainingSettingDialog") as dialog,
+            patch.object(training.TrainingSettingDialog, "exec", inspect_draft),
         ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.training_setting(suggestions)
 
         assert outcome.status is InteractionStatus.CANCELLED
-        initial_option = dialog.call_args.kwargs["initial_option"]
-        assert initial_option == {
-            **saved,
-            "epoch": "12",
-            "batch_size": "64",
-            "learning_rate": "0.0005",
-            "repeat": "4",
-            "optimizer": "SGD",
-            "device": "cuda:0",
-        }
         assert snapshot == saved
 
     def test_start_training_reports_real_empty_study_blocker_before_dispatch(

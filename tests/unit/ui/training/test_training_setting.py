@@ -999,6 +999,32 @@ class TestTrainingSetting:
         assert updated is not None
         assert updated.provenance["epochs"] is (TrainingSettingProvenance.MANUAL)
 
+    @pytest.mark.parametrize("in_flight", [False, True])
+    def test_resource_preview_ignores_closed_draft(self, qtbot, in_flight):
+        dispatched = []
+        dialog = _settings_dialog(
+            qtbot,
+            initial_option={"batch_size": 32},
+            resource_preview_request=_preview_request(27, batch_size=32),
+            resource_preview_dispatcher=lambda request, callback: dispatched.append(
+                (request, callback)
+            ),
+        )
+        dialog.show()
+        if in_flight:
+            qtbot.waitUntil(lambda: bool(dispatched))
+        dialog.reject()
+        QApplication.processEvents()
+
+        if in_flight:
+            [(request, callback)] = dispatched
+            assert not callback(
+                _preview_result(request, publication=27, requested=32, suggested=8)
+            )
+            assert dialog.bs_entry.text() == "32"
+        else:
+            assert not dispatched
+
     def test_resource_preview_reduces_only_an_untouched_batch(self, qtbot):
         dialog = _batch_preview_dialog(qtbot, 22)
 
@@ -1069,11 +1095,19 @@ class TestTrainingSetting:
             assert scroll_bar.maximum() > 0
             scroll_bar.setValue(0)
             request, callback = dispatched[0]
+            receipt = TrainingResourcePreviewReceipt(
+                token="applied",  # noqa: S106 - opaque test receipt
+                request_generation=request.request_generation,
+                publication_generation=request.publication_generation,
+                requested_batch_size=32,
+                suggested_batch_size=8,
+            )
             result = _preview_result(
                 request,
                 publication=request.publication_generation,
                 requested=32,
                 suggested=8,
+                receipt=receipt,
                 warning="Batch size was adjusted to 8 for the available GPU memory.",
             )
             assert callback(result) is True
@@ -1089,6 +1123,8 @@ class TestTrainingSetting:
             assert not _viewport_contains(
                 dialog.content_scroll, dialog.resource_preview_note
             )
+            dialog.accept()
+            assert dialog.get_applied_resource_preview_receipt() == receipt
 
     def test_resource_preview_never_overwrites_manual_batch_or_stale_generation(
         self,

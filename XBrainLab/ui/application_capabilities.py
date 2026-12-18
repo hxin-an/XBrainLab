@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from XBrainLab.backend.application.view_publication import (
         InterpretationReviewIdentity,
     )
-    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE = (
     "XBrainLab could not safely complete this action from the current window "
@@ -262,7 +261,6 @@ class DatasetSplitDialogBinding:
         DatasetSplitPreviewPublication,
     ]
     preview_canceller: Callable[[str], bool]
-    initial_specification: DatasetSplitSpecification | None = None
 
 
 _P = ParamSpec("_P")
@@ -760,7 +758,6 @@ def get_dataset_split_dialog_binding(
     *,
     publication_generation: int,
     runtime: ApplicationUiRuntime | None = None,
-    initial_specification: DatasetSplitSpecification | None = None,
 ) -> DatasetSplitDialogBinding | None:
     """Bind detached split context and preview callbacks to one generation."""
     from XBrainLab.backend.application.dataset_split_preview import (  # noqa: PLC0415
@@ -789,7 +786,6 @@ def get_dataset_split_dialog_binding(
         publication_generation=publication.generation,
         preview_provider=application_runtime.get_dataset_split_preview,
         preview_canceller=application_runtime.cancel_dataset_split_preview,
-        initial_specification=initial_specification,
     )
 
 

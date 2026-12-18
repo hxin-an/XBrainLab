@@ -913,40 +913,41 @@ class DataSplittingPreviewDialog(BaseDialog):
                 "The split preview was cancelled. Adjust the settings and try again.",
             )
         else:
-            if not rows:
-                return
-            self._set_preview_feedback("")
-            item0 = tree.topLevelItem(0)
-            if (
-                tree.topLevelItemCount() == 1
-                and item0
-                and item0.text(0) == "Calculating"
-            ):
-                tree.clear()
-
-            current_count = tree.topLevelItemCount()
-            for i in range(current_count, len(rows)):
-                self._append_preview_row(tree, rows[i])
-            self._clear_tree_current_item()
-            self._resize_tree_to_rows()
-            if current_count < len(rows):
-                self._schedule_content_refit()
-            confirm = self.btn_confirm
-            if confirm is not None and self._preview_pending_close_action is None:
-                confirm.setProperty(
-                    "splitConfiguration",
-                    self._control_specification().to_payload(),
-                )
-                receipt = self.get_preview_receipt()
-                confirm.setProperty(
-                    "splitSpecificationFingerprint",
-                    receipt.specification_fingerprint if receipt is not None else "",
-                )
-                confirm.setEnabled(True)
+            if rows:
+                self._render_completed_preview(tree, rows)
             return
-
         if self.btn_confirm is not None:
             self.btn_confirm.setEnabled(False)
+
+    def _render_completed_preview(
+        self,
+        tree: QTreeWidget,
+        rows: tuple[DatasetSplitPreviewRow, ...],
+    ) -> None:
+        self._set_preview_feedback("")
+        item0 = tree.topLevelItem(0)
+        if tree.topLevelItemCount() == 1 and item0 and item0.text(0) == "Calculating":
+            tree.clear()
+
+        current_count = tree.topLevelItemCount()
+        for i in range(current_count, len(rows)):
+            self._append_preview_row(tree, rows[i])
+        self._clear_tree_current_item()
+        self._resize_tree_to_rows()
+        if current_count < len(rows):
+            self._schedule_content_refit()
+        confirm = self.btn_confirm
+        if confirm is not None and self._preview_pending_close_action is None:
+            confirm.setProperty(
+                "splitConfiguration",
+                self._control_specification().to_payload(),
+            )
+            receipt = self.get_preview_receipt()
+            confirm.setProperty(
+                "splitSpecificationFingerprint",
+                receipt.specification_fingerprint if receipt is not None else "",
+            )
+            confirm.setEnabled(True)
 
     @staticmethod
     def _append_preview_row(tree: QTreeWidget, row: DatasetSplitPreviewRow) -> None:

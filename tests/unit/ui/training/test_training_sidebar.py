@@ -474,13 +474,11 @@ def _split_preview_settings(sidebar, *, saved, active_count):
 def test_training_settings_use_saved_preview_before_split_materializes(sidebar):
     initial = _split_preview_settings(sidebar, saved=True, active_count=0)
     assert initial["validation_samples_available"] is True
-    assert initial["validation_sample_count"] == 3
 
 
 def test_training_settings_fail_closed_for_an_unsaved_split_preview(sidebar):
     initial = _split_preview_settings(sidebar, saved=False, active_count=3)
     assert initial["validation_samples_available"] is False
-    assert initial["validation_sample_count"] == 0
 
 
 def test_configure_training_command_carries_exact_applied_preview_receipt(
@@ -542,7 +540,7 @@ def test_model_selection_receives_typed_training_query_port(sidebar):
         (RISK_UNKNOWN, "Unknown"),
     ],
 )
-def test_resource_confirmation_message_preserves_risk_labels(sidebar, risk, label):
+def test_resource_confirmation_message_preserves_risk_labels(risk, label):
     view = ResourcePreflightView.create(
         risk_level=risk,
         requires_confirmation=risk in {RISK_WARNING, RISK_UNKNOWN},
@@ -550,7 +548,7 @@ def test_resource_confirmation_message_preserves_risk_labels(sidebar, risk, labe
         details={"dataset_ram_risk_level": risk, "vram_risk_level": risk},
     )
 
-    message = sidebar._training_resource_dialog_message(view)
+    message = sidebar_module.training_resource_message(view)
 
     assert f"Risk level: {label}" in message
     assert f"RAM risk level: {label}" in message
@@ -1118,11 +1116,6 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
             service, "get_training_recommendation", return_value=None
         ) as recommend,
         patch.object(sidebar_module, "ModelSelectionDialog", _ChooseConformer),
-        patch.object(
-            sidebar,
-            "_apply_training_configuration",
-            wraps=sidebar._apply_training_configuration,
-        ) as apply_configuration,
     ):
         open_dialog = (
             sidebar.configure_training if combined else sidebar.training_setting
@@ -1145,7 +1138,10 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
     ]
     assert len(observed_requests) == 1
     assert outcome.status.value == "cancelled"
-    apply_configuration.assert_not_called()
+    assert (
+        service.get_state().training.training_option
+        == publication.state.training.training_option
+    )
 
 
 def test_start_training_blocking_result_opens_adjust_settings_without_retry(
@@ -1540,23 +1536,8 @@ def test_split_data_passes_typed_detached_binding_to_dialog(sidebar):
         _saved_split(_ratio("By Trial", "0.3"))
     )
     initial_values = {"training_mode": "individual", "split_strategy": "subject"}
-    with patch.object(
-        sidebar_module,
-        "get_dataset_split_dialog_binding",
-        wraps=get_dataset_split_dialog_binding,
-    ) as get_binding:
-        dialog = _review_saved_split(
-            sidebar,
-            generation,
-            context,
-            saved_specification.to_payload(),
-            initial_values,
-        )
-    get_binding.assert_called_once_with(
-        sidebar,
-        runtime=runtime,
-        publication_generation=generation,
-        initial_specification=saved_specification,
+    dialog = _review_saved_split(
+        sidebar, generation, context, saved_specification.to_payload(), initial_values
     )
     dialog.assert_called_once_with(
         sidebar,
