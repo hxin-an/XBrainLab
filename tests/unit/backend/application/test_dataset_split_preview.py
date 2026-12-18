@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import threading
 from collections.abc import Callable
 from dataclasses import replace
@@ -274,10 +273,7 @@ def test_other_study_split_does_not_invalidate_prepared_preprocessing(monkeypatc
         service.close()
 
 
-@pytest.mark.parametrize("result", ["list", "tuple", "stored"])
-def test_real_preview_success_preserves_epoch_data(
-    result: str,
-) -> None:
+def test_real_preview_success_preserves_epoch_data() -> None:
     epoch_data = _real_epoch_data()
     original_arrays = {
         name: getattr(epoch_data, name).copy()
@@ -285,19 +281,9 @@ def test_real_preview_success_preserves_epoch_data(
     }
     original_provenance = epoch_data.epoch_window_provenance
 
-    def generate(config):
-        generator = DatasetGenerator(epoch_data, config)
-        if result == "list":
-            return generator
-        folds = generator.generate()
-        return SimpleNamespace(
-            generate=lambda: tuple(folds) if result == "tuple" else None,
-            datasets=folds if result == "stored" else [],
-        )
-
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
-        generator_factory=generate,
+        generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=_view,
     )
 
@@ -484,24 +470,15 @@ def test_real_preview_cancel_inside_allocator_rolls_back_generator_state(
 
     def generator_factory(config: Any) -> DatasetGenerator:
         generator = DatasetGenerator(epoch_data, config)
-        original_checkpoint = generator._raise_if_interrupted
+        select = generator._select_non_cv_keys
 
-        def observe_select_checkpoint() -> None:
-            caller = inspect.currentframe()
-            caller_name = (
-                caller.f_back.f_code.co_name
-                if caller is not None and caller.f_back is not None
-                else None
-            )
-            if caller_name == "_select_non_cv_keys" and not entered_allocator.is_set():
-                entered_allocator.set()
-                if not release_allocator.wait(timeout=1.0):
-                    raise TimeoutError("Timed out waiting to resume the allocator")
-            original_checkpoint()
+        def pause_selection(*args, **kwargs):
+            entered_allocator.set()
+            if not release_allocator.wait(timeout=1.0):
+                raise TimeoutError("Timed out waiting to resume the allocator")
+            return select(*args, **kwargs)
 
-        monkeypatch.setattr(
-            generator, "_raise_if_interrupted", observe_select_checkpoint
-        )
+        monkeypatch.setattr(generator, "_select_non_cv_keys", pause_selection)
         generators.append(generator)
         return generator
 

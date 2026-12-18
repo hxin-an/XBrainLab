@@ -468,21 +468,16 @@ def test_mixed_non_cv_trial_test_and_session_validation_is_rejected(
         DatasetGenerator(epoch_data, config).generate()
 
 
-def test_class_aware_kfold_rebalances_a_layout_that_round_robin_would_break():
-    epoch_data = _four_atomic_group_epochs([1, 0, 1, 0])
-    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
-
-    datasets = DatasetGenerator(epoch_data, config).generate()
-
-    assert len(datasets) == 2
-    assert all(
-        set(epoch_data.label[item.train_mask].tolist()) == {0, 1} for item in datasets
-    )
-
-
-def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
-    epoch_data = _four_atomic_group_epochs([0, 1, 0, 1])
-    epoch_data.trial_group = np.asarray([0, 1, 2, 2])
+@pytest.mark.parametrize(
+    "labels,groups",
+    [
+        pytest.param([1, 0, 1, 0], [0, 1, 2, 3], id="round-robin-breaks-coverage"),
+        pytest.param([0, 1, 0, 1], [0, 1, 2, 2], id="three-groups-need-repair"),
+    ],
+)
+def test_class_aware_kfold_keeps_classes_in_train(labels, groups):
+    epoch_data = _four_atomic_group_epochs(labels)
+    epoch_data.trial_group = np.asarray(groups)
     config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     datasets = DatasetGenerator(epoch_data, config).generate()

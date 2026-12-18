@@ -9,13 +9,15 @@ from typing import Any
 
 import numpy as np
 
-from XBrainLab.backend.splitting.allocation import generated_datasets
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.splitting.allocation import DatasetGenerator, generated_datasets
 from XBrainLab.backend.splitting.audit import (
     audit_generated_splits,
     materialization_digest,
     split_preview_rows,
     split_protocols_for_config,
 )
+from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     VALIDATION_SPLIT_TYPES,
     TrainingType,
@@ -345,7 +347,7 @@ def _normalize_preview_totals(
 @dataclass(slots=True)
 class _ActivePreview:
     request_id: str
-    generator: Any
+    generator: DatasetGenerator
     cancelled: bool = False
 
     def cancellation_error(self) -> PreconditionError:
@@ -358,10 +360,19 @@ class _ActivePreview:
         if self.cancelled:
             raise self.cancellation_error()
 
-    def interrupt(self) -> None:
-        interrupt = getattr(self.generator, "set_interrupt", None)
-        if callable(interrupt):
-            interrupt()
+    def generate(self) -> list[Dataset]:
+        self.checkpoint()
+        try:
+            result = self.generator.generate()
+        except ValueError as exc:
+            if self.cancelled:
+                raise self.cancellation_error() from exc
+            raise PreconditionError(
+                f"Dataset split preview is infeasible: {exc}"
+            ) from exc
+        datasets = generated_datasets(result)
+        self.checkpoint()
+        return datasets
 
 
 class DatasetSplitPreviewPublisher:
@@ -371,7 +382,7 @@ class DatasetSplitPreviewPublisher:
         self,
         *,
         dataset: Any,
-        generator_factory: Callable[[Any], Any],
+        generator_factory: Callable[[DataSplittingConfig], DatasetGenerator],
         get_publication: Callable[[], ApplicationViewPublication],
     ) -> None:
         self._dataset = dataset
@@ -423,22 +434,11 @@ class DatasetSplitPreviewPublisher:
             raise PreconditionError(
                 f"Dataset split preview is infeasible: {exc}"
             ) from exc
-        generator = self._generator_factory(config)
-        active = _ActivePreview(request.request_id, generator)
+        active = _ActivePreview(request.request_id, self._generator_factory(config))
         self._register(request.request_id, active)
         try:
             with self._generation_lock:
-                active.checkpoint()
-                try:
-                    generated = generator.generate()
-                except ValueError as exc:
-                    if active.cancelled:
-                        raise active.cancellation_error() from exc
-                    raise PreconditionError(
-                        f"Dataset split preview is infeasible: {exc}"
-                    ) from exc
-                datasets = generated_datasets(generated, preview_generator=generator)
-                active.checkpoint()
+                datasets = active.generate()
                 _, blocking_issues = audit_generated_splits(
                     datasets, split_protocols_for_config(config)
                 )
@@ -483,7 +483,7 @@ class DatasetSplitPreviewPublisher:
             if active is None:
                 return False
             active.cancelled = True
-        active.interrupt()
+        active.generator.set_interrupt()
         return True
 
     def cancel_all(self) -> int:
@@ -493,7 +493,7 @@ class DatasetSplitPreviewPublisher:
             for active in active_items:
                 active.cancelled = True
         for active in active_items:
-            active.interrupt()
+            active.generator.set_interrupt()
         return len(active_items)
 
     def _register(self, request_id: str, active: _ActivePreview) -> None:

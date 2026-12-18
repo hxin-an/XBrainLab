@@ -240,7 +240,8 @@ def test_validation_class_proportions_follow_the_configured_scope(
             label
             for count_a, count_b in session_counts
             for label in [0] * count_a + [1] * count_b
-        ]
+        ],
+        dtype=np.int64,
     )
     specification = config(
         SplitByType.SESSION,
@@ -513,14 +514,14 @@ def test_cancellation_during_paired_repair_rolls_back(monkeypatch):
     original_validation = generator._validation_mask
     repair_reached = False
 
-    def cancel_before_repaired_validation(scope, test_mask):
+    def cancel_before_repaired_validation(scope, test_mask, *args):
         nonlocal repair_reached
         # Every failed greedy attempt consumes group 5. Returning it to the
         # remainder is the first observable repair that can support Train.
         if 5 not in set(epochs.trial_group[test_mask]):
             repair_reached = True
             generator.set_interrupt()
-        return original_validation(scope, test_mask)
+        return original_validation(scope, test_mask, *args)
 
     monkeypatch.setattr(
         generator, "_validation_mask", cancel_before_repaired_validation
@@ -566,13 +567,13 @@ def test_impossible_train_class_capacity_does_not_repeat_validation_search(
     # A provably impossible class capacity must not multiply that work again.
     ordinary_attempts = 32
 
-    def count_validation_attempts(scope, test_mask):
+    def count_validation_attempts(scope, test_mask, *args):
         nonlocal validation_attempts
         validation_attempts += 1
         assert validation_attempts <= ordinary_attempts, (
             "Provably insufficient Train class capacity repeated Validation search"
         )
-        return original_validation(scope, test_mask)
+        return original_validation(scope, test_mask, *args)
 
     monkeypatch.setattr(generator, "_validation_mask", count_validation_attempts)
     with pytest.raises(ValueError, match="requested group counts"):

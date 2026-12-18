@@ -164,6 +164,20 @@ def test_trial_wise_audit_rejects_cross_split_overlapping_epoch_windows():
     assert issue.indices == [0, 1]
 
 
+def test_overlap_diagnostics_follow_source_time_even_for_reordered_epochs():
+    dataset = _recording_window_dataset(
+        [100, 150, 400, 450, 700], train=[0, 1], validation=[2, 3], test=[4]
+    )
+    epoch = dataset.get_epoch_data()
+    windows = epoch.get_epoch_window_provenance()
+    epoch.epoch_window_provenance = tuple(windows[i] for i in (2, 0, 3, 1, 4))
+
+    issue = _issue(audit_dataset_splits([dataset]), "epoch_window_overlap")
+
+    assert issue.indices == [1, 3]
+    assert issue.details["overlaps"][0]["overlap_window"] == [150, 200]
+
+
 def test_overlap_diagnostics_do_not_publish_source_paths(tmp_path):
     source_path = tmp_path / "participant-007-private-source.fif"
     dataset = _recording_window_dataset(

@@ -20,7 +20,6 @@ from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
-from XBrainLab.backend.splitting.audit import SplitAuditIssue, SplitAuditResult
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
@@ -286,41 +285,6 @@ def test_dataset_generation_service_rolls_back_failed_split_audit(
         == previous_saliency_generation
     )
     clean.assert_not_called()
-
-
-def test_failed_split_audit_snapshot_diagnostics_are_bounded(
-    service,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    issues = [
-        SplitAuditIssue(
-            dataset_name=f"dataset-{index}",
-            severity="error",
-            message="train and test splits overlap",
-            indices=list(range(1_000)),
-            details={"samples": list(range(1_000)), "kind": "overlap"},
-        )
-        for index in range(30)
-    ]
-    audit = SplitAuditResult(
-        ok=False,
-        dataset_count=1,
-        issues=issues,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
-        lambda *_args, **_kwargs: audit,
-    )
-
-    service.handle_save_dataset_split(SaveDatasetSplitCommand(split_strategy="trial"))
-    with pytest.raises(ApplicationError):
-        service.prepare_saved_split_candidate()
-    snapshot = service.dataset_split_state([]).last_split_attempt["audit"]
-
-    assert len(snapshot["issues"]) == 20
-    assert snapshot["truncated_issue_count"] == 10
-    assert all(len(issue["indices"]) == 10 for issue in snapshot["issues"])
-    assert all(len(issue["details"]["samples"]) == 10 for issue in snapshot["issues"])
 
 
 def test_split_preparation_cannot_restore_superseded_epochs(

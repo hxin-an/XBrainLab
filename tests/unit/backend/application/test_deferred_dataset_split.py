@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -46,7 +45,8 @@ from XBrainLab.backend.application.training_submission import (
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
 from XBrainLab.backend.splitting.audit import (
-    split_preview_rows,
+    SplitAuditIssue,
+    SplitAuditResult,
     split_protocols_for_config,
 )
 from XBrainLab.backend.splitting.options import (
@@ -785,50 +785,28 @@ def test_resaving_same_split_checks_preview_against_reusable_masks(
     assert reused.protocol == "subject-wise"
 
 
-def test_preview_receipt_aggregate_evidence_rejects_tampering_after_many_rows(
-    service_factory,
-) -> None:
-    """The receipt binds totals as well as every published row detail."""
-    service, epoch = service_factory()
+@pytest.mark.parametrize(
+    "field", [None, "total_count", "train_count", "validation_count", "test_count"]
+)
+def test_truncated_preview_binds_totals_across_all_subjects(service_factory, field):
+    service, _ = service_factory(_two_subject_epoch_data())
     specification = _specification()
-    config = specification.to_config()
-    datasets = []
-    for index in range(51):
-        dataset = materialized_dataset(epoch)
-        dataset.name = f"row-{index:02d}"
-        datasets.append(dataset)
-    generation_service = service.dataset_generation
-    rows = split_preview_rows(
-        datasets,
-        test_rule=next(rule for rule in config.test_splitter_list if rule.is_option),
-        validation_rule=next(
-            (rule for rule in config.val_splitter_list if rule.is_option), None
-        ),
-    )
-    summary = {
-        "total_count": len(rows),
-        "truncated_count": 0,
-        "train_count": sum(row["train_count"] for row in rows),
-        "validation_count": sum(row["validation_count"] for row in rows),
-        "test_count": sum(row["test_count"] for row in rows),
-        "rows": rows,
-    }
+    generation = service.get_view_publication().generation
+    preview = _preview(service, specification, generation, "aggregate-preview")
+    receipt = replace(preview.receipt, rows=preview.rows[:1], truncated_count=1)
+    if field == "total_count":
+        receipt = replace(receipt, total_count=3, truncated_count=2)
+    elif field:
+        receipt = replace(receipt, **{field: getattr(receipt, field) + 1})
 
-    for key in (
-        "total_count",
-        "truncated_count",
-        "train_count",
-        "validation_count",
-        "test_count",
-    ):
-        tampered = dict(summary)
-        tampered[key] = int(tampered[key]) + 1
-        with pytest.raises(PreconditionError, match="evidence differs"):
-            generation_service._require_preview_evidence_matches(
-                tampered,
-                datasets,
-                config,
-            )
+    assert _save_split(service, specification, generation, receipt).ok
+    if field:
+        with pytest.raises(ApplicationError, match="evidence differs"):
+            service.dataset_generation.prepare_saved_split_candidate()
+    else:
+        candidate = service.dataset_generation.prepare_saved_split_candidate()
+        assert len(candidate.datasets) == 2
+    assert service.study.datasets == []
 
 
 def test_recommendation_preserves_only_manual_fields_across_split_transition(
@@ -911,7 +889,7 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
     service_factory,
     monkeypatch,
 ) -> None:
-    service, epoch = service_factory()
+    service, _ = service_factory()
     specification = _save_split_and_configure_training(service)
     train_capability = service.get_capabilities().get(CommandName.TRAIN)
     assert train_capability.enabled is True
@@ -919,18 +897,8 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
         train_capability.reasons
     )
 
-    dataset = materialized_dataset(epoch)
-    generator = _next_split(service, dataset)
     _allow_start(service)
 
-    import XBrainLab.backend.application.dataset_generation_service as split_service
-
-    def unexpected_digest(_datasets):
-        pytest.fail(
-            "A split saved without a preview receipt must not hash epoch labels"
-        )
-
-    monkeypatch.setattr(split_service, "materialization_digest", unexpected_digest)
     from XBrainLab.backend.splitting import audit
 
     real_audit = audit.audit_dataset_splits
@@ -945,24 +913,24 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
     _allow_training_resources(monkeypatch)
 
     first = service.execute(TrainCommand(confirmed=True))
-    original_epoch_getter = dataset.get_epoch_data
-    hostile_epoch_getter = MagicMock(
-        side_effect=AssertionError("state reads must not access epoch payload")
-    )
-    dataset.get_epoch_data = hostile_epoch_getter  # type: ignore[method-assign]
-    direct_state = service.dataset_generation.dataset_split_state([dataset])
-    first_snapshot = service.get_state()
-    second_snapshot = service.get_state()
-    hostile_epoch_getter.assert_not_called()
-    dataset.get_epoch_data = original_epoch_getter  # type: ignore[method-assign]
+    assert first.ok, first.message
+    [dataset] = service.study.datasets
+    with patch.object(
+        dataset,
+        "get_epoch_data",
+        side_effect=AssertionError("state read touched epochs"),
+    ) as get_epoch:
+        direct_state = service.dataset_generation.dataset_split_state([dataset])
+        first_snapshot = service.get_state()
+        second_snapshot = service.get_state()
+        get_epoch.assert_not_called()
 
     unchanged_generation = service.get_view_publication().generation
     unchanged = _save_split(service, specification, unchanged_generation)
     second = service.execute(TrainCommand(confirmed=True))
 
-    assert first.ok is True
     assert second.ok is True
-    assert generator.generate.call_count == 1
+    assert service.study.datasets == [dataset]
     assert audit_calls == 1
     assert first.diagnostics["split_preparation"]["materialized"] is True
     assert second.diagnostics["split_preparation"]["cache_reused"] is True
@@ -1110,6 +1078,15 @@ def test_stale_publication_and_epoch_preview_receipts_are_rejected(
 def test_commands_save_split_then_train_materializes_once(
     service_factory, monkeypatch
 ) -> None:
+    import XBrainLab.backend.application.dataset_generation_service as split_service
+
+    def unexpected_digest(_datasets):
+        pytest.fail(
+            "A split saved without a preview receipt must not hash epoch labels"
+        )
+
+    monkeypatch.setattr(split_service, "materialization_digest", unexpected_digest)
+
     service, epoch = service_factory()
     generator = _next_split(service, materialized_dataset(epoch))
     _allow_start(service)
@@ -1153,10 +1130,8 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
     )
     service.study.training_manager.trainer = old_trainer
 
-    candidate = materialized_dataset(epoch)
-    _next_split(service, candidate)
     issues = [
-        SimpleNamespace(
+        SplitAuditIssue(
             dataset_name=f"candidate-{index}",
             severity="error",
             message="train and test splits overlap",
@@ -1165,15 +1140,12 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
         )
         for index in range(30)
     ]
-    full_serializer = MagicMock(
-        side_effect=AssertionError("failed audits must not serialize full payloads")
-    )
-    audit = SimpleNamespace(
-        ok=False,
-        dataset_count=1,
-        issues=issues,
-        to_dict=full_serializer,
-    )
+    audit = SplitAuditResult(ok=False, dataset_count=1, issues=issues)
+
+    def reject_full_serialization(self):
+        pytest.fail("failed audits must not serialize full payloads")
+
+    monkeypatch.setattr(SplitAuditResult, "to_dict", reject_full_serialization)
     monkeypatch.setattr(
         "XBrainLab.backend.splitting.audit.audit_dataset_splits",
         lambda *_args, **_kwargs: audit,
@@ -1197,7 +1169,6 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
     assert service.study.training_manager.trainer is old_trainer
     assert result.state.dataset.split_lifecycle.value == "failed"
     assert result.state.dataset.active_split_summary == {}
-    full_serializer.assert_not_called()
 
 
 def _add_completed_history(
