@@ -1094,6 +1094,11 @@ class DataSplittingPreviewDialog(BaseDialog):
     def showEvent(self, event) -> None:  # noqa: N802
         """Recompute row geometry after the platform style has been polished."""
         super().showEvent(event)
+        # The native move positions the frame. Anchor the first content fit
+        # by its client area, then let BaseDialog track any user moves.
+        screen = self.screen()
+        if screen is not None:
+            self._content_anchor_center = screen.availableGeometry().center()
         self._resize_tree_to_rows()
         self._refit_to_current_content()
         QTimer.singleShot(0, self._resize_tree_to_rows)

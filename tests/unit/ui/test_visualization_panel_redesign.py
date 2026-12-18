@@ -263,13 +263,32 @@ def test_visualization_controls_remain_readable_through_live_resize(
         assert panel.width() == width, (
             width,
             panel.width(),
-            panel._controls_layout_mode,
+            panel.ctrl_bar.minimumWidth(),
         )
         for tab in (0, 1, 2):
             panel.tabs.setCurrentIndex(tab)
             qtbot.wait(10)
+            assert panel.width() == width
             assert tuple(combo.currentData() for combo in selectors) == selected
             _assert_visualization_controls_fit(panel)
+
+
+def test_narrow_control_minimum_tracks_absolute_after_tab_changes(qtbot):
+    panel = _plain_panel(qtbot)
+    panel.setStyleSheet(Stylesheets.MAIN_WINDOW)
+    panel.on_update = lambda: None
+    # Make the transform wider than the selector sharing its grid column.
+    panel.abs_check.setMinimumWidth(180)
+    panel.resize(900, 600)
+    with qtbot.waitExposed(panel):
+        panel.show()
+    with_absolute = panel.ctrl_bar.minimumWidth()
+
+    panel.tabs.setCurrentWidget(panel.tab_spectro)
+    assert panel.ctrl_bar.minimumWidth() < with_absolute
+    panel.tabs.setCurrentWidget(panel.tab_topo)
+    assert panel.ctrl_bar.minimumWidth() == with_absolute
+    _assert_visualization_controls_fit(panel)
 
 
 def _open_3d_scene(qtbot, panel):

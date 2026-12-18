@@ -372,7 +372,7 @@ class VisualizationPanel(BasePanel):
         self.method_combo.currentTextChanged.connect(self._on_method_changed)
 
         # Absolute Checkbox
-        self.abs_check = QCheckBox("Absolute")
+        self.abs_check = QCheckBox("Absolute", self.ctrl_bar)
         self.abs_check.setToolTip("Use absolute saliency values")
         self.abs_check.setStyleSheet(Stylesheets.CHECKBOX_MUTED)
         absolute_policy = self.abs_check.sizePolicy()
@@ -406,7 +406,6 @@ class VisualizationPanel(BasePanel):
             if popup is not None:
                 popup.setStyleSheet(f"background-color: {Theme.BACKGROUND_DARK};")
         self.saliency_view_label = QLabel("Saliency:")
-        self._controls_layout_mode: str | None = None
         self._apply_visualization_control_layout("narrow")
         self.ctrl_bar.installEventFilter(self)
         left_layout.addWidget(self.ctrl_bar)
@@ -637,10 +636,6 @@ class VisualizationPanel(BasePanel):
         self.ctrl_layout.activate()
 
     def _apply_visualization_control_layout(self, layout_mode: str) -> None:
-        if getattr(self, "_controls_layout_mode", None) == layout_mode:
-            return
-
-        self._controls_layout_mode = layout_mode
         for column in range(14):
             self.ctrl_layout.setColumnStretch(column, 0)
 
@@ -680,16 +675,9 @@ class VisualizationPanel(BasePanel):
         self.ctrl_layout.removeWidget(self.abs_check)
         self.ctrl_layout.removeWidget(self.normalize_check)
 
-        spectrogram_active = hasattr(
-            self, "tabs"
-        ) and self._current_saliency_view() is getattr(self, "tab_spectro", None)
-        show_absolute = not spectrogram_active
-        self.abs_check.setVisible(show_absolute)
-        self.normalize_check.setVisible(True)
-
         row, column = {"wide": (0, 11), "medium": (1, 4), "narrow": (2, 2)}[layout_mode]
         self.ctrl_layout.addWidget(self.normalize_check, row, column)
-        if show_absolute:
+        if not self.abs_check.isHidden():
             self.ctrl_layout.addWidget(self.abs_check, row, column + 1)
 
     def _ensure_summary_ready(self, view: str | None = None) -> bool:
@@ -919,9 +907,13 @@ class VisualizationPanel(BasePanel):
         """Hide or disable an irrelevant transform while preserving its choice."""
         if not hasattr(self, "abs_check") or not hasattr(self, "tabs"):
             return
+        # Showing a checkbox can synchronously resize the bar. Do this before
+        # probing the grid so a nested resize never measures a partial row.
+        spectrogram = self.tabs.currentIndex() == VISUALIZATION_TAB_SPECTROGRAM
+        self.abs_check.setVisible(not spectrogram)
         self._refresh_control_layout_for_width()
         method = self.method_combo.currentText()
-        if self.tabs.currentIndex() == VISUALIZATION_TAB_SPECTROGRAM:
+        if spectrogram:
             self.abs_check.setEnabled(False)
             self.abs_check.setToolTip(
                 "Spectrograms display attribution magnitude by definition."
