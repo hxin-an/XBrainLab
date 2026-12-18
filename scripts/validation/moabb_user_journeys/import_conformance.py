@@ -12,26 +12,31 @@ from contextlib import closing
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
-
-import mne
-import numpy as np
-
-from XBrainLab.backend.application import (
-    ApplicationService,
-    ApplyInterpretationCommand,
-    Command,
-    CommandResult,
-    PreviewInterpretationCommand,
-    ReloadInterpretationRecipeCommand,
-    SaveInterpretationRecipeCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
-)
-from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
+from typing import TYPE_CHECKING, Any
 
 from .import_catalog import resolve_data_path
 from .storage import RUN_ID_PATTERN, file_sha256
+
+if TYPE_CHECKING:
+    import mne
+
+    from XBrainLab.backend.application import (
+        ApplicationService,
+        Command,
+        CommandResult,
+        ScanSourceCommand,
+    )
+    from XBrainLab.backend.application.state import InterpretationStateSnapshot
+    from XBrainLab.backend.dataset.recording import Raw
+
+
+def admit_case_inputs(
+    case: dict[str, Any], data_root: Path
+) -> tuple[Path, Path, list[dict[str, str]]]:
+    """Bind the same recording and dependencies on first run and resume."""
+    root = _bids_root(data_root, case)
+    selected = _selected_recording(data_root, case, root)
+    return root, selected, _input_snapshot(case, data_root, root, selected)
 
 
 def run_import_case(
@@ -43,6 +48,11 @@ def run_import_case(
     binds one exact selected recording and hashes every resource it permits the
     case to read before and after both product routes.
     """
+    # Keep native EEG readers and application imports in the case subprocess.
+    import mne
+
+    from XBrainLab.backend.application import ScanSourceCommand
+
     case_id = str(case.get("id") or "<unknown>")
     result: dict[str, Any] = {
         "case_id": case_id,
@@ -56,15 +66,15 @@ def run_import_case(
     reference_raw = None
     try:
         _validate_case_id(case_id)
-        root = _bids_root(data_root, case)
-        selected = _selected_recording(data_root, case, root)
         expected = _expected(case)
         subjects = _selected_subjects(case)
+        root, selected, before = admit_case_inputs(case, data_root)
         choices = _materialize_choices(case.get("choices"), data_root, selected)
-        before = _input_snapshot(case, data_root, root, selected)
         reference = _reference_recording(expected, data_root, selected)
         _assert_reference_is_admitted(reference["path"], before, data_root)
-        reference_raw = _read_raw(reference["path"])
+        reference_raw = mne.io.read_raw(
+            reference["path"], preload=False, verbose="ERROR"
+        )
         _assert_reference(reference_raw, expected, selected, data_root)
         output_dir = output_root.resolve() / case_id
         output_dir.mkdir(parents=True, exist_ok=False)
@@ -120,12 +130,21 @@ def run_import_case(
 def _apply_route(
     recipe_path: Path,
     expected: dict[str, Any],
-    reference_raw: Any,
+    reference_raw: mne.io.BaseRaw,
     trace: list[str],
     *,
     source: tuple[ScanSourceCommand, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Apply from source or a saved recipe, always on a fresh service."""
+    from XBrainLab.backend.application import (
+        ApplicationService,
+        ApplyInterpretationCommand,
+        PreviewInterpretationCommand,
+        ReloadInterpretationRecipeCommand,
+        SaveInterpretationRecipeCommand,
+        ValidateInterpretationCommand,
+    )
+
     with closing(ApplicationService()) as service:
 
         def execute(stage: str, command: Command) -> CommandResult:
@@ -155,7 +174,10 @@ def _apply_route(
 
 
 def _assert_loaded(
-    service: Any, expected: dict[str, Any], reference_raw: Any, interpretation: Any
+    service: ApplicationService,
+    expected: dict[str, Any],
+    reference_raw: mne.io.BaseRaw,
+    interpretation: InterpretationStateSnapshot,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if len(service.study.loaded_data_list) != 1:
         raise RuntimeError("application did not load exactly one selected recording")
@@ -169,48 +191,9 @@ def _assert_loaded(
         raise RuntimeError("loaded sampling frequency differs from catalog expectation")
     if int(loaded.n_times) != expected["n_times"]:
         raise RuntimeError("loaded sample count differs from catalog expectation")
-    if expected["events"]:
-        events, event_id = recording.get_event_list()
-        inverse = {int(code): name for name, code in event_id.items()}
-        if interpretation.epoch_handoff["label_source"] == "internal_events":
-            # Internal import preserves raw markers. Epoch consumes the aliases
-            # published for this recording, not renamed Raw annotations.
-            hint = recording.get_runtime_detail(EPOCH_HINT_KEY)
-            aliases = (
-                hint.get("event_label_aliases") if isinstance(hint, dict) else None
-            )
-            if (
-                not isinstance(aliases, dict)
-                or not aliases
-                or set(aliases) != set(hint.get("recommended_events", []))
-                or not set(aliases) <= set(event_id)
-            ):
-                raise RuntimeError("loaded internal class aliases are incomplete")
-            if not interpretation.epoch_handoff.get("run_dependent_mapping") and (
-                aliases != interpretation.epoch_handoff.get("event_label_aliases")
-            ):
-                raise RuntimeError("loaded internal class aliases differ from handoff")
-            actual_events = [
-                [int(row[0]), aliases[inverse[int(row[2])]]]
-                for row in events
-                if inverse[int(row[2])] in aliases
-            ]
-            # Even class markers must remain unchanged in the source annotations.
-            event_id = {}
-        else:
-            actual_events = [[int(row[0]), inverse[int(row[2])]] for row in events]
-    else:
-        # Raw event detection includes acquisition context when no labels were
-        # applied. Only the published interpretation declares supervised classes.
-        if interpretation.class_map or interpretation.epoch_handoff["supervised_ready"]:
-            raise RuntimeError(
-                "unlabelled import unexpectedly admits supervised classes"
-            )
-        if not {"missing_class_labels", "missing_reviewed_target"}.intersection(
-            interpretation.epoch_handoff["supervised_blocker_codes"]
-        ):
-            raise RuntimeError("unlabelled import lost its supervised blocker")
-        actual_events, event_id = [], {}
+    actual_events, class_annotations = _class_events(
+        recording, interpretation, labelled=bool(expected["events"])
+    )
     if actual_events != expected["events"]:
         raise RuntimeError(
             "loaded class events differ from independent catalog expectation"
@@ -220,7 +203,7 @@ def _assert_loaded(
         raise RuntimeError(
             f"loaded waveform differs from selected BIDS recording ({error})"
         )
-    source_context = _annotation_counter(reference_raw, excluded=set(event_id))
+    source_context = _annotation_counter(reference_raw, excluded=class_annotations)
     loaded_annotations = _annotation_counter(loaded, excluded=set())
     if not source_context <= loaded_annotations:
         raise RuntimeError("loaded annotations dropped source acquisition context")
@@ -234,6 +217,52 @@ def _assert_loaded(
         },
         {"waveform_max_abs_error": error},
     )
+
+
+def _class_events(
+    recording: Raw, interpretation: InterpretationStateSnapshot, *, labelled: bool
+) -> tuple[list[list[int | str]], set[str]]:
+    """Return class samples and the annotations allowed to change on import."""
+    handoff = interpretation.epoch_handoff
+    if not labelled:
+        # Raw markers alone do not admit supervised classes.
+        if interpretation.class_map or handoff["supervised_ready"]:
+            raise RuntimeError(
+                "unlabelled import unexpectedly admits supervised classes"
+            )
+        if not {"missing_class_labels", "missing_reviewed_target"}.intersection(
+            handoff["supervised_blocker_codes"]
+        ):
+            raise RuntimeError("unlabelled import lost its supervised blocker")
+        return [], set()
+
+    events, event_id = recording.get_event_list()
+    inverse = {int(code): name for name, code in event_id.items()}
+    samples = ((int(row[0]), inverse[int(row[2])]) for row in events)
+    if handoff["label_source"] != "internal_events":
+        return [[sample, name] for sample, name in samples], set(event_id)
+
+    # Internal classes are per-recording aliases. All raw markers must survive.
+    from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
+
+    hint = recording.get_runtime_detail(EPOCH_HINT_KEY)
+    if not isinstance(hint, dict):
+        hint = {}
+    aliases = hint.get("event_label_aliases")
+    if (
+        not isinstance(aliases, dict)
+        or not aliases
+        or set(aliases) != set(hint.get("recommended_events", []))
+        or not set(aliases) <= set(event_id)
+    ):
+        raise RuntimeError("loaded internal class aliases are incomplete")
+    if not handoff.get("run_dependent_mapping") and aliases != handoff.get(
+        "event_label_aliases"
+    ):
+        raise RuntimeError("loaded internal class aliases differ from handoff")
+    return [
+        [sample, aliases[name]] for sample, name in samples if name in aliases
+    ], set()
 
 
 def _annotation_counter(
@@ -413,6 +442,8 @@ def _reference_summary(raw: Any, reference: dict[str, Any]) -> dict[str, Any]:
 
 
 def _waveform_error(reference: Any, loaded: Any) -> float:
+    import numpy as np
+
     if reference.ch_names != loaded.ch_names or reference.n_times != loaded.n_times:
         raise RuntimeError("waveform reference identity differs")
     worst = 0.0
@@ -427,10 +458,6 @@ def _waveform_error(reference: Any, loaded: Any) -> float:
         difference = source - actual
         worst = max(worst, float(abs(difference).max()))
     return worst
-
-
-def _read_raw(path: Path) -> Any:
-    return mne.io.read_raw(path, preload=False, verbose="ERROR")
 
 
 def _channels_tsv_types(channels: Path) -> dict[str, str]:
@@ -477,21 +504,10 @@ def _input_snapshot(
 
 
 def _required_bids_resources(root: Path, selected: Path) -> set[Path]:
-    required = {
-        root / "dataset_description.json",
-        selected,
-    }
+    required = {root / "dataset_description.json", selected}
     participants = root / "participants.tsv"
     if participants.exists():
-        required.add(_contained_file(participants, root))
-    channels = _channels_tsv_path(selected)
-    if channels.exists():
-        required.add(channels)
-    stem = selected.name.removesuffix("_eeg" + selected.suffix)
-    for suffix in ("_events.tsv", "_events.json", "_eeg.json"):
-        candidate = selected.with_name(stem + suffix)
-        if candidate.exists():
-            required.add(_contained_file(candidate, root))
+        required.add(participants)
     if selected.suffix.lower() == ".vhdr":
         fields = {
             line.partition("=")[0]: line.partition("=")[2].strip()
@@ -502,27 +518,28 @@ def _required_bids_resources(root: Path, selected: Path) -> set[Path]:
         }
         for name in (fields.get("DataFile"), fields.get("MarkerFile")):
             if name:
-                required.add(_contained_file(selected.parent / name, root))
-    if selected.suffix.lower() == ".set":
+                required.add(selected.parent / name)
+    elif selected.suffix.lower() == ".set":
         fdt = selected.with_suffix(".fdt")
         if fdt.exists():
-            required.add(_contained_file(fdt, root))
+            required.add(fdt)
+    entities = _entities(selected)
+    sidecars = ("events.json", "eeg.json", "events.tsv", "channels.tsv")
+    suffixes = tuple(f"_{name}" for name in sidecars)
+    # Exact siblings may still resolve on a case-insensitive volume when their
+    # on-disk spelling differs from the BIDS suffixes used for inheritance.
+    stem = selected.name.removesuffix("_eeg" + selected.suffix)
+    siblings = (selected.with_name(stem + suffix) for suffix in suffixes)
+    required.update(path for path in siblings if path.exists())
     for directory in _ancestors(selected.parent, root):
         for candidate in (*directory.glob("*.json"), *directory.glob("*.tsv")):
             if (
-                candidate.name
-                in {"events.json", "eeg.json", "events.tsv", "channels.tsv"}
-                or candidate.name.endswith(
-                    ("_events.json", "_eeg.json", "_events.tsv", "_channels.tsv")
-                )
-            ) and _sidecar_matches(candidate, selected):
-                required.add(_contained_file(candidate, root))
-        for candidate in (
-            *directory.glob("*_electrodes.tsv"),
-            *directory.glob("*_coordsystem.json"),
-        ):
-            if _sidecar_matches(candidate, selected):
-                required.add(_contained_file(candidate, root))
+                candidate.name in sidecars
+                or candidate.name.endswith(suffixes)
+                or candidate.match("*_electrodes.tsv")
+                or candidate.match("*_coordsystem.json")
+            ) and _entities(candidate).items() <= entities.items():
+                required.add(candidate)
     return {_contained_file(path, root) for path in required}
 
 
@@ -532,31 +549,11 @@ def _channels_tsv_path(recording: Path) -> Path:
     )
 
 
-def _sidecar_matches(sidecar: Path, recording: Path) -> bool:
-    return all(
-        _entities(recording).get(key) == value
-        for key, value in _entities(sidecar).items()
-    )
-
-
 def _entities(path: Path) -> dict[str, str]:
-    name = path.name
-    for suffix in (
-        "_events.json",
-        "_eeg.json",
-        "_events.tsv",
-        "_channels.tsv",
-        "_eeg.vhdr",
-        "_eeg.edf",
-        "_eeg.set",
-        "_eeg.fif",
-    ):
-        if name.endswith(suffix):
-            name = name.removesuffix(suffix)
-            break
+    # The terminal BIDS suffixes (e.g. eeg.vhdr and channels.tsv) have no dash.
     return {
         key: value
-        for part in name.split("_")
+        for part in path.name.split("_")
         if "-" in part
         for key, value in [part.split("-", 1)]
     }
@@ -572,23 +569,28 @@ def _ancestors(directory: Path, root: Path) -> list[Path]:
 
 
 def _materialize_choices(value: Any, data_root: Path, selected: Path) -> dict[str, Any]:
-    if value is None:
-        result: dict[str, Any] = {}
-    elif isinstance(value, dict):
-        result = deepcopy(value)
-    else:
+    if value is not None and not isinstance(value, dict):
         raise ValueError("choices must be an object")
-    selected_paths = result.get("selected_eeg_files")
-    if selected_paths is not None:
-        if not isinstance(selected_paths, list):
-            raise ValueError("choices.selected_eeg_files must be a list")
-        materialized = [
-            resolve_data_path(data_root, str(path)) for path in selected_paths
-        ]
-        if materialized != [selected]:
-            raise ValueError(
-                "choices.selected_eeg_files must bind the selected_recording exactly"
-            )
+    result: dict[str, Any] = deepcopy(value or {})
+    for key in (
+        "selected_eeg_files",
+        "excluded_label_carriers",
+        "label_sources",
+        "required_label_carriers",
+    ):
+        paths = result.get(key)
+        if paths is None:
+            continue
+        if not isinstance(paths, list):
+            raise ValueError(f"choices.{key} must be a list")
+        resolved = [resolve_data_path(data_root, str(path)) for path in paths]
+        if key == "selected_eeg_files":
+            if resolved != [selected]:
+                raise ValueError(
+                    "choices.selected_eeg_files must bind the selected_recording exactly"
+                )
+            continue
+        result[key] = [str(path) for path in resolved]
     result["selected_eeg_files"] = [str(selected)]
     carriers = result.get("label_carrier_choices")
     if carriers is not None:
@@ -600,20 +602,13 @@ def _materialize_choices(value: Any, data_root: Path, selected: Path) -> dict[st
             )
             for path, choice in carriers.items()
         }
-    for key in ("excluded_label_carriers", "label_sources", "required_label_carriers"):
-        paths = result.get(key)
-        if paths is None:
-            continue
-        if not isinstance(paths, list):
-            raise ValueError(f"choices.{key} must be a list")
-        result[key] = [str(resolve_data_path(data_root, str(path))) for path in paths]
     return result
 
 
 def _materialize_carrier_choice(value: Any, data_root: Path) -> Any:
     if not isinstance(value, dict):
         raise ValueError("label carrier choice must be an object")
-    result = deepcopy(value)
+    result = value.copy()
     for key in ("target_file", "target_files"):
         target = result.get(key)
         if key == "target_file" and isinstance(target, str):

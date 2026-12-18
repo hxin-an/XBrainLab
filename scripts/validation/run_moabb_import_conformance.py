@@ -34,17 +34,15 @@ from scripts.validation.moabb_user_journeys.import_catalog import (
     load_catalog,
     require_no_regressions,
     resolve_case_manifest,
-    resolve_data_path,
+)
+from scripts.validation.moabb_user_journeys.import_conformance import (
+    admit_case_inputs,
+    run_import_case,
 )
 from scripts.validation.moabb_user_journeys.storage import (
     file_sha256,
     utc_now,
 )
-
-
-def require_same_identity(previous: dict, current: dict) -> None:
-    if previous != current:
-        raise ValueError("Campaign identity changed; use a new output directory")
 
 
 def completion_status(rows: list[dict], results: dict[str, dict]) -> str:
@@ -124,14 +122,6 @@ def _campaign_inputs(catalog_path: Path) -> tuple[dict[str, Any], dict[str, Any]
     }
 
 
-def _verify_inputs(case: dict, root: Path) -> None:
-    if not case.get("input_files"):
-        raise ValueError("Missing bound inputs")
-    for item in case["input_files"]:
-        if file_sha256(resolve_data_path(root, item["path"])) != item["sha256"]:
-            raise ValueError("Case input identity changed")
-
-
 def _verify_previous(previous: dict, case_id: str) -> None:
     receipt = Path(previous["receipt"])
     content = receipt.read_bytes()
@@ -145,6 +135,43 @@ def _verify_previous(previous: dict, case_id: str) -> None:
         raise ValueError("Previous recipe identity changed")
 
 
+def _run_child(row: dict, args: argparse.Namespace, attempt_root: Path) -> int | str:
+    """Own the worker and its log until shutdown, even on timeout."""
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--catalog",
+        str(args.catalog),
+        "--data-root",
+        str(args.data_root),
+        "--output",
+        str(attempt_root),
+        "--case",
+        row["id"],
+    ]
+    with (attempt_root / "process.log").open("w", encoding="utf-8") as log:
+        process, owner = spawn_owned_process(
+            command,
+            cwd=REPO_ROOT,
+            env={
+                **os.environ,
+                "PYTHONUTF8": "1",
+                "XBRAINLAB_MOABB_CASE_SHA256": row["case_manifest"]["sha256"],
+                "MNE_DONTWRITE_HOME": "true",
+                "QT_QPA_PLATFORM": "offscreen",
+            },
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            return process.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        finally:
+            owner.close()
+            process.wait(timeout=15)
+
+
 def _run_one(row: dict, args: argparse.Namespace, previous: dict | None) -> dict:
     case_id = row["id"]
     stage = "admission"
@@ -153,7 +180,10 @@ def _run_one(row: dict, args: argparse.Namespace, previous: dict | None) -> dict
     try:
         case = resolve_case_manifest(row, args.data_root)
         if previous and previous.get("status") == "passed":
-            _verify_inputs(case, args.data_root)
+            try:
+                admit_case_inputs(case, args.data_root)
+            except ValueError as exc:
+                raise ValueError(f"Case input identity changed: {exc}") from exc
             _verify_previous(previous, case_id)
             return previous
         case_attempts = args.output / "attempts" / case_id
@@ -168,40 +198,8 @@ def _run_one(row: dict, args: argparse.Namespace, previous: dict | None) -> dict
         attempt_root = case_attempts / str(attempt)
         attempt_root.mkdir(parents=True, exist_ok=False)
         receipt = attempt_root / "result.json"
-        command = [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--catalog",
-            str(args.catalog),
-            "--data-root",
-            str(args.data_root),
-            "--output",
-            str(attempt_root),
-            "--case",
-            case_id,
-        ]
         stage = "process"
-        with (attempt_root / "process.log").open("w", encoding="utf-8") as log:
-            process, owner = spawn_owned_process(
-                command,
-                cwd=REPO_ROOT,
-                env={
-                    **os.environ,
-                    "PYTHONUTF8": "1",
-                    "XBRAINLAB_MOABB_CASE_SHA256": row["case_manifest"]["sha256"],
-                    "MNE_DONTWRITE_HOME": "true",
-                    "QT_QPA_PLATFORM": "offscreen",
-                },
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-            try:
-                code = process.wait(timeout=args.timeout)
-            except subprocess.TimeoutExpired:
-                code = "timeout"
-            finally:
-                owner.close()
-                process.wait(timeout=15)
+        code = _run_child(row, args, attempt_root)
         result = (
             json.loads(receipt.read_text(encoding="utf-8"))
             if receipt.exists()
@@ -263,10 +261,6 @@ def main(argv: list[str] | None = None) -> int:
     args.catalog = args.catalog.resolve()
     if args.case:
         catalog = load_catalog(args.catalog)
-        from scripts.validation.moabb_user_journeys.import_conformance import (
-            run_import_case,
-        )
-
         row = next(row for row in catalog["entries"] if row["id"] == args.case)
         # The subprocess reopens the catalog. Bind it to its parent's admitted
         # manifest even if the file changes back before the campaign finishes.
@@ -277,11 +271,16 @@ def main(argv: list[str] | None = None) -> int:
         result = run_import_case(case, args.data_root, args.output)
         write_json_atomic(args.output / "result.json", result)
         return 0 if result["status"] == "passed" else 1
+    return _run_campaign(args)
+
+
+def _run_campaign(args: argparse.Namespace) -> int:
     catalog, identity = _campaign_inputs(args.catalog)
     manifest_path = args.output / "summary.json"
     if args.resume:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        require_same_identity(manifest["identity"], identity)
+        if manifest["identity"] != identity:
+            raise ValueError("Campaign identity changed; use a new output directory")
     else:
         args.output.mkdir(parents=True, exist_ok=False)
         manifest = {

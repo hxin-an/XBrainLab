@@ -224,10 +224,9 @@ def test_campaign_subprocess_replay_and_tampered_resume_fail_closed(
         data_root=data_root,
         catalog=catalog_path,
         output=tmp_path / "campaign",
-        timeout=60,
+        timeout=0.001,
     )
 
-    args.timeout = 0.001
     timed_out = _run_one(row, args, None)
     assert timed_out["status"] == "failed", timed_out
     assert timed_out["failure"]["stage"] == "process"
@@ -240,16 +239,7 @@ def test_campaign_subprocess_replay_and_tampered_resume_fail_closed(
     assert initial["attempt"] == 2
     assert Path(timed_out["receipt"]).read_bytes() == timeout_receipt
     assert _run_one(row, args, initial) == initial
-
-    source = data_root / "tiny-bids/sub-01/eeg/sub-01_task-mi_eeg.eeg"
-    original_source = source.read_bytes()
-    source.write_bytes(b"changed")
-    reused = _run_one(row, args, initial)
-    assert reused["status"] == "failed"
-    assert "input identity changed" in reused["failure"]["message"]
-    fresh = _run_one(row, args, None)
-    assert fresh["status"] == "failed"
-    source.write_bytes(original_source)
+    _check_resume_inputs(row, args, initial)
 
     receipt = Path(initial["receipt"])
     recipe = Path(json.loads(receipt.read_text(encoding="utf-8"))["recipe"]["path"])
@@ -275,6 +265,29 @@ def test_campaign_subprocess_replay_and_tampered_resume_fail_closed(
     changed = _run_one(admitted, args, None)
     assert changed["status"] == "failed"
     assert not (Path(changed["receipt"]).parent / case["id"]).exists()
+
+
+def _check_resume_inputs(row: dict, args: Namespace, initial: dict) -> None:
+    data_root = args.data_root
+    # All bound bytes still match, but an inherited sidecar changes this recording.
+    sidecar = data_root / "tiny-bids" / "task-mi_eeg.json"
+    sidecar.write_text("{}", encoding="utf-8")
+    reused = _run_one(row, args, initial)
+    assert reused["status"] == "failed"
+    assert reused["failure"]["stage"] == "admission"
+    assert sidecar.name in reused["failure"]["message"]
+    sidecar.rename(sidecar.with_name("task-other_eeg.json"))
+    assert _run_one(row, args, initial) == initial
+
+    source = data_root / "tiny-bids/sub-01/eeg/sub-01_task-mi_eeg.eeg"
+    original_source = source.read_bytes()
+    source.write_bytes(b"changed")
+    reused = _run_one(row, args, initial)
+    assert reused["status"] == "failed"
+    assert "input identity changed" in reused["failure"]["message"]
+    fresh = _run_one(row, args, None)
+    assert fresh["status"] == "failed"
+    source.write_bytes(original_source)
 
 
 def test_import_case_rejects_selected_recording_escape(tmp_path: Path) -> None:
@@ -337,16 +350,24 @@ def test_import_case_binds_root_dependencies(
         assert name in result["failure"]["message"]
 
 
-def test_import_case_rejects_unbound_matching_bids_sidecar(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "sidecar",
+    ["sub-01_task-mi_eeg.json", "sub-01_electrodes.tsv", "sub-01_coordsystem.json"],
+)
+def test_import_case_rejects_unbound_matching_bids_sidecar(
+    tmp_path: Path, sidecar: str
+) -> None:
     data_root, case = _write_case_fixture(tmp_path)
-    sidecar = data_root / "tiny-bids" / "sub-01" / "eeg" / "sub-01_task-mi_eeg.json"
-    sidecar.write_text(json.dumps({"RecordingType": "continuous"}), encoding="utf-8")
+    path = data_root / "tiny-bids" / "sub-01" / "eeg" / sidecar
+    path.write_text(json.dumps({"RecordingType": "continuous"}), encoding="utf-8")
 
-    result = run_import_case(case, data_root=data_root, output_root=tmp_path / "out")
+    result = run_import_case(case, data_root, tmp_path / "out")
 
     assert result["status"] == "failed"
     assert result["failure"]["stage"] == "admission"
     assert "unbound selected BIDS dependency" in result["failure"]["message"]
+    assert sidecar in result["failure"]["message"]
+    assert not (tmp_path / "out").exists()
 
 
 def test_import_case_uses_independent_event_expectation(tmp_path: Path) -> None:

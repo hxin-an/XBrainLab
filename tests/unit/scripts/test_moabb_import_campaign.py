@@ -9,33 +9,58 @@ from scripts.validation.moabb_user_journeys.import_catalog import (
     CATALOG_PATH,
     load_catalog,
 )
-from scripts.validation.run_moabb_import_conformance import (
-    completion_status,
-    require_same_identity,
-)
 from tests.unit.scripts.handoff_checkout import git_output, init_checkout
 
 
 def test_missing_required_case_cannot_be_a_complete_campaign():
     rows = [{"id": "one", "status": "required"}, {"id": "two", "status": "required"}]
-    assert completion_status(rows, {"one": {"status": "passed"}}) == "failed"
+    assert campaign.completion_status(rows, {"one": {"status": "passed"}}) == "failed"
 
 
 def test_known_blocker_is_visible_but_not_a_required_case_failure():
     rows = [{"id": "one", "status": "required"}, {"id": "two", "status": "blocked"}]
-    assert completion_status(rows, {"one": {"status": "passed"}}) == "passed"
+    assert campaign.completion_status(rows, {"one": {"status": "passed"}}) == "passed"
 
 
-@pytest.mark.parametrize("field", ["source", "environment", "catalog"])
-def test_resume_rejects_each_changed_identity(field):
-    original = {"source": "a", "environment": "b", "catalog": "c"}
-    changed = {**original, field: "different"}
-    with pytest.raises(ValueError, match="identity"):
-        require_same_identity(original, changed)
+@pytest.mark.parametrize(
+    "field", ["source", "environment", "catalog", "accepted_baseline", None]
+)
+def test_campaign_resume_checks_identity_before_reusing_a_pass(
+    tmp_path, monkeypatch, field
+):
+    output = tmp_path / "campaign"
+    output.mkdir()
+    summary = output / "summary.json"
+    identity = {
+        "source": "a",
+        "environment": "b",
+        "catalog": "c",
+        "accepted_baseline": "d",
+    }
+    previous = {"status": "passed", "attempt": 1}
+    original = json.dumps({"identity": identity, "results": {"one": previous}})
+    summary.write_text(original, encoding="utf-8")
+    if field:
+        identity[field] = "different"
+    catalog = {"entries": [{"id": "one", "status": "required"}]}
+    monkeypatch.setattr(campaign, "_campaign_inputs", lambda _: (catalog, identity))
+    calls = []
 
+    def verify(row, args, result):
+        calls.append((row["id"], result))
+        return result
 
-def test_identical_resume_is_allowed():
-    require_same_identity({"source": "a"}, {"source": "a"})
+    monkeypatch.setattr(campaign, "_run_one", verify)
+    args = ["--data-root", str(tmp_path), "--output", str(output), "--resume"]
+    if field:
+        with pytest.raises(ValueError, match="identity"):
+            campaign.main(args)
+        assert summary.read_text(encoding="utf-8") == original
+        assert calls == []
+    else:
+        assert campaign.main(args) == 0
+        assert calls == [("one", previous)]
+        assert json.loads(summary.read_text(encoding="utf-8"))["status"] == "passed"
 
 
 @pytest.mark.parametrize("location", ["dev", "validation", "missing", "duplicate"])
