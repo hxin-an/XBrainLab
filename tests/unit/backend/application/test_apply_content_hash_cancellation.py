@@ -36,6 +36,9 @@ from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import (
     content_identity as data_interpretation_content_identity,
 )
+from XBrainLab.backend.load_data import (
+    review_contract,
+)
 from XBrainLab.backend.load_data.content_identity import (
     build_review_content_identity,
 )
@@ -320,7 +323,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
             verification_started.set()
             assert release_verification.wait(timeout=THREAD_WATCHDOG_SECONDS)
 
-    real_files_payload = data_interpretation_content_identity._files_identity_payload
+    real_files_payload = review_contract.files_identity_payload
 
     def blocking_files_payload(*args, **kwargs):
         finalization_started.set()
@@ -333,8 +336,8 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
         blocking_checkpoint,
     )
     monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_files_identity_payload",
+        review_contract,
+        "files_identity_payload",
         blocking_files_payload,
     )
     registry = OwnedWorkRegistry()

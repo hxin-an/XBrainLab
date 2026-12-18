@@ -105,27 +105,23 @@ def test_identity_paths_normalizes_each_stored_path_a_bounded_number_of_times(
             for index, path in enumerate(paths)
         ]
     }
-    original_path_key = data_interpretation_content_identity._path_key
-    path_key_calls = 0
-
-    def _counted_path_key(path, *, path_identity_scope=None):
-        nonlocal path_key_calls
-        path_key_calls += 1
-        return original_path_key(
-            path,
-            path_identity_scope=path_identity_scope,
-        )
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_path_key",
-        _counted_path_key,
-    )
-
+    calls = _record_resolutions(monkeypatch)
     observed = data_interpretation_content_identity.identity_paths(identity)
 
+    assert 0 < len(calls) <= len(paths) * 2
     assert_filesystem_path_lists_equal(observed, paths)
-    assert path_key_calls <= len(paths) * 2
+
+
+def _record_resolutions(monkeypatch):
+    calls = []
+    resolve = Path.resolve
+
+    def tracked(path, *args, **kwargs):
+        calls.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", tracked)
+    return calls
 
 
 def test_freshness_check_reuses_the_reviewed_canonical_path_scope(
@@ -139,31 +135,7 @@ def test_freshness_check_reuses_the_reviewed_canonical_path_scope(
         label_carrier_plan=[],
         selected_eeg_files=[str(path) for path in eeg_files],
     )
-    resolved_calls = 0
-    original_value = data_interpretation_content_identity.resolved_path_value
-    original_identity = data_interpretation_content_identity.resolved_path_identity
-
-    def _counted_value(path):
-        nonlocal resolved_calls
-        resolved_calls += 1
-        return original_value(path)
-
-    def _counted_identity(path):
-        nonlocal resolved_calls
-        resolved_calls += 1
-        return original_identity(path)
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "resolved_path_value",
-        _counted_value,
-    )
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "resolved_path_identity",
-        _counted_identity,
-    )
-
+    calls = _record_resolutions(monkeypatch)
     observed = assert_review_content_unchanged(
         expected=expected,
         label_carrier_plan=[],
@@ -172,7 +144,7 @@ def test_freshness_check_reuses_the_reviewed_canonical_path_scope(
     )
 
     assert observed == expected
-    assert resolved_calls == 0
+    assert not calls
 
 
 def test_review_identity_binds_interpretation_choices_not_only_file_bytes(
