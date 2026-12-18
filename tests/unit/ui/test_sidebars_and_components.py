@@ -765,6 +765,12 @@ class TestTrainingSidebar:
         assert command.preview_receipt is receipt and receipt is not None
         assert callbacks["expected_publication_generation"] == generation
         assert callbacks["runtime"] is sidebar.panel._action_port
+        assert callbacks["busy_target"] is sidebar
+        sidebar.set_busy(True)
+        assert not sidebar.btn_start.isEnabled()
+        assert sidebar.btn_model.isEnabled()
+        assert sidebar.btn_setting.isEnabled()
+        sidebar.set_busy(False)
         show_status.assert_not_called()
         result = callbacks["runtime"].execute(
             command, expected_publication_generation=generation
@@ -862,18 +868,12 @@ class TestTrainingSidebar:
     def test_split_data_refuses_missing_dialog_binding(
         self, sidebar, split_service, modal_alerts
     ):
-        generation = split_service.get_view_publication().generation
         with patch.object(
-            training, "get_dataset_split_dialog_binding", return_value=None
-        ) as get_binding:
+            split_service, "get_dataset_split_context", return_value=None
+        ):
             self._assert_split_blocked(
                 sidebar, modal_alerts, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
             )
-        get_binding.assert_called_once_with(
-            sidebar,
-            runtime=sidebar.panel._query_port,
-            publication_generation=generation,
-        )
 
     def test_select_model_dialog_rejection_returns_cancelled_and_passes_suggestion(
         self,

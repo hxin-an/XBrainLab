@@ -366,7 +366,7 @@ class ApplicationService(Observable):
             get_publication=self._view_coordinator.committed_summary,
         )
         self.dataset_split_preview = DatasetSplitPreviewPublisher(
-            dataset=self.dataset,
+            get_epoch_data=self.dataset.get_epoch_data,
             generator_factory=self.study.get_datasets_generator,
             get_publication=self._view_coordinator.committed_summary,
         )

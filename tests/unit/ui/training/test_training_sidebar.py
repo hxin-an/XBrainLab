@@ -16,7 +16,6 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.unit.backend.application.application_test_support import _positive_epoch_data
-from tests.unit.ui.data_split_test_support import split_context
 from tests.unit.ui.panel_support import training_sidebar
 from tests.unit.ui.training.recommendations import (
     recommendation as _recommended_settings,
@@ -33,14 +32,6 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.capabilities import (
     CapabilityPolicy,
     CommandCapability,
-)
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitContext,
-    DatasetSplitContextPublication,
-    DatasetSplitContextRequest,
-    DatasetSplitPreviewPublication,
-    DatasetSplitPreviewRequest,
-    DatasetSplitPreviewRow,
 )
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
@@ -81,7 +72,6 @@ from XBrainLab.backend.training.option import (
 )
 from XBrainLab.ui.application_capabilities import (
     CommandReviewContext,
-    get_dataset_split_dialog_binding,
 )
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.interaction_outcome import InteractionStatus
@@ -1420,93 +1410,27 @@ def test_missing_review_blocks_even_an_enabled_action(
     assert alert[1] is AlertSeverity.WARNING
 
 
-def _individual_preview(generation, request_id, subject):
-    request = DatasetSplitPreviewRequest(
-        request_id=request_id,
-        publication_generation=generation,
-        specification=DatasetSplitSpecification(
-            train_type="Individual", is_cross_validation=False
-        ),
-    )
-    return DatasetSplitPreviewPublication(
-        request=request,
-        generation=generation,
-        epoch_token=1,
-        rows=(
-            DatasetSplitPreviewRow(
-                name=subject, train_count=8, validation_count=2, test_count=2
-            ),
-        ),
-    )
+def _open_saved_split(sidebar, payload, suggestions=None):
+    # Change only persisted metadata. Let the real runtime validate the generation.
+    current = sidebar._application_publication()
+    dataset = replace(current.state.dataset, split_specification=payload)
+    review = replace(current, state=replace(current.state, dataset=dataset))
+    opened = []
 
+    def reject(dialog):
+        opened.append(dialog)
+        return QDialog.DialogCode.Rejected
 
-def test_dataset_split_dialog_binding_uses_typed_runtime_callbacks(sidebar):
-    generation = 91
-    runtime = sidebar.panel._query_port
-    service = get_application_service(runtime.study)
-    context = DatasetSplitContextPublication(
-        request=DatasetSplitContextRequest(publication_generation=generation),
-        generation=generation,
-        context=split_context(trial_count=12),
-    )
-    preview = _individual_preview(generation, "preview-91", "Subject 1")
     with (
-        patch.object(
-            service, "get_dataset_split_context", return_value=context
-        ) as read,
-        patch.object(
-            service, "get_dataset_split_preview", return_value=preview
-        ) as generate,
-        patch.object(
-            service, "cancel_dataset_split_preview", return_value=True
-        ) as cancel,
+        patch.object(sidebar, "_application_publication", return_value=review),
+        patch.object(sidebar_module.DataSplittingDialog, "exec", reject),
     ):
-        binding = get_dataset_split_dialog_binding(
-            object(),
-            publication_generation=generation,
-            runtime=runtime,
-        )
-        assert binding is not None
-        assert binding.split_context is context.context
-        assert binding.publication_generation == generation
-        assert binding.preview_provider(preview.request) is preview
-        assert binding.preview_canceller("preview-91") is True
-
-    read.assert_called_once_with(context.request)
-    generate.assert_called_once_with(preview.request)
-    cancel.assert_called_once_with("preview-91")
-
-
-def _review_saved_split(sidebar, generation, context, payload, initial_values=None):
-    """Provide a reviewed dataset, then resolve the dialog binding through the runtime."""
-    runtime = sidebar.panel._query_port
-    service = get_application_service(runtime.study)
-    available = _availability(
-        sidebar, CommandCapability(CommandName.CONFIGURE_DATASET_SPLIT.value, True)
-    )
-    dataset = replace(available.state.dataset, split_specification=payload)
-    publication = replace(
-        available,
-        generation=generation,
-        state=replace(available.state, dataset=dataset),
-    )
-    context_publication = DatasetSplitContextPublication(
-        request=DatasetSplitContextRequest(publication_generation=generation),
-        generation=generation,
-        context=context,
-    )
-    with (
-        patch.object(service, "get_view_publication", return_value=publication),
-        patch.object(
-            service, "get_dataset_split_context", return_value=context_publication
-        ) as read,
-        patch.object(sidebar_module, "DataSplittingDialog") as dialog,
-    ):
-        dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
-        outcome = sidebar.split_data(suggested_values=initial_values)
+        outcome = sidebar.split_data(suggested_values=suggestions)
 
     assert outcome.status is InteractionStatus.CANCELLED
-    read.assert_called_once_with(context_publication.request)
+    [dialog] = opened
+    assert dialog.publication_generation == current.generation
+    assert dialog.split_context.epoch_available
     return dialog
 
 
@@ -1528,26 +1452,14 @@ def _ratio(split_type, value="0.2"):
     }
 
 
-def test_split_data_passes_typed_detached_binding_to_dialog(sidebar):
-    generation = 92
-    context = split_context(trial_count=12)
-    runtime = sidebar.panel._query_port
-    saved_specification = DatasetSplitSpecification.from_payload(
+def test_split_data_restores_reviewed_specification_and_suggestions(epoch_sidebar):
+    saved = DatasetSplitSpecification.from_payload(
         _saved_split(_ratio("By Trial", "0.3"))
     )
-    initial_values = {"training_mode": "individual", "split_strategy": "subject"}
-    dialog = _review_saved_split(
-        sidebar, generation, context, saved_specification.to_payload(), initial_values
-    )
-    dialog.assert_called_once_with(
-        sidebar,
-        split_context=context,
-        publication_generation=generation,
-        preview_provider=runtime.get_dataset_split_preview,
-        preview_canceller=runtime.cancel_dataset_split_preview,
-        initial_values=initial_values,
-        initial_specification=saved_specification,
-    )
+    suggestions = {"training_mode": "individual", "split_strategy": "subject"}
+    dialog = _open_saved_split(epoch_sidebar, saved.to_payload(), suggestions)
+    assert dialog.initial_specification == saved
+    assert dialog.initial_values == suggestions
 
 
 @pytest.mark.parametrize(
@@ -1569,12 +1481,12 @@ def test_split_data_passes_typed_detached_binding_to_dialog(sidebar):
     ),
 )
 def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification(
-    sidebar,
+    epoch_sidebar,
     modal_alerts,
     saved_payload,
 ):
-    context = DatasetSplitContext(epoch_available=True, trial_count=12)
-    dialog = _review_saved_split(sidebar, 94, context, saved_payload)
+    sidebar = epoch_sidebar
+    dialog = _open_saved_split(sidebar, saved_payload)
     assert modal_alerts == [
         (
             sidebar,
@@ -1583,104 +1495,22 @@ def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification
             "The saved split configuration is no longer supported. Choose a new split configuration.",
         )
     ]
-    assert dialog.call_args.kwargs["initial_specification"] is None
+    assert dialog.initial_specification is None
 
 
-def test_split_confirmation_keeps_model_and_training_settings_responsive(epoch_sidebar):
-    sidebar = epoch_sidebar
-    generation = sidebar._application_publication().generation
-    preview = _individual_preview(generation, "preview-93", "S01")
-    specification = preview.request.specification
-    receipt = preview.receipt
-
-    def accept_preview(dialog):
-        assert dialog.split_context.epoch_available
-        assert dialog.publication_generation == generation
-        dialog.split_result = specification.to_payload()
-        dialog.split_preview_receipt = receipt
-        dialog.accept()
-        return dialog.result()
-
-    dispatched: list[tuple[Any, dict[str, Any]]] = []
-
-    def dispatch(command, **kwargs):
-        dispatched.append((command, kwargs))
-        kwargs["busy_target"].set_busy(True)
-        return True
-
-    with (
-        patch.object(sidebar_module.DataSplittingDialog, "exec", accept_preview),
-        patch.object(sidebar, "_execute_action_async", side_effect=dispatch),
-    ):
-        outcome = sidebar.split_data()
-
-    assert len(dispatched) == 1
-    assert outcome.message == "Data splitting settings will be saved."
-    command, kwargs = dispatched[0]
-    assert command.preview_receipt is receipt
-    assert kwargs["expected_publication_generation"] == generation
-    assert kwargs["busy_target"] is sidebar
-    assert sidebar.btn_start.isEnabled() is False
-    assert sidebar.btn_model.isEnabled() is True
-    assert sidebar.btn_setting.isEnabled() is True
-
-
-def test_data_splitting_context_fails_closed_when_product_binding_disappears(
-    sidebar,
+def test_data_splitting_context_stale_publication_requires_review(
+    epoch_sidebar, modal_alerts
 ):
-    with (
-        patch.object(
-            sidebar_module,
-            "get_dataset_split_dialog_binding",
-            return_value=None,
-        ) as get_binding,
-        patch.object(sidebar_module, "show_warning") as warning,
-    ):
-        context = sidebar._data_splitting_dialog_context(
-            expected_publication_generation=91,
-        )
-
-    assert context is None
-    get_binding.assert_called_once_with(
-        sidebar,
-        runtime=sidebar.panel._query_port,
-        publication_generation=91,
-    )
-    warning.assert_called_once_with(
-        sidebar,
-        "Data Splitting Blocked",
-        (
-            "XBrainLab could not safely complete this action from the current "
-            "window state. Refresh the workflow and try again."
-        ),
-    )
-
-
-def test_data_splitting_context_stale_publication_requires_review(sidebar):
-    error = PreconditionError(
-        "The application data changed before dataset splitting could begin.",
-        diagnostics={
-            "requested_generation": 92,
-            "current_generation": 93,
-        },
-    )
-
-    with (
-        patch.object(
-            sidebar_module, "get_dataset_split_dialog_binding", side_effect=error
-        ),
-        patch.object(sidebar_module, "show_warning") as warning,
-    ):
-        binding = sidebar._data_splitting_dialog_context(
-            expected_publication_generation=92,
-        )
-
-    assert binding is None
-    warning.assert_called_once_with(
-        sidebar,
-        "Review Data Splitting Again",
-        str(error),
-    )
+    sidebar = epoch_sidebar
+    current = sidebar._application_publication()
+    stale = replace(current, generation=current.generation + 1)
+    with patch.object(sidebar, "_application_publication", return_value=stale):
+        outcome = sidebar.split_data()
+    assert outcome.status is InteractionStatus.BLOCKED
+    [alert] = modal_alerts
+    assert alert[:3] == (sidebar, AlertSeverity.WARNING, "Review Data Splitting Again")
+    assert alert[3]
+    assert not sidebar.findChildren(sidebar_module.DataSplittingDialog)
 
 
 def test_on_training_stopped(sidebar):

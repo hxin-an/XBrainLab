@@ -5,13 +5,13 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 
 import mne
 import numpy as np
 import pytest
 
+from tests.split_data import split_epochs
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitContextRequest,
@@ -31,40 +31,6 @@ from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
-
-
-class _EpochData:
-    def __init__(self) -> None:
-        self.label_map = {"left": 0, "right": 1}
-        self.data = list(range(12))
-
-    def get_subject_map(self) -> dict[str, list[int]]:
-        return {"S01": list(range(6)), "S02": list(range(6, 12))}
-
-    def get_session_map(self) -> dict[str, list[int]]:
-        return {"session-1": list(range(12))}
-
-    def get_data_length(self) -> int:
-        return len(self.data)
-
-
-class _EpochDataWithTrialGroups(_EpochData):
-    def __init__(self, trial_groups: object) -> None:
-        super().__init__()
-        self._trial_groups = trial_groups
-
-    def get_trial_group_list(self) -> object:
-        return self._trial_groups
-
-
-class _DatasetState:
-    def __init__(self, epoch_data: Any | None) -> None:
-        self.epoch_data = epoch_data
-        self.read_count = 0
-
-    def get_epoch_data(self) -> Any | None:
-        self.read_count += 1
-        return self.epoch_data
 
 
 def _unexpected_generation(_config):
@@ -150,10 +116,22 @@ class _CompletingDatasetGenerator(DatasetGenerator):
         return datasets
 
 
-def test_context_publication_contains_only_detached_split_choices() -> None:
-    dataset = _DatasetState(_EpochData())
+def test_context_publication_contains_only_detached_split_choices(monkeypatch) -> None:
+    epochs = split_epochs(stride=64)
+    epochs.subject[6:] = 1
+    epochs.subject_map[1] = "S02"
+    epochs.trial_group[6:] = [6, 6, 7, 7, 7, 8]
+    read_groups = epochs.get_trial_group_list
+    reads = 0
+
+    def groups():
+        nonlocal reads
+        reads += 1
+        return read_groups()
+
+    monkeypatch.setattr(epochs, "get_trial_group_list", groups)
     publisher = DatasetSplitPreviewPublisher(
-        dataset=dataset,
+        get_epoch_data=lambda: epochs,
         generator_factory=_unexpected_generation,
         get_publication=_view,
     )
@@ -168,6 +146,10 @@ def test_context_publication_contains_only_detached_split_choices() -> None:
     assert publication.context.session_count == 1
     assert publication.context.label_count == 2
     assert publication.context.trial_count == 12
+    assert publication.context.trial_group_count == 9
+    assert publication.context.minimum_subject_trial_group_count == 3
+    assert publication.context.minimum_subject_session_count == 1
+    assert reads == 1
     assert not hasattr(publication.context, "epoch_data")
 
 
@@ -185,9 +167,12 @@ def test_context_publication_contains_only_detached_split_choices() -> None:
 def test_context_trial_group_count_accepts_array_like_groups_and_fails_safe(
     trial_groups: object,
     expected_count: int,
+    monkeypatch,
 ) -> None:
+    epochs = split_epochs(stride=64)
+    monkeypatch.setattr(epochs, "get_trial_group_list", lambda: trial_groups)
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(_EpochDataWithTrialGroups(trial_groups)),
+        get_epoch_data=lambda: epochs,
         generator_factory=_unexpected_generation,
         get_publication=_view,
     )
@@ -202,13 +187,10 @@ def test_context_trial_group_count_accepts_array_like_groups_and_fails_safe(
 def test_context_class_choices_keep_internal_keys_but_publish_real_display_names() -> (
     None
 ):
-    epoch_data = SimpleNamespace(
-        get_subject_map=lambda: {7: "sub-A"},
-        get_session_map=lambda: {3: "session-blue"},
-        label_map={2: "12 Hz"},
-    )
+    epoch_data = _real_epoch_data()
+    epoch_data.label_map = {2: "12 Hz"}
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=_unexpected_generation,
         get_publication=_view,
     )
@@ -224,7 +206,7 @@ def test_context_class_choices_keep_internal_keys_but_publish_real_display_names
 
 def test_context_publication_represents_missing_epochs_without_live_payload() -> None:
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(None),
+        get_epoch_data=lambda: None,
         generator_factory=_unexpected_generation,
         get_publication=_view,
     )
@@ -282,7 +264,7 @@ def test_real_preview_success_preserves_epoch_data() -> None:
     original_provenance = epoch_data.epoch_window_provenance
 
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=_view,
     )
@@ -307,7 +289,7 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
 ) -> None:
     epoch_data = _real_epoch_data()
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=_view,
     )
@@ -362,7 +344,7 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
 def test_real_preview_rejects_invalid_split_amount() -> None:
     epoch_data = _real_epoch_data()
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=_view,
     )
@@ -390,7 +372,7 @@ def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train() ->
         for item in epoch_data.get_epoch_window_provenance()
     )
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=_view,
     )
@@ -483,7 +465,7 @@ def test_real_preview_cancel_inside_allocator_rolls_back_generator_state(
         return generator
 
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=generator_factory,
         get_publication=_view,
     )
@@ -530,7 +512,7 @@ def test_real_preview_does_not_publish_when_cancelled_just_after_generation(
         assert publisher.cancel_preview("cancel-after-generation") is True
 
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: _CompletingDatasetGenerator(
             epoch_data, config, on_complete=cancel_after_generate
         ),
@@ -552,7 +534,7 @@ def test_preview_completion_claim_linearizes_late_cancellation(
 ) -> None:
     epoch_data = _real_epoch_data()
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: _CompletingDatasetGenerator(
             epoch_data, config, on_complete=lambda: None
         ),
@@ -599,9 +581,8 @@ def test_preview_completion_claim_linearizes_late_cancellation(
 
 
 def test_stale_context_request_fails_before_reading_epoch_data() -> None:
-    dataset = _DatasetState(_EpochData())
     publisher = DatasetSplitPreviewPublisher(
-        dataset=dataset,
+        get_epoch_data=lambda: pytest.fail("A stale request read the current epoch"),
         generator_factory=_unexpected_generation,
         get_publication=lambda: _view(generation=5),
     )
@@ -609,14 +590,12 @@ def test_stale_context_request_fails_before_reading_epoch_data() -> None:
     with pytest.raises(PreconditionError, match="changed"):
         publisher.publish_context(DatasetSplitContextRequest(publication_generation=4))
 
-    assert dataset.read_count == 0
-
 
 def test_generation_change_discards_preview_rows() -> None:
     publications = iter((_view(4), _view(5)))
     epoch_data = _real_epoch_data()
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=lambda: next(publications),
     )
@@ -637,7 +616,7 @@ def test_duplicate_active_preview_request_id_is_rejected() -> None:
     epoch_data = _real_epoch_data()
 
     publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
+        get_epoch_data=lambda: epoch_data,
         generator_factory=lambda config: _BlockingDatasetGenerator(
             epoch_data,
             config,

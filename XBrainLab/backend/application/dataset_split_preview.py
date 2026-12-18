@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from threading import Lock
@@ -10,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.splitting.allocation import DatasetGenerator, generated_datasets
 from XBrainLab.backend.splitting.audit import (
     audit_generated_splits,
@@ -381,11 +383,11 @@ class DatasetSplitPreviewPublisher:
     def __init__(
         self,
         *,
-        dataset: Any,
+        get_epoch_data: Callable[[], Epochs | None],
         generator_factory: Callable[[DataSplittingConfig], DatasetGenerator],
         get_publication: Callable[[], ApplicationViewPublication],
     ) -> None:
-        self._dataset = dataset
+        self._get_epoch_data = get_epoch_data
         self._generator_factory = generator_factory
         self._get_publication = get_publication
         self._active_lock = Lock()
@@ -402,7 +404,7 @@ class DatasetSplitPreviewPublisher:
         self._validate_generation(
             request.publication_generation, self._get_publication()
         )
-        epoch_data = self._dataset.get_epoch_data()
+        epoch_data = self._get_epoch_data()
         context = self._copy_context(epoch_data)
         after = self._get_publication()
         self._validate_generation(request.publication_generation, after)
@@ -422,7 +424,7 @@ class DatasetSplitPreviewPublisher:
         self._validate_generation(
             request.publication_generation, self._get_publication()
         )
-        epoch_data = self._dataset.get_epoch_data()
+        epoch_data = self._get_epoch_data()
         if epoch_data is None:
             raise PreconditionError(
                 "Create EEG epochs before previewing training-data splits."
@@ -523,29 +525,30 @@ class DatasetSplitPreviewPublisher:
             return True
 
     @staticmethod
-    def _copy_context(epoch_data: Any | None) -> DatasetSplitContext:
+    def _copy_context(epoch_data: Epochs | None) -> DatasetSplitContext:
         if epoch_data is None:
             return DatasetSplitContext(epoch_available=False)
-        subject_map = _safe_group_map(epoch_data, "get_subject_map")
-        session_map = _safe_group_map(epoch_data, "get_session_map")
-        label_map = getattr(epoch_data, "label_map", {}) or {}
-        label_count = len(label_map) if hasattr(label_map, "__len__") else 0
-        trial_count = _safe_trial_count(epoch_data)
-        trial_group_count = _safe_trial_group_count(epoch_data, trial_count)
+        subjects = epoch_data.get_subject_list()
+        sessions = epoch_data.get_session_list()
+        groups = np.asarray(epoch_data.get_trial_group_list())
+        labels = _choices_from_keys(epoch_data.get_label_map())
+        trial_count = epoch_data.get_data_length()
         return DatasetSplitContext(
             epoch_available=True,
-            subject_count=len(subject_map),
-            session_count=len(session_map),
-            label_count=max(0, int(label_count)),
+            subject_count=len(epoch_data.get_subject_map()),
+            session_count=len(epoch_data.get_session_map()),
+            label_count=len(labels),
             trial_count=trial_count,
-            trial_group_count=trial_group_count,
+            trial_group_count=len(np.unique(groups))
+            if groups.ndim == 1
+            else trial_count,
             minimum_subject_trial_group_count=_minimum_subject_group_count(
-                epoch_data, "get_trial_group_list"
+                subjects, groups
             ),
             minimum_subject_session_count=_minimum_subject_group_count(
-                epoch_data, "get_session_list"
+                subjects, sessions
             ),
-            label_choices=_choices_from_keys(label_map),
+            label_choices=labels,
         )
 
     @staticmethod
@@ -566,14 +569,6 @@ class DatasetSplitPreviewPublisher:
 def _validate_generation(value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError("publication_generation must be a positive integer")
-
-
-def _safe_group_map(epoch_data: Any, method_name: str) -> Mapping[Any, Any]:
-    method = getattr(epoch_data, method_name, None)
-    if not callable(method):
-        return {}
-    value = method()
-    return value if isinstance(value, Mapping) else {}
 
 
 def _choices_from_keys(mapping: Mapping[Any, Any]) -> tuple[DatasetSplitChoice, ...]:
@@ -597,51 +592,13 @@ def _choices_from_keys(mapping: Mapping[Any, Any]) -> tuple[DatasetSplitChoice, 
     )
 
 
-def _safe_trial_count(epoch_data: Any) -> int:
-    get_length = getattr(epoch_data, "get_data_length", None)
-    if callable(get_length):
-        return _non_negative_count(get_length(), "trial")
-    data = getattr(epoch_data, "data", ())
-    try:
-        return max(0, len(data))
-    except TypeError:
-        return 0
-
-
-def _safe_trial_group_count(epoch_data: Any, trial_count: int) -> int:
-    get_groups = getattr(epoch_data, "get_trial_group_list", None)
-    if not callable(get_groups):
-        return trial_count
-    try:
-        groups = np.asarray(get_groups())
-        if groups.ndim != 1:
-            return trial_count
-        return _non_negative_count(len(set(groups.tolist())), "trial group")
-    except (AttributeError, TypeError, ValueError):
-        return trial_count
-
-
-def _minimum_subject_group_count(epoch_data: Any, getter_name: str) -> int:
-    subject_getter = getattr(epoch_data, "get_subject_list", None)
-    group_getter = getattr(epoch_data, getter_name, None)
-    if not callable(subject_getter) or not callable(group_getter):
-        return 0
-    subjects = np.asarray(subject_getter())
-    groups = np.asarray(group_getter())
+def _minimum_subject_group_count(subjects: np.ndarray, groups: np.ndarray) -> int:
     if subjects.ndim != 1 or groups.shape != subjects.shape or not len(subjects):
         return 0
-    return min(
-        len(np.unique(groups[subjects == subject])) for subject in np.unique(subjects)
-    )
-
-
-def _non_negative_count(value: Any, field_name: str) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} count must be a non-negative integer")
-    converted = int(value)
-    if converted < 0:
-        raise ValueError(f"{field_name} count must be a non-negative integer")
-    return converted
+    by_subject: defaultdict[int, set[int]] = defaultdict(set)
+    for subject, group in zip(subjects, groups, strict=True):
+        by_subject[subject].add(group)
+    return min(map(len, by_subject.values()))
 
 
 def _validate_materialization_digest(value: str) -> None:

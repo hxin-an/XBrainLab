@@ -30,11 +30,6 @@ from XBrainLab.ui.interaction_outcome import (
 )
 
 if TYPE_CHECKING:
-    from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitContext,
-        DatasetSplitPreviewPublication,
-        DatasetSplitPreviewRequest,
-    )
     from XBrainLab.backend.application.epoch_context import EpochDialogContext
     from XBrainLab.backend.application.evaluation_render import (
         EvaluationRenderPublication,
@@ -248,19 +243,6 @@ class CommandReviewContext:
 
     capability: CommandCapability
     publication_generation: int
-
-
-@dataclass(frozen=True)
-class DatasetSplitDialogBinding:
-    """Detached context and application callbacks required by the split dialog."""
-
-    split_context: DatasetSplitContext
-    publication_generation: int
-    preview_provider: Callable[
-        [DatasetSplitPreviewRequest],
-        DatasetSplitPreviewPublication,
-    ]
-    preview_canceller: Callable[[str], bool]
 
 
 _P = ParamSpec("_P")
@@ -751,42 +733,6 @@ def get_preprocess_render_publication(
     if not isinstance(publication, PreprocessRenderPublication):
         raise TypeError("Application runtime returned an invalid Preprocess render")
     return publication
-
-
-def get_dataset_split_dialog_binding(
-    context: Any,
-    *,
-    publication_generation: int,
-    runtime: ApplicationUiRuntime | None = None,
-) -> DatasetSplitDialogBinding | None:
-    """Bind detached split context and preview callbacks to one generation."""
-    from XBrainLab.backend.application.dataset_split_preview import (  # noqa: PLC0415
-        DatasetSplitContextPublication,
-        DatasetSplitContextRequest,
-    )
-
-    application_runtime = resolve_application_port(context, runtime)
-    if application_runtime is None:
-        return None
-
-    request = DatasetSplitContextRequest(
-        publication_generation=publication_generation,
-    )
-    publication = application_runtime.get_dataset_split_context(request)
-    if not isinstance(publication, DatasetSplitContextPublication):
-        raise TypeError("Application runtime returned an invalid dataset split context")
-    if (
-        publication.request != request
-        or publication.generation != publication_generation
-    ):
-        raise ValueError("Dataset split context does not match the reviewed generation")
-
-    return DatasetSplitDialogBinding(
-        split_context=publication.context,
-        publication_generation=publication.generation,
-        preview_provider=application_runtime.get_dataset_split_preview,
-        preview_canceller=application_runtime.cancel_dataset_split_preview,
-    )
 
 
 def blocked_reason(capability: CommandCapability | None, fallback: str) -> str:

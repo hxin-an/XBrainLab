@@ -13,7 +13,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     ApplicationError,
     ClearTrainingHistoryCommand,
-    CommandCapability,
     CommandName,
     ConfigureTrainingCommand,
     DiscardTrainingPreparationCommand,
@@ -21,6 +20,10 @@ from XBrainLab.backend.application import (
     SaveDatasetSplitCommand,
     StopTrainingCommand,
     TrainCommand,
+)
+from XBrainLab.backend.application.dataset_split_preview import (
+    DatasetSplitContextPublication,
+    DatasetSplitContextRequest,
 )
 from XBrainLab.backend.application.resource_guard import (
     RISK_BLOCKING,
@@ -43,18 +46,17 @@ from XBrainLab.backend.application.training_submission import (
     model_configuration,
     training_configuration,
 )
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-    DatasetSplitDialogBinding,
     blocked_reason,
     execute_application_command,
     execute_application_command_async,
     get_application_view_publication,
     get_command_review_context,
-    get_dataset_split_dialog_binding,
     is_stale_publication_result,
     published_capability,
 )
@@ -66,7 +68,6 @@ from XBrainLab.ui.components.info_panel import (
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
-    show_alert,
     show_error,
     show_warning,
 )
@@ -147,7 +148,7 @@ class TrainingSidebar(PanelSidebar):
         panel_state = getattr(self.panel, "__dict__", {})
         return panel_state.get(name) if isinstance(panel_state, dict) else None
 
-    def _application_publication(self):
+    def _application_publication(self) -> ApplicationViewPublication | None:
         publication_port = self._panel_port("_publication_port")
         if publication_port is None:
             return None
@@ -351,41 +352,25 @@ class TrainingSidebar(PanelSidebar):
         Saves the reviewed specification; datasets are built when training starts.
         """
         publication = self._application_publication()
-        generate_capability = published_capability(
+        capability = published_capability(
             publication, CommandName.CONFIGURE_DATASET_SPLIT
         )
-        if self._data_splitting_blocked(generate_capability):
+        if publication is None or capability is None or not capability.enabled:
+            message = (
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+                if capability is None
+                else blocked_reason(
+                    capability, "Create EEG epochs before generating training datasets."
+                )
+            )
+            show_warning(self, "Data Splitting Blocked", message)
             return InteractionOutcome.blocked("Data splitting is not available.")
 
-        dialog_binding = self._data_splitting_dialog_context(
-            expected_publication_generation=getattr(publication, "generation", None),
-        )
-        if dialog_binding is None:
+        win = self._split_dialog(publication, suggested_values)
+        if win is None:
             return InteractionOutcome.blocked(
                 "EEG epochs are unavailable for data splitting."
             )
-        saved_specification, requires_reconfigure = self._saved_split_specification(
-            publication
-        )
-        if requires_reconfigure:
-            show_warning(
-                self,
-                "Reconfigure Data Splitting",
-                (
-                    "The saved split configuration is no longer supported. "
-                    "Choose a new split configuration."
-                ),
-            )
-
-        win = DataSplittingDialog(
-            self,
-            split_context=dialog_binding.split_context,
-            publication_generation=dialog_binding.publication_generation,
-            preview_provider=dialog_binding.preview_provider,
-            preview_canceller=dialog_binding.preview_canceller,
-            initial_values=dict(suggested_values or {}),
-            initial_specification=saved_specification,
-        )
         if not win.exec():
             return InteractionOutcome.cancelled("Data splitting was cancelled.")
 
@@ -405,7 +390,7 @@ class TrainingSidebar(PanelSidebar):
             on_result=self._split_saved,
             on_error=self._split_failed,
             busy_target=self,
-            expected_publication_generation=dialog_binding.publication_generation,
+            expected_publication_generation=publication.generation,
         ):
             return InteractionOutcome.accepted("Data splitting settings will be saved.")
 
@@ -418,18 +403,10 @@ class TrainingSidebar(PanelSidebar):
 
     def _split_saved(self, result) -> InteractionOutcome:
         if is_stale_publication_result(result):
-            self._show_message_box(
-                AlertSeverity.WARNING,
-                "Review Data Splitting Again",
-                result.message,
-            )
+            show_warning(self, "Review Data Splitting Again", result.message)
             return InteractionOutcome.blocked(result.message)
         if result.failed:
-            self._show_message_box(
-                AlertSeverity.CRITICAL,
-                "Data Splitting Failed",
-                result.message,
-            )
+            show_error(self, "Data Splitting Failed", result.message)
             return self._interaction_failure_outcome(result)
         self._show_status("Data splitting configuration saved")
         return InteractionOutcome.completed(result.message)
@@ -441,98 +418,68 @@ class TrainingSidebar(PanelSidebar):
             error_info=error,
         )
 
-    def _show_message_box(
+    def _split_dialog(
         self,
-        severity: AlertSeverity,
-        title: str,
-        text: str,
-    ) -> None:
-        show_alert(self, severity=severity, title=title, message=text)
-
-    def _data_splitting_blocked(
-        self,
-        generate_capability: CommandCapability | None,
-    ) -> bool:
-        if generate_capability is None:
-            show_warning(
-                self,
-                "Data Splitting Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return True
-        if generate_capability.enabled:
-            return False
-
-        show_warning(
-            self,
-            "Data Splitting Blocked",
-            blocked_reason(
-                generate_capability,
-                "Create EEG epochs before generating training datasets.",
-            ),
-        )
-        return True
-
-    def _data_splitting_dialog_context(
-        self,
-        *,
-        expected_publication_generation: int | None = None,
-    ) -> DatasetSplitDialogBinding | None:
-        query_port = self._panel_port("_query_port")
-        if query_port is None and expected_publication_generation is not None:
+        publication: ApplicationViewPublication,
+        suggestions: dict[str, str] | None,
+    ) -> DataSplittingDialog | None:
+        """Use the same generation for the reviewed state, context and preview."""
+        query = self._panel_port("_query_port")
+        if query is None:
             return None
+        request = DatasetSplitContextRequest(publication.generation)
         try:
-            if expected_publication_generation is not None:
-                binding = get_dataset_split_dialog_binding(
-                    self,
-                    runtime=query_port,
-                    publication_generation=expected_publication_generation,
-                )
-                if binding is not None and binding.split_context.epoch_available:
-                    return binding
+            result = query.get_dataset_split_context(request)
         except ApplicationError as exc:
-            diagnostics = getattr(exc, "diagnostics", {}) or {}
-            stale_context = "requested_generation" in diagnostics and any(
-                key in diagnostics
+            stale = "requested_generation" in exc.diagnostics and any(
+                key in exc.diagnostics
                 for key in (
                     "current_generation",
                     "before_generation",
                     "after_generation",
                 )
             )
-            show_warning(
-                self,
-                (
-                    "Review Data Splitting Again"
-                    if stale_context
-                    else "Data Splitting Blocked"
-                ),
-                str(exc),
-            )
+            title = "Review Data Splitting Again" if stale else "Data Splitting Blocked"
+            show_warning(self, title, str(exc))
             return None
         except (TypeError, ValueError):
-            pass
-        show_warning(
-            self, "Data Splitting Blocked", CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-        )
-        return None
+            result = None
+        if not (
+            isinstance(result, DatasetSplitContextPublication)
+            and result.request == request
+            and result.generation == publication.generation
+            and result.context.epoch_available
+        ):
+            show_warning(
+                self,
+                "Data Splitting Blocked",
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+            )
+            return None
 
-    @staticmethod
-    def _saved_split_specification(
-        publication: Any,
-    ) -> tuple[DatasetSplitSpecification | None, bool]:
-        state = getattr(publication, "state", None)
-        dataset = getattr(state, "dataset", None)
-        raw_specification = getattr(dataset, "split_specification", None)
-        if not isinstance(raw_specification, dict) or not raw_specification:
-            return None, False
-        try:
-            specification = DatasetSplitSpecification.from_payload(raw_specification)
-            # Reject old split rules before filling controls with an invalid draft.
-            specification.to_config()
-        except (TypeError, ValueError):
-            return None, True
-        return specification, False
+        saved = publication.state.dataset.split_specification
+        specification = None
+        if isinstance(saved, dict) and saved:
+            try:
+                parsed = DatasetSplitSpecification.from_payload(saved)
+                parsed.to_config()
+                specification = parsed
+            except (TypeError, ValueError):
+                show_warning(
+                    self,
+                    "Reconfigure Data Splitting",
+                    "The saved split configuration is no longer supported. "
+                    "Choose a new split configuration.",
+                )
+        return DataSplittingDialog(
+            self,
+            split_context=result.context,
+            publication_generation=publication.generation,
+            preview_provider=query.get_dataset_split_preview,
+            preview_canceller=query.cancel_dataset_split_preview,
+            initial_values=suggestions,
+            initial_specification=specification,
+        )
 
     def select_model(
         self,

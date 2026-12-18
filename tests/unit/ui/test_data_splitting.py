@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.split_data import split_epochs
 from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
     split_config_payload,
@@ -27,6 +27,7 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublisher,
     DatasetSplitPreviewRow,
 )
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
@@ -647,24 +648,27 @@ class TestDataSplittingPreviewDialogSplitters:
         generation_started = threading.Event()
         interrupted = threading.Event()
 
-        class BlockingGenerator:
+        epochs = split_epochs(stride=64)
+
+        class BlockingGenerator(DatasetGenerator):
             def generate(self):
                 generation_started.set()
                 if not interrupted.wait(timeout=3):
                     raise TimeoutError("Preview cancellation did not reach generator")
-                raise KeyboardInterrupt
+                return super().generate()
 
             def set_interrupt(self):
+                super().set_interrupt()
                 interrupted.set()
 
-        def delayed_factory(_config):
+        def delayed_factory(config):
             factory_entered.set()
             if not release_factory.wait(timeout=3):
                 raise TimeoutError("Preview factory was not released")
-            return BlockingGenerator()
+            return BlockingGenerator(epochs, config)
 
         publisher = DatasetSplitPreviewPublisher(
-            dataset=SimpleNamespace(get_epoch_data=lambda: SimpleNamespace()),
+            get_epoch_data=lambda: epochs,
             generator_factory=delayed_factory,
             get_publication=lambda: detached_publication(
                 generation=dlg.publication_generation
