@@ -25,7 +25,7 @@ from XBrainLab.backend.application.owned_work import (
 from .choices import VALUE_DECISION_FIELDS
 from .path_identity import (
     CanonicalPathIdentityScope,
-    deduplicate_resolved_paths,
+    lexical_path_identity,
     resolved_path_identity,
     resolved_path_value,
 )
@@ -146,25 +146,13 @@ def build_review_content_identity(
         eeg_parser_dependencies,
         path_identity_scope=path_identity_scope,
     )
-    roles_by_identity = {
-        _path_key(path, path_identity_scope=path_identity_scope): (
-            path,
-            "selected_eeg",
-        )
-        for path in selected_paths
-    }
+    # Hash reuse requires the exact reviewed file, even on case-sensitive NTFS.
+    roles_by_path = dict.fromkeys(selected_paths, "selected_eeg")
     for dependency_binding in parser_dependencies:
         for path in dependency_binding["dependencies"]:
-            roles_by_identity.setdefault(
-                _path_key(path, path_identity_scope=path_identity_scope),
-                (path, "eeg_parser_dependency"),
-            )
+            roles_by_path.setdefault(path, "eeg_parser_dependency")
     for binding in bindings:
-        path = binding["path"]
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "label_carrier"),
-        )
+        roles_by_path.setdefault(binding["path"], "label_carrier")
     for role, paths in (
         ("bids_events_json", bids_events_json_files),
         ("bids_eeg_json", bids_eeg_json_files),
@@ -172,20 +160,16 @@ def build_review_content_identity(
     ):
         for raw_path in paths:
             path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-            roles_by_identity.setdefault(
-                _path_key(path, path_identity_scope=path_identity_scope), (path, role)
-            )
+            roles_by_path.setdefault(path, role)
     admitted_identities = _normalized_admitted_file_identities(
         admitted_file_identities,
         path_identity_scope=path_identity_scope,
     )
 
-    identity_requests: list[tuple[Path, str, Mapping[str, Any] | None]] = []
-    for path_identity in sorted(roles_by_identity):
-        path, role = roles_by_identity[path_identity]
-        identity_requests.append(
-            (Path(path), role, admitted_identities.get(path_identity))
-        )
+    identity_requests: list[tuple[Path, str, Mapping[str, Any] | None]] = [
+        (Path(path), roles_by_path[path], admitted_identities.get(path))
+        for path in sorted(roles_by_path, key=lexical_path_identity)
+    ]
     files = _content_file_identities(
         identity_requests,
         resource_reader=resource_reader,
@@ -383,11 +367,6 @@ def _content_file_identity(
     admitted_identity: Mapping[str, Any] | None = None,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> dict[str, Any]:
-    path_identity = (
-        resource_reader.canonical_key(path)
-        if resource_reader is not None and resource_reader.admits(path)
-        else _path_key(path, path_identity_scope=path_identity_scope)
-    )
     path_value = _path_value(
         path,
         path_identity_scope=(
@@ -408,8 +387,7 @@ def _content_file_identity(
     # files that belong to its exact admitted scope.
     guard = (
         resource_reader.guard([path], purpose="reviewed label content fingerprint")
-        if resource_reader is not None
-        and path_identity in resource_reader.admitted_files
+        if resource_reader is not None and resource_reader.admits(path)
         else nullcontext()
     )
     try:
@@ -532,10 +510,6 @@ def _normalized_admitted_file_identities(
     result: dict[str, dict[str, int | str]] = {}
     for raw_path, identity in (identities or {}).items():
         path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        path_identity = _path_key(
-            path,
-            path_identity_scope=path_identity_scope,
-        )
         file_bytes = identity.get("file_bytes")
         sha256 = str(identity.get("sha256") or "").strip().lower()
         if (
@@ -552,7 +526,7 @@ def _normalized_admitted_file_identities(
                     "path": path,
                 },
             )
-        result[path_identity] = {"file_bytes": file_bytes, "sha256": sha256}
+        result[path] = {"file_bytes": file_bytes, "sha256": sha256}
     return result
 
 
@@ -641,18 +615,11 @@ def _normalized_paths(
     *,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> list[str]:
-    if path_identity_scope is not None:
-        deduplicated = list(
-            dict.fromkeys(
-                path_identity_scope.value(path)
-                for raw_path in paths
-                if (path := str(raw_path).strip())
-            )
-        )
-    else:
-        deduplicated = deduplicate_resolved_paths(
-            path for raw_path in paths if (path := str(raw_path).strip())
-        )
+    deduplicated = {
+        _path_value(path, path_identity_scope=path_identity_scope)
+        for raw_path in paths
+        if (path := str(raw_path).strip())
+    }
     return sorted(
         deduplicated,
         key=lambda path: (
@@ -762,20 +729,16 @@ def _identity_files(
             path,
             path_identity_scope=path_identity_scope,
         )
-        path_identity = _path_key(
-            path_value,
-            path_identity_scope=path_identity_scope,
-        )
-        if path_identity in seen:
+        if path_value in seen:
             continue
-        seen.add(path_identity)
+        seen.add(path_value)
         normalized = {
             "path": path_value,
             "role": str(row.get("role") or "label_carrier"),
             "file_bytes": row.get("file_bytes"),
             "sha256": str(row.get("sha256") or ""),
         }
-        result.append((path_identity, normalized))
+        result.append((lexical_path_identity(path_value), normalized))
     return [
         row
         for _identity, row in sorted(
@@ -1003,8 +966,9 @@ def _path_key(
     *,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> str:
+    # Preserve the version 3 digest representation independently of IO paths.
     if path_identity_scope is not None:
-        return path_identity_scope.identity(path)
+        return lexical_path_identity(path_identity_scope.value(path))
     return resolved_path_identity(path)
 
 

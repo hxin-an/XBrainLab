@@ -19,7 +19,7 @@ from .parsed_cache import (
 )
 from .path_identity import (
     normalized_path_identity,
-    resolved_path_identity,
+    resolved_path_value,
 )
 
 # Recording fields in review and recipe order, paired with their BIDS entities.
@@ -195,7 +195,7 @@ def bids_summary(
             on_metadata_checkpoint()
 
     def is_admitted(path: Path) -> bool:
-        return admitted is None or resolved_path_identity(path) in admitted
+        return admitted is None or resolved_path_value(path) in admitted
 
     @contextmanager
     def read_unit(path: Path | None) -> Iterator[None]:
@@ -465,7 +465,7 @@ def _canonical_path_keys(
 ) -> set[str] | None:
     if values is None:
         return None
-    return {resolved_path_identity(Path(value)) for value in values}
+    return {resolved_path_value(Path(value)) for value in values}
 
 
 def _available_regular_file(
@@ -482,7 +482,7 @@ def _available_regular_file(
         return None
     if not resolved.is_relative_to(containment_root):
         return None
-    if admitted is not None and resolved_path_identity(resolved) not in admitted:
+    if admitted is not None and resolved_path_value(resolved) not in admitted:
         return None
     return resolved if resolved.is_file() else None
 
@@ -501,7 +501,7 @@ def _restrict_bids_layout_to_admitted_files(
         events_file = str(row.get("events_file") or "")
         if admitted_metadata is not None and (
             events_file
-            and resolved_path_identity(Path(events_file)) not in admitted_events
+            and resolved_path_value(Path(events_file)) not in admitted_events
         ):
             row["events_file"] = ""
         channels_file = str(row.get("channels_file") or "")

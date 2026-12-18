@@ -46,7 +46,7 @@ from .metadata import (
     metadata_for_file as _metadata_for_file,
 )
 from .pairing import label_mapping_key
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value
 from .resource_reader import AdmittedResourceReader
 
 _BIDS_DATATYPES = {"eeg", "ieeg", "meg", "beh"}
@@ -179,7 +179,7 @@ class _ScanBudget:
 
     def claim_file(self, path: Path) -> bool:
         """Count one unique file against the shared discovery budget."""
-        resolved = lexical_path_identity(path)
+        resolved = absolute_path_value(path)
         if resolved in self._counted_files:
             return True
         if self.files_collected >= self.max_files:
@@ -211,7 +211,7 @@ class _ScanBudget:
 
     def directory_entries(self, path: Path) -> list[Path]:
         """Return a sorted, bounded slice of one directory iterator."""
-        cache_key = lexical_path_identity(path)
+        cache_key = absolute_path_value(path)
         if not self.retains_directory_identity(path):
             return []
         cached = self._directory_cache.get(cache_key)
@@ -252,7 +252,7 @@ class _ScanBudget:
 
     def retains_directory_identity(self, path: Path) -> bool:
         """Retain one directory identity so children need no repeated realpath."""
-        key = lexical_path_identity(path)
+        key = absolute_path_value(path)
         try:
             status = path.lstat()
             observed = (
@@ -279,7 +279,7 @@ class _ScanBudget:
 
     def retained_directory_identity_is_current(self, path: Path) -> bool:
         """Recheck a retained directory without silently retaining a new one."""
-        key = lexical_path_identity(path)
+        key = absolute_path_value(path)
         retained = self._directory_identities.get(key)
         if retained is None:
             return False

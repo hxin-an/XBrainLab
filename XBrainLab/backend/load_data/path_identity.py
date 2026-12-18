@@ -32,34 +32,26 @@ class ScanPathMatch:
 class CanonicalPathIdentityScope:
     """Canonical values retained only for one verified admission scope."""
 
-    values_by_lexical_path: dict[str, str]
+    paths: frozenset[str]
 
     @classmethod
     def from_admitted_paths(
         cls,
         paths: Iterable[Any],
     ) -> CanonicalPathIdentityScope:
-        """Retain paths already canonicalized by discovery or admission."""
-        values: dict[str, str] = {}
-        for value in paths:
-            text = str(value).strip()
-            if not text:
-                continue
-            canonical = os.path.normpath(
-                os.path.abspath(os.path.expanduser(text)),
-            )
-            values[lexical_path_identity(canonical)] = canonical
-        return cls(values_by_lexical_path=values)
-
-    def contains(self, value: Any) -> bool:
-        return lexical_path_identity(value) in self.values_by_lexical_path
+        """Keep distinct spellings on case-sensitive volumes."""
+        return cls(frozenset(absolute_path_value(p) for p in paths if str(p).strip()))
 
     def value(self, value: Any) -> str:
-        lexical = lexical_path_identity(value)
-        return self.values_by_lexical_path.get(lexical) or resolved_path_value(value)
+        lexical = absolute_path_value(value)
+        if lexical in self.paths and ".." not in Path(value).parts:
+            return lexical
+        return resolved_path_value(value)
 
-    def identity(self, value: Any) -> str:
-        return _native_path_key(self.value(value))
+
+def absolute_path_value(value: Any) -> str:
+    """Absolute spelling without case folding or filesystem access."""
+    return os.path.abspath(os.path.expanduser(str(value)))
 
 
 def path_basename(value: str) -> str:
@@ -129,11 +121,7 @@ def _native_path_key(path: str) -> str:
 
 def lexical_path_identity(value: Any) -> str:
     """Compare a native path without walking the filesystem."""
-    return _native_path_key(
-        os.path.normpath(
-            os.path.abspath(os.path.expanduser(str(value))),
-        )
-    )
+    return _native_path_key(absolute_path_value(value))
 
 
 def resolved_path_value(value: Any) -> str:

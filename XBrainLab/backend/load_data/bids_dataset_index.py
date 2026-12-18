@@ -23,7 +23,7 @@ from .bids_resources import (
 )
 from .formats import SUPPORTED_EEG_EXTENSIONS
 from .metadata import extract_bids_entity, relative_text
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value
 
 if TYPE_CHECKING:
     from .scan import _ScanBudget
@@ -785,7 +785,7 @@ def _is_projected_bids_eeg_resource(path: Path, root: Path) -> bool:
 def _path_key(path: Path) -> str:
     # Indexed paths and inheritance candidates are already anchored below the
     # canonical selected root. Avoid another NTFS lstat chain for every lookup.
-    return lexical_path_identity(path)
+    return absolute_path_value(path)
 
 
 def _unique_sorted(values: Iterable[str | Path]) -> tuple[str, ...]:

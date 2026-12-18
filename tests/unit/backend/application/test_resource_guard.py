@@ -219,7 +219,7 @@ def test_brainvision_dependency_accounting_resolves_paths_linearly(
         copy = tmp_path / f"run-{index}.vhdr"
         copy.write_bytes(header.read_bytes())
         paths.append(str(copy))
-    original = import_resource_estimation.resolved_path_identity
+    original = import_resource_estimation.resolved_path_value
     calls = 0
 
     def counted(path):
@@ -227,7 +227,7 @@ def test_brainvision_dependency_accounting_resolves_paths_linearly(
         calls += 1
         return original(path)
 
-    monkeypatch.setattr(import_resource_estimation, "resolved_path_identity", counted)
+    monkeypatch.setattr(import_resource_estimation, "resolved_path_value", counted)
     estimate = import_resource_estimation.estimate_dataset_ram(paths)
     assert estimate["raw_eeg_bytes"] == 16 * 2 * 1_000 * 8
     assert estimate["eeg_path_count"] == 16

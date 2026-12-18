@@ -31,7 +31,7 @@ from .file_observation import (
     content_probe_sha256,
     open_stable_file,
 )
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value
 
 DEFAULT_PARSED_CACHE_MAX_ENTRIES = 128
 DEFAULT_PARSED_CACHE_MAX_RETAINED_BYTES = 32 * 1024 * 1024
@@ -433,7 +433,7 @@ def _path_identity(path: Path) -> FileObservation:
 
 
 def _canonical_path(path: Path) -> str:
-    return lexical_path_identity(path)
+    return absolute_path_value(path)
 
 
 def _parser_contract(parser_id: str, schema_version: int) -> tuple[str, int]:

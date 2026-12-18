@@ -20,7 +20,7 @@ from XBrainLab.backend.utils.filesystem_identity import (
 )
 
 from .parsed_cache import default_parsed_content_cache
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
@@ -76,7 +76,7 @@ def _index_json(paths: Iterable[Path], *, eeg: bool = False) -> _JsonIndex:
     for path in paths:
         if not is_sidecar(path):
             continue
-        result.setdefault(lexical_path_identity(path.parent), []).append(
+        result.setdefault(absolute_path_value(path.parent), []).append(
             (path, _bids_filename_entities(path.name))
         )
     for entries in result.values():
@@ -91,7 +91,7 @@ def _matching_sidecars(
 ) -> Iterator[Path]:
     """Match entities within each level, in the caller's inheritance order."""
     entities = _bids_filename_entities(path.name)
-    for key in dict.fromkeys(map(lexical_path_identity, directories)):
+    for key in dict.fromkeys(map(absolute_path_value, directories)):
         for candidate, required in index.get(key, []):
             if required.items() <= entities.items():
                 yield candidate
@@ -100,7 +100,7 @@ def _matching_sidecars(
 def indexed_events_json_by_carrier(
     root: Path, carriers: list[str], sidecars: list[str]
 ) -> dict[str, tuple[str, ...]]:
-    root_key = lexical_path_identity(root)
+    root_key = absolute_path_value(root)
     index = _index_json(map(Path, sidecars))
     result = {}
     for carrier in carriers:
@@ -230,7 +230,7 @@ def bids_eeg_json_resources_by_recording(
     if not root_text:
         return {}
     root = Path(root_text)
-    root_key = lexical_path_identity(root)
+    root_key = absolute_path_value(root)
     available_by_directory = _index_json(
         (Path(str(item)) for item in bids.get("json_sidecar_files", []) or []), eeg=True
     )
@@ -260,7 +260,7 @@ def _bids_inheritance_directories(
     directory = local_directory
     while True:
         directories.append(directory)
-        if lexical_path_identity(directory) == root_key:
+        if absolute_path_value(directory) == root_key:
             return directories
         parent = directory.parent
         if parent == directory:
@@ -492,7 +492,7 @@ class BidsEventsJsonReader:
 
     def candidate_paths_for(self, carrier: Path) -> tuple[Path, ...]:
         """Return the admitted inheritance order captured during discovery."""
-        carrier_key = lexical_path_identity(carrier)
+        carrier_key = absolute_path_value(carrier)
         cached = self.candidates_by_carrier.get(carrier_key)
         if cached is not None:
             candidates = tuple(Path(path) for path in cached)
@@ -510,7 +510,7 @@ class BidsEventsJsonReader:
             )
         by_directory: dict[str, list[Path]] = {}
         for candidate in candidates:
-            by_directory.setdefault(lexical_path_identity(candidate.parent), []).append(
+            by_directory.setdefault(absolute_path_value(candidate.parent), []).append(
                 candidate
             )
         for matching in by_directory.values():
@@ -672,7 +672,7 @@ class BidsEventsJsonReader:
         )
 
     def _path_key(self, path: Path) -> str:
-        lexical = lexical_path_identity(path)
+        lexical = absolute_path_value(path)
         return self.canonical_path_aliases.get(lexical) or _path_key(path)
 
     def diagnostics(self) -> dict[str, Any]:
@@ -878,7 +878,7 @@ def _path_key(path: Path) -> str:
 
 
 def _canonical_path_aliases(paths: Iterable[str]) -> dict[str, str]:
-    return {lexical_path_identity(Path(path)): path for path in paths}
+    return {absolute_path_value(Path(path)): path for path in paths}
 
 
 def _normalize_candidate_catalog(
@@ -891,7 +891,7 @@ def _normalize_candidate_catalog(
         normalized = tuple(
             candidate for candidate in candidates if candidate in admitted
         )
-        result[lexical_path_identity(Path(carrier))] = normalized
+        result[absolute_path_value(Path(carrier))] = normalized
     return result
 
 

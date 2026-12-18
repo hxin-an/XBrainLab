@@ -13,9 +13,6 @@ from XBrainLab.backend.load_data.label_resource_reader import (
     AdmittedLabelResourceReader,
     LabelResourceSpec,
 )
-from XBrainLab.backend.load_data.path_identity import (
-    lexical_path_identity,
-)
 from XBrainLab.backend.load_data.resource_label_estimation import (
     SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
 )
@@ -115,7 +112,7 @@ def _normalized_specs(
             raise PreconditionError("Label resource specs must be path-based.")
         spec = raw_spec.normalized()
         # normalized() already resolved the path. Keep the reviewed spelling for I/O.
-        existing = by_path.setdefault(lexical_path_identity(spec.path), spec)
+        existing = by_path.setdefault(spec.path, spec)
         if existing != spec:
             raise PreconditionError(
                 "One label path cannot use conflicting parser configurations.",

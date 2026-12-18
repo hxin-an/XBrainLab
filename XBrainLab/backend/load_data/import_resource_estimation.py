@@ -24,7 +24,7 @@ from .eeglab_set_preflight import (
 from .formats import (
     is_bids_metadata_table,
 )
-from .path_identity import resolved_path_identity
+from .path_identity import resolved_path_value
 from .resource_label_estimation import (
     SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
     create_mat_preflight_read_budget,
@@ -64,7 +64,7 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
         text = str(raw_path).strip()
         if text:
             source = Path(text).expanduser()
-            sources.setdefault(resolved_path_identity(source), str(source))
+            sources.setdefault(resolved_path_value(source), str(source))
     eeglab_headers: dict[str, EeglabSetHeaderInspection] = {}
     dependency_details: dict[str, tuple[str, str]] = {}
     brainvision_headers: dict[str, dict[str, Any]] = {}
@@ -77,9 +77,9 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             continue
         # A link can change between discovery and I/O. Resolve again when
         # caching and consuming a header, never bind it to the discovery key.
-        brainvision_headers[resolved_path_identity(Path(path))] = header
+        brainvision_headers[resolved_path_value(Path(path))] = header
         for dependency in brainvision_parser_dependencies(path):
-            dependency_key = resolved_path_identity(Path(dependency))
+            dependency_key = resolved_path_value(Path(dependency))
             dependency_details[dependency_key] = (
                 path,
                 "brainvision_parser_dependency",
@@ -97,11 +97,11 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             total=eeglab_path_count,
         )
         inspection = inspect_eeglab_set_header(resource_path)
-        eeglab_headers[resolved_path_identity(resource_path)] = inspection
+        eeglab_headers[resolved_path_value(resource_path)] = inspection
         dependency = str(inspection.external_data_file or "").strip()
         if not dependency:
             continue
-        dependency_key = resolved_path_identity(Path(dependency))
+        dependency_key = resolved_path_value(Path(dependency))
         dependency_details[dependency_key] = (
             str(resource_path),
             "eeglab_external_data_dependency",
@@ -123,7 +123,7 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             total=resource_count,
         )
         resource_path = Path(path)
-        resource_key = resolved_path_identity(resource_path)
+        resource_key = resolved_path_value(resource_path)
         suffix = _normalized_suffix(resource_path)
         dependency_detail = dependency_details.get(resource_key)
         if dependency_detail is not None:

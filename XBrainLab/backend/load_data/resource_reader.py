@@ -20,8 +20,8 @@ from .file_observation import (
 )
 from .path_identity import (
     CanonicalPathIdentityScope,
-    lexical_path_identity,
-    resolved_path_identity,
+    absolute_path_value,
+    resolved_path_value,
 )
 
 if TYPE_CHECKING:
@@ -44,18 +44,13 @@ class AdmittedResourceReader:
     admitted_files: dict[str, FileObservation]
     dependent_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
     recording_bounds: dict[str, AdmittedRecordingBounds] = field(default_factory=dict)
-    canonical_path_aliases: dict[str, str] = field(default_factory=dict)
     path_identity_scope: CanonicalPathIdentityScope = field(
         default_factory=lambda: CanonicalPathIdentityScope.from_admitted_paths(()),
     )
 
     def canonical_key(self, path: str | Path) -> str:
         """Return an admitted canonical path without redundant filesystem walks."""
-        resource_path = Path(path)
-        lexical_key = lexical_path_identity(resource_path)
-        return self.canonical_path_aliases.get(
-            lexical_key
-        ) or self.path_identity_scope.identity(resource_path)
+        return self.path_identity_scope.value(path)
 
     def admits(self, path: str | Path) -> bool:
         """Return whether this exact resolved file belongs to the admitted scope."""
@@ -71,19 +66,15 @@ class AdmittedResourceReader:
         path_identity_scope: CanonicalPathIdentityScope | None = None,
     ) -> AdmittedResourceReader:
         requested_paths = [Path(path) for path in paths]
-        canonical_paths = [
-            (
-                path_identity_scope.identity(path)
-                if path_identity_scope is not None
-                and path_identity_scope.contains(path)
-                else resolved_path_identity(path)
-            )
-            for path in requested_paths
-        ]
+        # Identity keys may be case-folded. Only the admitted spelling is a
+        # usable filename on case-sensitive NTFS directories.
         retained_scope = (
             path_identity_scope
-            or CanonicalPathIdentityScope.from_admitted_paths(canonical_paths)
+            or CanonicalPathIdentityScope.from_admitted_paths(
+                resolved_path_value(path) for path in requested_paths
+            )
         )
+        canonical_paths = [retained_scope.value(path) for path in requested_paths]
         expected = set(canonical_paths)
         files = preflight.to_diagnostics().get("files")
         rows = (
@@ -132,10 +123,6 @@ class AdmittedResourceReader:
             recording_bounds=_preflight_recording_bounds(
                 rows, expected, retained_scope
             ),
-            canonical_path_aliases=_canonical_aliases(
-                requested_paths,
-                canonical_paths,
-            ),
             path_identity_scope=retained_scope,
         )
 
@@ -156,7 +143,6 @@ class AdmittedResourceReader:
                 explicit_dependencies,
             ),
             recording_bounds=dict(self.recording_bounds),
-            canonical_path_aliases=dict(self.canonical_path_aliases),
             path_identity_scope=self.path_identity_scope,
         )
 
@@ -239,7 +225,7 @@ class AdmittedResourceReader:
         purpose: str,
     ) -> Iterator[None]:
         """Verify file identity immediately before and after one parser call."""
-        resource_paths = self._expanded_guard_paths(paths)
+        resource_paths, aliases = self._expanded_guard_paths(paths)
         for path in resource_paths:
             self.assert_unchanged(path, purpose=purpose, parse_started=False)
         # Lazy import keeps the identity reader independent at module import
@@ -250,30 +236,40 @@ class AdmittedResourceReader:
         )
 
         verified_identities: dict[str | Path, FileObservation] = {
-            path: self.admitted_files[self.canonical_key(path)]
-            for path in resource_paths
+            str(path): self.admitted_files[str(path)] for path in resource_paths
         }
         with verified_parsed_content_paths(verified_identities):
             yield
+        for alias, admitted_path in aliases:
+            if self.canonical_key(alias) != admitted_path:
+                raise _resource_error(
+                    code="interpretation_resource_changed_after_admission",
+                    message=f"A parser input changed target during {purpose}: {alias}.",
+                    path=alias,
+                    parse_started=True,
+                )
         for path in resource_paths:
             self.assert_unchanged(path, purpose=purpose, parse_started=True)
 
     def _expanded_guard_paths(
         self,
         paths: Iterable[str | Path],
-    ) -> tuple[Path, ...]:
+    ) -> tuple[list[Path], list[tuple[Path, str]]]:
+        aliases: list[tuple[Path, str]] = []
         expanded: list[Path] = []
         seen: set[str] = set()
         pending = [Path(path) for path in paths]
         while pending:
             path = pending.pop(0)
             key = self.canonical_key(path)
+            if absolute_path_value(path) != key or ".." in path.parts:
+                aliases.append((path, key))
             if key in seen:
                 continue
             seen.add(key)
             expanded.append(Path(key))
             pending.extend(Path(item) for item in self.dependent_files.get(key, ()))
-        return tuple(expanded)
+        return expanded, aliases
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -307,7 +303,7 @@ def _preflight_file_bytes(
         file_bytes = row.get("file_bytes")
         if not raw_path or not isinstance(file_bytes, int) or file_bytes < 0:
             continue
-        key = path_identity_scope.identity(raw_path)
+        key = path_identity_scope.value(raw_path)
         if key in expected:
             admitted[key] = file_bytes
     return admitted
@@ -324,8 +320,8 @@ def _preflight_dependencies(
         dependency_text = str(row.get("associated_data_file") or "").strip()
         if not owner_text or not dependency_text:
             continue
-        owner = path_identity_scope.identity(owner_text)
-        dependency = path_identity_scope.identity(dependency_text)
+        owner = path_identity_scope.value(owner_text)
+        dependency = path_identity_scope.value(dependency_text)
         if owner not in admitted or dependency not in admitted:
             continue
         dependencies.setdefault(owner, []).append(dependency)
@@ -356,7 +352,7 @@ def _preflight_recording_bounds(
             or not _is_continuous_recording(row.get("trials"))
         ):
             continue
-        key = path_identity_scope.identity(raw_path)
+        key = path_identity_scope.value(raw_path)
         if key not in admitted:
             continue
         bounds[key] = AdmittedRecordingBounds(
@@ -388,11 +384,9 @@ def _explicit_dependencies(
 ) -> dict[str, tuple[str, ...]]:
     result: dict[str, tuple[str, ...]] = {}
     for raw_owner, raw_dependencies in (dependencies or {}).items():
-        owner = path_identity_scope.identity(raw_owner)
+        owner = path_identity_scope.value(raw_owner)
         dependency_paths = tuple(
-            dict.fromkeys(
-                path_identity_scope.identity(path) for path in raw_dependencies
-            )
+            dict.fromkeys(path_identity_scope.value(path) for path in raw_dependencies)
         )
         missing = [path for path in (owner, *dependency_paths) if path not in admitted]
         if missing:
@@ -529,20 +523,3 @@ def _resource_error(
         **dict(details or {}),
     }
     return PreconditionError(message, diagnostics=diagnostics)
-
-
-def _canonical_aliases(
-    requested_paths: Iterable[Path],
-    canonical_paths: Iterable[str],
-) -> dict[str, str]:
-    """Cache only paths already canonical; symlink aliases remain re-resolved."""
-    aliases: dict[str, str] = {}
-    for requested_path, canonical_path in zip(
-        requested_paths,
-        canonical_paths,
-        strict=True,
-    ):
-        lexical_path = lexical_path_identity(requested_path)
-        if lexical_path == canonical_path:
-            aliases[lexical_path] = canonical_path
-    return aliases

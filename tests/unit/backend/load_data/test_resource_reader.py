@@ -24,6 +24,7 @@ from XBrainLab.backend.application.resource_guard import (
 from XBrainLab.backend.load_data import (
     resource_reader as data_interpretation_resource_reader,
 )
+from XBrainLab.backend.load_data.parsed_cache import parsed_delimited_table
 from XBrainLab.backend.load_data.resource_reader import (
     AdmittedResourceReader,
 )
@@ -261,7 +262,7 @@ def test_reader_reuses_an_admitted_canonical_path_without_resolving_again(
     tmp_path,
     monkeypatch,
 ) -> None:
-    path = (tmp_path / "events.tsv").resolve()
+    path = (tmp_path / "Run-A_events.tsv").resolve()
     path.write_text("onset\tvalue\n0\tleft\n", encoding="utf-8")
     reader = admitted_reader([str(path)], monkeypatch)
     original_resolve = Path.resolve
@@ -288,6 +289,52 @@ def admitted_table_and_replacement(tmp_path, monkeypatch):
     outside.write_text("onset\tvalue\n0\tEVIL\n", encoding="utf-8")
     reader = admitted_reader([str(path)], monkeypatch)
     return reader, path, outside
+
+
+def test_reader_keeps_distinct_case_sensitive_siblings(tmp_path, monkeypatch):
+    first = tmp_path / "Run.tsv"
+    other = tmp_path / "run.tsv"
+    first.write_bytes(b"label\nleft\n")
+    if other.exists():
+        pytest.skip("Case-insensitive filesystem")
+    other.write_bytes(b"label\nrest\n")
+    paths = [str(first), str(other)]
+    preflight = _preflight(paths[:1], monkeypatch)
+    reader = AdmittedResourceReader.from_resource_preflight(paths[:1], preflight)
+    assert not reader.admits(other)
+    with pytest.raises(PreconditionError):
+        AdmittedResourceReader.from_resource_preflight(paths, preflight)
+    with pytest.raises(PreconditionError), reader.guard(paths, purpose="labels"):
+        pytest.fail("unreviewed sibling reached the parser")
+
+    both = admitted_reader(paths, monkeypatch)
+    with both.guard(paths, purpose="labels"):
+        assert [
+            parsed_delimited_table(path, delimiter="\t").dict_rows() for path in paths
+        ] == [[{"label": "left"}], [{"label": "rest"}]]
+
+
+def test_parser_guard_rechecks_alias_even_when_target_was_also_requested(
+    admitted_table_and_replacement,
+):
+    reader, path, outside = admitted_table_and_replacement
+    alias = path.with_name("alias.tsv")
+    try:
+        alias.symlink_to(path)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"symbolic links are unavailable: {exc}")
+
+    with (
+        pytest.raises(PreconditionError) as raised,
+        reader.guard([path, alias], purpose="events table"),
+    ):
+        alias.unlink()
+        alias.symlink_to(outside)
+    assert (
+        raised.value.diagnostics["code"]
+        == "interpretation_resource_changed_after_admission"
+    )
+    assert raised.value.diagnostics["parse_started"] is True
 
 
 def test_reader_rejects_symlink_replacement_without_opening_its_target(

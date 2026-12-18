@@ -27,7 +27,7 @@ from .parsed_cache import (
     open_delimited_rows,
     parsed_json_value,
 )
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value
 from .placement import timestamp_placement_contract_review
 from .public_projection import PUBLIC_EVIDENCE_PREVIEW_LIMIT
 from .resource_reader import AdmittedResourceReader
@@ -1152,4 +1152,4 @@ def _path_key(path: str) -> str:
     # Scan and admission already anchor BIDS paths below the canonical dataset
     # root. Keep equivalent lexical spellings comparable without another
     # filesystem walk for every selected/layout/plan lookup.
-    return lexical_path_identity(path)
+    return absolute_path_value(path)

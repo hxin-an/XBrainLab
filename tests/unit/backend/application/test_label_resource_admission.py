@@ -151,6 +151,12 @@ def test_admission_binds_parser_choices_to_the_exact_reviewed_path(
         session.load(str(other))
     assert rejected.value.diagnostics["code"] == "label_resource_not_admitted"
 
+    sibling = source.with_name("Labels.csv")
+    if not sibling.exists():
+        sibling.write_text("a,b\n3,4\n", encoding="utf-8")
+        with pytest.raises(PreconditionError, match="not admitted"):
+            session.load(str(sibling))
+
     with pytest.raises(PreconditionError) as conflict:
         label_admission_module.admit_label_resources(
             [spec, LabelResourceSpec(str(source), label_field="a")], preflight

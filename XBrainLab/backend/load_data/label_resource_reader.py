@@ -16,10 +16,7 @@ from XBrainLab.backend.load_data import label_loader
 from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from .file_observation import FileObservation
-from .path_identity import (
-    resolved_path_identity,
-    resolved_path_value,
-)
+from .path_identity import resolved_path_value
 from .resource_reader import (
     AdmittedResourceReader,
 )
@@ -140,7 +137,7 @@ class AdmittedLabelResourceReader:
 
     def load(self, path: str) -> Any:
         """Use only the parser settings bound to this exact path at admission."""
-        key = resolved_path_identity(path)
+        key = self._resource_reader.canonical_key(path)
         spec = self._admitted_specs.get(key)
         if spec is None:
             raise PreconditionError(
