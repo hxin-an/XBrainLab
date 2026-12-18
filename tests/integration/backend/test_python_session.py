@@ -96,7 +96,7 @@ def test_reset_approval_cannot_cross_service_replacement(tmp_path):
 
 
 def _bids_import(tmp_path):
-    from tests.integration.backend.test_application_service_workflow import (
+    from tests.integration.backend.interpretation_inputs import (
         _write_bids_eeg_motor_imagery_fixture,
     )
 
