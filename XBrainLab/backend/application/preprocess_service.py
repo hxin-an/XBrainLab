@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import Any
+from typing import Any, TypeVar
 
 from XBrainLab.backend import preprocessor
 from XBrainLab.backend.dataset.recording import Raw
@@ -23,7 +23,10 @@ from XBrainLab.backend.preprocessor.state import (
     PreprocessProductPort,
     PreprocessStep,
 )
-from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
+from XBrainLab.backend.preprocessor.time_epoch import (
+    EpochBoundarySummary,
+    summarize_epoch_boundaries,
+)
 from XBrainLab.backend.utils.check import finite_float_or_none
 
 from .commands import (
@@ -61,6 +64,7 @@ from .state import (
 from .view_publication import ApplicationViewPublication
 
 EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO = 0.01
+_T = TypeVar("_T")
 
 
 def _resample_step(rate: float) -> PreprocessStep:
@@ -256,129 +260,90 @@ class PreprocessCommandService:
         self,
         command: PreprocessCommand,
         *,
-        source_data: Sequence[Any],
+        source_data: Sequence[Raw],
     ) -> tuple[PreparedPreprocessData, HandlerResult]:
         """Prepare one non-raw preprocessing command without publication."""
         operation = PreprocessOperation(command.operation)
-        if operation == PreprocessOperation.BANDPASS:
-            low_freq = self._require(command.low_freq, "low_freq")
-            high_freq = self._require(command.high_freq, "high_freq")
-            self._validate_bandpass(low_freq, high_freq)
-            self._require_frequency_below_nyquist(
-                source_data=source_data,
-                operation=operation,
-                frequency=high_freq,
-                message_prefix="Band-pass filtering up to",
-                cutoff_label="high cutoff",
-                diagnostic_code="bandpass_high_frequency_at_or_above_nyquist",
-            )
-            notch_freqs = [command.notch_freq] if command.notch_freq else None
-            return (
-                self.preprocess.prepare(
-                    source_data,
-                    PreprocessStep(
-                        "Filtering EEG recordings",
-                        preprocessor.Filtering,
-                        (low_freq, high_freq, notch_freqs),
-                    ),
-                ),
-                f"Applied bandpass filter: {low_freq}-{high_freq} Hz.",
-            )
-        if operation == PreprocessOperation.NOTCH:
-            freq = self._require(command.notch_freq, "notch_freq")
-            self._require_frequency_below_nyquist(
-                source_data=source_data,
-                operation=operation,
-                frequency=freq,
-                message_prefix="Notch filtering at",
-                cutoff_label="notch frequency",
-                diagnostic_code="notch_frequency_at_or_above_nyquist",
-            )
-            return (
-                self.preprocess.prepare(
-                    source_data,
-                    PreprocessStep(
-                        "Filtering EEG recordings",
-                        preprocessor.Filtering,
-                        (None, None, [freq]),
-                    ),
-                ),
-                f"Applied notch filter: {freq} Hz.",
-            )
+        if operation == PreprocessOperation.STANDARD:
+            return self._prepare_standard(command, source_data)
         if operation == PreprocessOperation.RESAMPLE:
             rate = self._require(command.rate, "rate")
             self._validate_resampling_rate(rate)
-            return (
-                self.preprocess.prepare(source_data, _resample_step(rate)),
-                f"Resampled data to {rate} Hz.",
-            )
-        if operation == PreprocessOperation.NORMALIZE:
+            step = _resample_step(rate)
+            message = f"Resampled data to {rate} Hz."
+        elif operation == PreprocessOperation.NORMALIZE:
             method = self._require(command.method, "method")
-            return (
-                self.preprocess.prepare(source_data, _normalize_step(method)),
-                self._normalization_result(str(method), source_data),
-            )
-        if operation == PreprocessOperation.REREFERENCE:
-            ref_channels: str | list[str]
+            prepared = self.preprocess.prepare(source_data, _normalize_step(method))
+            return prepared, self._normalization_result(str(method), source_data)
+        elif operation == PreprocessOperation.REREFERENCE:
             if command.channels:
-                ref_channels = command.channels
+                step = _rereference_step(command.channels)
                 method = ", ".join(command.channels)
             else:
                 method = self._require(command.method, "method")
-                ref_channels = "average" if method == "average" else [method]
-            return (
-                self.preprocess.prepare(source_data, _rereference_step(ref_channels)),
-                f"Applied reference: {method}.",
+                step = _rereference_step("average" if method == "average" else [method])
+            message = f"Applied reference: {method}."
+        elif operation == PreprocessOperation.BANDPASS:
+            low = self._require(command.low_freq, "low_freq")
+            high = self._require(command.high_freq, "high_freq")
+            self._validate_bandpass(low, high)
+            self._require_frequency_below_nyquist(source_data, operation, high)
+            notch = [command.notch_freq] if command.notch_freq else None
+            step = PreprocessStep(
+                "Filtering EEG recordings", preprocessor.Filtering, (low, high, notch)
             )
-        if operation == PreprocessOperation.STANDARD:
-            low_freq = command.low_freq if command.low_freq is not None else 4
-            high_freq = command.high_freq if command.high_freq is not None else 40
-            self._validate_bandpass(low_freq, high_freq)
-            if command.rate is not None:
-                self._validate_resampling_rate(command.rate)
-            reference: str | list[str] | None = None
-            if command.channels:
-                is_average = (
-                    len(command.channels) == 1
-                    and command.channels[0].lower() == "average"
-                )
-                reference = "average" if is_average else list(command.channels)
-            following: list[PreprocessStep] = []
-            if command.notch_freq:
-                following.append(
-                    PreprocessStep(
-                        "Applying EEG notch filter",
-                        preprocessor.Filtering,
-                        (None, None, [command.notch_freq]),
-                    )
-                )
-            if command.rate:
-                following.append(_resample_step(command.rate))
-            if reference:
-                following.append(_rereference_step(reference))
-            if command.method:
-                following.append(_normalize_step(command.method))
-            prepared = self.preprocess.prepare(
-                source_data,
+            message = f"Applied bandpass filter: {low}-{high} Hz."
+        elif operation == PreprocessOperation.NOTCH:
+            freq = self._require(command.notch_freq, "notch_freq")
+            self._require_frequency_below_nyquist(source_data, operation, freq)
+            step = PreprocessStep(
+                "Filtering EEG recordings", preprocessor.Filtering, (None, None, [freq])
+            )
+            message = f"Applied notch filter: {freq} Hz."
+        else:
+            raise ValueError(
+                f"Unsupported prepared preprocess operation: {operation.value}"
+            )
+        return self.preprocess.prepare(source_data, step), message
+
+    def _prepare_standard(
+        self,
+        command: PreprocessCommand,
+        source_data: Sequence[Raw],
+    ) -> tuple[PreparedPreprocessData, HandlerResult]:
+        """Preserve filter order and apply the compound command to one private batch."""
+        low = command.low_freq if command.low_freq is not None else 4
+        high = command.high_freq if command.high_freq is not None else 40
+        self._validate_bandpass(low, high)
+        following: list[PreprocessStep] = []
+        if command.notch_freq:
+            following.append(
                 PreprocessStep(
-                    "Applying EEG bandpass filter",
+                    "Applying EEG notch filter",
                     preprocessor.Filtering,
-                    (low_freq, high_freq),
-                ),
-                *following,
+                    (None, None, [command.notch_freq]),
+                )
             )
-            if command.method:
-                message, diagnostics = self._normalization_result(
-                    command.method, source_data
-                )
-                return prepared, (
-                    f"Standard preprocessing applied. {message}",
-                    diagnostics,
-                )
-            return prepared, "Standard preprocessing applied."
-        raise ValueError(
-            f"Unsupported prepared preprocess operation: {operation.value}"
+        if command.rate is not None:
+            self._validate_resampling_rate(command.rate)
+            following.append(_resample_step(command.rate))
+        if command.channels:
+            channels = command.channels
+            average = len(channels) == 1 and channels[0].lower() == "average"
+            following.append(
+                _rereference_step("average" if average else list(channels))
+            )
+        if command.method:
+            following.append(_normalize_step(command.method))
+        first = PreprocessStep(
+            "Applying EEG bandpass filter", preprocessor.Filtering, (low, high)
         )
+        prepared = self.preprocess.prepare(source_data, first, *following)
+        message = "Standard preprocessing applied."
+        if not command.method:
+            return prepared, message
+        detail, diagnostics = self._normalization_result(command.method, source_data)
+        return prepared, (f"{message} {detail}", diagnostics)
 
     @staticmethod
     def _validate_bandpass(low_freq: float, high_freq: float) -> None:
@@ -399,7 +364,7 @@ class PreprocessCommandService:
             )
 
     @staticmethod
-    def _lowest_reliable_sampling_rate(source_data: Sequence[Any]) -> float | None:
+    def _lowest_reliable_sampling_rate(source_data: Sequence[Raw]) -> float | None:
         reliable_rates: list[float] = []
         for data in source_data:
             getter = getattr(data, "get_sfreq", None)
@@ -414,13 +379,9 @@ class PreprocessCommandService:
     @classmethod
     def _require_frequency_below_nyquist(
         cls,
-        *,
-        source_data: Sequence[Any],
+        source_data: Sequence[Raw],
         operation: PreprocessOperation,
-        frequency: Any,
-        message_prefix: str,
-        cutoff_label: str,
-        diagnostic_code: str,
+        frequency: float,
     ) -> None:
         sampling_rate = cls._lowest_reliable_sampling_rate(source_data)
         requested_frequency = finite_float_or_none(frequency)
@@ -430,6 +391,14 @@ class PreprocessCommandService:
             or requested_frequency < sampling_rate / 2
         ):
             return
+        if operation is PreprocessOperation.BANDPASS:
+            message_prefix = "Band-pass filtering up to"
+            cutoff_label = "high cutoff"
+            diagnostic_code = "bandpass_high_frequency_at_or_above_nyquist"
+        else:
+            message_prefix = "Notch filtering at"
+            cutoff_label = "notch frequency"
+            diagnostic_code = "notch_frequency_at_or_above_nyquist"
         nyquist = sampling_rate / 2
         raise PreconditionError(
             f"{message_prefix} {requested_frequency:g} Hz cannot run because the "
@@ -453,7 +422,7 @@ class PreprocessCommandService:
         command: CreateEpochCommand,
         *,
         state: ApplicationStateSnapshot,
-        source_data: Sequence[Any],
+        source_data: Sequence[Raw],
     ) -> tuple[PreparedPreprocessData, HandlerResult]:
         """Validate and materialize epochs against the admitted state snapshot."""
         preprocessed_data = list(source_data)
@@ -467,6 +436,57 @@ class PreprocessCommandService:
             epoch_context=epoch_context,
             effective_event_ids=event_ids,
         )
+        boundary_summary, aliases = self._epoch_inputs(
+            command,
+            preprocessed_data,
+            event_ids,
+            handoff,
+        )
+        prepared = self.preprocess.prepare(
+            source_data,
+            PreprocessStep(
+                "Creating EEG epochs",
+                preprocessor.TimeEpoch,
+                (
+                    command.baseline,
+                    event_ids,
+                    command.t_min,
+                    command.t_max,
+                    bool(boundary_summary.excluded_event_count),
+                ),
+                {"event_label_aliases_by_source": aliases},
+            ),
+            lock_dataset=True,
+        )
+        message = f"Created EEG epochs from {command.t_min}s to {command.t_max}s."
+        applied = self._applied_deferred_normalization_count_for(prepared.data)
+        excluded = boundary_summary.excluded_event_count
+        if not applied and not excluded:
+            return prepared, message
+        diagnostics: dict[str, Any] = {
+            "epoch_boundary_check": boundary_summary.to_diagnostics()
+        }
+        if excluded:
+            message += (
+                f" Excluded {excluded} boundary event(s) that could not contain "
+                "the complete window."
+            )
+        if applied:
+            diagnostics.update(
+                normalization_scope=NORMALIZATION_SCOPE,
+                deferred_normalization_applied_count=applied,
+                recording_statistics_used=False,
+            )
+        return prepared, (message, diagnostics)
+
+    @classmethod
+    def _epoch_inputs(
+        cls,
+        command: CreateEpochCommand,
+        preprocessed_data: list[Raw],
+        event_ids: list[str] | dict[str, int] | None,
+        handoff: dict[str, Any],
+    ) -> tuple[EpochBoundarySummary, list[dict[str, str]] | None]:
         resource_check = ResourceChecker.check_epoch_materialization_safe(
             preprocessed_data,
             selected_event_names=event_ids,
@@ -486,17 +506,15 @@ class PreprocessCommandService:
             tmin=command.t_min,
             tmax=command.t_max,
         )
-        event_label_aliases_by_source = self._event_label_aliases_by_source(
-            handoff,
-            preprocessed_data,
-        )
-        boundary_diagnostics = boundary_summary.to_diagnostics()
+        aliases = cls._event_label_aliases_by_source(handoff, preprocessed_data)
         if boundary_summary.excluded_event_count:
             if boundary_summary.remaining_event_count <= 0:
                 raise PreconditionError(
                     "The selected epoch window exceeds recording bounds for every "
                     "selected event. Shorten the EEG epoch window before continuing.",
-                    diagnostics={"epoch_boundary_check": boundary_diagnostics},
+                    diagnostics={
+                        "epoch_boundary_check": boundary_summary.to_diagnostics()
+                    },
                 )
             if boundary_summary.excluded_ratio > EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO:
                 raise PreconditionError(
@@ -505,46 +523,11 @@ class PreprocessCommandService:
                     f"{boundary_summary.selected_event_count} selected events "
                     "because they are too close to a recording boundary. Shorten "
                     "the epoch window or review the selected events.",
-                    diagnostics={"epoch_boundary_check": boundary_diagnostics},
+                    diagnostics={
+                        "epoch_boundary_check": boundary_summary.to_diagnostics()
+                    },
                 )
-        prepared = self.preprocess.prepare(
-            source_data,
-            PreprocessStep(
-                "Creating EEG epochs",
-                preprocessor.TimeEpoch,
-                (
-                    command.baseline,
-                    event_ids,
-                    command.t_min,
-                    command.t_max,
-                    bool(boundary_summary.excluded_event_count),
-                ),
-                {"event_label_aliases_by_source": event_label_aliases_by_source},
-            ),
-            lock_dataset=True,
-        )
-        message = f"Created EEG epochs from {command.t_min}s to {command.t_max}s."
-        diagnostics: dict[str, Any] = {
-            "epoch_boundary_check": boundary_diagnostics,
-        }
-        if boundary_summary.excluded_event_count:
-            message += (
-                f" Excluded {boundary_summary.excluded_event_count} boundary "
-                "event(s) that could not contain the complete window."
-            )
-        applied = self._applied_deferred_normalization_count_for(prepared.data)
-        if not applied and not boundary_summary.excluded_event_count:
-            return prepared, message
-        if not applied:
-            return prepared, (message, diagnostics)
-        diagnostics.update(
-            {
-                "normalization_scope": NORMALIZATION_SCOPE,
-                "deferred_normalization_applied_count": applied,
-                "recording_statistics_used": False,
-            }
-        )
-        return prepared, (message, diagnostics)
+        return boundary_summary, aliases
 
     def epoch_dialog_context(
         self, publication: ApplicationViewPublication, *, changing: bool
@@ -588,7 +571,7 @@ class PreprocessCommandService:
         self,
         state: ApplicationStateSnapshot,
         *,
-        source_data: list[Any],
+        source_data: list[Raw],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build the one validated epoch setup used by dialog and execution."""
         handoff = self._epoch_handoff_from_state(state)
@@ -711,14 +694,15 @@ class PreprocessCommandService:
     def _event_label_aliases_by_source(
         cls,
         handoff: dict[str, Any],
-        preprocessed_data: list[Any],
+        preprocessed_data: list[Raw],
     ) -> list[dict[str, str]] | None:
         """Resolve reviewed class names without flattening per-run semantics."""
         global_aliases = cls._normalized_event_label_aliases(
             handoff.get("event_label_aliases"),
         )
         aliases_by_source: list[dict[str, str]] = []
-        source_semantics_resolved: list[bool] = []
+        per_run = handoff.get("run_dependent_mapping") is True
+        unresolved = False
         for data in preprocessed_data:
             source_aliases: dict[str, str] | None = None
             getter = getattr(data, "get_runtime_detail", None)
@@ -726,7 +710,7 @@ class PreprocessCommandService:
                 try:
                     hint = getter(EPOCH_HINT_KEY)
                 except Exception as exc:
-                    if handoff.get("run_dependent_mapping") is True:
+                    if per_run:
                         raise PreconditionError(
                             "Creating EEG epochs is unavailable because reviewed "
                             "per-recording class labels could not be read."
@@ -739,14 +723,14 @@ class PreprocessCommandService:
             aliases_by_source.append(
                 dict(source_aliases if source_aliases is not None else global_aliases)
             )
-            source_semantics_resolved.append(
-                bool(aliases_by_source[-1])
-                or cls._source_events_are_already_semantic(data, handoff)
-            )
+            if (
+                per_run
+                and not aliases_by_source[-1]
+                and not cls._source_events_are_already_semantic(data, handoff)
+            ):
+                unresolved = True
 
-        if handoff.get("run_dependent_mapping") is True and any(
-            not resolved for resolved in source_semantics_resolved
-        ):
+        if unresolved:
             raise PreconditionError(
                 "Creating EEG epochs is unavailable because reviewed per-recording "
                 "class labels are incomplete. Review each run's event meanings again."
@@ -800,7 +784,7 @@ class PreprocessCommandService:
     @staticmethod
     def _normalization_result(
         method: str,
-        data_list: Sequence[Any],
+        data_list: Sequence[Raw],
     ) -> tuple[str, dict[str, Any]]:
         raw_count = sum(bool(data.is_raw()) for data in data_list)
         epoch_count = len(data_list) - raw_count
@@ -832,7 +816,7 @@ class PreprocessCommandService:
 
     @staticmethod
     def _applied_deferred_normalization_count_for(
-        data_list: Sequence[Any],
+        data_list: Sequence[Raw],
     ) -> int:
         applied = 0
         for data in data_list:
@@ -850,7 +834,7 @@ class PreprocessCommandService:
         return applied
 
     @staticmethod
-    def _require(value: Any, name: str) -> Any:
+    def _require(value: _T | None, name: str) -> _T:
         if value is None:
             raise PreconditionError(f"{name} is required.")
         return value

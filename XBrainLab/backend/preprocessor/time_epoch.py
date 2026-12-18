@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,7 +11,7 @@ import numpy as np
 
 from XBrainLab.backend.dataset.recording import Raw
 
-from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
+from ..dataset.epochs import attach_raw_event_epochs
 from .base import PreprocessBase, checked_recordings
 from .epoch_validation import (
     epoch_event_selection,
@@ -159,6 +158,9 @@ class TimeEpoch(PreprocessBase):
         aliases_by_source = self._validated_aliases_by_source(
             event_label_aliases_by_source
         )
+        description = self.get_preprocess_desc(
+            baseline, selected_event_names, tmin, tmax, allow_boundary_drop
+        )
         recordings = checked_recordings(
             self.preprocessed_data_list, "Creating EEG epochs"
         )
@@ -174,15 +176,7 @@ class TimeEpoch(PreprocessBase):
                 allow_boundary_drop,
                 event_label_aliases=aliases,
             )
-            preprocessed_data.add_preprocess(
-                self.get_preprocess_desc(
-                    baseline,
-                    selected_event_names,
-                    tmin,
-                    tmax,
-                    allow_boundary_drop,
-                )
-            )
+            preprocessed_data.add_preprocess(description)
         return Normalize.apply_pending_to_epochs(self.preprocessed_data_list)
 
     def _data_preprocess(
@@ -196,52 +190,13 @@ class TimeEpoch(PreprocessBase):
         *,
         event_label_aliases: Mapping[str, str] | None = None,
     ):
-        """Segments a single raw data instance into time-locked epochs.
-
-        Args:
-            preprocessed_data: The raw data instance to epoch.
-            baseline: Baseline correction window, or ``None``.
-            selected_event_names: Event names to include, or ``None``
-                to include all.
-            tmin: Epoch start time relative to event onset, in seconds.
-            tmax: Epoch end time relative to event onset, in seconds.
-
-        Raises:
-            ValueError: If no matching events are found or the data is
-                already epoched.
-
-        """
-        raw_events, raw_event_id = preprocessed_data.get_event_list()
-
-        selection_mask, selected_event_id = epoch_event_selection(
-            raw_events, raw_event_id, selected_event_names
+        """Epoch this recording only after event selection and boundary review."""
+        selected_events, selected_event_id = self._selected_events(
+            preprocessed_data, selected_event_names, event_label_aliases
         )
-        selected_events = raw_events[selection_mask]
-
-        if len(selected_events) == 0:
-            available = list(raw_event_id.keys())
-            raise ValueError(
-                f"No event markers found. Selected: {selected_event_names}. "
-                f"Available: {available}",
-            )
-
-        if not preprocessed_data.is_raw():
-            raise ValueError(
-                "Data is already epoched. Cannot perform TimeEpoch on epoched data.",
-            )
-
-        selected_events, selected_event_id = self._apply_event_label_aliases(
-            selected_events,
-            selected_event_id,
-            event_label_aliases,
-        )
-
         mne_raw = preprocessed_data.get_mne()
         boundary_drop_count = self._boundary_drop_count(
-            mne_raw,
-            selected_events,
-            tmin=tmin,
-            tmax=tmax,
+            mne_raw, selected_events, tmin=tmin, tmax=tmax
         )
         if boundary_drop_count and not allow_boundary_drop:
             suffix = "" if boundary_drop_count == 1 else "s"
@@ -268,10 +223,7 @@ class TimeEpoch(PreprocessBase):
                 "before creating epochs."
             )
 
-        preprocessed_data.set_mne_and_wipe_events(data)
-        # Missing or malformed source identity remains unverified for split audit.
-        with suppress(TypeError, ValueError):
-            mark_xbrainlab_raw_event_source_epochs(preprocessed_data)
+        attach_raw_event_epochs(preprocessed_data, data)
 
     def _validated_aliases_by_source(
         self,
@@ -307,14 +259,33 @@ class TimeEpoch(PreprocessBase):
         return aliases
 
     @staticmethod
-    def _apply_event_label_aliases(
-        selected_events: np.ndarray,
-        selected_event_id: dict[str, int],
+    def _selected_events(
+        preprocessed_data: Raw,
+        selected_event_names: Mapping[str, int] | Sequence[str] | None,
         aliases: Mapping[str, str] | None,
     ) -> tuple[np.ndarray, dict[str, int]]:
+        """Resolve reviewed aliases only on selected rows of this recording."""
+        raw_events, raw_event_id = preprocessed_data.get_event_list()
+
+        selection_mask, selected_event_id = epoch_event_selection(
+            raw_events, raw_event_id, selected_event_names
+        )
+        selected_events = raw_events[selection_mask]
+
+        if len(selected_events) == 0:
+            available = list(raw_event_id.keys())
+            raise ValueError(
+                f"No event markers found. Selected: {selected_event_names}. "
+                f"Available: {available}",
+            )
+
+        if not preprocessed_data.is_raw():
+            raise ValueError(
+                "Data is already epoched. Cannot perform TimeEpoch on epoched data.",
+            )
+
         if not aliases:
             return selected_events, selected_event_id
-
         # Boolean indexing detached these rows from the source event table.
         semantic_event_id: dict[str, int] = {}
         for raw_name, raw_code in selected_event_id.items():

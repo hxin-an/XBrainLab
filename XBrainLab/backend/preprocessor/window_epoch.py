@@ -1,12 +1,10 @@
 """Preprocessor for segmenting continuous EEG using a sliding window."""
 
-from contextlib import suppress
-
 import mne
 
 from XBrainLab.backend.dataset.recording import Raw
 
-from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
+from ..dataset.epochs import attach_raw_event_epochs
 from .base import PreprocessBase
 from .epoch_validation import validate_epoch_events
 from .normalize import Normalize
@@ -81,7 +79,4 @@ class WindowEpoch(PreprocessBase):
             )
         _, event_id = preprocessed_data.get_event_list()
         epoch.event_id = {next(iter(event_id.keys())): fixed_id}
-        preprocessed_data.set_mne_and_wipe_events(epoch)
-        # Missing or malformed source identity remains unverified for split audit.
-        with suppress(TypeError, ValueError):
-            mark_xbrainlab_raw_event_source_epochs(preprocessed_data)
+        attach_raw_event_epochs(preprocessed_data, epoch)

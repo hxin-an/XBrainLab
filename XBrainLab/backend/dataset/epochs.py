@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -67,12 +68,8 @@ def is_opaque_source_recording_id(value: str) -> bool:
 
 
 def _is_verified_source_recording_id(value: str) -> bool:
-    return any(
-        value.startswith(prefix)
-        for prefix in (
-            SOURCE_CONTENT_FINGERPRINT_PREFIX,
-            SOURCE_PATH_FINGERPRINT_PREFIX,
-        )
+    return value.startswith(
+        (SOURCE_CONTENT_FINGERPRINT_PREFIX, SOURCE_PATH_FINGERPRINT_PREFIX)
     ) and is_opaque_source_recording_id(value)
 
 
@@ -132,36 +129,33 @@ def _source_recording_id(
     preprocessed_data: Raw,
     *,
     source_wrapper_index: int,
-) -> tuple[str, bool]:
+) -> str:
     """Return the reviewed content identity or a canonical-path fallback."""
     fallback = _unverified_source_recording_id(source_wrapper_index)
     try:
         identity = preprocessed_data.get_source_content_identity()
     except (AttributeError, TypeError, ValueError):
-        return fallback, False
-    if isinstance(identity, dict) and identity.get("algorithm") == "sha256":
-        digest = str(identity.get("sha256") or "").strip().lower()
-        if len(digest) == _SHA256_HEX_LENGTH and all(
-            character in "0123456789abcdef" for character in digest
-        ):
-            return f"{SOURCE_CONTENT_FINGERPRINT_PREFIX}{digest}", True
+        return fallback
+    if identity is not None:
+        # Raw validates the algorithm, digest and size on every identity read.
+        return f"{SOURCE_CONTENT_FINGERPRINT_PREFIX}{identity['sha256']}"
 
     filepath = preprocessed_data.get_filepath()
     if not filepath.strip():
-        return fallback, False
+        return fallback
 
     try:
         resolved = Path(filepath).expanduser().resolve(strict=False)
         if resolved.exists() and not resolved.is_file():
-            return fallback, False
+            return fallback
     except (OSError, RuntimeError, ValueError):
-        return fallback, False
+        return fallback
 
     canonical_path = os.path.normcase(os.path.normpath(str(resolved)))
     if not canonical_path:
-        return fallback, False
+        return fallback
     digest = sha256(canonical_path.encode("utf-8")).hexdigest()
-    return f"{SOURCE_PATH_FINGERPRINT_PREFIX}{digest}", True
+    return f"{SOURCE_PATH_FINGERPRINT_PREFIX}{digest}"
 
 
 def _source_sampling_frequency(data: mne.BaseEpochs, epoch_sfreq: float) -> float:
@@ -226,14 +220,12 @@ def _computed_epoch_window_provenance(
     if source_window_samples <= 0:
         raise ValueError("MNE epoch window must contain at least one source sample")
 
-    source_id, source_identity_verified = _source_recording_id(
+    source_id = _source_recording_id(
         preprocessed_data,
         source_wrapper_index=source_wrapper_index,
     )
     coordinates_verified = (
-        source_coordinates_verified
-        and source_identity_verified
-        and _is_verified_source_recording_id(source_id)
+        source_coordinates_verified and _is_verified_source_recording_id(source_id)
     )
     return tuple(
         EpochWindowProvenance(
@@ -276,54 +268,40 @@ def _deserialize_epoch_window_provenance(
         payload = json.loads(value)
     except (TypeError, ValueError):
         return None
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("schema_version") != EPOCH_SOURCE_PROVENANCE_SCHEMA_VERSION:
-        return None
-    if payload.get("origin") != EPOCH_SOURCE_PROVENANCE_ORIGIN:
-        return None
-    if payload.get("source_coordinates_verified") is not True:
-        return None
-
-    source_recording_id = payload.get("source_recording_id")
-    integer_fields = (
-        "event_sample",
-        "window_start_sample",
-        "window_end_sample_exclusive",
-    )
-    float_fields = (
-        "source_sfreq",
-        "epoch_sfreq",
-        "tmin_seconds",
-        "tmax_seconds",
-    )
-    if not isinstance(source_recording_id, str):
-        return None
-    if not _is_verified_source_recording_id(source_recording_id):
-        return None
-    if any(
-        not isinstance(payload.get(field), int) or isinstance(payload.get(field), bool)
-        for field in integer_fields
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != EPOCH_SOURCE_PROVENANCE_SCHEMA_VERSION
+        or payload.get("origin") != EPOCH_SOURCE_PROVENANCE_ORIGIN
+        or payload.get("source_coordinates_verified") is not True
     ):
         return None
-    if any(
-        not isinstance(payload.get(field), int | float)
-        or isinstance(payload.get(field), bool)
-        for field in float_fields
+    source_id = payload.get("source_recording_id")
+    if not isinstance(source_id, str) or not _is_verified_source_recording_id(
+        source_id
     ):
         return None
 
-    item = EpochWindowProvenance(
-        source_recording_id=source_recording_id,
-        event_sample=int(payload["event_sample"]),
-        window_start_sample=int(payload["window_start_sample"]),
-        window_end_sample_exclusive=int(payload["window_end_sample_exclusive"]),
-        source_sfreq=float(payload["source_sfreq"]),
-        epoch_sfreq=float(payload["epoch_sfreq"]),
-        tmin_seconds=float(payload["tmin_seconds"]),
-        tmax_seconds=float(payload["tmax_seconds"]),
-        source_coordinates_verified=True,
-    )
+    # JSON true/false must not pass as integer sample positions or rates.
+    positions = ("event_sample", "window_start_sample", "window_end_sample_exclusive")
+    timing = ("source_sfreq", "epoch_sfreq", "tmin_seconds", "tmax_seconds")
+    if any(type(payload.get(key)) is not int for key in positions):
+        return None
+    if any(type(payload.get(key)) not in (int, float) for key in timing):
+        return None
+    try:
+        item = EpochWindowProvenance(
+            source_recording_id=source_id,
+            event_sample=payload["event_sample"],
+            window_start_sample=payload["window_start_sample"],
+            window_end_sample_exclusive=payload["window_end_sample_exclusive"],
+            source_sfreq=float(payload["source_sfreq"]),
+            epoch_sfreq=float(payload["epoch_sfreq"]),
+            tmin_seconds=float(payload["tmin_seconds"]),
+            tmax_seconds=float(payload["tmax_seconds"]),
+            source_coordinates_verified=True,
+        )
+    except OverflowError:
+        return None
     if item.window_start_sample >= item.window_end_sample_exclusive:
         return None
     if (
@@ -337,6 +315,29 @@ def _deserialize_epoch_window_provenance(
     ):
         return None
     return item
+
+
+def _matches_epoch_axis(
+    item: EpochWindowProvenance,
+    epoch_sfreq: float,
+    bounds: tuple[float, float],
+    samples: int,
+) -> bool:
+    """Accept the original grid or its exact FIF serialization transform."""
+    duration = (samples - 1) / item.epoch_sfreq
+    roundoff = np.finfo(float).eps * (
+        abs(item.tmin_seconds) + abs(item.tmax_seconds) + 2 * duration
+    )
+    if abs(item.tmax_seconds - item.tmin_seconds - duration) > roundoff:
+        return False
+    # FIF stores sfreq as float32 and timing as integer first/last samples.
+    fif_sfreq = float(np.float32(item.epoch_sfreq))
+    if bounds == (item.tmin_seconds, item.tmax_seconds):
+        return epoch_sfreq in (item.epoch_sfreq, fif_sfreq)
+    if epoch_sfreq != fif_sfreq:
+        return False
+    first = round(item.tmin_seconds * item.epoch_sfreq)
+    return bounds == (first / fif_sfreq, (first + samples - 1) / fif_sfreq)
 
 
 def read_verified_epoch_window_provenance(
@@ -366,24 +367,8 @@ def read_verified_epoch_window_provenance(
         item = _deserialize_epoch_window_provenance(encoded)
         if item is None or item.event_sample != int(events[index, 0]):
             return None
-        duration = (len(times) - 1) / item.epoch_sfreq
-        roundoff = np.finfo(float).eps * (
-            abs(item.tmin_seconds) + abs(item.tmax_seconds) + 2 * duration
-        )
-        if abs(item.tmax_seconds - item.tmin_seconds - duration) > roundoff:
+        if not _matches_epoch_axis(item, epoch_sfreq, bounds, len(times)):
             return None
-        # FIF stores sfreq as float32 and timing as integer first/last samples.
-        # Admit that exact serialization transform, not arbitrary stale timing.
-        fif_sfreq = float(np.float32(item.epoch_sfreq))
-        if epoch_sfreq not in (item.epoch_sfreq, fif_sfreq):
-            return None
-        if bounds != (item.tmin_seconds, item.tmax_seconds):
-            if epoch_sfreq != fif_sfreq:
-                return None
-            first = round(item.tmin_seconds * item.epoch_sfreq)
-            fif_bounds = (first / fif_sfreq, (first + len(times) - 1) / fif_sfreq)
-            if bounds != fif_bounds:
-                return None
         offset, expected_samples = _source_window(
             item.tmin_seconds, len(times), item.source_sfreq, item.epoch_sfreq
         )
@@ -396,6 +381,14 @@ def read_verified_epoch_window_provenance(
             return None
         records.append(item)
     return tuple(records)
+
+
+def attach_raw_event_epochs(recording: Raw, epochs: mne.BaseEpochs) -> None:
+    """Replace a detached recording and retain only verifiable source coordinates."""
+    recording.set_mne_and_wipe_events(epochs)
+    # A malformed or absent source identity remains unverified for split audit.
+    with suppress(TypeError, ValueError):
+        mark_xbrainlab_raw_event_source_epochs(recording)
 
 
 def mark_xbrainlab_raw_event_source_epochs(
@@ -485,6 +478,15 @@ def _epoch_window_provenance(
     )
 
 
+def _recording_axis(
+    names: list[str], lengths: list[int]
+) -> tuple[dict[int, str], np.ndarray]:
+    """Encode subjects and sessions in first-recording order."""
+    codes: dict[str, int] = {}
+    indices = [codes.setdefault(name, len(codes)) for name in names]
+    return dict(enumerate(codes)), np.repeat(indices, lengths)
+
+
 class Epochs:
     """Container for epoch data derived from preprocessed EEG recordings.
 
@@ -545,84 +547,41 @@ class Epochs:
             epoch_sources.append(data)
         self._validate_signal_axes(epoch_sources)
 
-        self.sfreq = None
-        # maps
-        self.subject_map: dict[int, str] = {}  # index: subject name
-        self.session_map: dict[int, str] = {}  # index: session name
-        self.label_map: dict[int, str] = {}  # {int(event_id): 'description'}
-        self.event_id: dict[str, int] = {}  # {'event_name': int(event_id)}
-        self.ch_names = epoch_sources[0].info.ch_names.copy() if epoch_sources else []
-        self.channel_position: list | None = None
-        self.tmin: float = 0.0  # epoch start time relative to event (seconds)
-
-        # 1D np array
-        self.subject: np.ndarray = np.array([])
-        self.session: np.ndarray = np.array([])
-        self.label: np.ndarray = np.array([])
-        self.idx: np.ndarray = np.array([])
-        self.epoch_window_provenance: tuple[EpochWindowProvenance, ...] = ()
-        self.trial_group: np.ndarray = np.array([], dtype=int)
-
-        self.data: np.ndarray = np.array([])
-
-        # Do not rewrite any recording until every source and the aggregate
-        # have been validated. IDs follow first appearance across recordings.
-        remapped: list[tuple[np.ndarray, dict[str, int]]] = []
-
-        # info
-        map_subject: dict[str, int] = {}
-        map_session: dict[str, int] = {}
-
-        # Collect arrays in lists first, then concatenate once (O(n) vs O(n²))
-        subject_parts: list[np.ndarray] = []
-        session_parts: list[np.ndarray] = []
-        label_parts: list[np.ndarray] = []
-        idx_parts: list[np.ndarray] = []
-        data_parts: list[np.ndarray] = []
-        provenance_parts: list[EpochWindowProvenance] = []
-
-        for source_wrapper_index, preprocessed_data in enumerate(
-            preprocessed_data_list,
-        ):
-            data = epoch_sources[source_wrapper_index]
-            epoch_len = preprocessed_data.get_epochs_length()
-            events, event_id = self._remap_events(preprocessed_data)
-            remapped.append((events, event_id))
-            subject_name = preprocessed_data.get_subject_name()
-            session_name = preprocessed_data.get_session_name()
-            subject_idx = map_subject.setdefault(subject_name, len(map_subject))
-            session_idx = map_session.setdefault(session_name, len(map_session))
-
-            subject_parts.append(np.full(epoch_len, subject_idx))
-            session_parts.append(np.full(epoch_len, session_idx))
-            label_parts.append(events[:, 2])
-            idx_parts.append(np.arange(epoch_len))
-            # Concatenation below owns the aggregate, even for one recording.
-            data_parts.append(data.get_data(copy=False))
-            provenance_parts.extend(
-                _epoch_window_provenance(
-                    preprocessed_data,
-                    data,
-                    source_wrapper_index=source_wrapper_index,
-                ),
-            )
-            self.sfreq = data.info["sfreq"]
-            self.tmin = getattr(data, "tmin", 0.0)
-
-        if subject_parts:
-            self.subject = np.concatenate(subject_parts)
-            self.session = np.concatenate(session_parts)
-            self.label = np.concatenate(label_parts)
-            self.idx = np.concatenate(idx_parts)
-            self.data = np.concatenate(data_parts)
-            self.epoch_window_provenance = tuple(provenance_parts)
-            self.trial_group = _build_atomic_trial_groups(
-                self.epoch_window_provenance,
-            )
-
-        self.session_map = {code: name for name, code in map_session.items()}
-        self.subject_map = {code: name for name, code in map_subject.items()}
+        # Stage all remaps and source windows before mutating any recording.
+        self.event_id: dict[str, int] = {}
+        remapped = [self._remap_events(source) for source in preprocessed_data_list]
         self.label_map = {code: name for name, code in self.event_id.items()}
+        lengths = [len(events) for events, _ in remapped]
+        self.subject_map, self.subject = _recording_axis(
+            [source.get_subject_name() for source in preprocessed_data_list], lengths
+        )
+        self.session_map, self.session = _recording_axis(
+            [source.get_session_name() for source in preprocessed_data_list], lengths
+        )
+        self.channel_position: list | None = None
+        self.sfreq = epoch_sources[0].info["sfreq"] if epoch_sources else None
+        self.ch_names = epoch_sources[0].info.ch_names.copy() if epoch_sources else []
+        self.tmin: float = epoch_sources[0].tmin if epoch_sources else 0.0
+        self.epoch_window_provenance = tuple(
+            window
+            for index, source in enumerate(preprocessed_data_list)
+            for window in _epoch_window_provenance(
+                source, epoch_sources[index], source_wrapper_index=index
+            )
+        )
+        self.trial_group = _build_atomic_trial_groups(self.epoch_window_provenance)
+        if epoch_sources:
+            # Concatenation owns the aggregate even for one recording.
+            self.label = np.concatenate([events[:, 2] for events, _ in remapped])
+            self.idx = np.concatenate([np.arange(length) for length in lengths])
+            self.data = np.concatenate(
+                [data.get_data(copy=False) for data in epoch_sources]
+            )
+        else:
+            self.label = np.array([])
+            self.idx = np.array([])
+            self.data = np.array([])
+
         for source, (events, event_id) in zip(
             preprocessed_data_list, remapped, strict=True
         ):

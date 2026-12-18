@@ -150,6 +150,20 @@ class PreprocessRenderData:
             sampling_frequency = float(sampling_frequency)
             if not isfinite(sampling_frequency) or sampling_frequency <= 0:
                 raise ValueError("sampling_frequency must be positive and finite")
+        self._validate_signal(channels, events, sampling_frequency)
+
+        object.__setattr__(self, "channels", channels)
+        object.__setattr__(self, "history", history)
+        object.__setattr__(self, "events", events)
+        object.__setattr__(self, "cursor_max_seconds", cursor_max)
+        object.__setattr__(self, "sampling_frequency", sampling_frequency)
+
+    def _validate_signal(
+        self,
+        channels: tuple[str, ...],
+        events: tuple[SignalEvent, ...],
+        sampling_frequency: float | None,
+    ) -> None:
         if self.current is not None and not isinstance(self.current, SignalSeries):
             raise TypeError("current must be a SignalSeries or None")
         if self.original is not None and not isinstance(self.original, SignalSeries):
@@ -171,12 +185,6 @@ class PreprocessRenderData:
                 raise ValueError("RAW render data requires signal samples and a rate")
         elif self.current is not None or self.original is not None or events:
             raise ValueError("Only RAW render data may contain signal payloads")
-
-        object.__setattr__(self, "channels", channels)
-        object.__setattr__(self, "history", history)
-        object.__setattr__(self, "events", events)
-        object.__setattr__(self, "cursor_max_seconds", cursor_max)
-        object.__setattr__(self, "sampling_frequency", sampling_frequency)
 
 
 @dataclass(frozen=True, slots=True)
