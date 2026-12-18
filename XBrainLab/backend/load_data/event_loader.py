@@ -542,7 +542,7 @@ class EventLoader:
 
     """
 
-    def __init__(self, raw: Raw):
+    def __init__(self, raw: Raw) -> None:
         """Initialize the EventLoader.
 
         Args:
@@ -572,25 +572,11 @@ class EventLoader:
         event_name_map: Mapping[Any, str],
         selected_event_ids: list[int] | None = None,
     ) -> tuple[np.ndarray | None, dict[str, int] | None]:
-        """Create event array and event ID mapping from loaded labels.
+        """Prepare MNE events and names without mutating the recording.
 
-        Dispatches to Timestamp Mode or Sequence Mode based on the format
-        of ``label_list``.
-
-        Args:
-            event_name_map: Mapping from numeric event codes to event names.
-            selected_event_ids: List of EEG event IDs to filter triggers
-                by before alignment (Sequence Mode only).
-
-        Returns:
-            Tuple of ``(events, event_id)`` where events is an
-            ``(n_events, 3)`` array and event_id is ``{name: int}``,
-            or ``(None, None)`` on failure.
-
-        Raises:
-            ValueError: If no labels have been loaded, if the raw data has
-                no events for sequence alignment, or if an event name is empty.
-
+        Timestamp rows use the recording time axis. Sequence labels align to
+        the selected event IDs in EEG order and must match their count.
+        Invalid inputs raise ValueError and preserve the previous draft.
         """
         if self.label_list is None:
             raise ValueError("No label has been loaded.")
@@ -664,31 +650,7 @@ class EventLoader:
                 f"{len(eeg_events)} selected EEG event(s).",
             )
 
-        # Count validation guarantees a one-to-one mapping in reviewed order.
-        new_events = np.zeros((len(labels), 3), dtype=int)
-        new_events[:, :2] = eeg_events[:, :2]
-
-        label_to_code: dict[Any, int] = {}
-        code_to_name: dict[int, str] = {}
-        next_code = 1
-
-        for row_index, raw_label in enumerate(labels):
-            label = _normalize_label_value(raw_label)
-            if label not in label_to_code:
-                code = _coerce_event_code(label)
-                if code is None or code in code_to_name:
-                    while next_code in code_to_name:
-                        next_code += 1
-                    code = next_code
-                name = event_name_map.get(label, str(label))
-                if not name.strip():
-                    raise ValueError("Event name cannot be empty.")
-                label_to_code[label] = code
-                code_to_name[code] = name
-            new_events[row_index, -1] = label_to_code[label]
-
-        new_event_id = {code_to_name[code]: code for code in sorted(code_to_name)}
-        return new_events, new_event_id
+        return _bind_sequence_codes(eeg_events, labels, event_name_map)
 
     def apply(self) -> None:
         """Apply the loaded event data to the raw data.
@@ -742,3 +704,33 @@ class EventLoader:
             self.raw.set_event(self.events, self.event_id)
         else:
             raise ValueError("No label/events generated to apply.")
+
+
+def _bind_sequence_codes(
+    eeg_events: np.ndarray, labels: np.ndarray, event_name_map: Mapping[Any, str]
+) -> tuple[np.ndarray, dict[str, int]]:
+    # Count validation guarantees a one-to-one mapping in reviewed order.
+    new_events = np.zeros((len(labels), 3), dtype=int)
+    new_events[:, :2] = eeg_events[:, :2]
+
+    label_to_code: dict[Any, int] = {}
+    code_to_name: dict[int, str] = {}
+    next_code = 1
+
+    for row_index, raw_label in enumerate(labels):
+        label = _normalize_label_value(raw_label)
+        if label not in label_to_code:
+            code = _coerce_event_code(label)
+            if code is None or code in code_to_name:
+                while next_code in code_to_name:
+                    next_code += 1
+                code = next_code
+            name = event_name_map.get(label, str(label))
+            if not name.strip():
+                raise ValueError("Event name cannot be empty.")
+            label_to_code[label] = code
+            code_to_name[code] = name
+        new_events[row_index, -1] = label_to_code[label]
+
+    new_event_id = {code_to_name[code]: code for code in sorted(code_to_name)}
+    return new_events, new_event_id

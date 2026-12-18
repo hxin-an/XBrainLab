@@ -72,53 +72,9 @@ def build_internal_event_preview(
     file_identities = [resolved_path_identity(item) for item in event_files]
     file_names = [Path(item).name or str(item) for item in event_files]
     display_names = dict(zip(file_identities, file_names, strict=True))
-    aggregates: dict[str, dict[str, Any]] = {}
-    scan_warnings: list[str] = []
-    for file_path, file_identity in zip(
-        event_files,
-        file_identities,
-        strict=True,
-    ):
-        try:
-            guard = (
-                resource_reader.guard(
-                    [file_path],
-                    purpose="embedded EEG event preview",
-                )
-                if resource_reader is not None
-                else contextlib.nullcontext()
-            )
-            with guard:
-                payload = _read_internal_events_for_file(file_path)
-        except PreconditionError:
-            raise
-        except Exception as exc:  # pragma: no cover - covered through caller payload
-            scan_warnings.append(_scan_warning(file_path, exc))
-            continue
-
-        # Only the reader creates this mapping. Event names are data, even
-        # when they happen to match a preview diagnostic key.
-        for code, row in payload["events"].items():
-            stats = aggregates.setdefault(
-                code,
-                {
-                    "code": code,
-                    "total_count": 0,
-                    "file_counts": {},
-                    "descriptions": set(),
-                    "suffixes": set(),
-                },
-            )
-            count = int(row["count"])
-            stats["total_count"] += count
-            stats["file_counts"][file_identity] = (
-                int(stats["file_counts"].get(file_identity, 0)) + count
-            )
-            description = str(row.get("description") or "").strip()
-            if description:
-                stats["descriptions"].add(description)
-            stats["suffixes"].add(_file_suffix(file_path))
-
+    aggregates, scan_warnings = _collect_event_counts(
+        event_files, file_identities, resource_reader
+    )
     candidate_rows: list[dict[str, Any]] = []
     not_used_rows: list[dict[str, Any]] = []
     semantics_by_code = {
@@ -649,3 +605,54 @@ def _scan_warning(file_path: str, exc: Exception) -> str:
         "Could not inspect internal EEG events for "
         f"{Path(file_path).name}: {type(exc).__name__}: {exc}"
     )
+
+
+def _collect_event_counts(
+    event_files: list[str],
+    file_identities: list[str],
+    resource_reader: AdmittedResourceReader | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    aggregates: dict[str, dict[str, Any]] = {}
+    scan_warnings: list[str] = []
+    for file_path, file_identity in zip(event_files, file_identities, strict=True):
+        try:
+            guard = (
+                resource_reader.guard(
+                    [file_path],
+                    purpose="embedded EEG event preview",
+                )
+                if resource_reader is not None
+                else contextlib.nullcontext()
+            )
+            with guard:
+                payload = _read_internal_events_for_file(file_path)
+        except PreconditionError:
+            raise
+        except Exception as exc:  # pragma: no cover - covered through caller payload
+            scan_warnings.append(_scan_warning(file_path, exc))
+            continue
+
+        # Only the reader creates this mapping. Event names are data, even
+        # when they happen to match a preview diagnostic key.
+        for code, row in payload["events"].items():
+            stats = aggregates.setdefault(
+                code,
+                {
+                    "code": code,
+                    "total_count": 0,
+                    "file_counts": {},
+                    "descriptions": set(),
+                    "suffixes": set(),
+                },
+            )
+            count = int(row["count"])
+            stats["total_count"] += count
+            stats["file_counts"][file_identity] = (
+                int(stats["file_counts"].get(file_identity, 0)) + count
+            )
+            description = str(row.get("description") or "").strip()
+            if description:
+                stats["descriptions"].add(description)
+            stats["suffixes"].add(_file_suffix(file_path))
+
+    return aggregates, scan_warnings

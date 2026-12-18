@@ -102,6 +102,16 @@ def resolve_label_file_pairing(
                 continue
             mapping[target] = carrier_path
 
+    return _pair_remaining(targets, mapping, remaining_plans, errors)
+
+
+def _pair_remaining(
+    targets: list[str],
+    mapping: dict[str, str],
+    remaining_plans: list[tuple[str, str]],
+    errors: list[str],
+) -> LabelPairingResult:
+    """Infer only unambiguous matches left after explicit user assignments."""
     remaining_targets = [target for target in targets if target not in mapping]
     carrier_by_key: dict[str, list[str]] = {}
     for carrier_path, key in remaining_plans:
@@ -129,7 +139,6 @@ def resolve_label_file_pairing(
     ]
     if len(remaining_targets) == 1 and len(remaining_carriers) == 1:
         mapping[remaining_targets[0]] = remaining_carriers[0]
-        used_carriers.add(remaining_carriers[0])
         remaining_targets.clear()
         remaining_carriers.clear()
 

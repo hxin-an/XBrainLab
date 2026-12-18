@@ -1,5 +1,6 @@
 """Real signals and BIDS runs for backend import tests."""
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.load_data.metadata import MetadataFieldResolution
@@ -62,6 +64,26 @@ def write_bids_run(
         encoding="utf-8",
     )
     return eeg_path.resolve(), events_path.resolve()
+
+
+def bids_interval_choices(path: Path) -> dict[str, object]:
+    """Select classes from trial_type for a generated BIDS interval table."""
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        rows = csv.DictReader(handle, delimiter="\t")
+        values = {
+            str(row.get("trial_type") or "").strip()
+            for row in rows
+            if str(row.get("trial_type") or "").strip().casefold()
+            not in {"", "n/a", "na", "nan", "null"}
+        }
+    return {
+        "label_field": "trial_type",
+        "anchor": "onset",
+        "duration_field": "duration",
+        "time_model": "seconds",
+        "placement_method": "interval",
+        "value_decisions": class_value_decisions({value: value for value in values}),
+    }
 
 
 def reviewed_decision(
