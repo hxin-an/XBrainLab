@@ -24,9 +24,8 @@ from .epoch_context import (
     EPOCH_CONTEXT_AVAILABILITY_KEY,
     EpochContextAvailability,
     EpochContextAvailabilityCode,
-    _sampling_frequencies_hz,
-    _sampling_frequency_warning,
 )
+from .epoch_hints import sampling_frequencies_hz, sampling_frequency_warning
 from .errors import PreconditionError
 from .montage_capability import (
     MontageCoordinateDimension,
@@ -158,7 +157,7 @@ class StateSnapshotService:
             for recording in preprocessed:
                 with suppress(Exception):
                     recording.get_event_list()
-            reason = _sampling_frequency_warning(_sampling_frequencies_hz(preprocessed))
+            reason = sampling_frequency_warning(sampling_frequencies_hz(preprocessed))
             if reason:
                 blocker = EpochContextAvailability.unavailable(
                     EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH, reason

@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
-import contextlib
 import hmac
 import secrets
-from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
-from numbers import Real
 from typing import Any
 
-import numpy as np
-
-from XBrainLab.backend.event_semantics import event_code_sort_key
+from XBrainLab.backend.utils.check import finite_float_or_none
 
 from .capabilities import CommandCapability
+from .epoch_hints import (
+    EpochHints,
+    read_epoch_hints,
+    sampling_frequencies_hz,
+    sampling_frequency_warning,
+)
 from .errors import PreconditionError
 from .resource_receipt import fingerprint_resource_scope
 
@@ -118,24 +119,33 @@ class EpochContextAvailability:
 
 
 @dataclass(frozen=True)
-class _EpochHintRead:
-    data_count: int
-    hints: tuple[dict[str, Any], ...]
-    missing_count: int
-    failed_count: int
-
-
-@dataclass(frozen=True)
 class _EpochWindowSuggestion:
     t_min: float
     t_max: float
     baseline: tuple[float | None, float | None] | None
     evidence: str
-    mode: EpochWindowMode | None
-    explanation: str
     warning: str
-    confirmation_message: str
+    mode: EpochWindowMode | None = None
+    explanation: str = ""
+    confirmation_message: str = ""
     unavailable_reason: str = ""
+
+    def to_payload(self, sampling_frequencies: list[float]) -> dict[str, object]:
+        """Keep the proposed mode for display even when admission fails."""
+        return {
+            "suggested_t_min": self.t_min,
+            "suggested_t_max": self.t_max,
+            "suggested_t_max_decimals": _tmax_decimal_places(
+                self.t_max,
+                sampling_frequencies_hz=sampling_frequencies,
+            ),
+            "suggested_baseline": self.baseline,
+            "window_evidence": self.evidence,
+            "window_warning": self.warning,
+            "window_confirmation_message": self.confirmation_message,
+            "window_mode": self.mode,
+            "window_explanation": self.explanation,
+        }
 
 
 def validated_epoch_window_mode(value: object) -> EpochWindowMode:
@@ -327,72 +337,40 @@ def build_epoching_context(
     epoch_handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return UI/headless context for creating epochs from preprocessed data."""
-    event_rows = _available_events(data_list)
-    event_names = [row["name"] for row in event_rows]
-    hint_read = _read_epoch_hints(data_list)
-    hint = _aggregate_epoch_hints(list(hint_read.hints))
-    recommended_events = _recommended_events(hint, event_names)
-    sampling_frequencies = _sampling_frequencies_hz(data_list)
-    suggestion = _suggested_window(
-        hint,
-        sampling_frequencies_hz=sampling_frequencies,
-    )
-    placement_method = str(hint.get("placement_method") or "").strip()
-    source = str(hint.get("source") or "").strip() or "Manual EEG epoch setup"
-    handoff_provided = epoch_handoff is not None
+    hints = read_epoch_hints(data_list, key=EPOCH_HINT_KEY)
+    sampling_frequencies = sampling_frequencies_hz(data_list)
+    rate_warning = sampling_frequency_warning(sampling_frequencies)
+    suggestion = _suggested_window(hints, rate_warning, sampling_frequencies)
     handoff = validated_epoch_handoff(epoch_handoff or {})
+    blockers = [
+        item.strip() for item in handoff.get("supervised_blockers", []) if item.strip()
+    ]
     availability = _evaluate_epoch_context_availability(
-        hint_read=hint_read,
-        hint=hint,
-        handoff=handoff,
-        handoff_provided=handoff_provided,
-        suggestion=suggestion,
-        sampling_frequencies_hz=sampling_frequencies,
+        hints, handoff, blockers, suggestion, rate_warning
     )
+    recommended_events = hints.recommended_events if availability.available else []
     context = {
-        "source": source,
-        "placement_method": placement_method or "manual",
-        "placement_label": _placement_label(placement_method),
-        "label_field": str(hint.get("label_field") or "").strip(),
-        "time_field": str(hint.get("time_field") or "").strip(),
-        "duration_field": str(hint.get("duration_field") or "").strip(),
-        "duration_stats": dict(hint.get("duration_stats") or {}),
+        "source": hints.source or "Manual EEG epoch setup",
+        "placement_method": hints.placement_method or "manual",
+        "placement_label": epoch_placement_label(hints.placement_method),
+        "label_field": hints.label_field,
+        "time_field": hints.time_field,
+        "duration_field": hints.duration_field,
+        "duration_stats": hints.duration.stats,
         "sampling_frequencies_hz": sampling_frequencies,
         "requires_common_sampling_frequency": len(sampling_frequencies) > 1,
-        "available_events": event_rows,
+        "available_events": hints.available_events,
         "recommended_events": recommended_events,
-        "suggested_t_min": suggestion.t_min,
-        "suggested_t_max": suggestion.t_max,
-        "suggested_t_max_decimals": _tmax_decimal_places(
-            suggestion.t_max,
-            sampling_frequencies_hz=sampling_frequencies,
-        ),
-        "suggested_baseline": suggestion.baseline,
-        "window_evidence": suggestion.evidence,
-        "window_warning": suggestion.warning,
-        "window_confirmation_message": suggestion.confirmation_message,
-        # Keep the proposed display mode available to diagnostics and reports.
-        # Admission still depends exclusively on context_availability below.
-        "window_mode": suggestion.mode,
-        "window_explanation": suggestion.explanation,
-        "has_import_hint": bool(hint),
-        "epoch_handoff": handoff if handoff_provided else None,
+        **suggestion.to_payload(sampling_frequencies),
+        "has_import_hint": bool(hints.hint_count),
+        "epoch_handoff": handoff if epoch_handoff is not None else None,
         "handoff_ready": bool(handoff.get("ready"))
         and not bool(handoff.get("supervised_blockers")),
-        "handoff_blockers": [
-            str(item).strip()
-            for item in handoff.get("supervised_blockers", []) or []
-            if str(item).strip()
-        ],
+        "handoff_blockers": blockers,
         EPOCH_CONTEXT_AVAILABILITY_KEY: availability.to_payload(),
     }
-    if not availability.available:
-        context["recommended_events"] = []
     context["confirmation_context_fingerprint"] = (
-        _epoch_confirmation_context_fingerprint(
-            context,
-            epoch_handoff=handoff,
-        )
+        _epoch_confirmation_context_fingerprint(context, epoch_handoff=handoff)
     )
     context["confirmation_requirement"] = (
         build_epoch_confirmation_requirement(
@@ -502,250 +480,55 @@ def _selected_event_names(
 
 
 def _finite_required_float(value: Any, field_name: str) -> float:
-    number = _finite_float(value)
+    number = finite_float_or_none(value)
     if number is None:
         raise ValueError(f"{field_name} must be finite.")
     return number
 
 
-def _available_events(data_list: list[Any]) -> list[dict[str, Any]]:
-    counts: Counter[str] = Counter()
-    seen: set[str] = set()
-    unknown_count_names: set[str] = set()
-    for data in data_list:
-        with contextlib.suppress(Exception):
-            events, event_id = data.get_event_list()
-            if not isinstance(event_id, dict):
-                continue
-            by_code = _event_counts(events)
-            for name, event_code in event_id.items():
-                event_name = str(name).strip()
-                if not event_name:
-                    continue
-                seen.add(event_name)
-                if by_code is None:
-                    unknown_count_names.add(event_name)
-                else:
-                    counts[event_name] += by_code[event_code]
-    return [
-        {
-            "name": name,
-            "count": None if name in unknown_count_names else counts.get(name, 0),
-        }
-        for name in sorted(seen, key=event_code_sort_key)
-    ]
-
-
-def _event_counts(events: Any) -> Counter[int] | None:
-    """Count a recording once, preserving unknown counts for unreadable events."""
-    try:
-        array = np.asarray(events)
-        if array.ndim == 2 and array.shape[1] >= 3:
-            return Counter(array[:, -1])
-    except Exception:
-        return None
-    return None
-
-
-def _aggregate_epoch_hints(hints: list[dict[str, Any]]) -> dict[str, Any]:
-    if not hints:
-        return {}
-    if len(hints) == 1:
-        single_hint = dict(hints[0])
-        semantic_error = _epoch_hint_semantic_error(single_hint)
-        single_hint["semantic_errors"] = [semantic_error] if semantic_error else []
-        return single_hint
-
-    result: dict[str, Any] = {"hint_count": len(hints)}
-    for field_name in (
-        "source",
-        "placement_method",
-        "label_field",
-        "time_field",
-        "duration_field",
-        "time_model",
-        "granularity",
-        "label_import_mode",
-    ):
-        values = _unique_text_values(hint.get(field_name) for hint in hints)
-        if len(values) == 1:
-            result[field_name] = values[0]
-
-    result["class_map"] = _merge_text_mappings(hint.get("class_map") for hint in hints)
-    result["event_roles"] = _merge_text_mappings(
-        hint.get("event_roles") for hint in hints
-    )
-    recommended_events = {
-        str(value).strip()
-        for hint in hints
-        for value in (
-            list((hint.get("class_map") or {}).values())
-            if isinstance(hint.get("class_map"), dict)
-            else []
-        )
-        + list(hint.get("recommended_events") or [])
-        if str(value).strip()
-    }
-    result["recommended_events"] = sorted(
-        recommended_events,
-        key=event_code_sort_key,
-    )
-    duration_stats, duration_ranges = _aggregate_duration_stats(hints)
-    result["duration_stats"] = duration_stats
-    result["duration_ranges"] = duration_ranges
-    result["placement_event_count"] = sum(
-        _nonnegative_int(hint.get("placement_event_count")) for hint in hints
-    )
-    result["unknown_duration_count"] = sum(
-        _nonnegative_int(hint.get("unknown_duration_count")) for hint in hints
-    )
-    semantic_errors = [
-        error
-        for hint in hints
-        if (error := _epoch_hint_semantic_error(hint)) is not None
-    ]
-    semantic_errors.extend(
-        f"selected recordings disagree about {field_name.replace('_', ' ')}"
-        for field_name in ("source", "placement_method")
-        if field_name not in result
-    )
-    if all(_hint_source_kind(hint) == "bids" for hint in hints):
-        semantic_errors.extend(
-            f"selected BIDS runs disagree about {field_name.replace('_', ' ')}"
-            for field_name in ("time_field", "duration_field")
-            if field_name not in result
-        )
-    result["semantic_errors"] = sorted(set(semantic_errors), key=str.casefold)
-    return result
-
-
-def _epoch_hint_semantic_error(hint: Mapping[str, Any]) -> str | None:
-    source_kind = _hint_source_kind(hint)
-    placement_method = str(hint.get("placement_method") or "").strip()
-    if source_kind is None or not placement_method:
-        return "label source or event placement is incomplete"
-    if source_kind != "bids" or placement_method != "interval":
-        return None
-    if not str(hint.get("time_field") or "").strip():
-        return "BIDS event onset field is missing"
-    if not str(hint.get("duration_field") or "").strip():
-        return "BIDS event duration field is missing"
-    return None
-
-
-def _read_epoch_hints(data_list: list[Any]) -> _EpochHintRead:
-    hints: list[dict[str, Any]] = []
-    missing_count = 0
-    failed_count = 0
-    for data in data_list:
-        getter = getattr(data, "get_runtime_detail", None)
-        if not callable(getter):
-            missing_count += 1
-            continue
-        try:
-            hint = getter(EPOCH_HINT_KEY)
-        except Exception:
-            failed_count += 1
-            continue
-        if isinstance(hint, dict) and hint:
-            hints.append(dict(hint))
-        else:
-            missing_count += 1
-    return _EpochHintRead(
-        data_count=len(data_list),
-        hints=tuple(hints),
-        missing_count=missing_count,
-        failed_count=failed_count,
-    )
-
-
 def _evaluate_epoch_context_availability(
-    *,
-    hint_read: _EpochHintRead,
-    hint: dict[str, Any],
+    hints: EpochHints,
     handoff: dict[str, Any],
-    handoff_provided: bool,
+    blockers: list[str],
     suggestion: _EpochWindowSuggestion,
-    sampling_frequencies_hz: list[float],
+    rate_warning: str,
 ) -> EpochContextAvailability:
     unavailable = EpochContextAvailability.unavailable
-    if hint_read.data_count <= 0:
+    if not hints.recording_count:
         return unavailable(
             EpochContextAvailabilityCode.NO_DATA,
             "EEG epoch setup needs review because no preprocessed EEG data is "
             "available.",
         )
-    sampling_frequency_reason = _sampling_frequency_warning(sampling_frequencies_hz)
-    if sampling_frequency_reason:
+    if rate_warning:
         return unavailable(
             EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH,
-            sampling_frequency_reason,
+            rate_warning,
         )
-    if hint_read.failed_count:
+    if hints.read_failed:
         return unavailable(
             EpochContextAvailabilityCode.HINT_READ_FAILED,
             "EEG epoch setup needs review because imported event timing could not "
             "be read. Reopen Data Import and review the applied interpretation.",
         )
-    if hint_read.missing_count or len(hint_read.hints) != hint_read.data_count:
+    if hints.hint_count != hints.recording_count:
         return unavailable(
             EpochContextAvailabilityCode.HINT_MISSING,
             "EEG epoch setup needs review because the applied import does not "
             "provide event timing for every selected recording.",
         )
 
-    source_kind = _hint_source_kind(hint)
-    placement_method = str(hint.get("placement_method") or "").strip()
-    semantic_errors = [
-        str(item).strip()
-        for item in hint.get("semantic_errors", []) or []
-        if str(item).strip()
-    ]
-    if source_kind is None or not placement_method or semantic_errors:
+    semantic_errors = hints.semantic_errors
+    if hints.source_kind is None or not hints.placement_method or semantic_errors:
         return unavailable(
             EpochContextAvailabilityCode.HINT_SEMANTICS_INVALID,
             "EEG epoch setup needs review because selected recordings disagree "
             "about label source, event placement, or timing evidence."
             + (f" Details: {'; '.join(semantic_errors)}." if semantic_errors else ""),
         )
-    if not handoff_provided or not handoff:
-        return unavailable(
-            EpochContextAvailabilityCode.HANDOFF_UNAVAILABLE,
-            "EEG epoch setup needs review because the applied import state is "
-            "unavailable.",
-        )
-    blockers = [
-        str(item).strip()
-        for item in handoff.get("supervised_blockers", []) or []
-        if str(item).strip()
-    ]
-    if handoff.get("ready") is not True or blockers:
-        return unavailable(
-            EpochContextAvailabilityCode.HANDOFF_UNAVAILABLE,
-            "; ".join(blockers)
-            or "EEG epoch setup needs review before the applied import can be used.",
-        )
-
-    handoff_source_kind = _handoff_source_kind(handoff.get("label_source"))
-    if handoff_source_kind != source_kind:
-        return unavailable(
-            EpochContextAvailabilityCode.HANDOFF_SOURCE_MISMATCH,
-            "EEG epoch setup needs review because the applied label source does not "
-            "match the runtime event timing source.",
-        )
-    placement_modes = {
-        str(item).strip()
-        for item in handoff.get("placement_modes", []) or []
-        if str(item).strip()
-    }
-    if handoff_source_kind == "internal" and not placement_modes:
-        placement_modes.add("internal_events")
-    if placement_method not in placement_modes:
-        return unavailable(
-            EpochContextAvailabilityCode.HANDOFF_PLACEMENT_MISMATCH,
-            "EEG epoch setup needs review because the applied label placement does "
-            "not match the runtime event timing placement.",
-        )
+    mismatch = _handoff_mismatch(hints, handoff, blockers)
+    if mismatch is not None:
+        return mismatch
     if suggestion.mode is None:
         return unavailable(
             EpochContextAvailabilityCode.DURATION_UNAVAILABLE,
@@ -758,15 +541,41 @@ def _evaluate_epoch_context_availability(
     )
 
 
-def _hint_source_kind(hint: Mapping[str, Any]) -> str | None:
-    source = str(hint.get("source") or "").strip().casefold()
-    placement = str(hint.get("placement_method") or "").strip()
-    if "bids" in source and "event" in source:
-        return "bids"
-    if placement == "internal_events" and "inside eeg" in source:
-        return "internal"
-    if source and placement in {"eeg_event", "event_code", "interval", "time_field"}:
-        return "external"
+def _handoff_mismatch(
+    hints: EpochHints, handoff: dict[str, Any], blockers: list[str]
+) -> EpochContextAvailability | None:
+    unavailable = EpochContextAvailability.unavailable
+    if not handoff:
+        return unavailable(
+            EpochContextAvailabilityCode.HANDOFF_UNAVAILABLE,
+            "EEG epoch setup needs review because the applied import state is "
+            "unavailable.",
+        )
+    if handoff.get("ready") is not True or blockers:
+        return unavailable(
+            EpochContextAvailabilityCode.HANDOFF_UNAVAILABLE,
+            "; ".join(blockers)
+            or "EEG epoch setup needs review before the applied import can be used.",
+        )
+
+    handoff_source_kind = _handoff_source_kind(handoff.get("label_source"))
+    if handoff_source_kind != hints.source_kind:
+        return unavailable(
+            EpochContextAvailabilityCode.HANDOFF_SOURCE_MISMATCH,
+            "EEG epoch setup needs review because the applied label source does not "
+            "match the runtime event timing source.",
+        )
+    placement_modes = {
+        mode.strip() for mode in handoff.get("placement_modes", []) if mode.strip()
+    }
+    if handoff_source_kind == "internal" and not placement_modes:
+        placement_modes.add("internal_events")
+    if hints.placement_method not in placement_modes:
+        return unavailable(
+            EpochContextAvailabilityCode.HANDOFF_PLACEMENT_MISMATCH,
+            "EEG epoch setup needs review because the applied label placement does "
+            "not match the runtime event timing placement.",
+        )
     return None
 
 
@@ -781,321 +590,106 @@ def _handoff_source_kind(value: object) -> str | None:
     return None
 
 
-def _unique_text_values(values: Any) -> list[str]:
-    return sorted(
-        {str(value).strip() for value in values if str(value or "").strip()},
-        key=str.casefold,
-    )
-
-
-def _merge_text_mappings(values: Any) -> dict[str, str]:
-    pairs = sorted(
-        {
-            (str(key).strip(), str(value).strip())
-            for mapping in values
-            if isinstance(mapping, dict)
-            for key, value in mapping.items()
-            if str(key).strip() and str(value).strip()
-        },
-        key=lambda item: (item[0].casefold(), item[1].casefold()),
-    )
-    result: dict[str, str] = {}
-    for key, value in pairs:
-        result.setdefault(key, value)
-    return result
-
-
-def _aggregate_duration_stats(
-    hints: list[dict[str, Any]],
-) -> tuple[dict[str, Any], list[dict[str, float]]]:
-    stats_rows = [
-        stats
-        for hint in hints
-        if isinstance((stats := hint.get("duration_stats")), dict)
-    ]
-    if not stats_rows:
-        return {}, []
-
-    minima = [
-        value
-        for stats in stats_rows
-        if (value := _finite_float(stats.get("min"))) is not None
-    ]
-    maxima = [
-        value
-        for stats in stats_rows
-        if (value := _finite_float(stats.get("max"))) is not None
-    ]
-    duration_ranges = sorted(
-        [
-            {"min": minimum, "max": maximum}
-            for stats in stats_rows
-            if (minimum := _finite_float(stats.get("min"))) is not None
-            and (maximum := _finite_float(stats.get("max"))) is not None
-        ],
-        key=lambda item: (item["min"], item["max"]),
-    )
-    result: dict[str, Any] = {
-        "numeric_count": sum(
-            _nonnegative_int(stats.get("numeric_count")) for stats in stats_rows
-        ),
-        "min": min(minima) if minima else None,
-        "max": max(maxima) if maxima else None,
-    }
-    if any("row_count" in stats for stats in stats_rows):
-        result["row_count"] = sum(
-            _nonnegative_int(stats.get("row_count")) for stats in stats_rows
-        )
-    value_counts: Counter[str] = Counter()
-    for stats in stats_rows:
-        counts = stats.get("value_counts")
-        if not isinstance(counts, dict):
-            continue
-        for value, count in counts.items():
-            value_counts[str(value)] += _nonnegative_int(count)
-    if value_counts:
-        result["value_counts"] = dict(sorted(value_counts.items()))
-    return result, duration_ranges
-
-
-def _recommended_events(hint: dict[str, Any], event_names: list[str]) -> list[str]:
-    if not hint:
-        return []
-    class_map = hint.get("class_map")
-    candidates: list[str] = []
-    if isinstance(class_map, dict):
-        for code, name in class_map.items():
-            for value in (name, code):
-                text = str(value).strip()
-                if text and text not in candidates:
-                    candidates.append(text)
-    for raw_value in hint.get("recommended_events", []) or []:
-        text = str(raw_value).strip()
-        if text and text not in candidates:
-            candidates.append(text)
-    event_name_set = set(event_names)
-    return [item for item in candidates if item in event_name_set]
-
-
-def _bids_duration_evidence_status(hint: Mapping[str, Any]) -> str:
-    """Classify reviewed BIDS duration evidence without guessing missing rows."""
-    stats = hint.get("duration_stats")
-    if not isinstance(stats, Mapping):
-        return "invalid"
-    placement_count = _strict_nonnegative_int(hint.get("placement_event_count"))
-    unknown_count = _strict_nonnegative_int(hint.get("unknown_duration_count"))
-    numeric_count = _strict_nonnegative_int(stats.get("numeric_count", 0))
-    if (
-        placement_count is None
-        or placement_count <= 0
-        or unknown_count is None
-        or numeric_count is None
-        or numeric_count + unknown_count != placement_count
-    ):
-        return "invalid"
-
-    minimum = _finite_float(stats.get("min"))
-    maximum = _finite_float(stats.get("max"))
-    if numeric_count:
-        if minimum is None or maximum is None or minimum < 0 or maximum < minimum:
-            return "invalid"
-        if unknown_count:
-            return "unknown"
-        return "positive" if maximum > 0 else "zero"
-    if minimum is not None or maximum is not None:
-        return "invalid"
-    return "unknown" if unknown_count == placement_count else "invalid"
-
-
 def _suggested_window(
-    hint: dict[str, Any],
-    *,
-    sampling_frequencies_hz: list[float],
+    hints: EpochHints, rate_warning: str, sampling_frequencies: list[float]
 ) -> _EpochWindowSuggestion:
-    sampling_frequency_warning = _sampling_frequency_warning(sampling_frequencies_hz)
-    is_bids = _is_bids_events_hint(hint)
-    placement_method = str(hint.get("placement_method") or "").strip()
-    if placement_method == "interval":
-        duration_stats = hint.get("duration_stats")
-        duration_field = str(hint.get("duration_field") or "").strip()
-        bids_duration_status = (
-            _bids_duration_evidence_status(hint) if is_bids else "not_bids"
-        )
-        if bids_duration_status == "invalid":
+    evidence = "standard event-locked review default"
+    if hints.placement_method == "interval":
+        status = hints.duration.bids_status
+        if status == "invalid":
             return _EpochWindowSuggestion(
                 t_min=-0.2,
                 t_max=1.0,
                 baseline=(-0.2, 0.0),
                 evidence="Imported BIDS duration evidence needs review.",
-                mode=None,
-                explanation="",
-                warning=sampling_frequency_warning,
-                confirmation_message="",
+                warning=rate_warning,
                 unavailable_reason=(
                     "EEG epoch setup needs review because imported BIDS duration "
                     "evidence is missing, contradictory, or only partially covered."
                 ),
             )
-        max_duration = _positive_float(
-            duration_stats.get("max") if isinstance(duration_stats, dict) else None
-        )
-        min_duration = _positive_float(
-            duration_stats.get("min") if isinstance(duration_stats, dict) else None
-        )
-        if max_duration is not None:
-            hint_count = _nonnegative_int(hint.get("hint_count"))
-            multi_run_bids = hint_count > 1 and is_bids
-            warning = _combined_duration_policy_warning(
-                hint,
-                min_duration=min_duration,
-                max_duration=max_duration,
-                multi_run_bids=multi_run_bids,
-            )
-            confirmation_message = warning if is_bids else ""
-            evidence = f"Suggested from imported {duration_field} field."
-            if multi_run_bids:
-                evidence = (
-                    f"Suggested from imported {duration_field} field across all "
-                    f"{hint_count} selected runs; fixed EEG epochs use the longest "
-                    "observed duration."
-                )
-            suggested_t_max = max_duration
-            if is_bids:
-                suggested_t_max = _inclusive_tmax_for_half_open_duration(
-                    max_duration,
-                    sampling_frequencies_hz=sampling_frequencies_hz,
-                )
-            warning = " ".join(
-                part for part in (sampling_frequency_warning, warning) if part
-            )
+        maximum = hints.duration.maximum
+        if maximum is not None and maximum > 0:
+            return _duration_window(hints, maximum, rate_warning, sampling_frequencies)
+        if status not in {"zero", "unknown"}:
             return _EpochWindowSuggestion(
                 t_min=0.0,
-                t_max=suggested_t_max,
-                baseline=None,
-                evidence=evidence,
-                mode=EpochWindowMode.DURATION,
-                explanation=(
-                    "Use one fixed window. Epochs start at onset and end at the "
-                    "largest reviewed event duration."
-                ),
-                warning=warning,
-                confirmation_message=confirmation_message,
-            )
-        if bids_duration_status in {"zero", "unknown"}:
-            reason = (
-                "reviewed events have zero duration"
-                if bids_duration_status == "zero"
-                else "reviewed event durations are unknown"
-            )
-            return _EpochWindowSuggestion(
-                t_min=-0.2,
                 t_max=1.0,
-                baseline=(-0.2, 0.0),
-                evidence=(
-                    f"The {duration_field} field shows that {reason}; using an "
-                    "event-locked review default."
+                baseline=None,
+                evidence="No positive imported interval duration is available.",
+                warning=rate_warning,
+                unavailable_reason=(
+                    "EEG epoch setup needs review because imported interval labels "
+                    "do not provide a positive duration. Review the duration field "
+                    "in Data Import before creating EEG epochs."
                 ),
-                mode=EpochWindowMode.EVENT_LOCKED,
-                explanation=(
-                    "Event-locked window. EEG epochs are anchored to each reviewed "
-                    "BIDS event onset; the analysis window remains a user decision."
-                ),
-                warning=sampling_frequency_warning,
-                confirmation_message="",
             )
-        return _EpochWindowSuggestion(
-            t_min=0.0,
-            t_max=1.0,
-            baseline=None,
-            evidence="No positive imported interval duration is available.",
-            mode=None,
-            explanation="",
-            warning=sampling_frequency_warning,
-            confirmation_message="",
-            unavailable_reason=(
-                "EEG epoch setup needs review because imported interval labels do "
-                "not provide a positive duration. Review the duration field in Data "
-                "Import before creating EEG epochs."
-            ),
+        reason = (
+            "reviewed events have zero duration"
+            if status == "zero"
+            else "reviewed event durations are unknown"
         )
-    explanation = (
-        "Event-locked window. EEG epochs are anchored to each reviewed event onset."
-    )
-    if is_bids:
-        explanation = (
-            "Event-locked window. EEG epochs are anchored to each reviewed BIDS "
-            "event onset; the analysis window remains a user decision."
+        evidence = (
+            f"The {hints.duration_field} field shows that {reason}; using an "
+            "event-locked review default."
         )
     return _EpochWindowSuggestion(
         t_min=-0.2,
         t_max=1.0,
         baseline=(-0.2, 0.0),
-        evidence="standard event-locked review default",
+        evidence=evidence,
         mode=EpochWindowMode.EVENT_LOCKED,
-        explanation=explanation,
-        warning=sampling_frequency_warning,
-        confirmation_message="",
+        explanation=(
+            "Event-locked window. EEG epochs are anchored to each reviewed BIDS "
+            "event onset; the analysis window remains a user decision."
+            if hints.source_kind == "bids"
+            else "Event-locked window. EEG epochs are anchored to each reviewed "
+            "event onset."
+        ),
+        warning=rate_warning,
     )
 
 
-def _sampling_frequency_warning(sampling_frequencies_hz: list[float]) -> str:
-    if len(sampling_frequencies_hz) <= 1:
-        return ""
-    frequencies = ", ".join(
-        f"{frequency:g} Hz" for frequency in sampling_frequencies_hz
+def _duration_window(
+    hints: EpochHints,
+    maximum: float,
+    rate_warning: str,
+    sampling_frequencies: list[float],
+) -> _EpochWindowSuggestion:
+    is_bids = hints.source_kind == "bids"
+    evidence = f"Suggested from imported {hints.duration_field} field."
+    messages = []
+    if is_bids and hints.hint_count > 1:
+        evidence = (
+            f"Suggested from imported {hints.duration_field} field across all "
+            f"{hints.hint_count} selected runs; fixed EEG epochs use the longest "
+            "observed duration."
+        )
+        if hints.duration.different_ranges:
+            messages.append(
+                "Selected BIDS runs have different duration ranges; fixed EEG epochs "
+                "use the longest observed duration across all selected runs."
+            )
+    warning = _duration_policy_warning(hints.duration.minimum, maximum)
+    if warning:
+        messages.append(warning)
+    t_max = maximum
+    if is_bids and len(sampling_frequencies) == 1:
+        sfreq = sampling_frequencies[0]
+        t_max = _last_included_sample_offset(maximum, sfreq) / sfreq
+    return _EpochWindowSuggestion(
+        t_min=0.0,
+        t_max=t_max,
+        baseline=None,
+        evidence=evidence,
+        mode=EpochWindowMode.DURATION,
+        explanation=(
+            "Use one fixed window. Epochs start at onset and end at the "
+            "largest reviewed event duration."
+        ),
+        warning=" ".join(part for part in (rate_warning, *messages) if part),
+        confirmation_message=" ".join(messages) if is_bids else "",
     )
-    return (
-        "Selected EEG files use different sampling frequencies "
-        f"({frequencies}). Resample them to one shared rate before creating epochs."
-    )
-
-
-def _sampling_frequencies_hz(data_list: list[Any]) -> list[float]:
-    values: set[float] = set()
-    for data in data_list:
-        value = _sampling_frequency_hz(data)
-        if value is not None:
-            values.add(value)
-    return sorted(values)
-
-
-def _sampling_frequency_hz(data: Any) -> float | None:
-    getter = getattr(data, "get_sfreq", None)
-    if callable(getter):
-        with contextlib.suppress(Exception):
-            value = _real_sampling_frequency(getter())
-            if value is not None:
-                return value
-
-    get_mne = getattr(data, "get_mne", None)
-    if not callable(get_mne):
-        return None
-    with contextlib.suppress(Exception):
-        mne_data = get_mne()
-        info = getattr(mne_data, "info", None)
-        if info is not None:
-            value = _real_sampling_frequency(info["sfreq"])
-            if value is not None:
-                return value
-    return None
-
-
-def _real_sampling_frequency(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, Real):
-        return None
-    return _positive_float(value)
-
-
-def _inclusive_tmax_for_half_open_duration(
-    duration: float,
-    *,
-    sampling_frequencies_hz: list[float],
-) -> float:
-    """Map ``[0, duration)`` to an inclusive MNE ``tmax`` sample."""
-    if len(sampling_frequencies_hz) != 1:
-        return duration
-    sfreq = sampling_frequencies_hz[0]
-    return _last_included_sample_offset(duration, sfreq) / sfreq
 
 
 def _last_included_sample_offset(duration: float, sfreq: float) -> int:
@@ -1127,11 +721,6 @@ def _tmax_decimal_places(
     return 9
 
 
-def _is_bids_events_hint(hint: dict[str, Any]) -> bool:
-    source = str(hint.get("source") or "").casefold()
-    return "bids" in source and "event" in source
-
-
 def _duration_policy_warning(
     min_duration: float | None,
     max_duration: float,
@@ -1153,70 +742,14 @@ def _duration_policy_warning(
     return ""
 
 
-def _combined_duration_policy_warning(
-    hint: dict[str, Any],
-    *,
-    min_duration: float | None,
-    max_duration: float,
-    multi_run_bids: bool,
+def epoch_placement_label(
+    method: str, *, fallback: str = "Manual event selection"
 ) -> str:
-    messages: list[str] = []
-    ranges = hint.get("duration_ranges")
-    if multi_run_bids and isinstance(ranges, list):
-        unique_ranges = {
-            (row.get("min"), row.get("max")) for row in ranges if isinstance(row, dict)
-        }
-        if len(unique_ranges) > 1:
-            messages.append(
-                "Selected BIDS runs have different duration ranges; fixed EEG epochs "
-                "use the longest observed duration across all selected runs."
-            )
-    generic_warning = _duration_policy_warning(min_duration, max_duration)
-    if generic_warning:
-        messages.append(generic_warning)
-    return " ".join(messages)
-
-
-def _positive_float(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(number) or number <= 0:
-        return None
-    return number
-
-
-def _finite_float(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if np.isfinite(number) else None
-
-
-def _nonnegative_int(value: Any) -> int:
-    try:
-        return max(int(value), 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _strict_nonnegative_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number >= 0 else None
-
-
-def _placement_label(method: str) -> str:
+    """Use the same placement labels for epoch setup and reviewed imports."""
     return {
         "internal_events": "Events inside EEG files",
         "eeg_event": "EEG event order",
         "time_field": "Label time",
         "interval": "Label interval",
         "event_code": "Label event code",
-    }.get(method, "Manual event selection")
+    }.get(method, fallback)

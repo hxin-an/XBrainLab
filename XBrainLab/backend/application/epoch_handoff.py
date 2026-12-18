@@ -63,15 +63,10 @@ def build_epoch_handoff(
     events = _epoch_events(source, plans, imports, selection)
     defaults = events["default_epoch_events"]
     usable = events["usable_class_labels"]
-    blockers = _epoch_supervised_blockers(
-        applied=applied,
-        carrier_plan=plans,
-        label_imports=imports,
-        internal_event_selection=selection,
-        class_targets=events.get("class_targets"),
-        usable_classes=usable,
+    blocker = _epoch_supervised_blocker(applied, events.get("class_targets"), usable)
+    messages, blocker_codes = serialize_epoch_handoff_blockers(
+        [blocker] if blocker is not None else []
     )
-    messages, blocker_codes = serialize_epoch_handoff_blockers(blockers)
     label_source = _epoch_label_source(source)
     handoff: dict[str, Any] = {
         "ready": applied is not None and not messages,
@@ -270,91 +265,71 @@ def _usable_epoch_classes(
     return tuple(default_epoch_events)
 
 
-def _epoch_label_source(source: Any) -> str:
-    if str(getattr(source, "source_kind", "") or "") == "bids":
-        for item in getattr(source, "label_carrier_plan", []) or []:
-            if str(item.get("format") or "") == "BIDS events":
-                return "bids_events"
-    if (
-        getattr(source, "internal_event_selection", {})
-        or str(getattr(source, "label_carrier", "") or "") == "embedded_events"
+def _epoch_label_source(source: InterpretationCandidate | AppliedInterpretation) -> str:
+    applied = source if isinstance(source, AppliedInterpretation) else None
+    if source.source_kind == "bids" and any(
+        item.get("format") == "BIDS events" for item in source.label_carrier_plan
+    ):
+        return "bids_events"
+    if source.internal_event_selection or (
+        applied is not None and applied.label_carrier == "embedded_events"
     ):
         return "internal_events"
-    if getattr(source, "label_carrier_plan", []) or getattr(
-        source,
-        "label_imports",
-        [],
-    ):
+    if source.label_carrier_plan or (applied is not None and applied.label_imports):
         return "loaded_label_files"
     return "none"
 
 
-def _epoch_supervised_blockers(
-    *,
+def _epoch_supervised_blocker(
     applied: AppliedInterpretation | None,
-    carrier_plan: list[dict[str, Any]],
-    label_imports: list[dict[str, Any]],
-    internal_event_selection: dict[str, Any],
     class_targets: list[dict[str, Any]] | None,
     usable_classes: list[str],
-) -> list[EpochHandoffBlocker]:
+) -> EpochHandoffBlocker | None:
     if applied is None:
-        return [
-            EpochHandoffBlocker(
-                EpochHandoffBlockerCode.IMPORT_NOT_APPLIED,
-                "Apply the reviewed import before creating supervised EEG epochs.",
-            )
-        ]
+        return EpochHandoffBlocker(
+            EpochHandoffBlockerCode.IMPORT_NOT_APPLIED,
+            "Apply the reviewed import before creating supervised EEG epochs.",
+        )
     if class_targets is not None:
         unresolved = sorted(
             {
                 raw_value
-                for plan in carrier_plan
+                for plan in applied.label_carrier_plan
                 for raw_value in unresolved_values_for_plan(plan)
             }
         )
         if unresolved:
-            return [
-                EpochHandoffBlocker(
-                    EpochHandoffBlockerCode.UNRESOLVED_EXTERNAL_VALUES,
-                    "External event values remain unresolved: "
-                    + ", ".join(unresolved)
-                    + ".",
-                )
-            ]
+            return EpochHandoffBlocker(
+                EpochHandoffBlockerCode.UNRESOLVED_EXTERNAL_VALUES,
+                "External event values remain unresolved: "
+                + ", ".join(unresolved)
+                + ".",
+            )
         if not class_targets:
-            return [
-                EpochHandoffBlocker(
-                    EpochHandoffBlockerCode.MISSING_REVIEWED_TARGET,
-                    "No reviewed class target is available for supervised "
-                    "EEG epoch defaults.",
-                )
-            ]
-    if not label_imports and (
+            return EpochHandoffBlocker(
+                EpochHandoffBlockerCode.MISSING_REVIEWED_TARGET,
+                "No reviewed class target is available for supervised "
+                "EEG epoch defaults.",
+            )
+    if not applied.label_imports and (
         class_targets is not None
-        or not _has_internal_label_selection(internal_event_selection)
+        or not _has_internal_label_selection(applied.internal_event_selection)
     ):
-        if carrier_plan:
-            return [
-                EpochHandoffBlocker(
-                    EpochHandoffBlockerCode.LABELS_NOT_APPLIED,
-                    "Reviewed labels were not applied to the loaded EEG data.",
-                )
-            ]
-        return [
-            EpochHandoffBlocker(
-                EpochHandoffBlockerCode.MISSING_CLASS_LABELS,
-                "No class labels are available for supervised EEG epoch defaults.",
+        if applied.label_carrier_plan:
+            return EpochHandoffBlocker(
+                EpochHandoffBlockerCode.LABELS_NOT_APPLIED,
+                "Reviewed labels were not applied to the loaded EEG data.",
             )
-        ]
+        return EpochHandoffBlocker(
+            EpochHandoffBlockerCode.MISSING_CLASS_LABELS,
+            "No class labels are available for supervised EEG epoch defaults.",
+        )
     if not has_minimum_usable_classes(usable_classes):
-        return [
-            EpochHandoffBlocker(
-                EpochHandoffBlockerCode.INSUFFICIENT_USABLE_CLASSES,
-                insufficient_usable_classes_message(usable_classes),
-            )
-        ]
-    return []
+        return EpochHandoffBlocker(
+            EpochHandoffBlockerCode.INSUFFICIENT_USABLE_CLASSES,
+            insufficient_usable_classes_message(usable_classes),
+        )
+    return None
 
 
 def _has_internal_label_selection(

@@ -40,9 +40,6 @@ class _Data:
             return self._hint
         return None
 
-    def get_filename(self):
-        return "A01T.gdf"
-
     def get_sfreq(self):
         if self._sfreq is None:
             raise RuntimeError("sampling frequency unavailable")
@@ -260,18 +257,6 @@ def test_epoch_context_rejects_multi_run_with_partial_bids_semantics():
     assert availability.code is EpochContextAvailabilityCode.HINT_SEMANTICS_INVALID
 
 
-def _bids_interval_availability(data):
-    return validated_epoch_context_availability(
-        build_epoching_context(
-            [data],
-            epoch_handoff=_ready_handoff(
-                label_source="bids_events",
-                placement_modes=["interval"],
-            ),
-        )
-    )
-
-
 @pytest.mark.parametrize(
     "duration_stats",
     [
@@ -289,10 +274,79 @@ def test_epoch_context_rejects_inconsistent_bids_duration_evidence(duration_stat
         unknown_duration_count=0,
     )
 
-    availability = _bids_interval_availability(data)
+    availability = validated_epoch_context_availability(_build_ready_context([data]))
 
     assert availability.available is False
     assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    "numeric,placed,unknown", [(1.5, 1, 0), (1, 1.5, 0), (1, 1, -0.5)]
+)
+def test_fractional_bids_counts_cannot_turn_into_complete_evidence(
+    numeric, placed, unknown
+):
+    data = _single_interval(
+        "BIDS events.tsv",
+        {"numeric_count": numeric, "min": 0.5, "max": 0.5},
+        sfreq=250.0,
+        placement_event_count=placed,
+        unknown_duration_count=unknown,
+    )
+    availability = validated_epoch_context_availability(_build_ready_context([data]))
+    assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
+
+
+def test_bids_duration_errors_cannot_cancel_across_recordings():
+    # Both runs claim two events. Their combined count hides both errors.
+    recordings = [
+        _single_interval(
+            "BIDS events.tsv",
+            {"numeric_count": count, "min": 0.5, "max": 0.5},
+            sfreq=250.0,
+            placement_event_count=2,
+            unknown_duration_count=0,
+            class_map={"left": "left"},
+        )
+        for count in (1, 3)
+    ]
+    context = _build_ready_context(recordings)
+    availability = validated_epoch_context_availability(context)
+    assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
+    assert context["recommended_events"] == []
+    assert context["confirmation_requirement"] is None
+
+
+def test_bids_partial_unknown_run_keeps_known_durations_and_per_run_aliases():
+    known = {
+        "min": 0.5,
+        "max": 0.5,
+        "numeric_count": 1,
+        "row_count": 1,
+        "value_counts": {"0.5": 1},
+    }
+    recordings = [
+        _Data(
+            np.array([[100, 0, 1]]),
+            {name: 1},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "class_map": {"1": name},
+                "duration_stats": stats,
+                "placement_event_count": 1,
+                "unknown_duration_count": int(not stats),
+            },
+            sfreq=100.0,
+        )
+        for name, stats in (("right", {}), ("left", known))
+    ]
+    context = _build_ready_context(recordings)
+    assert context == _build_ready_context(recordings[::-1])
+    assert context["recommended_events"] == ["left", "right"]
+    assert context["suggested_t_max"] == 0.49
+    assert context["duration_stats"] == known
+    assert context["confirmation_requirement"] is None
 
 
 def test_non_bids_interval_without_positive_duration_is_unavailable():
@@ -315,25 +369,6 @@ def test_non_bids_interval_without_positive_duration_is_unavailable():
     assert availability.available is False
     assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
     assert availability.window_mode is None
-
-
-def test_bids_event_locked_explanation_uses_reviewed_anchor_not_fixed_cause():
-    data = _single_interval(
-        "BIDS events.tsv",
-        {"numeric_count": 0, "min": None, "max": None},
-        sfreq=250.0,
-        placement_event_count=1,
-        unknown_duration_count=1,
-        class_map={"left": "left"},
-    )
-
-    availability = _bids_interval_availability(data)
-
-    assert availability.available is True
-    assert availability.window_mode is EpochWindowMode.EVENT_LOCKED
-    assert "reviewed BIDS event onset" in availability.window_explanation
-    assert "missing" not in availability.window_explanation.casefold()
-    assert "not usable" not in availability.window_explanation.casefold()
 
 
 @pytest.mark.parametrize(
@@ -376,23 +411,6 @@ def test_bids_explicit_zero_duration_keeps_event_locked_default():
     assert context["suggested_t_min"] == -0.2
     assert context["suggested_t_max"] == 1.0
     assert context["window_mode"] is EpochWindowMode.EVENT_LOCKED
-
-
-def test_bids_reviewed_unknown_duration_uses_event_locked_policy():
-    data = _single_interval(
-        "BIDS events.tsv",
-        {},
-        sfreq=250.0,
-        time_field="onset",
-        placement_event_count=1,
-        unknown_duration_count=1,
-    )
-
-    context = _build_ready_context([data])
-
-    assert context["window_mode"] is EpochWindowMode.EVENT_LOCKED
-    evidence = context["window_evidence"]
-    assert isinstance(evidence, str) and "unknown" in evidence.casefold()
 
 
 def test_bids_missing_duration_evidence_is_unavailable():
@@ -457,9 +475,10 @@ def _two_event_bids_context(duration_stats, *, sfreq=None, **evidence):
     return _build_ready_context([data])
 
 
-def test_bids_epoching_context_missing_duration_uses_event_locked_default():
+@pytest.mark.parametrize("stats", [{}, {"numeric_count": 0, "min": None, "max": None}])
+def test_bids_reviewed_unknown_duration_uses_event_locked_default(stats):
     context = _two_event_bids_context(
-        {"numeric_count": 0, "min": None, "max": None},
+        stats,
         label_field="trial_type",
         placement_event_count=2,
         unknown_duration_count=2,
@@ -468,7 +487,12 @@ def test_bids_epoching_context_missing_duration_uses_event_locked_default():
     assert context["suggested_t_min"] == -0.2
     assert context["suggested_t_max"] == 1.0
     assert context["suggested_baseline"] == (-0.2, 0.0)
-    assert context["window_mode"] == "event_locked"
+    availability = validated_epoch_context_availability(context)
+    assert availability.available
+    assert availability.window_mode is EpochWindowMode.EVENT_LOCKED
+    assert "reviewed BIDS event onset" in availability.window_explanation
+    assert "missing" not in availability.window_explanation.casefold()
+    assert "not usable" not in availability.window_explanation.casefold()
     evidence = context["window_evidence"]
     assert isinstance(evidence, str) and "durations are unknown" in evidence
 
