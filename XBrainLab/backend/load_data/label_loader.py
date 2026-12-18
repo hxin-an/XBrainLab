@@ -33,6 +33,7 @@ def load_label_file(
     anchor: str | None = None,
     duration_field: str | None = None,
     sequence_only: bool = False,
+    event_code: bool = False,
     resource_reader: Any | None = None,
 ) -> Any:
     """Load label data from a file.
@@ -44,6 +45,7 @@ def load_label_file(
         label_field: Optional reviewed label column or MAT variable.
         anchor: Optional reviewed time/sample/anchor column for CSV/TSV or MAT
             variable for sample-index event construction.
+        event_code: Keep marker text distinct from numeric time values.
         sequence_only: Force CSV/TSV loading to return the reviewed label column
             as an ordered sequence even when timing columns are present.
 
@@ -72,6 +74,7 @@ def load_label_file(
             anchor=anchor,
             duration_field=duration_field,
             sequence_only=sequence_only,
+            event_code=event_code,
         )
 
 
@@ -83,6 +86,7 @@ def _load_label_source(
     anchor: str | None,
     duration_field: str | None,
     sequence_only: bool,
+    event_code: bool,
 ) -> Any:
     suffix = Path(filepath).suffix.lower()
 
@@ -96,6 +100,7 @@ def _load_label_source(
             anchor=anchor,
             duration_field=duration_field,
             sequence_only=sequence_only,
+            event_code=event_code,
         )
     if suffix == ".mat":
         return _load_mat(
@@ -306,40 +311,41 @@ def _mat_sample_anchor_events(
 def _select_mat_variable(mat: dict[str, Any], variables: list[str]) -> str:
     """Select the most likely label variable from a loaded MATLAB file."""
 
-    def score(name: str, data: Any) -> int:
-        if not isinstance(data, np.ndarray):
-            return -10_000
+    return max(variables, key=lambda name: _mat_label_score(name, mat[name]))
 
-        # Strongly prefer numeric arrays over structs / cells / object arrays.
-        if data.dtype.names is not None or data.dtype == object:
-            return -5_000
 
-        score_value = 0
-        lower_name = name.lower()
+def _mat_label_score(name: str, data: Any) -> int:
+    if not isinstance(data, np.ndarray):
+        return -10_000
 
-        if any(hint in lower_name for hint in _MAT_LABEL_HINTS):
-            score_value += 1_000
+    # Strongly prefer numeric arrays over structs / cells / object arrays.
+    if data.dtype.names is not None or data.dtype == object:
+        return -5_000
 
-        if np.issubdtype(data.dtype, np.number):
-            score_value += 100
+    score_value = 0
+    lower_name = name.lower()
 
-        if data.size > 1:
-            score_value += 20
+    if any(hint in lower_name for hint in _MAT_LABEL_HINTS):
+        score_value += 1_000
 
-        # Prefer common label/event layouts.
-        if data.ndim == 1:
-            score_value += 40
-        elif data.ndim == 2:
-            if 1 in data.shape:
-                score_value += 50
-            elif data.shape[1] == 3:
-                score_value += 45
-            else:
-                score_value += 10
+    if np.issubdtype(data.dtype, np.number):
+        score_value += 100
 
-        return score_value
+    if data.size > 1:
+        score_value += 20
 
-    return max(variables, key=lambda name: score(name, mat[name]))
+    # Prefer common label/event layouts.
+    if data.ndim == 1:
+        score_value += 40
+    elif data.ndim == 2:
+        if 1 in data.shape:
+            score_value += 50
+        elif data.shape[1] == 3:
+            score_value += 45
+        else:
+            score_value += 10
+
+    return score_value
 
 
 def _load_csv_tsv(
@@ -350,6 +356,7 @@ def _load_csv_tsv(
     anchor: str | None = None,
     duration_field: str | None = None,
     sequence_only: bool = False,
+    event_code: bool = False,
 ):
     """Load labels from a CSV or TSV file.
 
@@ -370,7 +377,7 @@ def _load_csv_tsv(
     """
     try:
         sep = "\t" if Path(display_path).suffix.lower() == ".tsv" else ","
-        preserve_label_lexemes = bool(str(label_field or "").strip())
+        preserve_label_lexemes = event_code or bool(str(label_field or "").strip())
         df = pd.read_csv(
             source,
             sep=sep,
@@ -391,6 +398,13 @@ def _load_csv_tsv(
 
         found_time = column(anchor, ("time", "latency", "onset"))
         found_label = column(label_field, ("label", "trial_type", "type"))
+        if event_code:
+            if not found_time or not found_label:
+                raise ValueError("Missing reviewed event-code or label column.")  # noqa: TRY301
+            return [
+                {"onset": code, "label": label}
+                for code, label in zip(df[found_time], df[found_label], strict=True)
+            ]
         found_duration = column(duration_field, ("duration",))
         if sequence_only or not found_time or not found_label:
             if found_label:

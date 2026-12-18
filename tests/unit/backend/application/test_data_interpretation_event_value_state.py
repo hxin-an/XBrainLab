@@ -26,10 +26,6 @@ def test_epoch_handoff_uses_only_class_targets_for_defaults() -> None:
                     ),
                     "boundary": reviewed_decision("boundary", False, count=1),
                 },
-                "run_class_map": {
-                    "left": "Left hand",
-                    "right": "Right hand",
-                },
             }
         ]
     )
@@ -148,10 +144,6 @@ def test_one_usable_class_is_not_supervised_ready() -> None:
                 "value_decisions": {
                     "left": reviewed_decision("stimulus", True, "Left hand", count=3),
                     "right": reviewed_decision("stimulus", True, "Right hand", count=0),
-                },
-                "run_class_map": {
-                    "left": "Left hand",
-                    "right": "Right hand",
                 },
             }
         ]

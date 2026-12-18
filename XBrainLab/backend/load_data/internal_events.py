@@ -164,7 +164,7 @@ def _read_internal_events_for_file(path: str) -> dict[str, Any]:
 
     mne_object = _read_mne_object(path, mne)
     try:
-        return {"events": _events_from_mne_object(mne_object, mne)}
+        return {"events": _events_from_mne_object(mne_object)}
     finally:
         with contextlib.suppress(Exception):
             close = getattr(mne_object, "close", None)
@@ -204,63 +204,35 @@ def _read_mne_object(path: str, mne: Any) -> Any:
     raise ValueError(f"Unsupported internal event source: {path}")
 
 
-def _events_from_mne_object(mne_object: Any, mne: Any) -> dict[str, dict[str, Any]]:
-    rows: dict[str, dict[str, Any]] = {}
-    _add_annotation_events(rows, mne_object, mne)
-    if not rows:
-        _add_epoch_events(rows, mne_object)
-    if not rows:
-        _add_stim_channel_events(rows, mne_object, mne)
-    return rows
-
-
-def _add_annotation_events(rows: dict[str, dict[str, Any]], mne_object: Any, mne: Any):
+def reviewed_recording_events(mne_object: Any) -> tuple[Any, dict[int, str]]:
+    """Read the same event stream during Preview and event-code Apply."""
+    mne = importlib.import_module("mne")
     annotations = getattr(mne_object, "annotations", None)
-    if annotations is None or len(annotations) == 0:
-        return
-    try:
-        events, event_id = mne.events_from_annotations(
-            mne_object,
-            verbose="ERROR",
-        )
-    except Exception:
-        return
-    _add_named_events(rows, events[:, 2].tolist(), event_id)
-
-
-def _add_epoch_events(rows: dict[str, dict[str, Any]], mne_object: Any) -> None:
+    if annotations is not None and len(annotations):
+        with contextlib.suppress(Exception):
+            events, names = mne.events_from_annotations(mne_object, verbose="ERROR")
+            if len(events):
+                return events, {int(value): str(key) for key, value in names.items()}
     events = getattr(mne_object, "events", None)
-    if events is None:
-        return
+    if events is not None and len(events):
+        names = getattr(mne_object, "event_id", {}) or {}
+        return events, {int(value): str(key) for key, value in names.items()}
     try:
-        values = events[:, 2].tolist()
-    except Exception:
-        return
-    _add_named_events(rows, values, getattr(mne_object, "event_id", {}) or {})
+        return mne.find_events(mne_object, shortest_event=1, verbose="ERROR"), {}
+    except ValueError:
+        # A recording without a stimulus channel has no embedded markers.
+        return (), {}
 
 
-def _add_named_events(
-    rows: dict[str, dict[str, Any]], values: list[int], event_id: dict[str, int]
-) -> None:
-    id_to_description = {int(value): str(key) for key, value in event_id.items()}
-    for event_value in values:
-        description = id_to_description.get(int(event_value), str(event_value))
-        code = _event_code_from_description(description, fallback=str(event_value))
+def _events_from_mne_object(mne_object: Any) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    events, descriptions = reviewed_recording_events(mne_object)
+    for event in events:
+        value = int(event[2])
+        description = descriptions.get(value, str(value))
+        code = event_code_from_description(description, fallback=str(value))
         _increment_event_row(rows, code, description)
-
-
-def _add_stim_channel_events(
-    rows: dict[str, dict[str, Any]],
-    mne_object: Any,
-    mne: Any,
-) -> None:
-    try:
-        events = mne.find_events(mne_object, shortest_event=1, verbose="ERROR")
-    except Exception:
-        return
-    for event_value in events[:, 2].tolist():
-        text = str(int(event_value))
-        _increment_event_row(rows, text, text)
+    return rows
 
 
 def _increment_event_row(
@@ -277,7 +249,7 @@ def _increment_event_row(
     row["count"] += 1
 
 
-def _event_code_from_description(description: str, *, fallback: str = "") -> str:
+def event_code_from_description(description: str, *, fallback: str = "") -> str:
     text = str(description or "").strip()
     number = decimal_event_code(text)
     if number is not None:

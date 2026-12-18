@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
+from collections import Counter
 from collections.abc import Iterable
-from typing import Any
+from itertools import chain
+from typing import Any, NotRequired, TypedDict, cast
 
 from XBrainLab.backend.event_semantics import (
     internal_event_aliases,
@@ -49,181 +53,177 @@ def build_epoch_handoff(
     source = applied if applied is not None else candidate
     if source is None:
         return {}
-    label_imports = [dict(item) for item in getattr(applied, "label_imports", []) or []]
-    carrier_plan = [
-        dict(item) for item in getattr(source, "label_carrier_plan", []) or []
-    ]
-    has_value_contract = any(
-        isinstance(item.get("value_decisions"), dict) for item in carrier_plan
+    plans = [dict(item) for item in source.label_carrier_plan or []]
+    imports = (
+        [dict(item) for item in applied.label_imports or []]
+        if applied is not None
+        else []
     )
-    event_catalog = build_event_catalog(carrier_plan) if has_value_contract else []
-    class_targets = (
-        class_targets_from_event_catalog(event_catalog) if has_value_contract else []
-    )
-    placement_modes = sorted(
-        {
-            str(item.get("placement_method") or "").strip()
-            for item in carrier_plan
-            if str(item.get("placement_method") or "").strip()
-        }
-    )
-    internal_event_selection = dict(
-        getattr(source, "internal_event_selection", {}) or {}
-    )
-    internal_event_codes = sorted_event_codes(
-        {
-            str(name)
-            for name in internal_event_selection.get("label_event_codes", [])
-            if str(name).strip()
-        }
-    )
-    selected_event_names = sorted_event_codes(
-        {
-            str(name)
-            for item in label_imports
-            for name in item.get("selected_event_names", [])
-            if str(name).strip()
-        }
-        | set(internal_event_codes)
-    )
-    if has_value_contract:
-        global_class_map, run_class_maps = derive_class_views(carrier_plan)
-    else:
-        global_class_map = {
-            str(key): str(value) for key, value in source.class_map.items()
-        }
-        run_class_maps = _run_class_maps(carrier_plan)
-    run_dependent_carrier_mapping = _class_maps_differ(run_class_maps.values())
-    run_event_mappings = copy_run_event_mappings(source)
-    resolved_internal_maps = (
-        resolve_run_event_mappings(
-            source.loaded_files
-            if isinstance(source, AppliedInterpretation)
-            else source.selected_eeg_files,
-            run_event_mappings,
-            metadata=source.metadata,
-        )
-        if not carrier_plan and run_event_mappings
-        else {}
-    )
-    internal_class_maps = [
-        {**global_class_map, **mapping} for mapping in resolved_internal_maps.values()
-    ]
-    run_dependent_internal_mapping = _class_maps_differ(internal_class_maps)
-    if internal_class_maps and not run_dependent_internal_mapping:
-        global_class_map = internal_class_maps[0]
-    run_dependent_mapping = (
-        run_dependent_carrier_mapping or run_dependent_internal_mapping
-    )
-    class_map = {} if run_dependent_mapping else global_class_map
-    event_label_aliases = (
-        {}
-        if run_dependent_internal_mapping
-        else internal_event_aliases(internal_event_codes, class_map)
-    )
-    has_label_imports = bool(label_imports)
-    has_internal_selection = _has_internal_label_selection(
-        internal_event_selection,
-    )
-    label_source = _epoch_label_source(source)
-    default_epoch_events = selected_event_names
-    if has_value_contract:
-        default_epoch_events = sorted_event_codes(
-            {
-                str(target.get("event") or "")
-                for target in class_targets
-                if str(target.get("event") or "").strip()
-            }
-        )
-    elif applied is not None and run_class_maps and has_label_imports:
-        default_epoch_events = sorted_event_codes(
-            {
-                str(name)
-                for mapping in run_class_maps.values()
-                for name in mapping.values()
-                if str(name).strip()
-            }
-        )
-    elif applied is not None and class_map and has_label_imports:
-        default_epoch_events = _class_names_from_map(class_map)
-    elif applied is not None and has_internal_selection:
-        default_epoch_events = internal_event_codes
-    usable_classes = _usable_epoch_classes(
-        class_targets if has_value_contract else None,
-        internal_event_selection,
-        internal_event_codes,
-        internal_class_maps,
-        global_class_map,
-        default_epoch_events,
-    )
-    supervised_blocker_records = _epoch_supervised_blockers(
+    selection = dict(source.internal_event_selection or {})
+    events = _epoch_events(source, plans, imports, selection)
+    defaults = events["default_epoch_events"]
+    usable = events["usable_class_labels"]
+    blockers = _epoch_supervised_blockers(
         applied=applied,
-        carrier_plan=carrier_plan,
-        label_imports=label_imports,
-        internal_event_selection=internal_event_selection,
-        class_targets=class_targets if has_value_contract else None,
-        usable_classes=usable_classes,
+        carrier_plan=plans,
+        label_imports=imports,
+        internal_event_selection=selection,
+        class_targets=events.get("class_targets"),
+        usable_classes=usable,
     )
-    supervised_blockers, supervised_blocker_codes = serialize_epoch_handoff_blockers(
-        supervised_blocker_records
-    )
-    supervised_ready = bool(default_epoch_events) and not supervised_blockers
-    epoch_targets = _epoch_targets_from_events(
-        default_epoch_events,
-        label_source=label_source,
-        event_label_aliases=event_label_aliases,
-    )
+    messages, blocker_codes = serialize_epoch_handoff_blockers(blockers)
+    label_source = _epoch_label_source(source)
     handoff: dict[str, Any] = {
-        "ready": bool(applied is not None and not supervised_blockers),
-        "supervised_ready": supervised_ready,
-        "supervised_blockers": supervised_blockers,
-        "supervised_blocker_codes": supervised_blocker_codes,
+        "ready": applied is not None and not messages,
+        "supervised_ready": bool(defaults) and not messages,
+        "supervised_blockers": messages,
+        "supervised_blocker_codes": blocker_codes,
         "label_source": label_source,
         "source": "applied_interpretation" if applied is not None else "candidate",
-        "placement_modes": placement_modes,
-        "class_map": class_map,
-        "usable_class_labels": list(usable_classes),
-        "usable_class_count": len(usable_classes),
-        "default_epoch_events": default_epoch_events,
-        "epoch_targets": epoch_targets,
-        "selected_event_names": selected_event_names,
-        "run_event_mappings": run_event_mappings,
-        "run_dependent_mapping": run_dependent_mapping,
-    }
-    if has_value_contract:
-        handoff["event_catalog"] = event_catalog
-        handoff["class_targets"] = class_targets
-    if run_class_maps:
-        handoff["run_class_maps"] = run_class_maps
-    if event_label_aliases:
-        handoff["event_label_aliases"] = event_label_aliases
-    bids = getattr(source, "bids", {}) or {}
-    if isinstance(bids, dict) and bids:
-        handoff["bids"] = project_bids_review(bids)
-    if internal_event_selection:
-        handoff["internal_event_selection"] = internal_event_selection
-    if label_imports:
-        handoff["label_imports"] = label_imports
-    if carrier_plan:
-        handoff["label_carrier_plan"] = [
+        "placement_modes": sorted(
             {
-                key: item.get(key)
-                for key in (
-                    "path",
-                    "selected_target_file",
-                    "selected_label_field",
-                    "selected_anchor",
-                    "selected_duration_field",
-                    "placement_method",
-                    "time_model",
-                    "value_decisions",
-                    "run_class_map",
-                )
-                if item.get(key) not in (None, "")
+                method
+                for plan in plans
+                if (method := str(plan.get("placement_method") or "").strip())
             }
-            for item in carrier_plan
-        ]
+        ),
+        "usable_class_count": len(usable),
+        "epoch_targets": _epoch_targets_from_events(
+            defaults,
+            label_source=label_source,
+            event_label_aliases=events.get("event_label_aliases", {}),
+        ),
+        **events,
+    }
+    if isinstance(source.bids, dict) and source.bids:
+        handoff["bids"] = project_bids_review(source.bids)
+    if selection:
+        handoff["internal_event_selection"] = selection
+    if imports:
+        handoff["label_imports"] = imports
+    if plans:
+        handoff["label_carrier_plan"] = _epoch_carriers(plans)
     return handoff
+
+
+class _EpochEvents(TypedDict):
+    class_map: dict[str, str]
+    usable_class_labels: list[str]
+    default_epoch_events: list[str]
+    selected_event_names: list[str]
+    run_event_mappings: dict[str, dict[str, str]]
+    run_dependent_mapping: bool
+    event_catalog: NotRequired[list[dict[str, Any]]]
+    class_targets: NotRequired[list[dict[str, Any]]]
+    run_class_maps: NotRequired[dict[str, dict[str, str]]]
+    event_label_aliases: NotRequired[dict[str, str]]
+
+
+def _epoch_events(
+    source: InterpretationCandidate | AppliedInterpretation,
+    plans: list[dict[str, Any]],
+    imports: list[dict[str, Any]],
+    selection: dict[str, Any],
+) -> _EpochEvents:
+    # Empty reviewed targets still disallow fallback to unreviewed labels.
+    catalog = targets = None
+    if any(isinstance(item.get("value_decisions"), dict) for item in plans):
+        catalog = build_event_catalog(plans)
+        targets = class_targets_from_event_catalog(catalog)
+        global_map, carrier_maps = derive_class_views(plans)
+    else:
+        global_map = {str(key): str(value) for key, value in source.class_map.items()}
+        carrier_maps = _run_class_maps(plans)
+    mappings = copy_run_event_mappings(source)
+    internal_maps = _internal_class_maps(source, mappings, global_map)
+    # Only recordings without carriers resolve internal per-run aliases.
+    dependent = _class_maps_differ(internal_maps or carrier_maps.values())
+    if internal_maps and not dependent:
+        global_map = internal_maps[0]
+    class_map = {} if dependent else global_map
+    codes = sorted_event_codes(selection.get("label_event_codes", []))
+    names = (name for item in imports for name in item.get("selected_event_names", []))
+    selected = sorted_event_codes(chain(codes, names))
+    use_internal = isinstance(
+        source, AppliedInterpretation
+    ) and _has_internal_label_selection(selection)
+    defaults = _default_epoch_events(
+        targets, imports, carrier_maps, class_map, codes if use_internal else selected
+    )
+    usable = _usable_epoch_classes(
+        targets, selection, codes, internal_maps, global_map, defaults
+    )
+    events: _EpochEvents = {
+        "class_map": class_map,
+        "usable_class_labels": list(usable),
+        "default_epoch_events": defaults,
+        "selected_event_names": selected,
+        "run_event_mappings": mappings,
+        "run_dependent_mapping": dependent,
+    }
+    if catalog is not None and targets is not None:
+        events["event_catalog"] = catalog
+        events["class_targets"] = targets
+    if carrier_maps:
+        events["run_class_maps"] = carrier_maps
+    aliases = (
+        {} if internal_maps and dependent else internal_event_aliases(codes, class_map)
+    )
+    if aliases:
+        events["event_label_aliases"] = aliases
+    return events
+
+
+def _internal_class_maps(
+    source: InterpretationCandidate | AppliedInterpretation,
+    mappings: dict[str, dict[str, str]],
+    global_map: dict[str, str],
+) -> list[dict[str, str]]:
+    if source.label_carrier_plan or not mappings:
+        return []
+    files = (
+        source.loaded_files
+        if isinstance(source, AppliedInterpretation)
+        else source.selected_eeg_files
+    )
+    resolved = resolve_run_event_mappings(files, mappings, metadata=source.metadata)
+    return [{**global_map, **mapping} for mapping in resolved.values()]
+
+
+def _default_epoch_events(
+    targets: list[dict[str, Any]] | None,
+    imports: list[dict[str, Any]],
+    carrier_maps: dict[str, dict[str, str]],
+    class_map: dict[str, str],
+    fallback: list[str],
+) -> list[str]:
+    if targets is not None:
+        return sorted_event_codes(target["event"] for target in targets)
+    if imports and carrier_maps:
+        return sorted_event_codes(
+            name for mapping in carrier_maps.values() for name in mapping.values()
+        )
+    if imports and class_map:
+        return _class_names_from_map(class_map)
+    return fallback
+
+
+def _epoch_carriers(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    fields = (
+        "path",
+        "selected_target_file",
+        "selected_label_field",
+        "selected_anchor",
+        "selected_duration_field",
+        "placement_method",
+        "time_model",
+        "value_decisions",
+        "run_class_map",
+    )
+    return [
+        {key: plan[key] for key in fields if plan.get(key) not in (None, "")}
+        for plan in plans
+    ]
 
 
 def _usable_epoch_classes(
@@ -296,7 +296,7 @@ def _epoch_supervised_blockers(
     label_imports: list[dict[str, Any]],
     internal_event_selection: dict[str, Any],
     class_targets: list[dict[str, Any]] | None,
-    usable_classes: tuple[str, ...],
+    usable_classes: list[str],
 ) -> list[EpochHandoffBlocker]:
     if applied is None:
         return [
@@ -407,3 +407,124 @@ def _epoch_targets_from_events(
             target["label"] = alias
         targets.append(target)
     return targets
+
+
+def label_epoch_hint(
+    plan: dict[str, Any],
+    *,
+    candidate: InterpretationCandidate,
+    class_map: dict[str, str],
+    labels: Any,
+    mode: str,
+) -> dict[str, Any]:
+    bids_duration_evidence = bids_duration_epoch_evidence(plan)
+    hint: dict[str, Any] = {
+        "source": _epoch_hint_source(plan, candidate=candidate),
+        "placement_method": str(plan.get("placement_method") or "").strip(),
+        "label_field": str(plan.get("selected_label_field") or "").strip(),
+        "time_field": str(plan.get("selected_anchor") or "").strip(),
+        "duration_field": str(plan.get("selected_duration_field") or "").strip(),
+        "time_model": str(plan.get("time_model") or "").strip(),
+        "granularity": str(plan.get("granularity") or "").strip(),
+        "class_map": class_map,
+        "event_roles": dict(candidate.event_roles),
+        "recommended_events": [str(value) for value in class_map.values()],
+        "duration_stats": (
+            bids_duration_evidence["duration_stats"]
+            if bids_duration_evidence is not None
+            else _duration_stats_from_loaded_labels(labels)
+            or dict(plan.get("selected_duration_stats") or {})
+        ),
+        "label_import_mode": mode,
+    }
+    bids_review = plan.get("bids_event_review")
+    if not isinstance(bids_review, dict):
+        return hint
+    placement = bids_review.get("placement")
+    if not isinstance(placement, dict):
+        return hint
+    if bids_duration_evidence is not None:
+        hint.update(bids_duration_evidence)
+    hint["excluded_event_count"] = int(placement.get("excluded_event_count", 0))
+    return hint
+
+
+def _epoch_hint_source(
+    plan: dict[str, Any],
+    *,
+    candidate: InterpretationCandidate,
+) -> str:
+    if (
+        candidate.source_kind == "bids"
+        and str(plan.get("format") or "") == "BIDS events"
+    ):
+        return "BIDS events.tsv"
+    return "Loaded label file"
+
+
+def _duration_stats_from_loaded_labels(labels: Any) -> dict[str, Any]:
+    if not isinstance(labels, list):
+        return {}
+    values: list[float] = []
+    for item in labels:
+        if not isinstance(item, dict) or "duration" not in item:
+            continue
+        try:
+            value = float(item["duration"])
+        except (TypeError, ValueError):
+            continue
+        values.append(value)
+    return _duration_stats_from_values(values)
+
+
+def bids_duration_epoch_evidence(
+    plan: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build internally consistent duration evidence for selected class rows."""
+    review = plan.get("bids_event_review")
+    if not isinstance(review, dict):
+        return None
+    row_evidence = review.get("row_evidence")
+    if not isinstance(row_evidence, list):
+        row_evidence = []
+    values: list[float] = []
+    selected_count = 0
+    unknown_rows: list[int] = []
+    for row in row_evidence:
+        if not isinstance(row, dict) or row.get("placement_status") != "usable":
+            continue
+        value_decision = row.get("value_decision")
+        if (
+            not isinstance(value_decision, dict)
+            or value_decision.get("use_as_class") is not True
+        ):
+            continue
+        selected_count += 1
+        if row.get("duration_provenance") == "known":
+            raw = row.get("placement_duration_seconds", row.get("raw_duration"))
+            with contextlib.suppress(TypeError, ValueError):
+                value = float(cast(Any, raw))
+                if math.isfinite(value):
+                    values.append(value)
+                    continue
+        if row.get("row") is not None:
+            unknown_rows.append(int(row["row"]))
+    return {
+        "duration_stats": (_duration_stats_from_values(values)),
+        "placement_event_count": selected_count,
+        "unknown_duration_count": selected_count - len(values),
+        "unknown_duration_rows": unknown_rows,
+    }
+
+
+def _duration_stats_from_values(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {}
+    counts = Counter(f"{value:g}" for value in values)
+    return {
+        "row_count": len(values),
+        "value_counts": dict(sorted(counts.items())),
+        "numeric_count": len(values),
+        "min": min(values),
+        "max": max(values),
+    }

@@ -20,6 +20,17 @@ def eeg_signal(n_times: int, *, sfreq: float = 100.0) -> mne.io.RawArray:
     return mne.io.RawArray(np.zeros((1, n_times)), info, verbose="ERROR")
 
 
+def eeg_with_triggers(n_times: int, pulses: dict[int, int]) -> mne.io.RawArray:
+    """Create a 100 Hz EEG recording with an independent hardware trigger stream."""
+    raw = eeg_signal(n_times)
+    info = mne.create_info(["STI 014"], sfreq=100.0, ch_types="stim")
+    stim = np.zeros((1, n_times))
+    for sample, code in pulses.items():
+        stim[0, sample : sample + 5] = code
+    raw.add_channels([mne.io.RawArray(stim, info, verbose=False)])
+    return raw
+
+
 def write_bids_run(
     root: Path,
     *,

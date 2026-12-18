@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any
 
 import mne
-import numpy as np
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import eeg_with_triggers
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.load_data import (
@@ -138,14 +138,7 @@ def test_internal_event_preview_reads_saved_fif_annotation_or_stim_events(
 ) -> None:
     """Use MNE's persisted reader path rather than a mocked event payload."""
     source = tmp_path / "recording_raw.fif"
-    info = mne.create_info(
-        ["Cz", "STI 014"],
-        sfreq=100.0,
-        ch_types=["eeg", "stim"],
-    )
-    values = np.zeros((2, 100))
-    values[1, 20] = 99
-    raw = mne.io.RawArray(values, info, verbose="ERROR")
+    raw = eeg_with_triggers(100, {20: 99})
     if with_annotations:
         raw.set_annotations(
             mne.Annotations(

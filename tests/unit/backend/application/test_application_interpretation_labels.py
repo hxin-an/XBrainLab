@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import Mock
 
+import mne
 import numpy as np
 import pytest
 
@@ -21,6 +22,7 @@ from tests.unit.backend.application.application_test_support import (
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
+from tests.unit.backend.load_data.interpretation_fixtures import eeg_with_triggers
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -939,46 +941,57 @@ def _trial_preview(path, **placement):
     )
 
 
+@pytest.mark.parametrize("filename", ["events.tsv", "codebook.tsv"])
 def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
-    tmp_path,
-    monkeypatch,
+    tmp_path, filename
 ):
-    source_dir, eeg_path = _source(
-        tmp_path, "reviewed_event_code_labels", "session.edf"
+    # MNE assigns numeric IDs independently of the reviewed marker descriptions.
+    # Matching stim codes occur at different samples and must not replace annotations.
+    signal = eeg_with_triggers(800, {50: 1, 150: 10, 250: 2})
+    signal.set_annotations(
+        mne.Annotations(
+            [1, 2, 3, 4, 5, 6, 7], 0, ["0", "1", "10", "2", "1e2", "10", "100.0"]
+        )
     )
-    label_path = source_dir / "events.tsv"
+    signal.save(tmp_path / "session_raw.fif", verbose=False)
+    label_path = tmp_path / filename
     label_path.write_text(
-        "event_code\tcondition\n11\tleft\n12\tright\n",
+        "event_code\tcondition\n0\tleft\n1\tright\n10\tleft\n2\tright\n1e2\tright\n",
         encoding="utf-8",
     )
-    stub_internal_event_counts(monkeypatch, {"11": 2, "12": 1})
-    raw = _minimal_raw(eeg_path)
-    raw.set_event(
-        np.array([[100, 0, 11], [200, 0, 12], [300, 0, 11]], dtype=np.int32),
-        {"11": 11, "12": 12},
+    # The file's default time model must not override event-code placement.
+    fields = {
+        "label_field": "condition",
+        "anchor": "event_code",
+        "placement_method": "event_code",
+        "value_decisions": class_value_decisions(
+            {"left": "Left hand", "right": "Right hand"}
+        ),
+    }
+    preview = PreviewInterpretationCommand(
+        choices={"label_carrier_choices": {str(label_path): fields}}
     )
-    mark_imported = Mock(wraps=raw.set_labels_imported)
-    monkeypatch.setattr(raw, "set_labels_imported", mark_imported)
-    service, _ = _recording_service(raw)
-    # Timing metadata must not turn event-code placement into timestamp placement.
-    preview = _trial_preview(
-        label_path,
-        label_field="condition",
-        anchor="event_code",
-        placement_method="event_code",
-    )
-    apply_result = _apply_preview(service, source_dir, preview)
+    with closing(ApplicationService()) as service:
+        apply_result = _apply_preview(service, tmp_path, preview)
+        assert apply_result.ok, apply_result.message
+        [raw] = service.study.preprocessed_data_list
+        assert raw.is_labels_imported()
+        events, event_id = raw.get_event_list()
 
-    assert apply_result.ok is True
     assert apply_result.diagnostics["label_apply"]["mode"] == "event_code"
-    events, event_id = raw.get_event_list()
+    # The marker "1e2" is distinct from the unreviewed marker "100.0".
     np.testing.assert_array_equal(
         events,
-        np.array([[100, 0, 1], [200, 0, 2], [300, 0, 1]], dtype=np.int32),
+        [
+            [100, 0, 1],
+            [200, 0, 2],
+            [300, 0, 1],
+            [400, 0, 2],
+            [500, 0, 2],
+            [600, 0, 1],
+        ],
     )
     assert event_id == {"Left hand": 1, "Right hand": 2}
-    mark_imported.assert_called_once_with(True)
-    assert raw.is_labels_imported()
     assert apply_result.state.interpretation.label_imports[0]["mode"] == "event_code"
 
 

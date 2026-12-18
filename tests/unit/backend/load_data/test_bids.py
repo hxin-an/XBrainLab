@@ -27,6 +27,10 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
+from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
+from XBrainLab.backend.application.epoch_handoff import (
+    label_epoch_hint,
+)
 from XBrainLab.backend.application.label_resource_admission import admit_label_resources
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import bids as data_interpretation_bids
@@ -1141,6 +1145,7 @@ def test_timestamp_label_apply_uses_per_run_mapping_instead_of_global_mapping(
     hint_2 = raw_2.get_runtime_detail("data_interpretation_epoch_hint")
     assert isinstance(hint_1, dict)
     assert isinstance(hint_2, dict)
+    assert isinstance(hint_1, dict) and isinstance(hint_2, dict)
     assert hint_1["class_map"] == {"T1": "left hand"}
     assert hint_2["class_map"] == {"T1": "right hand"}
     assert hint_1["source"] == "BIDS events.tsv"
@@ -1155,21 +1160,22 @@ def test_bids_shaped_external_table_keeps_external_epoch_source() -> None:
         source_kind="file",
     )
 
-    source = DataInterpretationApplyService._epoch_hint_source(
-        {"format": "BIDS events"},
+    source = label_epoch_hint(
+        labels=[],
+        mode="timestamp",
+        class_map={},
+        plan={"format": "BIDS events"},
         candidate=candidate,
     )
 
-    assert source == "Loaded label file"
+    assert source["source"] == "Loaded label file"
 
 
 def test_internal_event_hints_use_each_run_mapping(tmp_path: Path) -> None:
     eeg_1 = tmp_path / "S001R04.edf"
     eeg_2 = tmp_path / "S001R08.edf"
-    raw_1 = MagicMock()
-    raw_1.get_filepath.return_value = str(eeg_1)
-    raw_2 = MagicMock()
-    raw_2.get_filepath.return_value = str(eeg_2)
+    raw_1 = Raw(str(eeg_1), eeg_signal(200))
+    raw_2 = Raw(str(eeg_2), eeg_signal(200))
     service = DataInterpretationApplyService(
         [raw_1, raw_2],
         data_filepath=lambda raw: str(raw.get_filepath()),
@@ -1194,8 +1200,9 @@ def test_internal_event_hints_use_each_run_mapping(tmp_path: Path) -> None:
     records = service.record_internal_epoch_hints(candidate)
 
     assert len(records) == 2
-    hint_1 = raw_1.set_runtime_detail.call_args.args[1]
-    hint_2 = raw_2.set_runtime_detail.call_args.args[1]
+    hint_1 = raw_1.get_runtime_detail(EPOCH_HINT_KEY)
+    hint_2 = raw_2.get_runtime_detail(EPOCH_HINT_KEY)
+    assert isinstance(hint_1, dict) and isinstance(hint_2, dict)
     assert hint_1["class_map"] == {
         "T1": "left fist",
         "T2": "right fist",

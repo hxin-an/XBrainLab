@@ -113,6 +113,7 @@ class LabelResourceSpec:
     anchor: str | None = None
     duration_field: str | None = None
     sequence_only: bool = False
+    event_code: bool = False
 
     def normalized(self) -> LabelResourceSpec:
         return LabelResourceSpec(
@@ -121,6 +122,7 @@ class LabelResourceSpec:
             anchor=_optional_text(self.anchor),
             duration_field=_optional_text(self.duration_field),
             sequence_only=bool(self.sequence_only),
+            event_code=bool(self.event_code),
         )
 
 
@@ -152,6 +154,7 @@ class AdmittedLabelResourceReader:
                 anchor=spec.anchor,
                 duration_field=spec.duration_field,
                 sequence_only=spec.sequence_only,
+                event_code=spec.event_code,
                 resource_reader=self,
             )
         except (PreconditionError, FileCorruptedError):
