@@ -36,6 +36,7 @@ from XBrainLab.backend.application.errors import ApplicationError, PreconditionE
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
 from XBrainLab.backend.application.training_recommendation import (
     LAST_EPOCH_STRATEGY,
+    VALIDATION_LOSS_STRATEGY,
     TrainingRecommendationField,
     TrainingSettingProvenance,
 )
@@ -809,80 +810,77 @@ def test_truncated_preview_binds_totals_across_all_subjects(service_factory, fie
     assert service.study.datasets == []
 
 
-def test_recommendation_preserves_only_manual_fields_across_split_transition(
-    service_factory,
-    monkeypatch,
-) -> None:
-    service, epoch = service_factory()
-    initial_specification = _specification()
-    initial_generation = service.get_view_publication().generation
-    initial_saved = _save_split(service, initial_specification, initial_generation)
-    assert initial_saved.ok is True
-    initial = service.get_training_recommendation(
-        prospective_model_name="EEGNet",
-    )
-    manual_epochs = initial.values.epochs + 7
-    configured = service.execute(
-        attach_training_submission_provenance(
-            ConfigureTrainingCommand(
-                model_name="EEGNet",
-                epoch=manual_epochs,
-                batch_size=initial.values.batch_size,
-                learning_rate=initial.values.learning_rate,
-                device="cpu",
-                optimizer=initial.values.optimizer,
-                evaluation_option=initial.values.evaluation_strategy,
-            ),
-            frozenset({TrainingRecommendationField.EPOCHS}),
+def test_training_uses_latest_review_after_changing_validation(
+    service_factory, tmp_path
+):
+    """A saved split can supersede the masks retained for the previous result."""
+    service, _ = service_factory()
+    spec = _specification()
+    for index, (choice, expected) in enumerate(
+        (
+            (spec, VALIDATION_LOSS_STRATEGY),
+            (replace(spec, val_splitters=()), LAST_EPOCH_STRATEGY),
+            (spec, VALIDATION_LOSS_STRATEGY),
         )
-    )
-    assert configured.ok is True
-    assert configured.state.training.recommendation is not None
-    assert configured.state.training.recommendation.manual_fields == (
-        TrainingRecommendationField.EPOCHS,
-    )
+    ):
+        generation = service.get_view_publication().generation
+        review = _preview(service, choice, generation, f"change-{index}")
+        saved = _save_split(service, choice, generation, review.receipt)
+        assert saved.ok
+        assert not saved.state.dataset.split_materialized
+        if index:
+            previous = saved.state.dataset.active_split_summary
+            assert previous["val_count"] != review.validation_count
 
-    no_validation_specification = DatasetSplitSpecification.from_payload(
-        {
-            "train_type": "Individual",
-            "is_cross_validation": False,
-            "val_splitters": [],
-            "test_splitters": [split_rule()],
-        }
-    )
-    next_generation = service.get_view_publication().generation
-    changed = _save_split(service, no_validation_specification, next_generation)
-    assert changed.ok is True
+        recommendation = service.get_training_recommendation(
+            prospective_model_name="EEGNet"
+        )
+        strategy = recommendation.values.evaluation_strategy
+        assert strategy == expected
+        if index:
+            _assert_manual_epochs_only(service, expected)
+        command = ConfigureTrainingCommand(
+            model_name="EEGNet",
+            epoch=1,
+            batch_size=4,
+            learning_rate=0.001,
+            device="cpu",
+            output_dir=str(tmp_path / f"run-{index}"),
+            evaluation_option=strategy,
+        )
+        configured = service.execute(
+            attach_training_submission_provenance(
+                command, frozenset({TrainingRecommendationField.EPOCHS})
+            )
+        )
+        assert configured.ok, configured.message
+        assert configured.state.training.recommendation is not None
+        assert configured.state.training.recommendation.manual_fields == (
+            TrainingRecommendationField.EPOCHS,
+        )
+        trained = service.execute(
+            TrainCommand(append=False, interactive=False, confirmed=True)
+        )
+        assert trained.ok, trained.message
+        assert trained.state.training.finished_run_count == 1
+        assert trained.state.dataset.active_split_summary["val_count"] == (
+            review.validation_count
+        )
+        _assert_manual_epochs_only(service, expected)
 
-    refreshed = service.get_training_recommendation(
+
+def _assert_manual_epochs_only(service: ApplicationService, expected: str) -> None:
+    # A prospective model change should refresh defaults but keep the user's epoch.
+    recommendation = service.get_training_recommendation(
         prospective_model_name="Deep4Net",
     )
-    assert refreshed.values.epochs == manual_epochs
-    assert refreshed.provenance["epochs"] is TrainingSettingProvenance.MANUAL
-    assert refreshed.values.evaluation_strategy == LAST_EPOCH_STRATEGY
-    assert refreshed.provenance["evaluation_strategy"] is (
+    assert recommendation.values.epochs == 1
+    assert recommendation.manual_fields == (TrainingRecommendationField.EPOCHS,)
+    assert recommendation.provenance["epochs"] is TrainingSettingProvenance.MANUAL
+    assert recommendation.values.evaluation_strategy == expected
+    assert recommendation.provenance["evaluation_strategy"] is (
         TrainingSettingProvenance.RECOMMENDED
     )
-
-    materialized = materialized_dataset(epoch)
-    materialized.train_mask[:] = False
-    materialized.val_mask[:] = False
-    materialized.test_mask[:] = False
-    materialized.train_mask[:8] = True
-    materialized.test_mask[8:] = True
-    _next_split(service, materialized)
-    _allow_start(service)
-    _allow_training_resources(monkeypatch)
-
-    trained = service.execute(TrainCommand(confirmed=True))
-    final_recommendation = service.get_training_recommendation(
-        prospective_model_name="Deep4Net",
-    )
-
-    assert trained.ok is True, trained.diagnostics.get("split_audit")
-    assert final_recommendation.values.epochs == manual_epochs
-    assert final_recommendation.values.evaluation_strategy == LAST_EPOCH_STRATEGY
-    assert final_recommendation.manual_fields == (TrainingRecommendationField.EPOCHS,)
 
 
 def test_train_materializes_once_and_state_reads_skip_epoch_payload(

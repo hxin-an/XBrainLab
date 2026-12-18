@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
@@ -21,24 +21,6 @@ from XBrainLab.backend.utils.observer import Observable
 if TYPE_CHECKING:
     from XBrainLab.backend.dataset.epochs import Epochs
     from XBrainLab.backend.training.trainer import Trainer
-
-DATA_SPLITTING_REQUIREMENT = "Data Splitting"
-
-
-def resolve_training_missing_requirements(
-    requirements: Iterable[str],
-    *,
-    data_splitting_ready: bool,
-) -> list[str]:
-    """Align materialized training requirements with deferred split readiness."""
-    missing = [str(requirement) for requirement in requirements]
-    if not data_splitting_ready:
-        return missing
-    return [
-        requirement
-        for requirement in missing
-        if requirement != DATA_SPLITTING_REQUIREMENT
-    ]
 
 
 class TrainingStudyPort(Protocol):

@@ -194,9 +194,6 @@ class _StableTrainer:
     def get_progress_text(self) -> str:
         return "Epoch 2/10"
 
-    def get_missing_requirements(self) -> list[str]:
-        return ["model"]
-
     def get_formatted_history(self) -> list[dict[str, Any]]:
         return [
             {
@@ -718,7 +715,19 @@ def test_configure_training_publishes_saved_recommendation_provenance() -> None:
         service.close()
 
 
-def test_training_recommendation_context_uses_saved_split_preview_counts() -> None:
+@pytest.mark.parametrize(
+    ("preview", "expected"),
+    [
+        ({"dataset_count": 1, "train_count": 8, "validation_count": 2}, (1, 8, 2)),
+        (
+            {},
+            (0, 12, None),
+        ),  # No preview. Estimate from current epochs, never old masks.
+    ],
+)
+def test_training_recommendation_context_uses_saved_split_preview_counts(
+    preview: dict[str, int], expected: tuple[int, int | None, int | None]
+) -> None:
     context = StateSnapshotService._training_recommendation_context(
         epoch=EpochStateSnapshot(
             available=True,
@@ -729,24 +738,34 @@ def test_training_recommendation_context_uses_saved_split_preview_counts() -> No
         ),
         dataset=DatasetStateSnapshot(
             split_spec_saved=True,
-            split_preview_summary={
-                "dataset_count": 1,
-                "train_count": 8,
-                "validation_count": 2,
-                "test_count": 2,
-            },
+            split_preview_summary=preview,
             split_materialized=False,
-            active_split_summary={},
+            count=3,
+            active_split_summary={"train_count": 20, "val_count": 5},
         ),
         model_name="braindecode.eegnet",
         model_params={},
         training_option_values={},
     )
 
-    assert context.training_sample_count == 8
-    assert context.validation_sample_count == 2
-    assert context.dataset_count == 1
+    assert (
+        context.dataset_count,
+        context.training_sample_count,
+        context.validation_sample_count,
+    ) == expected
     assert context.device == "auto"
+
+
+def test_missing_requirements_follow_the_published_dataset_and_settings() -> None:
+    service = _snapshot_service()
+    settings = ["Model Selection", "Training Settings"]
+    assert _project(service).training.missing_requirements == settings
+
+    service.study.data_manager.datasets = []
+    assert _project(service).training.missing_requirements == [
+        "Data Splitting",
+        *settings,
+    ]
 
 
 def test_state_snapshot_does_not_read_study_training_aliases() -> None:
@@ -1070,13 +1089,6 @@ def test_state_snapshot_records_critical_read_failures_and_fails_closed(
             "preprocess.channel_names",
             "preprocess channels unavailable",
             lambda state: state.preprocessed.channel_names == [],
-        ),
-        (
-            "training_state",
-            "get_missing_requirements",
-            "training.missing_requirements",
-            "training requirements unavailable",
-            lambda state: state.training.missing_requirements == [],
         ),
     ],
 )

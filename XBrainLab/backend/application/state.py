@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
@@ -107,16 +107,33 @@ class DatasetStateSnapshot:
     last_split_attempt: dict[str, Any] = field(default_factory=dict)
 
 
+class _SplitCounts(NamedTuple):
+    datasets: int
+    training: int | None
+    validation: int | None
+
+
+def training_split_counts(dataset: DatasetStateSnapshot) -> _SplitCounts:
+    """Read one split only. Old masks can remain available for viewing results."""
+    active = dataset.split_materialized
+    if not active and not dataset.split_spec_saved:
+        return _SplitCounts(0, None, None)
+    summary = dataset.active_split_summary if active else dataset.split_preview_summary
+    if not isinstance(summary, dict):
+        return _SplitCounts(0, None, None)
+
+    def count(value: object) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    return _SplitCounts(
+        datasets=count(dataset.count if active else summary.get("dataset_count")) or 0,
+        training=count(summary.get("train_count")),
+        validation=count(summary.get("val_count" if active else "validation_count")),
+    )
+
+
 def has_validation_samples(dataset: DatasetStateSnapshot) -> bool:
-    """A materialized split supersedes its preview, even when the count is zero."""
-    if dataset.split_materialized:
-        summary, key = dataset.active_split_summary, "val_count"
-    elif dataset.split_spec_saved:
-        summary, key = dataset.split_preview_summary, "validation_count"
-    else:
-        return False
-    count = summary.get(key) if isinstance(summary, dict) else None
-    return type(count) is int and count > 0
+    return bool(training_split_counts(dataset).validation)
 
 
 @dataclass(frozen=True)

@@ -11,9 +11,6 @@ from typing import Any, cast
 from XBrainLab.backend.dataset.state import DatasetStateReadPort
 from XBrainLab.backend.evaluation.results import result_name
 from XBrainLab.backend.preprocessor.state import PreprocessStateReadPort
-from XBrainLab.backend.training.lifecycle import (
-    resolve_training_missing_requirements,
-)
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
@@ -49,6 +46,7 @@ from .state import (
     SaliencyRunCoverageSnapshot,
     TrainingStateSnapshot,
     VisualizationStateSnapshot,
+    training_split_counts,
 )
 from .training_history import project_training_history_rows
 from .training_recommendation import (
@@ -256,11 +254,13 @@ class StateSnapshotService:
             training_option=training_option,
             training_option_values=training_option_values,
         )
-        materialized_missing_requirements = self._read_authoritative_list(
-            getattr(self.training_state, "get_missing_requirements", None),
-            label="training.missing_requirements",
-            errors=read_errors,
-        )
+        missing: list[str] = []
+        if not (dataset.available or dataset.split_spec_saved):
+            missing.append("Data Splitting")
+        if model_holder is None:
+            missing.append("Model Selection")
+        if training_option is None:
+            missing.append("Training Settings")
         training = TrainingStateSnapshot(
             has_model=model_holder is not None,
             model_name=model_name,
@@ -284,10 +284,7 @@ class StateSnapshotService:
                 label="training.progress",
             ),
             terminal_outcome=self.training_runtime.terminal_outcome(),
-            missing_requirements=resolve_training_missing_requirements(
-                materialized_missing_requirements,
-                data_splitting_ready=dataset.split_spec_saved,
-            ),
+            missing_requirements=missing,
         )
 
         visualization, electrode_layout = self._visualization_snapshot(
@@ -530,9 +527,8 @@ class StateSnapshotService:
         )
         return service.preview(context)
 
-    @classmethod
+    @staticmethod
     def _training_recommendation_context(
-        cls,
         *,
         epoch: EpochStateSnapshot,
         dataset: DatasetStateSnapshot,
@@ -540,50 +536,18 @@ class StateSnapshotService:
         model_params: dict[str, Any],
         training_option_values: dict[str, Any],
     ) -> TrainingRecommendationContext:
-        split_summary = dataset.active_split_summary
-        split_preview_summary = dataset.split_preview_summary
-        train_count = cls._positive_summary_count(
-            split_summary, "train_count"
-        ) or cls._positive_summary_count(split_preview_summary, "train_count")
-        validation_count = cls._positive_summary_count(
-            split_summary, "val_count", allow_zero=True
-        )
-        if validation_count is None:
-            validation_count = cls._positive_summary_count(
-                split_preview_summary, "validation_count", allow_zero=True
-            )
-        preview_dataset_count = cls._positive_summary_count(
-            split_preview_summary, "dataset_count"
-        )
+        counts = training_split_counts(dataset)
         return TrainingRecommendationContext(
             model_name=model_name,
             model_params=dict(model_params),
             epoch_count=epoch.epoch_count,
             n_channels=epoch.n_channels,
             n_times=epoch.n_times,
-            dataset_count=dataset.count or preview_dataset_count or 0,
-            training_sample_count=train_count or epoch.epoch_count,
-            validation_sample_count=validation_count,
+            dataset_count=counts.datasets,
+            training_sample_count=counts.training or epoch.epoch_count,
+            validation_sample_count=counts.validation,
             device=str(training_option_values.get("device") or "auto"),
         )
-
-    @staticmethod
-    def _positive_summary_count(
-        summary: dict[str, Any],
-        key: str,
-        *,
-        allow_zero: bool = False,
-    ) -> int | None:
-        value = summary.get(key)
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            parsed = int(cast(Any, value))
-        except (TypeError, ValueError):
-            return None
-        if parsed > 0 or (allow_zero and parsed == 0):
-            return parsed
-        return None
 
     def _post_training_saliency_status(
         self,
