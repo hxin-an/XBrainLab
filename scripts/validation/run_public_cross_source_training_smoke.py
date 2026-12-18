@@ -210,27 +210,7 @@ def apply_reviewed_internal_event_import(
     preview_result = _run(
         service, PreviewInterpretationCommand(scan_id=scan_id, choices=choices)
     )
-    candidate = preview_result.diagnostics.get("candidate")
-    if not isinstance(candidate, dict):
-        raise RuntimeError("reviewed import preview did not publish a candidate")
-    candidate_id = candidate.get("candidate_id")
-    if not isinstance(candidate_id, str) or not candidate_id:
-        raise RuntimeError(
-            "reviewed import preview did not publish a candidate identity"
-        )
-    if candidate.get("selected_eeg_files") != [source_path]:
-        raise RuntimeError("reviewed import preview changed the selected EEG file")
-    selection = candidate.get("internal_event_selection")
-    if not isinstance(selection, dict):
-        raise RuntimeError("reviewed import preview omitted internal event roles")
-    if selection.get("label_event_codes") != label_event_ids:
-        raise RuntimeError("reviewed import preview changed label event roles")
-    if set(selection.get("not_label_event_codes", [])) != set(not_label_event_ids):
-        raise RuntimeError("reviewed import preview changed non-label event roles")
-    if selection.get("class_map", {}) != class_map:
-        raise RuntimeError("reviewed import preview changed the class map")
-    if candidate.get("run_event_mappings") != choices["run_event_mappings"]:
-        raise RuntimeError("reviewed import preview changed run event mappings")
+    candidate_id = _reviewed_candidate_id(preview_result, choices)
     _run(service, ValidateInterpretationCommand(candidate_id=candidate_id))
     apply_result = _run(
         service, ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
@@ -245,6 +225,37 @@ def apply_reviewed_internal_event_import(
         "internal_events"
     ):
         raise RuntimeError("reviewed import omitted the internal-event epoch handoff")
+
+
+def _reviewed_candidate_id(
+    preview_result: CommandResult, choices: dict[str, Any]
+) -> str:
+    """Reject changed files or event roles before issuing validation or apply."""
+    candidate = preview_result.diagnostics.get("candidate")
+    if not isinstance(candidate, dict):
+        raise RuntimeError("reviewed import preview did not publish a candidate")
+    candidate_id = candidate.get("candidate_id")
+    if not isinstance(candidate_id, str) or not candidate_id:
+        raise RuntimeError(
+            "reviewed import preview did not publish a candidate identity"
+        )
+    if candidate.get("selected_eeg_files") != choices["selected_eeg_files"]:
+        raise RuntimeError("reviewed import preview changed the selected EEG file")
+    reviewed = choices["internal_event_selection"]
+    selection = candidate.get("internal_event_selection")
+    if not isinstance(selection, dict):
+        raise RuntimeError("reviewed import preview omitted internal event roles")
+    if selection.get("label_event_codes") != reviewed["label_event_codes"]:
+        raise RuntimeError("reviewed import preview changed label event roles")
+    if set(selection.get("not_label_event_codes", [])) != set(
+        reviewed["not_label_event_codes"]
+    ):
+        raise RuntimeError("reviewed import preview changed non-label event roles")
+    if selection.get("class_map", {}) != choices["class_map"]:
+        raise RuntimeError("reviewed import preview changed the class map")
+    if candidate.get("run_event_mappings") != choices["run_event_mappings"]:
+        raise RuntimeError("reviewed import preview changed run event mappings")
+    return candidate_id
 
 
 def preprocess_public_epoch(
@@ -310,10 +321,10 @@ def train_public_epoch(
     return split, _run(service, TrainCommand(confirmed=True, interactive=False))
 
 
-def run_fixture_smoke(fixture: PublicTrainingFixture) -> SmokeResult:
+def run_fixture_smoke(fixture: PublicTrainingFixture, repo_root: Path) -> SmokeResult:
     """Keep import-only fixtures out of training regardless of their label count."""
     protocol = REQUIRED_PUBLIC_SMOKE_PROTOCOLS[fixture["name"]]
-    filepath = resolve_public_fixture_dir() / fixture["filename"]
+    filepath = resolve_public_fixture_dir(repo_root) / fixture["filename"]
     result = SmokeResult(
         name=fixture["name"],
         filename=fixture["filename"],
@@ -333,7 +344,7 @@ def run_fixture_smoke(fixture: PublicTrainingFixture) -> SmokeResult:
         apply_reviewed_internal_event_import(service, filepath, fixture)
         imported = True
         if protocol == "training":
-            validation_root = ROOT / "build" / "validation" / "public-cross-source"
+            validation_root = repo_root / "build" / "validation" / "public-cross-source"
             validation_root.mkdir(parents=True, exist_ok=True)
             output_root = Path(
                 tempfile.mkdtemp(prefix=f"{fixture['name']}-", dir=validation_root)
@@ -411,7 +422,7 @@ def build_snapshot(repo_root: Path = ROOT) -> dict[str, Any]:
                 )
     fixtures = (*PUBLIC_TRAINING_FIXTURES, *PUBLIC_EPOCH_ONLY_FIXTURES)
     configured_case_ids = [fixture["name"] for fixture in fixtures]
-    results = [asdict(run_fixture_smoke(fixture)) for fixture in fixtures]
+    results = [asdict(run_fixture_smoke(fixture, repo_root)) for fixture in fixtures]
     return {
         "repo_root": str(repo_root),
         "public_data_dir": str(resolve_public_fixture_dir(repo_root)),

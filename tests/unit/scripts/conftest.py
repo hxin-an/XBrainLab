@@ -83,7 +83,7 @@ def public_runner_rows(monkeypatch):
         )
 
     monkeypatch.setattr(
-        smoke, "run_fixture_smoke", lambda fixture: rows[fixture["name"]]
+        smoke, "run_fixture_smoke", lambda fixture, repo_root: rows[fixture["name"]]
     )
     return rows
 
