@@ -7,7 +7,8 @@ from PyQt6.QtWidgets import QComboBox, QFrame, QLabel, QLineEdit, QScrollArea
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
     EventValueDecisionEditor,
 )
-from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
+from XBrainLab.ui.dialogs.dataset.label_placement_draft import reviewed_placements
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
 
 
 def _unresolved(value: str, *, count: int = 1) -> dict[str, object]:
@@ -281,14 +282,18 @@ def test_restored_decision_does_not_rewrite_other_files_in_a_shared_row(qtbot):
         "keep_event": True,
         "use_as_class": False,
     }
-    draft = CarrierPlacementDraft.from_review(
+    carriers = [
         _carrier(first, {"noise": _unresolved("noise")}),
-        {"value_decisions": {"noise": {**decision, "decision_source": "user_choice"}}},
-        "",
-        {},
-    )
-    legacy = _carrier(other, {"noise": {**decision, "keep_event": False}})
-    editor = EventValueDecisionEditor([draft.reviewed, legacy])
+        _carrier(other, {"noise": {**decision, "keep_event": False}}),
+    ]
+    sources = LabelSourceState.from_review({}, {"label_carrier_preview": carriers}, {})
+    saved = {
+        first: {
+            "value_decisions": {"noise": {**decision, "decision_source": "user_choice"}}
+        }
+    }
+    drafts = reviewed_placements(sources, {}, saved, {}, {})
+    editor = EventValueDecisionEditor([draft.reviewed for draft in drafts.values()])
     qtbot.addWidget(editor)
 
     assert editor.row_count() == 1
