@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .bids_resources import is_bids_events_file, is_bids_events_name
 from .resource_reader import AdmittedResourceReader
@@ -63,78 +63,46 @@ def is_edf_annotation_sidecar(
     with resource_reader.guard([path], purpose="EDF annotation-sidecar review"):
         try:
             with path.open("rb") as handle:
-                fixed_header = handle.read(_EDF_FIXED_HEADER_BYTES)
-                if len(fixed_header) != _EDF_FIXED_HEADER_BYTES:
-                    return False
-                signal_count = int(fixed_header[252:256].decode("ascii").strip())
-                declared_header_bytes = int(
-                    fixed_header[184:192].decode("ascii").strip()
-                )
-                data_record_count = int(fixed_header[236:244].decode("ascii").strip())
-                file_size_bytes = path.stat().st_size
-                if signal_count <= 0 or signal_count > _EDF_MAX_SIGNAL_COUNT:
-                    return False
-                if data_record_count == 0 or data_record_count < -1:
-                    return False
-                expected_header_bytes = (
-                    _EDF_FIXED_HEADER_BYTES + signal_count * _EDF_SIGNAL_HEADER_BYTES
-                )
-                if (
-                    declared_header_bytes != expected_header_bytes
-                    or file_size_bytes < expected_header_bytes
-                ):
-                    return False
-                label_bytes = handle.read(signal_count * _EDF_SIGNAL_LABEL_BYTES)
-                handle.seek(
-                    _EDF_FIXED_HEADER_BYTES
-                    + signal_count * _EDF_SAMPLES_PER_RECORD_OFFSET_BYTES
-                )
-                samples_per_record_bytes = handle.read(
-                    signal_count * _EDF_SAMPLES_PER_RECORD_BYTES
-                )
+                return _only_edf_annotations(handle, path)
         except (OSError, UnicodeDecodeError, ValueError):
             return False
-        if len(label_bytes) != signal_count * _EDF_SIGNAL_LABEL_BYTES:
-            return False
-        if (
-            len(samples_per_record_bytes)
-            != signal_count * _EDF_SAMPLES_PER_RECORD_BYTES
-        ):
-            return False
-        try:
-            samples_per_record = [
-                int(
-                    samples_per_record_bytes[
-                        index * _EDF_SAMPLES_PER_RECORD_BYTES : (index + 1)
-                        * _EDF_SAMPLES_PER_RECORD_BYTES
-                    ]
-                    .decode("ascii")
-                    .strip()
-                )
-                for index in range(signal_count)
-            ]
-        except (UnicodeDecodeError, ValueError):
-            return False
-        if any(sample_count <= 0 for sample_count in samples_per_record):
-            return False
-        minimum_record_count = data_record_count if data_record_count > 0 else 1
-        minimum_file_bytes = expected_header_bytes + (
-            minimum_record_count * sum(samples_per_record) * _EDF_SAMPLE_BYTES
-        )
-        if file_size_bytes < minimum_file_bytes:
-            return False
-        labels = [
-            label_bytes[
-                index * _EDF_SIGNAL_LABEL_BYTES : (index + 1) * _EDF_SIGNAL_LABEL_BYTES
-            ]
-            .decode("ascii", errors="ignore")
-            .strip()
-            .casefold()
-            for index in range(signal_count)
-        ]
-        if not labels:
-            return False
-        return all(label == "edf annotations" for label in labels)
+
+
+def _only_edf_annotations(handle: BinaryIO, path: Path) -> bool:
+    fixed = handle.read(_EDF_FIXED_HEADER_BYTES)
+    if len(fixed) != _EDF_FIXED_HEADER_BYTES:
+        return False
+    signal_count = int(fixed[252:256].decode("ascii").strip())
+    declared = int(fixed[184:192].decode("ascii").strip())
+    records = int(fixed[236:244].decode("ascii").strip())
+    if not 0 < signal_count <= _EDF_MAX_SIGNAL_COUNT or records == 0 or records < -1:
+        return False
+    expected = _EDF_FIXED_HEADER_BYTES + signal_count * _EDF_SIGNAL_HEADER_BYTES
+    size = path.stat().st_size
+    if declared != expected or size < expected:
+        return False
+    labels = _edf_fields(handle, signal_count, _EDF_SIGNAL_LABEL_BYTES)
+    handle.seek(
+        _EDF_FIXED_HEADER_BYTES + signal_count * _EDF_SAMPLES_PER_RECORD_OFFSET_BYTES
+    )
+    samples = [
+        int(field.decode("ascii").strip())
+        for field in _edf_fields(handle, signal_count, _EDF_SAMPLES_PER_RECORD_BYTES)
+    ]
+    if min(samples) <= 0:
+        return False
+    minimum_size = expected + max(1, records) * sum(samples) * _EDF_SAMPLE_BYTES
+    return size >= minimum_size and all(
+        field.decode("ascii", errors="ignore").strip().casefold() == "edf annotations"
+        for field in labels
+    )
+
+
+def _edf_fields(handle: BinaryIO, count: int, width: int) -> list[bytes]:
+    data = handle.read(count * width)
+    if len(data) != count * width:
+        raise ValueError("Incomplete EDF signal header")
+    return [data[i : i + width] for i in range(0, len(data), width)]
 
 
 def is_text_context_sidecar(path: Path) -> bool:

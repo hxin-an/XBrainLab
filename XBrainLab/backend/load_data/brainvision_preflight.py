@@ -6,6 +6,7 @@ from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.utils.filesystem_identity import dependency_links
 
 from .bids_dataset_index import current_bids_dataset_index_for_path
+from .path_identity import match_dependency_path
 
 BRAINVISION_HEADER_MAX_BYTES = 1_048_576
 
@@ -152,31 +153,16 @@ def _resolve_brainvision_reference(
             )
         return resolved
     root = header_path.parent.resolve()
-    current = root
-    for part in relative.parts:
-        exact = current / part
-        if exact.exists():
-            current = exact
-            continue
-        try:
-            matches = [
-                child
-                for child in current.iterdir()
-                if child.name.casefold() == part.casefold()
-            ]
-        except OSError as exc:
-            raise _brainvision_dependency_error(
-                header_path,
-                reference,
-                "The dependency directory could not be inspected.",
-            ) from exc
-        if len(matches) != 1:
-            raise _brainvision_dependency_error(
-                header_path,
-                reference,
-                "The dependency file was not found uniquely.",
-            )
-        current = matches[0]
+    try:
+        current = match_dependency_path(root, relative, use_native_lookup=True)
+    except OSError as exc:
+        raise _brainvision_dependency_error(
+            header_path, reference, "The dependency directory could not be inspected."
+        ) from exc
+    if current is None:
+        raise _brainvision_dependency_error(
+            header_path, reference, "The dependency file was not found uniquely."
+        )
     try:
         resolved = current.resolve(strict=True)
         resolved.relative_to(root)

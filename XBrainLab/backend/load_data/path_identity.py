@@ -306,3 +306,33 @@ def remap_paths(
         ):
             mapped[path] = remap[match.resolved]
     return mapped
+
+
+def match_dependency_path(
+    root: Path, relative: Path, *, use_native_lookup: bool
+) -> Path | None:
+    """Find the literal spelling or a unique case-insensitive match per component.
+
+    BrainVision can use the native lookup first. EEGLAB requires the directory
+    entry spelling even on a case-insensitive volume. Callers validate containment
+    and the format's link policy before admitting the result.
+    """
+    current = root
+    for part in relative.parts:
+        candidate = current / part
+        if use_native_lookup and candidate.exists():
+            current = candidate
+            continue
+        folded = part.casefold()
+        matches = [
+            child for child in current.iterdir() if child.name.casefold() == folded
+        ]
+        if not use_native_lookup:
+            exact = [child for child in matches if child.name == part]
+            if len(exact) == 1:
+                current = exact[0]
+                continue
+        if len(matches) != 1:
+            return None
+        current = matches[0]
+    return current

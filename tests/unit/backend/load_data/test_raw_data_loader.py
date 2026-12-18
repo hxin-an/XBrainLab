@@ -63,7 +63,10 @@ def test_real_epochs_fif_fallback_is_debug_not_warning(
     epochs = _epochs()
     epochs.save(path, overwrite=True, verbose="ERROR")
 
-    with warnings.catch_warnings(record=True) as caught_warnings:
+    with (
+        mne.utils.use_log_level("WARNING"),
+        warnings.catch_warnings(record=True) as caught_warnings,
+    ):
         warnings.simplefilter("always")
         with capture_product_logs(level=logging.DEBUG) as caplog:
             loaded = load_fif_file(str(path))
