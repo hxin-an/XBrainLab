@@ -14,6 +14,7 @@ from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
     InterpretationResourceScope,
+    resolve_interpretation_resource_scope,
 )
 from XBrainLab.backend.load_data.content_identity import identity_paths
 from XBrainLab.backend.load_data.file_observation import (
@@ -32,7 +33,7 @@ from XBrainLab.backend.load_data.recipe import (
     read_import_recipe_bytes,
 )
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
-from XBrainLab.backend.load_data.scan import ScanResult
+from XBrainLab.backend.load_data.scan import ScanPreflightScope, ScanResult
 from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from .commands import (
@@ -218,6 +219,70 @@ def _confirmation_fingerprints(
     }
 
 
+def _events_reader(
+    scope: InterpretationResourceScope, preflight: ResourcePreflightResult
+) -> BidsEventsJsonReader:
+    return BidsEventsJsonReader.from_resource_preflight(
+        scope.bids_events_json_files,
+        preflight,
+        candidates_by_carrier=scope.bids_events_json_by_carrier,
+    )
+
+
+def _preview_reader(
+    resource_paths: list[str],
+    scope: InterpretationResourceScope,
+    preflight: ResourcePreflightResult,
+) -> AdmittedResourceReader:
+    sidecar_paths = {
+        normalized_path_identity(path) for path in scope.bids_events_json_files
+    }
+    path_identity_scope = CanonicalPathIdentityScope.from_admitted_paths(resource_paths)
+    return AdmittedResourceReader.from_resource_preflight(
+        [
+            path
+            for path in resource_paths
+            if normalized_path_identity(path) not in sidecar_paths
+        ],
+        preflight,
+        dependent_files=scope.eeg_dependencies_by_file,
+        path_identity_scope=path_identity_scope,
+    )
+
+
+def cache_scanned_preview(
+    admissions: dict[_AdmissionKey, _PreviewResourceAdmission],
+    scan: ScanResult,
+    scope: ScanPreflightScope,
+    preflight: ResourcePreflightResult,
+    resource_reader: AdmittedResourceReader,
+) -> None:
+    # Resolve parser dependencies for every format. A malformed .vhdr
+    # or .set must still fail here even if no BIDS admission can be cached.
+    preview_scope = resolve_interpretation_resource_scope(
+        scan,
+        {},
+        bids_events_json_by_carrier=scope.bids_events_json_by_carrier,
+    )
+    if (
+        preflight.risk_level is ResourceRiskLevel.SAFE
+        and scan.bids.get("is_bids")
+        and all(resource_reader.admits(path) for path in preview_scope.paths)
+    ):
+        preview_admission = _PreviewResourceAdmission(
+            preflight=preflight,
+            resource_reader=resource_reader,
+            bids_events_json_reader=_events_reader(preview_scope, preflight),
+            resource_scope=preview_scope,
+            scan_preflight_scope=scope,
+        )
+        remember_safe_admission(
+            admissions,
+            preview_key(scan, preview_scope.paths),
+            preview_admission,
+        )
+
+
 def admit_preview(
     admissions: dict[_AdmissionKey, _PreviewResourceAdmission],
     receipt_authority: PreflightReceiptAuthority,
@@ -257,29 +322,12 @@ def admit_preview(
     if cached_admission is not None:
         # Only SAFE admissions are reused, so no confirmation was consumed.
         return cached_admission
-    bids_events_json_reader = BidsEventsJsonReader.from_resource_preflight(
-        scope.bids_events_json_files,
-        preflight,
-        candidates_by_carrier=scope.bids_events_json_by_carrier,
-    )
-    sidecar_paths = {
-        normalized_path_identity(path) for path in scope.bids_events_json_files
-    }
-    path_identity_scope = CanonicalPathIdentityScope.from_admitted_paths(resource_paths)
-    resource_reader = AdmittedResourceReader.from_resource_preflight(
-        [
-            path
-            for path in resource_paths
-            if normalized_path_identity(path) not in sidecar_paths
-        ],
-        preflight,
-        dependent_files=scope.eeg_dependencies_by_file,
-        path_identity_scope=path_identity_scope,
-    )
+    events_reader = _events_reader(scope, preflight)
+    resource_reader = _preview_reader(resource_paths, scope, preflight)
     admission = _PreviewResourceAdmission(
         preflight=preflight,
         resource_reader=resource_reader,
-        bids_events_json_reader=bids_events_json_reader,
+        bids_events_json_reader=events_reader,
         resource_scope=scope,
         confirmation_receipt_reused=receipt_reused,
     )

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
+from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.event_semantics import event_code_sort_key, sorted_event_codes
 
 from .path_identity import path_basename, remap_paths, resolve_scan_paths
@@ -44,6 +45,36 @@ def reviewed_carrier_fields(carrier: dict[str, Any]) -> dict[str, str]:
         for name, field in CARRIER_CHOICE_FIELDS.items()
         if (text := str(carrier.get(field) or "").strip())
     }
+
+
+LabelMode = Literal["skip", "embedded", "external"]
+
+
+def selected_eeg_paths(choices: dict[str, Any]) -> dict[str, str]:
+    """Keep original recording identities through preflight and recipe remapping."""
+    raw = choices.get("eeg_files", choices.get("selected_eeg_files", []))
+    if not isinstance(raw, (list, tuple)):
+        raise PreconditionError("No EEG files were selected for interpretation.")
+    paths = [str(value).strip() for value in raw if str(value).strip()]
+    if raw and not paths:
+        raise PreconditionError("No EEG files were selected for interpretation.")
+    remap = string_mapping(choices.get("eeg_file_remap"))
+    return remap_paths(paths, remap)
+
+
+def label_mode(choices: dict[str, Any]) -> LabelMode:
+    if choices.get("skip_labels"):
+        return "skip"
+    if str(choices.get("label_carrier") or "").strip() == "embedded_events":
+        return "embedded"
+    return "external"
+
+
+def selected_bids_subjects(choices: dict[str, Any]) -> list[str]:
+    raw_subjects = choices.get("selected_bids_subjects", [])
+    if not isinstance(raw_subjects, (list, tuple)):
+        return []
+    return [str(value).strip() for value in raw_subjects if str(value).strip()]
 
 
 def choice_strings(values: Any) -> list[str]:
@@ -142,6 +173,28 @@ def review_event_selection(
         not_label = [
             row["event_code"] for row in sorted(unused, key=_not_label_event_sort_key)
         ]
+    selected, not_label = _apply_event_roles(selected, not_label, event_roles)
+    if "class_map" not in explicit:
+        class_map = {
+            row["event_code"]: label
+            for row in candidates
+            if (label := str(row.get("class_name") or "").strip())
+        }
+    result: dict[str, Any] = {
+        "label_event_codes": selected,
+        "label_event_counts": {code: event_counts.get(code, 0) for code in selected},
+        "not_label_event_codes": not_label,
+    }
+    if class_map:
+        # Sorting must never rewrite a saved key or merge conflicting classes.
+        keys = sorted(class_map, key=lambda key: event_code_sort_key(key.strip()))
+        result["class_map"] = {key: class_map[key] for key in keys}
+    return result, complete
+
+
+def _apply_event_roles(
+    selected: list[str], not_label: list[str], event_roles: dict[str, str]
+) -> tuple[list[str], list[str]]:
     # Preserve review order when roles move a code between buckets.
     labels = dict.fromkeys(selected)
     excluded = dict.fromkeys(not_label)
@@ -156,24 +209,7 @@ def review_event_selection(
         elif normalized_role == "not a label":
             excluded[code_text] = None
             labels.pop(code_text, None)
-    if "class_map" not in explicit:
-        class_map = {
-            row["event_code"]: label
-            for row in candidates
-            if (label := str(row.get("class_name") or "").strip())
-        }
-    selected = sorted_event_codes(labels)
-    not_label = [item for item in excluded if item not in labels]
-    result: dict[str, Any] = {
-        "label_event_codes": selected,
-        "label_event_counts": {code: event_counts.get(code, 0) for code in selected},
-        "not_label_event_codes": not_label,
-    }
-    if class_map:
-        # Sorting must never rewrite a saved key or merge conflicting classes.
-        keys = sorted(class_map, key=lambda key: event_code_sort_key(key.strip()))
-        result["class_map"] = {key: class_map[key] for key in keys}
-    return result, complete
+    return sorted_event_codes(labels), [item for item in excluded if item not in labels]
 
 
 def _covers_observed_events(

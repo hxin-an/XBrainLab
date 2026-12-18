@@ -9,7 +9,6 @@ from typing import Any
 
 from XBrainLab.backend.load_data import bids_dataset_index as bids_index_module
 from XBrainLab.backend.load_data.bids_dataset_index import BidsDatasetIndex
-from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
 from XBrainLab.backend.load_data.bids_subject_catalog import (
     inspect_bids_subject_catalog,
 )
@@ -17,6 +16,9 @@ from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
     build_interpretation_candidate,
     resolve_interpretation_resource_scope,
+)
+from XBrainLab.backend.load_data.choices import (
+    selected_bids_subjects,
     selected_eeg_paths,
 )
 from XBrainLab.backend.load_data.path_identity import CanonicalPathIdentityScope
@@ -54,7 +56,6 @@ from .data_interpretation_discovery_preparation import (
 from .data_interpretation_state import DataInterpretationSessionState
 from .errors import PreconditionError
 from .owned_work import owned_work_checkpoint
-from .resource_guard import ResourceRiskLevel
 from .resource_receipt import PreflightReceiptAuthority
 
 _BIDS_STRUCTURE_CHANGED = (
@@ -130,7 +131,7 @@ class ReviewPreparation:
             source_hint=command.source_hint,
             label_sources=command.label_sources,
             selected_bids_subjects=command.selected_bids_subjects,
-            bids_index=self._bids_index_for_hint(
+            bids_index=_bids_index_for_hint(
                 command.source_path,
                 command.source_hint,
             ),
@@ -152,34 +153,9 @@ class ReviewPreparation:
             materialize_metadata=False,
             resource_reader=resource_reader,
         )
-        # Resolve parser dependencies for every format. A malformed .vhdr
-        # or .set must still fail here even if no BIDS admission can be cached.
-        preview_scope = resolve_interpretation_resource_scope(
-            scan,
-            {},
-            bids_events_json_by_carrier=scope.bids_events_json_by_carrier,
+        resources.cache_scanned_preview(
+            self.admissions, scan, scope, preflight, resource_reader
         )
-        if (
-            preflight.risk_level is ResourceRiskLevel.SAFE
-            and scan.bids.get("is_bids")
-            and all(resource_reader.admits(path) for path in preview_scope.paths)
-        ):
-            preview_admission = _PreviewResourceAdmission(
-                preflight=preflight,
-                resource_reader=resource_reader,
-                bids_events_json_reader=BidsEventsJsonReader.from_resource_preflight(
-                    preview_scope.bids_events_json_files,
-                    preflight,
-                    candidates_by_carrier=(preview_scope.bids_events_json_by_carrier),
-                ),
-                resource_scope=preview_scope,
-                scan_preflight_scope=scope,
-            )
-            resources.remember_safe_admission(
-                self.admissions,
-                resources.preview_key(scan, preview_scope.paths),
-                preview_admission,
-            )
         self.state.record_scan(scan, self._review_index(scan, scope))
         return (
             f"Scanned source and found {len(scan.eeg_files)} EEG file(s).",
@@ -326,7 +302,6 @@ class ReviewPreparation:
             "preview": preview.to_dict(),
             "resource_preflight": deepcopy(preview.resource_preflight),
         }
-        index = self._review_index(scan, admission.scan_preflight_scope)
         # Only a combined review validates here. Validate and Apply recheck the bytes.
         decision = (
             None
@@ -339,7 +314,7 @@ class ReviewPreparation:
             candidate,
             preview,
             scan=scan if replace_scan else None,
-            index=index,
+            index=self._review_index(scan, admission.scan_preflight_scope),
             decision=decision,
         )
         if decision is None:
@@ -451,14 +426,6 @@ class ReviewPreparation:
             return {}
         return admission.admitted_identities(candidate)
 
-    @staticmethod
-    def _bids_index_for_hint(
-        source_path: str, source_hint: str
-    ) -> BidsDatasetIndex | None:
-        if str(source_hint or "auto").strip().casefold() not in {"auto", "bids"}:
-            return None
-        return bids_index_module.current_bids_dataset_index_for_path(source_path)
-
     def _scan_after_resource_preflight(
         self,
         *,
@@ -471,34 +438,9 @@ class ReviewPreparation:
         """Admit scan payloads and metadata before BIDS tables are parsed."""
         scan_id = previous_scan.scan_id if previous_scan else None
         choices = request.choices
-        selected_eeg_files = list(selected_eeg_paths(choices).values())
-        if str(source_hint).strip().lower() == "file" and selected_eeg_files:
-            scope = discover_explicit_file_preflight_scope(
-                source_path=source_path,
-                selected_eeg_files=selected_eeg_files,
-                label_sources=label_sources,
-            )
-        else:
-            scope = discover_source_preflight_scope(
-                source_path=source_path,
-                source_hint=source_hint,
-                label_sources=label_sources,
-                # Rediscovery must not silently widen a subject selection.
-                selected_bids_subjects=self._selected_bids_subjects(choices)
-                or (
-                    previous_scan.bids.get("selected_subjects")
-                    if previous_scan
-                    else None
-                ),
-                bids_index=self._bids_index_for_hint(source_path, source_hint),
-            )
-        if (
-            previous_scan
-            and previous_scan.bids.get("is_bids")
-            and (scope.source_kind != "bids" or not scope.bids.get("is_bids"))
-        ):
-            # Losing a BIDS root must not broaden a subject scan to a folder.
-            raise stale_bids_review(_BIDS_STRUCTURE_CHANGED)
+        scope = _review_scope(
+            source_path, source_hint, label_sources, choices, previous_scan
+        )
         provisional_scan_id = scan_id or "resource-preflight"
         selection_scan = scope.selection_scan_result(scan_id=provisional_scan_id)
         selection_resource_scope = resolve_interpretation_resource_scope(
@@ -526,13 +468,6 @@ class ReviewPreparation:
                 admission,
             )
         return scan, admission
-
-    @staticmethod
-    def _selected_bids_subjects(choices: dict[str, Any]) -> list[str]:
-        raw_subjects = choices.get("selected_bids_subjects", [])
-        if not isinstance(raw_subjects, (list, tuple)):
-            return []
-        return [str(value).strip() for value in raw_subjects if str(value).strip()]
 
     def reload(
         self,
@@ -567,7 +502,7 @@ class ReviewPreparation:
         if source_hint not in {"auto", "bids"}:
             raise ValueError("Catalog-only discovery requires an auto or BIDS source.")
         if source_hint == "bids":
-            bids_index = self._bids_index_for_hint(command.source_path, "bids")
+            bids_index = _bids_index_for_hint(command.source_path, "bids")
             catalog = inspect_bids_subject_catalog(
                 command.source_path,
                 bids_index=bids_index,
@@ -583,7 +518,7 @@ class ReviewPreparation:
         scope = discover_source_preflight_scope(
             source_path=command.source_path,
             source_hint="auto",
-            bids_index=self._bids_index_for_hint(
+            bids_index=_bids_index_for_hint(
                 command.source_path,
                 "auto",
             ),
@@ -602,3 +537,43 @@ class ReviewPreparation:
             f"Detected {scope.source_kind} EEG source.",
             diagnostics,
         )
+
+
+def _bids_index_for_hint(source_path: str, source_hint: str) -> BidsDatasetIndex | None:
+    if str(source_hint or "auto").strip().casefold() not in {"auto", "bids"}:
+        return None
+    return bids_index_module.current_bids_dataset_index_for_path(source_path)
+
+
+def _review_scope(
+    source_path: str,
+    source_hint: str,
+    label_sources: list[str],
+    choices: dict[str, Any],
+    previous_scan: ScanResult | None,
+) -> ScanPreflightScope:
+    selected_eeg_files = list(selected_eeg_paths(choices).values())
+    if str(source_hint).strip().lower() == "file" and selected_eeg_files:
+        scope = discover_explicit_file_preflight_scope(
+            source_path=source_path,
+            selected_eeg_files=selected_eeg_files,
+            label_sources=label_sources,
+        )
+    else:
+        scope = discover_source_preflight_scope(
+            source_path=source_path,
+            source_hint=source_hint,
+            label_sources=label_sources,
+            # Rediscovery must not silently widen a subject selection.
+            selected_bids_subjects=selected_bids_subjects(choices)
+            or (previous_scan.bids.get("selected_subjects") if previous_scan else None),
+            bids_index=_bids_index_for_hint(source_path, source_hint),
+        )
+    if (
+        previous_scan
+        and previous_scan.bids.get("is_bids")
+        and (scope.source_kind != "bids" or not scope.bids.get("is_bids"))
+    ):
+        # Losing a BIDS root must not broaden a subject scan to a folder.
+        raise stale_bids_review(_BIDS_STRUCTURE_CHANGED)
+    return scope

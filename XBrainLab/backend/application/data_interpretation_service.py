@@ -16,16 +16,11 @@ from typing import Any
 
 from XBrainLab.backend.dataset.state import (
     DatasetInterpretationPort,
-    PreparedDatasetImport,
 )
 from XBrainLab.backend.load_data.applied import (
-    AppliedInterpretation,
     InterpretationDecision,
 )
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
-from XBrainLab.backend.load_data.label_resource_reader import (
-    AdmittedLabelResourceReader,
-)
 from XBrainLab.backend.load_data.placement import placement_messages
 from XBrainLab.backend.load_data.recipe import build_import_recipe
 from XBrainLab.backend.load_data.review import ValidationDecision
@@ -41,16 +36,15 @@ from .commands import (
     SaveInterpretationRecipeCommand,
     TableEdit,
 )
-from .data_interpretation_apply import DataInterpretationApplyService
 from .data_interpretation_apply_preparation import (
     InterpretationApplyPlan,
     PipelineStateIdentity,
     PreparedInterpretationApply,
+    apply_to_detached_recordings,
     assert_source_content_boundaries_match,
     assert_source_file_boundaries_current,
     capture_source_file_boundaries,
     ensure_complete_import,
-    ensure_label_apply_succeeded,
 )
 from .data_interpretation_discovery_preparation import (
     DiscoveryCommand,
@@ -282,8 +276,13 @@ class DataInterpretationCommandService:
                 candidate.selected_eeg_files
             )
             ensure_complete_import(prepared_dataset, len(candidate.selected_eeg_files))
-            message, diagnostics = self._apply_to_recordings(
-                prepared_dataset, detached_state, candidate, decision, label_resources
+            message, diagnostics = apply_to_detached_recordings(
+                self._data_filepath,
+                prepared_dataset,
+                detached_state,
+                candidate,
+                decision,
+                label_resources,
             )
             diagnostics["resource_preflight"] = {
                 **preflight.to_diagnostics(),
@@ -305,74 +304,6 @@ class DataInterpretationCommandService:
             verified = self.verify_prepared_apply_content(prepared)
             ensure_current()
             return verified
-
-    def _apply_to_recordings(
-        self,
-        prepared_dataset: PreparedDatasetImport,
-        detached_state: DataInterpretationSessionState,
-        candidate: InterpretationCandidate,
-        decision: ValidationDecision,
-        label_resources: AdmittedLabelResourceReader | None,
-    ) -> tuple[str, dict[str, Any]]:
-        """Annotate the detached recordings and describe the resulting review."""
-        detached_apply = DataInterpretationApplyService(
-            prepared_dataset.loaded_data,
-            data_filepath=self._data_filepath,
-            record_label_import=detached_state.record_label_import_for_recipe,
-        )
-        loaded_files = [
-            self._data_filepath(data) for data in prepared_dataset.loaded_data
-        ]
-        owned_work_checkpoint("Binding reviewed source identity")
-        source_identity_apply = detached_apply.bind_source_content_identity(candidate)
-        owned_work_checkpoint("Applying reviewed channel metadata")
-        channels_apply = detached_apply.apply_bids_channels(candidate)
-        owned_work_checkpoint("Recording interpreted dataset state")
-        detached_state.record_applied(
-            AppliedInterpretation.from_candidate(
-                interpretation_id=detached_state.next_id("interpretation"),
-                candidate=candidate,
-                decision=decision,
-                loaded_files=loaded_files,
-            )
-        )
-        owned_work_checkpoint("Applying reviewed recording metadata")
-        metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
-            candidate
-        )
-        owned_work_checkpoint("Applying reviewed label carriers")
-        label_apply = detached_apply.apply_label_carriers(
-            candidate,
-            label_resources,
-        )
-        owned_work_checkpoint("Recording reviewed epoch hints")
-        internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
-        ensure_label_apply_succeeded(candidate, label_apply)
-        owned_work_checkpoint("Interpretation apply prepared")
-        # Build the response before publication. A conversion failure here
-        # must leave the previous dataset and its training history intact.
-        message = (
-            "Applied interpretation and loaded "
-            f"{prepared_dataset.success_count} file(s)."
-        )
-        if label_apply.get("status") == "applied":
-            message += (
-                " Imported reviewed labels for "
-                f"{label_apply.get('success_count', 0)} file(s)."
-            )
-        applied = detached_state.resolve_applied_interpretation()
-        return message, {
-            "payload_type": "applied_interpretation",
-            "success_count": prepared_dataset.success_count,
-            "errors": list(prepared_dataset.errors),
-            "applied_interpretation": applied.to_dict(),
-            "metadata_apply": deepcopy(metadata_apply),
-            "source_identity_apply": deepcopy(source_identity_apply),
-            "channels_apply": deepcopy(channels_apply),
-            "label_carriers_pending": list(candidate.label_carriers),
-            "label_apply": deepcopy(label_apply),
-            "internal_epoch_hints": deepcopy(internal_epoch_hints),
-        }
 
     def verify_prepared_apply_content(
         self,
@@ -529,14 +460,13 @@ class DataInterpretationCommandService:
                 "; ".join(decision.blocked_reasons) or "Interpretation is blocked."
             )
             raise PreconditionError(blocked)
-        if self.dataset.get_loaded_data_list() and not command.confirmed:
+        if command.confirmed:
+            return
+        if self.dataset.get_loaded_data_list():
             raise ConfirmationRequiredError(
                 "Confirm replacing the currently loaded EEG data.",
             )
-        if (
-            decision.decision == InterpretationDecision.NEEDS_CONFIRMATION.value
-            and not command.confirmed
-        ):
+        if decision.decision == InterpretationDecision.NEEDS_CONFIRMATION.value:
             raise ConfirmationRequiredError(
                 "Confirm this interpretation before applying it.",
             )

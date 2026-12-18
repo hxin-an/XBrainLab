@@ -6,9 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dc_field
 from dataclasses import fields as dc_fields
 from pathlib import Path
-from typing import Any, Literal
-
-from XBrainLab.backend.application.errors import PreconditionError
+from typing import Any
 
 from . import internal_events as _internal_events
 from .bids import review_strict_bids_event_runs
@@ -20,10 +18,13 @@ from .bids_resources import (
 )
 from .brainvision_preflight import brainvision_parser_dependencies
 from .choices import (
+    LabelMode,
     choice_recipe_trace,
     choice_strings,
+    label_mode,
     remapped_per_file_choices,
     review_event_selection,
+    selected_eeg_paths,
     selected_event_roles,
     string_mapping,
 )
@@ -58,8 +59,6 @@ from .placement import annotate_label_carrier_placements, placement_messages
 from .public_projection import project_interpretation_candidate
 from .resource_reader import AdmittedResourceReader
 from .scan import ScanResult
-
-_LabelMode = Literal["skip", "embedded", "external"]
 
 
 @dataclass(frozen=True)
@@ -156,26 +155,6 @@ class InterpretationResourceScope:
         )
 
 
-def selected_eeg_paths(choices: dict[str, Any]) -> dict[str, str]:
-    """Keep original recording identities through preflight and recipe remapping."""
-    raw = choices.get("eeg_files", choices.get("selected_eeg_files", []))
-    if not isinstance(raw, (list, tuple)):
-        raise PreconditionError("No EEG files were selected for interpretation.")
-    paths = [str(value).strip() for value in raw if str(value).strip()]
-    if raw and not paths:
-        raise PreconditionError("No EEG files were selected for interpretation.")
-    remap = string_mapping(choices.get("eeg_file_remap"))
-    return remap_paths(paths, remap)
-
-
-def _label_mode(choices: dict[str, Any]) -> _LabelMode:
-    if choices.get("skip_labels"):
-        return "skip"
-    if str(choices.get("label_carrier") or "").strip() == "embedded_events":
-        return "embedded"
-    return "external"
-
-
 def resolve_interpretation_resource_scope(
     scan: ScanResult,
     choices: dict[str, Any] | None = None,
@@ -183,7 +162,7 @@ def resolve_interpretation_resource_scope(
     bids_events_json_by_carrier: dict[str, tuple[str, ...]] | None = None,
 ) -> InterpretationResourceScope:
     """Resolve preview paths without reading EEG or label payloads."""
-    choices = dict(choices or {})
+    choices = choices or {}
     selection = selected_eeg_paths(choices)
     matches = resolve_required_paths(
         list(selection) or scan.eeg_files, scan.eeg_files, remapped=selection
@@ -201,7 +180,7 @@ def resolve_interpretation_resource_scope(
         exclude_paths(
             scan.label_carriers, choice_strings(choices.get("excluded_label_carriers"))
         )
-        if _label_mode(choices) == "external"
+        if label_mode(choices) == "external"
         else []
     )
     bids = _bids_for_selected_scope(scan.bids, selected_files)
@@ -290,7 +269,7 @@ def build_interpretation_candidate(
         scope=scope,
         missing_files=describe_unresolved_matches(scope.eeg_matches),
         choices=choices,
-        mode=_label_mode(choices),
+        mode=label_mode(choices),
         reader=reader,
         sidecars=bids_events_json_reader
         or BidsEventsJsonReader.from_paths(scope.bids_events_json_files),
@@ -345,7 +324,7 @@ class _CandidateReview:
     scope: InterpretationResourceScope
     choices: dict[str, Any]
     missing_files: list[str]
-    mode: _LabelMode
+    mode: LabelMode
     reader: AdmittedResourceReader | None
     sidecars: BidsEventsJsonReader
     warnings: list[str]
@@ -765,7 +744,7 @@ def _event_evidence(
     *,
     has_carriers: bool,
     is_bids: bool,
-    label_mode: _LabelMode,
+    label_mode: LabelMode,
 ) -> tuple[dict[str, Any], dict[str, str], bool]:
     """Scan embedded events only when the chosen source needs recording evidence."""
     roles = {"label_carrier": "external label or event source"} if has_carriers else {}
