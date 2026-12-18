@@ -22,7 +22,6 @@ from ..utils.check import validate_type
 from ..utils.cuda_errors import is_cuda_oom_error, release_cuda_cache
 from ..utils.logger import logger
 from ..utils.observer import Observable
-from . import saliency_update
 from .lifecycle import SaliencyDelivery
 from .lifecycle import (
     SaliencyTerminalDeliveryState as PostTrainingSaliencyTerminalDeliveryState,
@@ -728,6 +727,8 @@ class TrainingManager:
                 lease = self._begin_training_operation_locked()
                 holders = tuple(trainer.get_training_plan_holders())
 
+            from . import saliency_update  # noqa: PLC0415
+
             plans = [holder.prepare_saliency_update_plan(params) for holder in holders]
             updates = saliency_update.compute_saliency_updates(trainer, plans)
             with self._training_pipeline_lock:
@@ -775,6 +776,8 @@ class TrainingManager:
             return self._decline(request, reason)
 
         try:
+            from .saliency_update import finished_records_by_holder  # noqa: PLC0415
+
             token = trainer.get_state_snapshot_token()
             if not isinstance(token, TrainingStateToken):
                 return self._decline(
@@ -783,11 +786,7 @@ class TrainingManager:
                     TypeError("Trainer returned an invalid training state token"),
                 )
             request = replace(request, training_generation=token.generation)
-            entries = (
-                saliency_update.finished_records_by_holder(trainer)
-                if token.stable
-                else None
-            )
+            entries = finished_records_by_holder(trainer) if token.stable else None
         except Exception as exc:
             return self._decline(request, _Reason.TRAINING_STATE_UNAVAILABLE, exc)
         if entries is None:
@@ -959,6 +958,8 @@ class TrainingManager:
         sequence = request.generation
         terminal_status: PostTrainingSaliencyStatus | None = None
         try:
+            from . import saliency_update  # noqa: PLC0415
+
             request.target.wait_for_command_completion()
             with self._saliency_job_lock:
                 if not self._saliency_job_is_current_locked(request):

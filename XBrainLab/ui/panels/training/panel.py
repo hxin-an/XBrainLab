@@ -50,6 +50,8 @@ from .components import MetricTab
 from .history_table import TrainingHistoryTable, history_metrics, metric_value
 from .sidebar import TrainingSidebar
 
+_PlotSeries = tuple[tuple[float | None, ...], ...]
+
 
 @dataclass(frozen=True, slots=True)
 class _TrainingPublicationSignature:
@@ -136,7 +138,7 @@ class TrainingPanel(BasePanel):
 
         self.current_plotting_identity: tuple[int, int] | None = None
         self.current_plotting_row: dict | None = None
-        self._last_plot_signature = None
+        self._last_plot_signature: _PlotSeries | None = None
         self._last_log_signature: tuple | None = None
         self._selection_pinned_by_user = False
         self._history_query_unavailable_shown = False
@@ -596,9 +598,7 @@ class TrainingPanel(BasePanel):
         return copied_rows
 
     @staticmethod
-    def _plot_series(
-        train: dict, validation: dict, test: dict
-    ) -> tuple[tuple[float | None, ...], ...]:
+    def _plot_series(train: dict, validation: dict, test: dict) -> _PlotSeries:
         """Snapshot the finite numbers and gaps shared by plot and history updates."""
         return (
             tuple(train.get(TrainRecordKey.ACC, ())),
