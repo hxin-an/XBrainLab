@@ -444,29 +444,51 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
     assert training.training_option is None
 
 
-def test_public_start_rejects_early_stopping_without_actual_validation_mask(dataset):
+@pytest.mark.parametrize(
+    ("strategy", "early_stopping", "empty"),
+    [
+        (training_option_module.TrainingEvaluation.VAL_LOSS, True, True),
+        (training_option_module.TrainingEvaluation.VAL_LOSS, True, False),
+        (training_option_module.TrainingEvaluation.VAL_ACC, False, False),
+        (training_option_module.TrainingEvaluation.VAL_AUC, False, False),
+    ],
+)
+def test_start_requires_validation_in_every_fold_before_commit(
+    strategy: training_option_module.TrainingEvaluation,
+    early_stopping: bool,
+    empty: bool,
+) -> None:
     service, training = _service()
-    dataset.val_mask[:] = False
+    generation = service._dataset_generation()
     option = _class_weighting_option(
         mode=ClassWeightMode.OFF,
         custom_class_weights={},
         fingerprint=None,
     )
-    option.early_stopping_enabled = True
+    option.early_stopping_enabled = early_stopping
+    option.evaluation_option = strategy
     training.resource_context = {
-        "datasets": [dataset],
+        "datasets": []
+        if empty
+        else [
+            SimpleNamespace(val_mask=[True]),
+            SimpleNamespace(val_mask=[False]),
+        ],
         "training_option": option,
         "model_holder": None,
     }
-
-    with pytest.raises(
-        ApplicationError, match=r"^Early stopping requires a validation split$"
-    ) as raised:
+    expected = (
+        "Early stopping requires a validation split" if early_stopping else "Last epoch"
+    )
+    with pytest.raises(ApplicationError, match=expected) as raised:
         service.handle_train(TrainCommand(resource_preflight_confirmed=True))
 
     assert training.start_count == 0
     assert raised.value.error_type is ErrorType.PRECONDITION
-    assert raised.value.diagnostics["split_rollback"] is True
+    assert raised.value.diagnostics["split_candidate_discarded"] is True
+    assert raised.value.diagnostics["state_preserved"] is True
+    assert "split_rollback" not in raised.value.diagnostics
+    cast(MagicMock, generation.commit_prepared_split).assert_not_called()
 
 
 def test_configure_training_command_has_no_unvalidated_option_object_path() -> None:

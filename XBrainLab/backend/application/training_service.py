@@ -207,7 +207,7 @@ class TrainingCommandService:
             instantiate_optimizer(optim_class, option.optim_params, lr=option.lr)
         except (TypeError, ValueError) as exc:
             raise PreconditionError(f"Optimizer configuration: {exc}") from exc
-        self._validate_early_stopping_admission(option)
+        self._validate_evaluation(option)
 
         return option
 
@@ -333,6 +333,7 @@ class TrainingCommandService:
         context = replace(
             self.training_runtime.resource_context(), datasets=tuple(datasets)
         )
+        self._validate_evaluation(context.training_option, datasets=context.datasets)
         preflight = check_training_resource_preflight(
             context.datasets, context.training_option, context.model_holder
         )
@@ -358,7 +359,6 @@ class TrainingCommandService:
         """Start training after the application transaction commits its split."""
         context = self.training_runtime.resource_context()
         self._validate_class_weighting_start_admission(context)
-        self._validate_early_stopping_admission(context=context)
         handoff_generation = self.training.start_training(
             append=command.append,
             interactive=True,
@@ -410,30 +410,33 @@ class TrainingCommandService:
         except (AttributeError, TypeError, ValueError) as exc:
             raise PreconditionError(str(exc)) from exc
 
-    def _validate_early_stopping_admission(
-        self,
-        option: TrainingOption | None = None,
-        *,
-        context: TrainingRuntimeContext | None = None,
+    def _validate_evaluation(
+        self, option: TrainingOption | None, *, datasets: Sequence[Any] | None = None
     ) -> None:
-        """Proposed settings can use a saved preview. Starting needs every fold."""
-        if option is None:
-            context = context or self.training_runtime.resource_context()
-            option = context.training_option
-        if not isinstance(option, TrainingOption) or not option.early_stopping_enabled:
+        """Settings may precede a split. Starting needs a checkpoint on every fold."""
+        if not isinstance(option, TrainingOption):
             return
         if option.evaluation_option is TrainingEvaluation.LAST_EPOCH:
-            raise PreconditionError(
-                "Early stopping requires a validation evaluation option"
-            )
-        if context is None:
+            if option.early_stopping_enabled:
+                raise PreconditionError(
+                    "Early stopping requires a validation evaluation option"
+                )
+            return
+
+        if datasets is None:
+            if not option.early_stopping_enabled:
+                return
             ready = has_validation_samples(self._get_state().dataset)
         else:
-            ready = bool(context.datasets) and all(
-                np.any(dataset.val_mask) for dataset in context.datasets
-            )
-        if not ready:
+            ready = bool(datasets) and all(np.any(fold.val_mask) for fold in datasets)
+        if ready:
+            return
+        if option.early_stopping_enabled:
             raise PreconditionError("Early stopping requires a validation split")
+        raise PreconditionError(
+            "This evaluation needs validation data in every split. "
+            "Choose Last epoch in Training Settings or enable validation."
+        )
 
     def handle_discard_training_preparation(self, command: Command) -> HandlerResult:
         """Discard warning confirmation and candidate without active mutation."""

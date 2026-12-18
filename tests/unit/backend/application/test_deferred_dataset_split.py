@@ -832,6 +832,23 @@ def test_training_uses_latest_review_after_changing_validation(
             previous = saved.state.dataset.active_split_summary
             assert previous["val_count"] != review.validation_count
 
+        if index == 1:
+            manager = service.study.training_manager
+            old_trainer = manager.trainer
+            old_datasets = tuple(service.study.datasets)
+            previous_option = saved.state.training.training_option
+            blocked = service.execute(
+                TrainCommand(append=False, interactive=False, confirmed=True)
+            )
+            assert not blocked.ok
+            assert "Last epoch" in blocked.message
+            assert blocked.diagnostics["state_preserved"]
+            assert blocked.diagnostics["split_candidate_discarded"]
+            assert manager.trainer is old_trainer
+            assert tuple(service.study.datasets) == old_datasets
+            assert blocked.state.training.training_option == previous_option
+            assert blocked.state.training.finished_run_count == 1
+
         recommendation = service.get_training_recommendation(
             prospective_model_name="EEGNet"
         )
