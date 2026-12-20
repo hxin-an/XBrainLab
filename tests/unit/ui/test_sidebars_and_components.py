@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,7 +37,12 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.capabilities import CapabilityPolicy
 from XBrainLab.backend.application.commands import PreprocessOperation
-from XBrainLab.backend.application.epoch_context import EpochDialogContext
+from XBrainLab.backend.application.epoch_context import (
+    EpochContextAvailability,
+    EpochDialogContext,
+    EpochWindowMode,
+    build_epoch_confirmation_requirement,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.trainer import Trainer
@@ -108,15 +114,27 @@ def _stale_publication_result(command: CommandName, *, state=None):
     )
 
 
-def _usable_epoch_dialog_context():
+def _usable_epoch_dialog_context(generation):
     return EpochDialogContext(
         capability=CommandCapability(command_name="create_epoch", enabled=True),
         epoch_handoff={},
         epoch_setup={
-            "available_events": [{"name": "left", "count": 2}],
+            "available_events": [
+                {"name": name, "count": 2} for name in ("left", "right")
+            ],
             "recommended_events": ["left"],
+            "suggested_t_min": -0.5,
+            "suggested_t_max": 1.0,
+            "suggested_baseline": (-0.5, 0.0),
+            "window_mode": "event_locked",
+            "context_availability": EpochContextAvailability.ready(
+                window_mode=EpochWindowMode.EVENT_LOCKED,
+                window_explanation="Fixed event window.",
+            ).to_payload(),
+            "confirmation_context_fingerprint": "sidebar",
+            "window_confirmation_message": "Check event durations.",
         },
-        publication_generation=1,
+        publication_generation=generation,
         usable=True,
         unavailable_reason=None,
     )
@@ -349,29 +367,36 @@ class TestPreprocessSidebar:
     def test_open_epoching_reads_one_context_and_cancels_without_dispatch(
         self, sidebar
     ):
-        context = replace(_usable_epoch_dialog_context(), publication_generation=19)
+        context = _usable_epoch_dialog_context(19)
+        parents = []
+
+        def cancel(dialog):
+            parents.append(dialog.parentWidget())
+            assert dialog.epoch_context == context.epoch_setup
+            dialog.reject()
+            return dialog.result()
+
         service = get_application_service(sidebar.panel.main_window.study)
         with (
             patch.object(
                 service, "get_epoch_dialog_context", return_value=context
             ) as read,
             forbid_calls(service, "execute"),
-            patch.object(preprocess, "EpochingDialog") as dialog,
+            patch.object(preprocess.EpochingDialog, "exec", cancel),
             forbid_calls(preprocess, "execute_application_command_async"),
         ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.open_epoching()
 
         assert outcome.status is InteractionStatus.CANCELLED
+        assert parents == [sidebar]
         read.assert_called_once_with()
-        dialog.assert_called_once_with(sidebar, epoch_context=context.epoch_setup)
 
     @pytest.mark.parametrize(
         ("generation", "baseline", "events", "result", "expected"),
         [
             (
                 1,
-                (None, 0),
+                (-0.5, 0),
                 ["left", "right"],
                 _command_result(),
                 InteractionStatus.COMPLETED,
@@ -395,42 +420,45 @@ class TestPreprocessSidebar:
     def test_epoch_confirmation_binds_generation_and_reports_terminal_outcome(
         self, sidebar, modal_alerts, generation, baseline, events, result, expected
     ):
-        context = replace(
-            _usable_epoch_dialog_context(), publication_generation=generation
+        context = _usable_epoch_dialog_context(generation)
+        parents = []
+        requirement = build_epoch_confirmation_requirement(
+            context.epoch_setup, t_min=-0.5, t_max=1.0, event_ids=events
         )
+        assert requirement
+
+        def confirm(dialog):
+            parents.append(dialog.parentWidget())
+            assert dialog.epoch_context == context.epoch_setup
+            if "right" in events:
+                assert dialog.event_list.item(1, 1).text() == "right"
+                item = dialog.event_list.item(1, 0)
+                assert item.checkState() == Qt.CheckState.Unchecked
+                item.setCheckState(Qt.CheckState.Checked)
+            dialog.baseline_check.setChecked(baseline is not None)
+            dialog.confirmation_check.setChecked(True)
+            dialog.accept()
+            return dialog.result()
+
         with (
             patch.object(preprocess, "get_epoch_dialog_context", return_value=context),
-            patch.object(preprocess, "EpochingDialog") as dialog,
+            patch.object(preprocess.EpochingDialog, "exec", confirm),
             _pending_actions(preprocess, sidebar) as actions,
         ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = (
-                baseline,
-                events.copy(),
-                -0.5,
-                1.0,
-            )
-            dialog.return_value.get_confirmation_receipt.return_value = "epoch-receipt"
             messages = []
             sidebar.panel.main_window.statusBar().messageChanged.connect(
                 messages.append
             )
             outcome = sidebar.open_epoching()
+            assert parents == [sidebar]
             assert outcome.status is InteractionStatus.ACCEPTED
-            dialog.assert_called_once_with(
-                sidebar,
-                epoch_context={
-                    "available_events": [{"name": "left", "count": 2}],
-                    "recommended_events": ["left"],
-                },
-            )
             [(command, dispatch)] = actions
             assert command == CreateEpochCommand(
                 t_min=-0.5,
                 t_max=1.0,
                 baseline=baseline,
                 event_ids=events,
-                confirmation_receipt="epoch-receipt",
+                confirmation_receipt=requirement["receipt"],
             )
             assert dispatch["busy_target"] is sidebar
             assert dispatch["expected_publication_generation"] == generation
@@ -583,21 +611,34 @@ class TestTrainingSidebar:
         sidebar.panel.main_window.statusBar().messageChanged.connect(messages.append)
         return messages
 
+    @pytest.fixture
+    def model_dialog(self):
+        from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
+
+        return partial(
+            training.ModelSelectionDialog,
+            provider_status=BraindecodeProviderStatus(True, "1.6.1", "", True),
+        )
+
+    @pytest.fixture
+    def select_sccnet(self, monkeypatch, model_dialog):
+        def select(dialog):
+            dialog.pretrained_weight_path = "/tmp/sccnet.pt"
+            dialog.accept()
+            assert dialog.get_result().model_id == "xbrainlab.sccnet"
+            return dialog.result()
+
+        monkeypatch.setattr(training.ModelSelectionDialog, "exec", select)
+        monkeypatch.setattr(training, "ModelSelectionDialog", model_dialog)
+
     @pytest.mark.parametrize(
         ("suggestion", "model_id"),
         [("sccnet", "xbrainlab.sccnet"), ("not-a-real-model", "braindecode.eegnet")],
     )
     def test_model_selection_confirms_a_catalog_model(
-        self, qtbot, suggestion, model_id
+        self, qtbot, suggestion, model_id, model_dialog
     ):
-        from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
-        from XBrainLab.ui.dialogs.training import ModelSelectionDialog
-
-        dialog = ModelSelectionDialog(
-            None,
-            initial_model_name=suggestion,
-            provider_status=BraindecodeProviderStatus(True, "1.6.1", "", True),
-        )
+        dialog = model_dialog(None, initial_model_name=suggestion)
         qtbot.addWidget(dialog)
         dialog.accept()
         selected = dialog.get_result()
@@ -854,10 +895,19 @@ class TestTrainingSidebar:
         "suggestion", ["sccnet", None], ids=["suggested", "button"]
     )
     def test_model_dialog_rejection_uses_only_the_explicit_suggestion(
-        self, sidebar, suggestion
+        self, sidebar, suggestion, model_dialog
     ):
-        with patch.object(training, "ModelSelectionDialog") as dialog:
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+        def cancel(dialog):
+            dialog.reject()
+            return dialog.result()
+
+        with (
+            patch.object(training.ModelSelectionDialog, "exec", cancel),
+            patch.object(
+                training, "ModelSelectionDialog", wraps=model_dialog
+            ) as dialog,
+            forbid_calls(training, "execute_application_command"),
+        ):
             if suggestion:
                 assert (
                     sidebar.select_model(suggestion).status
@@ -890,11 +940,9 @@ class TestTrainingSidebar:
         )
 
     def test_configure_training_handoff_cancel_preserves_real_study_state(
-        self, sidebar, training_option
+        self, sidebar, training_option, select_sccnet
     ):
         import torch
-
-        from XBrainLab.backend.model_base.EEGNet import EEGNet
 
         study = sidebar.panel.main_window.study
         existing_model = ModelHolder(
@@ -906,20 +954,22 @@ class TestTrainingSidebar:
         )
         service = get_application_service(study)
         before = service.get_state().training
+
+        def cancel(dialog):
+            assert dialog.initial_option["epoch"] == 7
+            assert dialog.bs_entry.text() == "32"
+            dialog.reject()
+            return dialog.result()
+
         with (
-            patch.object(training, "ModelSelectionDialog") as model_dialog,
-            patch.object(training, "TrainingSettingDialog") as setting_dialog,
+            patch.object(training.TrainingSettingDialog, "exec", cancel),
             forbid_calls(training, "execute_application_command"),
         ):
-            model_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            model_dialog.return_value.get_result.return_value = ModelHolder(EEGNet, {})
-            setting_dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.configure_training(
-                suggested_model="EEGNet", suggested_values={"batch_size": "32"}
+                suggested_model="sccnet", suggested_values={"batch_size": "32"}
             )
 
         assert outcome.status is InteractionStatus.CANCELLED
-        assert setting_dialog.call_args.kwargs["initial_option"]["epoch"] == 7
         assert service.get_state().training == before
         assert (
             study.training_manager.model_holder.target_model
@@ -931,41 +981,47 @@ class TestTrainingSidebar:
         )
 
     def test_configure_training_handoff_commits_both_choices_once(
-        self, sidebar, training_option
+        self, sidebar, select_sccnet
     ):
-        from XBrainLab.backend.model_base.EEGNet import EEGNet
+        from XBrainLab.backend.training import option
+        from XBrainLab.backend.training.option import TrainingEvaluation
 
-        model_holder = ModelHolder(EEGNet, {"dropout": 0.25}, "/tmp/eegnet.pt")
-        option = training_option
-        option.epoch, option.bs, option.lr = 12, 32, 0.001
-        option.repeat_num, option.checkpoint_epoch = 2, 3
-        option.optim_params = {"weight_decay": 0.01}
-        option.output_dir = "./atomic-output"
-        option.evaluation_option = SimpleNamespace(value="val_acc")
+        def configure(dialog):
+            dialog.epoch_entry.setText("12")
+            dialog.repeat_entry.setText("2")
+            dialog.checkpoint_entry.setText("3")
+            dialog.output_dir = "./atomic-output"
+            dialog.optim_params = {"weight_decay": 0.01}
+            dialog.evaluation_combo.setCurrentIndex(
+                dialog.evaluation_combo.findData(TrainingEvaluation.VAL_ACC)
+            )
+            dialog.accept()
+            assert dialog.get_result().use_cpu
+            return dialog.result()
 
         with (
-            patch.object(training, "ModelSelectionDialog") as model_dialog,
-            patch.object(training, "TrainingSettingDialog") as setting_dialog,
+            patch.object(training.TrainingSettingDialog, "exec", configure),
+            patch.object(
+                option, "is_cuda_device_usable", return_value=(False, "offline")
+            ),
             _command_result_for(training, sidebar, _command_result()) as commands,
         ):
-            model_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            model_dialog.return_value.get_result.return_value = model_holder
-            setting_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            setting_dialog.return_value.get_result.return_value = option
-            setting_dialog.return_value.get_device_value.return_value = "cuda:1"
-            setting_dialog.return_value.get_applied_resource_preview_receipt.return_value = None
-
             outcome = sidebar.configure_training(
-                suggested_model="EEGNet",
-                suggested_values={"batch_size": "32", "learning_rate": "0.001"},
+                suggested_model="sccnet",
+                suggested_values={
+                    "batch_size": "32",
+                    "learning_rate": "0.001",
+                    "device": "cuda:1",
+                    "optimizer": "Adam",
+                },
             )
 
         assert outcome.status is InteractionStatus.COMPLETED
         [(command, _)] = commands
         assert isinstance(command, ConfigureTrainingCommand)
-        assert command.model_name == "EEGNet"
-        assert command.model_params == {"dropout": 0.25}
-        assert command.pretrained_weight_path == "/tmp/eegnet.pt"
+        assert command.model_name == "xbrainlab.sccnet"
+        assert command.model_params == {"ns": 22}
+        assert command.pretrained_weight_path == "/tmp/sccnet.pt"
         assert command.epoch == 12
         assert command.batch_size == 32
         assert command.learning_rate == 0.001
@@ -975,20 +1031,18 @@ class TestTrainingSidebar:
         assert command.optimizer_params == {"weight_decay": 0.01}
         assert command.save_checkpoints_every == 3
         assert command.output_dir == "./atomic-output"
-        assert command.evaluation_option == "val_acc"
+        assert command.evaluation_option == TrainingEvaluation.VAL_ACC.value
 
     @pytest.mark.parametrize(
-        ("action", "dialog_name", "title", "success"),
+        ("action", "title", "success"),
         [
             (
                 "select_model",
-                "ModelSelectionDialog",
                 "Model Selection",
-                "Model selected: EEGNet.",
+                "Model selected: xbrainlab.sccnet.",
             ),
             (
                 "training_setting",
-                "TrainingSettingDialog",
                 "Training Settings",
                 "Training settings saved",
             ),
@@ -1009,27 +1063,28 @@ class TestTrainingSidebar:
         modal_alerts,
         training_option,
         action,
-        dialog_name,
+        select_sccnet,
         title,
         success,
         status,
     ):
-        from copy import copy
-
-        from XBrainLab.backend.model_base.EEGNet import EEGNet
-
         study = sidebar.panel.main_window.study
         service = get_application_service(study)
         if action == "training_setting":
             study.training_manager.apply_configuration(training_option=training_option)
             service.get_state()
-            selection = copy(training_option)
-            selection.epoch = 12
-        else:
-            selection = ModelHolder(EEGNet, {"f1": 8})
         publication = service.get_view_publication()
+
+        def edit(dialog):
+            assert dialog.initial_option["epoch"] == 7
+            assert dialog.initial_option["batch_size"] == 16
+            dialog.bs_entry.setText("16")
+            dialog.epoch_entry.setText("12")
+            dialog.accept()
+            return dialog.result()
+
         with (
-            patch.object(training, dialog_name) as dialog,
+            patch.object(training.TrainingSettingDialog, "exec", edit),
             patch.object(
                 training,
                 "execute_application_command",
@@ -1042,13 +1097,11 @@ class TestTrainingSidebar:
                 execute.return_value = _command_failure(
                     CommandName.CONFIGURE_TRAINING, "configuration failed"
                 )
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = selection
-            if action == "training_setting":
-                dialog.return_value.get_device_value.return_value = "cpu"
-                dialog.return_value.get_edited_recommendation_fields.return_value = ()
-                dialog.return_value.get_applied_resource_preview_receipt.return_value = None
-            outcome = getattr(sidebar, action)()
+            outcome = (
+                sidebar.select_model("sccnet")
+                if action == "select_model"
+                else sidebar.training_setting()
+            )
 
         [submission] = execute.call_args_list
         command = submission.args[1]
@@ -1059,13 +1112,11 @@ class TestTrainingSidebar:
             == publication.generation
         )
         if action == "select_model":
-            assert command.model_name == "EEGNet"
-            assert command.model_params == {"f1": 8}
+            assert command.model_name == "xbrainlab.sccnet"
+            assert command.model_params == {"ns": 22}
         else:
-            initial = dialog.call_args.kwargs["initial_option"]
-            assert initial["epoch"] == 7
             assert command.epoch == 12
-            assert initial["batch_size"] == command.batch_size == 16
+            assert command.batch_size == 16
 
         assert outcome.status is status, outcome.message
         if status is InteractionStatus.BLOCKED:
@@ -1096,7 +1147,7 @@ class TestTrainingSidebar:
         elif action == "training_setting":
             assert study.training_manager.training_option.epoch == 12
         else:
-            assert study.training_manager.model_holder.model_params_map["f1"] == 8
+            assert study.training_manager.model_holder.model_params_map["ns"] == 22
 
     @pytest.mark.parametrize(
         ("action", "dialog_name"),
