@@ -132,30 +132,51 @@ def _capture_queued_workers(monkeypatch):
     return workers
 
 
-def test_saved_preview_callback_resolves_current_desktop_service(lazy_window):
+def test_saved_preview_callback_resolves_current_desktop_service(
+    lazy_window, monkeypatch
+):
     from tests.unit.backend.application.application_test_support import (
         _positive_epoch_data,
     )
-    from XBrainLab.backend.application.dataset_split_preview import _ActivePreview
+    from XBrainLab.backend.application.dataset_split_preview import (
+        DatasetSplitPreviewRequest,
+    )
     from XBrainLab.backend.splitting.allocation import DatasetGenerator
-    from XBrainLab.backend.splitting.config import DataSplittingConfig, TrainingType
+    from XBrainLab.backend.splitting.specification import (
+        DatasetSplitRule,
+        DatasetSplitSpecification,
+    )
 
     runtime = lazy_window.application_runtime
     cancel = runtime.cancel_dataset_split_preview
-    epochs = _positive_epoch_data()
-    config = DataSplittingConfig(TrainingType.FULL, False, [], [])
+    runtime.study.data_manager.epoch_data = _positive_epoch_data()
     first = get_application_service(runtime.study)
+    generate = DatasetGenerator.generate
+
+    def cancel_during_preview(generator):
+        assert cancel(request_id)
+        assert generator.interrupted
+        return generate(generator)
+
+    monkeypatch.setattr(DatasetGenerator, "generate", cancel_during_preview)
+    specification = DatasetSplitSpecification(
+        "Full Data",
+        False,
+        test_splitters=(DatasetSplitRule("By Trial", "Ratio", "0.2"),),
+    )
     for request_id in ("first", "second"):
         service = get_application_service(runtime.study)
         assert (service is first) == (request_id == "first")
-        generator = DatasetGenerator(epochs, config)
-        active = _ActivePreview(request_id, generator)
-        service.dataset_split_preview._register(request_id, active)
         try:
-            assert cancel(request_id)
-            assert active.cancelled and generator.interrupted
+            request = DatasetSplitPreviewRequest(
+                request_id=request_id,
+                publication_generation=service.get_view_publication().generation,
+                specification=specification,
+            )
+            with pytest.raises(PreconditionError, match="cancelled"):
+                runtime.get_dataset_split_preview(request)
+            assert not cancel(request_id)
         finally:
-            service.dataset_split_preview._unregister(request_id, active)
             service.close()
 
 
