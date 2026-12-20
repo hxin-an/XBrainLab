@@ -12,7 +12,7 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     _positive_epoch_data,
-    _raw_mock,
+    _sample_recording,
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
@@ -64,8 +64,7 @@ def test_apply_montage_command_routes_confirmed_positions():
 
 def test_removing_file_refreshes_montage_for_the_remaining_recording(monkeypatch):
     service = ApplicationService(Study())
-    first, remaining = _raw_mock(), _raw_mock()
-    remaining.get_filepath.return_value = "/tmp/remaining.fif"
+    first, remaining = _sample_recording(), _sample_recording("remaining.fif")
     service.study.set_loaded_data_list([first, remaining])
     admitted = []
 
@@ -257,7 +256,7 @@ def test_apply_montage_rejects_partial_layout_without_changing_epoch_identity():
     study = Study()
     epoch = EpochWithChannels()
     study.data_manager.epoch_data = cast(Any, epoch)
-    raw = _raw_mock()
+    raw = _sample_recording()
     study.data_manager.loaded_data_list = [raw]
     service = ApplicationService(study)
 
@@ -458,7 +457,7 @@ def test_apply_montage_checks_epoch_axis_before_changing_layout(shape) -> None:
 )
 def test_invalid_montage_payload_preserves_existing_effective_layout(command) -> None:
     study = Study()
-    study.data_manager.loaded_data_list = [_raw_mock()]
+    study.data_manager.loaded_data_list = [_sample_recording()]
     service = ApplicationService(study)
     service.bids_montage_preparation.select_manual(
         ManualMontageOverride(

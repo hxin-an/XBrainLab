@@ -25,6 +25,7 @@ from tests.unit.backend.application.discovery_commands import (
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
+    _write_reviewed_epoch_fixture,
 )
 from tests.unit.backend.load_data.interpretation_fixtures import (
     brainvision_integrity_fixture,
@@ -601,9 +602,9 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
 def test_cancelled_command_requires_positive_rollback_evidence(
     tmp_path: Path, monkeypatch, verification: str
 ) -> None:
-    eeg = tmp_path / "selected.fif"
-    eeg.write_bytes(b"selected EEG")
-    service, _ = _recording_service()
+    eeg = tmp_path / "selected_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    service = ApplicationService()
     candidate_id = _review_replacement(service, eeg)
     before_apply = service.get_view_publication()
 

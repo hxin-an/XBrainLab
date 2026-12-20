@@ -23,11 +23,11 @@ from tests.unit.backend.application.application_test_support import (
     _mark_training_completed,
     _paused_command,
     _positive_epoch_data,
-    _raw_mock,
     _RecoveryBlockingPlan,
     _saliency_recompute_service,
     _valid_training_option,
 )
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from tests.unit.backend.training.plan_fixtures import prediction_record, tiny_cpu_plan
 from XBrainLab.backend.application import (
@@ -1029,8 +1029,7 @@ def test_reapplying_montage_with_new_positions_marks_visualization_changed() -> 
 
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = EpochWithMontage()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
+    raw = _minimal_raw(Path("/tmp/sample.fif"), channel_names=("C3", "Cz", "C4"))
     service.study.data_manager.loaded_data_list = [raw]
     first = service.execute(
         ApplyMontageCommand(

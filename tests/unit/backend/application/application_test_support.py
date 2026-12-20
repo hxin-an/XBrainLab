@@ -321,20 +321,10 @@ class _RecoveryBlockingPlan(_SlowCancellationPlan):
         return "Blocking plan"
 
 
-def _raw_mock():
-    raw = MagicMock(spec=Raw)
-    raw.get_filename.return_value = "sample.fif"
-    raw.get_filepath.return_value = "/tmp/sample.fif"
-    raw.get_subject_name.return_value = "S01"
-    raw.get_session_name.return_value = "001"
-    raw.get_nchan.return_value = 2
-    raw.get_sfreq.return_value = 100.0
-    raw.get_epoch_duration.return_value = 100
-    raw.is_raw.return_value = True
-    mne_raw = MagicMock()
-    mne_raw.ch_names = ["C3", "C4"]
-    mne_raw.annotations = []
-    raw.get_mne.return_value = mne_raw
+def _sample_recording(filename: str = "sample.fif") -> Raw:
+    raw = _minimal_raw(Path("/tmp") / filename, channel_names=("C3", "C4"))
+    raw.set_subject_name("S01")
+    raw.set_session_name("001")
     return raw
 
 
