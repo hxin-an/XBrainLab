@@ -182,14 +182,8 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     monkeypatch.setattr(
         LLMConfig, "_legacy_settings_path", staticmethod(lambda: str(legacy_path))
     )
-    original_bindings = {
-        name: LLMConfig.__dict__[name]
-        for name in (
-            "_default_settings_path",
-            "_legacy_settings_path",
-            "load_from_file",
-        )
-    }
+    protected = ("_default_settings_path", "_legacy_settings_path", "load_from_file")
+    original_bindings = {name: vars(LLMConfig)[name] for name in protected}
 
     expected_exit = (
         pytest.raises(RuntimeError, match="capture failed")
@@ -227,8 +221,7 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     assert LLMConfig._default_settings_path() == str(host_path)
     assert os.environ.get("XBRAINLAB_MODEL_CACHE_DIR") == host_cache
     assert all(
-        LLMConfig.__dict__[name] is binding
-        for name, binding in original_bindings.items()
+        vars(LLMConfig)[name] is binding for name, binding in original_bindings.items()
     )
     if not capture_fails:
         assert isolation.evidence["host_config_unchanged"] is True
@@ -1119,7 +1112,9 @@ def test_only_current_run_captures_supply_frame_readiness(
 
     first = capture_review()
     assert first["frame_readiness_coverage"]
-    assert first["screenshot_review"][0]["frame_readiness"]["stable"]
+    readiness = first["screenshot_review"][0]["frame_readiness"]
+    assert readiness["stable"]
+    assert readiness["required_regions"] == ["Complete widget"]
 
     second = capture_review()
     previous, current = second["screenshot_review"]
@@ -1228,10 +1223,6 @@ def test_capture_frame_readiness_requires_stable_consecutive_frames(tmp_path) ->
 
 @pytest.fixture
 def capture_dock(qtbot, monkeypatch, tmp_path):
-    # Control the backing stores independently of the host screen's scale.
-    monkeypatch.setattr(
-        walkthrough_module, "_use_native_window_capture", lambda **_: False
-    )
     window = QMainWindow()
     qtbot.addWidget(window)
     window.resize(640, 420)
@@ -1253,9 +1244,13 @@ def capture_dock(qtbot, monkeypatch, tmp_path):
             composed.fill(QColor("#101418"))
             with QPainter(composed) as painter:
                 painter.fillRect(dock.geometry(), QColor(composed_color))
-        monkeypatch.setattr(window, "grab", lambda: composed)
-        monkeypatch.setattr(dock, "grab", lambda: direct)
-        assert dock.grab().toImage().pixelColor(0, 0) == QColor(direct_color)
+
+        def read_surface(widget):
+            assert widget in (window, dock)
+            return composed if widget is window else direct
+
+        monkeypatch.setattr(walkthrough_module, "_grab_capture_surface", read_surface)
+        assert direct.toImage().pixelColor(0, 0) == QColor(direct_color)
         output = tmp_path / "dock.png"
         _grab_widget_to_path(dock, output)
         with Image.open(output) as image:
@@ -1345,7 +1340,11 @@ def import_wizard(qtbot):
 def test_step_navigation_pixel_guard_rejects_unpainted_label(import_wizard, tmp_path):
     wizard = import_wizard
     path = _save_grab(wizard, tmp_path / "stepper.png")
-    _assert_step_navigation_rendered(wizard, path)
+    assert _assert_step_navigation_rendered(wizard, path) == [
+        "Import Review stepper",
+        "Import Review summary",
+        "Import footer",
+    ]
 
     first = wizard.step_labels[0]
     origin = first.mapTo(wizard, QPoint())
@@ -1631,7 +1630,7 @@ def test_workflow_sidebar_guard_requires_visible_painted_action(
     widget = _show_right_panel(qtbot, action)
 
     complete = _save_grab(widget, tmp_path / "sidebar-complete.png")
-    _assert_right_panels_rendered(widget, complete)
+    assert _assert_right_panels_rendered(widget, complete) == ["Workflow sidebar"]
 
     blank = tmp_path / "sidebar-blank.png"
     Image.new("RGB", (420, 260), "#1e1e1e").save(blank)
@@ -1656,9 +1655,11 @@ def test_right_panel_guard_accepts_declared_read_only_information(
     _assert_right_panels_rendered(widget, screenshot)
 
 
+@pytest.mark.parametrize("hidden_panel", [False, True])
 def test_right_panel_guard_accepts_compact_main_window_layout(
     qtbot,
     tmp_path,
+    hidden_panel,
 ) -> None:
     window = QMainWindow()
     qtbot.addWidget(window)
@@ -1672,9 +1673,16 @@ def test_right_panel_guard_accepts_compact_main_window_layout(
     window_state.nav_btns = [QPushButton("Dataset", central)]
     window_state.stack = object()
     window_state.compact_nav_combo = compact_navigation
+    if hidden_panel:
+        sidebar = QWidget(central)
+        sidebar.setObjectName("RightPanel")
+        sidebar.hide()
     screenshot = _show_and_grab(qtbot, window, tmp_path / "compact-main-window.png")
 
-    _assert_right_panels_rendered(window, screenshot)
+    assert _assert_right_panels_rendered(window, screenshot) == []
+    compact_navigation.hide()
+    with pytest.raises(RuntimeError, match="missing its workflow sidebar"):
+        _assert_right_panels_rendered(window, screenshot)
 
 
 @pytest.fixture
@@ -1694,7 +1702,8 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
     panel = ready_chat
     complete = _save_grab(panel, tmp_path / SCREENSHOT_NAMES["assistant_empty"])
     with patch.object(Image, "open", wraps=Image.open) as decoded:
-        walkthrough_module._assert_capture_frame_rendered(panel, complete)
+        regions = walkthrough_module._assert_capture_frame_rendered(panel, complete)
+    assert regions == ["Assistant composer", "Assistant activity", "Assistant feedback"]
     decoded.assert_called_once_with(complete)
 
     blank = tmp_path / "assistant-loading-controls-blank.png"
@@ -1905,13 +1914,7 @@ def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
     monkeypatch.setattr(
         walkthrough_module, "collect_source_identity", lambda *_, **__: source
     )
-    with patch.object(
-        walkthrough_module,
-        "QApplication",
-        return_value=qapp,
-        platformName=qapp.platformName,
-    ):
-        assert walkthrough_module.main(["--output-dir", str(output_dir)]) == 1
+    assert walkthrough_module.main(["--output-dir", str(output_dir)]) == 1
     assert not output_dir.exists()
     (report,) = output_dir.parent.glob("*/human-like-walkthrough.json")
     payload = json.loads(report.read_text(encoding="utf-8"))

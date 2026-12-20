@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from PIL import Image
 
@@ -101,6 +101,18 @@ def dispose_capture_widget(app: QApplication, widget: QWidget) -> None:
         widget.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
+
+
+_Widget = TypeVar("_Widget", bound="QWidget")
+
+
+@contextmanager
+def capture_widget_scope(app: QApplication, widget: _Widget) -> Iterator[_Widget]:
+    """Keep one isolated widget alive across all its frames, including retries."""
+    try:
+        yield widget
+    finally:
+        dispose_capture_widget(app, widget)
 
 
 def qt_physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:

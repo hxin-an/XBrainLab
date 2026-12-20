@@ -45,8 +45,8 @@ from scripts.dev.evidence_io import source_file_digests
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
+    capture_widget_scope,
     collect_source_identity,
-    dispose_capture_widget,
     publish_capture_files,
     qt_control_text,
     qt_pixel_bounds,
@@ -55,7 +55,10 @@ from scripts.validation.capture_artifacts import (
     screenshot_manifest,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
 from scripts.validation.capture_ui_polish_surfaces import match_control_references
 from scripts.validation.human_like_walkthrough.readiness import (
     capture_stable_pair,
@@ -212,8 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     fixture_evidence_at_start = _fixture_evidence(fixture)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
     with isolated_capture_config():
-        instance = QApplication.instance()
-        app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+        app = capture_application()
         app.setStyle("Fusion")
         app.setStyleSheet(Stylesheets.MAIN_WINDOW)
         with capture_staging_directory(output_dir) as staging_dir:
@@ -228,12 +230,14 @@ def main(argv: list[str] | None = None) -> int:
             _capture_extended_review_surfaces(app, staging_dir)
 
             for filename, loaded, save in IMPORT_STATES:
-                review = _ready_import_dialog(recipe_loaded=loaded)
-                review.resize(QSize(1100, 800))
-                review._go_to_step(review._step_titles.index("Review and Import"))
-                if save:
-                    review.review.save_recipe_check.setChecked(True)
-                _capture(app, review, filename, output_dir=staging_dir)
+                with capture_widget_scope(
+                    app, _ready_import_dialog(recipe_loaded=loaded)
+                ) as review:
+                    review.resize(QSize(1100, 800))
+                    review._go_to_step(review._step_titles.index("Review and Import"))
+                    if save:
+                        review.review.save_recipe_check.setChecked(True)
+                    _capture_frames(app, review, staging_dir / filename)
 
             fixture_evidence_at_end = _fixture_evidence(fixture)
             if fixture_evidence_at_start != fixture_evidence_at_end or any(
@@ -266,62 +270,51 @@ def _capture_preprocess_states(
     output_dir: Path,
     fixture: Path,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    preview = PreviewWidget()
-    preview.resize(QSize(920, 620))
-    preview.reset_view()
-    _capture(app, preview, "preprocess-no-data.png", output_dir=output_dir)
+    with capture_widget_scope(app, PreviewWidget()) as preview:
+        preview.resize(QSize(920, 620))
+        preview.reset_view()
+        _capture_frames(app, preview, output_dir / "preprocess-no-data.png")
 
     preview, fixture_evidence = _real_fixture_preview(fixture)
     plot_checks = []
-    try:
+    with capture_widget_scope(app, preview):
         curves = _observe_loaded_preview_plots(preview)
         for tab, (filename, plot) in enumerate(LOADED_PLOTS.items()):
             preview.plot_tabs.setCurrentIndex(tab)
-            pixels = _capture(
-                app,
-                preview,
-                filename,
-                output_dir=output_dir,
-                dispose=False,
-                loaded_plot=plot,
+            pixels = _capture_frames(
+                app, preview, output_dir / filename, loaded_plot=plot
             )
             pixels["curve_checks"] = [
                 row for row in curves if row["curve"].startswith(f"{plot}_")
             ]
             plot_checks.append(pixels)
-    finally:
-        dispose_capture_widget(app, preview)
 
     for state in ("locked", "unavailable"):
-        preview = PreviewWidget()
-        preview.resize(QSize(920, 620))
-        if state == "locked":
-            preview.show_locked_message("Preprocessing locked")
-        else:
-            preview.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)
-        _capture(app, preview, f"preprocess-{state}.png", output_dir=output_dir)
+        with capture_widget_scope(app, PreviewWidget()) as preview:
+            preview.resize(QSize(920, 620))
+            if state == "locked":
+                preview.show_locked_message("Preprocessing locked")
+            else:
+                preview.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)
+            _capture_frames(app, preview, output_dir / f"preprocess-{state}.png")
 
-    history = HistoryWidget()
-    history.resize(QSize(920, history.height()))
-    history.show_no_data()
-    _capture(app, history, "preprocessing-history-no-data.png", output_dir=output_dir)
-
-    history = HistoryWidget()
-    history.resize(QSize(920, history.height()))
-    history.update_history(
-        [
-            "Band-pass filter: 1-40 Hz",
-            "Re-reference: average",
-            "Normalize: Z-Score",
-        ],
-        is_epoched=True,
-    )
-    _capture(
-        app,
-        history,
-        "preprocessing-history-locked.png",
-        output_dir=output_dir,
-    )
+    for state in ("no-data", "locked"):
+        with capture_widget_scope(app, HistoryWidget()) as history:
+            history.resize(QSize(920, history.height()))
+            if state == "no-data":
+                history.show_no_data()
+            else:
+                history.update_history(
+                    [
+                        "Band-pass filter: 1-40 Hz",
+                        "Re-reference: average",
+                        "Normalize: Z-Score",
+                    ],
+                    is_epoched=True,
+                )
+            _capture_frames(
+                app, history, output_dir / f"preprocessing-history-{state}.png"
+            )
     return plot_checks, fixture_evidence
 
 
@@ -443,48 +436,44 @@ def _observe_loaded_preview_plots(
 
 def _capture_preprocess_dialogs(app: QApplication, output_dir: Path) -> None:
     for state in ("dialog", "toggled", "invalid"):
-        filtering = FilteringDialog(None, sampling_rate_hz=250.0)
-        if state == "toggled":
-            filtering.bandpass_check.click()
-            filtering.notch_check.click()
-        elif state == "invalid":
-            filtering.h_freq_spin.setValue(130.0)
-        _capture(
-            app, filtering, f"preprocess-filtering-{state}.png", output_dir=output_dir
-        )
+        output = output_dir / f"preprocess-filtering-{state}.png"
+        with capture_widget_scope(
+            app, FilteringDialog(None, sampling_rate_hz=250.0)
+        ) as filtering:
+            if state == "toggled":
+                filtering.bandpass_check.click()
+                filtering.notch_check.click()
+            elif state == "invalid":
+                filtering.h_freq_spin.setValue(130.0)
+            _capture_frames(app, filtering, output)
 
     channels = ["Fz", "C3", "Cz", "C4", "Pz"]
     for state in ("average", "selected", "selection-required"):
-        dialog = RereferenceDialog(None, channels)
-        if state != "average":
-            dialog.selected_channels_radio.setChecked(True)
-        if state == "selected":
-            for index in (1, 3):
-                channel = dialog.chan_list.item(index)
-                if channel is None:
-                    raise RuntimeError("Re-reference capture channels are unavailable.")
-                channel.setSelected(True)
-        _capture(
-            app, dialog, f"preprocess-rereference-{state}.png", output_dir=output_dir
-        )
+        output = output_dir / f"preprocess-rereference-{state}.png"
+        with capture_widget_scope(app, RereferenceDialog(None, channels)) as dialog:
+            if state != "average":
+                dialog.selected_channels_radio.setChecked(True)
+            if state == "selected":
+                for index in (1, 3):
+                    channel = dialog.chan_list.item(index)
+                    if channel is None:
+                        raise RuntimeError(
+                            "Re-reference capture channels are unavailable."
+                        )
+                    channel.setSelected(True)
+            _capture_frames(app, dialog, output)
 
     for name, factory in (("normalize", NormalizeDialog), ("resample", ResampleDialog)):
-        _capture(
-            app, factory(None), f"preprocess-{name}-dialog.png", output_dir=output_dir
-        )
+        with capture_widget_scope(app, factory(None)) as widget:
+            _capture_frames(app, widget, output_dir / f"preprocess-{name}-dialog.png")
 
-    history_container = QWidget()
-    history_layout = QVBoxLayout(history_container)
-    history_layout.setContentsMargins(12, 12, 12, 12)
-    history = TrainingHistoryTable(history_container)
-    history_layout.addWidget(history)
-    history_container.resize(QSize(1144, history.preferred_content_height() + 24))
-    _capture(
-        app,
-        history_container,
-        "training-history-empty.png",
-        output_dir=output_dir,
-    )
+    with capture_widget_scope(app, QWidget()) as container:
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(12, 12, 12, 12)
+        history = TrainingHistoryTable(container)
+        layout.addWidget(history)
+        container.resize(QSize(1144, history.preferred_content_height() + 24))
+        _capture_frames(app, container, output_dir / "training-history-empty.png")
 
 
 def _training_scroll_controls(
@@ -505,8 +494,7 @@ def _capture_training_setting_surfaces(
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     for scale in TRAINING_FONT_SCALES:
-        dialog = _training_setting_dialog()
-        try:
+        with capture_widget_scope(app, _training_setting_dialog()) as dialog:
             _apply_training_setting_font_scale(dialog, scale)
             _settle_widget(app, dialog)
             _, scroll_bar = _training_scroll_controls(dialog)
@@ -514,19 +502,12 @@ def _capture_training_setting_surfaces(
             # Scroll-viewport containment is checked by geometry. Clipped children
             # do not provide stable image references.
             capture = partial(
-                _capture,
-                app,
-                dialog,
-                output_dir=output_dir,
-                compare_child_references=False,
-                dispose=False,
+                _capture_frames, app, dialog, compare_child_references=False
             )
             percent = round(scale * 100)
-            capture(TRAINING_SETTING_SURFACES[percent])
+            capture(output_dir / TRAINING_SETTING_SURFACES[percent])
             checks.append(_observe_training_setting_geometry(dialog, font_scale=scale))
-            capture(TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
-        finally:
-            dispose_capture_widget(app, dialog)
+            capture(output_dir / TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
     return checks
 
 
@@ -903,43 +884,31 @@ def _control_text_is_clipped(widget: QWidget) -> bool:
 
 def _capture_smart_parser_modes(app: QApplication, output_dir: Path) -> None:
     for suffix, radio_name, filenames in PARSER_MODES:
-        dialog = SmartParserDialog(list(filenames))
-        getattr(dialog, radio_name).setChecked(True)
-        if suffix == "simple":
-            dialog.split_sep_combo.setCurrentIndex(0)
-            dialog.split_sub_idx.setValue(1)
-            dialog.split_sess_idx.setValue(2)
-        dialog.update_preview()
-        _capture(
-            app,
-            dialog,
-            f"smart-parser-{suffix}.png",
-            output_dir=output_dir,
-        )
+        output = output_dir / f"smart-parser-{suffix}.png"
+        with capture_widget_scope(app, SmartParserDialog(list(filenames))) as dialog:
+            getattr(dialog, radio_name).setChecked(True)
+            if suffix == "simple":
+                dialog.split_sep_combo.setCurrentIndex(0)
+                dialog.split_sub_idx.setValue(1)
+                dialog.split_sess_idx.setValue(2)
+            dialog.update_preview()
+            _capture_frames(app, dialog, output)
 
 
-def _capture_extended_review_surfaces(
-    app: QApplication,
-    output_dir: Path,
-) -> None:
+def _capture_extended_review_surfaces(app: QApplication, output_dir: Path) -> None:
     for filename, selected_methods in SALIENCY_STATES:
-        _capture(
-            app,
-            saliency_setting_dialog(selected_methods),
-            filename,
-            output_dir=output_dir,
-        )
+        with capture_widget_scope(
+            app, saliency_setting_dialog(selected_methods)
+        ) as settings:
+            _capture_frames(app, settings, output_dir / filename)
 
     for filename, cross_validation in SPLIT_STATES:
-        dialog = data_split_capture_dialog(cross_validation=cross_validation)
-        _expand_data_splitting_capture(app, dialog)
-        _capture(
-            app,
-            dialog,
-            filename,
-            output_dir=output_dir,
-            compare_child_references=False,
-        )
+        split = data_split_capture_dialog(cross_validation=cross_validation)
+        with capture_widget_scope(app, split):
+            _expand_data_splitting_capture(app, split)
+            _capture_frames(
+                app, split, output_dir / filename, compare_child_references=False
+            )
 
 
 def _expand_data_splitting_capture(
@@ -1106,18 +1075,14 @@ def _fixture_evidence(fixture: Path) -> dict[str, Any]:
     }
 
 
-def _capture(
+def _capture_frames(
     app: QApplication,
     widget: QWidget,
-    filename: str,
+    output: Path,
     *,
-    output_dir: Path,
-    dispose: bool = True,
     loaded_plot: str | None = None,
     compare_child_references: bool = True,
 ) -> dict[str, Any]:
-    output = output_dir / filename
-
     def capture(frame: Path, _attempt: int) -> dict[str, Any]:
         if frame == output:
             app.processEvents()
@@ -1135,19 +1100,15 @@ def _capture(
                 cast(PreviewWidget, widget),
                 captured,
                 plot_name=loaded_plot,
-                surface=filename,
+                surface=output.name,
             )
 
-    try:
-        _settle_widget(app, widget)
-        # Focused checks must reject a bad first pair, even if a retry would pass.
-        ratio, plot = capture_stable_pair(output, capture, attempts=1)
-        if plot:
-            plot["consecutive_frame_changed_pixel_ratio"] = ratio
-        return plot
-    finally:
-        if dispose:
-            dispose_capture_widget(app, widget)
+    _settle_widget(app, widget)
+    # A single pair is deliberate. A later successful repaint must not mask a failure.
+    ratio, plot = capture_stable_pair(output, capture, attempts=1)
+    if plot:
+        plot["consecutive_frame_changed_pixel_ratio"] = ratio
+    return plot
 
 
 def _settle_widget(app: QApplication, widget: QWidget) -> None:

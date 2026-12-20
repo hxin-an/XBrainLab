@@ -16,6 +16,7 @@ import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from io import BytesIO
 from itertools import combinations
 from pathlib import Path
@@ -54,7 +55,10 @@ from scripts.validation.capture_artifacts import (
     validate_source_identity,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
 from scripts.validation.training_evidence_fixture import (
     capture_training_command,
     prepare_training_dataset_ready_state,
@@ -236,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         source_path = write_training_ready_raw_fif(
             Path(source_dir) / "training_ready_raw.fif"
         )
-        app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
+        app = capture_application(argv)
         app.setStyle("Fusion")
         payload = run_visualization_render_walkthrough(
             app,
@@ -264,12 +268,8 @@ def run_visualization_render_walkthrough(
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.main_window import MainWindow
 
-    original_hook = sys.excepthook
-    service: Any = None
-    window: MainWindow | None = None
-    window_closed = False
-    dismissal = QTimer()
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(setattr, sys, "excepthook", sys.excepthook)
         UNCAUGHT_EXCEPTIONS.clear()
         _install_uncaught_exception_capture()
         _set_deterministic_capture_seed()
@@ -277,6 +277,9 @@ def run_visualization_render_walkthrough(
         source_identity_at_start = collect_source_identity(ROOT, refresh=True)
         study = Study()
         service = get_application_service(study)
+        cleanup.callback(service.close)
+        dismissal = QTimer()
+        cleanup.callback(dismissal.stop)
         dataset_preparation = prepare_training_dataset_ready_state(
             study,
             source_path,
@@ -329,62 +332,12 @@ def run_visualization_render_walkthrough(
             return _finish_payload(payload, service, started_at, reason)
 
         window = MainWindow(study)
-        set_window_geometry(window)
-        _schedule_message_box_dismissal(dismissal, payload)
-        window.show()
-        settle_window_geometry_for_capture(app, window)
-        panel = cast(
-            Any,
-            open_workflow_panel(window, 4, timeout_ms=int(timeout_seconds * 1_000)),
-        )
-        _process_events(app, 800)
-        panel.normalize_check.setChecked(True)
-        _process_events(app, 150)
-
-        payload["saliency_compute"] = _compute_saliency_for_capture(
-            app,
-            panel,
-            service,
-            timeout_seconds=timeout_seconds,
-        )
-        payload["training"]["saliency_available"] = bool(
-            payload["saliency_compute"].get("saliency_available")
-        )
-        _process_events(app, 300)
-
-        payload["ui_state"] = {
-            "current_panel": "Visualization",
-            "plan": panel.plan_combo.currentText(),
-            "run": panel.run_combo.currentText(),
-            "method": panel.method_combo.currentText(),
-            "normalize": panel.normalize_check.isChecked(),
-            "control_layout": _control_layout_evidence(panel),
-        }
-        payload["application_evaluate"] = _command_payload(
-            service.execute(EvaluateCommand()),
-        )
-        payload["application_visualize"] = _command_payload(
-            service.execute(VisualizeCommand(view="Saliency Map")),
-        )
-
-        renders = payload["renders"]
-        for spec in RENDER_TAB_SPECS:
-            render = _capture_render_tab(app, window, output_dir, spec)
-            renders.append(render)
-            if len(renders) == 1:
-                payload["screenshots"]["ready"] = render["screenshot"]
-            if not render["ok"]:
-                break
-        else:
-            blocked = three_d_runtime["expected_outcome"] == "blocked"
-            group = "blocked_renders" if blocked else "interactive_renders"
-            payload[group].append(
-                _capture_3d_tab(app, window, output_dir, blocked=blocked)
+        try:
+            _capture_visualization(
+                app, window, output_dir, service, timeout_seconds, dismissal, payload
             )
-
-        payload["final_state"] = service.get_state().to_dict()
-        payload["shutdown"] = close_capture_window(app, window)
-        window_closed = True
+        finally:
+            payload["shutdown"] = close_capture_window(app, window)
         payload["uncaught_exceptions"] = list(UNCAUGHT_EXCEPTIONS)
         _seal_source_identity(payload)
         ok, reason = validate_visualization_render_payload(payload)
@@ -392,17 +345,70 @@ def run_visualization_render_walkthrough(
         payload["failure_reason"] = "" if ok else reason
         payload["elapsed_seconds"] = round(time.monotonic() - started_at, 3)
         return payload
-    finally:
-        try:
-            if window is not None and not window_closed:
-                close_capture_window(app, window)
-        finally:
-            dismissal.stop()
-            try:
-                if service is not None:
-                    service.close()
-            finally:
-                sys.excepthook = original_hook
+
+
+def _capture_visualization(
+    app: QApplication,
+    window: Any,
+    output_dir: Path,
+    service: Any,
+    timeout_seconds: int,
+    dismissal: QTimer,
+    payload: dict[str, Any],
+) -> None:
+    """Capture the panels in order. Stop at the first failed tab and retain its evidence."""
+    set_window_geometry(window)
+    _schedule_message_box_dismissal(dismissal, payload)
+    window.show()
+    settle_window_geometry_for_capture(app, window)
+    panel = cast(
+        Any,
+        open_workflow_panel(window, 4, timeout_ms=int(timeout_seconds * 1_000)),
+    )
+    _process_events(app, 800)
+    panel.normalize_check.setChecked(True)
+    _process_events(app, 150)
+
+    payload["saliency_compute"] = _compute_saliency_for_capture(
+        app,
+        panel,
+        service,
+        timeout_seconds=timeout_seconds,
+    )
+    payload["training"]["saliency_available"] = bool(
+        payload["saliency_compute"].get("saliency_available")
+    )
+    _process_events(app, 300)
+
+    payload["ui_state"] = {
+        "current_panel": "Visualization",
+        "plan": panel.plan_combo.currentText(),
+        "run": panel.run_combo.currentText(),
+        "method": panel.method_combo.currentText(),
+        "normalize": panel.normalize_check.isChecked(),
+        "control_layout": _control_layout_evidence(panel),
+    }
+    payload["application_evaluate"] = _command_payload(
+        service.execute(EvaluateCommand()),
+    )
+    payload["application_visualize"] = _command_payload(
+        service.execute(VisualizeCommand(view="Saliency Map")),
+    )
+
+    renders = payload["renders"]
+    for spec in RENDER_TAB_SPECS:
+        render = _capture_render_tab(app, window, output_dir, spec)
+        renders.append(render)
+        if len(renders) == 1:
+            payload["screenshots"]["ready"] = render["screenshot"]
+        if not render["ok"]:
+            break
+    else:
+        blocked = payload["three_d_runtime"]["expected_outcome"] == "blocked"
+        group = "blocked_renders" if blocked else "interactive_renders"
+        payload[group].append(_capture_3d_tab(app, window, output_dir, blocked=blocked))
+
+    payload["final_state"] = service.get_state().to_dict()
 
 
 def _prepare_tiny_trained_state(
@@ -1296,19 +1302,15 @@ def validate_visualization_render_payload(
     payload: dict[str, Any],
 ) -> tuple[bool, str]:
     """Validate source -> tiny train -> real VisualizationPanel render evidence."""
-    source_ok, source_reason = _validate_exact_source_capture(payload)
-    if not source_ok:
-        return False, source_reason
-    if reason := _workflow_failure(payload):
+    if reason := _source_failure(payload) or _workflow_failure(payload):
         return False, reason
     renders, reason = _tab_records(
         payload.get("renders", []), {spec["tab"] for spec in RENDER_TAB_SPECS}
     )
     if reason:
         return False, reason
-    transform_ok, transform_reason = _validate_transform_control_evidence(renders)
-    if not transform_ok:
-        return False, transform_reason
+    if reason := _transform_control_failure(renders):
+        return False, reason
     screenshot_digests: dict[str, str] = {}
     for spec in RENDER_TAB_SPECS:
         tab = spec["tab"]
@@ -1400,16 +1402,16 @@ def _final_state_failure(final_state: object) -> str:
     return ""
 
 
-def _validate_exact_source_capture(payload: dict[str, Any]) -> tuple[bool, str]:
+def _source_failure(payload: dict[str, Any]) -> str:
     start = payload.get("source_identity_at_start")
     completion = payload.get("source_identity_at_completion")
     recorded = payload.get("source_identity")
     if not isinstance(start, dict) or not isinstance(completion, dict):
-        return False, "Visualization source identity is missing."
+        return "Visualization source identity is missing."
     if not isinstance(recorded, dict) or recorded != completion:
-        return False, "Visualization source identity does not match completion."
+        return "Visualization source identity does not match completion."
     if start.get("source_digest") != completion.get("source_digest"):
-        return False, "Visualization source changed during capture."
+        return "Visualization source changed during capture."
     for identity, name in (
         (start, "Visualization walkthrough"),
         (completion, "Visualization walkthrough completion"),
@@ -1422,21 +1424,21 @@ def _validate_exact_source_capture(payload: dict[str, Any]) -> tuple[bool, str]:
             artifact_name=name,
         )
         if not ok:
-            return False, reason
+            return reason
     source_capture = payload.get("source_capture")
     if not isinstance(source_capture, dict):
-        return False, "Visualization source capture summary is missing."
+        return "Visualization source capture summary is missing."
     if source_capture != _source_capture_summary(start, completion):
-        return False, "Visualization source capture summary is inconsistent."
-    return True, ""
+        return "Visualization source capture summary is inconsistent."
+    return ""
 
 
-def _validate_transform_control_evidence(
+def _transform_control_failure(
     renders: dict[str, dict[str, Any]],
-) -> tuple[bool, str]:
+) -> str:
     baseline = (renders.get("Saliency Map") or {}).get("transform_controls")
     if not isinstance(baseline, dict):
-        return False, "Saliency Map transform control evidence is missing."
+        return "Saliency Map transform control evidence is missing."
     selectors = baseline.get("selector_geometry")
     normalize_slot = (baseline.get("normalize") or {}).get("grid_position")
     absolute_slot = (baseline.get("absolute") or {}).get("grid_position")
@@ -1444,32 +1446,32 @@ def _validate_transform_control_evidence(
         tab = spec["tab"]
         state = (renders.get(tab) or {}).get("transform_controls")
         if not isinstance(state, dict) or not state.get("ok"):
-            return False, f"{tab} transform control evidence is missing."
+            return f"{tab} transform control evidence is missing."
         if state.get("tab") != tab:
-            return False, f"{tab} transform control evidence names the wrong tab."
+            return f"{tab} transform control evidence names the wrong tab."
         normalize = state.get("normalize") or {}
         absolute = state.get("absolute") or {}
         if not normalize.get("visible"):
-            return False, f"{tab} did not keep Normalize visible."
+            return f"{tab} did not keep Normalize visible."
         if state.get("selector_geometry") != selectors:
-            return False, f"{tab} selector geometry jumped across tab changes."
+            return f"{tab} selector geometry jumped across tab changes."
         if normalize.get("grid_position") != normalize_slot:
-            return False, f"{tab} changed the Normalize control slot."
+            return f"{tab} changed the Normalize control slot."
         if tab == "Spectrogram":
             if absolute.get("visible") or absolute.get("enabled"):
-                return False, "Spectrogram must keep Absolute hidden and unavailable."
+                return "Spectrogram must keep Absolute hidden and unavailable."
             if absolute.get("grid_position"):
-                return False, "Spectrogram retained an empty Absolute control slot."
+                return "Spectrogram retained an empty Absolute control slot."
             continue
         if not absolute.get("visible"):
-            return False, f"{tab} Absolute was not restored after Spectrogram."
+            return f"{tab} Absolute was not restored after Spectrogram."
         if absolute.get("grid_position") != absolute_slot:
-            return False, f"{tab} changed the Absolute control slot."
+            return f"{tab} changed the Absolute control slot."
         if not normalize_slot or not absolute_slot:
-            return False, f"{tab} transform control positions are incomplete."
+            return f"{tab} transform control positions are incomplete."
         if tuple(normalize_slot[:2]) >= tuple(absolute_slot[:2]):
-            return False, f"{tab} must place Normalize before Absolute."
-    return True, ""
+            return f"{tab} must place Normalize before Absolute."
+    return ""
 
 
 def _blocked_3d_failure(tab: str, render: dict[str, Any]) -> str:

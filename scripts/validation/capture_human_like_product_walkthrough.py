@@ -81,7 +81,10 @@ from scripts.validation.capture_artifacts import (
     replace_capture_directory,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
 from scripts.validation.capture_manifest import (
     build_source_bound_capture_session,
     manifest_mapping,
@@ -325,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         staging_dir.mkdir(parents=True, exist_ok=False)
         capture_started_at = datetime.now(UTC)
         source_identity_at_start = collect_source_identity(ROOT, refresh=True)
-        app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
+        app = capture_application(argv)
         app.setStyle("Fusion")
         payload = capture_walkthrough(app, staging_dir)
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)
@@ -1449,55 +1452,42 @@ def capture_widget(widget: QWidget, output_path: Path) -> dict[str, object]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance()
 
-    def capture(frame: Path, attempt: int) -> None:
+    def capture(frame: Path, attempt: int) -> list[str]:
         if isinstance(app, QApplication):
             delay = 80 if frame == output_path else (180 if attempt else 100)
             settle_widget_for_capture(app, widget, wait_ms=delay)
         _grab_widget_to_path(widget, frame)
-        _assert_capture_frame_rendered(widget, frame, logical_name=output_path.name)
+        return _assert_capture_frame_rendered(
+            widget, frame, logical_name=output_path.name
+        )
 
-    changed_ratio, _ = capture_stable_pair(output_path, capture)
+    changed_ratio, regions = capture_stable_pair(output_path, capture)
     return frame_readiness_payload(
         changed_pixel_ratio=changed_ratio,
-        required_regions=_required_capture_region_names(widget),
+        required_regions=regions,
     )
 
 
 def _assert_capture_frame_rendered(
     widget: QWidget, output_path: Path, *, logical_name: str | None = None
-) -> None:
+) -> list[str]:
     """Require one complete frame before it can count toward the two-frame gate."""
     with Image.open(output_path) as frame:
         if is_nearly_black(frame):
             raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
-        _assert_step_navigation_rendered(widget, frame)
-        _assert_main_navigation_rendered(widget, frame)
-        _assert_right_panels_rendered(widget, frame)
-        _assert_assistant_dock_rendered(widget, frame, logical_name=logical_name)
+        regions = [
+            *_assert_step_navigation_rendered(widget, frame),
+            *_assert_main_navigation_rendered(widget, frame),
+            *_assert_right_panels_rendered(widget, frame),
+            *_assert_assistant_dock_rendered(widget, frame, logical_name=logical_name),
+        ]
+    return regions or ["Complete widget"]
 
 
 def _assistant_panel(widget: QWidget) -> QWidget | None:
     if widget.objectName() == "AssistantPanel":
         return widget
     return widget.findChild(QWidget, "AssistantPanel")
-
-
-def _required_capture_region_names(widget: QWidget) -> list[str]:
-    regions: list[str] = []
-    if getattr(widget, "step_labels", None):
-        regions.extend(
-            ["Import Review stepper", "Import Review summary", "Import footer"]
-        )
-    if getattr(widget, "nav_btns", None):
-        regions.append("Main navigation")
-    if widget.findChildren(QWidget, "RightPanel"):
-        regions.append("Workflow sidebar")
-    panel = _assistant_panel(widget)
-    if panel is not None:
-        regions.extend(
-            ["Assistant composer", "Assistant activity", "Assistant feedback"]
-        )
-    return regions or ["Complete widget"]
 
 
 def _grab_widget_to_path(widget: QWidget, output_path: Path) -> None:
@@ -1631,7 +1621,7 @@ def _frame_name(frame: Path | ImageFile) -> str:
 
 def _assert_step_navigation_rendered(
     widget: QWidget, screenshot: Path | ImageFile
-) -> None:
+) -> list[str]:
     """Require the complete Import Review stepper and footer to be painted."""
     step_labels = getattr(widget, "step_labels", [])
     if not isinstance(step_labels, list) or not step_labels:
@@ -1639,7 +1629,7 @@ def _assert_step_navigation_rendered(
             raise RuntimeError(
                 "Import Review capture is missing its step navigation owner."
             )
-        return
+        return []
     if len(step_labels) != len(DATA_IMPORT_STEP_TITLES):
         raise RuntimeError(
             "Wizard step navigation contract requires all five Import Review labels."
@@ -1674,6 +1664,7 @@ def _assert_step_navigation_rendered(
         [*step_labels, *_wizard_footer(widget)],
         surface_name="Import Review controls",
     )
+    return ["Import Review stepper", "Import Review summary", "Import footer"]
 
 
 _Control = TypeVar("_Control", bound=QWidget)
@@ -1733,13 +1724,13 @@ def _visible_compact_selector(widget: QWidget) -> QComboBox | None:
 
 def _assert_main_navigation_rendered(
     widget: QWidget, screenshot: Path | ImageFile
-) -> None:
+) -> list[str]:
     """Require every workflow destination or the compact selector to be painted."""
     nav_buttons = getattr(widget, "nav_btns", [])
     if not isinstance(nav_buttons, list) or not nav_buttons:
         if isinstance(widget, QMainWindow):
             raise RuntimeError("Main product capture is missing navigation controls.")
-        return
+        return []
     buttons = [button for button in nav_buttons if isinstance(button, QAbstractButton)]
     observed_titles = tuple(qt_control_text(button) for button in buttons)
     if observed_titles != MAIN_NAVIGATION_TITLES:
@@ -1762,7 +1753,7 @@ def _assert_main_navigation_rendered(
             visible_buttons,
             surface_name="Main navigation",
         )
-        return
+        return ["Main navigation"]
     if compact_combo is None:
         raise RuntimeError("Main navigation has no visible workflow selector.")
     compact_items = tuple(
@@ -1778,6 +1769,7 @@ def _assert_main_navigation_rendered(
         compact_combo,
         surface_name="Compact main navigation",
     )
+    return ["Main navigation"]
 
 
 def _foreground_mask(region: Image.Image) -> Image.Image:
@@ -2000,13 +1992,10 @@ def _assert_combo_text_rendered(
 
 def _assert_right_panels_rendered(
     widget: QWidget, screenshot: Path | ImageFile
-) -> None:
+) -> list[str]:
     """Require the current workflow sidebar and its visible actions to paint."""
-    right_panels = [
-        panel
-        for panel in widget.findChildren(QWidget, "RightPanel")
-        if panel.isVisibleTo(widget)
-    ]
+    declared = widget.findChildren(QWidget, "RightPanel")
+    right_panels = [panel for panel in declared if panel.isVisibleTo(widget)]
     is_main_window_capture = bool(
         getattr(widget, "nav_btns", None) and getattr(widget, "stack", None)
     )
@@ -2017,7 +2006,7 @@ def _assert_right_panels_rendered(
     ):
         raise RuntimeError("Main product capture is missing its workflow sidebar.")
     if not right_panels:
-        return
+        return []
     visible_actions: list[QWidget] = []
     for panel in right_panels:
         declared_actions = [
@@ -2053,6 +2042,7 @@ def _assert_right_panels_rendered(
             visible_actions,
             surface_name="Workflow sidebar actions",
         )
+    return ["Workflow sidebar"]
 
 
 def _assert_assistant_dock_rendered(
@@ -2060,17 +2050,18 @@ def _assert_assistant_dock_rendered(
     screenshot: Path | ImageFile,
     *,
     logical_name: str | None = None,
-) -> None:
+) -> list[str]:
     """Require the current assistant composer and Send/Stop action to be painted."""
     panel = _assistant_panel(widget)
     if panel is None:
         if isinstance(widget, QDockWidget):
             raise RuntimeError("Assistant dock capture is missing AssistantPanel.")
-        return
+        return []
     with open_frame(screenshot) as captured:
         _check_assistant_controls(
             widget, panel, captured, logical_name or _frame_name(screenshot)
         )
+    return ["Assistant composer", "Assistant activity", "Assistant feedback"]
 
 
 def _check_assistant_controls(

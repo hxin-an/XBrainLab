@@ -59,8 +59,8 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
+    capture_widget_scope,
     collect_source_identity,
-    dispose_capture_widget,
     publish_capture_files,
     qt_action_text,
     qt_control_bounds,
@@ -71,7 +71,10 @@ from scripts.validation.capture_artifacts import (
     save_capture_png,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block,
     assert_region_matches_reference,
@@ -159,8 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
 
     with isolated_capture_config():
-        instance = QApplication.instance()
-        app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+        app = capture_application()
         if not source_identity_at_start.get("source_digest"):
             raise RuntimeError("App-polish capture requires an initial source digest.")
         _apply_capture_application_theme(app)
@@ -670,15 +672,12 @@ def capture_surface(
     app: QApplication, output: Path, factory: Callable[[], QWidget]
 ) -> dict[str, Any]:
     """Capture the same settled geometry and pixels for focused and baseline runs."""
-    widget = factory()
-    try:
+    with capture_widget_scope(app, factory()) as widget:
         widget.show()
         _settle_capture_widget(app, widget)
         _assert_capture_geometry(output.name, widget)
         frame = _capture(widget, output)
         return _surface_contract(output.name, widget, frame_readiness=frame)
-    finally:
-        dispose_capture_widget(app, widget)
 
 
 def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:

@@ -91,8 +91,11 @@ def test_focused_capture_rejects_first_repaint_even_if_next_pair_would_settle(
         save(widget, frame)
 
     monkeypatch.setattr(capture_script, "_save_capture", repaint)
-    with pytest.raises(RuntimeError, match="consecutive complete frames"):
-        capture_script._capture(qapp, label, "label.png", output_dir=tmp_path)
+    with (
+        pytest.raises(RuntimeError, match="consecutive complete frames"),
+        capture_script.capture_widget_scope(qapp, label),
+    ):
+        capture_script._capture_frames(qapp, label, tmp_path / "label.png")
     assert sip.isdeleted(label)
     assert list(tmp_path.iterdir()) == [tmp_path / "label.png"]
 

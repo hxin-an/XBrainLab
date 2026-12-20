@@ -40,8 +40,8 @@ from PyQt6.QtWidgets import (
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
+    capture_widget_scope,
     collect_source_identity,
-    dispose_capture_widget,
     inspect_screenshot_artifact,
     publish_capture_files,
     qt_control_text,
@@ -50,6 +50,7 @@ from scripts.validation.capture_artifacts import (
     save_capture_png,
     write_capture_manifest,
 )
+from scripts.validation.capture_config import capture_application
 from scripts.validation.data_import_capture_contract import (
     DATA_IMPORT_STEP_TITLES,
     MANIFEST_NAME,
@@ -350,18 +351,14 @@ def _capture_specs_in_process(
     staging_dir: Path,
 ) -> None:
     """Capture a targeted noncanonical subset in one lightweight Qt process."""
-    instance = QApplication.instance()
-    app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+    app = capture_application()
     app.setStyle("Fusion")
     for spec in specs:
-        dialog = spec.dialog_factory()
-        try:
+        with capture_widget_scope(app, spec.dialog_factory()) as dialog:
             _prepare_capture(dialog, spec, app)
             destination = staging_dir / spec.filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             _capture(dialog, destination, spec)
-        finally:
-            dispose_capture_widget(app, dialog)
 
 
 def _prepare_capture(
