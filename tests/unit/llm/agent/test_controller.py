@@ -14,7 +14,7 @@ import pytest
 from tests.assistant_runtime import ready_local_runtime
 from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from tests.split_data import configured_trial_split
-from tests.unit.llm.examples import turn_request, with_loaded_recording
+from tests.unit.llm.examples import turn_request
 from XBrainLab.backend.application import (
     CommandName,
     get_application_service,
@@ -22,6 +22,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.resource_preflight import (
     ResourceConfirmationChallenge,
 )
+from XBrainLab.backend.application.runtime import get_initialized_application_service
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import TrainingRunIdentity
@@ -59,13 +60,11 @@ from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
-    ApplicationToolContextSource,
     ToolAttemptAction,
     ToolAttemptDecision,
     ToolAttemptRequest,
 )
 from XBrainLab.llm.agent.tool_execution_coordinator import (
-    ToolExecutionCoordinator,
     ToolExecutionOutcome,
 )
 from XBrainLab.llm.agent.turn import (
@@ -119,17 +118,15 @@ def _submit_user_turn(
     )
 
 
-def _use_execution_study(ctrl: Any, study: object) -> None:
-    """Replace the fixture's explicitly composed study dependency."""
-    ctrl.study = study
-    ctrl._tool_execution_coordinator = ToolExecutionCoordinator(
-        ctrl.study,
-        ctrl.registry,
-        ctrl.metrics,
-        emit_status=ctrl.status_update.emit,
-        emit_application_command_started=ctrl.application_command_started.emit,
-        emit_application_command_completed=ctrl.application_command_completed.emit,
+def _load_recording(ctrl):
+    from tests.unit.backend.recording_fixtures import _generate_mne
+    from XBrainLab.backend.dataset.recording import Raw
+
+    recording = Raw(
+        "/test-data/filter.fif", _generate_mne(256, ["C3", "C4"], "eeg", length=8)
     )
+    ctrl.study.set_loaded_data_list([recording])
+    return get_application_service(ctrl.study).get_state()
 
 
 def _script_execution(ctrl, *outcomes):
@@ -379,12 +376,8 @@ def _training_warning(
 
 @pytest.fixture
 def training_context(ctrl):
-    study = Study()
-    service = configured_trial_split(study, training_mode="group")
-    _use_execution_study(ctrl, study)
-    coordinator = ctrl._tool_attempt_coordinator
-    coordinator._context_source = ApplicationToolContextSource(study)
-    context = coordinator.context_for("start_training")
+    service = configured_trial_split(ctrl.study, training_mode="group")
+    context = ctrl._tool_attempt_coordinator.context_for("start_training")
     assert isinstance(context, ToolAvailabilityContext)
     assert context.availability.tool_name == "start_training"
     assert context.availability.command_name == CommandName.TRAIN.value
@@ -439,7 +432,7 @@ class _ObservedController(LLMController):
 def idle_controller(qtbot, monkeypatch):
     """Keep the native worker lifecycle and drive model responses from the tests."""
 
-    c = _ObservedController(SimpleNamespace(), rag_lifecycle=EmptyRagLifecycle())
+    c = _ObservedController(Study(), rag_lifecycle=EmptyRagLifecycle())
     try:
         assert isinstance(c.pending_interactions, PendingInteractionCoordinator)
         # Disconnect model work before delivering any request. Shutdown stays wired.
@@ -483,6 +476,8 @@ def idle_controller(qtbot, monkeypatch):
             assert c.close() is False
         assert terminal.args == [True, ""]
         assert c.worker is None and c.close() is True
+        if service := get_initialized_application_service(c.study):
+            service.close()
         c.deleteLater()
         qtbot.wait(0)
 
@@ -491,7 +486,6 @@ def idle_controller(qtbot, monkeypatch):
 def ctrl(idle_controller):
     """Bind a host turn for tests entering at model response or tool delivery."""
     idle_controller._turn_orchestrator.bind_correlation(_FIRST_TURN)
-    _set_context_reader(idle_controller)
     idle_controller.observed.turn_metrics = idle_controller.metrics.start_turn()
     return idle_controller
 
@@ -1200,7 +1194,12 @@ class TestProcessToolCalls:
         _assert_terminal(ctrl, "completed")
 
     def test_ui_request_stops_before_workflow_continuation(self, ctrl):
-        _publish_tool(ctrl, "set_montage")
+        _load_recording(ctrl)
+        _publish_tool(
+            ctrl,
+            "set_montage",
+            get_application_service(ctrl.study).get_view_publication().generation,
+        )
 
         dispatch_tool_call(
             ctrl,
@@ -1560,17 +1559,17 @@ class TestExecuteDebugTool:
             lambda request: events.append(("navigation", request.target))
         )
 
-        def execute(command, *args, **kwargs):
-            events.append(("execute", command))
-            return _tool_outcome("done")
-
-        ctrl._tool_execution_coordinator.execute = execute
+        ctrl.application_command_started.connect(
+            lambda: events.append(("execute", tool_name))
+        )
         ctrl._execute_tool_attempt(decision)
 
         assert events == [
             ("navigation", expected_target),
             ("execute", tool_name),
         ]
+        [result] = ctrl.observed.application_command_completed
+        assert result.tool_name == tool_name
         request = ctrl.observed.panel_navigation_requested[-1]
         assert request.correlation is None
 
@@ -1731,16 +1730,14 @@ class TestExecuteDebugTool:
             {"low_freq": 4.0, "high_freq": 38.0},
             turn_id=9,
         )
-        _script_execution(ctrl, _tool_outcome("done"))
-        _set_context_reader(
-            ctrl,
-            _enabled_tool_context("apply_bandpass_filter"),
-        )
+        _load_recording(ctrl)
         _accepted_debug(ctrl, request)
         assert not ctrl.is_processing
         assert len(ctrl.history) == 2
         [reply] = ctrl.observed.response_presentation_ready
-        assert reply.text == "done"
+        [result] = ctrl.observed.application_command_completed
+        assert result.ok
+        assert reply.text == result.message
         activities = ctrl.observed.activity_changed
         assert any(
             activity.phase is AssistantTurnActivityPhase.RUNNING_COMMAND
@@ -1756,8 +1753,7 @@ class TestExecuteDebugTool:
             ("set_reference", {"method": "average"}),
             ("normalize_data", {"method": "z-score"}),
         )
-        messages = [f"completed-{index}" for index in range(1, len(calls) + 1)]
-        _script_execution(ctrl, *map(_tool_outcome, messages))
+        _load_recording(ctrl)
         ctrl._turn_orchestrator.finish_host_turn()
         for index, (tool_name, params) in enumerate(calls, start=1):
             _accepted_debug(
@@ -1775,7 +1771,10 @@ class TestExecuteDebugTool:
         visible_responses = [
             item.text for item in ctrl.observed.response_presentation_ready
         ]
-        assert visible_responses == messages
+        results = ctrl.observed.application_command_completed
+        assert [r.tool_name for r in results] == [name for name, _ in calls]
+        assert all(r.ok for r in results), [r.message for r in results]
+        assert visible_responses == [r.message for r in results]
         assert ctrl.observed.turn_finished == [
             AssistantTurnTerminal(AssistantTurnCorrelation(index, index), "completed")
             for index in range(1, len(calls) + 1)
@@ -1858,9 +1857,7 @@ class TestExecuteDebugTool:
     def test_debug_action_cannot_smuggle_decisions_or_confirmation(
         self, ctrl, name, params, turn
     ):
-        study = Study()
-        service = get_application_service(study)
-        _use_execution_study(ctrl, study)
+        service = get_application_service(ctrl.study)
         request = _debug_request(ctrl, name, params, turn_id=turn)
         with patch.object(service, "execute", wraps=service.execute) as execute:
             _accepted_debug(ctrl, request)
@@ -1879,7 +1876,6 @@ class TestExecuteDebugTool:
         private_path = tmp_path / "private-subject-17"
         private_path.mkdir()
         (private_path / "events.tsv").write_text("fixture", encoding="utf-8")
-        _use_execution_study(ctrl, Study())
         request = _debug_request(
             ctrl, "list_files", {"directory": str(private_path)}, turn_id=9
         )
@@ -2477,7 +2473,8 @@ class TestProcessToolCallsConfirmation:
             ActionConfirmation.NEVER if approve is None else ActionConfirmation.ALWAYS
         )
         _submit_user_turn(ctrl, "Open the requested view.", mode)
-        _set_context_reader(ctrl)
+        if tool == "compute_saliency":
+            _set_context_reader(ctrl, _enabled_tool_context(tool))
         _publish_tool(ctrl, tool)
         dispatch_tool_call(ctrl, (tool, params), _response(tool, params))
         requests = (
@@ -2505,7 +2502,6 @@ class TestProcessToolCallsConfirmation:
     ):
         ctrl = idle_controller
         _submit_user_turn(ctrl, "Show the 3D plot.", mode)
-        _set_context_reader(ctrl)
         _publish_tool(ctrl, "switch_panel")
         params = {"panel_name": "training", "view_mode": "3d_plot"}
         dispatch_tool_call(
@@ -2648,9 +2644,7 @@ class TestProcessToolCallsConfirmation:
         self,
         ctrl,
     ):
-        study = Study()
-        service = get_application_service(study)
-        _use_execution_study(ctrl, study)
+        service = get_application_service(ctrl.study)
         publication_generation = service.get_view_publication().generation
         attempt_context = _enabled_tool_context(
             "start_training",
@@ -2749,26 +2743,18 @@ class TestPipelineGate:
         self,
         ctrl,
     ):
-        study = Study()
-        service = get_application_service(study)
-        empty = service.get_view_publication().state
-        loaded = with_loaded_recording(empty)
-        publications = iter([(loaded, ())])
-        service.state_snapshot.build = lambda **kwargs: next(publications)
-        service.get_state()
+        service = get_application_service(ctrl.study)
+        assert service.get_view_publication().generation == 1
+        loaded = _load_recording(ctrl)
         published = service.get_view_publication()
-        _use_execution_study(ctrl, study)
-
-        ctrl._tool_attempt_coordinator._context_source = ApplicationToolContextSource(
-            study
-        )
-
-        loaded_context = ctrl._tool_attempt_coordinator.context_for(
-            "apply_bandpass_filter"
-        )
-
+        with patch.object(
+            service, "get_view_publication", wraps=service.get_view_publication
+        ) as read:
+            loaded_context = ctrl._tool_attempt_coordinator.context_for(
+                "apply_bandpass_filter"
+            )
+        read.assert_called_once()
         assert published.state == loaded
-        assert not list(publications)
         assert published.generation == 2
         assert loaded_context.state["active_dataset"]["has_raw_data"] is True
         assert loaded_context.availability.enabled is True
@@ -2824,16 +2810,13 @@ class TestPipelineGate:
 
     @staticmethod
     def _rejected_execution(ctrl, command, params, *, loaded=False):
-        _use_execution_study(ctrl, Study())
         if loaded:
-            from tests.unit.backend.recording_fixtures import _generate_mne
-            from XBrainLab.backend.dataset.recording import Raw
-
-            ctrl.study.data_manager.loaded_data_list = [
-                Raw("/test-data/filter.fif", _generate_mne(128, ["C3", "C4"], "eeg"))
-            ]
-            ctrl.study.data_manager.preprocessed_data_list = []
-        context = ctrl._tool_attempt_coordinator.context_for(command)
+            _load_recording(ctrl)
+        # A stale, permissive attempt must still go through real backend admission.
+        generation = (
+            get_application_service(ctrl.study).get_view_publication().generation
+        )
+        context = _enabled_tool_context(command, generation=generation)
         assert context.availability.enabled is True
         outcome = ctrl._tool_execution_coordinator.execute(
             command, params, context=context
@@ -2875,7 +2858,6 @@ class TestPipelineGate:
     ):
         """An unregistered command never reaches the registry implementation."""
 
-        _use_execution_study(ctrl, Study())
         ctrl.registry["unregistered_tool"] = BaseTool(
             "unregistered_tool", "Unregistered test tool."
         )
@@ -2883,7 +2865,7 @@ class TestPipelineGate:
         outcome = ctrl._tool_execution_coordinator.execute(
             "unregistered_tool",
             {},
-            context=ctrl._tool_attempt_coordinator.context_for("unregistered_tool"),
+            context=_enabled_tool_context("unregistered_tool"),
         )
         result = outcome.result
 

@@ -280,6 +280,20 @@ def test_question_does_not_narrow_backend_stage_published_actions() -> None:
     assert "unique description for switch_panel" in prompt
 
 
+def test_detached_prompt_has_no_backend_observations_or_training_identity():
+    assembler = ContextAssembler(_tools("switch_panel", "start_training"), None)
+    messages = _messages(assembler, "Show the training panel")
+    card = _required_context(messages)["application_state"]
+    assert card["workflow_stage"] == "empty"
+    assert card["backend_generation"] is None
+    assert "raw_count" not in card
+    assert "Unavailable Action Reference" not in messages[0]["content"]
+    publication = assembler.latest_tool_publication
+    assert publication.tool_names == {"switch_panel"}
+    assert publication.training_run is None
+    assert publication.blocked_reasons == ()
+
+
 def test_empty_stage_separates_callable_schemas_from_unavailable_reference() -> None:
     state = _state()
     assembler = _assembler(
