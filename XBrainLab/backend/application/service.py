@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import cached_property, partial
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, TypeVar
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -239,6 +239,13 @@ def _preparation_stages(command: _PreparedCommand) -> tuple[str, str, str]:
     )
 
 
+_Handler = TypeVar("_Handler")
+
+
+class _RecordingHandler(cached_property[_Handler]):
+    """A lazy service whose receipts expire when recordings are replaced."""
+
+
 class ApplicationService(Observable):
     """Command spine composed from Study-owned domain ports."""
 
@@ -428,7 +435,7 @@ class ApplicationService(Observable):
             completion_is_closed=lambda: self.shutdown_lifecycle.is_closed,
         )
 
-    @cached_property
+    @_RecordingHandler
     def interpretation(self) -> DataInterpretationCommandService:
         """Construct the real interpretation owner only when a workflow needs it."""
         from .data_interpretation_service import (  # noqa: PLC0415
@@ -441,7 +448,7 @@ class ApplicationService(Observable):
             pipeline_transaction=self.pipeline_transaction,
         )
 
-    @cached_property
+    @_RecordingHandler
     def dataset_generation(self) -> DatasetGenerationCommandService:
         """Construct the split owner on first command, not on state reads."""
         from .dataset_generation_service import (  # noqa: PLC0415
@@ -456,7 +463,7 @@ class ApplicationService(Observable):
             get_publication_generation=lambda: self._view_coordinator.generation,
         )
 
-    @cached_property
+    @_RecordingHandler
     def training_commands(self) -> TrainingCommandService:
         """Construct the real training owner after its dependencies are composed."""
         from .training_service import TrainingCommandService  # noqa: PLC0415
@@ -475,7 +482,7 @@ class ApplicationService(Observable):
             return DatasetStateSnapshot()
         return service.dataset_split_state(datasets)
 
-    @cached_property
+    @_RecordingHandler
     def analysis(self) -> AnalysisCommandService:
         """Create the real analysis owner only when an analysis route is used."""
         from .analysis_service import AnalysisCommandService  # noqa: PLC0415
@@ -801,13 +808,11 @@ class ApplicationService(Observable):
     def _detach_recording_handlers(self) -> dict[str, Any]:
         """Discard only cached handlers that carry recording-specific receipts."""
         cache = vars(self)
-        names = (
-            "interpretation",
-            "dataset_generation",
-            "training_commands",
-            "analysis",
-        )
-        return {name: cache.pop(name) for name in names if name in cache}
+        return {
+            name: cache.pop(name)
+            for name, field in vars(ApplicationService).items()
+            if isinstance(field, _RecordingHandler) and name in cache
+        }
 
     def _transfer_recordings(self, source: ApplicationService) -> None:
         """Keep both pipelines recoverable until the incoming study is verified."""

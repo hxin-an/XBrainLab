@@ -24,6 +24,10 @@ from XBrainLab.backend.application.errors import (
     ConfirmationRequiredError,
     PreconditionError,
 )
+from XBrainLab.backend.application.resource_guard import (
+    ResourceConfirmationRequiredError,
+    ResourcePreflightResult,
+)
 
 
 @pytest.fixture
@@ -84,6 +88,33 @@ def test_scan_from_before_script_transfer_cannot_publish_afterwards(
         assert result.failed and result.diagnostics.get(diagnostic), result.message
         assert service.get_state().interpretation.latest_scan_id is None
         scripts.execute(service, ScanSourceCommand(str(path)))
+
+
+def test_saliency_warning_survives_rollback_but_expires_on_transfer(
+    studies, monkeypatch
+):
+    live, staged = studies
+    generation = live.get_view_publication().generation
+    warning = ResourcePreflightResult(
+        issues=(), warnings=("Low memory",), diagnostics={}
+    )
+
+    def pending_token(service):
+        # Hold the request and resource estimate constant across recording changes.
+        with pytest.raises(ResourceConfirmationRequiredError) as raised:
+            service.analysis._saliency_resource_admission.authorize(
+                SaliencyCommand(method="Gradient"), {"Gradient": {}}, warning
+            )
+        preflight = raised.value.diagnostics["resource_preflight"]
+        return preflight["confirmation_challenge"]["challenge_id"]
+
+    before = pending_token(live), pending_token(staged)
+    assert before[0] != before[1]
+    scripts.fail_transfer(monkeypatch, live, staged, generation)
+    assert (pending_token(live), pending_token(staged)) == before
+    scripts.apply_script(live, staged, generation)
+    assert pending_token(live) not in before
+    assert pending_token(staged) not in before
 
 
 def test_run_replaces_recordings_in_existing_service_and_fences_old_actions(studies):
