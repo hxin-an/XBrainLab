@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import mne
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,6 +17,7 @@ import torch
 from scipy.io import savemat
 
 from tests.split_data import materialized_dataset
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.load_data.interpretation_fixtures import (
     write_brainvision_fixture,
     write_external_set_header,
@@ -26,6 +28,7 @@ from tests.unit.backend.resource_fixtures import (
     stub_system_ram,
     training_preview_context,
 )
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.application import resource_guard, training_resource_estimation
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -37,6 +40,7 @@ from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.load_data import import_resource_estimation
 from XBrainLab.backend.load_data import resource_label_estimation as label_estimation
 from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingOption
 
 
 def _model_holder():
@@ -50,15 +54,18 @@ def _epoch(data=None, labels=None):
     epoch = Epochs([])
     epoch.data = np.zeros((10, 1000), dtype=np.float32) if data is None else data
     epoch.label = np.zeros(10, dtype=np.int64) if labels is None else labels
-    epoch.get_model_args = lambda: {"n_channels": 22, "n_times": 301, "n_classes": 4}
+    epoch.ch_names = ["C3", "C4"] if epoch.data.ndim == 3 else ["Cz"]
+    epoch.sfreq = 128.0
     return epoch
 
 
-def _dataset(epoch):
+def _dataset(epoch, train_count=6):
+    """One shared epoch axis, disjoint training and evaluation masks."""
     dataset = materialized_dataset(epoch)
-    dataset.train_mask = np.ones(20, dtype=bool)
-    dataset.val_mask = np.ones(4, dtype=bool)
-    dataset.test_mask = np.ones(4, dtype=bool)
+    dataset.train_mask[:] = np.arange(len(epoch.data)) < train_count
+    dataset.val_mask[:] = ~dataset.train_mask
+    dataset.test_mask.fill(False)
+    dataset.remaining_mask.fill(False)
     return dataset
 
 
@@ -93,35 +100,24 @@ def _training_estimate(required_bytes: int) -> dict[str, Any]:
     }
 
 
-class _EpochSource:
-    def __init__(self) -> None:
-        self._events = np.array(
-            [
-                [100, 0, 1],
-                [200, 0, 2],
-                [300, 0, 1],
-                [400, 0, 1],
-                [500, 0, 2],
-            ],
-            dtype=int,
+@pytest.fixture
+def epoch_source():
+    raw = _minimal_raw(
+        Path("epoch-source.fif"), channel_names=("C3", "C4"), duration_seconds=6.0
+    )
+    raw.get_mne().set_annotations(
+        mne.Annotations(
+            [1, 2, 3, 4, 5], [0] * 5, ["left", "right", "left", "left", "right"]
         )
-
-    def get_event_list(self):
-        return self._events, {"left": 1, "right": 2}
-
-    def get_nchan(self) -> int:
-        return 2
-
-    def get_sfreq(self) -> float:
-        return 100.0
-
-    def get_filename(self) -> str:
-        return "epoch-source.fif"
+    )
+    return raw
 
 
-def test_epoch_ram_estimate_uses_selected_events_channels_window_and_dtype() -> None:
+def test_epoch_ram_estimate_uses_selected_events_channels_window_and_dtype(
+    epoch_source,
+) -> None:
     estimate = resource_guard.ResourceChecker.estimate_epoch_ram(
-        [_EpochSource()],
+        [epoch_source],
         selected_event_names=["left"],
         tmin=-0.2,
         tmax=0.8,
@@ -146,11 +142,13 @@ def test_epoch_ram_estimate_uses_selected_events_channels_window_and_dtype() -> 
     )
 
 
-def test_epoch_ram_check_blocks_at_available_memory_threshold(monkeypatch) -> None:
+def test_epoch_ram_check_blocks_at_available_memory_threshold(
+    monkeypatch, epoch_source
+) -> None:
     stub_system_ram(monkeypatch, available=10_000, total=20_000)
 
     result = resource_guard.ResourceChecker.check_epoch_materialization_safe(
-        [_EpochSource()],
+        [epoch_source],
         selected_event_names=["left"],
         tmin=-0.2,
         tmax=0.8,
@@ -239,37 +237,25 @@ def _write_eeglab(path: Path, *, compressed: bool = False, **fields: Any) -> Non
     savemat(path, {"EEG": fields}, do_compression=compressed)
 
 
-def _assert_embedded_estimate(path: Path, *, channels: int, samples: int) -> None:
-    estimate = import_resource_estimation.estimate_dataset_ram([str(path)])
-    [detail] = estimate["files"]
-    assert detail["estimate_source"] == "eeglab_mat_header_embedded"
-    assert detail["materializes_signal_data"] is False
-    assert detail["file_bytes"] == path.stat().st_size
-    assert detail["channels"] == channels
-    assert detail["time_samples"] == samples
-    assert detail["trials"] == 1
-    assert detail["source_dtype"] == "float32"
-    assert detail["estimated_raw_bytes"] == channels * samples * 8
-
-
+@pytest.mark.parametrize(
+    "compressed, channels, samples", [(False, 2, 1_000), (True, 8, 250_000)]
+)
 def test_embedded_eeglab_set_preflight_never_invokes_mne_reader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A real embedded EEGLAB MAT payload must stay on the bounded path."""
-    import mne
-
-    set_path = tmp_path / "embedded.set"
+    tmp_path, monkeypatch, compressed, channels, samples
+):
+    """Bound even compressed signals from the MAT header without a full reader."""
+    path = tmp_path / "embedded.set"
     _write_eeglab(
-        set_path,
-        data=np.zeros((2, 1_000), dtype=np.float32),
+        path,
+        compressed=compressed,
+        data=np.zeros((channels, samples), dtype=np.float32),
         setname="embedded-preflight-regression",
-        nbchan=2.0,
-        pnts=1_000.0,
+        nbchan=float(channels),
+        pnts=float(samples),
         trials=1.0,
-        srate=100.0,
+        srate=250.0 if compressed else 100.0,
         xmin=0.0,
-        xmax=9.99,
+        xmax=(samples - 1) / (250 if compressed else 100),
         ref="common",
         chanlocs=np.array([], dtype=object),
         event=np.array([], dtype=object),
@@ -292,86 +278,64 @@ def test_embedded_eeglab_set_preflight_never_invokes_mne_reader(
 
     monkeypatch.setattr(import_resource_estimation, "import_module", _reject_mne_import)
 
-    _assert_embedded_estimate(set_path, channels=2, samples=1_000)
+    estimate = import_resource_estimation.estimate_dataset_ram([str(path)])
+    [detail] = estimate["files"]
+    assert detail["estimate_source"] == "eeglab_mat_header_embedded"
+    assert detail["materializes_signal_data"] is False
+    assert detail["file_bytes"] == path.stat().st_size
+    assert detail["channels"] == channels
+    assert detail["time_samples"] == samples
+    assert detail["trials"] == 1
+    assert detail["source_dtype"] == "float32"
+    assert detail["estimated_raw_bytes"] == channels * samples * 8
     assert reader_calls == []
 
 
-def test_compressed_embedded_eeglab_uses_signal_shape_instead_of_fixed_floor(
-    tmp_path: Path,
-) -> None:
-    """A reachable compressed matrix header gives an exact decoded shape bound."""
-
-    set_path = tmp_path / "compressed.set"
-    _write_eeglab(
-        set_path,
-        compressed=True,
-        data=np.zeros((8, 250_000), dtype=np.float32),
-        nbchan=8.0,
-        pnts=250_000.0,
-        trials=1.0,
-        srate=250.0,
-    )
-
-    _assert_embedded_estimate(set_path, channels=8, samples=250_000)
-
-
-def test_compressed_eeglab_without_reachable_data_header_blocks_before_load(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bounded preflight must not guess when compressed structure hides data."""
-    set_path = write_opaque_compressed_set(tmp_path)
+@pytest.mark.parametrize("kind", ["opaque-compressed", "complex"])
+def test_unbounded_eeglab_is_blocked_even_if_confirmed(tmp_path, monkeypatch, kind):
+    if kind == "opaque-compressed":
+        path = write_opaque_compressed_set(tmp_path)
+    else:
+        path = tmp_path / "complex.set"
+        _write_eeglab(
+            path,
+            data=np.zeros((2, 100), dtype=np.complex64),
+            nbchan=2.0,
+            pnts=100.0,
+            trials=1.0,
+        )
     stub_system_ram(monkeypatch)
-
-    preflight = resource_guard.check_import_resource_preflight([str(set_path)])
-
+    preflight = resource_guard.check_import_resource_preflight([str(path)])
     assert preflight.blocking is True
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.BLOCKING
     [detail] = preflight.diagnostics["files"]
     assert detail["estimate_source"] == "eeglab_header_unknown"
     assert detail["size_bound_known"] is False
     assert detail["materializes_signal_data"] is False
+    if kind == "complex":
+        assert detail["reason_code"] == "mat_header_unsupported"
     assert "could not be bounded" in preflight.message.lower()
     with pytest.raises(resource_guard.PreconditionError):
         resource_guard.enforce_resource_preflight(preflight, confirmed=True)
 
 
-def test_complex_embedded_eeglab_data_is_blocking_unknown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    set_path = tmp_path / "complex.set"
-    _write_eeglab(
-        set_path,
-        data=np.zeros((2, 100), dtype=np.complex64),
-        nbchan=2.0,
-        pnts=100.0,
-        trials=1.0,
-    )
-    stub_system_ram(monkeypatch)
-
-    preflight = resource_guard.check_import_resource_preflight([str(set_path)])
-
-    assert preflight.blocking is True
-    [detail] = preflight.diagnostics["files"]
-    assert detail["size_bound_known"] is False
-    assert detail["reason_code"] == "mat_header_unsupported"
-
-
-def test_eeglab_preflight_discovers_arbitrary_external_fdt_reference(
-    tmp_path: Path,
-) -> None:
-    set_path = tmp_path / "subject.SET"
-    fdt_path = tmp_path / "Run-01-Signal.FdT"
+@pytest.mark.parametrize(
+    "external, channels, points, trials",
+    [(True, 3, 11, 2), (False, 10, 250, 1)],
+    ids=["renamed", "conventional"],
+)
+def test_eeglab_preflight_discovers_external_fdt(
+    tmp_path, external, channels, points, trials
+):
+    set_path = tmp_path / ("subject.SET" if external else "external.set")
+    fdt_path = tmp_path / ("Run-01-Signal.FdT" if external else "external.fdt")
     decoy_path = tmp_path / "subject.fdt"
-    channels = 3
-    points = 11
-    trials = 2
     fdt_path.write_bytes(b"\0" * (channels * points * trials * 4))
-    decoy_path.write_bytes(b"\0" * 4_096)
+    if external:
+        decoy_path.write_bytes(b"\0" * 4_096)
     _write_eeglab(
         set_path,
-        compressed=True,
+        compressed=external,
         data=fdt_path.name.lower(),
         nbchan=float(channels),
         pnts=float(points),
@@ -391,6 +355,11 @@ def test_eeglab_preflight_discovers_arbitrary_external_fdt_reference(
     assert set_detail["source_dtype"] == "float32"
     assert set_detail["source_shape"] == [channels, points, trials]
     assert set_detail["estimated_raw_bytes"] == channels * points * trials * 8
+    assert (
+        set_detail["estimated_raw_bytes"]
+        == fdt_path.stat().st_size
+        * import_resource_estimation.EEGLAB_FDT_TO_FLOAT64_MULTIPLIER
+    )
     assert str(decoy_path) not in {str(row.get("path")) for row in estimate["files"]}
 
 
@@ -411,34 +380,6 @@ def test_eeglab_external_fdt_shape_size_mismatch_is_blocking(
     assert set_detail["reason_code"] == "eeglab_external_shape_size_mismatch"
     assert set_detail["size_bound_known"] is False
     assert dependency_detail["path"] == str(fdt_path)
-
-
-def test_eeglab_preflight_accounts_for_conventional_fdt_sidecar(
-    tmp_path: Path,
-) -> None:
-    set_path = tmp_path / "external.set"
-    fdt_path = tmp_path / "external.fdt"
-    fdt_path.write_bytes(b"0" * 10_000)
-    _write_eeglab(
-        set_path,
-        data=fdt_path.name,
-        nbchan=10.0,
-        pnts=250.0,
-        trials=1.0,
-        srate=250.0,
-        chanlocs=np.array([], dtype=object),
-    )
-
-    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
-
-    detail = next(row for row in estimate["files"] if row["path"] == str(set_path))
-    assert detail["estimate_source"] == "eeglab_mat_header_external_fdt"
-    assert detail["associated_data_file"] == str(fdt_path)
-    assert detail["associated_data_file_bytes"] == fdt_path.stat().st_size
-    assert detail["estimated_raw_bytes"] == (
-        fdt_path.stat().st_size
-        * import_resource_estimation.EEGLAB_FDT_TO_FLOAT64_MULTIPLIER
-    )
 
 
 @pytest.mark.parametrize(
@@ -491,7 +432,7 @@ def test_draft_reserves_headroom_at_exact_training_thresholds(
         lambda *_: _training_estimate(required_bytes),
     )
     _gpu_memory(monkeypatch, 1_000, 2_000, reason=None)
-    option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=8, optim=object)
+    option = _gpu_proposal(8)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
         _training_estimate(required_bytes),
@@ -595,34 +536,36 @@ def test_mat_label_estimate_uses_uncompressed_matrix_size_from_bounded_header(
     )
 
 
+@pytest.mark.parametrize("suffix, delimiter", [(".csv", ","), (".tsv", "\t")])
 def test_csv_tsv_estimate_dominates_measured_adversarial_pandas_loader_peak(
-    tmp_path,
-) -> None:
-    for suffix, delimiter in ((".csv", ","), (".tsv", "\t")):
-        path = tmp_path / f"high-overhead{suffix}"
-        rows = [delimiter.join(("event", "label", "description"))]
-        rows.extend(
-            delimiter.join((str(index), f"c{index:05x}", f"value-{index:05x}"))
-            for index in range(30_000)
-        )
-        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    tmp_path, suffix, delimiter
+):
+    path = tmp_path / f"high-overhead{suffix}"
+    rows = [delimiter.join(("event", "label", "description"))]
+    rows.extend(
+        delimiter.join((str(index), f"c{index:05x}", f"value-{index:05x}"))
+        for index in range(30_000)
+    )
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
-        tracemalloc.start()
+    tracemalloc.start()
+    try:
         frame = pd.read_csv(path, sep=delimiter)
-        _current_bytes, measured_peak_bytes = tracemalloc.get_traced_memory()
+        _, measured_peak_bytes = tracemalloc.get_traced_memory()
+    finally:
         tracemalloc.stop()
-        returned_object_bytes = int(frame.memory_usage(index=True, deep=True).sum())
+    returned_object_bytes = int(frame.memory_usage(index=True, deep=True).sum())
 
-        estimate, details = label_estimation.estimate_label_carrier_working_set(
-            str(path),
-            suffix=suffix,
-            file_bytes=path.stat().st_size,
-        )
+    estimate, details = label_estimation.estimate_label_carrier_working_set(
+        str(path),
+        suffix=suffix,
+        file_bytes=path.stat().st_size,
+    )
 
-        assert estimate >= max(measured_peak_bytes, returned_object_bytes)
-        assert details["parser_working_set_bytes"] > 0
-        assert details["returned_object_bytes"] >= returned_object_bytes
-        assert details["estimate_source"] == "tabular_parser_plus_returned_objects"
+    assert estimate >= max(measured_peak_bytes, returned_object_bytes)
+    assert details["parser_working_set_bytes"] > 0
+    assert details["returned_object_bytes"] >= returned_object_bytes
+    assert details["estimate_source"] == "tabular_parser_plus_returned_objects"
 
 
 def test_mat_preflight_enforces_one_global_byte_read_budget(
@@ -895,6 +838,18 @@ def test_import_resource_preflight_inspects_one_resource_at_a_time(
     assert inspected == filenames
 
 
+def _cpu_option(bs, *, repeats=1, optimizer=torch.optim.RMSprop):
+    # RMSprop uses the default optimizer-state estimate.
+    options = cpu_option_args("./output", bs=bs)
+    options.update(optim=optimizer, repeat_num=repeats, seed=17)
+    return TrainingOption(**options)
+
+
+def _gpu_proposal(bs, *, optimizer=object):
+    # A committed TrainingOption probes CUDA and can fall back to CPU.
+    return SimpleNamespace(use_cpu=False, gpu_idx=0, bs=bs, optim=optimizer)
+
+
 def _byte_dataset():
     data = np.zeros((10, 1000), dtype=np.uint8)
     labels = np.zeros(10, dtype="S100")
@@ -903,7 +858,7 @@ def _byte_dataset():
 
 def test_training_preflight_keeps_warning_and_unknown_details(monkeypatch) -> None:
     datasets = [_byte_dataset()]
-    option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
+    option = _gpu_proposal(4)
     stub_system_ram(monkeypatch, available=90_000, total=180_000)
     _stub_gpu_status(monkeypatch, available_bytes=None, gpu_name=None)
 
@@ -937,22 +892,22 @@ def test_training_preflight_model_and_dataset_work(monkeypatch, use_cpu: bool) -
         return epoch.data
 
     epoch.get_data = read
-    first, second = _dataset(epoch), _dataset(epoch)
-    first.train_mask = np.arange(10) < 2
-    second.train_mask = np.arange(10) < 8
-    option = SimpleNamespace(use_cpu=use_cpu, gpu_idx=0, bs=4, optim="Adam")
-    memory = {
-        "available_bytes": 10**12,
-        "total_bytes": 2 * 10**12,
-        "used_bytes": 10**12,
-    }
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker, "get_system_ram_status", lambda: memory
+    first = _dataset(epoch, train_count=2)
+    second = _dataset(epoch, train_count=8)
+    option = (
+        _cpu_option(4, optimizer=torch.optim.Adam)
+        if use_cpu
+        else _gpu_proposal(4, optimizer="Adam")
     )
+    stub_system_ram(monkeypatch, available=10**12, total=2 * 10**12)
 
     def gpu_memory(_index):
         assert not use_cpu, "CPU preflight queried GPU memory"
-        return memory
+        return {
+            "available_bytes": 10**12,
+            "total_bytes": 2 * 10**12,
+            "used_bytes": 10**12,
+        }
 
     monkeypatch.setattr(
         resource_guard.ResourceChecker, "get_gpu_vram_status", gpu_memory
@@ -1005,7 +960,7 @@ def test_training_preflight_cancel_after_ram_does_not_query_gpu(monkeypatch):
     ):
         registry.claim_start(operation.operation_id)
         resource_guard.check_training_resource_preflight(
-            [], SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim="Adam")
+            [], _gpu_proposal(4, optimizer="Adam")
         )
     assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
 
@@ -1025,7 +980,7 @@ def test_training_vram_missing_settings_does_not_read_estimate_or_gpu(monkeypatc
 
 def test_training_preflight_materializes_dataset_iterable_once(monkeypatch) -> None:
     dataset = _byte_dataset()
-    option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
+    option = _gpu_proposal(4)
     stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
     _gpu_memory(monkeypatch, 10_000_000, 20_000_000)
 
@@ -1040,7 +995,7 @@ def test_training_preflight_materializes_dataset_iterable_once(monkeypatch) -> N
 
 def test_training_vram_check_uses_peak_batch_not_fold_sum(monkeypatch) -> None:
     datasets = [_dataset(_epoch()), _dataset(_epoch())]
-    option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=5, optim=object)
+    option = _gpu_proposal(5)
     _gpu_memory(monkeypatch, 100_000_000, 120_000_000)
     stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
 
@@ -1062,20 +1017,13 @@ def test_training_vram_check_uses_peak_batch_not_fold_sum(monkeypatch) -> None:
 
 def test_more_folds_and_repeats_grow_retained_ram_but_not_peak_vram() -> None:
     shared_epoch_data = _epoch()
-    one_fold = [_dataset(shared_epoch_data)]
-    five_folds = [_dataset(shared_epoch_data) for _index in range(5)]
-    one_repeat = SimpleNamespace(bs=5, optim=object, repeat_num=1)
-    nine_repeats = SimpleNamespace(bs=5, optim=object, repeat_num=9)
-
+    folds = [_dataset(shared_epoch_data) for _ in range(5)]
+    model = _model_holder()
     baseline = resource_guard.estimate_training_resources(
-        one_fold,
-        one_repeat,
-        model_holder=_model_holder(),
+        folds[:1], _cpu_option(5), model_holder=model
     )
     repeated = resource_guard.estimate_training_resources(
-        five_folds,
-        nine_repeats,
-        model_holder=_model_holder(),
+        folds, _cpu_option(5, repeats=9), model_holder=model
     )
 
     assert (
@@ -1109,12 +1057,7 @@ def test_training_ram_preflight_blocks_retained_plan_history(
 ) -> None:
     shared_epoch_data = _epoch()
     datasets = [_dataset(shared_epoch_data) for _index in range(5)]
-    option = SimpleNamespace(
-        use_cpu=True,
-        bs=5,
-        optim=object,
-        repeat_num=9,
-    )
+    option = _cpu_option(5, repeats=9)
     stub_system_ram(monkeypatch, available=1_000_000, total=2_000_000)
 
     preflight = resource_guard.check_training_resource_preflight(
@@ -1138,7 +1081,7 @@ def test_training_estimate_preserves_bytes_when_label_values_are_unavailable():
     dataset = _dataset(_epoch(labels=ShapeOnlyLabels()))
     estimate = resource_guard.estimate_training_resources(
         [dataset],
-        SimpleNamespace(bs=5, optim=object, repeat_num=1),
+        _cpu_option(5, repeats=1),
         model_holder=_model_holder(),
     )
     assert estimate["dataset_bytes"] == 40080
@@ -1146,10 +1089,19 @@ def test_training_estimate_preserves_bytes_when_label_values_are_unavailable():
     assert estimate["logits_bytes"] == 5 * 4 * 3
 
 
-def test_training_vram_formula_uses_one_peak_batch() -> None:
+@pytest.mark.parametrize(
+    "oversized", [False, True], ids=["real-masks", "oversized-counts"]
+)
+def test_training_vram_formula_uses_one_peak_batch(oversized) -> None:
+    dataset = _dataset(_epoch())
+    if oversized:
+        # Estimates also accept detached fold counts beyond the source axis.
+        dataset.train_mask = np.ones(20, dtype=bool)
+        dataset.val_mask = np.ones(4, dtype=bool)
+        dataset.test_mask = np.ones(4, dtype=bool)
     estimate = resource_guard.estimate_training_resources(
-        [_dataset(_epoch())],
-        SimpleNamespace(bs=5, optim=object, repeat_num=3),
+        [dataset],
+        _cpu_option(5, repeats=3),
         model_holder=_model_holder(),
     )
 
@@ -1179,7 +1131,7 @@ def test_training_vram_check_is_unknown_when_model_cannot_be_estimated(
     monkeypatch,
 ) -> None:
     datasets = [_dataset(_epoch())]
-    option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=5, optim=object)
+    option = _gpu_proposal(5)
 
     def BrokenModel(**_kwargs):
         raise ValueError("bad model args")
@@ -1202,7 +1154,7 @@ def test_training_vram_check_is_unknown_when_model_cannot_be_estimated(
 
 
 def test_training_vram_check_unknown_when_cuda_memory_unavailable(monkeypatch) -> None:
-    option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=32, optim=object)
+    option = _gpu_proposal(32)
     _stub_gpu_status(monkeypatch, available_bytes=None, gpu_name=None)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
@@ -1311,13 +1263,11 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
 
     holder = ModelHolder(model_factory, {})
     epoch = _epoch(np.zeros((9, 2, 32)), np.arange(9) % 3)
-    epoch.get_model_args = lambda: model_args
-    dataset = _dataset(epoch)
-    dataset.train_mask = np.ones(9, dtype=bool)
-    dataset.val_mask = dataset.test_mask = np.zeros(9, dtype=bool)
+    epoch.label_map = {i: str(i) for i in range(3)}
+    dataset = _dataset(epoch, train_count=9)
     estimate = resource_guard.estimate_training_resources(
         [dataset, dataset],
-        SimpleNamespace(bs=batch_size, repeat_num=5, optim="Adam"),
+        _cpu_option(batch_size, repeats=5, optimizer=torch.optim.Adam),
         model_holder=holder,
     )
     request = _draft(batch_size)

@@ -21,6 +21,9 @@ from tests.unit.backend.application.analysis_data import (
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.training.option_inputs import cpu_option_args
 from tests.unit.backend.training.plan_fixtures import prediction_record, tiny_cpu_plan
+from XBrainLab.backend.application.bids_montage_preparation import (
+    MontagePreparationSnapshot,
+)
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.commands import (
     CommandName,
@@ -30,6 +33,7 @@ from XBrainLab.backend.application.commands import (
 from XBrainLab.backend.application.dataset_generation_service import (
     DatasetGenerationCommandService,
 )
+from XBrainLab.backend.application.montage_preparation_lifecycle import EffectiveMontage
 from XBrainLab.backend.application.saliency_coverage import (
     SaliencyCoverageProjector,
 )
@@ -89,7 +93,8 @@ def _recording(*operations: str) -> Raw:
     return raw
 
 
-class _EpochMetadata:
+class _LegacyEpoch:
+    data: ClassVar[list[list[list[float]]]] = [[[0.0, 0.1], [0.2, 0.3]]]
     event_id: ClassVar[dict[str, int]] = {"left": 1}
 
     def __init__(self):
@@ -104,18 +109,26 @@ class _EpochMetadata:
         return ["C3", "C4"]
 
 
-class _Epoch(_EpochMetadata):
-    data: ClassVar[list[list[list[float]]]] = [[[0.0, 0.1], [0.2, 0.3]]]
+CHANNELS = ("C3", "C4", "Cz", "Pz")
+POSITIONS = ((0.0, 0.0, 0.08), (0.04, 0.0, 0.08), (0.0, 0.04, 0.08), (0.04, 0.04, 0.08))
 
 
-class _MalformedCapabilityEpoch(_EpochMetadata):
-    data: ClassVar[Any] = SimpleNamespace(shape=("invalid", 2, 3))
-    sfreq = "not-a-frequency"
+def _layout(count, *, source="bids", name=None):
+    return EffectiveMontage(
+        source=source,
+        name=name,
+        channel_names=CHANNELS[:count],
+        electrode_names=CHANNELS[:count],
+        positions_m=POSITIONS[:count],
+        coordinate_frame="head",
+        supports_topographic=count >= 3,
+        supports_three_dimensional=count >= 3,
+    )
 
 
 def _spatial_epochs(positions=None):
     epochs = Epochs([])
-    epochs.ch_names = ["C3", "C4", "Cz", "Pz"]
+    epochs.ch_names = list(CHANNELS)
     epochs.data = np.zeros((1, 4, 2), dtype=np.float32)
     if positions is not None:
         epochs.set_channels(epochs.ch_names, list(positions))
@@ -164,29 +177,16 @@ def _trainer(outcome=TrainingOutcomeState.COMPLETED, *, trainer_type=Trainer):
     return trainer
 
 
-class _FinishedRun:
-    def __init__(self, eval_record: Any) -> None:
-        self.eval_record = eval_record
-
-    def is_finished(self) -> bool:
-        return True
-
-    def get_saved_evaluation_record(self, split):
-        return None
-
-    def get_eval_record(self) -> Any:
-        return self.eval_record
-
-    def get_saliency_eval_record(self) -> Any:
-        return self.eval_record
-
-
-class _Plan:
-    def __init__(self, runs: list[Any]) -> None:
-        self._runs = runs
-
-    def get_plans(self) -> list[Any]:
-        return self._runs
+@pytest.fixture
+def completed_plan(tmp_path):
+    """Real CPU plan and predictions, with one held-out repeat."""
+    plan = tiny_cpu_plan(tmp_path, "snapshot")
+    [run] = plan.get_plans()
+    run.epoch = run.option.epoch
+    predictions = prediction_record(np.array([0, 1]), np.eye(2), split="test")
+    run.set_evaluation_records({"test": predictions}, primary_split="test")
+    assert run.is_finished()
+    return plan
 
 
 def _fail_read(monkeypatch, owner, method, message):
@@ -232,7 +232,7 @@ def _snapshot_service(
     )
     # Keep legacy list-backed dimensions and an opaque dataset with no sample API.
     data = service.study.data_manager
-    data.epoch_data = _Epoch()
+    data.epoch_data = _LegacyEpoch()
     data.datasets = [SimpleNamespace(name="D1")]
     data.dataset_generator = object()
     service.study.training_manager.trainer = trainer
@@ -288,7 +288,7 @@ def test_readiness_keeps_stim_labels_without_building_epoch_dialog(rate):
 
 
 def test_epoch_shape_is_read_once_for_the_published_dimensions():
-    class Epoch(_EpochMetadata):
+    class Epoch(_LegacyEpoch):
         reads = 0
 
         @property
@@ -362,7 +362,7 @@ def test_state_snapshot_preserves_model_identity_and_detaches_configuration(
 @pytest.mark.parametrize("malformed", ["extra", "missing", "nan", "short"])
 def test_ordered_epoch_positions_must_match_the_channel_axis(malformed):
     epochs = _spatial_epochs()
-    positions = [(0, 0, 0.08), (0.04, 0, 0.08), (0, 0.04, 0.08), (0.04, 0.04, 0.08)]
+    positions = list(POSITIONS)
     if malformed == "extra":
         positions.insert(0, None)
     else:
@@ -378,29 +378,30 @@ def test_ordered_epoch_positions_must_match_the_channel_axis(malformed):
     assert not view.three_dimensional_positions_available
 
 
-def test_partial_bids_geometry_and_layout_use_the_same_read() -> None:
-    montage = SimpleNamespace(
-        source="bids",
-        channel_names=("C3",),
-        positions_m=((0.0, 0.0, 0.08),),
-    )
-    layouts = iter((montage, None))
+@pytest.mark.parametrize("axis,covered", [(2, 1), (4, 3)])
+def test_partial_bids_geometry_and_layout_use_the_same_read(axis, covered):
+    layouts = iter((_layout(covered), None))
     service = _snapshot_service(
-        montage_snapshot_provider=lambda: SimpleNamespace(state="ready"),
+        montage_snapshot_provider=lambda: MontagePreparationSnapshot(
+            "ready", generation=1
+        ),
         effective_montage_provider=lambda: next(layouts),
     )
+    if axis == 4:
+        service.study.data_manager.epoch_data = _spatial_epochs()
 
     state = _project(service)
-
-    assert state.epoch.channel_names == ["C3", "C4"]
-    assert state.electrode_layout.source == "bids"
-    assert state.electrode_layout.positioned_channel_count == 1
-    assert state.visualization.channel_count == 2
-    assert state.visualization.channel_positions_available is False
-    assert state.visualization.three_dimensional_positions_available is False
-    assert state.visualization.montage_source == "bids"
-    assert state.visualization.montage_channels == ["C3"]
-    assert state.visualization.montage_positions == [[0.0, 0.0, 0.08]]
+    layout = state.electrode_layout
+    view = state.visualization
+    assert state.epoch.channel_names == list(CHANNELS[:axis])
+    assert layout.source == view.montage_source == "bids"
+    assert layout.status == "limited"
+    assert layout.positioned_channel_count == covered
+    assert layout.channel_count == view.channel_count == axis
+    assert not view.channel_positions_available
+    assert not view.three_dimensional_positions_available
+    assert view.montage_channels == list(CHANNELS[:covered])
+    assert view.montage_positions == [list(row) for row in POSITIONS[:covered]]
 
 
 @pytest.mark.parametrize(
@@ -414,28 +415,22 @@ def test_partial_bids_geometry_and_layout_use_the_same_read() -> None:
 def test_epoch_geometry_preserves_source_and_bids_restrictions(
     source, projected, expected, spatial
 ) -> None:
-    positions = (
-        (0.0, 0.0, 0.08),
-        (0.04, 0.0, 0.08),
-        (0.0, 0.04, 0.08),
-        (0.04, 0.04, 0.08),
-    )
-    epoch = _spatial_epochs(positions)
+    epoch = _spatial_epochs(POSITIONS)
     # Keep coverage of named coordinates stored by earlier callers.
-    epoch.channel_position = dict(zip(epoch.ch_names, positions, strict=True))
-    service = _snapshot_service(
-        effective_montage_provider=lambda: SimpleNamespace(
-            source=source,
-            channel_names=epoch.get_channel_names()[::-1],
-            positions_m=positions[::-1] if projected else positions,
-            supports_topographic=False,
-        )
+    epoch.channel_position = dict(zip(CHANNELS, POSITIONS, strict=True))
+    montage = replace(
+        _layout(4, source=source),
+        channel_names=CHANNELS[::-1],
+        electrode_names=CHANNELS[::-1],
+        positions_m=POSITIONS[::-1] if projected else POSITIONS,
+        supports_topographic=False,
     )
+    service = _snapshot_service(effective_montage_provider=lambda: montage)
     service.study.data_manager.epoch_data = epoch
     view = _project(service).visualization
     assert view.montage_source == expected
     assert view.channel_positions_available is spatial
-    assert view.montage_positions == [list(row) for row in positions]
+    assert view.montage_positions == [list(row) for row in POSITIONS]
 
 
 @pytest.mark.parametrize(
@@ -446,15 +441,10 @@ def test_layout_preserves_optional_name_and_restore_capability(
     source, name, can_restore
 ) -> None:
     service = _snapshot_service(
-        montage_snapshot_provider=lambda: SimpleNamespace(state="ready"),
-        effective_montage_provider=lambda: SimpleNamespace(
-            source=source,
-            name=name,
-            channel_names=("C3", "C4"),
-            electrode_names=("C3", "C4"),
-            positions_m=((0.0, 0.0, 0.08), (0.04, 0.0, 0.08)),
-            coordinate_frame="head",
+        montage_snapshot_provider=lambda: MontagePreparationSnapshot(
+            "ready", generation=1
         ),
+        effective_montage_provider=lambda: _layout(2, source=source, name=name),
         bids_restore_available_provider=(lambda: True) if can_restore else None,
     )
 
@@ -462,31 +452,6 @@ def test_layout_preserves_optional_name_and_restore_capability(
     assert layout.name == name
     assert layout.source == source
     assert layout.bids_restore_available is can_restore
-
-
-def test_partial_four_channel_layout_is_limited_and_not_spatially_ready() -> None:
-    service = _snapshot_service(
-        montage_snapshot_provider=lambda: SimpleNamespace(state="ready", reason=None),
-        effective_montage_provider=lambda: SimpleNamespace(
-            source="bids",
-            channel_names=("C3", "C4", "Cz"),
-            electrode_names=("C3", "C4", "Cz"),
-            positions_m=((0.0, 0.0, 0.08), (0.04, 0.0, 0.08), (0.0, 0.04, 0.08)),
-            coordinate_frame="head",
-            coordinate_dimension=3,
-            supports_topographic=True,
-            supports_three_dimensional=True,
-        ),
-    )
-    service.study.data_manager.epoch_data = _spatial_epochs()
-
-    state = _project(service)
-
-    assert state.electrode_layout.status == "limited"
-    assert state.electrode_layout.positioned_channel_count == 3
-    assert state.electrode_layout.channel_count == 4
-    assert state.visualization.channel_positions_available is False
-    assert state.visualization.three_dimensional_positions_available is False
 
 
 @pytest.mark.parametrize(
@@ -761,7 +726,9 @@ def test_state_snapshot_does_not_read_study_training_aliases(monkeypatch) -> Non
         ("finished", "trained"),
     ],
 )
-def test_state_snapshot_publishes_backend_stage_contract(stage, expected_stage):
+def test_state_snapshot_publishes_backend_stage_contract(
+    stage, expected_stage, completed_plan
+):
     service = _snapshot_service()
     study = service.study
     if stage == "empty":
@@ -773,9 +740,7 @@ def test_state_snapshot_publishes_backend_stage_contract(stage, expected_stage):
     if stage not in {"dataset", "running", "finished"}:
         study.data_manager.datasets = []
     if stage == "finished":
-        study.training_manager.trainer.training_plan_holders = [
-            _Plan([_FinishedRun(object())])
-        ]
+        study.training_manager.trainer.add_training_plan_holders([completed_plan])
     elif stage == "running":
         study.training_manager.trainer = _trainer(TrainingOutcomeState.RUNNING)
     else:
@@ -821,12 +786,12 @@ def test_working_raw_copy_does_not_publish_preprocessed_stage_without_operations
     ],
 )
 def test_training_stage_preserves_prior_results_after_unsuccessful_run(
-    outcome, finished
+    outcome, finished, completed_plan
 ):
     service = _snapshot_service()
     trainer = _trainer(outcome)
     if finished:
-        trainer.training_plan_holders = [_Plan([_FinishedRun(object())])]
+        trainer.add_training_plan_holders([completed_plan])
     service.study.training_manager.trainer = trainer
     state = _project(service)
     assert state.evaluation.finished_runs == int(finished)
@@ -1119,7 +1084,9 @@ def test_preprocess_history_failure_fails_capability_driving_state_closed(
 
 def test_malformed_epoch_model_inputs_fail_capability_state_closed() -> None:
     state_builder = _snapshot_service()
-    state_builder.study.data_manager.epoch_data = _MalformedCapabilityEpoch()
+    epoch = state_builder.study.data_manager.epoch_data
+    epoch.data = SimpleNamespace(shape=("invalid", 2, 3))
+    epoch.sfreq = "not-a-frequency"
 
     state = _project(state_builder)
 
@@ -1155,13 +1122,17 @@ def test_malformed_epoch_model_inputs_fail_capability_state_closed() -> None:
     ],
 )
 def test_evaluation_read_failure_preserves_known_counts_and_disables_actions(
-    monkeypatch, method, field, error, total, finished
+    monkeypatch, method, field, error, total, finished, completed_plan
 ):
     service = _snapshot_service()
-    run = _FinishedRun(None)
-    plan = _Plan([run])
+    plan = completed_plan
+    [run] = plan.get_plans()
+    service.study.training_manager.trainer.add_training_plan_holders([plan])
+    if method == "is_finished":
+        # No predictions are known if completion itself cannot be read.
+        run.eval_record = None
+        run.evaluation_records.clear()
     _fail_read(monkeypatch, plan if method == "get_plans" else run, method, error)
-    service.study.training_manager.trainer.training_plan_holders = [plan]
     state = _project(service)
     assert state.evaluation.total_plans == 1
     assert state.evaluation.total_runs == total
@@ -1198,39 +1169,50 @@ def test_state_snapshot_lock_failure_blocks_raw_edits(monkeypatch) -> None:
     )
 
 
-def _finished_snapshot(eval_record, *, params=None):
+def _finished_snapshot(plan, *, params=None):
     service = _snapshot_service()
+    manager = service.study.training_manager
     if params is not None:
-        service.study.training_manager.saliency_params = params
-    service.study.training_manager.trainer.training_plan_holders = [
-        _Plan([_FinishedRun(eval_record)])
-    ]
+        manager.saliency_params = params
+    manager.trainer.add_training_plan_holders([plan])
     state = _project(service)
+    assert state.state_reliable, state.read_errors
     assert state.evaluation.finished_runs == 1
     return state
 
 
-def test_state_snapshot_requires_real_saliency_arrays_for_availability():
-    state = _finished_snapshot(SimpleNamespace(gradient={0: []}), params={})
-    assert state.visualization.saliency_configured is False
-    assert state.visualization.saliency_available is False
+@pytest.mark.parametrize(
+    "gradient, params, configured",
+    [({}, None, True), ({0: []}, {}, False)],
+    ids=["absent", "empty-class"],
+)
+def test_state_snapshot_requires_real_saliency_arrays_for_availability(
+    completed_plan, gradient, params, configured
+):
+    completed_plan.get_plans()[0].get_eval_record().gradient = gradient
+    state = _finished_snapshot(completed_plan, params=params)
+    assert state.visualization.saliency_configured is configured
+    assert not state.visualization.saliency_available
+    [coverage] = state.visualization.saliency_coverage
+    assert all(method.available is False for method in coverage.methods)
+    empty = ApplicationStateSnapshot.empty().visualization
+    assert empty.saliency_coverage == []
+    assert empty.post_training_saliency.phase is PostTrainingSaliencyPhase.IDLE
 
 
 @pytest.mark.parametrize("compatible", [False, True])
-def test_only_verified_saliency_output_is_available(compatible):
-    record = SimpleNamespace(
-        saliency_context=SimpleNamespace(
-            class_map=((1, "left"),),
-            channel_names=("C3", "C4"),
-            epoch_sample_count=2,
-        ),
-        saliency_context_status="verified" if compatible else "incompatible",
-        gradient={0: np.ones((1, 2, 2), dtype=np.float32)},
+def test_only_verified_saliency_output_is_available(completed_plan, compatible):
+    record = completed_plan.get_plans()[0].get_eval_record()
+    record.gradient = {0: np.ones((1, 2, 2), dtype=np.float32)}
+    record.saliency_context = SimpleNamespace(
+        class_map=((1, "left"),), channel_names=("C3", "C4"), epoch_sample_count=2
     )
     if not compatible:
-        record.saliency_recompute_reason = "Saliency context integrity check failed."
+        record.mark_saliency_context_incompatible(
+            "Saliency context integrity check failed."
+        )
     params = {"SmoothGrad": {"nt_samples": 1}} if compatible else None
-    view = _finished_snapshot(record, params=params).visualization
+    view = _finished_snapshot(completed_plan, params=params).visualization
     assert view.saliency_configured is True
     assert view.saliency_available is compatible
     gradient = view.saliency_coverage[0].methods[0]
@@ -1239,8 +1221,15 @@ def test_only_verified_saliency_output_is_available(compatible):
     assert gradient.complete is compatible
 
 
-def test_state_snapshot_reports_saliency_coverage_per_method_and_class() -> None:
-    state = _finished_snapshot(partial_saliency_record())
+def test_state_snapshot_reports_saliency_coverage_per_method_and_class(
+    completed_plan,
+) -> None:
+    partial = partial_saliency_record()
+    record = completed_plan.get_plans()[0].get_eval_record()
+    record.saliency_context = partial.saliency_context
+    record.gradient = partial.gradient
+    record.gradient_input = partial.gradient_input
+    state = _finished_snapshot(completed_plan)
     assert state.visualization.saliency_available is True
     assert len(state.visualization.saliency_coverage) == 1
     run_coverage = state.visualization.saliency_coverage[0]
@@ -1271,7 +1260,7 @@ def test_state_snapshot_reports_saliency_coverage_per_method_and_class() -> None
     "available, complete", [(True, True), (True, False), (False, True)]
 )
 def test_state_snapshot_consumes_projected_saliency_only_when_complete(
-    available, complete
+    available, complete, completed_plan
 ):
     projector = MagicMock(spec=SaliencyCoverageProjector)
     labels = [(769, "Left hand")] if available and complete else [(1, "left")]
@@ -1289,14 +1278,13 @@ def test_state_snapshot_consumes_projected_saliency_only_when_complete(
     )
     projector.project_run.return_value = projected
     service = _snapshot_service(saliency_coverage_projector=projector)
-    record = (
-        SimpleNamespace(gradient={0: [[1.0]]})
-        if available and complete
-        else SimpleNamespace()
-    )
-    service.study.training_manager.trainer.training_plan_holders = [
-        _Plan([_FinishedRun(record)])
-    ]
+    record = completed_plan.get_plans()[0].get_eval_record()
+    if available and complete:
+        record.gradient = {0: [[1.0]]}
+    service.study.training_manager.trainer.add_training_plan_holders([completed_plan])
+    # Legacy summaries may no longer carry the dataset and model names.
+    completed_plan.dataset = None
+    completed_plan.model_holder = None
     state = _project(service)
     assert state.evaluation.finished_runs == 1
     projector.label_items_from_epoch.assert_called_once_with(service.study.epoch_data)
@@ -1313,21 +1301,6 @@ def test_state_snapshot_consumes_projected_saliency_only_when_complete(
                 run_name="Run 1",
             )
         ]
-
-
-def test_state_snapshot_saliency_coverage_is_backward_compatible_when_empty() -> None:
-    state = _finished_snapshot(SimpleNamespace(gradient={}))
-    assert state.visualization.saliency_available is False
-    assert len(state.visualization.saliency_coverage) == 1
-    assert all(
-        method.available is False
-        for method in state.visualization.saliency_coverage[0].methods
-    )
-    assert ApplicationStateSnapshot.empty().visualization.saliency_coverage == []
-    assert (
-        ApplicationStateSnapshot.empty().visualization.post_training_saliency.phase
-        is PostTrainingSaliencyPhase.IDLE
-    )
 
 
 @pytest.mark.parametrize(
