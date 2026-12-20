@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeGuard
 
@@ -23,7 +22,6 @@ from .pipeline_transaction import (
     PipelineStateSnapshot,
 )
 from .state import (
-    ApplicationStateSnapshot,
     PreparedCommandBoundary,
     only_montage_preparation_status_changed,
 )
@@ -42,27 +40,6 @@ class PreprocessMutationPlan:
     training_startup_snapshot: Any
     pipeline_snapshot: PipelineStateSnapshot
     pipeline_identity: PipelineStateIdentity
-
-    @classmethod
-    def capture(
-        cls,
-        command: PreprocessCommand | CreateEpochCommand,
-        *,
-        application: PreparedCommandBoundary,
-        training: TrainingPipelineMutationBoundary,
-        training_startup_snapshot: Any,
-        pipeline_snapshot: PipelineStateSnapshot,
-    ) -> PreprocessMutationPlan:
-        if not isinstance(command, (PreprocessCommand, CreateEpochCommand)):
-            raise TypeError("command must be a preprocessing or epoch command")
-        return cls(
-            command=deepcopy(command),
-            application=application,
-            training=training,
-            training_startup_snapshot=training_startup_snapshot,
-            pipeline_snapshot=pipeline_snapshot,
-            pipeline_identity=PipelineStateIdentity.from_snapshot(pipeline_snapshot),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,16 +109,11 @@ def reviewed_channel_selection_matches(
     publication: ApplicationViewPublication,
 ) -> bool:
     """Allow only advisory montage drift from one reviewed channel dialog."""
-    if reviewed_boundary is None or not isinstance(command, PreprocessCommand):
-        return False
-    try:
-        operation = PreprocessOperation(command.operation)
-    except ValueError:
-        return False
-    if operation is not PreprocessOperation.SELECT_CHANNELS:
-        return False
     if (
-        reviewed_boundary.publication_generation != expected_generation
+        reviewed_boundary is None
+        or not isinstance(command, PreprocessCommand)
+        or command.operation != PreprocessOperation.SELECT_CHANNELS
+        or reviewed_boundary.publication_generation != expected_generation
         or not reviewed_boundary.state.state_reliable
         or not publication.usable
         or not publication.state.state_reliable
@@ -161,27 +133,9 @@ def reviewed_channel_selection_matches(
     )
 
 
-def preprocess_boundary_matches(
-    plan: PreprocessMutationPlan,
-    *,
-    current_state: ApplicationStateSnapshot,
-    publication: ApplicationViewPublication,
-) -> bool:
-    boundary = plan.application
-    if not publication.usable or publication.state != current_state:
-        return False
-    if publication.matches_boundary(boundary):
-        return True
-    return only_montage_preparation_status_changed(
-        boundary.state,
-        current_state,
-    )
-
-
 __all__ = [
     "PreparedPreprocessCommand",
     "PreprocessMutationPlan",
-    "preprocess_boundary_matches",
     "reviewed_channel_selection_matches",
     "uses_prepared_preprocess",
 ]

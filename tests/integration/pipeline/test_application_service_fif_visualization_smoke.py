@@ -47,6 +47,7 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.errors import ErrorType
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
+from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.training.record import EvalRecord
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
 from XBrainLab.backend.training.state import TrainingOutcomeState
@@ -170,20 +171,26 @@ def test_real_mutations_require_verified_post_state(
 
         # Inject only the post-effect state verification failure. Admission, EEG
         # import/transforms and commit still execute their real production paths.
-        capture_post_state = service._state_after_command
+        after_command = service.bids_montage_preparation.after_command
+        read_state = service.get_state
 
         def unavailable_post_state():
-            state, error = capture_post_state()
-            assert error is None
-            assert state.state_reliable
-            return (
-                replace(state, state_reliable=False, read_errors=["injected failure"]),
-                RuntimeError("injected failure") if verification == "error" else None,
+            if verification == "error":
+                raise RuntimeError("injected failure")
+            return replace(
+                read_state(), state_reliable=False, read_errors=["injected failure"]
             )
+
+        def after_effect(**kwargs):
+            diagnostics = after_command(**kwargs)
+            fault.setattr(service, "get_state", unavailable_post_state)
+            return diagnostics
 
         with monkeypatch.context() as fault:
             if verification != "success":
-                fault.setattr(service, "_state_after_command", unavailable_post_state)
+                fault.setattr(
+                    service.bids_montage_preparation, "after_command", after_effect
+                )
             result = service.execute(commands[target])
 
         if verification == "success":
@@ -204,23 +211,7 @@ def test_real_mutations_require_verified_post_state(
         # A failed verification is not a rollback claim: observe the actual
         # committed effect after the injected unavailable-read seam is restored.
         state = service.get_state()
-        assert state.state_reliable
-        if stage == "scan":
-            assert state.interpretation.has_scan_result
-            assert state.interpretation.source_path == str(source)
-        elif stage == "apply":
-            assert state.raw.files == [source.name]
-            assert state.interpretation.has_applied_interpretation
-        elif stage == "normalize":
-            assert state.preprocessed.operations == [
-                "z score normalization requested (deferred to per-epoch application)"
-            ]
-        elif stage == "epoch":
-            assert state.epoch.epoch_count == 12
-        else:
-            assert not state.raw.loaded
-            assert not state.epoch.exists
-            assert not state.interpretation.has_scan_result
+        _assert_committed_effect(state, stage, source)
 
         # A terminal error must not leave admission or publication fenced.
         queried = service.execute(QueryStateCommand())
@@ -229,6 +220,28 @@ def test_real_mutations_require_verified_post_state(
     finally:
         assert service.wait_for_background_tasks(timeout=30.0)
         service.close()
+
+
+def _assert_committed_effect(
+    state: ApplicationStateSnapshot, stage: str, source: Path
+) -> None:
+    assert state.state_reliable
+    if stage == "scan":
+        assert state.interpretation.has_scan_result
+        assert state.interpretation.source_path == str(source)
+    elif stage == "apply":
+        assert state.raw.files == [source.name]
+        assert state.interpretation.has_applied_interpretation
+    elif stage == "normalize":
+        assert state.preprocessed.operations == [
+            "z score normalization requested (deferred to per-epoch application)"
+        ]
+    elif stage == "epoch":
+        assert state.epoch.epoch_count == 12
+    else:
+        assert not state.raw.loaded
+        assert not state.epoch.exists
+        assert not state.interpretation.has_scan_result
 
 
 def test_command_subject_folds_stop_restart_and_reopen_exact_results(

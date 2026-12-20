@@ -411,3 +411,12 @@ def mixed_placement_sources(tmp_path: Path, monkeypatch):
         },
     }
     return first, second, {"label_carrier_choices": carriers}
+
+
+def _configured_training_service() -> ApplicationService:
+    service = ApplicationService(Study())
+    _prepare_saved_training_split(service)
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
+    return service

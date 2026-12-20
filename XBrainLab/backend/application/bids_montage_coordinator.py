@@ -29,6 +29,27 @@ from .montage_preparation_lifecycle import (
 )
 from .owned_work import wait_for_work_idle
 
+_TRAINED_LAYOUT_ERROR = (
+    "Clear training before replacing an electrode layout used by model inputs."
+)
+
+
+def _layout_channels(epoch_data: Any, raw_channels: Iterable[str]) -> tuple[str, ...]:
+    """Use the actual Epoch axis when present, even if it differs from raw data."""
+    if epoch_data is None:
+        return tuple(raw_channels)
+    names = tuple(epoch_data.get_channel_names())
+    get_data = getattr(epoch_data, "get_data", None)
+    valid_axis = True
+    if callable(get_data):
+        shape = getattr(get_data(), "shape", None)
+        valid_axis = (
+            isinstance(shape, tuple) and len(shape) == 3 and shape[1] == len(names)
+        )
+    if not valid_axis or len(set(names)) != len(names):
+        raise RuntimeError("Epoch channel identity is inconsistent.")
+    return names
+
 
 class BidsMontagePreparationCoordinator:
     """Prepare optional BIDS geometry without delaying the import command."""
@@ -113,27 +134,11 @@ class BidsMontagePreparationCoordinator:
         command: ApplyMontageCommand,
         *,
         epoch_data: Any,
-        raw_channels: Callable[[], Iterable[str]],
+        raw_channels: Iterable[str],
         has_trainer: Callable[[], bool],
     ) -> tuple[str, dict[str, Any]]:
         """Apply a reviewed manual or BIDS layout to the current channel axis."""
-        if epoch_data is not None:
-            epoch_names = tuple(epoch_data.get_channel_names())
-            get_data = getattr(epoch_data, "get_data", None)
-            channel_axis_matches = True
-            if callable(get_data):
-                epoch_array = get_data()
-                shape = getattr(epoch_array, "shape", None)
-                channel_axis_matches = (
-                    isinstance(shape, tuple)
-                    and len(shape) == 3
-                    and shape[1] == len(epoch_names)
-                )
-            if len(set(epoch_names)) != len(epoch_names) or not channel_axis_matches:
-                raise RuntimeError("Epoch channel identity is inconsistent.")
-            current_channels = epoch_names
-        else:
-            current_channels = tuple(raw_channels())
+        current_channels = _layout_channels(epoch_data, raw_channels)
         if command.restore_bids:
             if (
                 command.channels
@@ -146,10 +151,7 @@ class BidsMontagePreparationCoordinator:
                     "Restoring BIDS electrode layout cannot include a manual layout."
                 )
             if has_trainer():
-                raise ValueError(
-                    "Clear training before replacing an electrode layout used "
-                    "by model inputs."
-                )
+                raise ValueError(_TRAINED_LAYOUT_ERROR)
             snapshot = self.restore_bids(current_channels)
             self.project_to_epoch(epoch_data)
             effective = self.effective_montage()
@@ -169,34 +171,18 @@ class BidsMontagePreparationCoordinator:
             electrode_names=command.electrode_names,
         )
         channels = manual_override.channel_names
-        electrodes = manual_override.electrode_names
-        positions = manual_override.positions_m
-        if has_trainer():
-            existing = self.effective_montage()
-            requested = (
-                channels,
-                electrodes,
-                positions,
+        existing = self.effective_montage() if has_trainer() else None
+        if existing is not None:
+            if (
+                existing.channel_names != channels
+                or existing.electrode_names != manual_override.electrode_names
+                or existing.positions_m != manual_override.positions_m
+            ):
+                raise ValueError(_TRAINED_LAYOUT_ERROR)
+            return (
+                "Electrode layout is already applied.",
+                {"channel_count": len(channels), "layout_noop": True},
             )
-            current = (
-                (
-                    tuple(existing.channel_names),
-                    tuple(existing.electrode_names),
-                    tuple(existing.positions_m),
-                )
-                if existing is not None
-                else None
-            )
-            if current is not None and current != requested:
-                raise ValueError(
-                    "Clear training before replacing an electrode layout used "
-                    "by model inputs."
-                )
-            if current == requested:
-                return (
-                    "Electrode layout is already applied.",
-                    {"channel_count": len(channels), "layout_noop": True},
-                )
         snapshot = self.select_manual(
             manual_override, keep_bids_layout=command.keep_bids_layout
         )

@@ -12,7 +12,7 @@ from XBrainLab.backend.application.commands import (
     PreprocessCommand,
     PreprocessOperation,
 )
-from XBrainLab.backend.application.errors import ConfirmationRequiredError
+from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
@@ -67,8 +67,8 @@ def _samples(raw: Raw) -> np.ndarray:
             "notch",
         ),
         (
-            PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=128.0),
-            "Resampled data to 128.0 Hz.",
+            PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=128),
+            "Resampled data to 128 Hz.",
             "resample",
         ),
         (
@@ -110,7 +110,7 @@ def _samples(raw: Raw) -> np.ndarray:
             PreprocessCommand(
                 operation=PreprocessOperation.STANDARD,
                 notch_freq=60.0,
-                rate=128.0,
+                rate=128,
                 channels=["average"],
                 method="z score",
             ),
@@ -220,17 +220,24 @@ def test_application_preprocess_rejects_invalid_commands_without_mutation(
     assert service.study.preprocessed_data_list is original_preprocessed
 
 
-def test_preprocess_service_preserves_safety_boundaries() -> None:
-    with (
-        closing(ApplicationService()) as service,
-        pytest.raises(ConfirmationRequiredError, match="set_montage requires UI"),
-    ):
-        service.preprocess_commands.handle_preprocess(
-            PreprocessCommand(
-                operation=PreprocessOperation.SET_MONTAGE,
-                montage_name="standard_1020",
-            ),
+def test_preprocess_montage_requires_ui_and_restores_publication(preprocess_app):
+    service, source, _ = preprocess_app
+    before = service.get_view_publication()
+    result = service.execute(
+        PreprocessCommand(
+            operation=PreprocessOperation.SET_MONTAGE,
+            montage_name="standard_1020",
         )
+    )
+
+    assert result.error_type is ErrorType.CONFIRMATION_REQUIRED
+    assert "set_montage requires UI confirmation" in result.message
+    assert result.diagnostics["state_preserved"]
+    assert service.study.loaded_data_list[0] is source
+    after = service.get_view_publication()
+    assert after.usable and after.state == before.state
+    assert after.generation == before.generation
+    assert after.revision > before.revision
 
 
 def test_multi_recording_filter_failure_preserves_samples_events_and_publication():

@@ -322,7 +322,7 @@ def test_confirmation_cannot_hide_an_unexpected_domain_mutation(
     service = ApplicationService(Study())
     before = service.get_view_publication()
 
-    def mutate_then_require_confirmation(_command: Command) -> str:
+    def mutate_then_require_confirmation() -> None:
         prepared = service.dataset.prepare_replacement_import([str(eeg_path)])
         assert prepared.success_count == 1
         assert prepared.errors == ()
@@ -332,7 +332,7 @@ def test_confirmation_cannot_hide_an_unexpected_domain_mutation(
         )
 
     monkeypatch.setattr(
-        service.lifecycle, "handle_reset_session", mutate_then_require_confirmation
+        service.dataset, "clean_dataset", mutate_then_require_confirmation
     )
 
     result = service.execute(ResetSessionCommand(confirmed=True))

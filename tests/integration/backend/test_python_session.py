@@ -220,14 +220,15 @@ def test_reload_with_concurrent_electrode_publication(
             service.interpretation, "prepare_apply_interpretation", concurrent_prepare
         )
     else:
-        execute = service._execute_at_command_boundary
+        execute = service.execute
 
-        def concurrent_apply(command, **kwargs):
-            if isinstance(command, ApplyInterpretationCommand):
+        def publish_after_review(command, **kwargs):
+            result = execute(command, **kwargs)
+            if isinstance(command, ReloadInterpretationRecipeCommand) and result.ok:
                 publish_geometry()
-            return execute(command, **kwargs)
+            return result
 
-        monkeypatch.setattr(service, "_execute_at_command_boundary", concurrent_apply)
+        monkeypatch.setattr(service, "execute", publish_after_review)
 
     if phase == "unconfirmed":
         with pytest.raises(ApplicationError) as exc:

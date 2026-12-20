@@ -77,16 +77,10 @@ class DatasetInterpretationPort(DatasetLoadedDataReadPort, Protocol):
     def commit_prepared_import(self, prepared: PreparedDatasetImport) -> None: ...
 
 
-class DatasetLifecyclePort(Protocol):
-    """Dataset reset operations used by lifecycle commands."""
+class DatasetPreprocessPort(Protocol):
+    """Raw recording operations used by preprocessing commands."""
 
-    def clean_dataset(self) -> None: ...
     def reset_preprocess(self) -> None: ...
-
-
-class DatasetChannelSelectionPort(Protocol):
-    """Raw channel-selection mutation used by preprocess commands."""
-
     def prepare_channel_selection(
         self,
         selected_channels: Sequence[str],

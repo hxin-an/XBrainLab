@@ -98,7 +98,6 @@ def _warning_study(
         training=probe,
         training_runtime=probe,
         dataset_generation=lambda: service.dataset_generation,
-        get_state=service.get_state,
     )
 
     def warning_preflight(

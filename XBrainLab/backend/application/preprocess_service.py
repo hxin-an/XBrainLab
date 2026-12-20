@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 from XBrainLab.backend import preprocessor
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.dataset.state import (
-    DatasetChannelSelectionPort,
+    DatasetPreprocessPort,
     PreparedChannelSelection,
 )
 from XBrainLab.backend.preprocessor.epoch_validation import reviewed_event_targets
@@ -51,7 +51,11 @@ from .errors import (
     ConfirmationRequiredError,
     PreconditionError,
 )
-from .pipeline_transaction import PipelineStateIdentity, PipelineStateTransaction
+from .pipeline_transaction import (
+    PipelineStateIdentity,
+    PipelineStateTransaction,
+    restore_after_failure,
+)
 from .preprocess_preparation import (
     PreparedPreprocessCommand,
     PreprocessMutationPlan,
@@ -92,14 +96,33 @@ class PreprocessCommandService:
         self,
         *,
         preprocess: PreprocessProductPort,
-        dataset: DatasetChannelSelectionPort,
-        pipeline_transaction: PipelineStateTransaction | None = None,
-        project_epoch: Callable[[], None] | None = None,
+        dataset: DatasetPreprocessPort,
+        pipeline_transaction: PipelineStateTransaction,
+        project_epoch: Callable[[], None],
     ) -> None:
         self.preprocess = preprocess
         self.dataset = dataset
         self._pipeline_transaction = pipeline_transaction
         self._project_epoch = project_epoch
+
+    def reset_preprocess(self, before: ApplicationStateSnapshot) -> HandlerResult:
+        """Restore the raw recordings and retire only the original trainer."""
+        transaction = self._pipeline_transaction
+        boundary = transaction.begin_downstream_replacement()
+        snapshot = transaction.capture()
+        try:
+            self.dataset.reset_preprocess()
+            trainer_retired = transaction.commit_pipeline_invalidation(boundary)
+        except BaseException as exc:
+            # A newer trainer may own the study by now. Only undo the data reset.
+            restore_after_failure(exc, lambda: transaction.restore(snapshot))
+            raise
+        return "Preprocessing reset to loaded raw data.", {
+            "preprocess_operations_before": before.preprocessed.operations,
+            "had_epoch_data": before.epoch.exists,
+            "dataset_count_before": before.dataset.count,
+            "trainer_cleared": trainer_retired,
+        }
 
     def begin_prepared_command(
         self,
@@ -108,31 +131,18 @@ class PreprocessCommandService:
         application_boundary: PreparedCommandBoundary,
     ) -> PreprocessMutationPlan:
         """Capture identities for a transform that will run outside the lock."""
-        if self._pipeline_transaction is None:
-            raise RuntimeError(
-                "Prepared preprocessing requires a pipeline transaction."
-            )
-        if not isinstance(application_boundary, PreparedCommandBoundary):
-            raise TypeError("application_boundary must be PreparedCommandBoundary")
-        if isinstance(command, PreprocessCommand):
-            operation = PreprocessOperation(command.operation)
-            if operation is PreprocessOperation.SET_MONTAGE:
-                raise TypeError(
-                    f"{operation.value} does not use prepared preprocessing."
-                )
-        elif not isinstance(command, CreateEpochCommand):
-            raise TypeError("Invalid command for prepared preprocessing")
         training_boundary = self._pipeline_transaction.begin_downstream_replacement()
         training_startup_snapshot = (
             self._pipeline_transaction.capture_training_startup_snapshot()
         )
         pipeline_snapshot = self._pipeline_transaction.capture()
-        return PreprocessMutationPlan.capture(
-            command,
+        return PreprocessMutationPlan(
+            command=deepcopy(command),
             application=application_boundary,
             training=training_boundary,
             training_startup_snapshot=training_startup_snapshot,
             pipeline_snapshot=pipeline_snapshot,
+            pipeline_identity=PipelineStateIdentity.from_snapshot(pipeline_snapshot),
         )
 
     def prepare_command(
@@ -140,43 +150,35 @@ class PreprocessCommandService:
         plan: PreprocessMutationPlan,
     ) -> PreparedPreprocessCommand:
         """Transform captured EEG holders without touching the active Study."""
-        if not isinstance(plan, PreprocessMutationPlan):
-            raise TypeError("plan must be PreprocessMutationPlan")
+        command = plan.command
+        inputs = plan.pipeline_snapshot.preprocessed_data
         prepared_data: PreparedChannelSelection | PreparedPreprocessData
         handler_result: HandlerResult
-        if isinstance(plan.command, PreprocessCommand):
-            operation = PreprocessOperation(plan.command.operation)
-            if operation in {
-                PreprocessOperation.CHANNEL_SELECTION,
-                PreprocessOperation.SELECT_CHANNELS,
-            }:
-                channels = self._require(plan.command.channels, "channels")
-                prepared_data = self.dataset.prepare_channel_selection(
-                    channels,
-                    source_data=plan.pipeline_snapshot.loaded_data,
-                )
-                handler_result = f"Selected {len(channels)} channel(s)."
-            else:
-                prepared_data, handler_result = self._prepare_preprocess(
-                    plan.command,
-                    source_data=plan.pipeline_snapshot.preprocessed_data,
-                )
-        else:
+        if isinstance(command, CreateEpochCommand):
             prepared_data, handler_result = self._prepare_epoch(
-                plan.command,
-                state=plan.application.state,
-                source_data=plan.pipeline_snapshot.preprocessed_data,
+                command, state=plan.application.state, source_data=inputs
             )
-        if isinstance(prepared_data, PreparedChannelSelection):
+            outputs = prepared_data.data
+        elif command.operation in (
+            PreprocessOperation.CHANNEL_SELECTION,
+            PreprocessOperation.SELECT_CHANNELS,
+        ):
+            channels = self._require(command.channels, "channels")
             inputs = plan.pipeline_snapshot.loaded_data
+            prepared_data = self.dataset.prepare_channel_selection(
+                channels, source_data=inputs
+            )
             outputs = prepared_data.selected_data
+            handler_result = f"Selected {len(channels)} channel(s)."
         else:
-            inputs = plan.pipeline_snapshot.preprocessed_data
+            prepared_data, handler_result = self._prepare_preprocess(
+                command, source_data=inputs
+            )
             outputs = prepared_data.data
         # A compound command or deferred normalization can add several history rows.
         for source, recording in zip(inputs, outputs, strict=True):
             if isinstance(recording, Raw) and isinstance(source, Raw):
-                recording.record_preprocess_command(source, plan.command)
+                recording.record_preprocess_command(source, command)
         message, diagnostics = unpack_handler_result(handler_result)
         return PreparedPreprocessCommand.create(
             plan=plan,
@@ -190,36 +192,24 @@ class PreprocessCommandService:
         prepared: PreparedPreprocessCommand,
     ) -> HandlerResult:
         """Revalidate captured pipeline identity and publish one short commit."""
-        if not isinstance(prepared, PreparedPreprocessCommand):
-            raise TypeError("prepared must be PreparedPreprocessCommand")
-        if self._pipeline_transaction is None:
-            raise RuntimeError(
-                "Prepared preprocessing commit requires a pipeline transaction."
-            )
         plan = prepared.plan
-        current_pipeline = self._pipeline_transaction.capture()
-        if (
-            PipelineStateIdentity.from_snapshot(current_pipeline)
-            != plan.pipeline_identity
-        ):
-            raise PreconditionError(
-                "EEG pipeline state changed while preprocessing was prepared. "
-                "Review the current data and retry.",
-                diagnostics={
-                    "code": "stale_prepared_preprocess",
-                    "stale_prepared_preprocess": True,
-                    "state_preserved": True,
-                },
-            )
-
-        expected_source_identity = (
+        prepared_data = prepared.prepared_data
+        current = PipelineStateIdentity.from_snapshot(
+            self._pipeline_transaction.capture()
+        )
+        expected_source = (
             plan.pipeline_identity.loaded_data
-            if isinstance(prepared.prepared_data, PreparedChannelSelection)
+            if isinstance(prepared_data, PreparedChannelSelection)
             else plan.pipeline_identity.preprocessed_data
         )
-        if prepared.prepared_data.source_identity != expected_source_identity:
+        pipeline_changed = current != plan.pipeline_identity
+        if pipeline_changed or prepared_data.source_identity != expected_source:
             raise PreconditionError(
-                "Prepared EEG source identity no longer matches the active pipeline.",
+                "EEG pipeline state changed while preprocessing was prepared. "
+                "Review the current data and retry."
+                if pipeline_changed
+                else "Prepared EEG source identity no longer matches the active "
+                "pipeline.",
                 diagnostics={
                     "code": "stale_prepared_preprocess",
                     "stale_prepared_preprocess": True,
@@ -228,11 +218,11 @@ class PreprocessCommandService:
             )
 
         def publish() -> None:
-            if isinstance(prepared.prepared_data, PreparedChannelSelection):
-                self.dataset.commit_prepared_channel_selection(prepared.prepared_data)
+            if isinstance(prepared_data, PreparedChannelSelection):
+                self.dataset.commit_prepared_channel_selection(prepared_data)
             else:
-                self.preprocess.commit_prepared(prepared.prepared_data)
-                if isinstance(plan.command, CreateEpochCommand) and self._project_epoch:
+                self.preprocess.commit_prepared(prepared_data)
+                if isinstance(plan.command, CreateEpochCommand):
                     self._project_epoch()
 
         trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(

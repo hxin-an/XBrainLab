@@ -8,6 +8,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from threading import Event, Lock, Thread, current_thread
 from types import SimpleNamespace
 from typing import Any, cast
@@ -70,7 +71,6 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.record import (
     EvalRecord,
 )
-from XBrainLab.backend.training.record.train import _off_class_weighting
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
@@ -191,37 +191,28 @@ def test_model_summary_preserves_cpu_model_and_releases_it(
     assert model_ref() is None
 
 
-def _model_summary_service(build_model):
+@pytest.fixture
+def summary_study(tmp_path: Path):
+    plan = _evaluated_plan(tmp_path, "Plan A")
     study = Study()
-    epoch_data = SimpleNamespace(
-        get_model_args=lambda: {
-            "n_classes": 2,
-            "channels": 2,
-            "samples": 16,
-            "sfreq": 128,
-        },
-        get_data=lambda: SimpleNamespace(shape=(8, 2, 16)),
-    )
-    dataset = SimpleNamespace(get_epoch_data=lambda: epoch_data)
-    run = MagicMock()
-    run.is_finished.return_value = True
-    run.get_name.return_value = "Repeat-0"
-    run.eval_record.evaluation_split = "test"
-    run.class_weighting = _off_class_weighting()
-    plan = MagicMock(spec=TrainingPlanHolder)
-    plan.dataset = dataset
-    plan.model_holder = SimpleNamespace(get_model=build_model)
-    plan.get_name.return_value = "Plan A"
-    plan.get_plans.return_value = [run]
     study.training_manager.trainer = Trainer([plan])
-    return ApplicationService(study)
+    service = ApplicationService(study)
+    command = EvaluateCommand(
+        summary_identity=EvaluationSummaryIdentity(
+            plan=EvaluationPlanIdentity(plan_index=0)
+        )
+    )
+    try:
+        yield service, command, plan
+    finally:
+        service.close()
 
 
 def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
     monkeypatch: pytest.MonkeyPatch,
+    summary_study,
 ) -> None:
-    model = torch.nn.Identity()
-    service = _model_summary_service(lambda _args: model)
+    service, command, _ = summary_study
     summary_started = Event()
     release_summary = Event()
     summary_calls = 0
@@ -235,11 +226,6 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
         return "Model summary"
 
     monkeypatch.setattr("torchinfo.summary", blocked_summary)
-    command = EvaluateCommand(
-        summary_identity=EvaluationSummaryIdentity(
-            plan=EvaluationPlanIdentity(plan_index=0),
-        )
-    )
     operation = service.begin_owned_operation(command)
     before = service.get_view_publication()
     with _paused_command(
@@ -299,6 +285,7 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
 
 def test_model_summary_model_construction_does_not_hold_command_lock(
     monkeypatch: pytest.MonkeyPatch,
+    summary_study,
 ) -> None:
     model = torch.nn.Identity()
     constructor_started = Event()
@@ -309,13 +296,9 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
         assert release_constructor.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return model
 
-    service = _model_summary_service(build_model)
+    service, command, plan = summary_study
+    monkeypatch.setattr(plan.model_holder, "get_model", build_model)
     monkeypatch.setattr("torchinfo.summary", lambda *_args, **_kwargs: "Summary")
-    command = EvaluateCommand(
-        summary_identity=EvaluationSummaryIdentity(
-            plan=EvaluationPlanIdentity(plan_index=0),
-        )
-    )
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -335,13 +318,10 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
     assert results[0].diagnostics["model_summary"]["text"] == "Summary"
 
 
-def test_replaced_summary_target_takes_priority_over_inspection_error(monkeypatch):
-    service = _model_summary_service(lambda _args: torch.nn.Identity())
-    command = EvaluateCommand(
-        summary_identity=EvaluationSummaryIdentity(
-            plan=EvaluationPlanIdentity(plan_index=0)
-        )
-    )
+def test_replaced_summary_target_takes_priority_over_inspection_error(
+    monkeypatch, summary_study
+):
+    service, command, _ = summary_study
 
     def replace_then_fail(preparation):
         preparation.selected_plan.model_holder = SimpleNamespace()
@@ -359,14 +339,11 @@ def test_replaced_summary_target_takes_priority_over_inspection_error(monkeypatc
 
 
 @pytest.mark.parametrize("failure", ["generation", "catalog"])
-def test_model_summary_requires_a_consistent_final_catalog(failure, monkeypatch):
-    service = _model_summary_service(lambda _args: torch.nn.Identity())
+def test_model_summary_requires_a_consistent_final_catalog(
+    failure, monkeypatch, summary_study
+):
+    service, command, _ = summary_study
     monkeypatch.setattr("torchinfo.summary", lambda *_args, **_kwargs: "Summary")
-    command = EvaluateCommand(
-        summary_identity=EvaluationSummaryIdentity(
-            plan=EvaluationPlanIdentity(plan_index=0)
-        )
-    )
     catalog = service.analysis._build_evaluation_catalog
 
     def interrupted_catalog(command, plans):
@@ -398,38 +375,45 @@ def test_model_summary_requires_a_consistent_final_catalog(failure, monkeypatch)
     assert service.execute(command).diagnostics["model_summary"]["text"] == "Summary"
 
 
-@pytest.mark.parametrize("query", ["evaluate", "visualize", "training_history"])
-def test_query_rejects_training_generation_change_during_read(
-    query, tmp_path, monkeypatch
-):
+@pytest.mark.parametrize(
+    "query", ["evaluate", "model_summary", "visualize", "training_history"]
+)
+@pytest.mark.parametrize("during", ["policy", "read"])
+def test_query_rejects_training_generation_change(query, during, tmp_path, monkeypatch):
     service = ApplicationService(Study())
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
+    if query == "training_history":
+        command = QueryStateCommand(query="training_history")
+        owner, method = service.training_state, "get_formatted_history"
+    elif query == "model_summary":
+        trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
+        command = EvaluateCommand(
+            summary_identity=EvaluationSummaryIdentity(
+                plan=EvaluationPlanIdentity(plan_index=0)
+            )
+        )
+        owner, method = service.analysis, "prepare_evaluate"
+    elif query == "evaluate":
+        trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
+        command = EvaluateCommand()
+        owner, method = service.analysis, "handle_evaluate"
+    else:
+        service.study.data_manager.epoch_data = _positive_epoch_data()
+        _configure_eegnet(service)
+        command = VisualizeCommand(view="summary")
+        owner, method = service.analysis, "handle_visualize"
+    if during == "policy":
+        owner, method = service, "_ensure_command_allowed"
+    read = getattr(owner, method)
 
-    def change_generation(result):
+    def advance_training(*args, **kwargs):
+        result = read(*args, **kwargs)
         trainer.set_interrupt()
         trainer.clear_interrupt()
         return result
 
-    if query == "training_history":
-        service.training_state.get_formatted_history = lambda: change_generation([])
-        command = QueryStateCommand(query="training_history")
-    else:
-        if query == "evaluate":
-            trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
-            command = EvaluateCommand()
-            handler = service.analysis.handle_evaluate
-        else:
-            service.study.data_manager.epoch_data = _positive_epoch_data()
-            _configure_eegnet(service)
-            command = VisualizeCommand(view="summary")
-            handler = service.analysis.handle_visualize
-        monkeypatch.setattr(
-            service.analysis,
-            handler.__name__,
-            lambda command: change_generation(handler(command)),
-        )
-
+    monkeypatch.setattr(owner, method, advance_training)
     result = service.execute(command)
     assert result.failed is True
     assert result.error_type is ErrorType.PRECONDITION
@@ -1192,3 +1176,20 @@ def test_existing_finished_results_remain_evaluable_after_a_later_failure() -> N
     capability = build_capability_policy(state).get(CommandName.EVALUATE)
 
     assert capability.available is True
+
+
+def test_reentrant_saliency_summary_uses_the_state_being_returned():
+    service, *_ = _saliency_recompute_service()
+    seen = []
+    service.training.subscribe(
+        "training_updated", lambda *_: seen.append(service.execute(SaliencyCommand()))
+    )
+    assert service.execute(ClearTrainingHistoryCommand(confirmed=True)).ok
+    assert seen
+    for result in seen:
+        assert result.ok
+        assert (
+            result.diagnostics["finished_run_count"]
+            == result.state.evaluation.finished_runs
+            == 0
+        )

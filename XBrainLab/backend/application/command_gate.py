@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 from .capabilities import (
     SALIENCY_TRAINING_ACTIVE_REASON,
@@ -19,6 +19,10 @@ from .errors import ApplicationError, ConfirmationRequiredError, PreconditionErr
 from .results import ErrorType
 from .state import ApplicationStateSnapshot
 
+if TYPE_CHECKING:
+    from .view_publication import ApplicationViewPublication
+
+_COMMAND_NAMES = {cls: cls._name for cls in get_args(Command)}
 CommandAccess = Literal["query", "mutation"]
 
 
@@ -44,11 +48,28 @@ def command_access(command: Command, name: CommandName) -> CommandAccess:
 def ensure_command_allowed(
     command: Command,
     state: ApplicationStateSnapshot,
+    publication: ApplicationViewPublication,
 ) -> None:
     """Validate backend capability and confirmation policy before execution."""
     name = command_name(command)
+    # A command cannot claim another operation's confirmation policy.
+    names = [
+        _COMMAND_NAMES[cls] for cls in type(command).__mro__ if cls in _COMMAND_NAMES
+    ]
+    if names != [name]:
+        raise ApplicationError(
+            "Command type does not match its name.",
+            error_type=ErrorType.VALIDATION,
+            recoverable=True,
+        )
     _validate_confirmation_fields(command, name.value)
-    capability = build_capability_policy(state).get(name)
+    # During reentrant reads the Study can already be newer than its publication.
+    policy = (
+        publication.capabilities
+        if publication.usable and publication.state == state
+        else build_capability_policy(state)
+    )
+    capability = policy.get(name)
     if not capability.enabled:
         reasons = capability.reasons
         if (

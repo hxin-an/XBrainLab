@@ -233,7 +233,7 @@ def _dataset_generation_provider(
 
 
 def _service(
-    *, get_state=_state, recommendation=None
+    *, recommendation=None
 ) -> tuple[TrainingCommandService, _TrainingController]:
     training = _TrainingController()
     return (
@@ -241,7 +241,6 @@ def _service(
             training=training,
             training_runtime=_TrainingRuntime(training),
             dataset_generation=_dataset_generation_provider(training),
-            get_state=get_state,
             recommendation=recommendation,
         ),
         training,
@@ -269,6 +268,7 @@ def test_training_service_configures_model_and_options() -> None:
 
     model_message = service.handle_configure_training(
         ConfigureTrainingCommand(model_name="EEGNet"),
+        _state(),
     )
     option_message, option_payload = _expect_payload(
         service.handle_configure_training(
@@ -280,6 +280,7 @@ def test_training_service_configures_model_and_options() -> None:
                 device="cpu",
                 output_dir="./tmp-output",
             ),
+            _state(),
         ),
     )
 
@@ -399,10 +400,10 @@ def test_configure_early_stopping_accepts_saved_unmaterialized_validation_previe
             split_preview_summary={"validation_count": 2},
         ),
     )
-    service, _ = _service(get_state=lambda: state)
+    service, _ = _service()
 
     message, _diagnostics = _expect_payload(
-        service.handle_configure_training(_early_stopping_command())
+        service.handle_configure_training(_early_stopping_command(), state)
     )
 
     assert message == "Training configured."
@@ -431,7 +432,7 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
             active_split_summary=active_summary,
         ),
     )
-    service, training = _service(get_state=lambda: state)
+    service, training = _service()
     training.resource_context = {
         "datasets": [SimpleNamespace(val_mask=np.asarray([True]))]
     }
@@ -439,7 +440,7 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
     with pytest.raises(
         PreconditionError, match=r"^Early stopping requires a validation split$"
     ):
-        service.handle_configure_training(_early_stopping_command())
+        service.handle_configure_training(_early_stopping_command(), state)
 
     assert training.training_option is None
 
@@ -505,7 +506,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
             event_ids={"left": 0, "right": 1},
         ),
     )
-    service, training = _service(get_state=lambda: state)
+    service, training = _service()
     command = ConfigureTrainingCommand(
         epoch=2,
         batch_size=4,
@@ -515,7 +516,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
         custom_class_weights={"left": 1.0, "right": 2.0},
     )
 
-    service.handle_configure_training(command)
+    service.handle_configure_training(command, state)
 
     assert training.training_option is not None
     assert training.training_option.class_weight_mode is ClassWeightMode.CUSTOM
@@ -527,9 +528,17 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
         {0: "left", 1: "right"}
     )
 
+    accepted = training.training_option
+    revised = replace(
+        state, epoch=replace(state.epoch, event_ids={"left": 0, "other": 1})
+    )
+    with pytest.raises(PreconditionError, match="do not match"):
+        service.handle_configure_training(command, revised)
+    assert training.training_option is accepted
+
     with pytest.raises(PreconditionError, match="do not match"):
         service.handle_configure_training(
-            replace(command, custom_class_weights={"left": 1.0, "unknown": 2.0})
+            replace(command, custom_class_weights={"left": 1.0, "unknown": 2.0}), state
         )
 
 
@@ -582,7 +591,8 @@ def test_training_service_forwards_only_typed_edited_recommendation_fields() -> 
                     TrainingRecommendationField.OPTIMIZER,
                 }
             ),
-        )
+        ),
+        _state(),
     )
 
     recommendation.note_configuration_submitted.assert_called_once_with(
@@ -600,6 +610,7 @@ def test_training_service_maps_case_insensitive_model_without_facade() -> None:
 
     message = service.handle_configure_training(
         ConfigureTrainingCommand(model_name="EEGNET"),
+        _state(),
     )
 
     assert message == "Model configured: EEGNET."
@@ -613,6 +624,7 @@ def test_training_service_rejects_unknown_model_without_facade() -> None:
     with pytest.raises(ValueError, match="Unknown model architecture"):
         service.handle_configure_training(
             ConfigureTrainingCommand(model_name="nonexistent_model"),
+            _state(),
         )
 
 
@@ -624,6 +636,7 @@ def test_training_service_resolves_braindecode_catalog_model() -> None:
             model_name="braindecode.eegnet",
             model_params={"F1": 12},
         ),
+        _state(),
     )
 
     assert message == "Model configured: braindecode.eegnet."
@@ -650,6 +663,7 @@ def test_training_service_rejects_catalog_model_marked_unavailable(monkeypatch) 
     with pytest.raises(ValueError, match="Reviewed electrode positions are required"):
         service.handle_configure_training(
             ConfigureTrainingCommand(model_name="braindecode.reve"),
+            _state(),
         )
 
 
@@ -682,6 +696,7 @@ def test_training_service_rechecks_dataset_model_compatibility_before_mutation(
     with pytest.raises(ValueError, match="divisible by 200"):
         service.handle_configure_training(
             ConfigureTrainingCommand(model_name="braindecode.cbramod"),
+            _state(),
         )
 
     assert training.model_holder is existing_holder
@@ -718,7 +733,8 @@ def test_training_snapshot_preserves_evaluation_and_optimizer_settings() -> None
             save_checkpoints_every=0,
             evaluation_option="val_acc",
             repeat=1,
-        )
+        ),
+        _state(),
     )
 
     assert isinstance(result, tuple)
@@ -739,7 +755,8 @@ def test_training_service_propagates_explicit_seed_and_repeat_snapshot() -> None
             learning_rate=0.001,
             repeat=3,
             seed=4294967293,
-        )
+        ),
+        _state(),
     )
 
     assert isinstance(result, tuple)
@@ -760,7 +777,7 @@ def _assert_config_rejected(error, message, **options):
     training.model_holder = existing_model
     training.training_option = existing_option
     with pytest.raises(error, match=message):
-        service.handle_configure_training(ConfigureTrainingCommand(**options))
+        service.handle_configure_training(ConfigureTrainingCommand(**options), _state())
     assert training.model_holder is existing_model
     assert training.training_option is existing_option
 
@@ -854,6 +871,7 @@ def test_training_service_maps_adamw_optimizer_without_facade() -> None:
                 optimizer="adamw",
                 device="cpu",
             ),
+            _state(),
         ),
     )
 
@@ -1041,6 +1059,7 @@ def test_training_service_maps_auto_device_without_facade(monkeypatch) -> None:
                 learning_rate=0.002,
                 device="auto",
             ),
+            _state(),
         ),
     )
 
@@ -1064,7 +1083,7 @@ def test_training_service_start_and_clear_history() -> None:
         ),
     )
     clear_message, clear_payload = _expect_payload(
-        service.handle_clear_training_history(ClearTrainingHistoryCommand()),
+        service.handle_clear_training_history(ClearTrainingHistoryCommand(), _state()),
     )
 
     assert start_message == "Training started."
@@ -1114,9 +1133,7 @@ def test_training_service_rejects_missing_terminal_handoff_generation() -> None:
     ],
 )
 def test_synchronous_training_requires_verified_completion(state, message):
-    service, training = _service(
-        get_state=lambda: pytest.fail("terminal failure rebuilt application state")
-    )
+    service, training = _service()
     training.terminal_outcome = TrainingTerminalOutcome(
         state=state,
         run=TrainingRunIdentity(trainer_id="test-trainer", run_id=2),

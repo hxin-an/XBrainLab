@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -63,11 +62,9 @@ class AnalysisCommandService:
         *,
         training_runtime: TrainingProjectionReadPort,
         visualization: Any,
-        get_state: Callable[[], ApplicationStateSnapshot],
     ) -> None:
         self.training_runtime = training_runtime
         self.visualization = visualization
-        self._get_state = get_state
         self._saliency_resource_admission = SaliencyResourceAdmission()
 
     def handle_evaluate(self, command: Command) -> HandlerResult:
@@ -164,10 +161,11 @@ class AnalysisCommandService:
         }
         return message, diagnostics
 
-    def handle_visualize(self, command: Command) -> HandlerResult:
+    def handle_visualize(
+        self, command: Command, state: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, VisualizeCommand):
             raise TypeError("Invalid command for visualize")
-        state = self._get_state()
         available_views = []
         blocked_views: dict[str, list[str]] = {}
         if state.epoch.available:
@@ -250,88 +248,69 @@ class AnalysisCommandService:
             diagnostics,
         )
 
-    def handle_saliency(self, command: Command) -> HandlerResult:
+    def handle_saliency(
+        self, command: Command, state: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, SaliencyCommand):
             raise TypeError("Invalid command for saliency")
-        configure_requested = bool(command.params) or bool(command.method)
-        if configure_requested:
-            params, requested_method = normalize_saliency_params(
-                command.method,
-                command.params,
-            )
-            state = self._get_state()
-            configure_reasons = self._saliency_configuration_reasons(state)
-            if configure_reasons:
-                raise PreconditionError("; ".join(configure_reasons))
-            automatic_target = current_post_training_saliency_target()
-            resource_preflight = self._saliency_resource_preflight(
-                command,
-                params,
-                evaluator_required=state.active_training.has_trainer,
-            )
-            self.visualization.set_saliency_params(params)
-            if automatic_target is not None:
-                schedule = automatic_target.schedule_outcome
-                if schedule is None:
-                    raise PreconditionError(
-                        "Saliency scheduler did not publish an outcome.",
-                        diagnostics={
-                            "post_training_saliency_schedule": {
-                                "disposition": "rejected",
-                                "reason": "outcome_unavailable",
-                            }
-                        },
-                    )
-                schedule_diagnostics = schedule.to_dict()
-                if not schedule.scheduled:
-                    raise PreconditionError(
-                        schedule.message,
-                        diagnostics={
-                            "post_training_saliency_schedule": schedule_diagnostics,
-                        },
-                    )
-                return (
-                    schedule.message,
-                    {
-                        "payload_type": "saliency_configuration",
-                        "action": "schedule",
-                        "saliency_configured": True,
-                        "saliency_available": (
-                            self._get_state().visualization.saliency_available
-                        ),
-                        "requested_method": requested_method,
-                        "params": self._json_safe(params),
-                        "resource_preflight": resource_preflight,
-                        "post_training_saliency_schedule": schedule_diagnostics,
+        params, requested_method = normalize_saliency_params(
+            command.method,
+            command.params,
+        )
+        configure_reasons = self._saliency_configuration_reasons(state)
+        if configure_reasons:
+            raise PreconditionError("; ".join(configure_reasons))
+        automatic_target = current_post_training_saliency_target()
+        resource_preflight = self._saliency_resource_preflight(
+            command,
+            params,
+            evaluator_required=state.active_training.has_trainer,
+        )
+        self.visualization.set_saliency_params(params)
+        schedule = (
+            automatic_target.schedule_outcome if automatic_target is not None else None
+        )
+        if automatic_target is not None:
+            if schedule is None:
+                raise PreconditionError(
+                    "Saliency scheduler did not publish an outcome.",
+                    diagnostics={
+                        "post_training_saliency_schedule": {
+                            "disposition": "rejected",
+                            "reason": "outcome_unavailable",
+                        }
                     },
                 )
-            applied_params = self.visualization.get_saliency_params()
-            readback_matches = isinstance(
-                applied_params,
-                dict,
-            ) and _strict_saliency_params_equal(applied_params, params)
-            if not readback_matches:
+            if not schedule.scheduled:
+                raise PreconditionError(
+                    schedule.message,
+                    diagnostics={
+                        "post_training_saliency_schedule": schedule.to_dict(),
+                    },
+                )
+        else:
+            applied = self.visualization.get_saliency_params()
+            if not _strict_saliency_params_equal(applied, params):
                 raise ValueError(
                     "Saliency configuration could not be verified in "
                     "authoritative state."
                 )
-            return (
-                "Saliency parameters configured.",
-                {
-                    "payload_type": "saliency_configuration",
-                    "action": "configure",
-                    "saliency_configured": True,
-                    "saliency_available": (
-                        self._get_state().visualization.saliency_available
-                    ),
-                    "requested_method": requested_method,
-                    "params": self._json_safe(applied_params),
-                    "resource_preflight": resource_preflight,
-                },
-            )
+        diagnostics = {
+            "payload_type": "saliency_configuration",
+            "action": "schedule" if automatic_target is not None else "configure",
+            "saliency_configured": True,
+            "saliency_available": state.visualization.saliency_available,
+            "requested_method": requested_method,
+            "params": self._json_safe(params),
+            "resource_preflight": resource_preflight,
+        }
+        if schedule is not None:
+            diagnostics["post_training_saliency_schedule"] = schedule.to_dict()
+            return schedule.message, diagnostics
+        return "Saliency parameters configured.", diagnostics
 
+    def saliency_summary(self, state: ApplicationStateSnapshot) -> HandlerResult:
         current_params = self.visualization.get_saliency_params()
-        state = self._get_state()
         configure_reasons = self._saliency_configuration_reasons(state)
         return (
             (

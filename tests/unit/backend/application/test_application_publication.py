@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -16,7 +16,6 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
-    _raw_mock,
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
@@ -107,10 +106,11 @@ def test_nested_command_cannot_publish_an_unfinished_outer_change(
 ):
     delivered = []
     service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
-    original = service.lifecycle.handle_new_session
+    original = service.dataset.clean_dataset
     observed = []
 
-    def run_nested(command):
+    def run_nested():
+        monkeypatch.setattr(service.dataset, "clean_dataset", original)
         inner = service.execute(
             ResetSessionCommand(confirmed=True)
             if success
@@ -119,9 +119,9 @@ def test_nested_command_cannot_publish_an_unfinished_outer_change(
         observed.append(
             (inner.ok, service.get_view_publication().usable, len(delivered))
         )
-        return original(command)
+        return original()
 
-    monkeypatch.setattr(service.lifecycle, "handle_new_session", run_nested)
+    monkeypatch.setattr(service.dataset, "clean_dataset", run_nested)
     result = service.execute(NewSessionCommand(confirmed=True))
 
     assert result.ok
@@ -137,15 +137,15 @@ def test_application_services_share_one_study_mutation_boundary(
     study = Study()
     writer = make_service(study)
     reader = make_service(study)
-    reset = writer.lifecycle.handle_new_session
+    reset = writer.dataset.clean_dataset
     entered, release = Event(), Event()
 
-    def pause_mutation(command):
+    def pause_mutation():
         entered.set()
         assert release.wait(5)
-        return reset(command)
+        return reset()
 
-    monkeypatch.setattr(writer.lifecycle, "handle_new_session", pause_mutation)
+    monkeypatch.setattr(writer.dataset, "clean_dataset", pause_mutation)
     attempting = Event()
 
     def second_mutation() -> CommandResult:
@@ -235,7 +235,7 @@ def test_data_summary_query_uses_committed_publication_while_command_lock_is_bus
     service: ApplicationService,
     monkeypatch,
 ) -> None:
-    raw = _raw_mock()
+    raw = _minimal_raw(Path("sample.fif"))
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
     service.get_state()
@@ -257,10 +257,10 @@ def test_published_data_summary_prefers_preprocessed_then_falls_back_to_loaded_r
     service: ApplicationService,
 ) -> None:
     """A published summary selects processed data without leaking mutable Raw."""
-    loaded = _raw_mock()
-    loaded.get_filepath.return_value = "/data/loaded.fif"
-    preprocessed = _raw_mock()
-    preprocessed.get_filepath.return_value = "/data/preprocessed.fif"
+    loaded_path = Path("data/loaded.fif")
+    processed_path = Path("data/preprocessed.fif")
+    loaded = _minimal_raw(loaded_path)
+    preprocessed = _minimal_raw(processed_path)
     service.study.data_manager.loaded_data_list = [loaded]
     service.study.data_manager.preprocessed_data_list = [preprocessed]
 
@@ -268,15 +268,15 @@ def test_published_data_summary_prefers_preprocessed_then_falls_back_to_loaded_r
     publication = service.get_view_publication()
 
     assert publication.data_summary_rows is not None
-    assert publication.data_summary_rows[0]["filepath"] == "/data/preprocessed.fif"
-    preprocessed.get_filepath.return_value = "/data/changed-after-publication.fif"
-    assert publication.data_summary_rows[0]["filepath"] == "/data/preprocessed.fif"
+    assert publication.data_summary_rows[0]["filepath"] == str(processed_path)
+    preprocessed.filepath = "changed-after-publication.fif"
+    assert publication.data_summary_rows[0]["filepath"] == str(processed_path)
 
     service.study.data_manager.preprocessed_data_list = []
     service.get_state()
     loaded_publication = service.get_view_publication()
     assert loaded_publication.data_summary_rows is not None
-    assert loaded_publication.data_summary_rows[0]["filepath"] == "/data/loaded.fif"
+    assert loaded_publication.data_summary_rows[0]["filepath"] == str(loaded_path)
 
 
 def test_published_data_summary_is_empty_when_real_dataset_lists_are_empty(
@@ -546,24 +546,30 @@ def test_deferred_view_ack_releases_retained_training_terminal_event(
 
 @pytest.mark.parametrize("stale", [False, True], ids=["unacknowledged", "stale"])
 def test_saliency_delivery_requires_a_current_acknowledged_view(
-    service: ApplicationService, monkeypatch, stale
+    service: ApplicationService, stale
 ):
-    publish_view = MagicMock(return_value=stale)
+    views = []
     changes = []
+
+    def render(publication):
+        views.append(publication)
+        return ObserverDeliveryStatus.DEFERRED
+
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, render)
     service.visualization.subscribe(
         "saliency_changed", lambda *args: changes.append(args)
     )
-    monkeypatch.setattr(
-        service._view_event_publisher,
-        "publish",
-        publish_view,
-    )
-
+    notify = service.publication_lifecycle.notify_saliency_publication_changed
     if stale:
-        service._view_coordinator.mark_stale("mutation in progress")
-        monkeypatch.setattr(service, "_mutation_in_progress", True)
-    assert service.publication_lifecycle.notify_saliency_publication_changed() is False
-    assert publish_view.call_count == (0 if stale else 1)
+        with service._mutation():
+            service._view_coordinator.mark_stale("mutation in progress")
+            assert notify() is False
+        assert views == []
+    else:
+        _complete_training(service)
+        service.get_state()
+        assert notify() is False
+        assert views == [service.get_view_publication()]
     assert changes == []
 
 
@@ -591,7 +597,6 @@ def test_invalid_terminal_identity_prevents_view_and_terminal_delivery(
             ),
         )
     lifecycle = service.publication_lifecycle
-    monkeypatch.setattr(service._view_coordinator, "refresh_strict", lambda: state)
     monkeypatch.setattr(service._view_coordinator, "committed", lambda: publication)
     publications = []
 
@@ -637,30 +642,27 @@ def test_training_terminal_publication_ledger_accepts_each_new_generation_once(
     assert delivery_state.latest_publication_generation == 22
 
 
-def _training_state(state, progress):
-    return replace(
-        state,
-        pipeline_stage="training",
-        training=replace(state.training, is_running=True, progress_message=progress),
-        active_training=replace(state.active_training, is_running=True),
-    )
-
-
 def test_training_updated_event_publishes_live_progress_and_policy(
-    service: ApplicationService,
-    monkeypatch,
+    service: ApplicationService, monkeypatch
 ) -> None:
     before = service.get_view_publication()
-    updated_state = _training_state(before.state, "Epoch 2/5")
-    build = MagicMock(return_value=updated_state)
+    trainer = Trainer([])
+    service.study.training_manager.trainer = trainer
+    trainer.progress_text = "Epoch 2/5"
+    build = MagicMock(wraps=service.state_snapshot.build)
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
     service.training.notify("training_updated")
     after = service.get_view_publication()
     query = service.execute(QueryStateCommand(query="state"))
+    history = service.execute(QueryStateCommand(query="training_history"))
 
+    assert history.ok and history.state == after.state
+    assert history.changed_state == ChangedState()
+    assert service.get_view_publication() == after
     assert build.call_count == 1
     assert after.generation > before.generation
+    assert after.state.training.has_trainer
     assert after.state.training.progress_message == "Epoch 2/5"
     assert after.capabilities == build_capability_policy(after.state)
     assert query.ok is True
@@ -668,48 +670,6 @@ def test_training_updated_event_publishes_live_progress_and_policy(
     assert query.diagnostics["publication_generation"] == after.generation
     assert query.diagnostics["publication_revision"] == after.revision
     assert query.diagnostics["state"]["training"]["progress_message"] == "Epoch 2/5"
-
-
-def test_real_training_updated_event_is_visible_through_query_state(
-    service: ApplicationService,
-) -> None:
-    trainer = Trainer([])
-    service.study.training_manager.trainer = trainer
-    trainer.progress_text = "Epoch 2/5"
-
-    service.training.notify("training_updated")
-    result = service.execute(QueryStateCommand(query="state"))
-
-    assert result.ok is True
-    assert result.state.training.has_trainer is True
-    assert result.state.training.progress_message == "Epoch 2/5"
-    assert result.diagnostics["state"]["training"]["progress_message"] == "Epoch 2/5"
-    assert result.diagnostics["publication_generation"] > 1
-
-
-def test_training_updated_skips_publication_while_training_token_is_unstable(
-    service: ApplicationService,
-    monkeypatch,
-) -> None:
-    before = service.get_view_publication()
-    unstable = TrainingReadBoundary(
-        trainer_identity="unstable-training-test",
-        token=TrainingStateToken(generation=3, stable=False),
-    )
-    monkeypatch.setattr(
-        service.state_snapshot,
-        "capture_training_read_boundary",
-        lambda: unstable,
-    )
-    build = MagicMock()
-    monkeypatch.setattr(service.state_snapshot, "build", build)
-
-    service.training.notify("training_updated")
-    after = service.get_view_publication()
-
-    build.assert_not_called()
-    assert after == before
-    assert after.usable is True
 
 
 def test_training_updated_does_not_wait_for_the_command_lock(
@@ -731,16 +691,22 @@ def test_training_updated_recovers_after_a_transient_unstable_snapshot(
     monkeypatch,
 ) -> None:
     before = service.get_view_publication()
-    updated_state = _training_state(before.state, "Epoch 3/5")
-    unstable_state = replace(
-        updated_state,
-        pipeline_stage="unavailable",
-        state_reliable=False,
-        training_liveness_reliable=False,
-        read_errors=["training state changed during snapshot"],
-    )
-    build = MagicMock(side_effect=[unstable_state, updated_state])
-    monkeypatch.setattr(service.state_snapshot, "build", build)
+    trainer = Trainer([])
+    service.study.training_manager.trainer = trainer
+    trainer.progress_text = "Epoch 3/5"
+    build = service.state_snapshot.build
+    attempts = []
+
+    def capture(**kwargs):
+        state = build(**kwargs)
+        attempts.append(state)
+        if len(attempts) == 1:
+            return state.with_unreliable_training(
+                "training state changed during snapshot"
+            )
+        return state
+
+    monkeypatch.setattr(service.state_snapshot, "build", capture)
 
     service.training.notify("training_updated")
     transient = service._view_coordinator.committed()
@@ -752,35 +718,7 @@ def test_training_updated_recovers_after_a_transient_unstable_snapshot(
     assert recovered.usable is True
     assert recovered.generation > before.generation
     assert recovered.state.training.progress_message == "Epoch 3/5"
-    assert build.call_count == 2
-
-
-def test_training_history_query_reuses_live_event_publication(
-    service: ApplicationService,
-    monkeypatch,
-) -> None:
-    before = service.get_view_publication()
-    trainer = Trainer([])
-    service.study.training_manager.trainer = trainer
-    trainer.progress_text = "Epoch 1/5"
-    build = MagicMock(wraps=service.state_snapshot.build)
-    monkeypatch.setattr(service.state_snapshot, "build", build)
-
-    service.training.notify("training_updated")
-    published = service.get_view_publication()
-    assert published.generation > before.generation
-    assert published.state.training.progress_message == "Epoch 1/5"
-    monkeypatch.setattr(
-        service, "get_state", lambda: pytest.fail("unexpected live snapshot")
-    )
-    result = service.execute(
-        QueryStateCommand(query="training_history"),
-    )
-
-    assert result.ok is True
-    assert result.state == published.state
-    assert result.changed_state == ChangedState()
-    assert build.call_count == 1
+    assert len(attempts) == 2
 
 
 @pytest.mark.parametrize("advance", ["before_admission", "after_admission"])
@@ -792,8 +730,11 @@ def test_training_history_query_rejects_when_training_token_outgrows_publication
     study.training_manager.trainer = trainer
     service = make_service(study)
     published = service.get_view_publication()
-    build = MagicMock(wraps=service.state_snapshot.build)
-    monkeypatch.setattr(service.state_snapshot, "build", build)
+    monkeypatch.setattr(
+        service.state_snapshot,
+        "build",
+        lambda **_: pytest.fail("stale history must not refresh the view"),
+    )
 
     if advance == "before_admission":
         trainer.add_training_plan_holders([])
@@ -826,7 +767,7 @@ def test_training_history_query_rejects_when_training_token_outgrows_publication
     assert result.diagnostics["training_state_changed"]
     assert result.state == published.state
     assert result.changed_state == ChangedState()
-    build.assert_not_called()
+    assert service.get_view_publication() == published
 
 
 def test_view_publication_health_and_policy_are_atomic_under_concurrent_reads() -> None:
@@ -1007,22 +948,23 @@ def test_object_query_uses_committed_generation_without_refresh_side_effects(
     ]
     service.get_state()
     before = service.get_view_publication()
-    build = MagicMock(wraps=service.state_snapshot.build)
 
-    def reconcile(*args, **kwargs):
-        pytest.fail("read-only query must not reconcile callbacks")
+    service.study.data_manager.loaded_data_list = []
 
-    monkeypatch.setattr(service.state_snapshot, "build", build)
+    monkeypatch.setattr(
+        service.state_snapshot,
+        "build",
+        lambda **_: pytest.fail("read-only query rebuilt state"),
+    )
     monkeypatch.setattr(
         service.publication_lifecycle,
         "reconcile_pending_saliency_terminal",
-        reconcile,
+        lambda: pytest.fail("read-only query must not reconcile callbacks"),
     )
 
     result = service.execute(QueryStateCommand(query="data_summary"))
 
     assert result.ok is True
-    assert build.call_count == 0
     assert service.get_view_publication() == before
     assert result.diagnostics["count"] == result.state.raw.count == 1
 
@@ -1059,7 +1001,7 @@ def test_explicit_throwing_trainer_token_fails_closed_without_breaking_service(
 
 
 def test_transient_real_training_mutation_keeps_last_verified_view_until_publish(
-    service: ApplicationService, tmp_path: Path
+    service: ApplicationService, tmp_path: Path, monkeypatch
 ) -> None:
     holder = tiny_cpu_plan(tmp_path, "publication")
     record = holder.train_record_list[0]
@@ -1084,6 +1026,12 @@ def test_transient_real_training_mutation_keeps_last_verified_view_until_publish
     try:
         assert mutation_entered.wait(timeout=2.0)
 
+        assert not trainer.get_state_snapshot_token().stable
+        with monkeypatch.context() as patch:
+            build = MagicMock(wraps=service.state_snapshot.build)
+            patch.setattr(service.state_snapshot, "build", build)
+            service.training.notify("training_updated")
+            build.assert_not_called()
         during = service.get_view_publication()
     finally:
         release_mutation.set()
@@ -1124,48 +1072,54 @@ def test_invalid_label_target_query_preserves_committed_state(
 
 
 def test_training_history_query_returns_detached_json_rows(
-    service: ApplicationService, monkeypatch
+    service: ApplicationService, tmp_path: Path, monkeypatch
 ):
-    plan = SimpleNamespace(
-        option=SimpleNamespace(epoch=3),
-        get_training_status=lambda: "Training 1",
-    )
-    record = SimpleNamespace(
-        epoch=2,
-        train={
+    plan = tiny_cpu_plan(tmp_path, "history")
+    plan.option.epoch = 3
+    record = plan.train_record_list[0]
+    record.epoch = 2
+    record.train.update(
+        {
             TrainRecordKey.LOSS: [0.5, 0.4],
             TrainRecordKey.ACC: [80.0, 82.0],
             TrainRecordKey.AUC: [0.7, 0.75],
             TrainRecordKey.LR: [0.001, 0.0005],
             TrainRecordKey.TIME: [1.2, 1.1],
-        },
-        val={
+        }
+    )
+    record.val.update(
+        {
             RecordKey.LOSS: [0.6, 0.45],
             RecordKey.ACC: [75.0, 79.0],
             RecordKey.AUC: [0.65, 0.72],
-        },
-        start_timestamp=10.0,
-        end_timestamp=70.0,
+        }
     )
-    record.get_epoch = lambda: record.epoch
-    record.is_finished = lambda: False
-    record.get_saved_evaluation_record = lambda _split: None
-    source_row = {
-        "plan": plan,
-        "record": record,
-        "group_name": "Group 1",
-        "run_name": "2",
-        "model_name": "EEGNet",
-        "is_active": True,
-        "is_current_run": True,
-    }
-    monkeypatch.setattr(
-        service.state_snapshot.training_state,
-        "get_formatted_history",
-        lambda: [source_row],
-    )
+    record.start_timestamp = 10.0
+    record.end_timestamp = 70.0
+    started = Event()
+    release = Event()
 
-    result = service.execute(QueryStateCommand(query="training_history"))
+    def wait_for_query():
+        started.set()
+        assert release.wait(THREAD_WATCHDOG_SECONDS)
+
+    monkeypatch.setattr(plan, "train", wait_for_query)
+    trainer = Trainer([plan])
+    service.study.training_manager.trainer = trainer
+    trainer.run(interact=True)
+    try:
+        assert started.wait(THREAD_WATCHDOG_SECONDS)
+        service.training.notify("training_updated")
+        published = service.get_view_publication()
+        assert published.state.training.is_running
+        assert published.capabilities == build_capability_policy(published.state)
+        result = service.execute(QueryStateCommand(query="training_history"))
+        assert result.state == published.state
+    finally:
+        release.set()
+        assert trainer.job_thread is not None
+        trainer.job_thread.join(THREAD_WATCHDOG_SECONDS)
+        assert not trainer.job_thread.is_alive()
 
     assert result.ok is True
     json.dumps(result.diagnostics, allow_nan=False)
@@ -1173,8 +1127,8 @@ def test_training_history_query_returns_detached_json_rows(
     expected_row = {
         "identity": {"plan_index": 0, "run_index": 0},
         "group_name": "Group 1",
-        "run_name": "2",
-        "model_name": "EEGNet",
+        "run_name": "1",
+        "model_name": "TinyClassifier",
         "status": "Running",
         "status_detail": None,
         "epoch": 2,
@@ -1198,14 +1152,14 @@ def test_training_history_query_returns_detached_json_rows(
             },
             "test": {"accuracy": []},
         },
-        "runtime_device": "",
-        "class_weighting": {},
+        "runtime_device": "cpu",
+        "class_weighting": deepcopy(record.class_weighting),
     }
     assert returned_row == expected_row
 
     record.train[TrainRecordKey.ACC].append(99.0)
     record.val[RecordKey.LOSS][0] = 9.9
     record.epoch = 3
-    source_row["model_name"] = "MutatedNet"
+    record.class_weighting.clear()
 
     assert result.diagnostics["rows"][0] == expected_row

@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from tests.unit.backend.application.application_test_support import (
+    _configured_training_service,
     _raw_mock,
     _use_test_raw_factory,
 )
@@ -233,7 +234,7 @@ def test_handler_failure_does_not_execute_hostile_exception_metaclass(
 
     service = ApplicationService(Study())
 
-    def fail(_command: ConfigureTrainingCommand) -> Any:
+    def fail(_command: ConfigureTrainingCommand, _before: Any) -> Any:
         raise HostileHandlerError("/srv/Clinical Records/Mary Example")
 
     monkeypatch.setattr(service.training_commands, "handle_configure_training", fail)
@@ -257,7 +258,7 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary(
 
     failure = InjectedTrainingFailure("injected training configuration failure")
 
-    def fail(_command: ConfigureTrainingCommand) -> Any:
+    def fail(_command: ConfigureTrainingCommand, _before: Any) -> Any:
         raise failure
 
     monkeypatch.setattr(service.training_commands, "handle_configure_training", fail)
@@ -279,13 +280,12 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary(
 def test_legacy_training_output_namespace_is_an_actionable_precondition(
     monkeypatch,
 ) -> None:
-    service = ApplicationService(Study())
+    service = _configured_training_service()
 
     def fail(_command: TrainCommand) -> Any:
         raise LegacyOutputNamespaceError("private legacy namespace detail")
 
     monkeypatch.setattr(service.training_commands, "handle_train", fail)
-    service._ensure_command_allowed = MagicMock()
 
     result = service.execute(TrainCommand(confirmed=True))
 
@@ -305,7 +305,7 @@ def test_explicit_state_unknown_handler_failure_fails_closed_when_state_is_reada
 ) -> None:
     service = ApplicationService(Study())
 
-    def fail_with_partial_rollback(_command: Any) -> Any:
+    def fail_with_partial_rollback(_command: Any, _before: Any) -> Any:
         raise ApplicationError(
             message="Label rollback was incomplete.",
             error_type=ErrorType.INTERNAL,

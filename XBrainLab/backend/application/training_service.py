@@ -60,7 +60,11 @@ from .resource_guard import (
     preview_training_resources,
 )
 from .results import ErrorType, HandlerResult
-from .state import ApplicationStateSnapshot, has_validation_samples
+from .state import (
+    ApplicationStateSnapshot,
+    DatasetStateSnapshot,
+    has_validation_samples,
+)
 from .training_recommendation import TrainingRecommendationService
 from .training_resource_receipt import (
     TrainingResourceReceiptAuthority,
@@ -101,7 +105,6 @@ class TrainingCommandService:
         training: Any,
         training_runtime: TrainingCommandRuntimePort,
         dataset_generation: Callable[[], DatasetGenerationCommandService],
-        get_state: Callable[[], ApplicationStateSnapshot],
         recommendation: TrainingRecommendationService | None = None,
         resource_refinement_provider: (
             Callable[[ConfigureTrainingCommand], tuple[TrainingResourceRefinement, ...]]
@@ -111,16 +114,17 @@ class TrainingCommandService:
         self.training = training
         self.training_runtime = training_runtime
         self._dataset_generation = dataset_generation
-        self._get_state = get_state
         self._recommendation = recommendation
         self._resource_refinement_provider = resource_refinement_provider
         self._resource_receipts = TrainingResourceReceiptAuthority()
 
-    def handle_configure_training(self, command: Command) -> HandlerResult:
+    def handle_configure_training(
+        self, command: Command, before: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, ConfigureTrainingCommand):
             raise TypeError("Invalid command for configure_training")
 
-        option = self._training_option(command)
+        option = self._training_option(command, before)
         holder: ModelHolder | None = None
         if command.model_name:
             holder = self.build_model_holder(
@@ -146,7 +150,7 @@ class TrainingCommandService:
         return "Training configured.", diagnostics
 
     def _training_option(
-        self, command: ConfigureTrainingCommand
+        self, command: ConfigureTrainingCommand, before: ApplicationStateSnapshot
     ) -> TrainingOption | None:
         """Validate even model-only command fields before changing configuration."""
         option_values = (command.epoch, command.batch_size, command.learning_rate)
@@ -181,7 +185,7 @@ class TrainingCommandService:
             }
         )
         weight_mode, custom_weights, class_identity = self._class_weight_settings(
-            command
+            command, before.epoch.event_ids
         )
         option = TrainingOption(
             output_dir=command.output_dir,
@@ -207,18 +211,18 @@ class TrainingCommandService:
             instantiate_optimizer(optim_class, option.optim_params, lr=option.lr)
         except (TypeError, ValueError) as exc:
             raise PreconditionError(f"Optimizer configuration: {exc}") from exc
-        self._validate_evaluation(option)
+        self._validate_evaluation(option, before.dataset)
 
         return option
 
     def _class_weight_settings(
-        self, command: ConfigureTrainingCommand
+        self, command: ConfigureTrainingCommand, event_ids: dict[str, int] | None
     ) -> tuple[ClassWeightMode, dict[str, float], str | None]:
         weight_mode = normalize_class_weight_mode(command.class_weight_mode)
         class_identity = None
         custom_weights = dict(command.custom_class_weights)
         if weight_mode is not ClassWeightMode.OFF:
-            class_map = self._current_class_map()
+            class_map = self._current_class_map(event_ids)
             class_identity = class_map_fingerprint(class_map)
             if weight_mode is ClassWeightMode.CUSTOM:
                 try:
@@ -260,11 +264,9 @@ class TrainingCommandService:
         else:
             recommendation.note_configuration_submitted(edited_fields)
 
-    def _current_class_map(self) -> dict[int, str]:
+    @staticmethod
+    def _current_class_map(event_ids: dict[str, int] | None) -> dict[int, str]:
         """Read the reviewed epoch class map from the application publication."""
-        state = self._get_state()
-        epoch = getattr(state, "epoch", None)
-        event_ids = getattr(epoch, "event_ids", None)
         if not isinstance(event_ids, dict):
             raise PreconditionError("Reviewed epoch class mapping is unavailable.")
         class_map: dict[int, str] = {}
@@ -333,7 +335,7 @@ class TrainingCommandService:
         context = replace(
             self.training_runtime.resource_context(), datasets=tuple(datasets)
         )
-        self._validate_evaluation(context.training_option, datasets=context.datasets)
+        self._validate_evaluation(context.training_option, context.datasets)
         preflight = check_training_resource_preflight(
             context.datasets, context.training_option, context.model_holder
         )
@@ -410,8 +412,9 @@ class TrainingCommandService:
         except (AttributeError, TypeError, ValueError) as exc:
             raise PreconditionError(str(exc)) from exc
 
+    @staticmethod
     def _validate_evaluation(
-        self, option: TrainingOption | None, *, datasets: Sequence[Any] | None = None
+        option: TrainingOption | None, datasets: DatasetStateSnapshot | Sequence[Any]
     ) -> None:
         """Settings may precede a split. Starting needs a checkpoint on every fold."""
         if not isinstance(option, TrainingOption):
@@ -423,10 +426,10 @@ class TrainingCommandService:
                 )
             return
 
-        if datasets is None:
+        if isinstance(datasets, DatasetStateSnapshot):
             if not option.early_stopping_enabled:
                 return
-            ready = has_validation_samples(self._get_state().dataset)
+            ready = has_validation_samples(datasets)
         else:
             ready = bool(datasets) and all(np.any(fold.val_mask) for fold in datasets)
         if ready:
@@ -545,10 +548,11 @@ class TrainingCommandService:
         owned_work_checkpoint("Training preview model holder ready")
         return holder
 
-    def handle_clear_training_history(self, command: Command) -> HandlerResult:
+    def handle_clear_training_history(
+        self, command: Command, before: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, ClearTrainingHistoryCommand):
             raise TypeError("Invalid command for clear_training_history")
-        before = self._get_state().evaluation
         self.training.clear_history()
         try:
             self.training.notify("training_updated")
@@ -557,9 +561,9 @@ class TrainingCommandService:
         return (
             "Training history cleared.",
             {
-                "plan_count_before": before.total_plans,
-                "run_count_before": before.total_runs,
-                "finished_run_count_before": before.finished_runs,
+                "plan_count_before": before.evaluation.total_plans,
+                "run_count_before": before.evaluation.total_runs,
+                "finished_run_count_before": before.evaluation.finished_runs,
             },
         )
 
