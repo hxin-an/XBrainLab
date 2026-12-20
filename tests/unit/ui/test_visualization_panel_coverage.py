@@ -524,6 +524,8 @@ def test_panel_shutdown_fences_all_saliency_views(panel):
 
 def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
     panel, active, signals = active_render
+    operation_id = active.operation_id
+    assert operation_id
 
     with (
         expect_view_calls(panel, "begin_render_shutdown"),
@@ -535,7 +537,7 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
         assert panel._native_render_shutdown_requested
         assert not panel.native_render_work_idle()
         publication = replace(
-            render_publication(active.request), operation_id=active.operation_id
+            render_publication(active.request), operation_id=operation_id
         )
         signals.result.emit((active.request, publication, None))
         signals.error.emit((RuntimeError, "late error", ""))
@@ -543,7 +545,7 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
         assert panel.native_render_work_idle()
         assert panel._saliency_render_job is None
         assert (
-            panel._query_port.get_owned_operation(active.operation_id).phase
+            panel._query_port.get_owned_operation(operation_id).phase
             is OwnedWorkPhase.CANCELLED
         )
         panel.tab_map.update_plot.assert_not_called()
@@ -561,18 +563,18 @@ def test_deferred_delete_fences_the_active_render_without_a_close_event(qapp):
         panel.on_update()
     job = panel._saliency_render_job
     assert job is not None
+    operation_id = job.operation_id
+    assert operation_id
     signals = job.worker.signals
     panel.deleteLater()
     QApplication.sendPostedEvents(panel, QEvent.Type.DeferredDelete)
     assert sip.isdeleted(panel)
-    assert runtime.get_owned_operation(job.operation_id).cancel_requested
+    assert runtime.get_owned_operation(operation_id).cancel_requested
 
     signals.error.emit((RuntimeError, "failure after deferred deletion", ""))
     signals.finished.emit()
     assert panel._saliency_render_job is None
-    assert (
-        runtime.get_owned_operation(job.operation_id).phase is OwnedWorkPhase.CANCELLED
-    )
+    assert runtime.get_owned_operation(operation_id).phase is OwnedWorkPhase.CANCELLED
 
 
 def test_identical_fold_labels_preserve_exact_cohort_and_reset_subject(
@@ -640,13 +642,15 @@ def test_saliency_worker_ownership_lasts_until_finished_callback(
 
 def test_saliency_worker_error_for_fresh_task_finishes_owned_operation(active_render):
     panel, active, signals = active_render
+    operation_id = active.operation_id
+    assert operation_id
     view = current_view(panel)
     with patch.object(view, "show_error", wraps=view.show_error) as error:
         signals.error.emit(("RuntimeError", "boom"))
     error.assert_called_once()
     assert displayed_message(view).startswith("Error: ")
 
-    failed = panel._query_port.get_owned_operation(active.operation_id)
+    failed = panel._query_port.get_owned_operation(operation_id)
     assert failed.phase is OwnedWorkPhase.FAILED
     assert failed.message == "boom"
 
@@ -655,9 +659,9 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
     active_render,
 ):
     panel, active, signals = active_render
-    publication = replace(
-        render_publication(active.request), operation_id=active.operation_id
-    )
+    operation_id = active.operation_id
+    assert operation_id
+    publication = replace(render_publication(active.request), operation_id=operation_id)
     with QSignalBlocker(panel.method_combo):
         panel.method_combo.addItem("SmoothGrad")
         panel.method_combo.setCurrentText("SmoothGrad")
@@ -680,7 +684,7 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
         restart.assert_called_once()
     retry = panel._saliency_render_job
     assert retry is not None and retry.request == active.request
-    assert retry.operation_id != active.operation_id
+    assert retry.operation_id != operation_id
     # Late terminal notifications belong to the old worker, even when both
     # requests have identical data and display settings.
     signals.finished.emit()
@@ -1034,24 +1038,21 @@ def _captions(combo):
 
 
 class TestRefreshCombos:
-    @pytest.mark.parametrize(
-        "busy_field", ("_saliency_command_busy", "_saliency_compute_in_progress")
-    )
-    def test_refresh_keeps_fold_fenced_until_idle(self, panel, busy_field):
-        result = _single_run_result()
-        publish_panel_state(panel, result)
+    @pytest.mark.parametrize("computing", [False, True], ids=["command", "compute"])
+    def test_refresh_keeps_fold_fenced_until_idle(self, panel, computing):
+        _publish_eegnet_run(panel)
         assert panel.plan_combo.isEnabled()
-        setattr(panel, busy_field, True)
-        panel._active_saliency_operation_id = "saliency-operation-1"
-        panel._sync_saliency_busy_controls()
-        # A navigation refresh of the same publication must not release the
-        # owned-operation fence; replacing the trainer is a different scenario.
+        if computing:
+            panel._saliency_compute_in_progress = True
+            panel._active_saliency_operation_id = "saliency-operation-1"
+        panel.set_busy(not computing)
+        # The owned compute outlives command submission and keeps its own fence.
         with patch.object(panel, "on_update"):
             panel.refresh_combos()
         assert not panel.plan_combo.isEnabled()
-        setattr(panel, busy_field, False)
+        panel._saliency_compute_in_progress = False
         panel._active_saliency_operation_id = None
-        panel._sync_saliency_busy_controls()
+        panel.set_busy(False)
         assert panel.plan_combo.isEnabled()
 
     def test_idle_after_cleared_busy_selection_does_not_enable_empty_fold(self, panel):
@@ -1267,7 +1268,6 @@ class TestRefreshCombos:
             )
 
         current_widget = current_view(panel)
-        spy(current_widget.update_plot).reset_mock()
         fetch.side_effect = get_render
         try:
             if initial_normalize:
@@ -1422,13 +1422,11 @@ def _assert_placeholder(panel, expected):
     with (
         patch.object(panel._query_port, "begin_saliency_render") as begin,
         patch.object(view, "update_plot") as plot,
-        patch.object(view, "show_error", wraps=view.show_error) as error,
     ):
         panel.on_update()
 
     begin.assert_not_called()
     plot.assert_not_called()
-    error.assert_not_called()
     assert isinstance(view, SaliencyMapWidget)
     assert view.error_label.isVisibleTo(view)
     assert view.error_label.text() == expected
@@ -1627,7 +1625,6 @@ class TestOnUpdate:
         panel,
         qtbot,
     ):
-        observe_render_view(panel.tab_map)
         _publish_eegnet_run(panel)
 
         def stale_render(operation_id, request, **_kwargs):
@@ -1648,7 +1645,7 @@ class TestOnUpdate:
         current_widget = current_view(panel)
         assert current_widget is panel.tab_map
         panel.tab_map.error_label.clear()
-        spy(current_widget.update_plot).reset_mock()
+        previous_canvas = panel.tab_map.canvas
 
         with patch.object(
             panel._query_port,
@@ -1662,7 +1659,8 @@ class TestOnUpdate:
                 timeout=3000,
             )
 
-        spy(current_widget.update_plot).assert_not_called()
+        assert panel.tab_map.canvas is previous_canvas
+        assert panel.tab_map.active_render_publication_generation is None
         assert displayed_message(current_widget) == (
             "Visualization results changed. Refresh Visualization and try again."
         )

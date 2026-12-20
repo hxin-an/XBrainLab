@@ -20,7 +20,6 @@ from XBrainLab.backend.application import (
     CommandCapability,
     CommandName,
 )
-from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
 )
@@ -515,15 +514,8 @@ class TrainingPanel(BasePanel):
         """Show a non-modal status message on the application status bar."""
         return show_status_message(self, message, timeout_ms)
 
-    def update_panel(self, *args):
-        """Refresh Training and commit a direct render only after success."""
-        self._update_panel_content(*args)
-        self._application_render_ledger.finish_direct_render(
-            self._application_view_publication
-        )
-
-    def _update_panel_content(self, *args):
-        """Update state-changing content from committed application truth."""
+    def update_panel(self, *args) -> None:
+        """Commit the same publication used for controls and history."""
         publication = self._read_panel_publication(self._publication_port)
         if publication is not None and publication.usable:
             self._render_training_publication(publication)
@@ -532,12 +524,14 @@ class TrainingPanel(BasePanel):
         if self._publication_port is None or (
             publication is not None and publication.usable
         ):
-            self.update_loop()
+            self.update_loop(publication=publication)
+        self._application_render_ledger.finish_direct_render(publication)
 
-    def update_loop(self):
-        """Handle real-time training updates."""
-        # 1. Update History Table
-        rows = self._history_for_render()
+    def update_loop(
+        self, *, publication: ApplicationViewPublication | None = None
+    ) -> None:
+        """Read a fresh snapshot only for independent progress updates."""
+        rows = self._history_for_render(publication)
         if rows is None:
             if self.training_completed_shown and self._last_verified_history_rows:
                 rows = self._rows_with_terminal_status(
@@ -552,7 +546,7 @@ class TrainingPanel(BasePanel):
             self._has_verified_history_render = False
             self._clear_training_display()
             return
-        self._rendered_history_rows = list(rows)
+        self._rendered_history_rows = rows
         self.history_table.update_history(rows)
         row = self._select_preferred_plot_row(rows)
         identity = self._history_identity(row)
@@ -731,46 +725,52 @@ class TrainingPanel(BasePanel):
             None,
         )
 
-    def _history_for_render(self):
-        result: CommandResult | None
-        publication = self._read_panel_publication(self._publication_port)
+    def _history_for_render(
+        self, publication: ApplicationViewPublication | None = None
+    ) -> list[dict] | None:
+        if publication is None:
+            publication = self._read_panel_publication(self._publication_port)
         if publication is None or not publication.usable:
             self._has_verified_history_render = False
             return None
-        if publication.training_history is not None:
-            rows = deepcopy(list(publication.training_history))
-            self._has_verified_history_render = bool(rows)
-            self._last_verified_history_rows = rows
-            return deepcopy(rows)
-        query_port = self._query_port
-        if query_port is None:
+
+        rows = (
+            list(publication.training_history)
+            if publication.training_history is not None
+            else self._query_history(publication.generation)
+        )
+        if rows is None:
+            return None
+
+        # Table, plot and logs read one detached snapshot. Only the terminal
+        # fallback changes row metadata, in a separate copy.
+        self._last_verified_history_rows = deepcopy(rows)
+        self._has_verified_history_render = bool(rows)
+        return self._last_verified_history_rows
+
+    def _query_history(self, generation: int) -> list[dict] | None:
+        """Query only publications without embedded history."""
+        if self._query_port is None:
             self._has_verified_history_render = False
             return None
         try:
-            result = query_port.query_training_history(
-                expected_publication_generation=publication.generation,
+            result = self._query_port.query_training_history(
+                expected_publication_generation=generation,
             )
         except Exception:
-            logger.error(
-                "Training history publication is unavailable.",
-                exc_info=True,
-            )
+            logger.error("Training history publication is unavailable.", exc_info=True)
             self._has_verified_history_render = False
             return None
         if result is None:
             self._has_verified_history_render = False
             return None
-        if result.failed:
+        if (
+            result.failed
+            or result.diagnostics.get("payload_type") != "training_history"
+        ):
             return None
-        diagnostics = getattr(result, "diagnostics", {}) or {}
-        if diagnostics.get("payload_type") != "training_history":
-            return None
-        diagnostic_rows = diagnostics.get("rows")
-        if not isinstance(diagnostic_rows, list):
-            return None
-        self._has_verified_history_render = bool(diagnostic_rows)
-        self._last_verified_history_rows = list(diagnostic_rows)
-        return list(self._last_verified_history_rows)
+        rows = result.diagnostics.get("rows")
+        return rows if isinstance(rows, list) else None
 
     def _report_history_query_unavailable(self) -> None:
         """Keep the last verified render while a history query is unstable."""
@@ -783,8 +783,6 @@ class TrainingPanel(BasePanel):
         self.show_status_message(
             "Training view is updating · Keeping the last verified results"
         )
-
-    # check_ready_to_train moved to Sidebar
 
     def closeEvent(self, event):  # noqa: N802
         """Handle panel close, delegating to base cleanup.

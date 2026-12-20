@@ -69,6 +69,7 @@ from XBrainLab.ui.application_capabilities import ApplicationViewPublicationPort
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ModalAlertDialog
 from XBrainLab.ui.interaction_outcome import (
+    InteractionCompletionEvent,
     InteractionCompletionSession,
     InteractionCompletionStatus,
     InteractionStatus,
@@ -179,7 +180,7 @@ def _selectors(panel):
 
 
 def _assert_visualization_controls_fit(panel):
-    controls = (
+    controls: tuple[QWidget, ...] = (
         panel.plan_label,
         panel.plan_combo,
         panel.run_label,
@@ -215,12 +216,13 @@ def test_visualization_controls_remain_readable_through_live_resize(
     qtbot,
     sidebar_visible,
     embedded,
+    monkeypatch,
 ) -> None:
     host = QWidget()
     panel = VisualizationPanel()
     panel.setStyleSheet(Stylesheets.MAIN_WINDOW)
     panel.sidebar.setVisible(sidebar_visible)
-    panel.on_update = lambda: None
+    monkeypatch.setattr(panel, "on_update", lambda: None)
     selectors = _selectors(panel)
     for combo, text in zip(
         selectors,
@@ -426,9 +428,6 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     assert task is not None
     runtime = render_service(panel)
     current_widget = current_view(panel)
-    current_widget.show_error = MagicMock(
-        spec=current_widget.show_error, wraps=current_widget.show_error
-    )
     with patch.object(
         panel_module.PythonThreadWorker,
         "start",
@@ -440,8 +439,8 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     assert panel._saliency_render_job is None
     assert panel.native_render_work_idle()
     assert panel._saliency_operation_presenter.active_operation_id is None
-    spy(current_widget.show_error).assert_called_once_with(
-        "Visualization could not be loaded. Refresh Visualization and try again."
+    assert displayed_message(current_widget) == (
+        "Error: Visualization could not be loaded. Refresh Visualization and try again."
     )
 
     with patch.object(panel_module.PythonThreadWorker, "start") as start:
@@ -1335,17 +1334,12 @@ def test_visualization_panel_empty_publication_clears_run_selection(
         ChangedState(),
     )
     current_widget = current_view(panel)
-    current_widget.show_message = MagicMock(
-        spec=current_widget.show_message, wraps=current_widget.show_message
-    )
-    spy(current_widget.update_plot).reset_mock()
-
+    plot = spy(current_widget.update_plot)
+    plot.reset_mock()
     panel.update_panel()
 
-    spy(current_widget.update_plot).assert_not_called()
-    spy(current_widget.show_message).assert_called_once_with(
-        "Select a fold and run to continue."
-    )
+    plot.assert_not_called()
+    assert displayed_message(current_widget) == "Select a fold and run to continue."
     assert panel.saliency_combo.count() == 1
     assert panel.saliency_combo.currentData() is None
     assert panel.subject_combo.count() == 1
@@ -1443,10 +1437,10 @@ def test_explicit_saliency_busy_state_keeps_visible_cancel_operable(
     service = get_application_service(window.study)
     _publish_run_for_settings(panel, method="Gradient")
     panel._show_saliency_action_bar("Gradient")
-    commands: list[object] = []
+    commands = []
 
     def fake_execute_async(_panel, command, **kwargs) -> bool:
-        commands.append(command)
+        commands.append((command, kwargs["on_result"]))
         busy_target = kwargs["busy_target"]
         busy_target.set_busy(True)
         operation = service.begin_owned_operation(command)
@@ -1460,8 +1454,8 @@ def test_explicit_saliency_busy_state_keeps_visible_cancel_operable(
     )
     panel.compute_saliency_btn.click()
 
-    assert len(commands) == 1
-    assert isinstance(commands[0], SaliencyCommand)
+    [(command, deliver)] = commands
+    assert isinstance(command, SaliencyCommand)
     assert window.isEnabled()
     assert panel.cursor().shape() == Qt.CursorShape.ArrowCursor
     assert not panel.cancel_saliency_btn.isHidden()
@@ -1481,10 +1475,17 @@ def test_explicit_saliency_busy_state_keeps_visible_cancel_operable(
     panel._set_saliency_render_status(
         panel.tab_spectro, "running", operation_id="independent-render"
     )
-    panel._finish_saliency_compute_cancelled(
-        attempt_key=None,
-        current_widget=panel.tab_map,
+    outcome = deliver(
+        CommandResult.failure_result(
+            command_name="saliency",
+            message="Cancelled",
+            state=ApplicationStateSnapshot.empty(),
+            changed_state=ChangedState(),
+            error_type=ErrorType.CANCELLED,
+            recoverable=True,
+        )
     )
+    assert outcome.status is InteractionStatus.CANCELLED
 
     assert panel.tab_map.property("renderStatus") == "cancelled"
     assert panel.tab_spectro.property("operationId") == "independent-render"
@@ -1789,7 +1790,7 @@ def test_scheduled_saliency_requires_a_current_integer_generation(qtbot, generat
 def test_scheduled_saliency_handoff_waits_for_matching_terminal_publication(qtbot):
     panel = _plain_panel(qtbot)
     _pending_compute(panel)
-    terminal = []
+    terminal: list[InteractionCompletionEvent] = []
     session = InteractionCompletionSession(
         request_id="assistant-compute-1",
         command_name="saliency",
@@ -2307,9 +2308,6 @@ def test_visualization_panel_saliency_failure_restores_retryable_action(
     main_window = RealMainWindow()
     panel = _observed_panel(qtbot, parent=main_window)
     current_widget = current_view(panel)
-    current_widget.show_error = MagicMock(
-        spec=current_widget.show_error, wraps=current_widget.show_error
-    )
     _publish_run_for_settings(panel)
     outcome = panel.compute_saliency()
     if failure == "malformed_terminal":
@@ -2321,7 +2319,7 @@ def test_visualization_panel_saliency_failure_restores_retryable_action(
         message = "Saliency compute could not start. Try again."
     assert not panel._saliency_compute_attempted
     assert panel._saliency_compute_in_progress is False
-    spy(current_widget.show_error).assert_called_once_with(message)
+    assert displayed_message(current_widget) == f"Error: {message}"
     assert panel.saliency_action_title.text() == "Saliency compute failed"
     assert panel.saliency_action_detail.text() == message
     assert panel.compute_saliency_btn.isEnabled() is True
@@ -2380,17 +2378,14 @@ def test_position_dependent_view_shows_its_montage_blocker(qtbot, tab, key, mess
     panel.last_application_query = _blocked_view_result({}, key, message)
     panel._application_summary_dirty = False
     widget = current_view(panel)
-    widget.show_message = MagicMock(spec=widget.show_message, wraps=widget.show_message)
     with patch.object(panel_module, "show_status_message") as status:
         if tab == "tab_topo":
             panel.refresh_combos()
+            assert displayed_message(widget) == message
         panel.on_update()
-    assert spy(widget.show_message).call_args_list
-    assert all(
-        call.args == (message,) for call in spy(widget.show_message).call_args_list
-    )
+    assert displayed_message(widget) == message
+    assert panel.native_render_work_idle()
     if tab == "tab_3d":
-        spy(widget.show_message).assert_called_once_with(message)
         status.assert_not_called()
 
 
@@ -2513,13 +2508,14 @@ def test_visualization_panel_uses_typed_render_boundary(
     assert panel.plan_combo.count() == 1
     assert panel.run_combo.findText("Average") == -1
     current_widget = current_view(panel)
-    spy(current_widget.update_plot).reset_mock()
+    plot = spy(current_widget.update_plot)
+    plot.reset_mock()
     panel.on_update()
     wait_for_plot(qtbot, panel, current_widget)
 
     assert current_widget._saliency_coverage == complete
-    spy(current_widget.update_plot).assert_called_once()
-    rendered, absolute = spy(current_widget.update_plot).call_args.args
+    plot.assert_called_once()
+    rendered, absolute = plot.call_args.args
     assert isinstance(rendered, SaliencyRenderPublication)
     assert rendered.request.run.run_index == 0
     assert absolute is False
@@ -2555,8 +2551,9 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
         lambda *_args, **_kwargs: False,
     )
     panel = _observed_panel(qtbot, parent=StudyHost())
-    current_widget = _observe_view_messages(panel)
-    spy(current_widget.update_plot).reset_mock()
+    current_widget = current_view(panel)
+    plot = spy(current_widget.update_plot)
+    plot.reset_mock()
 
     assert panel._refresh_application_publication() is True
     panel._refresh_application_query(view="Saliency Map")
@@ -2569,12 +2566,8 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
     panel._application_summary_dirty = False
     panel.on_update()
 
-    spy(current_widget.update_plot).assert_not_called()
-    spy(current_widget.show_error).assert_not_called()
-    spy(current_widget.show_message).assert_called_once_with(
-        "Saliency coverage is unavailable because application state could not be "
-        "verified."
-    )
+    plot.assert_not_called()
+    assert displayed_message(current_widget) == panel.last_application_query.message
 
 
 @pytest.mark.parametrize("expected_stale", [True, False])
@@ -2622,7 +2615,8 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(qtbot, k
         assert panel._accept_application_publication(
             replace(publication, generation=publication.generation + 1)
         )
-    widget = _observe_view_messages(panel)
+    widget = current_view(panel)
+    previous = displayed_message(widget)
     error = (
         RuntimeError("real rendering failure")
         if kind == "current_failure"
@@ -2630,31 +2624,39 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(qtbot, k
             "Results changed", diagnostics={"saliency_render_stale": True}
         )
     )
-    if kind == "current_failure":
-        job.worker.signals.error.emit((type(error), error, ""))
-    else:
-        job.worker.signals.result.emit((job.request, error, None))
+    runtime = render_service(panel)
+    operation_id = job.operation_id
+    assert operation_id
+    with patch.object(
+        runtime, "finish_saliency_render", wraps=runtime.finish_saliency_render
+    ) as finish:
+        if kind == "current_failure":
+            job.worker.signals.error.emit((type(error), error, ""))
+        else:
+            job.worker.signals.result.emit((job.request, error, None))
+        # An out-of-order worker error and cleanup cannot relabel or finish a
+        # request that has already yielded its terminal outcome.
+        job.worker.signals.error.emit((ValueError, ValueError("late error"), ""))
+        job.worker.signals.finished.emit()
+    finish.assert_called_once()
     if kind == "obsolete_stale":
         assert panel._saliency_compute_in_progress
-        spy(widget.show_error).assert_not_called()
-        spy(widget.show_message).assert_not_called()
+        assert displayed_message(widget) == previous
         assert (
-            render_service(panel).get_owned_operation(job.operation_id).phase
-            is OwnedWorkPhase.CANCELLED
+            runtime.get_owned_operation(operation_id).phase is OwnedWorkPhase.CANCELLED
         )
     elif kind == "current_stale":
         assert not panel._saliency_compute_in_progress
-        spy(widget.show_error).assert_not_called()
-        assert "Refresh" in displayed_message(widget)
+        assert displayed_message(widget) == (
+            "Visualization results changed. Refresh Visualization and try again."
+        )
     else:
         assert not panel._saliency_compute_in_progress
         assert widget.property("renderStatus") == "failed"
-        spy(widget.show_error).assert_called_once()
-        assert (
-            render_service(panel).get_owned_operation(job.operation_id).phase
-            is OwnedWorkPhase.FAILED
+        assert displayed_message(widget) == (
+            "Error: Visualization could not be loaded. Refresh Visualization and try again."
         )
-    job.worker.signals.finished.emit()
+        assert runtime.get_owned_operation(operation_id).phase is OwnedWorkPhase.FAILED
     assert panel.native_render_work_idle()
 
 
@@ -2815,10 +2817,12 @@ def test_subject_stale_result_cannot_replace_new_selection(subject_panel):
     job = panel._saliency_render_job
     assert job is not None
     panel.tab_map.update_plot.reset_mock()
-    delayed = replace(old_publication, operation_id=job.operation_id)
+    operation_id = job.operation_id
+    assert operation_id
+    delayed = replace(old_publication, operation_id=operation_id)
     job.worker.signals.result.emit((job.request, delayed, None))
     assert (
-        render_service(panel).get_owned_operation(job.operation_id).phase
+        render_service(panel).get_owned_operation(operation_id).phase
         is OwnedWorkPhase.CANCELLED
     )
     panel.tab_map.update_plot.assert_not_called()

@@ -199,7 +199,8 @@ class _SaliencyRenderJob:
 
     worker: PythonThreadWorker
     request: SaliencyRenderRequest
-    operation_id: str
+    # Cleared when settled or handed to a native render binding.
+    operation_id: str | None
     pending: SaliencyRenderRequest | None = None
     discarded: bool = False
 
@@ -448,19 +449,11 @@ class VisualizationPanel(BasePanel):
         self.tabs.addTab(self.tab_3d, "3D Plot")
         for view in self._saliency_views():
             view.set_render_commit_guard(
-                lambda generation, publication_generation, owned_view=view: (
-                    self._admit_native_render_commit(
-                        owned_view, generation, publication_generation
-                    )
-                )
+                partial(self._admit_native_render_commit, view)
             )
             # PyQt's bundled stub omits the optional connection type.
             cast(Any, view.render_terminal).connect(
-                lambda generation, publication_generation, phase, owned_view=view: (
-                    self._on_native_render_terminal(
-                        owned_view, generation, publication_generation, phase
-                    )
-                ),
+                partial(self._on_native_render_terminal, view),
                 Qt.ConnectionType.QueuedConnection,
             )
         self._last_active_saliency_view = self.tab_map
@@ -830,11 +823,12 @@ class VisualizationPanel(BasePanel):
         job = self._saliency_render_job
         if job is not None:
             job.pending = None
-            cancel_application_operation(
-                self,
-                job.operation_id,
-                runtime=self._query_port,
-            )
+            if job.operation_id is not None:
+                cancel_application_operation(
+                    self,
+                    job.operation_id,
+                    runtime=self._query_port,
+                )
         for widget in tuple(self._native_render_bindings):
             self._cancel_native_render_binding(widget)
         for view in self._saliency_views():
@@ -1235,14 +1229,10 @@ class VisualizationPanel(BasePanel):
             operation_id,
             stage="Queued saliency render",
         )
-        worker.signals.result.connect(
-            lambda result: self._on_saliency_render_ready(worker, result)
-        )
-        worker.signals.error.connect(
-            lambda error: self._on_saliency_render_error(worker, error)
-        )
+        worker.signals.result.connect(partial(self._on_saliency_render_ready, worker))
+        worker.signals.error.connect(partial(self._on_saliency_render_error, worker))
         worker.signals.finished.connect(
-            lambda: self._on_saliency_render_finished(worker)
+            partial(self._on_saliency_render_finished, worker)
         )
         try:
             worker.start()
@@ -1340,7 +1330,7 @@ class VisualizationPanel(BasePanel):
         self, worker: PythonThreadWorker
     ) -> _SaliencyRenderJob | None:
         job = self._saliency_render_job
-        if job is None or job.worker is not worker:
+        if job is None or job.worker is not worker or job.operation_id is None:
             return None
         if self._native_render_shutdown_requested:
             self._finish_render_operation(job.operation_id, "cancelled")
@@ -1407,7 +1397,7 @@ class VisualizationPanel(BasePanel):
     ) -> None:
         job = self._accept_render_callback(worker)
         if job is not None:
-            self._fail_saliency_render(job, error[1] if len(error) > 1 else error)
+            self._fail_saliency_render(job, worker_error_details(error)[0])
 
     def _fail_saliency_render(self, job: _SaliencyRenderJob, detail: object) -> None:
         if (
@@ -1431,10 +1421,8 @@ class VisualizationPanel(BasePanel):
         if job is None or job.worker is not worker:
             return
         self._saliency_render_job = None
-        if not any(
-            binding.operation_id == job.operation_id
-            for binding in self._native_render_bindings.values()
-        ):
+        # Only an unclaimed worker outcome still needs terminal cleanup.
+        if job.operation_id is not None:
             self._finish_render_operation(job.operation_id, "cancelled")
         if job.pending is not None and not self._native_render_shutdown_requested:
             self._request_saliency_render(job.pending)
@@ -1779,7 +1767,7 @@ class VisualizationPanel(BasePanel):
             logger.exception("Could not set up the saliency compute worker")
             started = False
         if not started:
-            self._finish_saliency_compute_failure(
+            self._finish_unsuccessful_saliency(
                 message=_SALIENCY_COMPUTE_START_FAILED_MESSAGE,
                 attempt_key=attempt_key,
                 current_widget=current_widget,
@@ -1911,6 +1899,7 @@ class VisualizationPanel(BasePanel):
         self._native_render_bindings[widget] = _NativeRenderBinding(
             generation, operation_id, publication.request, display_key
         )
+        self._release_render_job_operation(operation_id)
         self._set_saliency_render_status(
             widget,
             "running",
@@ -2016,7 +2005,13 @@ class VisualizationPanel(BasePanel):
         self._query_port.finish_saliency_render(
             normalized_operation_id, phase, message=message
         )
+        self._release_render_job_operation(normalized_operation_id)
         return True
+
+    def _release_render_job_operation(self, operation_id: str) -> None:
+        job = self._saliency_render_job
+        if job is not None and job.operation_id == operation_id:
+            job.operation_id = None
 
     def _on_lazy_saliency_configured(
         self,
@@ -2029,7 +2024,7 @@ class VisualizationPanel(BasePanel):
         auto_accept_resource_warning: bool = False,
     ) -> InteractionOutcome:
         fail = partial(
-            self._finish_saliency_compute_failure,
+            self._finish_unsuccessful_saliency,
             attempt_key=attempt_key,
             current_widget=current_widget,
         )
@@ -2088,18 +2083,13 @@ class VisualizationPanel(BasePanel):
         auto_accept_resource_warning: bool,
     ) -> InteractionOutcome:
         """Ask once, then replay only the exact backend-issued saliency receipt."""
-        fail = partial(
-            self._finish_saliency_compute_failure,
-            attempt_key=attempt_key,
-            current_widget=current_widget,
-        )
-        cancel = partial(
-            self._finish_saliency_compute_cancelled,
+        finish = partial(
+            self._finish_unsuccessful_saliency,
             attempt_key=attempt_key,
             current_widget=current_widget,
         )
         if result.error_type is ErrorType.CANCELLED:
-            return cancel()
+            return finish(message="Saliency computation was cancelled.", cancelled=True)
         logger.error(
             "Saliency compute command failed: %s",
             result.error_message or result.message,
@@ -2112,7 +2102,7 @@ class VisualizationPanel(BasePanel):
         preflight = self._saliency_resource_preflight_from_result(result)
         if preflight is not None and preflight.risk_level == "blocking":
             message = preflight.message or result.message
-            fail(message=message)
+            finish(message=message)
             show_alert(
                 self,
                 severity=AlertSeverity.CRITICAL,
@@ -2121,9 +2111,9 @@ class VisualizationPanel(BasePanel):
             )
             return InteractionOutcome.blocked(message)
         if result.error_type is not ErrorType.CONFIRMATION_REQUIRED:
-            return fail(message=_SALIENCY_COMPUTE_FAILED_MESSAGE)
+            return finish(message=_SALIENCY_COMPUTE_FAILED_MESSAGE)
         if resource_confirmation_replayed:
-            return fail(message=_SALIENCY_RESOURCE_RECEIPT_REJECTED_MESSAGE)
+            return finish(message=_SALIENCY_RESOURCE_RECEIPT_REJECTED_MESSAGE)
         if (
             retry is None
             or attempt_key is None
@@ -2133,7 +2123,7 @@ class VisualizationPanel(BasePanel):
             or preflight.challenge is None
             or preflight.challenge.command_name != "saliency"
         ):
-            return fail(message=_SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE)
+            return finish(message=_SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE)
         message = preflight.message or result.message
         if not auto_accept_resource_warning and not ask_confirmation(
             self,
@@ -2143,7 +2133,10 @@ class VisualizationPanel(BasePanel):
             confirm_text="Continue",
             cancel_text="Cancel",
         ):
-            return cancel(message=_SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE)
+            return finish(
+                message=_SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
+                cancelled=True,
+            )
         if not retry(resource_preflight_token=preflight.challenge.challenge_id):
             return InteractionOutcome.failed(_SALIENCY_COMPUTE_START_FAILED_MESSAGE)
         return InteractionOutcome.accepted(message)
@@ -2169,7 +2162,7 @@ class VisualizationPanel(BasePanel):
         logger.error(
             "Saliency compute worker failed: %s\n%s", *worker_error_details(error)
         )
-        self._finish_saliency_compute_failure(
+        self._finish_unsuccessful_saliency(
             message=_SALIENCY_COMPUTE_FAILED_MESSAGE,
             attempt_key=attempt_key,
             current_widget=current_widget,
@@ -2183,45 +2176,31 @@ class VisualizationPanel(BasePanel):
         else:
             self._saliency_compute_attempted.discard(attempt_key)
 
-    def _restore_saliency_action(
-        self, phase: str, message: str, attempt_key: tuple[object, ...] | None
-    ) -> None:
-        """Release the current operation and make its request retryable."""
-        self._set_saliency_compute_terminal_phase(phase)
-        self._release_saliency_attempt(attempt_key)
-        if hasattr(self, "saliency_action_bar"):
-            self.saliency_action_title.setText(f"Saliency compute {phase}")
-            self.saliency_action_detail.setText(message)
-            self.saliency_action_bar.setVisible(True)
-        self._set_saliency_action_busy(False)
-
-    def _finish_saliency_compute_failure(
+    def _finish_unsuccessful_saliency(
         self,
         *,
         message: str,
         attempt_key: tuple[object, ...] | None,
-        current_widget,
+        current_widget: _SaliencyView | None,
+        cancelled: bool = False,
     ) -> InteractionOutcome:
-        """Restore a retryable, visibly failed saliency action."""
-        self._restore_saliency_action("failed", message, attempt_key)
+        """Restore the retryable action and keep cancellation distinct from failure."""
+        phase = "cancelled" if cancelled else "failed"
+        self._set_saliency_compute_terminal_phase(phase)
+        self._release_saliency_attempt(attempt_key)
+        self.saliency_action_title.setText(f"Saliency compute {phase}")
+        self.saliency_action_detail.setText(message)
+        self.saliency_action_bar.setVisible(True)
+        self._set_saliency_action_busy(False)
         if current_widget is not None:
-            current_widget.show_error(message)
+            if cancelled:
+                current_widget.show_message(message)
+            else:
+                current_widget.show_error(message)
         show_status_message(self, message)
+        if cancelled:
+            return InteractionOutcome.cancelled(message)
         return InteractionOutcome.failed(message)
-
-    def _finish_saliency_compute_cancelled(
-        self,
-        *,
-        message: str = "Saliency computation was cancelled.",
-        attempt_key: tuple[object, ...] | None,
-        current_widget,
-    ) -> InteractionOutcome:
-        """Restore the retryable action without presenting cancellation as failure."""
-        self._restore_saliency_action("cancelled", message, attempt_key)
-        if current_widget is not None:
-            current_widget.show_message(message)
-        show_status_message(self, message)
-        return InteractionOutcome.cancelled(message)
 
     def saliency_settings_generation(self) -> int | None:
         """Identify the publication whose selected run or cohort can use settings."""
@@ -2557,12 +2536,8 @@ class VisualizationPanel(BasePanel):
                     if cancelled
                     else InteractionOutcome.failed(message)
                 )
-                finish = (
-                    self._finish_saliency_compute_cancelled
-                    if cancelled
-                    else self._finish_saliency_compute_failure
-                )
-                finish(
+                self._finish_unsuccessful_saliency(
+                    cancelled=cancelled,
                     message=message,
                     attempt_key=None,
                     current_widget=self._current_saliency_view(),
@@ -2751,24 +2726,19 @@ class VisualizationPanel(BasePanel):
 
         def accept_result(result: CommandResult | None) -> InteractionOutcome | None:
             if self._active_application_summary_request is not request:
-                if on_ready is not None:
-                    return InteractionOutcome.cancelled(
-                        _SALIENCY_RESULTS_CHANGED_DETAIL
-                    )
-                return None
+                return (
+                    InteractionOutcome.cancelled(_SALIENCY_RESULTS_CHANGED_DETAIL)
+                    if on_ready is not None
+                    else None
+                )
             self._active_application_summary_request = None
-            self._application_summary_dirty = not self._accept_application_query_result(
-                result,
-                publication,
-            )
+            self._accept_application_query_result(result, publication)
             if not self._application_summary_dirty:
                 self.update_panel()
             return self._resume_summary_action(on_ready)
 
-        def accept_error(error: tuple) -> None:
-            if self._active_application_summary_request is not request:
-                return
-            logger.error("Visualization background query raised: %s", error)
+        def accept_error(_error: tuple) -> None:
+            # The command runner logs the exception before delivering it.
             accept_result(None)
 
         started = execute_application_command_async(
@@ -2782,7 +2752,7 @@ class VisualizationPanel(BasePanel):
         )
         if not started and self._active_application_summary_request is request:
             self._active_application_summary_request = None
-            self._settle_application_query_failure(publication)
+            self._settle_application_query(publication)
         return started
 
     def _resume_summary_action(
@@ -2798,20 +2768,25 @@ class VisualizationPanel(BasePanel):
             return InteractionOutcome.blocked(self._application_query_message())
         return on_ready()
 
-    def _settle_application_query_failure(
+    def _settle_application_query(
         self,
         publication: ApplicationViewPublication,
+        result: CommandResult | None = None,
     ) -> None:
-        """Publish one stable failure when a summary worker cannot complete."""
+        """Commit either a coherent reply or a stable failure without retrying."""
         message = _SALIENCY_PUBLICATION_UNAVAILABLE_MESSAGE
-        self.last_application_query = CommandResult.failure_result(
-            command_name="visualize",
-            message=message,
-            state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
+        self.last_application_query = (
+            result
+            if result is not None
+            else CommandResult.failure_result(
+                command_name="visualize",
+                message=message,
+                state=publication.state,
+                changed_state=ChangedState(),
+                error_type=ErrorType.PRECONDITION,
+                recoverable=True,
+                error_message=message,
+            )
         )
         self._application_summary_dirty = False
 
@@ -2819,22 +2794,17 @@ class VisualizationPanel(BasePanel):
         self,
         result: CommandResult | None,
         publication: ApplicationViewPublication,
-    ) -> bool:
-        """Accept only a summary coherently paired with its publication."""
+    ) -> None:
+        """Never mix stale Fold Set placeholders with current coverage."""
         self._refresh_application_publication()
         current = self._application_view_publication
         if result is None or result.failed:
-            # A rejection or worker error belongs to the requested generation.
-            # It cannot settle a newer catalog that still needs its own read.
-            if current is None or current.generation == publication.generation:
-                if result is None:
-                    self._settle_application_query_failure(publication)
-                    return True
-                if not is_stale_publication_result(result):
-                    self.last_application_query = result
-                    return True
+            # A failure can settle only the generation we asked about.
+            stale = is_stale_publication_result(result) or (
+                current is not None and current.generation != publication.generation
+            )
         else:
-            generation = (getattr(result, "diagnostics", None) or {}).get(
+            generation = (result.diagnostics or {}).get(
                 "visualization_publication_generation"
             )
             if (
@@ -2845,20 +2815,17 @@ class VisualizationPanel(BasePanel):
                 or not isinstance(generation, int)
                 or generation < 1
             ):
-                # Malformed summaries are stable failures. Retrying would loop.
-                self._settle_application_query_failure(current or publication)
-                return True
-            if current.generation == generation:
-                self.last_application_query = result
-                return True
+                self._settle_application_query(current or publication)
+                return
+            stale = current.generation != generation
 
-        # A nested query can observe a newer publication before Qt delivers it.
-        # Never mix stale Fold Set placeholders with current coverage.
+        if not stale:
+            self._settle_application_query(publication, result)
+            return
         self.last_application_query = None
         self._application_summary_dirty = True
         if current is not None:
             self._application_render_ledger.queue(current)
-        return False
 
     def _application_query_message(self) -> str:
         result = self.last_application_query

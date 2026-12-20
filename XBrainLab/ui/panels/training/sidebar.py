@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from PyQt6.QtCore import QEvent, QTimer
@@ -35,6 +36,7 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightContractError,
     ResourcePreflightView,
 )
+from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.state import has_validation_samples
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
@@ -294,7 +296,7 @@ class TrainingSidebar(PanelSidebar):
 
     @staticmethod
     def _resource_preflight_from_command_result(
-        result: Any,
+        result: CommandResult,
     ) -> ResourcePreflightView | None:
         """Read the sole typed UI view from backend-owned diagnostics."""
         diagnostics = getattr(result, "diagnostics", {}) or {}
@@ -780,11 +782,7 @@ class TrainingSidebar(PanelSidebar):
         if query_port is None or self._training_resource_preview_shutdown_requested:
             return False
 
-        # Supersede the prior draft even if submitting this one fails.
-        self._training_resource_preview_timer.stop()
-        self._training_resource_preview_active_task = None
-        self._training_resource_preview_token += 1
-        token = self._training_resource_preview_token
+        token = self._invalidate_training_preview()
         submit = getattr(query_port, "begin_training_resource_preview", None)
         if not callable(submit):
             logger.info("Training resource preview query is unavailable.")
@@ -805,14 +803,19 @@ class TrainingSidebar(PanelSidebar):
         self._training_resource_preview_timer.start()
         return True
 
+    def _invalidate_training_preview(self) -> int:
+        """Supersede a draft before resubmission, including a failed submission."""
+        self._training_resource_preview_timer.stop()
+        self._training_resource_preview_active_task = None
+        self._training_resource_preview_token += 1
+        return self._training_resource_preview_token
+
     def _poll_training_resource_preview(self) -> None:
         """Deliver only the latest backend ticket on the GUI thread."""
         task = self._training_resource_preview_active_task
         if task is None or not task.ticket.done:
             return
-        self._training_resource_preview_timer.stop()
-        self._training_resource_preview_active_task = None
-        token = self._training_resource_preview_token
+        token = self._invalidate_training_preview()
         try:
             result = task.ticket.result(timeout=0.0)
         except Exception as exc:
@@ -831,9 +834,7 @@ class TrainingSidebar(PanelSidebar):
         if self._training_resource_preview_shutdown_requested:
             return
         self._training_resource_preview_shutdown_requested = True
-        self._training_resource_preview_token += 1
-        self._training_resource_preview_timer.stop()
-        self._training_resource_preview_active_task = None
+        self._invalidate_training_preview()
         query_port = self._panel_port("_query_port")
         begin_shutdown = getattr(
             query_port,
@@ -961,7 +962,6 @@ class TrainingSidebar(PanelSidebar):
     def _dispatch_start_training(
         self,
         *,
-        resource_preflight_confirmed: bool = False,
         resource_preflight_token: str | None = None,
         unknown_retried: bool = False,
         expected_publication_generation: int | None = None,
@@ -969,16 +969,9 @@ class TrainingSidebar(PanelSidebar):
         """Dispatch one backend-owned training attempt outside the GUI thread."""
         command = TrainCommand(
             confirmed=True,
-            resource_preflight_confirmed=resource_preflight_confirmed,
+            resource_preflight_confirmed=resource_preflight_token is not None,
             resource_preflight_token=resource_preflight_token,
         )
-
-        def _handle_result(result) -> None:
-            self._handle_start_training_result(
-                result,
-                unknown_retried=unknown_retried,
-                expected_publication_generation=(expected_publication_generation),
-            )
 
         def _handle_error(error: tuple) -> None:
             self._show_status("Training could not start · Check settings")
@@ -990,19 +983,19 @@ class TrainingSidebar(PanelSidebar):
 
         self._show_status("Preparing data split")
 
-        def operation_callback(operation_id: str) -> None:
-            self._training_operation_presenter.bind(
-                operation_id,
-                stage="Preparing training",
-            )
-
         started = self._execute_action_async(
             command,
-            on_result=_handle_result,
+            on_result=partial(
+                self._handle_start_training_result,
+                unknown_retried=unknown_retried,
+                expected_publication_generation=expected_publication_generation,
+            ),
             on_error=_handle_error,
             busy_target=self,
             expected_publication_generation=expected_publication_generation,
-            on_operation_started=operation_callback,
+            on_operation_started=partial(
+                self._training_operation_presenter.bind, stage="Preparing training"
+            ),
         )
         if started:
             return True
@@ -1015,7 +1008,7 @@ class TrainingSidebar(PanelSidebar):
 
     def _handle_start_training_result(
         self,
-        result: Any,
+        result: CommandResult,
         *,
         unknown_retried: bool,
         expected_publication_generation: int | None = None,
@@ -1036,70 +1029,18 @@ class TrainingSidebar(PanelSidebar):
             return
 
         preflight = self._resource_preflight_from_command_result(result)
-        risk_level = preflight.risk_level if preflight is not None else None
-        confirmation_required = result.error_type is ErrorType.CONFIRMATION_REQUIRED
-
-        if confirmation_required and preflight is not None:
-            if risk_level == RISK_UNKNOWN and not unknown_retried:
-                self._show_status("Rechecking training resources...")
-                self._dispatch_start_training(
-                    unknown_retried=True,
-                    expected_publication_generation=(expected_publication_generation),
-                )
-                return
-            if ask_confirmation(
-                self,
-                severity=AlertSeverity.WARNING,
-                title="Training Resource Check",
-                message=(
-                    training_resource_message(preflight)
-                    + "\n\nContinue starting training?"
-                ),
-                confirm_text="Continue",
-                cancel_text="Cancel",
-            ):
-                challenge = preflight.challenge
-                if challenge is None:
-                    self._show_status("Training could not start · Recheck resources")
-                    show_error(
-                        self,
-                        "Training Resource Check",
-                        "XBrainLab could not verify this resource warning. "
-                        "Run the training check again before continuing.",
-                    )
-                    return
-                self._dispatch_start_training(
-                    resource_preflight_confirmed=True,
-                    resource_preflight_token=challenge.challenge_id,
-                    unknown_retried=True,
-                    expected_publication_generation=(expected_publication_generation),
-                )
-            else:
-                discard = self._execute_action(
-                    DiscardTrainingPreparationCommand(
-                        resource_preflight_token=(
-                            preflight.challenge.challenge_id
-                            if preflight.challenge is not None
-                            else None
-                        ),
-                    ),
-                    **(
-                        {
-                            "expected_publication_generation": (
-                                expected_publication_generation
-                            )
-                        }
-                        if expected_publication_generation is not None
-                        else {}
-                    ),
-                )
-                if discard is not None and not discard.failed:
-                    self._show_status("Training start cancelled")
-                else:
-                    self._show_status("Training cancellation could not be verified")
+        if (
+            result.error_type is ErrorType.CONFIRMATION_REQUIRED
+            and preflight is not None
+        ):
+            self._review_training_resource_warning(
+                preflight,
+                expected_publication_generation,
+                unknown_retried=unknown_retried,
+            )
             return
 
-        if risk_level == RISK_BLOCKING and preflight is not None:
+        if preflight is not None and preflight.risk_level == RISK_BLOCKING:
             self._show_training_resource_blocking_dialog(
                 training_resource_message(preflight),
             )
@@ -1113,16 +1054,63 @@ class TrainingSidebar(PanelSidebar):
             f"Failed to start training: {result.message}",
         )
 
+    def _review_training_resource_warning(
+        self,
+        preflight: ResourcePreflightView,
+        generation: int | None,
+        *,
+        unknown_retried: bool,
+    ) -> None:
+        """Recheck, confirm or discard only the preparation the user reviewed."""
+        retry = partial(
+            self._dispatch_start_training,
+            expected_publication_generation=generation,
+            unknown_retried=True,
+        )
+        if preflight.risk_level == RISK_UNKNOWN and not unknown_retried:
+            self._show_status("Rechecking training resources...")
+            retry()
+            return
+
+        token = preflight.challenge.challenge_id if preflight.challenge else None
+        if not ask_confirmation(
+            self,
+            severity=AlertSeverity.WARNING,
+            title="Training Resource Check",
+            message=training_resource_message(preflight)
+            + "\n\nContinue starting training?",
+            confirm_text="Continue",
+            cancel_text="Cancel",
+        ):
+            discard = self._execute_action(
+                DiscardTrainingPreparationCommand(resource_preflight_token=token),
+                expected_publication_generation=generation,
+            )
+            self._show_status(
+                "Training start cancelled"
+                if discard is not None and not discard.failed
+                else "Training cancellation could not be verified"
+            )
+            return
+        if token is None:
+            self._show_status("Training could not start · Recheck resources")
+            show_error(
+                self,
+                "Training Resource Check",
+                "XBrainLab could not verify this resource warning. "
+                "Run the training check again before continuing.",
+            )
+            return
+        retry(resource_preflight_token=token)
+
     def _training_start_ack_is_current(self) -> bool:
         """Reject a command acknowledgement superseded by typed terminal truth."""
         publication = self._application_publication()
-        if publication is None:
-            return False
-        if not bool(getattr(publication, "usable", False)):
-            return False
-        training = getattr(getattr(publication, "state", None), "training", None)
-        outcome = getattr(training, "terminal_outcome", None)
-        return outcome is not None and not bool(getattr(outcome, "is_terminal", True))
+        return (
+            publication is not None
+            and publication.usable
+            and not publication.state.training.terminal_outcome.is_terminal
+        )
 
     def stop_training(self):
         """Request ApplicationService to stop the current training run."""
@@ -1171,18 +1159,11 @@ class TrainingSidebar(PanelSidebar):
         """
         try:
             publication = self._application_publication()
-            if publication is None:
-                show_warning(
-                    self,
-                    "Clear History Blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                return
             clear_capability = published_capability(
                 publication,
                 CommandName.CLEAR_TRAINING_HISTORY,
             )
-            if clear_capability is None:
+            if publication is None or clear_capability is None:
                 show_warning(
                     self,
                     "Clear History Blocked",

@@ -70,6 +70,10 @@ from XBrainLab.backend.training.option import (
     TrainingOption,
     class_map_fingerprint,
 )
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingTerminalOutcome,
+)
 from XBrainLab.ui.application_capabilities import (
     CommandReviewContext,
 )
@@ -159,10 +163,8 @@ def _training_preflight(
 
 
 @pytest.fixture
-def preview_runtime():
-    study = Study()
-    study.data_manager.epoch_data = _positive_epoch_data()
-    runtime = get_application_service(study)
+def preview_runtime(epoch_sidebar):
+    runtime = get_application_service(epoch_sidebar.panel._query_port.study)
     generation = runtime.get_view_publication().generation
     drafts = [
         TrainingResourcePreviewRequest(
@@ -180,7 +182,6 @@ def preview_runtime():
         yield runtime, drafts
     finally:
         assert runtime.training_resource_preview.close(timeout=2.0)
-        runtime.close()
 
 
 def _resource_preview_result(
@@ -200,11 +201,12 @@ def _resource_preview_result(
 
 
 def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
-    sidebar,
+    epoch_sidebar,
     qtbot,
     preview_runtime,
     monkeypatch,
 ):
+    sidebar = epoch_sidebar
     first_started = threading.Event()
     release_first = threading.Event()
     requests: list[TrainingResourcePreviewRequest] = []
@@ -217,7 +219,6 @@ def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
         return _resource_preview_result(request)
 
     runtime, drafts = preview_runtime
-    monkeypatch.setattr(sidebar.panel, "_query_port", runtime)
     monkeypatch.setattr(runtime.training_commands, "get_resource_preview", get_preview)
     delivered: list[list[TrainingResourcePreviewResult]] = [[], [], []]
 
@@ -246,20 +247,20 @@ def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
 
 
 def test_failed_resource_preview_replacement_drops_completed_older_draft(
-    sidebar,
+    epoch_sidebar,
     qtbot,
     preview_runtime,
     monkeypatch,
 ):
+    sidebar = epoch_sidebar
     port, drafts = preview_runtime
-    monkeypatch.setattr(sidebar.panel, "_query_port", port)
     monkeypatch.setattr(
         port.training_commands,
         "get_resource_preview",
         lambda request, _context: _resource_preview_result(request),
     )
     coordinator = port.training_resource_preview
-    delivered = []
+    delivered: list[TrainingResourcePreviewResult] = []
     assert sidebar._dispatch_training_resource_preview(drafts[0], delivered.append)
     with patch.object(
         port, "begin_training_resource_preview", side_effect=RuntimeError
@@ -689,39 +690,41 @@ def test_duplicate_late_train_results_cannot_overwrite_terminal_publication(side
 
 
 @pytest.mark.parametrize(
-    ("usable", "is_terminal", "expected"),
+    ("usable", "state", "expected"),
     [
-        (True, True, []),
-        (True, False, [call("Training started")]),
-        (False, False, []),
-        (True, None, []),
+        (True, TrainingOutcomeState.COMPLETED, ""),
+        (True, TrainingOutcomeState.FAILED, ""),
+        (True, TrainingOutcomeState.CANCELLED, ""),
+        (True, TrainingOutcomeState.RUNNING, "Training started"),
+        (False, TrainingOutcomeState.RUNNING, ""),
+        (True, None, ""),
     ],
-    ids=["terminal", "running", "unusable", "missing"],
 )
 def test_train_ack_only_reports_started_for_nonterminal_publication(
-    sidebar, usable, is_terminal, expected
+    sidebar, usable, state, expected
 ):
-    publication = SimpleNamespace(
-        usable=usable,
-        state=SimpleNamespace(
-            training=SimpleNamespace(
-                terminal_outcome=SimpleNamespace(is_terminal=is_terminal),
-            ),
-        ),
-    )
+    publication = sidebar._application_publication()
+    if state is None:
+        sidebar.panel._publication_port = None
+    else:
+        training = replace(
+            publication.state.training, terminal_outcome=TrainingTerminalOutcome(state)
+        )
+        current = replace(
+            publication,
+            verified=usable,
+            state=replace(publication.state, training=training),
+        )
+        sidebar.panel._publication_port = SimpleNamespace(
+            get_view_publication=lambda: current
+        )
 
-    with (
-        patch.object(
-            sidebar,
-            "_application_publication",
-            return_value=publication if is_terminal is not None else None,
-        ),
-        patch.object(sidebar, "_show_status") as show_status,
-        patch.object(sidebar, "check_ready_to_train") as check_ready,
-    ):
+    bar = sidebar.panel.window().statusBar()
+    bar.clearMessage()
+    with patch.object(sidebar, "check_ready_to_train") as check_ready:
         _deliver_start_ack(sidebar)
 
-    assert show_status.call_args_list == expected
+    assert bar.currentMessage() == expected
     check_ready.assert_not_called()
 
 
@@ -1175,11 +1178,14 @@ def test_start_training_warning_without_receipt_fails_closed(sidebar, train_disp
 
 
 def test_start_training_unknown_retries_once_before_prompt(sidebar, train_dispatch):
-    unknown = _training_preflight(vram_risk=RISK_UNKNOWN)
+    receipt = "unknown-receipt"
+    unknown = _training_preflight(vram_risk=RISK_UNKNOWN, confirmation_token=receipt)
+    service = get_application_service(sidebar.panel._action_port.study)
     with (
         patch.object(
             sidebar_module, "ask_confirmation", return_value=False
         ) as question,
+        patch.object(service, "execute", wraps=service.execute) as dispatch,
     ):
         sidebar.start_training_ui_action()
         first_unknown = _training_result(
@@ -1192,6 +1198,12 @@ def test_start_training_unknown_retries_once_before_prompt(sidebar, train_dispat
     assert len(train_dispatch) == 2
     assert all(not item.args[1].resource_preflight_confirmed for item in train_dispatch)
     question.assert_called_once()
+    dispatch.assert_called_once_with(
+        sidebar_module.DiscardTrainingPreparationCommand(
+            resource_preflight_token=receipt
+        ),
+        expected_publication_generation=61,
+    )
 
 
 def test_start_training_async_failure_uses_existing_error_surface(
@@ -1399,13 +1411,14 @@ def test_missing_review_blocks_even_an_enabled_action(
     assert published.effective_capabilities.get(command) == enabled
     with (
         patch.object(sidebar_module, missing, return_value=None),
-        patch.object(sidebar, "_dispatch_start_training") as dispatch,
-        patch.object(sidebar_module, "execute_application_command") as execute,
+        patch.object(
+            get_application_service(sidebar.panel._action_port.study), "execute"
+        ) as execute,
     ):
         getattr(sidebar, action)()
 
     execute.assert_not_called()
-    dispatch.assert_not_called()
+    assert sidebar._training_operation_presenter.active_operation_id is None
     [alert] = modal_alerts
     assert alert[1] is AlertSeverity.WARNING
 

@@ -192,6 +192,24 @@ def test_training_panel_acknowledges_unrelated_publication_without_redraw(
         update_panel.assert_not_called()
 
 
+def test_direct_refresh_uses_one_publication_for_controls_history_and_commit(
+    training_panel,
+):
+    panel, ports, query = training_panel
+    first = replace(ports.publication, training_history=(_history_row(),))
+    next_revision = _terminal(first, (), TrainingOutcomeState.COMPLETED)
+    with patch.object(
+        ports, "get_view_publication", side_effect=[first, next_revision]
+    ):
+        panel.update_panel()
+        assert table_item(panel.history_table, 0, 3).text() == "Running"
+        assert panel._last_application_revision == first.revision
+        panel.update_panel()
+        assert panel.history_table.rowCount() == 0
+        assert panel._last_application_revision == next_revision.revision
+    query.assert_not_called()
+
+
 def test_training_panel_reads_history_from_matching_publication(training_panel):
     panel, ports, query_history = training_panel
     query_history.side_effect = AssertionError("must not read mutable state")
@@ -410,6 +428,29 @@ def test_training_panel_delayed_transient_tick_keeps_terminal_render_idempotent(
     assert panel.log_text.toPlainText() == before_log
     assert panel.current_plotting_identity == before_identity
     assert panel.sidebar.btn_stop.isEnabled() is False
+
+
+@pytest.mark.parametrize("embedded", [True, False], ids=["published", "queried"])
+def test_history_fallback_preserves_detached_metrics(training_panel, embedded):
+    panel, ports, query = training_panel
+    row = _history_row()
+    if embedded:
+        ports.publication = replace(ports.publication, training_history=(row,))
+    else:
+        query.return_value = _history_result(row)
+    panel.update_panel()
+
+    row["metrics"]["train"]["accuracy"][0] = 0.19
+    ports.publication = _terminal(
+        ports.publication, None, TrainingOutcomeState.CANCELLED
+    )
+    query.return_value = _history_failure("busy")
+    panel.update_panel()
+
+    assert table_item(panel.history_table, 0, 3).text() == "Stopped"
+    assert table_item(panel.history_table, 0, 6).text() == "0.70%"
+    assert panel.tab_acc.train_vals == [0.7]
+    assert row["status"] == "Running"
 
 
 def test_training_panel_terminal_fallback_only_applies_while_history_is_unavailable(

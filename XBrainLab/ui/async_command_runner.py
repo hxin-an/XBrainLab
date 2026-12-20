@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar
 
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThreadPool, pyqtSlot
@@ -15,127 +15,7 @@ from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, worker_error_details
 
-
-class AsyncCommandDelivery(QObject):
-    """Deliver callbacks only while the owning Qt context remains usable."""
-
-    def __init__(
-        self,
-        *,
-        context: Any,
-        command: Command,
-        on_result: Callable[[CommandResult], None],
-        on_error: Callable[[tuple], None] | None,
-        allow_during_shutdown: bool,
-        parent: QObject | None,
-    ) -> None:
-        super().__init__(parent)
-        self._context = context
-        self._command = command
-        self._on_result = on_result
-        self._on_error = on_error
-        self._allow_during_shutdown = allow_during_shutdown
-
-    def _can_deliver(self) -> bool:
-        return not qt_object_deleted(self._context) and (
-            self._allow_during_shutdown or not context_is_closing(self._context)
-        )
-
-    @pyqtSlot(object)
-    def handle_result(self, result: CommandResult) -> None:
-        """Deliver one result on the receiver's GUI thread."""
-        if not self._can_deliver():
-            return
-        try:
-            self._on_result(result)
-        except Exception:
-            logger.exception("Async command result callback failed")
-
-    @pyqtSlot(tuple)
-    def handle_error(self, error: tuple) -> None:
-        """Log and deliver one worker error while the receiver is alive."""
-        message, formatted_traceback = worker_error_details(error)
-        logger.error(
-            "Async application command failed: %s: %s",
-            self._command.name,
-            message,
-        )
-        if formatted_traceback:
-            logger.debug(
-                "Async application command traceback:\n%s",
-                formatted_traceback,
-            )
-        if self._on_error is not None and self._can_deliver():
-            try:
-                self._on_error(error)
-            except Exception:
-                logger.exception("Async command error callback failed")
-
-
-class AsyncCommandCleanup(QObject):
-    """Serialize outcome delivery and cleanup independently from UI deletion."""
-
-    def __init__(self, finish: Callable[[], None]) -> None:
-        super().__init__()
-        self._finish = finish
-        self._delivery: AsyncCommandDelivery | None = None
-        self._outcome_in_progress = False
-        self._finish_pending = False
-        self._finished = False
-
-    def bind_delivery(self, delivery: AsyncCommandDelivery) -> None:
-        """Bind the disposable screen receiver before worker signals are connected."""
-        self._delivery = delivery
-
-    @pyqtSlot(object)
-    def handle_result(self, result: CommandResult) -> None:
-        """Deliver a result before allowing the worker to settle cleanup."""
-        self._deliver(lambda delivery: delivery.handle_result(result))
-
-    @pyqtSlot(tuple)
-    def handle_error(self, error: tuple) -> None:
-        """Deliver an error before allowing the worker to settle cleanup."""
-        self._deliver(lambda delivery: delivery.handle_error(error))
-
-    @pyqtSlot()
-    def handle_finished(self) -> None:
-        """Release ownership after any nested outcome callback has returned."""
-        if self._finished:
-            return
-        if self._outcome_in_progress:
-            self._finish_pending = True
-            return
-        self._finish_now()
-
-    def _deliver(
-        self,
-        callback: Callable[[AsyncCommandDelivery], None],
-    ) -> None:
-        if self._finished:
-            return
-        self._outcome_in_progress = True
-        try:
-            delivery = self._delivery
-            if delivery is not None and not qt_object_deleted(delivery):
-                callback(delivery)
-        finally:
-            self._outcome_in_progress = False
-            if self._finish_pending:
-                self._finish_now()
-
-    def _finish_now(self) -> None:
-        if self._finished:
-            return
-        self._finished = True
-        self._finish_pending = False
-        self._delivery = None
-        finish = self._finish
-        self._finish = lambda: None
-        try:
-            finish()
-        finally:
-            if not qt_object_deleted(self):
-                self.deleteLater()
+_Outcome = TypeVar("_Outcome")
 
 
 class AsyncCommandRegistry:
@@ -204,49 +84,97 @@ class AsyncBusyStateCoordinator:
             return self._counts.get(id(target), 0)
 
 
-class AsyncCommandHandle:
-    """Retain one worker and its Qt receivers until terminal cleanup."""
+class AsyncCommandHandle(QObject):
+    """Receive worker signals on the GUI thread even after the screen closes.
+
+    The registry retains this parentless receiver until finished. Only screen
+    callbacks depend on the lifetime of the context. A nested event loop may
+    deliver finished while the result callback is still preparing a retry.
+    """
 
     def __init__(
         self,
-        *,
-        context: Any,
+        runner: QtApplicationCommandRunner,
         worker: Worker | PythonThreadWorker,
-        registry: AsyncCommandRegistry,
+        busy_acquired: bool,
     ) -> None:
-        self.context = context
+        super().__init__()
+        self.context = runner.context
         self.worker = worker
-        self.registry = registry
-        self.finished = False
-        self._registered = False
-        self._receivers: list[QObject] = []
+        self._busy_acquired = busy_acquired
+        self._runner = runner
+        self._outcome_received = False
+        self._delivering = False
+        self._finished = False
 
-    def register(self) -> None:
-        # Mark ownership before invoking an injected registry. If registration
-        # appends and then raises, ``finish`` can still roll the handle back.
-        self._registered = True
-        try:
-            self.registry.register(self)
-        except Exception:
-            self.registry.release(self)
-            self._registered = False
-            raise
+    @pyqtSlot(object)
+    def handle_result(self, result: CommandResult) -> None:
+        self._deliver(self._runner.on_result, result)
 
-    def retain(self, receiver: QObject) -> None:
-        self._receivers.append(receiver)
+    @pyqtSlot(tuple)
+    def handle_error(self, error: tuple) -> None:
+        message, formatted_traceback = worker_error_details(error)
+        logger.error(
+            "Async application command failed: %s: %s",
+            self._runner.command.name,
+            message,
+        )
+        if formatted_traceback:
+            logger.debug(
+                "Async application command traceback:\n%s", formatted_traceback
+            )
+        self._deliver(self._runner.on_error, error)
 
-    def finish(self) -> None:
-        if self.finished:
+    def _deliver(
+        self, callback: Callable[[_Outcome], None] | None, outcome: _Outcome
+    ) -> None:
+        if self._finished or self._outcome_received:
             return
-        self.finished = True
-        for receiver in tuple(self._receivers):
-            if not qt_object_deleted(receiver):
-                with suppress(RuntimeError):
-                    receiver.deleteLater()
-        self._receivers.clear()
-        if self._registered:
-            self.registry.release(self)
-            self._registered = False
+        self._outcome_received = True
+        if (
+            callback is None
+            or qt_object_deleted(self.context)
+            or (
+                not self._runner.allow_during_shutdown
+                and context_is_closing(self.context)
+            )
+        ):
+            return
+        self._delivering = True
+        try:
+            callback(outcome)
+        except Exception:
+            logger.exception("Async command outcome callback failed")
+        finally:
+            self._delivering = False
+            if self._finished:
+                self._complete()
+
+    @pyqtSlot()
+    def handle_finished(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if not self._delivering:
+            self._complete()
+
+    def _complete(self) -> None:
+        try:
+            if self._runner.on_finished is not None:
+                self._runner.on_finished()
+        except Exception:
+            logger.exception("Async command finished callback failed")
+        finally:
+            self.release()
+
+    def release(self) -> None:
+        """Roll back partial registration or release the completed command."""
+        self._finished = True
+        if self._busy_acquired:
+            self._runner.release_busy()
+            self._busy_acquired = False
+        self._runner.registry.release(self)
+        self.deleteLater()
 
 
 _APPLICATION_COMMAND_REGISTRY = AsyncCommandRegistry()
@@ -272,9 +200,6 @@ class QtApplicationCommandRunner:
         on_finished: Callable[[], None] | None = None,
         busy_target: Any | None,
         allow_during_shutdown: bool,
-        delivery_factory: Callable[..., AsyncCommandDelivery] | None = None,
-        cleanup_factory: Callable[[Callable[[], None]], AsyncCommandCleanup]
-        | None = None,
         thread_pool_factory: Callable[[], QThreadPool | None] | None = None,
         worker_factory: Callable[[Callable[[], CommandResult]], Worker] | None = None,
         python_thread_name: str | None = None,
@@ -288,8 +213,6 @@ class QtApplicationCommandRunner:
         self.on_finished = on_finished
         self.busy_target = busy_target if busy_target is not None else context
         self.allow_during_shutdown = allow_during_shutdown
-        self.delivery_factory = delivery_factory or AsyncCommandDelivery
-        self.cleanup_factory = cleanup_factory or AsyncCommandCleanup
         self.thread_pool_factory = thread_pool_factory or QThreadPool.globalInstance
         self.worker_factory = worker_factory or Worker
         self.python_thread_name = python_thread_name
@@ -297,82 +220,30 @@ class QtApplicationCommandRunner:
 
     def start(self) -> bool:
         """Prepare and start one worker, rolling back all partial ownership."""
-        target = self.busy_target
-        busy_acquired = False
-        worker: Worker | PythonThreadWorker | None = None
         handle: AsyncCommandHandle | None = None
-        worker_finished = False
-
-        def finish_worker() -> None:
-            nonlocal worker_finished
-            if worker_finished:
-                return
-            worker_finished = True
-            if busy_acquired:
-                try:
-                    _ASYNC_BUSY_STATE.release(target)
-                except Exception:
-                    logger.warning(
-                        "Could not clear async command busy state.",
-                        exc_info=True,
-                    )
-            if handle is not None:
-                handle.finish()
-
-        def complete_worker() -> None:
-            try:
-                if self.on_finished is not None:
-                    self.on_finished()
-            except Exception:
-                logger.exception("Async command finished callback failed")
-            finally:
-                finish_worker()
-
+        busy_acquired = False
         try:
-            busy_acquired = _ASYNC_BUSY_STATE.acquire(target)
-
+            busy_acquired = _ASYNC_BUSY_STATE.acquire(self.busy_target)
             worker = (
                 PythonThreadWorker(self.execute, name=self.python_thread_name)
                 if self.python_thread_name is not None
                 else self.worker_factory(self.execute)
             )
-            handle = AsyncCommandHandle(
-                context=self.context,
-                worker=worker,
-                registry=self.registry,
-            )
-            handle.register()
-
-            delivery_parent = (
-                self.context
-                if isinstance(self.context, QObject)
-                and not qt_object_deleted(self.context)
-                else None
-            )
-            delivery_receiver = self.delivery_factory(
-                context=self.context,
-                command=self.command,
-                on_result=self.on_result,
-                on_error=self.on_error,
-                allow_during_shutdown=self.allow_during_shutdown,
-                parent=delivery_parent,
-            )
-            handle.retain(delivery_receiver)
-            cleanup_receiver = self.cleanup_factory(complete_worker)
-            cleanup_receiver.bind_delivery(delivery_receiver)
-            handle.retain(cleanup_receiver)
-
-            worker.signals.result.connect(cleanup_receiver.handle_result)
-            worker.signals.error.connect(cleanup_receiver.handle_error)
-            worker.signals.finished.connect(cleanup_receiver.handle_finished)
-
+            handle = AsyncCommandHandle(self, worker, busy_acquired)
+            self.registry.register(handle)
+            worker.signals.result.connect(handle.handle_result)
+            worker.signals.error.connect(handle.handle_error)
+            worker.signals.finished.connect(handle.handle_finished)
             if isinstance(worker, PythonThreadWorker):
                 worker.start()
             else:
                 thread_pool = _require_thread_pool(self.thread_pool_factory)
                 thread_pool.start(worker)
         except Exception as exc:
-            finish_worker()
+            if handle is not None:
+                handle.release()
+            elif busy_acquired:
+                self.release_busy()
             logger.warning(
                 "Could not prepare async application command %s: %s",
                 self.command.name,
@@ -380,6 +251,12 @@ class QtApplicationCommandRunner:
             )
             return False
         return True
+
+    def release_busy(self) -> None:
+        try:
+            _ASYNC_BUSY_STATE.release(self.busy_target)
+        except Exception:
+            logger.warning("Could not clear async command busy state.", exc_info=True)
 
 
 def qt_object_deleted(obj: Any) -> bool:

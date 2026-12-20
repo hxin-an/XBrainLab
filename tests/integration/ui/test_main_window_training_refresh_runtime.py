@@ -616,12 +616,17 @@ def test_first_split_save_after_cancelling_training_recommendation(
         terminal_resolutions = []
         if entrypoint == "assistant":
             host = WorkflowUiHandoffHost(window)
+
+            def resolve(result):
+                terminal_resolutions.append(result)
+                return True
+
             initial = host.open(
                 WorkflowUiHandoffRequest.for_decision(
                     "configure_dataset_split",
                     tool_name="configure_dataset_split",
                 ),
-                on_terminal=lambda result: terminal_resolutions.append(result) or True,
+                on_terminal=resolve,
             )
             assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
             qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=15_000)
@@ -1428,6 +1433,7 @@ def test_model_summary_revalidates_exact_target_after_detached_inspection(
                 "terminal": (run, "model"),
             }[changed_target]
             original = getattr(target, field)
+            replacement: object
             if changed_target in ("plan", "run"):
                 replacement = [copy(original[0])]
             else:
@@ -1648,14 +1654,6 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
         and panel.compute_saliency_btn.isEnabled(),
         timeout=10_000,
     )
-    failures = []
-    finish_failure = panel._finish_saliency_compute_failure
-
-    def record_failure(**kwargs):
-        failures.append(kwargs["message"])
-        return finish_failure(**kwargs)
-
-    monkeypatch.setattr(panel, "_finish_saliency_compute_failure", record_failure)
     fail_compute = Event()
     held, release = _pause_saliency_computation(
         monkeypatch, timeout=15.0, failure=fail_compute
@@ -1682,7 +1680,7 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
 
     def wait_for_result(previous_generation, expected_job_methods):
         def assert_current_result():
-            assert not failures, failures
+            assert panel.compute_saliency_btn.property("operationPhase") == "completed"
             status = get_status()
             assert status.generation > previous_generation
             assert status.phase is PostTrainingSaliencyPhase.SUCCEEDED
@@ -1737,7 +1735,7 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
             and "could not be rendered" in panel.tab_map.error_label.text(),
             timeout=10_000,
         )
-        assert not failures, failures
+        assert panel.compute_saliency_btn.property("operationPhase") == "completed"
         assert "could not be rendered" in panel.tab_map.error_label.text()
         records = _saliency_records(study)
         panel.on_update()
@@ -1747,8 +1745,9 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
         assert panel._pending_saliency_params["methods"] == ["SmoothGrad"]
         assert panel.saliency_action_bar.isVisible()
         assert _visible_methods(panel) == expected_results
-        assert bool(failures) == (interruption == "failure")
-        failures.clear()
+        expected_phase = "failed" if interruption == "failure" else "cancelled"
+        assert panel.compute_saliency_btn.property("operationPhase") == expected_phase
+        assert get_status().phase.value == expected_phase
         fail_compute.clear()
         with running_job():
             assert set(get_status().methods) == {"SmoothGrad"}
@@ -1811,7 +1810,7 @@ def training_publications(qtbot, tmp_path, runtime_lifecycle):
     study, service = _prepare_training_runtime(tmp_path)
     window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
     terminal: list[TrainingLifecycleEvent] = []
-    analysis = []
+    analysis: list[TrainingLifecycleEvent] = []
     service.training.subscribe("training_terminal_published", terminal.append)
     service.training.subscribe("training_analysis_published", analysis.append)
     return window, service, terminal, analysis
@@ -1842,7 +1841,7 @@ def _initial_panel_readings(window):
 def test_training_refreshes_metrics_before_explicit_saliency_click(
     qtbot, tmp_path, monkeypatch, training_publications, request
 ) -> None:
-    window, _service, terminal_publications, analysis_publications = (
+    window, service, terminal_publications, analysis_publications = (
         training_publications
     )
     training = window.training_panel
@@ -1889,7 +1888,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     )
     selected_run = visualization.run_combo.currentData()
     render_commit_states = []
-    admit_render = visualization._admit_native_render_commit
+    admit_render = service.enter_saliency_render_commit
 
     def observe_render_commit(*args):
         render_commit_states.append(
@@ -1900,9 +1899,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
         )
         return admit_render(*args)
 
-    monkeypatch.setattr(
-        visualization, "_admit_native_render_commit", observe_render_commit
-    )
+    monkeypatch.setattr(service, "enter_saliency_render_commit", observe_render_commit)
 
     terminal_evaluation_query = evaluation._application_generation
     terminal_visualization_query = visualization.last_application_query
