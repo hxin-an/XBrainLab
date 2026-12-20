@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -66,35 +67,36 @@ class HandoffEvidenceError(RuntimeError):
     """Raised when a command cannot enter the exact-source evidence boundary."""
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HandoffInputs:
+    """Shared run parameters. Each gate still verifies the live checkout."""
+
+    repo_root: Path
+    evidence_root: Path
+    release_profile: str
+    expected_branch: str = DEFAULT_BRANCH
+    require_upstream: bool = True
+    model_cache_dir: Path | None = None
+    rag_cache_dir: Path | None = None
+    allow_external_evidence_root: bool = False
+
+
 def record_handoff_command(
     *,
-    repo_root: Path,
-    evidence_root: Path,
+    inputs: HandoffInputs,
     check_id: str,
-    expected_branch: str = DEFAULT_BRANCH,
-    require_upstream: bool = True,
-    model_cache_dir: Path | None = None,
-    rag_cache_dir: Path | None = None,
-    allow_external_evidence_root: bool = False,
     manifest_source_identity: Mapping[str, Any],
     defer_dossier_update: bool = False,
-    release_profile: str,
 ) -> dict[str, Any]:
     """Execute one gate and atomically append its exact-source evidence."""
-    root = repo_root.expanduser().resolve(strict=True)
-    required = registry.handoff_profile_check_ids(release_profile)
+    root = inputs.repo_root.expanduser().resolve(strict=True)
+    required = registry.handoff_profile_check_ids(inputs.release_profile)
     if check_id not in required:
         raise HandoffEvidenceError(
-            f"Gate {check_id!r} is outside release profile {release_profile!r}."
+            f"Gate {check_id!r} is outside release profile {inputs.release_profile!r}."
         )
     spec = registry.HANDOFF_GATE_SPECS[check_id]
-    checkout, output_root, evidence_root_policy = _evidence_checkout(
-        root,
-        evidence_root,
-        expected_branch,
-        require_upstream,
-        allow_external_evidence_root,
-    )
+    checkout, output_root, evidence_root_policy = _evidence_checkout(root, inputs)
     # Parallel Windows lanes can observe an extended path prefix while this
     # directory is being created. Resolve it once it exists, before running a gate.
     logs_dir = output_root / "logs"
@@ -107,8 +109,8 @@ def record_handoff_command(
     )
     required_environment = _resolved_required_environment(
         spec,
-        model_cache_dir=model_cache_dir,
-        rag_cache_dir=rag_cache_dir,
+        model_cache_dir=inputs.model_cache_dir,
+        rag_cache_dir=inputs.rag_cache_dir,
     )
     policy, redactions = _gate_policy(output_root, spec, required_environment)
     dossier = _dossier_before_gate(
@@ -117,7 +119,7 @@ def record_handoff_command(
         evidence_root_policy=evidence_root_policy,
         source_identity=source_before,
         check_id=check_id,
-        release_profile=release_profile,
+        release_profile=inputs.release_profile,
         deferred=defer_dossier_update,
     )
     _prepare_registered_artifacts(output_root, spec=spec)
@@ -164,7 +166,7 @@ def record_handoff_command(
             root,
             checkout,
             source_before,
-            require_upstream=require_upstream,
+            require_upstream=inputs.require_upstream,
         )
         artifacts, attestation, artifact_failures = _collect_registered_artifacts(
             output_root, spec=spec
@@ -194,38 +196,25 @@ def record_handoff_command(
 
 def persist_handoff_records(
     *,
-    repo_root: Path,
-    evidence_root: Path,
+    inputs: HandoffInputs,
     records: Sequence[dict[str, Any]],
-    expected_branch: str = DEFAULT_BRANCH,
-    require_upstream: bool = True,
-    model_cache_dir: Path | None = None,
-    rag_cache_dir: Path | None = None,
-    allow_external_evidence_root: bool = False,
     manifest_source_identity: Mapping[str, Any],
-    release_profile: str,
 ) -> None:
     """Validate and persist deferred gate records in canonical registry order."""
-    required = registry.handoff_profile_check_ids(release_profile)
+    required = registry.handoff_profile_check_ids(inputs.release_profile)
     if not records:
         return
     check_ids = [record.get("check_id") for record in records]
     if any(name not in required for name in check_ids):
         raise HandoffEvidenceError(
-            f"Deferred records are outside release profile {release_profile!r}."
+            f"Deferred records are outside release profile {inputs.release_profile!r}."
         )
     if check_ids != [name for name in required if name in check_ids]:
         raise HandoffEvidenceError(
             "Deferred records must be unique and in registry order."
         )
-    root = repo_root.expanduser().resolve(strict=True)
-    checkout, output_root, evidence_root_policy = _evidence_checkout(
-        root,
-        evidence_root,
-        expected_branch,
-        require_upstream,
-        allow_external_evidence_root,
-    )
+    root = inputs.repo_root.expanduser().resolve(strict=True)
+    checkout, output_root, evidence_root_policy = _evidence_checkout(root, inputs)
     source_identity = _recording_source_identity(
         manifest_source_identity, root=root, checkout=checkout
     )
@@ -236,8 +225,7 @@ def persist_handoff_records(
             current_source=source_identity,
             check_id=record["check_id"],
             raw_record=record,
-            model_cache_dir=model_cache_dir,
-            rag_cache_dir=rag_cache_dir,
+            inputs=inputs,
         )
     # The batch is unique, validated and in registry order. Reopen the dossier
     # once at the first superseded gate and publish the whole batch atomically.
@@ -247,33 +235,20 @@ def persist_handoff_records(
         evidence_root_policy=evidence_root_policy,
         source_identity=source_identity,
         check_id=records[0]["check_id"],
-        release_profile=release_profile,
+        release_profile=inputs.release_profile,
     )
     _append_dossier_records(output_root, dossier, records)
 
 
 def validate_handoff_dossier(
     *,
-    repo_root: Path,
-    evidence_root: Path,
-    expected_branch: str = DEFAULT_BRANCH,
-    require_upstream: bool = True,
-    model_cache_dir: Path | None = None,
-    rag_cache_dir: Path | None = None,
-    allow_external_evidence_root: bool = False,
-    release_profile: str,
+    inputs: HandoffInputs,
 ) -> tuple[bool, str]:
     """Validate one complete dossier against the current clean checkout."""
     try:
-        required = registry.handoff_profile_check_ids(release_profile)
-        root = repo_root.expanduser().resolve(strict=True)
-        checkout, output_root, evidence_root_policy = _evidence_checkout(
-            root,
-            evidence_root,
-            expected_branch,
-            require_upstream,
-            allow_external_evidence_root,
-        )
+        required = registry.handoff_profile_check_ids(inputs.release_profile)
+        root = inputs.repo_root.expanduser().resolve(strict=True)
+        checkout, output_root, evidence_root_policy = _evidence_checkout(root, inputs)
         dossier_path = _contained_output_path(output_root, DOSSIER_NAME)
         payload = json.loads(dossier_path.read_text(encoding="utf-8"))
     except (HandoffEvidenceError, OSError, ValueError) as error:
@@ -281,7 +256,7 @@ def validate_handoff_dossier(
 
     if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
         return False, "Handoff dossier schema is unsupported."
-    if payload.get("profile") != release_profile:
+    if payload.get("profile") != inputs.release_profile:
         return False, "Handoff dossier profile is invalid."
     if payload.get("evidence_root_policy") != evidence_root_policy:
         return False, "Handoff dossier evidence-root policy is stale."
@@ -316,8 +291,7 @@ def validate_handoff_dossier(
                 current_source=current_source,
                 check_id=check_id,
                 raw_record=checks[check_id],
-                model_cache_dir=model_cache_dir,
-                rag_cache_dir=rag_cache_dir,
+                inputs=inputs,
             )
     except HandoffEvidenceError as error:
         return False, str(error)
@@ -331,14 +305,13 @@ def _validate_check_record(
     current_source: dict[str, Any],
     check_id: str,
     raw_record: object,
-    model_cache_dir: Path | None,
-    rag_cache_dir: Path | None,
+    inputs: HandoffInputs,
 ) -> None:
     if not isinstance(raw_record, dict):
         raise _invalid_check(check_id, "record is malformed")
     spec = registry.HANDOFF_GATE_SPECS[check_id]
     required = _resolved_required_environment(
-        spec, model_cache_dir=model_cache_dir, rag_cache_dir=rag_cache_dir
+        spec, model_cache_dir=inputs.model_cache_dir, rag_cache_dir=inputs.rag_cache_dir
     )
     policy, redactions = _gate_policy(output_root, spec, required)
     _check_policy(check_id, raw_record, policy)
@@ -454,22 +427,18 @@ def _check_artifacts(
 
 
 def _evidence_checkout(
-    root: Path,
-    evidence_root: Path,
-    expected_branch: str,
-    require_upstream: bool,
-    allow_external_evidence_root: bool,
+    root: Path, inputs: HandoffInputs
 ) -> tuple[dict[str, Any], Path, dict[str, str]]:
     checkout = read_checkout_identity(
         root,
-        expected_branch=expected_branch,
-        require_upstream=require_upstream,
+        expected_branch=inputs.expected_branch,
+        require_upstream=inputs.require_upstream,
     )
     output_root, evidence_root_policy = validate_evidence_root(
-        evidence_root,
+        inputs.evidence_root,
         repo_root=root,
         commit_sha=str(checkout["commit_sha"]),
-        allow_external=allow_external_evidence_root,
+        allow_external=inputs.allow_external_evidence_root,
     )
     return checkout, output_root, evidence_root_policy
 

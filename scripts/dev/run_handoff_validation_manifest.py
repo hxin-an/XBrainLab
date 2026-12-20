@@ -19,6 +19,7 @@ from scripts.dev import handoff_gate_spec as registry
 from scripts.dev.handoff_evidence_recorder import (
     DEFAULT_BRANCH,
     HandoffEvidenceError,
+    HandoffInputs,
     persist_handoff_records,
     record_handoff_command,
     validate_handoff_dossier,
@@ -110,18 +111,16 @@ def run_handoff_manifest(
     source, output_root = _candidate_paths(root, evidence_root)
     completed: list[str] = []
 
-    context: dict[str, Any] = {
-        "repo_root": root,
-        "evidence_root": output_root,
-        "release_profile": release_profile,
-        "expected_branch": expected_branch,
-        "require_upstream": require_upstream,
-        "model_cache_dir": model_cache_dir,
-        "rag_cache_dir": rag_cache_dir,
-        "allow_external_evidence_root": allow_external_evidence_root,
-    }
-
-    recording = {**context, "manifest_source_identity": source}
+    inputs = HandoffInputs(
+        repo_root=root,
+        evidence_root=output_root,
+        release_profile=release_profile,
+        expected_branch=expected_branch,
+        require_upstream=require_upstream,
+        model_cache_dir=model_cache_dir,
+        rag_cache_dir=rag_cache_dir,
+        allow_external_evidence_root=allow_external_evidence_root,
+    )
 
     def run_lane(lane: str) -> list[dict[str, Any]]:
         records = []
@@ -132,7 +131,8 @@ def run_handoff_manifest(
                 flush=True,
             )
             record = record_handoff_command(
-                **recording,
+                inputs=inputs,
+                manifest_source_identity=source,
                 check_id=key,
                 defer_dossier_update=lane not in ("serial", "final"),
             )
@@ -167,11 +167,13 @@ def run_handoff_manifest(
     if reason := track_results(deferred):
         return result(False, reason)
     if deferred:
-        persist_handoff_records(**recording, records=deferred)
+        persist_handoff_records(
+            inputs=inputs, manifest_source_identity=source, records=deferred
+        )
     if reason := track_results(run_lane("final")):
         return result(False, reason)
 
-    ok, reason = validate_handoff_dossier(**context)
+    ok, reason = validate_handoff_dossier(inputs=inputs)
     if not ok:
         withdraw_dashboard_latest(output_root)
     return result(ok, reason)

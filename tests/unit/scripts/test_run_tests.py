@@ -846,34 +846,52 @@ def coverage_calls(monkeypatch):
     return calls
 
 
-def test_main_owns_one_complete_coverage_lifecycle(
-    monkeypatch, tmp_path, coverage_calls
-):
-    calls = coverage_calls
-    summary_path = tmp_path / "coverage.json"
+@pytest.mark.parametrize("failure", [None, "erase", "report", "json", "line-gate"])
+def test_main_reports_coverage_only_after_all_shards(
+    monkeypatch, tmp_path: Path, pytest_calls, failure: str | None, capsys
+) -> None:
+    summary = tmp_path / "coverage.json"
+    result_path = tmp_path / "all.json"
+    calls = []
 
-    def fake_dispatch(command, sink):
-        assert command == "all"
-        assert sink is None
-        calls.append(("dispatch",))
-
-    def verify_summary(path: Path) -> int:
-        calls.append(("verify", str(path)))
-        return 0
+    def run_coverage(args, **kwargs):
+        assert kwargs == {"cwd": run_tests.ROOT, "check": False}
+        assert args[:3] == [sys.executable, "-m", "coverage"]
+        action = args[3]
+        calls.append(tuple(args[3:]))
+        if action == "erase":
+            assert not pytest_calls
+        else:
+            assert [_selectors(call) for call in pytest_calls] == [
+                paths
+                for _, shards in run_tests.LINUX_CI_GROUPS
+                for _, paths in shards
+                if paths
+            ]
+        if action == "json" and failure != "json":
+            assert not summary.exists()
+            lines = 1 if failure == "line-gate" else 85
+            summary.write_text(
+                json.dumps(_coverage_summary(covered_lines=lines)), encoding="utf-8"
+            )
+        return subprocess.CompletedProcess(args, int(action == failure))
 
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests, "_dispatch", fake_dispatch)
-    monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary_path)
-    monkeypatch.setattr(run_tests, "verify_coverage_summary", verify_summary)
-
-    assert run_tests.main(["all"]) == 0
-    assert calls == [
-        (sys.executable, "-m", "coverage", "erase"),
-        ("dispatch",),
-        (sys.executable, "-m", "coverage", "report", "--fail-under=0"),
-        (sys.executable, "-m", "coverage", "json", "-o", str(summary_path)),
-        ("verify", str(summary_path)),
-    ]
+    monkeypatch.setattr(run_tests.subprocess, "run", run_coverage)
+    monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary)
+    summary.write_text("stale", encoding="utf-8")
+    status = run_tests.main(["all", "--result-json", str(result_path)])
+    assert status == int(failure is not None)
+    assert json.loads(result_path.read_text(encoding="utf-8"))["exit_code"] == status
+    assert bool(pytest_calls) is (failure != "erase")
+    expected = [("erase",), ("report", "--fail-under=0"), ("json", "-o", str(summary))]
+    stages = {"erase": 1, "report": 2, "json": 3, "line-gate": 3, None: 3}
+    assert calls == expected[: stages[failure]]
+    output = capsys.readouterr()
+    if failure is None:
+        assert "Line coverage: 85.00%" in output.out
+    if failure == "line-gate":
+        assert "Line coverage 1.00% is below" in output.err
 
 
 def test_main_does_not_report_partial_coverage_after_shard_failure(
@@ -1003,45 +1021,6 @@ def test_coverage_verifier_fails_closed_for_empty_file(tmp_path: Path) -> None:
 
 def test_coverage_verifier_requires_a_coverage_json_argument() -> None:
     assert run_tests.main(["verify-coverage"]) == 2
-
-
-@pytest.mark.parametrize("failing_command", ["erase", "report", "json", "line-gate"])
-def test_main_fails_closed_for_unusable_coverage_data(
-    monkeypatch,
-    tmp_path,
-    failing_command,
-    capsys,
-) -> None:
-    result_path = tmp_path / "all.json"
-    dispatched = False
-
-    def run_coverage(args, **kwargs):
-        if failing_command == "line-gate" and "json" in args:
-            path = Path(args[args.index("-o") + 1])
-            assert path == tmp_path / "coverage.json"
-            path.write_text(
-                json.dumps(_coverage_summary(covered_lines=1)), encoding="utf-8"
-            )
-        return_code = 1 if failing_command in args else 0
-        return subprocess.CompletedProcess(args, return_code)
-
-    def fake_dispatch(command, sink):
-        nonlocal dispatched
-        dispatched = True
-
-    monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests.subprocess, "run", run_coverage)
-    monkeypatch.setattr(run_tests, "_dispatch", fake_dispatch)
-    monkeypatch.setattr(
-        run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", tmp_path / "coverage.json"
-    )
-
-    assert run_tests.main(["all", "--result-json", str(result_path)]) == 1
-    assert dispatched is (failing_command != "erase")
-    if failing_command == "line-gate":
-        assert "Line coverage 1.00% is below" in capsys.readouterr().err
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["exit_code"] == 1
 
 
 def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:

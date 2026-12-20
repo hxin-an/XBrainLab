@@ -15,6 +15,7 @@ import scripts.dev.handoff_evidence_recorder as recorder_module
 from scripts.dev import handoff_gate_spec as registry
 from scripts.dev.handoff_evidence_recorder import (
     HandoffEvidenceError,
+    HandoffInputs,
     persist_handoff_records,
     record_handoff_command,
     validate_handoff_dossier,
@@ -67,26 +68,35 @@ class _Handoff:
     def dossier(self) -> Path:
         return self.evidence / "handoff-evidence.json"
 
-    def context(self, profile="handoff"):
-        return {
-            "repo_root": self.repo,
-            "evidence_root": self.evidence,
-            "expected_branch": self.branch,
-            "require_upstream": False,
-            "release_profile": profile,
-        }
+    def context(self, profile="handoff", **options):
+        return HandoffInputs(
+            repo_root=self.repo,
+            evidence_root=self.evidence,
+            expected_branch=self.branch,
+            require_upstream=False,
+            release_profile=profile,
+            **options,
+        )
 
-    def record(self, spec: GateSpec, **options):
-        if "manifest_source_identity" not in options:
-            options["manifest_source_identity"] = collect_source_identity(
-                self.repo, refresh=True
-            )
+    def record(
+        self,
+        spec: GateSpec,
+        *,
+        manifest_source_identity=None,
+        defer_dossier_update=False,
+        **options,
+    ):
+        if manifest_source_identity is None:
+            manifest_source_identity = collect_source_identity(self.repo, refresh=True)
         return record_handoff_command(
-            **self.context(), check_id=spec.check_id, **options
+            inputs=self.context(**options),
+            check_id=spec.check_id,
+            manifest_source_identity=manifest_source_identity,
+            defer_dossier_update=defer_dossier_update,
         )
 
     def verify(self, **options):
-        return validate_handoff_dossier(**self.context(), **options)
+        return validate_handoff_dossier(inputs=self.context(**options))
 
 
 @pytest.fixture
@@ -199,13 +209,17 @@ def test_recording_and_persistence_require_profile_membership(
     handoff, profile, check_id
 ):
     context = handoff.context(profile)
-    context["manifest_source_identity"] = collect_source_identity(
-        handoff.repo, refresh=True
-    )
+    source = collect_source_identity(handoff.repo, refresh=True)
     with pytest.raises(HandoffEvidenceError, match="release profile"):
-        record_handoff_command(**context, check_id=check_id)
+        record_handoff_command(
+            inputs=context, manifest_source_identity=source, check_id=check_id
+        )
     with pytest.raises(HandoffEvidenceError, match="release profile"):
-        persist_handoff_records(**context, records=[{"check_id": check_id}])
+        persist_handoff_records(
+            inputs=context,
+            manifest_source_identity=source,
+            records=[{"check_id": check_id}],
+        )
     assert not handoff.evidence.exists()
 
 
@@ -223,16 +237,16 @@ def test_dossier_rejects_an_injected_registered_gate_from_the_other_profile(
     selected, extra = (strict, bounded) if profile == "handoff" else (bounded, strict)
     context = handoff.context(profile)
     record_handoff_command(
-        **context,
+        inputs=context,
         check_id=selected.check_id,
         manifest_source_identity=collect_source_identity(handoff.repo, refresh=True),
     )
-    assert validate_handoff_dossier(**context)[0]
+    assert validate_handoff_dossier(inputs=context)[0]
     path = handoff.evidence / recorder_module.DOSSIER_NAME
     payload = json.loads(path.read_bytes())
     payload["checks"][extra.check_id] = {"check_id": extra.check_id}
     path.write_text(json.dumps(payload), encoding="utf-8")
-    ok, reason = validate_handoff_dossier(**context)
+    ok, reason = validate_handoff_dossier(inputs=context)
     assert not ok and f"extras=['{extra.check_id}']" in reason
 
 
@@ -251,7 +265,7 @@ def test_manifest_source_identity_uses_lightweight_per_gate_guard(
         reject_full_rehash,
     )
     record = record_handoff_command(
-        **handoff.context(),
+        inputs=handoff.context(),
         check_id="git-diff-check",
         manifest_source_identity=source_identity,
     )
@@ -294,7 +308,9 @@ def test_deferred_records_are_persisted_once_in_registry_order(
     if reverse:
         with pytest.raises(HandoffEvidenceError, match="registry order"):
             persist_handoff_records(
-                **context, records=records, manifest_source_identity=source_identity
+                inputs=context,
+                records=records,
+                manifest_source_identity=source_identity,
             )
         assert not handoff.dossier.exists()
         return
@@ -309,7 +325,7 @@ def test_deferred_records_are_persisted_once_in_registry_order(
 
     monkeypatch.setattr(recorder_module, "write_json_atomic", observe_publication)
     persist_handoff_records(
-        **context, records=records, manifest_source_identity=source_identity
+        inputs=context, records=records, manifest_source_identity=source_identity
     )
 
     dossier = json.loads(handoff.dossier.read_text(encoding="utf-8"))
