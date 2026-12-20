@@ -69,10 +69,10 @@ def test_smart_parse_applies_the_first_two_fields_in_each_format(service):
 
 def test_removal_reports_actual_count_and_requested_indices(service):
     keep = service.dataset.get_loaded_data_list()[1]
-    result = service.execute(RemoveFilesCommand(indices=[0, 2]))
+    result = service.execute(RemoveFilesCommand(indices=[0, 2, 2, 99]))
     assert result.ok and result.message == "Removed 2 file(s)."
     assert result.diagnostics["success_count"] == 2
-    assert result.diagnostics["requested_indices"] == [0, 2]
+    assert result.diagnostics["requested_indices"] == [0, 2, 2, 99]
     assert service.dataset.get_loaded_data_list() == [keep]
 
 
@@ -88,3 +88,13 @@ def test_invalid_metadata_preserves_rows(service, command, message):
     result = service.execute(command)
     assert result.error_type is ErrorType.PRECONDITION and message in result.message
     assert service.dataset.get_loaded_data_rows() == original
+
+
+def test_unrecognised_edit_with_indices_cannot_delete_rows(service):
+    class OtherEdit:
+        indices = (0,)
+
+    before = service.dataset.get_loaded_data_list()
+    with pytest.raises(TypeError, match="Unsupported table edit"):
+        service.data_table.apply(OtherEdit(), lambda _: pytest.fail("No edit was made"))
+    assert service.dataset.get_loaded_data_list() == before

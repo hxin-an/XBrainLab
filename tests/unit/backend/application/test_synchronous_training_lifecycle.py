@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import replace
-from typing import Any
 
 import pytest
 
-from XBrainLab.backend.application.capabilities import build_capability_policy
+from tests.unit.backend.application.application_test_support import (
+    _SlowCancellationPlan,
+)
 from XBrainLab.backend.application.commands import CommandName
-from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.results import (
     ChangedState,
     CommandResult,
@@ -19,6 +21,7 @@ from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import ApplicationStateSnapshot, ErrorSnapshot
 from XBrainLab.backend.application.synchronous_training_lifecycle import (
     SynchronousTrainingLifecycleCoordinator,
+    TrainingCompletionRuntimePort,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
@@ -27,6 +30,7 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 
 class _TrackingLock:
@@ -87,22 +91,20 @@ class _TerminalNotifications:
         return self.published
 
 
-def _publication(state: ApplicationStateSnapshot) -> ApplicationViewPublication:
-    return ApplicationViewPublication(
-        generation=1,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
+@pytest.fixture
+def service() -> Iterator[ApplicationService]:
+    with closing(ApplicationService()) as app:
+        yield app
 
 
 def _started_result(
     *,
     handoff_generation: object = 17,
+    run: TrainingRunIdentity | None = None,
 ) -> CommandResult:
     state = ApplicationStateSnapshot.empty()
-    running = TrainingTerminalOutcome(
-        TrainingOutcomeState.RUNNING, TrainingRunIdentity("trainer-A", 1)
-    )
+    run = run or TrainingRunIdentity("trainer-A", 1)
+    running = TrainingTerminalOutcome(TrainingOutcomeState.RUNNING, run)
     return CommandResult.success_result(
         command_name=CommandName.TRAIN.value,
         message="Training started.",
@@ -114,50 +116,61 @@ def _started_result(
             "append": False,
             "synchronous_completion_deferred": True,
             "training_handoff_generation": handoff_generation,
-            "training_trainer_identity": "trainer-A",
+            "training_trainer_identity": run.trainer_id,
         },
     )
 
 
 def _coordinator(
     *,
-    runtime: _TrainingRuntime,
+    runtime: TrainingCompletionRuntimePort,
     notifications: _TerminalNotifications,
     lock: _TrackingLock,
-    after: ApplicationStateSnapshot,
-    complete_training: Any,
-    handler_failure: Any,
-    retry_terminal_delivery: Any = lambda: False,
+    service: ApplicationService,
+    retry_terminal_delivery: Callable[[], bool] = lambda: False,
 ) -> SynchronousTrainingLifecycleCoordinator:
-    publication = _publication(after)
+    def finish(
+        outcome: str | Exception, before: ApplicationStateSnapshot
+    ) -> CommandResult:
+        assert lock.held
+        return service._complete_synchronous_training(outcome, before)
+
     return SynchronousTrainingLifecycleCoordinator(
         training_runtime=runtime,
         terminal_notifications=notifications,
         retry_terminal_delivery=retry_terminal_delivery,
         command_lock=lock,
-        complete_training=complete_training,
-        committed_publication=lambda: publication,
-        handler_failure=handler_failure,
-        completion_is_closed=lambda: False,
+        complete_training=finish,
+        completion_is_closed=lambda: service.is_closed,
     )
 
 
-def test_same_trainer_restart_cannot_complete_an_older_command(monkeypatch):
-    service = ApplicationService(Study())
-    newer = TrainingTerminalOutcome(
-        TrainingOutcomeState.COMPLETED, TrainingRunIdentity("trainer-A", 2)
+@pytest.fixture
+def completed_run(service) -> TrainingRunIdentity:
+    plan = _SlowCancellationPlan()
+    plan.release.set()
+    trainer = Trainer([plan])
+    service.study.training_manager.trainer = trainer
+    trainer.run()
+    outcome = trainer.get_terminal_outcome()
+    assert outcome.successful and outcome.run is not None
+    return outcome.run
+
+
+def test_same_trainer_restart_cannot_complete_an_older_command(service, completed_run):
+    started = _started_result(run=completed_run)
+    service.study.training_manager.trainer.run()
+    result = service._complete_synchronous_training(
+        completed_run.trainer_id, started.state
     )
-    monkeypatch.setattr(service.training_runtime, "terminal_outcome", lambda: newer)
-    try:
-        with pytest.raises(ApplicationError, match="runtime changed"):
-            service._complete_synchronous_training("trainer-A", _started_result().state)
-    finally:
-        service.close()
+    assert result.failed
+    assert result.error_type is ErrorType.TRAINING
+    assert "runtime changed" in result.message
 
 
 @pytest.mark.parametrize("reliable", [True, False])
 def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
-    monkeypatch, reliable
+    monkeypatch, service, reliable
 ) -> None:
     lock = _TrackingLock()
     runtime = _TrainingRuntime(worker_complete=True, lock=lock)
@@ -173,7 +186,6 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
         after = ApplicationStateSnapshot.empty(
             read_errors=["training projection unavailable"]
         )
-    service = ApplicationService(Study())
     service._last_error = ErrorSnapshot(message="previous failure")
     call_order: list[str] = []
 
@@ -196,11 +208,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
         runtime=runtime,
         notifications=notifications,
         lock=lock,
-        after=after,
-        complete_training=service._complete_synchronous_training,
-        handler_failure=lambda *_args: pytest.fail(
-            "completion should not map to failure"
-        ),
+        service=service,
     )
 
     result = coordinator.complete_deferred(_started_result())
@@ -213,7 +221,6 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
     assert result.diagnostics["terminal_outcome"] == "completed"
     assert result.diagnostics["training_handoff_generation"] == 17
     assert "synchronous_completion_deferred" not in result.diagnostics
-    service.close()
     if not reliable:
         assert result.failed and not result.recoverable
         assert result.error_type is ErrorType.INTERNAL
@@ -270,6 +277,7 @@ def test_late_completion_after_close_cannot_mutate_application_state() -> None:
     ],
 )
 def test_completion_resolution_failures_use_normal_handler_failure_mapping(
+    service: ApplicationService,
     worker_complete: bool,
     handoff_generation: object,
     terminal_published: bool,
@@ -281,53 +289,25 @@ def test_completion_resolution_failures_use_normal_handler_failure_mapping(
         published=terminal_published,
         lock=lock,
     )
-    state = _started_result().state
-    captured_errors: list[Exception] = []
-
-    def handler_failure(
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        _publication: ApplicationViewPublication,
-        error: Exception,
-    ) -> CommandResult:
-        assert lock.held is True
-        assert name is CommandName.TRAIN
-        assert before == state
-        captured_errors.append(error)
-        assert isinstance(error, ApplicationError)
-        return CommandResult.failure_result(
-            command_name=name.value,
-            message=str(error),
-            state=state,
-            changed_state=ChangedState(error_changed=True),
-            error_type=error.error_type,
-            recoverable=error.recoverable,
-            diagnostics=error.diagnostics,
-        )
-
     coordinator = _coordinator(
         runtime=runtime,
         notifications=notifications,
         lock=lock,
-        after=state,
-        complete_training=lambda *_args: pytest.fail(
-            "terminal outcome verification must not run"
-        ),
-        handler_failure=handler_failure,
+        service=service,
     )
 
     result = coordinator.complete_deferred(
         _started_result(handoff_generation=handoff_generation)
     )
 
-    assert len(captured_errors) == 1
+    assert result.state.last_error is not None
+    assert result.state.last_error.message == message
     assert result.failed is True
     assert result.message == message
     assert result.error_type is ErrorType.TRAINING
-    assert result.changed_state == ChangedState(
-        datasets_changed=True,
-        error_changed=True,
-    )
+    assert result.changed_state.datasets_changed
+    assert result.changed_state.error_changed
+    assert result.diagnostics["training_failed"]
     assert "synchronous_completion_deferred" not in result.diagnostics
     assert notifications.generations == (
         [17] if worker_complete and handoff_generation == 17 else []
@@ -335,79 +315,36 @@ def test_completion_resolution_failures_use_normal_handler_failure_mapping(
     assert runtime.calls == (0 if handoff_generation is None else 1)
 
 
-def test_terminal_notification_can_be_recovered_without_unbounded_wait() -> None:
+@pytest.mark.parametrize("delivered", [True, False])
+def test_terminal_notification_has_one_bounded_retry(
+    service, completed_run, delivered
+) -> None:
     lock = _TrackingLock()
-    runtime = _TrainingRuntime(worker_complete=True, lock=lock)
     notifications = _TerminalNotifications(published=False, lock=lock)
-    after = ApplicationStateSnapshot.empty()
     retries: list[bool] = []
 
     def retry() -> bool:
         retries.append(lock.held)
-        notifications.published = True
+        notifications.published = delivered
         return True
 
     coordinator = _coordinator(
-        runtime=runtime,
+        runtime=service.training_runtime,
         notifications=notifications,
         lock=lock,
-        after=after,
-        complete_training=lambda _identity, _before: _started_result(),
-        handler_failure=lambda *_args: pytest.fail("recovery should succeed"),
+        service=service,
         retry_terminal_delivery=retry,
     )
+    result = coordinator.complete_deferred(_started_result(run=completed_run))
 
-    result = coordinator.complete_deferred(_started_result())
-
-    assert result.ok is True
+    assert result.ok is delivered
+    if not delivered:
+        assert result.message == "Training terminal status could not be verified."
     assert retries == [False]
     assert notifications.generations == [17, 17]
     assert all(
         timeout is not None and timeout > 0 for timeout in notifications.timeouts
     )
-
-
-def test_terminal_notification_retry_is_bounded_when_delivery_stays_missing() -> None:
-    lock = _TrackingLock()
-    runtime = _TrainingRuntime(worker_complete=True, lock=lock)
-    notifications = _TerminalNotifications(published=False, lock=lock)
-    state = ApplicationStateSnapshot.empty()
-    retries: list[bool] = []
-
-    def handler_failure(
-        name: CommandName,
-        _before: ApplicationStateSnapshot,
-        _publication: ApplicationViewPublication,
-        error: Exception,
-    ) -> CommandResult:
-        return CommandResult.failure_result(
-            command_name=name.value,
-            message=str(error),
-            state=state,
-            changed_state=ChangedState(error_changed=True),
-            error_type=ErrorType.TRAINING,
-            recoverable=True,
-        )
-
-    coordinator = _coordinator(
-        runtime=runtime,
-        notifications=notifications,
-        lock=lock,
-        after=state,
-        complete_training=lambda *_args: pytest.fail(
-            "terminal verification must not run"
-        ),
-        handler_failure=handler_failure,
-        retry_terminal_delivery=lambda: (retries.append(lock.held) or True),
-    )
-
-    result = coordinator.complete_deferred(_started_result())
-
-    assert result.failed is True
-    assert result.message == "Training terminal status could not be verified."
-    assert retries == [False]
-    assert notifications.generations == [17, 17]
-    assert len(notifications.timeouts) == 2
 
 
 def test_start_phase_identity_cannot_be_overwritten_by_completion_diagnostics() -> None:

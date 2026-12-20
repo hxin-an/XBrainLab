@@ -33,7 +33,6 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     ChangedState,
-    CommandName,
     ErrorType,
     PreviewInterpretationCommand,
     ReviewInterpretationCommand,
@@ -602,28 +601,32 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
 def test_cancelled_command_requires_positive_rollback_evidence(
     tmp_path: Path, monkeypatch, verification: str
 ) -> None:
-    service = ApplicationService(Study())
+    eeg = tmp_path / "selected.fif"
+    eeg.write_bytes(b"selected EEG")
+    service, _ = _recording_service()
+    candidate_id = _review_replacement(service, eeg)
     before_apply = service.get_view_publication()
-    service._view_coordinator.mark_stale("ApplyInterpretation mutation in progress")
-    if verification == "changed":
-        changed_raw = _minimal_raw(tmp_path / "unreverted-cancel.fif")
-        service.study.set_loaded_data_list([changed_raw], force_update=True)
-    else:
 
-        def unavailable(**_kwargs):
-            raise RuntimeError("verification unavailable")
+    def unavailable(**_kwargs):
+        raise RuntimeError("verification unavailable")
 
-        monkeypatch.setattr(service.state_snapshot, "build", unavailable)
+    def cancel(_prepared):
+        if verification == "changed":
+            raw = _minimal_raw(tmp_path / "unreverted-cancel.fif")
+            service.study.set_loaded_data_list([raw], force_update=True)
+        else:
+            monkeypatch.setattr(service.state_snapshot, "build", unavailable)
+        raise OwnedOperationCancelledError(
+            "operation-1", "Committing interpreted dataset"
+        )
 
-    result = service._handler_failure_result(
-        CommandName.APPLY_INTERPRETATION,
-        before_apply.state,
-        before_apply,
-        OwnedOperationCancelledError(
-            "operation-1",
-            "Committing interpreted dataset",
-        ),
+    monkeypatch.setattr(
+        service.interpretation, "commit_prepared_apply_interpretation", cancel
     )
+    result = service.execute(
+        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
+    )
+    service.close()
 
     assert result.failed
     assert result.diagnostics["state_preserved"] is False

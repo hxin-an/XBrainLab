@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -429,8 +429,6 @@ class ApplicationService(Observable):
             retry_terminal_delivery=self.training_publications.retry_training_terminal_delivery,
             command_lock=self._command_lock,
             complete_training=self._complete_synchronous_training,
-            committed_publication=self._view_coordinator.committed,
-            handler_failure=self._handler_failure_result,
             completion_is_closed=lambda: self.shutdown_lifecycle.is_closed,
         )
 
@@ -1777,18 +1775,16 @@ class ApplicationService(Observable):
             )
             if isinstance(admission, CommandResult):
                 return admission
-            before, before_publication = admission.before, admission.publication
+            before_publication = admission.publication
             try:
-                self._ensure_command_allowed(command, before, before_publication)
+                self._ensure_command_allowed(command, admission)
                 training_boundary = self.state_snapshot.verified_training_read(
                     before_publication.training_boundary
                 )
                 preparation = self.analysis.prepare_evaluate(identity)
                 self.state_snapshot.verified_training_read(training_boundary)
             except Exception as exc:
-                return self._handler_failure_result(
-                    name, before, before_publication, exc, origin="query"
-                )
+                return self._handler_failure_result(admission, exc)
 
         inspection: EvaluationModelSummary | Exception
         try:
@@ -1832,7 +1828,10 @@ class ApplicationService(Observable):
                 raise
             except Exception as exc:
                 return self._handler_failure_result(
-                    name, publication.state, publication, exc, origin="query"
+                    replace(
+                        admission, before=publication.state, publication=publication
+                    ),
+                    exc,
                 )
             message, diagnostics = result
             return CommandResult.success_result(
@@ -1962,7 +1961,7 @@ class ApplicationService(Observable):
         if not publication.usable or publication.state != before:
             return self._stale_prepared_result(command, publication)
         try:
-            self._ensure_command_allowed(command, before, publication)
+            self._ensure_command_allowed(command, call)
             boundary = PreparedCommandBoundary(
                 publication_generation=publication.generation,
                 publication_revision=publication.revision,
@@ -1980,9 +1979,7 @@ class ApplicationService(Observable):
                 command, application_boundary=boundary
             )
         except Exception as exc:
-            return self._handler_failure_result(
-                call.name, before, publication, exc, origin=call.access
-            )
+            return self._handler_failure_result(call, exc)
 
     def _execute_prepared_command(
         self,
@@ -2030,13 +2027,10 @@ class ApplicationService(Observable):
                 return state
             publication = self._command_publication(access)
             current = self._preparation_is_current(plan, state, publication)
+            admitted = replace(admitted, before=state, publication=publication)
             if isinstance(commit, Exception):
                 return self._handler_failure_result(
-                    name,
-                    state if current else publication.state,
-                    publication,
-                    commit,
-                    origin=access if current else "superseded",
+                    admitted, commit, superseded=not current
                 )
             # Only a successful, reviewed import may cross this montage update.
             if not current and not (
@@ -2057,7 +2051,7 @@ class ApplicationService(Observable):
             ):
                 return self._run_admitted(
                     command,
-                    replace(admitted, before=state, publication=publication),
+                    admitted,
                     commit,
                     stale_reason=committing,
                 )
@@ -2166,12 +2160,22 @@ class ApplicationService(Observable):
         )
 
     def _complete_synchronous_training(
-        self, identity: str, before: ApplicationStateSnapshot
+        self, outcome: str | Exception, before: ApplicationStateSnapshot
     ) -> CommandResult:
-        result = self.training_commands.complete_synchronous_training(
-            identity, expected_run=before.training.terminal_outcome.run
+        # Compare to the run that started, but verify rollback against the view
+        # committed when the worker handed back control.
+        call = _Admission(
+            CommandName.TRAIN, "mutation", before, self._view_coordinator.committed()
         )
-        return self._finish_mutation(CommandName.TRAIN, before, result)
+        if isinstance(outcome, Exception):
+            return self._handler_failure_result(call, outcome)
+        try:
+            result = self.training_commands.complete_synchronous_training(
+                outcome, expected_run=before.training.terminal_outcome.run
+            )
+            return self._finish_mutation(call, result)
+        except Exception as exc:
+            return self._handler_failure_result(call, exc)
 
     def _training_restart_pending_result(self) -> CommandResult:
         """Return a retryable result when terminal monitor cleanup is incomplete."""
@@ -2311,7 +2315,7 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Run policy and execution against the same admitted state and publication."""
         try:
-            self._ensure_command_allowed(command, call.before, call.publication)
+            self._ensure_command_allowed(command, call)
             if call.access == "query":
                 message, diagnostics = (
                     self._read_command(command, call, training_boundary)
@@ -2335,11 +2339,9 @@ class ApplicationService(Observable):
                     name=call.name,
                     diagnostics=diagnostics,
                 )
-            return self._finish_mutation(call.name, call.before, (message, diagnostics))
+            return self._finish_mutation(call, (message, diagnostics))
         except Exception as exc:
-            return self._handler_failure_result(
-                call.name, call.before, call.publication, exc, origin=call.access
-            )
+            return self._handler_failure_result(call, exc)
 
     @contextmanager
     def _mutation(self) -> Iterator[None]:
@@ -2452,17 +2454,13 @@ class ApplicationService(Observable):
         )
 
     def _handler_failure_result(
-        self,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        before_publication: ApplicationViewPublication,
-        exc: Exception,
-        *,
-        origin: Literal["mutation", "query", "superseded"] = "mutation",
+        self, call: _Admission, exc: Exception, *, superseded: bool = False
     ) -> CommandResult:
         """Map one handler failure and fail closed when post-state is uncertain."""
+        name, before_publication = call.name, call.publication
+        before = before_publication.state if superseded else call.before
         error = map_exception(exc)
-        if origin != "superseded" and error.error_type is ErrorType.INTERNAL:
+        if not superseded and error.error_type is ErrorType.INTERNAL:
             logger.error("%s command failed unexpectedly", name.value, exc_info=exc)
         diagnostics = error.diagnostics
         diagnostics.update(
@@ -2472,12 +2470,12 @@ class ApplicationService(Observable):
             handler_error_recoverable=error.recoverable,
         )
 
-        if origin == "superseded":
+        if superseded:
             diagnostics["detached_prepare_failed_after_concurrent_change"] = True
-        elif origin == "query":
+        elif call.access == "query":
             diagnostics["read_only_query"] = True
         elif not self._is_control_flow_failure(name, error):
-            return self._finish_mutation(name, before, error)
+            return self._finish_mutation(call, error)
         else:
             # Cancellation alone does not prove rollback. Only a verified
             # restoration can confirm the state-preserved claim.
@@ -2496,7 +2494,7 @@ class ApplicationService(Observable):
                     error=refresh_error,
                 )
             if not unchanged:
-                return self._finish_mutation(name, before, error)
+                return self._finish_mutation(call, error)
             before = restored
             diagnostics["control_flow_outcome"] = True
 
@@ -2505,17 +2503,17 @@ class ApplicationService(Observable):
             publication_generation=before_publication.generation,
             publication_revision=before_publication.revision,
         )
-        if origin == "superseded" and error.error_type is ErrorType.CANCELLED:
+        if superseded and error.error_type is ErrorType.CANCELLED:
             diagnostics["control_flow_outcome"] = True
         return error.to_result(name.value, before, ChangedState())
 
     def _finish_mutation(
         self,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
+        call: _Admission,
         outcome: tuple[str, dict[str, Any]] | ApplicationError,
     ) -> CommandResult:
         """Verify once after every possible write, including partial failures."""
+        name, before = call.name, call.before
         if isinstance(outcome, ApplicationError):
             self._last_error = outcome.snapshot()
             diagnostics = outcome.diagnostics
@@ -2684,19 +2682,15 @@ class ApplicationService(Observable):
             recoverable=True,
         )
 
-    def _ensure_command_allowed(
-        self,
-        command: Command,
-        state: ApplicationStateSnapshot,
-        publication: ApplicationViewPublication,
-    ) -> None:
+    def _ensure_command_allowed(self, command: Command, call: _Admission) -> None:
+        # A close can race admission while the command lock is held.
         shutdown_fenced = self.shutdown_lifecycle.snapshot().fenced
         if shutdown_fenced and not isinstance(
             command,
             (QueryStateCommand, StopTrainingCommand),
         ):
             raise PreconditionError(_CLOSING_MESSAGE)
-        ensure_command_allowed(command, state, publication)
+        ensure_command_allowed(command, call.before, call.publication)
 
     def _unsupported_command_result(
         self,

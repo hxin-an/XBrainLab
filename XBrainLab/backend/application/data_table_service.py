@@ -69,6 +69,8 @@ class DataTableCommandService:
             count = self.dataset.apply_smart_parse(normalized)
             return f"Smart parse updated {count} file(s).", count, {}
 
+        if not isinstance(command, RemoveFilesCommand):
+            raise TypeError("Unsupported table edit.")
         if not command.indices:
             raise PreconditionError("indices list cannot be empty.")
         before = len(self.dataset.get_loaded_data_list())

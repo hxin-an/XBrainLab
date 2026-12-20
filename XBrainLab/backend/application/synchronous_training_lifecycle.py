@@ -13,7 +13,6 @@ from .commands import CommandName
 from .errors import ApplicationError, require_trainer_identity
 from .results import ChangedState, CommandResult, CommandStatus, ErrorType
 from .state import ApplicationStateSnapshot
-from .view_publication import ApplicationViewPublication
 
 
 class TrainingTerminalNotificationPort(Protocol):
@@ -39,16 +38,6 @@ class TrainingCompletionRuntimePort(Protocol):
     ) -> bool: ...
 
 
-HandlerFailureBuilder = Callable[
-    [
-        CommandName,
-        ApplicationStateSnapshot,
-        ApplicationViewPublication,
-        Exception,
-    ],
-    CommandResult,
-]
-
 _TERMINAL_NOTIFICATION_WAIT_SECONDS = 2.0
 _WORKER_COMPLETION_WAIT_SECONDS = 21_600.0
 _CLOSED_COMPLETION_MESSAGE = (
@@ -71,9 +60,9 @@ class SynchronousTrainingLifecycleCoordinator:
         terminal_notifications: TrainingTerminalNotificationPort,
         retry_terminal_delivery: Callable[[], bool],
         command_lock: Any,
-        complete_training: Callable[[str, ApplicationStateSnapshot], CommandResult],
-        committed_publication: Callable[[], ApplicationViewPublication],
-        handler_failure: HandlerFailureBuilder,
+        complete_training: Callable[
+            [str | Exception, ApplicationStateSnapshot], CommandResult
+        ],
         completion_is_closed: Callable[[], bool],
     ) -> None:
         self._training_runtime = training_runtime
@@ -81,8 +70,6 @@ class SynchronousTrainingLifecycleCoordinator:
         self._retry_terminal_delivery = retry_terminal_delivery
         self._command_lock = command_lock
         self._complete_training = complete_training
-        self._committed_publication = committed_publication
-        self._handler_failure = handler_failure
         self._completion_is_closed = completion_is_closed
         self._activity_condition = Condition()
         self._active_deferred_completions = 0
@@ -126,17 +113,8 @@ class SynchronousTrainingLifecycleCoordinator:
         with self._command_lock:
             if self._completion_is_closed():
                 return self._closed_completion_result(started)
-            before_publication = self._committed_publication()
-            if isinstance(outcome, str):
-                try:
-                    completed = self._complete_training(outcome, started.state)
-                except Exception as exc:
-                    outcome = exc
-                else:
-                    return self._merge_result_envelopes(started, completed)
-            completed = self._handler_failure(
-                CommandName.TRAIN, started.state, before_publication, outcome
-            )
+            completed = self._complete_training(outcome, started.state)
+        # Both results are detached. Merging must not block live queries.
         return self._merge_result_envelopes(started, completed)
 
     @staticmethod
@@ -183,20 +161,17 @@ class SynchronousTrainingLifecycleCoordinator:
                     recoverable=True,
                     diagnostics={"training_failed": True},
                 )
-            terminal_published = (
-                self._terminal_notifications.wait_for_terminal_notification(
+
+            def terminal_published() -> bool:
+                return self._terminal_notifications.wait_for_terminal_notification(
                     handoff_generation,
                     timeout=_TERMINAL_NOTIFICATION_WAIT_SECONDS,
                 )
-            )
-            if not terminal_published and self._retry_terminal_delivery():
-                terminal_published = (
-                    self._terminal_notifications.wait_for_terminal_notification(
-                        handoff_generation,
-                        timeout=_TERMINAL_NOTIFICATION_WAIT_SECONDS,
-                    )
-                )
-            if not terminal_published:
+
+            published = terminal_published()
+            if not published and self._retry_terminal_delivery():
+                published = terminal_published()
+            if not published:
                 return ApplicationError(
                     message="Training terminal status could not be verified.",
                     error_type=ErrorType.TRAINING,

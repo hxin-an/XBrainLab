@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import mne
 import numpy as np
@@ -101,7 +100,6 @@ def test_in_memory_recipe_does_not_claim_the_previous_saved_file(
 )
 def test_legacy_raw_mutation_invalidates_interpretation_recipe_and_epoch_handoff(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     mutation: str,
 ) -> None:
     service, raws = _service_with_applied_interpretation(
@@ -136,22 +134,28 @@ def test_legacy_raw_mutation_invalidates_interpretation_recipe_and_epoch_handoff
     assert interpretation.latest_recipe_id is None
     assert interpretation.recipe_path is None
     assert interpretation.epoch_handoff == {}
+    service.close()
 
 
 def test_legacy_raw_handler_failure_invalidates_interpretation_fail_closed(
     tmp_path: Path,
 ) -> None:
     service, _raws = _service_with_applied_interpretation(tmp_path)
-    service.dataset.update_metadata_batch = MagicMock(
-        side_effect=RuntimeError("metadata outcome is unknown")
-    )
+    update = service.dataset.update_metadata_batch
 
+    def update_then_fail(rows):
+        update(rows)
+        raise RuntimeError("metadata outcome is unknown")
+
+    service.dataset.update_metadata_batch = update_then_fail
     result = service.execute(UpdateMetadataCommand(index=0, subject="changed"))
 
     assert result.failed
+    assert service.dataset.get_loaded_data_list()[0].get_subject_name() == "changed"
     assert result.state.interpretation.has_applied_interpretation is False
     assert result.state.interpretation.has_recipe is False
     assert result.state.interpretation.epoch_handoff == {}
+    service.close()
 
 
 def test_legacy_raw_precondition_failure_preserves_interpretation(
@@ -165,3 +169,4 @@ def test_legacy_raw_precondition_failure_preserves_interpretation(
     assert result.state.interpretation.has_applied_interpretation is True
     assert result.state.interpretation.has_recipe is True
     assert result.state.interpretation.epoch_handoff
+    service.close()
