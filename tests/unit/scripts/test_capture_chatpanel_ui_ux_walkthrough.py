@@ -18,7 +18,6 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     DEFAULT_OUTPUT_DIR,
     EXPECTED_SCREEN_FILES,
     SCENARIOS,
-    capture_walkthrough,
 )
 from scripts.validation.chatpanel_capture_contract import (
     capture_passed,
@@ -82,11 +81,8 @@ def test_assistant_settings_width_respects_the_available_screen_margin(
     )
 
 
-@pytest.mark.usefixtures("restore_capture_application_style")
-def test_capture_walkthrough_replays_real_widget_and_writes_gate(
-    qapp, tmp_path
-) -> None:
-    payload = capture_walkthrough(qapp, tmp_path)
+def test_capture_walkthrough_replays_real_widget_and_writes_gate(chat_capture) -> None:
+    tmp_path, payload = chat_capture
     current_fingerprint = payload["source_identity"]["source_digest"]
 
     assert payload["status"] == "passed", payload["failures"]
@@ -329,6 +325,9 @@ def _check_first_paint_faults(contract, reject):
 
 def _check_screen_faults(report, reject):
     screen = report["screens"][0]
+    reject(screen, "capture DPR", capture_device_pixel_ratio=float("nan"))
+    reject(screen, "rendered pixel size", render_pixel_ratio=True)
+    reject(report, "capture DPR", observed_screen_device_pixel_ratio=float("nan"))
     desktop = "desktop_conversation_states"
     frame = screen["render_content"]["full_frame"]
     reject(
@@ -390,12 +389,19 @@ def _assert_file_mutations_fail(report, tmp_path, source_identity):
 
     # A matching digest alone cannot establish the PNG dimensions or encoding.
     screenshot = tmp_path / screen["file"]
-    for image_format, size in (("PNG", (1, 2)), ("BMP", tuple(screen["pixel_size"]))):
-        Image.new("RGB", size).save(screenshot, format=image_format)
-        screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
-        rejected("PNG")
-    screenshot.write_bytes(b"tampered screenshot")
-    rejected("screenshot hash does not match")
+    original = screenshot.read_bytes()
+    try:
+        for image_format, size in (
+            ("PNG", (1, 2)),
+            ("BMP", tuple(screen["pixel_size"])),
+        ):
+            Image.new("RGB", size).save(screenshot, format=image_format)
+            screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
+            rejected("PNG")
+        screenshot.write_bytes(b"tampered screenshot")
+        rejected("screenshot hash does not match")
+    finally:
+        screenshot.write_bytes(original)
 
 
 def test_painted_content_survives_replay_just_below_dominant_color_limit():

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Mapping
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from PIL import Image
+
+from scripts.validation.capture_artifacts import dpi_scale, qt_physical_dimension
 
 RESPONSE_SCREEN = "main-window-dock-420-response-visible.png"
 DPI_CONTENT_REGIONS = {"message_content", "warning_or_error", "confirmation_card"}
@@ -72,6 +75,41 @@ FULL_WINDOW_CHECKS = {
     "dock_is_not_floating",
     "render_content_ready",
 }
+
+
+def positive_dimensions(
+    value: object, *, width: int | None = None
+) -> TypeGuard[list[int]]:
+    return bool(
+        isinstance(value, list)
+        and len(value) == 2
+        and (width is None or value[0] == width)
+        and all(type(item) is int and 0 < item <= 2**31 - 1 for item in value)
+    )
+
+
+def matches_scale(value: object, expected: object, tolerance: float) -> bool:
+    try:
+        return math.isclose(
+            dpi_scale(value), dpi_scale(expected), rel_tol=0, abs_tol=tolerance
+        )
+    except ValueError:
+        return False
+
+
+def matches_pixel_size(record: Mapping[str, Any], ratio: object) -> bool:
+    """Only complete, positive Qt sizes and a numeric DPR can prove scaling."""
+    logical = record.get("logical_size")
+    pixels = record.get("pixel_size")
+    if not positive_dimensions(logical) or not positive_dimensions(pixels):
+        return False
+    if type(ratio) not in (int, float):
+        return False
+    try:
+        scale = dpi_scale(ratio)
+        return pixels == [qt_physical_dimension(n, scale) for n in logical]
+    except (ValueError, OverflowError):
+        return False
 
 
 def capture_passed(payload: Mapping[str, Any]) -> bool:

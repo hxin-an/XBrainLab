@@ -793,11 +793,7 @@ def _capture_3d_tab(
 
     plotter = getattr(widget, "plotter_widget", None)
     if terminal["settled"] and plotter is not None:
-        render = getattr(plotter, "render", None)
-        if callable(render):
-            render()
-        plotter.update()
-        plotter.repaint()
+        _render_live_plotter(widget, repaint=True)
         _process_events(app, 150)
         terminal = _wait_for_3d_capture_terminal_state(
             app,
@@ -806,6 +802,8 @@ def _capture_3d_tab(
             timeout_ms=1000,
         )
 
+    # Qt event delivery can replace the plotter while settling the render.
+    plotter = getattr(widget, "plotter_widget", None)
     render_evidence = terminal.get("render_evidence") or {}
     plotter_geometry = render_evidence.get("plotter_geometry") or {
         "ok": False,
@@ -853,7 +851,7 @@ def _capture_orientation_bindings(
     deadline = time.monotonic() + THREE_D_CAPTURE_TIMEOUT_MS / 1000.0
 
     def capture_settled_binding() -> dict[str, Any]:
-        _render_plotter_for_orientation_evidence(widget)
+        _render_live_plotter(widget)
         terminal = _wait_for_3d_capture_terminal_state(
             app,
             widget,
@@ -886,19 +884,22 @@ def _capture_orientation_bindings(
     evidence["after_tab_return"] = capture_settled_binding()
 
     window.resize(original_width, original_height)
-    _render_plotter_for_orientation_evidence(widget)
+    _render_live_plotter(widget)
     _process_events(app, 80)
     return evidence
 
 
-def _render_plotter_for_orientation_evidence(widget: Any) -> None:
+def _render_live_plotter(widget: Any, *, repaint: bool = False) -> None:
     plotter = getattr(widget, "plotter_widget", None)
     render = getattr(plotter, "render", None)
     if callable(render):
         render()
-    update = getattr(plotter, "update", None)
+    current = getattr(widget, "plotter_widget", None)
+    update = getattr(current, "update", None)
     if callable(update):
         update()
+    if repaint and current is not None:
+        current.repaint()
 
 
 def _orientation_binding_evidence(widget: Any) -> dict[str, Any]:
@@ -1047,23 +1048,15 @@ def _matplotlib_layout_evidence(fig: Any, canvas: Any) -> dict[str, Any]:
     }
 
 
+def _rect_record(rect: QRect) -> dict[str, int]:
+    return dict(zip(("x", "y", "width", "height"), rect.getRect(), strict=True))
+
+
 def _relative_geometry(
-    widget: Any, window: Any, rect: QRect
-) -> tuple[dict[str, Any], bool]:
-    top_left = widget.mapTo(window, rect.topLeft())
-    geometry: dict[str, Any] = {
-        "x": int(top_left.x()),
-        "y": int(top_left.y()),
-        "width": int(rect.width()),
-        "height": int(rect.height()),
-    }
-    in_bounds = (
-        geometry["x"] >= 0
-        and geometry["y"] >= 0
-        and geometry["x"] + geometry["width"] <= int(window.width())
-        and geometry["y"] + geometry["height"] <= int(window.height())
-    )
-    return geometry, in_bounds
+    widget: QWidget, window: QWidget, rect: QRect
+) -> tuple[dict[str, int], bool]:
+    bounds = QRect(widget.mapTo(window, rect.topLeft()), rect.size())
+    return _rect_record(bounds), window.rect().contains(bounds)
 
 
 def _canvas_scroll_area(canvas: QWidget) -> QScrollArea | None:
@@ -1132,7 +1125,7 @@ def _control_layout_evidence(panel: Any) -> dict[str, Any]:
         "absolute": getattr(panel, "abs_check", None),
         "normalize": getattr(panel, "normalize_check", None),
     }
-    rects = {
+    controls = {
         name: _global_widget_rect(widget) for name, widget in widgets.items() if widget
     }
     hidden = [
@@ -1145,12 +1138,13 @@ def _control_layout_evidence(panel: Any) -> dict[str, Any]:
     ]
     overlaps = [
         f"{a}/{b}"
-        for a, b in combinations(rects, 2)
-        if _rects_intersect(rects[a], rects[b])
+        for a, b in combinations(controls, 2)
+        if controls[a].intersects(controls[b])
     ]
+    rects = {name: _rect_record(rect) for name, rect in controls.items()}
     labels = {"plan": "Fold:", "run": "Run:", "method": "Method:"}
     label_rects = {
-        label.text().strip(): _global_widget_rect(label)
+        label.text().strip(): _rect_record(_global_widget_rect(label))
         for label in panel.findChildren(QLabel)
         if label.text().strip() in labels.values() and label.isVisible()
     }
@@ -1204,24 +1198,8 @@ def _transform_control_evidence(panel: Any) -> dict[str, Any]:
     }
 
 
-def _global_widget_rect(widget: Any) -> dict[str, int]:
-    rect = widget.rect()
-    top_left = widget.mapToGlobal(rect.topLeft())
-    return {
-        "x": int(top_left.x()),
-        "y": int(top_left.y()),
-        "width": int(rect.width()),
-        "height": int(rect.height()),
-    }
-
-
-def _rects_intersect(left: dict[str, int], right: dict[str, int]) -> bool:
-    return not (
-        left["x"] + left["width"] <= right["x"]
-        or right["x"] + right["width"] <= left["x"]
-        or left["y"] + left["height"] <= right["y"]
-        or right["y"] + right["height"] <= left["y"]
-    )
+def _global_widget_rect(widget: QWidget) -> QRect:
+    return QRect(widget.mapToGlobal(widget.rect().topLeft()), widget.size())
 
 
 def _control_label_pair_gaps(

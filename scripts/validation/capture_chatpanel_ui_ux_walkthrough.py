@@ -63,7 +63,6 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     qt_control_text,
-    qt_physical_dimension,
     qt_reference_image,
     qt_widget_bounds,
     validate_source_identity,
@@ -88,6 +87,8 @@ from scripts.validation.chatpanel_capture_contract import (
     frame_geometry_checks,
     image_content_evidence,
     machine_checks_passed,
+    matches_pixel_size,
+    matches_scale,
     panel_layout_checks,
     render_content_passed,
     screen_observation_failures,
@@ -2107,29 +2108,19 @@ def _panel_observation_failures(
         elif kind in required or kind in labels:
             failures.append(f"{name}: state label {kind!r} is missing or changed")
 
-    pixel_size = screen.get("pixel_size")
-    logical_size = screen.get("logical_size")
     ratio = screen.get("render_pixel_ratio")
     capture_ratio = screen.get("capture_device_pixel_ratio")
-    capture_method = screen.get("capture_method")
-    if (
-        not isinstance(pixel_size, list)
-        or not isinstance(logical_size, list)
-        or not isinstance(ratio, (float, int))
-        or pixel_size
-        != [qt_physical_dimension(int(value), float(ratio)) for value in logical_size]
-    ):
+    if not matches_pixel_size(screen, ratio):
         failures.append(f"{name}: rendered pixel size does not match render ratio")
-    if (
-        not isinstance(capture_ratio, (float, int))
-        or abs(float(capture_ratio) - float(ratio or 0.0)) > 0.001
+    if type(capture_ratio) not in (int, float) or not matches_scale(
+        capture_ratio, ratio, 0.001
     ):
         failures.append(f"{name}: capture DPR metadata is inconsistent")
     if screen.get("native_display_scaling_observed") is not False:
         failures.append(f"{name}: native display scaling claim must remain false")
-    if capture_method != "widget_grab":
+    if screen.get("capture_method") != "widget_grab":
         failures.append(f"{name}: real widget capture did not use widget.grab()")
-    if abs(float(capture_ratio or 0.0) - observed_dpr) > 0.02:
+    if not matches_scale(capture_ratio, observed_dpr, 0.02):
         failures.append(f"{name}: capture DPR does not match observed Qt DPR")
     if screen.get("render_scale_evidence") != ("observed_widget_device_pixel_ratio"):
         failures.append(f"{name}: observed-DPR capture is mislabeled")
@@ -2305,10 +2296,7 @@ def _validate_observations(
         failures.append("artifact directory is missing")
     if tuple(screen.get("file") for screen in screens) != EXPECTED_SCREEN_FILES:
         failures.append("required screenshot set is incomplete or out of order")
-    try:
-        observed_dpr = float(payload.get("observed_screen_device_pixel_ratio", 0.0))
-    except (TypeError, ValueError):
-        observed_dpr = 0.0
+    observed_dpr = payload.get("observed_screen_device_pixel_ratio")
     observed_labels: set[str] = set()
     for screen in screens:
         name = str(screen.get("name") or screen.get("file") or "unknown")

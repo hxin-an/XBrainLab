@@ -85,6 +85,30 @@ def public_runner_rows(monkeypatch):
     return rows
 
 
+@pytest.fixture(scope="session")
+def capture_chat_once(tmp_path_factory):
+    """Defer capture until the caller has isolated Qt settings and dialogs."""
+    from functools import cache
+
+    @cache
+    def capture(app):
+        from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
+            capture_walkthrough,
+        )
+
+        directory = tmp_path_factory.mktemp("chat-capture")
+        payload = capture_walkthrough(app, directory)
+        assert payload["status"] == "passed", payload["failures"]
+        return directory, payload
+
+    return capture
+
+
+@pytest.fixture
+def chat_capture(qapp, restore_capture_application_style, capture_chat_once):
+    return capture_chat_once(qapp)
+
+
 @pytest.fixture
 def restore_capture_application_style(qapp):
     """Keep the capture CLI's Fusion choice out of neighboring widget tests."""

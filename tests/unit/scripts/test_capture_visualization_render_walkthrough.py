@@ -1280,6 +1280,24 @@ def _capture_interactive(qapp, window, plotters, output):
     return evidence
 
 
+def test_framebuffer_and_terminal_geometry_follow_the_same_live_plotter(
+    qapp, tmp_path, monkeypatch
+):
+    with _orientation_window(qapp, layout_delay_ms=10) as (window, plotters):
+        tabs = window.visualization_panel.tabs
+
+        def replace_during_render():
+            tabs.setCurrentIndex(0)
+            tabs.setCurrentIndex(1)
+            plotters[1].setMaximumWidth(plotters[0].width())
+
+        monkeypatch.setattr(plotters[0], "render", replace_during_render)
+        result = capture_script._capture_3d_tab(qapp, window, tmp_path, blocked=False)
+        assert not plotters[0].frames
+        assert result["ok"], result["failure_reason"]
+        assert plotters[1].frames == [(1200, plotters[1])]
+
+
 def test_orientation_capture_waits_for_delayed_layout_and_replacement_plotter(
     qapp, tmp_path, monkeypatch
 ):
