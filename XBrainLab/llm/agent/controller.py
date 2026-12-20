@@ -54,8 +54,6 @@ from .interaction import AgentInteractionOutcome, AgentInteractionStatus
 from .metrics import AgentMetricsTracker
 from .parser import (
     CommandParser,
-    ToolCommand,
-    ToolEnvelopeParseResult,
     ToolEnvelopeStatus,
 )
 from .pending_interaction import (
@@ -63,6 +61,7 @@ from .pending_interaction import (
     PendingInteractionCoordinator,
 )
 from .rag_process_lifecycle import ProcessRAGRetrieverLifecycle
+from .response_dispatch import dispatch_response, present_tool_boundary
 from .response_presentation import (
     AssistantPanelNavigationRequest,
     AssistantPanelTarget,
@@ -76,12 +75,6 @@ from .response_presentation import (
     user_facing_generation_error,
 )
 from .runtime_state import AssistantRuntimePhase, AssistantRuntimeSnapshot
-from .strict_envelope_recovery import (
-    DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
-    STRICT_ENVELOPE_EXHAUSTED_MESSAGE,
-    StrictEnvelopeRecoveryAction,
-    StrictEnvelopeRecoveryRequest,
-)
 from .tool_attempt_coordinator import (
     ApplicationToolContextSource,
     ToolAttemptAction,
@@ -298,8 +291,6 @@ class LLMController(QObject):
         self.is_processing = False
 
         self.metrics = AgentMetricsTracker()
-
-        self._strict_envelope_recovery_policy = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY
 
         # The model proposes commands; this deterministic policy boundary owns
         # publication, provenance, schema, capability, and confirmation.
@@ -827,19 +818,7 @@ class LLMController(QObject):
             self._handle_empty_response()
             return
 
-        envelope = CommandParser.parse_product(response_text)
-        # Invalid tool-shaped output is never treated as user-facing prose and
-        # never reaches verification or execution.
-        if self._handle_tool_envelope_failure(envelope):
-            return
-
-        self._tool_attempt_session.clear_format_retries()
-        if envelope.status is ToolEnvelopeStatus.VALID:
-            if envelope.command is None:
-                raise RuntimeError("A valid tool envelope must carry a command.")
-            self._process_tool_call(envelope.command, response_text)
-        else:
-            self._finalize_turn(envelope.message)
+        dispatch_response(self, response_text)
 
     def _handle_empty_response(self):
         """Finish a turn with a visible fallback when the model returns nothing."""
@@ -860,102 +839,18 @@ class LLMController(QObject):
             message, status="Empty response", outcome="empty_response"
         )
 
-    def _handle_tool_envelope_failure(
-        self,
-        envelope: ToolEnvelopeParseResult,
-    ) -> bool:
-        """Consume choose-one, format retry or exhaustion before proposal admission."""
-        decision = self._strict_envelope_recovery_policy.decide(
-            StrictEnvelopeRecoveryRequest(
-                envelope=envelope,
-                recovery_attempts_used=self._tool_attempt_session.retry_count,
-            )
-        )
-        self._observe_decision(
-            "envelope",
-            status=envelope.status.value,
-            error=envelope.error,
-            proposal=envelope.proposal_dict(),
-            recovery_action=decision.action.value,
-        )
-        if decision.action is StrictEnvelopeRecoveryAction.CHOOSE_ONE:
-            if decision.message is None:
-                raise RuntimeError("Choose-one decision is missing its trusted message")
-            self._tool_attempt_session.clear_format_retries()
-            self._finalize_turn(decision.message.content)
-            return True
-        if decision.action not in {
-            StrictEnvelopeRecoveryAction.RETRY_FORMAT,
-            StrictEnvelopeRecoveryAction.EXHAUSTED,
-        }:
-            return False
+    def _retry_format(self, error: str | None) -> None:
+        logger.warning("Rejected model tool envelope: %s", redact_public_text(error))
+        self.status_update.emit("Invalid assistant action, retrying...")
+        self._generate_response()
 
-        if decision.action is StrictEnvelopeRecoveryAction.RETRY_FORMAT:
-            logger.warning(
-                "Rejected model tool envelope: %s",
-                redact_public_text(envelope.error),
-            )
-            self._tool_attempt_session.record_format_retry(
-                decision.recovery_attempts_after
-            )
-            self.status_update.emit("Invalid assistant action, retrying...")
-            self._generate_response()
-            return True
-
+    def _format_exhausted(self, message: str) -> None:
         logger.error("Max retries reached for JSON error.")
-        message = STRICT_ENVELOPE_EXHAUSTED_MESSAGE
         self._publish_response(message, kind=AssistantResponseKind.ERROR)
         self.metrics.finish_turn()
         self._finish_error_activity(
             message, status="Invalid assistant action", outcome="invalid_action"
         )
-        return True
-
-    def _process_tool_call(self, command: ToolCommand, response_text: str) -> None:
-        """Verify and execute the strict parser's single command."""
-        admitted_command = self._tool_attempt_coordinator.admit_proposal(
-            command,
-            execution_count=self._tool_attempt_session.execution_count,
-            cancelled=self._turn_orchestrator.cancelled,
-        )
-        if admitted_command is None:
-            self._finalize_turn_after_tool()
-            return
-
-        decision = self._evaluate_tool_proposal(admitted_command, response_text)
-        if self._present_tool_attempt_boundary(decision):
-            return
-        self._execute_tool_attempt(decision)
-
-    def _evaluate_tool_proposal(
-        self,
-        command: tuple[str, dict[str, Any]],
-        response_text: str,
-    ) -> ToolAttemptDecision:
-        """Evaluate one normalized proposal against one backend publication."""
-        self._append_history("internal", response_text)
-
-        cmd, params = command
-        latest_user_text = self._conversation.latest_user_request_text()
-        publication = self._turn_orchestrator.active_publication
-        decision = self._tool_attempt_coordinator.evaluate(
-            ToolAttemptRequest(
-                command_name=cmd,
-                params=params,
-                publication=publication,
-                latest_user_text=latest_user_text,
-                action_confirmation=self._action_confirmation,
-            )
-        )
-        self._observe_decision(
-            "admission",
-            action=decision.action.value,
-            command_name=decision.command_name,
-            params=decision.params,
-            message=decision.message,
-            publication_generation=publication.backend_generation,
-        )
-        return decision
 
     def _observe_decision(self, kind: str, **details: Any) -> None:
         """Publish copied diagnostics without granting observers execution ownership."""
@@ -985,31 +880,6 @@ class LLMController(QObject):
                 boundary="assistant_controller",
                 operation="publish_decision_diagnostic",
             )
-
-    def _present_tool_attempt_boundary(self, decision: ToolAttemptDecision) -> bool:
-        """Present block, validation, or confirmation boundaries."""
-        cmd = decision.command_name
-        if decision.action is ToolAttemptAction.RESPOND:
-            message = decision.message or "Please provide the required values."
-            self._finalize_turn(message)
-            return True
-        if decision.action in {
-            ToolAttemptAction.PUBLICATION_BLOCKED,
-            ToolAttemptAction.VERIFICATION_BLOCKED,
-            ToolAttemptAction.CAPABILITY_BLOCKED,
-            ToolAttemptAction.RESOURCE_CONFIRMATION_BLOCKED,
-        }:
-            result = cast(ToolCommandResult, decision.result)
-            self._handle_tool_attempt_blocked(
-                cmd,
-                result,
-                feedback=decision.feedback,
-            )
-            return True
-        if decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED:
-            self._request_tool_confirmation(decision)
-            return True
-        return False
 
     def _request_tool_confirmation(
         self,
@@ -1084,7 +954,7 @@ class LLMController(QObject):
         if resource_boundary is not None and (
             resource_boundary.action is not ToolAttemptAction.CONFIRMATION_REQUIRED
         ):
-            self._present_tool_attempt_boundary(resource_boundary)
+            present_tool_boundary(self, resource_boundary)
             return
         summary, trace = execution_feedback(cmd, success, result)
         self._tool_attempt_session.record_summary(
@@ -1932,7 +1802,7 @@ class LLMController(QObject):
                 enforce_direct_parameter_origins=False,
             )
         )
-        if self._present_tool_attempt_boundary(decision):
+        if present_tool_boundary(self, decision):
             return
         self._execute_tool_attempt(decision)
 

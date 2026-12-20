@@ -764,6 +764,24 @@ def test_trajectory_retries_format_error_with_product_policy_and_scores_final() 
     }
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_replay_rejects_wrong_or_duplicate_terminal_on_exhaustion(
+    monkeypatch, duplicate
+):
+    def corrupt_terminal(host, message):
+        host._finalize_turn(message)
+        if duplicate:
+            host._finalize_turn(message)
+
+    monkeypatch.setattr(
+        evaluator._EvaluatorControllerHarness, "_format_exhausted", corrupt_terminal
+    )
+    with pytest.raises(RuntimeError, match="terminal"):
+        evaluate_case_trajectory(
+            _precision_case("multi_en"), tool_catalog(), lambda _: "invalid"
+        )
+
+
 def test_trajectory_rejects_a_miscounted_controller_retry(monkeypatch):
     def overcount(session, count):
         session.retry_count = count + 1

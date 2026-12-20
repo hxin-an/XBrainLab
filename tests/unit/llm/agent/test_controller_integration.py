@@ -15,6 +15,9 @@ from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.assistant_activity import AssistantTurnActivityPhase
 from XBrainLab.llm.agent.controller import LLMController
+from XBrainLab.llm.agent.response_dispatch import (
+    dispatch_tool_call,
+)
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchAcknowledgement,
@@ -457,8 +460,8 @@ def test_controller_verification_flow_rejection(controller: LLMController) -> No
     )
     controller._execute_tool_attempt = MagicMock()
 
-    controller._process_tool_call(
-        command, '{"tool_name":"import_eeg_data","parameters":{}}'
+    dispatch_tool_call(
+        controller, command, '{"tool_name":"import_eeg_data","parameters":{}}'
     )
 
     controller.verifier.verify_tool_call.assert_called_once_with(command)

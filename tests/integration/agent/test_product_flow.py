@@ -35,6 +35,9 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.controller import LLMController
+from XBrainLab.llm.agent.response_dispatch import (
+    dispatch_tool_call,
+)
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
     AssistantPanelTarget,
@@ -421,7 +424,8 @@ def test_training_wizard_schema_boundary_has_no_backend_side_effect(
     controller.confirmation_requested.connect(confirmations.append)
     controller.application_command_started.connect(commands_started.append)
 
-    controller._process_tool_call(
+    dispatch_tool_call(
+        controller,
         ("configure_training", parameters),
         _tool_json("configure_training", parameters),
     )
@@ -472,7 +476,7 @@ def test_qt_chat_wiring_rejects_prose_prefixed_target_action_without_execution(
     product_harness.send("Import EEG data.")
     product_harness.wait_for_generation_start()
     controller._generate_response = MagicMock()
-    controller._process_tool_call = MagicMock()
+    controller._tool_attempt_coordinator.admit_proposal = MagicMock()
     generation_id = controller._turn_orchestrator.active_generation_id
     assert isinstance(generation_id, int)
     assert not isinstance(generation_id, bool)
@@ -530,7 +534,7 @@ def test_qt_chat_wiring_rejects_prose_prefixed_target_action_without_execution(
         bubble.get_text() for bubble in bubbles if not bubble.isHidden()
     )
 
-    controller._process_tool_call.assert_not_called()
+    controller._tool_attempt_coordinator.admit_proposal.assert_not_called()
     controller._generate_response.assert_called_once_with()
     assert "Sure, I will check" not in visible_text
     _assert_no_raw_tool_language(visible_text)

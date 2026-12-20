@@ -45,11 +45,18 @@ from XBrainLab.llm.agent.pending_interaction import (
     PendingConfirmation,
     PendingInteractionCoordinator,
 )
+from XBrainLab.llm.agent.response_dispatch import (
+    dispatch_tool_call,
+    present_tool_boundary,
+)
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
     AssistantPanelTarget,
     AssistantResponseKind,
     AssistantResponsePresentation,
+)
+from XBrainLab.llm.agent.strict_envelope_recovery import (
+    DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ApplicationToolContextSource,
@@ -828,7 +835,7 @@ class TestOnGenerationFinished:
         self, ctrl, marker
     ):
         ctrl._tool_attempt_session.retry_count = (
-            ctrl._strict_envelope_recovery_policy.max_recovery_attempts
+            DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.max_recovery_attempts
         )
         _finish_generation(ctrl, 16, 'Sure, I will check.\n{"' + marker + '":')
 
@@ -860,7 +867,7 @@ class TestOnGenerationFinished:
         self, ctrl, response
     ):
         ctrl._turn_orchestrator.active_publication = PromptToolPublication.empty()
-        retry_limit = ctrl._strict_envelope_recovery_policy.max_recovery_attempts
+        retry_limit = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.max_recovery_attempts
         _finish_generation(ctrl, 31, response)
         assert ctrl._tool_attempt_session.retry_count == 1
         assert not ctrl.observed.response_presentation_ready
@@ -1175,7 +1182,7 @@ class TestHandleToolResultLogic:
         assert len(ctrl.observed.processing_finished) == 1
 
 
-# --- _process_tool_call ---
+# --- Tool admission ---
 class TestProcessToolCalls:
     @pytest.mark.parametrize(
         ("execution_count", "cancelled"), [(0, True), (1, False), (2, False)]
@@ -1185,7 +1192,7 @@ class TestProcessToolCalls:
     ):
         ctrl._tool_attempt_session.execution_count = execution_count
         ctrl._turn_orchestrator.cancelled = cancelled
-        ctrl._process_tool_call(("resample_data", {"rate": 128}), "proposal")
+        dispatch_tool_call(ctrl, ("resample_data", {"rate": 128}), "proposal")
 
         assert not ctrl.observed.decision_observed
         assert not ctrl.history
@@ -1195,7 +1202,8 @@ class TestProcessToolCalls:
     def test_ui_request_stops_before_workflow_continuation(self, ctrl):
         _publish_tool(ctrl, "set_montage")
 
-        ctrl._process_tool_call(
+        dispatch_tool_call(
+            ctrl,
             ("set_montage", {}),
             '{"tool_name": "set_montage"}',
         )
@@ -1273,7 +1281,7 @@ class TestProcessToolCalls:
         execute = _script_execution(ctrl, outcome)
         correlation = ctrl._turn_orchestrator.correlation
         _publish_tool(ctrl, command, context.generation)
-        ctrl._process_tool_call((command, params), _response(command, params))
+        dispatch_tool_call(ctrl, (command, params), _response(command, params))
 
         assert execute == [
             call(command, params, context=context, expected_publication_generation=None)
@@ -1288,8 +1296,8 @@ class TestProcessToolCalls:
         params = {"rate": "fast"}
         rejected = ctrl.verifier.verify_tool_call(("resample_data", params))
         assert isinstance(rejected, VerificationResult) and not rejected.is_valid
-        ctrl._process_tool_call(
-            ("resample_data", params), _response("resample_data", params)
+        dispatch_tool_call(
+            ctrl, ("resample_data", params), _response("resample_data", params)
         )
         command_name, result = blocked_attempt.call_args.args
         assert command_name == "resample_data"
@@ -1310,13 +1318,14 @@ class TestProcessToolCalls:
             recoverable=True,
         )
 
-        handled = ctrl._present_tool_attempt_boundary(
+        handled = present_tool_boundary(
+            ctrl,
             ToolAttemptDecision(
                 ToolAttemptAction.PUBLICATION_BLOCKED,
                 "eegdatapreparationtool",
                 {},
                 result=result,
-            )
+            ),
         )
 
         assert handled is True
@@ -1410,12 +1419,14 @@ def test_controller_preserves_exact_proposal_and_detaches_parameters(
     ctrl.history = [{"role": "user", "content": "Use a 1 to 40 Hz filter instead"}]
     original = dict(params)
     with patch.object(
-        ctrl, "_evaluate_tool_proposal", wraps=ctrl._evaluate_tool_proposal
+        ctrl._tool_attempt_coordinator,
+        "evaluate",
+        wraps=ctrl._tool_attempt_coordinator.evaluate,
     ) as evaluate:
-        ctrl._process_tool_call((name, params), "proposal")
+        dispatch_tool_call(ctrl, (name, params), "proposal")
     proposal = evaluate.call_args.args[0]
-    assert proposal == (name, original)
-    assert proposal[1] is not params
+    assert (proposal.command_name, proposal.params) == (name, original)
+    assert proposal.params is not params
     assert params == original
 
 
@@ -1578,7 +1589,7 @@ class TestExecuteDebugTool:
             result=result,
         )
 
-        assert ctrl._present_tool_attempt_boundary(decision) is True
+        assert present_tool_boundary(ctrl, decision) is True
 
         assert not ctrl.observed.panel_navigation_requested
 
@@ -1592,7 +1603,7 @@ class TestExecuteDebugTool:
             message="What EEG reference method should I use?",
         )
 
-        assert ctrl._present_tool_attempt_boundary(decision) is True
+        assert present_tool_boundary(ctrl, decision) is True
 
         [reply] = ctrl.observed.response_presentation_ready
         assert reply.kind is AssistantResponseKind.MESSAGE
@@ -1627,7 +1638,7 @@ class TestExecuteDebugTool:
             )
         _publish_tool(ctrl, tool, generation=17)
         _set_context_reader(ctrl, context)
-        ctrl._process_tool_call((tool, {}), _response(tool, {}))
+        dispatch_tool_call(ctrl, (tool, {}), _response(tool, {}))
         _assert_no_execution(ctrl)
         assert not ctrl.observed.workflow_ui_handoff_requested
         assert not ctrl.observed.panel_navigation_requested
@@ -1665,7 +1676,7 @@ class TestExecuteDebugTool:
                 "Compound reply triggered a proposal, confirmation or generation"
             )
 
-        ctrl._process_tool_call = forbidden
+        ctrl._tool_attempt_coordinator.admit_proposal = forbidden
         ctrl._tool_attempt_coordinator.evaluate = forbidden
         ctrl._execute_tool_attempt = forbidden
 
@@ -2445,7 +2456,7 @@ class TestOnUserConfirmed:
         assert ctrl.pending_interactions.confirmation is None
 
 
-# --- HITL: _process_tool_call confirmation gate ---
+# --- HITL: tool confirmation gate ---
 class TestProcessToolCallsConfirmation:
     @pytest.mark.parametrize(
         ("tool", "params"),
@@ -2468,7 +2479,7 @@ class TestProcessToolCallsConfirmation:
         _submit_user_turn(ctrl, "Open the requested view.", mode)
         _set_context_reader(ctrl)
         _publish_tool(ctrl, tool)
-        ctrl._process_tool_call((tool, params), _response(tool, params))
+        dispatch_tool_call(ctrl, (tool, params), _response(tool, params))
         requests = (
             ctrl.observed.panel_navigation_requested
             if tool == "switch_panel"
@@ -2497,8 +2508,8 @@ class TestProcessToolCallsConfirmation:
         _set_context_reader(ctrl)
         _publish_tool(ctrl, "switch_panel")
         params = {"panel_name": "training", "view_mode": "3d_plot"}
-        ctrl._process_tool_call(
-            ("switch_panel", params), _response("switch_panel", params)
+        dispatch_tool_call(
+            ctrl, ("switch_panel", params), _response("switch_panel", params)
         )
         assert not ctrl.observed.confirmation_requested
         assert not ctrl.observed.panel_navigation_requested
@@ -2516,8 +2527,8 @@ class TestProcessToolCallsConfirmation:
         context = _enabled_tool_context("reset_preprocessing", confirmation=True)
         _set_context_reader(ctrl, context, refreshed=replace(context, generation=2))
         _publish_tool(ctrl, "reset_preprocessing")
-        ctrl._process_tool_call(
-            ("reset_preprocessing", {}), _response("reset_preprocessing", {})
+        dispatch_tool_call(
+            ctrl, ("reset_preprocessing", {}), _response("reset_preprocessing", {})
         )
         assert not ctrl.observed.confirmation_requested
         assert not ctrl.observed.application_command_completed
@@ -2595,7 +2606,7 @@ class TestProcessToolCallsConfirmation:
             name, description, requires_confirmation=requires_confirmation
         )
         _publish_tool(ctrl, name, generation)
-        ctrl._process_tool_call((name, {}), _response(name, {}))
+        dispatch_tool_call(ctrl, (name, {}), _response(name, {}))
 
         pending = _assert_confirmation_prompt(
             ctrl,
@@ -2620,7 +2631,7 @@ class TestProcessToolCallsConfirmation:
         execute = _script_execution(ctrl, _tool_outcome("Preprocessing reset."))
 
         _publish_tool(ctrl, "reset_preprocessing", prompt_context.generation)
-        ctrl._process_tool_call(("reset_preprocessing", {}), "json")
+        dispatch_tool_call(ctrl, ("reset_preprocessing", {}), "json")
         pending = ctrl.pending_interactions.confirmation.decision
         assert isinstance(pending, ToolAttemptDecision)
         assert pending.context is prompt_context
@@ -2657,7 +2668,7 @@ class TestProcessToolCallsConfirmation:
             wraps=application_surface.execute_application_tool_command,
         ) as execute_surface:
             _publish_tool(ctrl, "start_training", publication_generation)
-            ctrl._process_tool_call(("start_training", {}), "json")
+            dispatch_tool_call(ctrl, ("start_training", {}), "json")
             pending = ctrl.pending_interactions.confirmation.decision
             assert isinstance(pending, ToolAttemptDecision)
             assert pending.context is attempt_context
@@ -2692,7 +2703,7 @@ class TestProcessToolCallsConfirmation:
         reads = _set_context_reader(ctrl, context)
 
         _publish_tool(ctrl, "start_training", context.generation)
-        ctrl._process_tool_call(("start_training", {}), "json")
+        dispatch_tool_call(ctrl, ("start_training", {}), "json")
 
         assert reads == ["start_training"]
         _assert_no_execution(ctrl)
@@ -2713,7 +2724,8 @@ class TestProcessToolCallsConfirmation:
         reads = _set_context_reader(ctrl, context)
         execute = _script_execution(ctrl, _tool_outcome("done"))
         _publish_tool(ctrl, "apply_bandpass_filter", context.generation)
-        ctrl._process_tool_call(
+        dispatch_tool_call(
+            ctrl,
             ("apply_bandpass_filter", {"low_freq": 4, "high_freq": 38}),
             '{"tool_name": "apply_bandpass_filter"}',
         )

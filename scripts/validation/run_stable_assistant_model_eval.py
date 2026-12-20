@@ -47,31 +47,28 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
-from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.conversation import ConversationHistory
 from XBrainLab.llm.agent.parser import (
     CommandParser,
     ToolCommand,
-    ToolEnvelopeParseResult,
     ToolEnvelopeStatus,
 )
-from XBrainLab.llm.agent.pending_interaction import PendingInteractionCoordinator
 from XBrainLab.llm.agent.rag_process_lifecycle import (
     RAG_INITIALIZATION_TIMEOUT_SECONDS,
     RAG_RETRIEVAL_TIMEOUT_SECONDS,
     ProcessRAGRetrieverLifecycle,
 )
+from XBrainLab.llm.agent.response_dispatch import dispatch_response
 from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
     STRICT_ENVELOPE_EXHAUSTED_MESSAGE,
     StrictEnvelopeRecoveryAction,
-    StrictEnvelopeRecoveryDecision,
-    StrictEnvelopeRecoveryRequest,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptCoordinator,
     ToolAttemptDecision,
 )
+from XBrainLab.llm.agent.turn import AssistantGenerationEventPhase
 from XBrainLab.llm.agent.turn_orchestrator import (
     AssistantToolAttemptSession,
     AssistantTurnOrchestrator,
@@ -555,38 +552,6 @@ class _EvaluatorApplicationRuntime:
         return get_application_context(None, tool_name, runtime=self)
 
 
-class _ReplayDisplay:
-    """Sink for the product's status signal and timing callbacks during replay."""
-
-    def emit(self, _status: str) -> None:
-        pass
-
-    def finish_turn(self) -> None:
-        pass
-
-
-class _ObservedRecovery:
-    """Record the production decision that the controller actually consumes."""
-
-    def __init__(self, attempts_used: int) -> None:
-        self.attempts_used = attempts_used
-        self.envelope: ToolEnvelopeParseResult | None = None
-        self.decision: StrictEnvelopeRecoveryDecision | None = None
-
-    def decide(
-        self, request: StrictEnvelopeRecoveryRequest
-    ) -> StrictEnvelopeRecoveryDecision:
-        if self.decision is not None:
-            raise RuntimeError("Duplicate recovery decision for one generation.")
-        if request.recovery_attempts_used != self.attempts_used:
-            raise RuntimeError(
-                "Controller retry count disagrees with actual generations."
-            )
-        self.envelope = request.envelope
-        self.decision = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.decide(request)
-        return self.decision
-
-
 class _EvaluatorControllerHarness:
     """Replay the controller's proposal policy without live Qt or RAG execution."""
 
@@ -599,11 +564,8 @@ class _EvaluatorControllerHarness:
         # Replay must not inherit a desktop user's approval preference.
         self._action_confirmation = ActionConfirmation.STANDARD
         self._turn_orchestrator = AssistantTurnOrchestrator()
-        self._turn_orchestrator.active_publication = PromptToolPublication.empty()
         self._tool_attempt_session = AssistantToolAttemptSession()
-        self.pending_interactions = PendingInteractionCoordinator()
         self._conversation = ConversationHistory()
-        self.metrics = self.status_update = _ReplayDisplay()
         self._observed_decision: ToolAttemptDecision | None = None
         self._observed_terminal: dict[str, Any] | None = None
         self._tool_attempt_coordinator = ToolAttemptCoordinator(
@@ -614,51 +576,20 @@ class _EvaluatorControllerHarness:
             context_source=runtime,
         )
 
-    def _append_history(self, role: str, content: str) -> None:
-        self._conversation.append(role, content)
-
-    def _publish_response(self, text: str, **_kwargs: Any) -> None:
-        """Record a trusted controller presentation without creating a Qt event."""
-        self._message = text
-
-    def _publish_activity(self, *_args: Any, **_kwargs: Any) -> None:
-        """The evaluator intentionally has no activity presentation surface."""
-
     def _observe_decision(self, kind: str, **details: Any) -> None:
-        """Replay records the actual admission result instead of forwarding telemetry."""
-
-    def _emit_processing_finished(self, _outcome: str = "completed") -> None:
-        pass
-
-    # Bind only the product's decision path. Inheriting LLMController would
-    # also expose live tools, Qt workers and the real execution callbacks.
-    _on_generation_finished = LLMController._on_generation_finished
-    _handle_tool_envelope_failure = LLMController._handle_tool_envelope_failure
-    _process_tool_call = LLMController._process_tool_call
-    _evaluate_tool_proposal = LLMController._evaluate_tool_proposal
-    _reset_user_turn_state = LLMController._reset_user_turn_state
-    _finish_ready_turn = LLMController._finish_ready_turn
-    _finish_error_activity = LLMController._finish_error_activity
-    _controller_finalize = LLMController._finalize_turn
-    _controller_boundary = LLMController._present_tool_attempt_boundary
+        """Admission is recorded from dispatch itself, not its optional diagnostics."""
 
     def _finalize_turn(self, response_text: str) -> None:
-        self._controller_finalize(response_text)
-        self._observed_terminal = self._terminal("respond", self._message)
+        self._conversation.append("assistant", response_text)
+        self._record_terminal("respond", response_text)
 
-    def _arbitrate_generation_terminal(self, generation_id: int, _phase: Any) -> bool:
-        """Keep controller generation correlation without a Qt event surface."""
-        return self._turn_orchestrator.accept_generation_terminal(
-            generation_id,
-            _phase,
-        )
+    def _format_exhausted(self, message: str) -> None:
+        self._record_terminal("format_recovery_exhausted", message)
 
-    def _generate_response(self) -> bool:
-        """Record a controller-requested retry; the evaluator owns model I/O."""
+    def _retry_format(self, error: str | None) -> None:
         if self._requested_retry is not None:
             raise RuntimeError("Controller requested two retries for one generation.")
         self._requested_retry = self._tool_attempt_session.retry_count
-        return True
 
     def replay_controller_generation(
         self, response: str, attempt_number: int
@@ -668,18 +599,17 @@ class _EvaluatorControllerHarness:
             raise ValueError("Empty model output has no envelope decision to verify.")
         self._observed_decision = None
         self._observed_terminal = None
-        self._message: str | None = None
         self._requested_retry: int | None = None
-        self.current_response = response
-        self.is_processing = True
-        observed = self._strict_envelope_recovery_policy = _ObservedRecovery(
-            attempt_number - 1
-        )
+        if self._tool_attempt_session.retry_count != attempt_number - 1:
+            raise RuntimeError(
+                "Controller retry count disagrees with actual generations."
+            )
         generation_id = self._turn_orchestrator.begin_generation()
-        self._on_generation_finished(generation_id, [])
-        decision = observed.decision
-        if decision is None or observed.envelope is None:
+        if not self._turn_orchestrator.accept_generation_terminal(
+            generation_id, AssistantGenerationEventPhase.FINISHED
+        ):
             raise RuntimeError("Missing controller envelope decision.")
+        envelope, decision, self._observed_decision = dispatch_response(self, response)
         retry = decision.action is StrictEnvelopeRecoveryAction.RETRY_FORMAT
         if self._requested_retry != (attempt_number if retry else None) or (
             retry
@@ -690,31 +620,36 @@ class _EvaluatorControllerHarness:
             )
         ):
             raise RuntimeError("Controller retry disagrees with its recovery decision.")
-        if decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED:
-            if self.is_processing or self._observed_terminal is not None:
-                raise RuntimeError("Controller failed to finish exhausted recovery.")
-            self._observed_terminal = self._terminal(
-                "format_recovery_exhausted", self._message
+        terminal = self._observed_terminal
+        exhausted = decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED
+        if retry != (terminal is None) or (
+            terminal is not None
+            and exhausted != (terminal["kind"] == "format_recovery_exhausted")
+        ):
+            raise RuntimeError(
+                "Controller terminal disagrees with its recovery decision."
             )
         return ModelGenerationAttempt(
             attempt_number=attempt_number,
             response_preview=response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-            envelope_status=observed.envelope.status.value,
+            envelope_status=envelope.status.value,
             recovery_action=decision.action.value,
             taxonomy=decision.taxonomy.value,
             recovery_attempts_after=decision.recovery_attempts_after,
         )
 
-    @staticmethod
-    def _terminal(
+    def _record_terminal(
+        self,
         kind: str,
         message: str | None = None,
         *,
         confirmation: bool = False,
         execution: bool = False,
-    ) -> dict[str, Any]:
-        """Report the callback reached while keeping all execution suppressed."""
-        return {
+    ) -> None:
+        """Each replay generation can reach only one terminal callback."""
+        if self._observed_terminal is not None:
+            raise RuntimeError("Duplicate controller terminal for one generation.")
+        self._observed_terminal = {
             "kind": kind,
             "message": message,
             "confirmation_observed": confirmation,
@@ -731,33 +666,24 @@ class _EvaluatorControllerHarness:
         user_text: str,
         publication: PromptToolPublication,
     ) -> None:
-        self._append_history("user", user_text)
-        self._reset_user_turn_state()
+        self._conversation.append("user", user_text)
         self._turn_orchestrator.active_publication = publication
 
     def _handle_tool_attempt_blocked(self, *_args: Any, **_kwargs: Any) -> None:
-        self._observed_terminal = self._terminal("blocked", self._message)
-
-    def _present_tool_attempt_boundary(self, decision: ToolAttemptDecision) -> bool:
-        self._observed_decision = decision
-        return self._controller_boundary(decision)
+        self._record_terminal("blocked")
 
     def _request_tool_confirmation(
         self,
         decision: ToolAttemptDecision,
     ) -> None:
-        self._observed_terminal = self._terminal("confirmation", confirmation=True)
+        self._record_terminal("confirmation", confirmation=True)
 
-    def _execute_tool_attempt(
-        self, _decision: ToolAttemptDecision, **_kwargs: Any
-    ) -> None:
+    def _execute_tool_attempt(self, decision: ToolAttemptDecision) -> None:
         """Stop at the controller execution boundary; never invoke a tool."""
-        self._observed_terminal = self._terminal(
-            "execution_boundary_suppressed", execution=True
-        )
+        self._record_terminal("execution_boundary_suppressed", execution=True)
 
     def _finalize_turn_after_tool(self, _outcome: str = "completed") -> None:
-        self._observed_terminal = self._terminal("proposal_not_selected", self._message)
+        self._record_terminal("proposal_not_selected")
 
     def observed_controller_outcome(
         self,
@@ -781,7 +707,9 @@ class _EvaluatorControllerHarness:
             if result is not None
             else None,
         }
-        terminal = self._observed_terminal or self._terminal("unobserved")
+        terminal = self._observed_terminal
+        if terminal is None:
+            raise RuntimeError("No controller terminal observed.")
         if recovery_action == "choose_one" and terminal["kind"] == "respond":
             # The controller publishes the trusted reply through its normal
             # response terminal; the shared recovery decision owns this
