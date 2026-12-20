@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -22,6 +20,10 @@ from tests.unit.backend.application.application_test_support import (
 from tests.unit.backend.application.discovery_commands import (
     resource_preflight,
     track_preflight,
+)
+from tests.unit.backend.application.interpretation_test_support import (
+    _service_with_previous_recording,
+    _source,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
@@ -48,14 +50,12 @@ from XBrainLab.backend.application.data_interpretation_apply import (
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
 )
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import (
     content_identity,
 )
 from XBrainLab.backend.load_data import (
     internal_events as data_interpretation_internal_events,
 )
-from XBrainLab.backend.study import Study
 
 
 def _mutate_file_same_size(path: Path) -> None:
@@ -129,68 +129,67 @@ def _expect_apply_precondition(service: ApplicationService, candidate_id: str):
     return rejected
 
 
-def test_prepared_apply_imports_only_the_reviewed_selected_file(
-    tmp_path: Path,
-) -> None:
-    source_dir = tmp_path / "reviewed-selection"
-    source_dir.mkdir()
-    selected = source_dir / "selected.fif"
-    sibling = source_dir / "sibling.fif"
-    selected.write_bytes(b"selected EEG content")
-    sibling.write_bytes(b"unselected EEG content")
-    service, load = _recording_service()
-
-    candidate_id = _review_replacement(service, selected)
-
-    applied = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert applied.ok
-    assert load == [str(selected)]
-    assert [raw.get_filepath() for raw in service.study.loaded_data_list] == [
-        str(selected)
-    ]
-    assert applied.diagnostics["applied_interpretation"]["loaded_files"] == [
-        str(selected)
-    ]
-
-
-def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
-    tmp_path: Path,
-) -> None:
-    source_dir = tmp_path / "partial-loader-failure"
-    source_dir.mkdir()
-    first = source_dir / "first.fif"
-    second = source_dir / "second.fif"
-    first.write_bytes(b"first reviewed EEG")
-    second.write_bytes(b"second reviewed EEG")
-    old_raw = _minimal_raw(tmp_path / "existing.fif")
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
-
+@pytest.mark.parametrize(
+    "include_second", [False, True], ids=["selected-only", "second-fails"]
+)
+def test_apply_reads_only_selected_files_and_rolls_back_partial_load(
+    tmp_path, include_second
+):
+    first = tmp_path / "first_raw.fif"
+    second = tmp_path / "second_raw.fif"
+    _write_reviewed_epoch_fixture(first)
+    _write_reviewed_epoch_fixture(second)
+    if include_second:
+        service, old_raw = _service_with_previous_recording(tmp_path)
+        selected = [first, second]
+    else:
+        service = ApplicationService()
+        selected = [first]
+    read = service.dataset._read_recording
     reads = []
 
-    def load(path: str) -> Raw:
+    def read_recording(path):
         reads.append(path)
         if path == str(second):
             raise RuntimeError("second recording cannot load")
-        return _minimal_raw(Path(path))
+        return read(path)
 
-    service.dataset._read_recording = load
-    candidate_id = _review_replacement(service, first, second)
-
-    failed = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
+    service.dataset._read_recording = read_recording
+    candidate = _review_replacement(service, *selected)
+    assert not reads
+    result = service.execute(
+        ApplyInterpretationCommand(candidate_id=candidate, confirmed=True)
     )
+    assert reads == [str(path) for path in selected]
+    if include_second:
+        assert result.failed
+        assert result.error_type is ErrorType.RUNTIME
+        assert result.diagnostics["state_preserved"] is True
+        assert result.state.interpretation.has_applied_interpretation is False
+        assert service.study.loaded_data_list == [old_raw]
+    else:
+        assert result.ok, result.message
+        assert [raw.get_filepath() for raw in service.study.loaded_data_list] == reads
+        assert result.diagnostics["applied_interpretation"]["loaded_files"] == reads
+    service.close()
 
-    assert failed.failed
-    assert failed.error_type is ErrorType.RUNTIME
-    assert failed.diagnostics["state_preserved"] is True
-    assert failed.state.interpretation.has_applied_interpretation is False
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert reads == [str(first), str(second)]
+
+def _assert_content_rejected(service, candidate_id, old_raw):
+    rejected = _expect_apply_precondition(service, candidate_id)
+    assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
+    assert service.study.loaded_data_list == [old_raw]
+    assert rejected.state.interpretation.has_applied_interpretation is False
+
+
+def _mutate_after_read(monkeypatch, owner, method, target):
+    original = getattr(owner, method)
+
+    def read_then_mutate(*args, **kwargs):
+        result = original(*args, **kwargs)
+        _mutate_file_same_size(target)
+        return result
+
+    monkeypatch.setattr(owner, method, read_then_mutate)
 
 
 @pytest.mark.parametrize(
@@ -200,16 +199,13 @@ def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
 @pytest.mark.parametrize("entrypoint", ("preview", "review"))
 @pytest.mark.parametrize("mutation_phase", ["before_apply", "during_materialization"])
 def test_prepared_apply_rejects_reviewed_resource_change(
-    tmp_path: Path, resource_kind: str, entrypoint: str, mutation_phase: str
+    tmp_path, monkeypatch, resource_kind, entrypoint, mutation_phase
 ) -> None:
     selected, mutation_target = _prepared_apply_integrity_fixture(
         tmp_path,
         resource_kind,
     )
-    old_raw = _minimal_raw(tmp_path / "existing.fif")
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
+    service, old_raw = _service_with_previous_recording(tmp_path)
     load = _use_test_raw_factory(service)
     candidate_id = _review_prepared_apply_candidate(
         service,
@@ -220,23 +216,12 @@ def test_prepared_apply_rejects_reviewed_resource_change(
     if mutation_phase == "before_apply":
         _mutate_file_same_size(mutation_target)
     else:
-        read = service.dataset._read_recording
+        _mutate_after_read(
+            monkeypatch, service.dataset, "_read_recording", mutation_target
+        )
 
-        def read_then_mutate(path: str) -> Raw:
-            raw = read(path)
-            _mutate_file_same_size(mutation_target)
-            return raw
-
-        service.dataset._read_recording = read_then_mutate
-
-    rejected = _expect_apply_precondition(service, candidate_id)
-    assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
-    # The two-phase path may load into a detached holder before the final
-    # identity check.  The safety contract is that no changed input reaches
-    # the live Study, not that the isolated loader is never entered.
+    _assert_content_rejected(service, candidate_id, old_raw)
     assert load == [str(selected)]
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert rejected.state.interpretation.has_applied_interpretation is False
 
 
 @pytest.mark.parametrize("mutation_phase", ("before_apply", "during_detached_apply"))
@@ -249,10 +234,7 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
     label_path = tmp_path / "subject_events.csv"
     eeg_path.write_bytes(b"reviewed EEG content")
     label_path.write_text("event_code,label\n1,left\n", encoding="utf-8")
-    old_raw = _minimal_raw(tmp_path / "existing.fif")
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
+    service, old_raw = _service_with_previous_recording(tmp_path)
     _use_test_raw_factory(service)
     assert service.execute(
         ScanSourceCommand(source_path=str(eeg_path), label_sources=[str(label_path)])
@@ -271,21 +253,13 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
     if mutation_phase == "before_apply":
         _mutate_file_same_size(label_path)
     else:
-        original_apply = DataInterpretationApplyService.apply_label_carriers
-
-        def apply_then_mutate(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            result = original_apply(*args, **kwargs)
-            _mutate_file_same_size(label_path)
-            return result
-
-        monkeypatch.setattr(
-            DataInterpretationApplyService, "apply_label_carriers", apply_then_mutate
+        _mutate_after_read(
+            monkeypatch,
+            DataInterpretationApplyService,
+            "apply_label_carriers",
+            label_path,
         )
-
-    rejected = _expect_apply_precondition(service, candidate_id)
-    assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert rejected.state.interpretation.has_applied_interpretation is False
+    _assert_content_rejected(service, candidate_id, old_raw)
 
 
 def _force_apply_preflight(monkeypatch, risk):
@@ -424,60 +398,33 @@ def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
 def test_prepared_apply_uses_the_target_candidates_confirmation_requirement(
     tmp_path: Path,
 ) -> None:
-    confirmation_source = tmp_path / "needs-confirmation"
-    safe_source = tmp_path / "safe"
-    confirmation_source.mkdir()
-    safe_source.mkdir()
-    confirmation_eeg = confirmation_source / "recording_raw.fif"
-    confirmation_events = confirmation_source / "recording_events.tsv"
-    safe_eeg = safe_source / "sub-02_task-mi_raw.fif"
-    confirmation_eeg.write_bytes(b"reviewed EEG content")
-    confirmation_events.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
-    safe_eeg.write_bytes(b"safe reviewed EEG content")
     service, load = _recording_service()
+    confirmation_source, _ = _source(
+        tmp_path, "needs-confirmation", "recording_raw.fif"
+    )
+    events = confirmation_source / "recording_events.tsv"
+    events.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
+    safe_source, safe_eeg = _source(tmp_path, "safe", "sub-02_task-mi_raw.fif")
 
-    assert service.execute(ScanSourceCommand(source_path=str(confirmation_source))).ok
-    confirmation_preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={"label_carrier_choices": _onset_choices(confirmation_events)}
+    def review(source, expected, **choices):
+        assert service.execute(ScanSourceCommand(source_path=str(source))).ok
+        preview = service.execute(PreviewInterpretationCommand(choices=choices))
+        candidate = preview.diagnostics["candidate"]["candidate_id"]
+        validation = service.execute(
+            ValidateInterpretationCommand(candidate_id=candidate)
         )
-    )
-    confirmation_candidate_id = str(
-        confirmation_preview.diagnostics["candidate"]["candidate_id"]
-    )
-    confirmation_validation = service.execute(
-        ValidateInterpretationCommand(candidate_id=confirmation_candidate_id)
-    )
-    assert confirmation_validation.diagnostics["validation_decision"]["decision"] == (
-        "needs_confirmation"
-    )
+        assert validation.diagnostics["validation_decision"]["decision"] == expected
+        return candidate
 
-    assert service.execute(ScanSourceCommand(source_path=str(safe_source))).ok
-    safe_preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    safe_eeg.name: {
-                        "subject": "02",
-                        "session": "01",
-                        "task": "mi",
-                        "run": "1",
-                    }
-                }
-            }
-        )
+    needs_confirmation = review(
+        confirmation_source,
+        "needs_confirmation",
+        label_carrier_choices=_onset_choices(events),
     )
-    safe_candidate_id = str(safe_preview.diagnostics["candidate"]["candidate_id"])
-    safe_validation = service.execute(
-        ValidateInterpretationCommand(candidate_id=safe_candidate_id)
-    )
-    assert safe_validation.diagnostics["validation_decision"]["decision"] == "safe"
-
+    metadata = {"subject": "02", "session": "01", "task": "mi", "run": "1"}
+    review(safe_source, "safe", metadata_overrides={safe_eeg.name: metadata})
     rejected = service.execute(
-        ApplyInterpretationCommand(
-            candidate_id=confirmation_candidate_id,
-            confirmed=False,
-        )
+        ApplyInterpretationCommand(candidate_id=needs_confirmation, confirmed=False)
     )
 
     assert rejected.failed
@@ -502,18 +449,11 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
     )
     service, load = _recording_service()
     assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
+    choice = trial_order_label_choice()
+    choice["value_decisions"] = class_value_decisions({"1": "left", "2": "right"})
     preview = service.execute(
         PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        **trial_order_label_choice(),
-                        "value_decisions": class_value_decisions(
-                            {"1": "left", "2": "right"}
-                        ),
-                    }
-                }
-            }
+            choices={"label_carrier_choices": {str(label_path): choice}}
         )
     )
     candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
@@ -542,7 +482,7 @@ def test_prepared_apply_blocking_preflight_never_materializes_data(
         entrypoint="review",
     )
     _force_apply_preflight(monkeypatch, "blocking")
-    rejected = _expect_apply_precondition(service, candidate_id)
+    _expect_apply_precondition(service, candidate_id)
     assert load == []
     assert service.study.data_manager.loaded_data_list == []
 
@@ -627,6 +567,8 @@ def test_cancelled_command_requires_positive_rollback_evidence(
     result = service.execute(
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     )
+    if verification == "changed":
+        assert service.get_state().last_error == result.state.last_error
     service.close()
 
     assert result.failed
@@ -636,8 +578,8 @@ def test_cancelled_command_requires_positive_rollback_evidence(
     assert result.state != before_apply.state
     if verification == "changed":
         assert result.error_type is ErrorType.CANCELLED
-        assert service._last_error is not None
-        assert service._last_error.error_type == ErrorType.CANCELLED.value
+        assert result.state.last_error is not None
+        assert result.state.last_error.error_type == ErrorType.CANCELLED.value
     else:
         assert result.error_type is ErrorType.INTERNAL
         assert result.changed_state.state_unknown
@@ -649,20 +591,11 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old_source = tmp_path / "old_source"
-    new_source = tmp_path / "new_source"
-    old_source.mkdir()
-    new_source.mkdir()
-    old_eeg = old_source / "subject01_run1.fif"
-    new_eeg = new_source / "subject02_run1.fif"
-    old_eeg.write_bytes(b"old scan fixture")
-    new_eeg.write_bytes(b"new scan fixture")
+    _, old_eeg = _source(tmp_path, "old_source", "subject01_run1.fif")
+    _, new_eeg = _source(tmp_path, "new_source", "subject02_run1.fif")
     recipe_path = tmp_path / "old-recipe.json"
-    service = ApplicationService(Study())
+    service, _ = _recording_service()
     manager = service.study.data_manager
-
-    prepared_by_path = {str(path): _minimal_raw(path) for path in (old_eeg, new_eeg)}
-    _use_test_raw_factory(service, prepared_by_path)
     _review_rest_recording(service, old_eeg, "subject01")
     first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
     saved = service.execute(
@@ -676,12 +609,15 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
 
     _review_rest_recording(service, new_eeg, "subject02")
     interpretation = service.interpretation
+
+    def reject_metadata(*args, **kwargs):
+        raise RuntimeError("replacement metadata failed")
+
     monkeypatch.setattr(
         DataInterpretationApplyService,
         "apply_candidate_metadata_to_loaded_data",
-        MagicMock(side_effect=RuntimeError("replacement metadata failed")),
+        reject_metadata,
     )
-
     failed = service.execute(ApplyInterpretationCommand(confirmed=True))
 
     assert failed.failed is True
@@ -692,8 +628,6 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     )
     assert failed.state.interpretation.latest_recipe_id == old_recipe_id
     assert failed.state.interpretation.recipe_path == str(recipe_path)
-    assert (
-        interpretation.state.checkpoint_session_state().recipe.recipe_id
-        == old_recipe_id
-    )
-    assert interpretation.state.checkpoint_session_state().recipe.label_imports == []
+    recipe = interpretation.state.checkpoint_session_state().recipe
+    assert recipe.recipe_id == old_recipe_id
+    assert recipe.label_imports == []

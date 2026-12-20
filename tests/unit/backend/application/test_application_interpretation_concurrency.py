@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
@@ -15,9 +14,15 @@ from tests.unit.backend.application.application_test_support import (
     _review_replacement,
 )
 from tests.unit.backend.application.interpretation_test_support import (
-    _pause_import_step,
     _paused_import,
     _service_with_previous_recording,
+)
+from tests.unit.backend.application.prepared_command_checks import (
+    assert_cancelled,
+    assert_unlocked,
+    cancel_promptly,
+    paused_at,
+    retry_after_cancel,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
@@ -50,12 +55,15 @@ from XBrainLab.backend.study import Study
 
 
 @pytest.fixture(params=["scan", "review", "preview", "validate"])
-def discovery(request: pytest.FixtureRequest, tmp_path: Path):
+def discovery(request, tmp_path):
+    return _discovery(tmp_path, request.param)
+
+
+def _discovery(tmp_path, command_kind):
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    command_kind = request.param
+    service = ApplicationService()
     if command_kind in {"scan", "review"}:
         (source / "subject01_run2.fif").write_bytes(b"second recording")
         command = (
@@ -79,25 +87,20 @@ def discovery(request: pytest.FixtureRequest, tmp_path: Path):
     return service, command, target_name
 
 
-def _review_two_recordings(
-    tmp_path: Path,
-) -> tuple[ApplicationService, ApplyInterpretationCommand, list[Path]]:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    recording_paths = [
-        source_dir / "subject01_run1_raw.fif",
-        source_dir / "subject01_run2_raw.fif",
-    ]
-    for path in recording_paths:
+def _review_recordings(tmp_path, count=2, *, previous=True):
+    source = tmp_path / "reviewed"
+    source.mkdir()
+    paths = [source / f"subject01_run{i + 1}_raw.fif" for i in range(count)]
+    for path in paths:
         _write_reviewed_epoch_fixture(path)
-
-    service, _previous = _service_with_previous_recording(tmp_path)
-    candidate_id = _review_replacement(service, *recording_paths)
-    return (
-        service,
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
-        recording_paths,
+    service = (
+        _service_with_previous_recording(tmp_path)[0]
+        if previous
+        else ApplicationService()
     )
+    candidate = _review_replacement(service, *paths)
+    command = ApplyInterpretationCommand(candidate_id=candidate, confirmed=True)
+    return service, command, paths
 
 
 @contextmanager
@@ -131,9 +134,8 @@ def _pause_second_recording(
 
 def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, command, recording_paths = _review_two_recordings(tmp_path)
+    service, command, recording_paths = _review_recordings(tmp_path)
     study = service.study
     old_raw = study.data_manager.loaded_data_list[0]
     candidate_id = command.candidate_id
@@ -144,48 +146,27 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     )
 
     before_apply = service.get_view_publication()
-    assert service._last_error is None
+    assert before_apply.state.last_error is None
     with _pause_second_recording(service, command) as (operation, results):
-        progress_during_second_load = service.get_owned_operation(
-            operation.operation_id
-        )
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        started_at = time.monotonic()
-        cancelled = service.cancel_owned_operation(operation.operation_id)
-        cancel_elapsed = time.monotonic() - started_at
-    assert command_lock_available is True
+        progress = service.get_owned_operation(operation.operation_id)
+        cancel_promptly(service, operation)
     assert operation.cancellable is True
-    assert cancelled is True
-    assert cancel_elapsed < 0.1
-    assert progress_during_second_load.stage == "Loading EEG recording 2 of 2"
-    assert progress_during_second_load.completed == 1
-    assert progress_during_second_load.total is None
-    assert progress_during_second_load.indeterminate is True
+    assert progress.stage == "Loading EEG recording 2 of 2"
+    assert progress.completed == 1
+    assert progress.total is None
+    assert progress.indeterminate is True
 
     def assert_preserved(operation, results):
-        [cancelled_result] = results
-        assert cancelled_result.failed
-        assert cancelled_result.error_type is ErrorType.CANCELLED
+        cancelled_result = assert_cancelled(service, operation, results, before_apply)
         assert cancelled_result.recoverable is True
         assert cancelled_result.diagnostics["operation_cancelled"] is True
-        assert cancelled_result.diagnostics["state_preserved"] is True
         assert cancelled_result.diagnostics["control_flow_outcome"] is True
-        assert cancelled_result.changed_state == ChangedState()
-        assert cancelled_result.state == before_apply.state
-        assert service._last_error is None
-        assert (
-            service.get_owned_operation(operation.operation_id).phase
-            is OwnedWorkPhase.CANCELLED
-        )
         assert study.data_manager.loaded_data_list == [old_raw]
         assert study.data_manager.preprocessed_data_list == [old_raw]
         review = cancelled_result.state.interpretation
         assert review.has_applied_interpretation is False
         assert review.latest_candidate_id == candidate_id
         assert review.validation_decision is not None
-        assert service.get_view_publication() == before_apply
         assert all(
             not publication.state.interpretation.has_applied_interpretation
             for publication in publications
@@ -194,28 +175,15 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     assert_preserved(operation, results)
 
     # Pause at the actual final content check, after annotation and before commit.
-    ready, release = _pause_import_step(
-        monkeypatch, "verify_prepared_apply_content", owner=service.interpretation
-    )
-    with _paused_import(service, command, ready, release) as (
-        commit_operation,
-        commit_results,
-    ):
+    with paused_at(
+        service, command, service.interpretation, "verify_prepared_apply_content"
+    ) as (commit_operation, commit_results):
         assert study.data_manager.loaded_data_list == [old_raw]
         assert service.cancel_owned_operation(commit_operation.operation_id) is True
     assert_preserved(commit_operation, commit_results)
 
-    retry_operation = service.begin_owned_operation(command)
-    retried = service.execute(
-        command,
-        operation_id=retry_operation.operation_id,
-    )
-
-    assert retried.ok
+    retried = retry_after_cancel(service, command)
     assert retried.state.interpretation.has_applied_interpretation is True
-    assert service.get_owned_operation(retry_operation.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
     assert [raw.get_filepath() for raw in study.data_manager.loaded_data_list] == [
         str(path) for path in recording_paths
     ]
@@ -224,7 +192,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
 def test_import_owns_only_its_study_and_releases_after_commit(
     tmp_path: Path, monkeypatch
 ) -> None:
-    service, command, _ = _review_two_recordings(tmp_path)
+    service, command, _ = _review_recordings(tmp_path)
     peer = ApplicationService(service.study)
     independent = ApplicationService()
     update = UpdateMetadataCommand(index=0, subject="S99")
@@ -297,55 +265,32 @@ def test_import_owns_only_its_study_and_releases_after_commit(
     assert not service.get_state().interpretation.has_applied_interpretation
 
 
-@pytest.mark.parametrize("blocked_phase", ["resource_preflight", "label_admission"])
+@pytest.mark.parametrize(
+    "owner, method",
+    [
+        (data_interpretation_resources, "check_import_resource_preflight"),
+        (label_resource_admission, "admit_reviewed_labels"),
+    ],
+    ids=["resource_preflight", "label_admission"],
+)
 def test_apply_resource_admission_runs_without_holding_command_lock(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    blocked_phase: str,
-) -> None:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1_raw.fif"
-    _write_reviewed_epoch_fixture(eeg_path)
-    service = ApplicationService()
-    candidate_id = _review_replacement(service, eeg_path)
-    if blocked_phase == "resource_preflight":
-        monkeypatch.setattr(
-            data_interpretation_resources, "available_ram_bytes", lambda: 0
-        )
-        admission_started, release_admission = _pause_import_step(
-            monkeypatch,
-            "check_import_resource_preflight",
-            owner=data_interpretation_resources,
-        )
-    else:
-        admission_started, release_admission = _pause_import_step(
-            monkeypatch,
-            "admit_reviewed_labels",
-            owner=label_resource_admission,
-        )
-    command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    with _paused_import(service, command, admission_started, release_admission) as (
-        _operation,
-        results,
-    ):
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-
+    tmp_path, monkeypatch, owner, method
+):
+    service, command, _ = _review_recordings(tmp_path, 1, previous=False)
+    if owner is data_interpretation_resources:
+        monkeypatch.setattr(owner, "available_ram_bytes", lambda: 0)
+    with paused_at(service, command, owner, method) as (_, results):
+        assert_unlocked(service)
     assert results[0].ok
 
 
 def test_apply_commit_rejects_same_value_interpretation_revision_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1_raw.fif"
-    _write_reviewed_epoch_fixture(eeg_path)
-    service, old_raw = _service_with_previous_recording(tmp_path)
+    tmp_path, monkeypatch
+):
+    service, command, _ = _review_recordings(tmp_path, 1)
     study = service.study
-    candidate_id = _review_replacement(service, eeg_path)
+    (old_raw,) = study.loaded_data_list
+    candidate_id = command.candidate_id
     interpretation = service.interpretation
     original_prepare = interpretation.prepare_apply_interpretation
 
@@ -362,10 +307,7 @@ def test_apply_commit_rejects_same_value_interpretation_revision_change(
         _mutate_same_value_after_prepare,
     )
 
-    result = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
+    result = service.execute(command)
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
     assert result.diagnostics["stale_prepared_interpretation_apply"] is True
@@ -378,7 +320,7 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
     tmp_path: Path,
     failure_mode: str,
 ) -> None:
-    service, command, _ = _review_two_recordings(tmp_path)
+    service, command, _ = _review_recordings(tmp_path)
     study = service.study
     with _pause_second_recording(
         service, command, fail_load=failure_mode == "load_error"
@@ -390,64 +332,43 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
         if failure_mode == "cancel":
             assert service.cancel_owned_operation(operation.operation_id) is True
 
-    failed = results[0]
+    error = ErrorType.CANCELLED if failure_mode == "cancel" else ErrorType.RUNTIME
+    _assert_external_change(service, operation, results, concurrent_publication, error)
+    assert study.loaded_data_list[0].get_subject_name() == "S99"
+
+
+def _assert_external_change(service, operation, results, publication, error):
+    (failed,) = results
     assert failed.failed
-    assert failed.error_type is (
-        ErrorType.CANCELLED if failure_mode == "cancel" else ErrorType.RUNTIME
-    )
-    assert failed.state == concurrent_publication.state
+    assert failed.error_type is error
+    assert failed.state == publication.state
     assert failed.changed_state == ChangedState()
     assert failed.diagnostics["detached_prepare_failed_after_concurrent_change"]
     assert failed.diagnostics["state_preserved"] is True
-    assert service.get_view_publication() == concurrent_publication
-    assert service._last_error is None
-    assert study.data_manager.loaded_data_list[0].get_subject_name() == "S99"
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED if failure_mode == "cancel" else OwnedWorkPhase.FAILED
+    assert service.get_view_publication() == publication
+    assert service.get_state().last_error is None
+    phase = (
+        OwnedWorkPhase.CANCELLED
+        if error is ErrorType.CANCELLED
+        else OwnedWorkPhase.FAILED
     )
+    assert service.get_owned_operation(operation.operation_id).phase is phase
+    return failed
 
 
 def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
     discovery,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+):
     service, command, target = discovery
     before = service.get_view_publication()
-    scan_started, release_scan = _pause_import_step(monkeypatch, target)
-    with _paused_import(service, command, scan_started, release_scan) as (
+    with paused_at(service, command, data_interpretation_review, target) as (
         operation,
         results,
     ):
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        started_at = time.monotonic()
-        cancelled = service.cancel_owned_operation(operation.operation_id)
-        cancel_elapsed = time.monotonic() - started_at
-
-    assert command_lock_available is True
-    assert cancelled is True
-    assert cancel_elapsed < 0.1
-    cancelled_result = results[0]
-    assert cancelled_result.failed
-    assert cancelled_result.error_type is ErrorType.CANCELLED
-    assert cancelled_result.changed_state == ChangedState()
-    assert cancelled_result.state == before.state
-    assert cancelled_result.diagnostics["state_preserved"] is True
-    assert service._last_error is None
-    assert service.get_view_publication() == before
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
-    )
+        cancel_promptly(service, operation)
+    assert_cancelled(service, operation, results, before)
     assert service.get_state().interpretation == before.state.interpretation
-
-    retry = service.begin_owned_operation(command)
-    retried = service.execute(command, operation_id=retry.operation_id)
-
-    assert retried.ok
-    assert service.get_owned_operation(retry.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
+    retried = retry_after_cancel(service, command)
     assert retried.state.interpretation.has_scan_result is True
     if not isinstance(command, ScanSourceCommand):
         assert retried.state.interpretation.has_candidate is True
@@ -457,12 +378,14 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
 
 
 def test_import_review_rejects_reset_until_preparation_has_finished(
-    discovery, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    discovery,
+):
     service, command, target = discovery
-    started, release = _pause_import_step(monkeypatch, target)
     reset = NewSessionCommand(confirmed=True)
-    with _paused_import(service, command, started, release) as (_, results):
+    with paused_at(service, command, data_interpretation_review, target) as (
+        _,
+        results,
+    ):
         conflict = service.execute(reset)
         assert conflict.error_type is ErrorType.PRECONDITION
         assert conflict.diagnostics["application_busy"]
@@ -471,25 +394,21 @@ def test_import_review_rejects_reset_until_preparation_has_finished(
 
 
 def test_catalog_only_scan_permits_metadata_edit_without_publishing_import_review(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path,
+):
     active_path = tmp_path / "active.fif"
     active_path.write_bytes(b"active fixture")
+    raw = _minimal_raw(active_path)
     study = Study()
-    study.set_loaded_data_list([_minimal_raw(active_path)], force_update=True)
+    study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"scan fixture")
-    scan_started, release_scan = _pause_import_step(
-        monkeypatch, "discover_source_preflight_scope"
-    )
     command = ScanSourceCommand(source_path=str(source), catalog_only=True)
-    with _paused_import(service, command, scan_started, release_scan) as (
-        operation,
-        results,
-    ):
+    with paused_at(
+        service, command, data_interpretation_review, "discover_source_preflight_scope"
+    ) as (operation, results):
         concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
         assert concurrent.ok
 
@@ -497,7 +416,7 @@ def test_catalog_only_scan_permits_metadata_edit_without_publishing_import_revie
     assert merged.ok
     assert merged.state.raw.metadata[0]["subject"] == "S99"
     assert merged.state.interpretation.has_scan_result is False
-    assert study.data_manager.loaded_data_list[0].get_subject_name() == "S99"
+    assert study.loaded_data_list[0].get_subject_name() == "S99"
     assert service.get_owned_operation(operation.operation_id).phase is (
         OwnedWorkPhase.COMPLETED
     )
@@ -512,15 +431,10 @@ def test_interpretation_review_failure_after_external_change_keeps_current_truth
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    processing_started = Event()
-    release_processing = Event()
-
+    service = ApplicationService()
     original_scan = data_interpretation_review.scan_source_path
 
     def _failing_scan(*args, **kwargs):
-        processing_started.set()
-        assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
         original_scan(*args, **kwargs)
         if cancelled:
             # Leave exactly eight slots for the public failure and publication fields.
@@ -540,70 +454,31 @@ def test_interpretation_review_failure_after_external_change_keeps_current_truth
         source_path=str(source),
         choices={"skip_labels": True},
     )
-    with _paused_import(service, command, processing_started, release_processing) as (
-        operation,
-        results,
-    ):
+    with paused_at(
+        service, command, data_interpretation_review, "scan_source_path"
+    ) as (operation, results):
         service.interpretation.clear()
         service.study.set_loaded_data_list([_minimal_raw(tmp_path / "external.fif")])
         service.get_state()
         concurrent_publication = service.get_view_publication()
 
-    failed = results[0]
-    assert failed.failed
-    assert failed.error_type is (
-        ErrorType.CANCELLED if cancelled else ErrorType.INTERNAL
+    error = ErrorType.CANCELLED if cancelled else ErrorType.INTERNAL
+    failed = _assert_external_change(
+        service, operation, results, concurrent_publication, error
     )
     assert (
         failed.to_public_dict()["diagnostics"]["publication_revision"]
         == concurrent_publication.revision
     )
-    assert failed.state == concurrent_publication.state
-    assert failed.changed_state == ChangedState()
-    assert failed.diagnostics["detached_prepare_failed_after_concurrent_change"]
-    assert failed.diagnostics["state_preserved"] is True
-    assert service.get_view_publication() == concurrent_publication
-    assert service._last_error is None
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED if cancelled else OwnedWorkPhase.FAILED
-    )
 
 
 def test_validate_cancel_after_commit_admission_is_rejected_and_success_publishes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    assert service.execute(ScanSourceCommand(source_path=str(source))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(choices={"skip_labels": True})
-    )
-    assert preview.ok
-    command = ValidateInterpretationCommand(
-        candidate_id=preview.diagnostics["candidate"]["candidate_id"]
-    )
-    interpretation = service.interpretation
-    original_publish = interpretation.state.publish_staged_session_state
-    commit_started = Event()
-    release_commit = Event()
-
-    def _blocking_publish(checkpoint) -> None:
-        commit_started.set()
-        assert release_commit.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        original_publish(checkpoint)
-
-    monkeypatch.setattr(
-        interpretation.state,
-        "publish_staged_session_state",
-        _blocking_publish,
-    )
-    with _paused_import(service, command, commit_started, release_commit) as (
-        operation,
-        results,
-    ):
+    tmp_path,
+):
+    service, command, _ = _discovery(tmp_path, "validate")
+    with paused_at(
+        service, command, service.interpretation.state, "publish_staged_session_state"
+    ) as (operation, results):
         assert service.cancel_owned_operation(operation.operation_id) is False
 
     committed = results[0]

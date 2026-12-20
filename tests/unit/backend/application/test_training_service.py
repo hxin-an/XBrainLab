@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
 from threading import Barrier, Event, Thread
@@ -57,7 +56,10 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationField,
 )
-from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
+from XBrainLab.backend.application.training_runtime import (
+    StudyTrainingRuntime,
+    TrainingRuntimeContext,
+)
 from XBrainLab.backend.application.training_service import (
     HandlerResult,
     TrainingCommandService,
@@ -77,15 +79,29 @@ from XBrainLab.backend.training.state import (
 )
 
 
-class _TrainingController:
-    def __init__(self) -> None:
-        self.model_holder: Any | None = None
-        self.training_option: Any | None = None
+def _configuration_service(*, recommendation=None, datasets=(), epoch=None):
+    """Exercise the real configuration store without allocating a training job."""
+    study = Study()
+    study.data_manager.datasets = list(datasets)
+    study.data_manager.epoch_data = epoch
+    commands = TrainingCommandService(
+        training=study.training_state_service,
+        training_runtime=StudyTrainingRuntime(study),
+        dataset_generation=lambda: pytest.fail("Configuration generated a split"),
+        recommendation=recommendation,
+    )
+    return commands, study.training_manager
+
+
+class _TrainingWorker:
+    """Observe starts and completion without running a model or allocating a GPU."""
+
+    def __init__(self):
         self.started = False
         self.start_count = 0
         self.history_cleared = False
         self.notifications: list[str] = []
-        self.resource_context: dict[str, Any] | None = {
+        self.context = {
             "datasets": [],
             "training_option": SimpleNamespace(
                 use_cpu=True,
@@ -94,7 +110,7 @@ class _TrainingController:
             ),
             "model_holder": None,
         }
-        self.terminal_outcome = TrainingTerminalOutcome(
+        self.outcome = TrainingTerminalOutcome(
             state=TrainingOutcomeState.COMPLETED,
             run=TrainingRunIdentity(trainer_id="test-trainer", run_id=1),
         )
@@ -112,43 +128,15 @@ class _TrainingController:
     def notify(self, event_name: str) -> None:
         self.notifications.append(event_name)
 
-
-class _TrainingRuntime:
-    def __init__(self, training: _TrainingController) -> None:
-        self.training = training
-
-    def apply_configuration(self, *, model_holder, training_option) -> None:
-        if model_holder is not None:
-            self.training.model_holder = model_holder
-        if training_option is not None:
-            self.training.training_option = training_option
-
-    def stop_training(self, *, wait_timeout=None, expected_run=None):
-        pytest.fail("Unexpected stop during training configuration or start")
-
-    def clear_configuration(self):
-        pytest.fail("Unexpected training configuration reset")
-
-    def resource_context(self) -> TrainingRuntimeContext:
-        context = self.training.resource_context or {}
+    def resource_context(self):
         return TrainingRuntimeContext(
-            datasets=tuple(context.get("datasets", ()) or ()),
-            training_option=context.get("training_option"),
-            model_holder=context.get("model_holder"),
+            datasets=tuple(self.context.get("datasets", ())),
+            training_option=self.context.get("training_option"),
+            model_holder=self.context.get("model_holder"),
         )
 
-    def wait_for_training_completion(
-        self,
-        *,
-        expected_trainer_identity: str | None = None,
-        expected_run: TrainingRunIdentity | None = None,
-        timeout: float | None = None,
-    ) -> bool:
-        del expected_trainer_identity, expected_run, timeout
-        return True
-
-    def terminal_outcome(self) -> TrainingTerminalOutcome:
-        return self.training.terminal_outcome
+    def terminal_outcome(self):
+        return self.outcome
 
 
 epoch_template = plan_fixtures.epoch_template
@@ -219,32 +207,18 @@ def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
     return cast(tuple[str, dict[str, Any]], result)
 
 
-def _dataset_generation_provider(
-    training: _TrainingController,
-) -> Callable[[], DatasetGenerationCommandService]:
-    """Isolate split IO while exercising the production training workflow."""
+def _start_service():
+    worker = _TrainingWorker()
     generation = MagicMock(spec=DatasetGenerationCommandService)
-    generation.prepare_saved_split_candidate.side_effect = lambda: SimpleNamespace(
-        datasets=tuple((training.resource_context or {}).get("datasets", ())),
-    )
+    generation.prepare_saved_split_candidate.side_effect = worker.resource_context
     generation.commit_prepared_split.return_value = {"materialized": True}
     generation.discard_prepared_split.return_value = True
-    return lambda: generation
-
-
-def _service(
-    *, recommendation=None
-) -> tuple[TrainingCommandService, _TrainingController]:
-    training = _TrainingController()
-    return (
-        TrainingCommandService(
-            training=training,
-            training_runtime=_TrainingRuntime(training),
-            dataset_generation=_dataset_generation_provider(training),
-            recommendation=recommendation,
-        ),
-        training,
+    commands = TrainingCommandService(
+        training=worker,
+        training_runtime=worker,
+        dataset_generation=lambda: generation,
     )
+    return commands, worker
 
 
 def _assert_split_restored(service: TrainingCommandService) -> None:
@@ -271,7 +245,7 @@ def _class_weighting_option(
 
 
 def test_training_service_configures_model_and_options() -> None:
-    service, training = _service()
+    service, training = _configuration_service()
 
     model_message = service.handle_configure_training(
         ConfigureTrainingCommand(model_name="EEGNet"),
@@ -407,7 +381,7 @@ def test_configure_early_stopping_accepts_saved_unmaterialized_validation_previe
             split_preview_summary={"validation_count": 2},
         ),
     )
-    service, _ = _service()
+    service, _ = _configuration_service()
 
     message, _diagnostics = _expect_payload(
         service.handle_configure_training(_early_stopping_command(), state)
@@ -439,10 +413,7 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
             active_split_summary=active_summary,
         ),
     )
-    service, training = _service()
-    training.resource_context = {
-        "datasets": [SimpleNamespace(val_mask=np.asarray([True]))]
-    }
+    service, training = _configuration_service(datasets=[_receipt_dataset()])
 
     with pytest.raises(
         PreconditionError, match=r"^Early stopping requires a validation split$"
@@ -466,7 +437,7 @@ def test_start_requires_validation_in_every_fold_before_commit(
     early_stopping: bool,
     empty: bool,
 ) -> None:
-    service, training = _service()
+    service, training = _start_service()
     generation = service._dataset_generation()
     option = _class_weighting_option(
         mode=ClassWeightMode.OFF,
@@ -475,7 +446,7 @@ def test_start_requires_validation_in_every_fold_before_commit(
     )
     option.early_stopping_enabled = early_stopping
     option.evaluation_option = strategy
-    training.resource_context = {
+    training.context = {
         "datasets": []
         if empty
         else [
@@ -513,7 +484,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
             event_ids={"left": 0, "right": 1},
         ),
     )
-    service, training = _service()
+    service, training = _configuration_service()
     command = ConfigureTrainingCommand(
         epoch=2,
         batch_size=4,
@@ -535,13 +506,13 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
         {0: "left", 1: "right"}
     )
 
-    accepted = training.training_option
+    accepted = training._training_option
     revised = replace(
         state, epoch=replace(state.epoch, event_ids={"left": 0, "other": 1})
     )
     with pytest.raises(PreconditionError, match="do not match"):
         service.handle_configure_training(command, revised)
-    assert training.training_option is accepted
+    assert training._training_option is accepted
 
     with pytest.raises(PreconditionError, match="do not match"):
         service.handle_configure_training(
@@ -555,7 +526,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
 def test_training_start_rechecks_fold_coverage_and_class_map_before_handoff(
     mode, dataset
 ):
-    service, training = _service()
+    service, training = _start_service()
     epochs = dataset.get_epoch_data()
     class_map = dict(epochs.get_label_map())
     weights = {}
@@ -566,7 +537,7 @@ def test_training_start_rechecks_fold_coverage_and_class_map_before_handoff(
     else:
         dataset.train_mask &= epochs.get_label_list() != max(class_map)
         reason = "missing class"
-    training.resource_context = {
+    training.context = {
         "datasets": [dataset],
         "training_option": _class_weighting_option(
             mode=mode,
@@ -585,79 +556,47 @@ def test_training_start_rechecks_fold_coverage_and_class_map_before_handoff(
 
 def test_training_service_forwards_only_typed_edited_recommendation_fields() -> None:
     recommendation = MagicMock()
-    service, _ = _service(recommendation=recommendation)
+    service, _ = _configuration_service(recommendation=recommendation)
+    edited = frozenset(
+        {TrainingRecommendationField.BATCH_SIZE, TrainingRecommendationField.OPTIMIZER}
+    )
+    command = ConfigureTrainingCommand(epoch=3, batch_size=8, learning_rate=0.001)
     service.handle_configure_training(
-        attach_training_submission_provenance(
-            ConfigureTrainingCommand(
-                epoch=3,
-                batch_size=8,
-                learning_rate=0.001,
-            ),
-            frozenset(
-                {
-                    TrainingRecommendationField.BATCH_SIZE,
-                    TrainingRecommendationField.OPTIMIZER,
-                }
-            ),
-        ),
-        _state(),
+        attach_training_submission_provenance(command, edited), _state()
     )
+    recommendation.note_configuration_submitted.assert_called_once_with(edited)
 
-    recommendation.note_configuration_submitted.assert_called_once_with(
-        frozenset(
-            {
-                TrainingRecommendationField.BATCH_SIZE,
-                TrainingRecommendationField.OPTIMIZER,
-            }
-        )
+
+@pytest.mark.parametrize(
+    "name, params, display",
+    [
+        ("EEGNET", {}, "EEGNet (XBrainLab)"),
+        ("braindecode.eegnet", {"F1": 12}, "EEGNet (Braindecode)"),
+    ],
+)
+def test_training_service_resolves_catalog_model(name, params, display):
+    service, training = _configuration_service()
+    command = ConfigureTrainingCommand(model_name=name, model_params=params)
+    message = service.handle_configure_training(command, _state())
+    assert message == f"Model configured: {name}."
+    holder = training.model_holder
+    assert holder is not None
+    assert holder.display_name == display
+    if name == "braindecode.eegnet":
+        assert holder.model_id == "braindecode.eegnet"
+        assert holder.provider == "braindecode"
+        assert holder.source_revision == "braindecode==1.6.1"
+        assert holder.model_params_map == {"F1": 12}
+
+
+def test_training_service_rejects_unknown_model_without_facade():
+    _assert_config_rejected(
+        ValueError, "Unknown model architecture", model_name="nonexistent_model"
     )
-
-
-def test_training_service_maps_case_insensitive_model_without_facade() -> None:
-    service, training = _service()
-
-    message = service.handle_configure_training(
-        ConfigureTrainingCommand(model_name="EEGNET"),
-        _state(),
-    )
-
-    assert message == "Model configured: EEGNET."
-    assert training.model_holder is not None
-    assert training.model_holder.display_name == "EEGNet (XBrainLab)"
-
-
-def test_training_service_rejects_unknown_model_without_facade() -> None:
-    service, _training = _service()
-
-    with pytest.raises(ValueError, match="Unknown model architecture"):
-        service.handle_configure_training(
-            ConfigureTrainingCommand(model_name="nonexistent_model"),
-            _state(),
-        )
-
-
-def test_training_service_resolves_braindecode_catalog_model() -> None:
-    service, training = _service()
-
-    message = service.handle_configure_training(
-        ConfigureTrainingCommand(
-            model_name="braindecode.eegnet",
-            model_params={"F1": 12},
-        ),
-        _state(),
-    )
-
-    assert message == "Model configured: braindecode.eegnet."
-    assert training.model_holder is not None
-    assert training.model_holder.model_id == "braindecode.eegnet"
-    assert training.model_holder.display_name == "EEGNet (Braindecode)"
-    assert training.model_holder.provider == "braindecode"
-    assert training.model_holder.source_revision == "braindecode==1.6.1"
-    assert training.model_holder.model_params_map == {"F1": 12}
 
 
 def test_training_service_rejects_catalog_model_marked_unavailable(monkeypatch) -> None:
-    service, _training = _service()
+    service, _training = _configuration_service()
     monkeypatch.setattr(
         training_service_module,
         "get_model_spec",
@@ -678,10 +617,7 @@ def test_training_service_rejects_catalog_model_marked_unavailable(monkeypatch) 
 def test_training_service_rechecks_dataset_model_compatibility_before_mutation(
     monkeypatch,
 ) -> None:
-    service, training = _service()
-    existing_holder = object()
-    training.model_holder = existing_holder
-    training.get_epoch_data = lambda: SimpleNamespace(  # type: ignore[attr-defined]
+    epoch = SimpleNamespace(
         get_model_args=lambda: {
             "n_classes": 4,
             "channels": 22,
@@ -690,6 +626,9 @@ def test_training_service_rechecks_dataset_model_compatibility_before_mutation(
             "chs_info": [],
         }
     )
+    service, training = _configuration_service(epoch=epoch)
+    training.apply_configuration(model_holder=ModelHolder(torch.nn.Linear, {}))
+    existing_holder = training._model_holder
     monkeypatch.setattr(
         model_catalog_module,
         "braindecode_provider_status",
@@ -707,7 +646,7 @@ def test_training_service_rechecks_dataset_model_compatibility_before_mutation(
             _state(),
         )
 
-    assert training.model_holder is existing_holder
+    assert training._model_holder is existing_holder
 
 
 @pytest.mark.parametrize(
@@ -726,112 +665,90 @@ def test_legacy_test_selection_is_migrated_to_validation(
     assert TrainingCommandService._resolve_training_evaluation(legacy_value) is expected
 
 
-def test_training_snapshot_preserves_evaluation_and_optimizer_settings() -> None:
-    service, _training = _service()
-
-    result = service.handle_configure_training(
-        ConfigureTrainingCommand(
-            output_dir="./output",
-            optimizer="Adam",
-            optimizer_params={"weight_decay": 0.01},
-            device="cpu",
-            epoch=3,
-            batch_size=8,
-            learning_rate=0.001,
-            save_checkpoints_every=0,
-            evaluation_option="val_acc",
-            repeat=1,
-        ),
-        _state(),
+def _configured_option(**overrides):
+    service, training = _configuration_service()
+    command = ConfigureTrainingCommand(
+        epoch=3, batch_size=8, learning_rate=0.001, device="cpu"
     )
+    _, payload = _expect_payload(
+        service.handle_configure_training(replace(command, **overrides), _state())
+    )
+    option = training.training_option
+    assert option is not None
+    return option, payload["training_option"]
 
-    assert isinstance(result, tuple)
-    snapshot = result[1]["training_option"]
+
+def test_training_snapshot_preserves_evaluation_and_optimizer_settings():
+    _, snapshot = _configured_option(
+        output_dir="./output",
+        optimizer="Adam",
+        optimizer_params={"weight_decay": 0.01},
+        save_checkpoints_every=0,
+        evaluation_option="val_acc",
+        repeat=1,
+    )
     assert snapshot["evaluation_option"] == "Best validation performance"
     assert snapshot["optimizer_params"] == {"weight_decay": 0.01}
 
 
-def test_training_service_propagates_explicit_seed_and_repeat_snapshot() -> None:
-    service, training = _service()
-
-    result = service.handle_configure_training(
-        ConfigureTrainingCommand(
-            output_dir="./output",
-            device="cpu",
-            epoch=3,
-            batch_size=8,
-            learning_rate=0.001,
-            repeat=3,
-            seed=4294967293,
-        ),
-        _state(),
+def test_training_service_propagates_explicit_seed_and_repeat_snapshot():
+    option, snapshot = _configured_option(
+        output_dir="./output", repeat=3, seed=4294967293
     )
+    assert option.seed == snapshot["seed"] == 4294967293
+    assert snapshot["repeat_seeds"] == [4294967293, 4294967294, 4294967295]
 
-    assert isinstance(result, tuple)
-    assert training.training_option is not None
-    assert training.training_option.seed == 4294967293
-    assert result[1]["training_option"]["seed"] == 4294967293
-    assert result[1]["training_option"]["repeat_seeds"] == [
-        4294967293,
-        4294967294,
-        4294967295,
-    ]
+
+def _install_configuration(training):
+    training.apply_configuration(
+        model_holder=ModelHolder(torch.nn.Linear, {}),
+        training_option=training_option_module.TrainingOption(
+            **cpu_option_args("./output", bs=4)
+        ),
+    )
+    # Public getters always return copies. Compare the retained identities.
+    return training._model_holder, training._training_option
 
 
 def _assert_config_rejected(error, message, **options):
-    service, training = _service()
-    existing_model = object()
-    existing_option = object()
-    training.model_holder = existing_model
-    training.training_option = existing_option
+    service, training = _configuration_service()
+    existing_model, existing_option = _install_configuration(training)
     with pytest.raises(error, match=message):
         service.handle_configure_training(ConfigureTrainingCommand(**options), _state())
-    assert training.model_holder is existing_model
-    assert training.training_option is existing_option
+    assert training._model_holder is existing_model
+    assert training._training_option is existing_option
 
 
-def test_incomplete_training_configuration_does_not_mutate_model() -> None:
+@pytest.mark.parametrize("options", [{"epoch": 3, "batch_size": 8}, {"seed": 1729}])
+def test_incomplete_training_configuration_does_not_mutate_model(options):
     _assert_config_rejected(
-        PreconditionError,
-        "Training epochs, batch size",
-        model_name="EEGNet",
-        epoch=3,
-        batch_size=8,
+        PreconditionError, "Training epochs, batch size", model_name="EEGNet", **options
     )
 
 
-def test_seed_without_complete_training_option_is_not_silently_ignored() -> None:
-    _assert_config_rejected(
-        PreconditionError, "Training epochs, batch size", model_name="EEGNet", seed=1729
-    )
+_INVALID_SHARED_OPTIONS = [
+    ({"repeat": 0}, "repeat must be a positive integer"),
+    (
+        {"save_checkpoints_every": -1},
+        "save_checkpoints_every must be a non-negative integer",
+    ),
+    ({"optimizer": "mystery"}, "Unknown optimizer"),
+    ({"device": "cuda:not-an-index"}, "Unknown training device"),
+    ({"evaluation_option": "mystery"}, "Unknown training evaluation"),
+]
 
 
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"repeat": 0}, "repeat must be a positive integer"),
-        (
-            {"save_checkpoints_every": -1},
-            "save_checkpoints_every must be a non-negative integer",
-        ),
-        ({"optimizer": "mystery"}, "Unknown optimizer"),
-        ({"device": "cuda:not-an-index"}, "Unknown training device"),
-        ({"evaluation_option": "mystery"}, "Unknown training evaluation"),
-    ],
-)
+@pytest.mark.parametrize("overrides, message", _INVALID_SHARED_OPTIONS)
 def test_model_only_configuration_rejects_invalid_option_without_mutation(
-    overrides: dict[str, Any],
-    message: str,
-) -> None:
+    overrides, message
+):
     _assert_config_rejected(ValueError, message, model_name="EEGNet", **overrides)
 
 
 @pytest.mark.parametrize(
-    ("overrides", "message"),
+    "overrides, message",
     [
-        ({"optimizer": "mystery"}, "Unknown optimizer"),
-        ({"device": "cuda:not-an-index"}, "Unknown training device"),
-        ({"evaluation_option": "mystery"}, "Unknown training evaluation"),
+        *_INVALID_SHARED_OPTIONS,
         ({"epoch": 0}, "epoch must be a positive integer"),
         ({"batch_size": 0}, "batch_size must be a positive integer"),
         (
@@ -841,11 +758,6 @@ def test_model_only_configuration_rejects_invalid_option_without_mutation(
         (
             {"learning_rate": True},
             "learning_rate must be finite and greater than zero",
-        ),
-        ({"repeat": 0}, "repeat must be a positive integer"),
-        (
-            {"save_checkpoints_every": -1},
-            "save_checkpoints_every must be a non-negative integer",
         ),
         ({"seed": True}, "Invalid seed"),
         ({"seed": 0xFFFF_FFFF, "repeat": 2}, "Invalid seed"),
@@ -868,44 +780,30 @@ def test_invalid_training_configuration_is_rejected_without_mutation(
 
 
 def test_training_service_maps_adamw_optimizer_without_facade() -> None:
-    service, training = _service()
+    option, snapshot = _configured_option(learning_rate=0.002, optimizer="adamw")
+    assert option.get_optim_name() == snapshot["optimizer"] == "AdamW"
 
-    _message, payload = _expect_payload(
-        service.handle_configure_training(
-            ConfigureTrainingCommand(
-                epoch=3,
-                batch_size=8,
-                learning_rate=0.002,
-                optimizer="adamw",
-                device="cpu",
-            ),
-            _state(),
-        ),
+
+def _preview_request(
+    generation, publication=9, *, device="cuda:0", batch_size=16, params=None
+):
+    return TrainingResourcePreviewRequest(
+        request_generation=generation,
+        publication_generation=publication,
+        model_name="EEGNet",
+        model_params=params or {},
+        device=device,
+        batch_size=batch_size,
+        optimizer="Adam",
     )
-
-    option = training.training_option
-    assert option is not None
-    assert option.get_optim_name() == "AdamW"
-    assert payload["training_option"]["optimizer"] == "AdamW"
 
 
 def test_training_service_draft_resource_preview_does_not_commit_configuration(
     monkeypatch,
 ) -> None:
-    service, training = _service()
-    existing_model = object()
-    existing_option = object()
-    training.model_holder = existing_model
-    training.training_option = existing_option
-    request = TrainingResourcePreviewRequest(
-        request_generation=2,
-        publication_generation=9,
-        model_name="EEGNet",
-        model_params={},
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    service, training = _configuration_service()
+    existing_model, existing_option = _install_configuration(training)
+    request = _preview_request(2, device="cpu")
     context = training_preview_context()
     expected = TrainingResourcePreviewResult(
         request_generation=2,
@@ -934,23 +832,15 @@ def test_training_service_draft_resource_preview_does_not_commit_configuration(
     assert captured["request"] is request
     assert captured["context"] is context
     assert captured["model_holder"] is not existing_model
-    assert training.model_holder is existing_model
-    assert training.training_option is existing_option
+    assert training._model_holder is existing_model
+    assert training._training_option is existing_option
 
 
 def test_training_service_preview_cancel_after_blocked_model_build_skips_estimate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, _training = _service()
-    request = TrainingResourcePreviewRequest(
-        request_generation=3,
-        publication_generation=9,
-        model_name="EEGNet",
-        model_params={},
-        device="cuda:0",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    service, _training = _configuration_service()
+    request = _preview_request(3)
     context = resource_guard.TrainingResourcePreviewContext(
         input_shape=(2, 64),
         sample_count=8,
@@ -1010,7 +900,7 @@ def test_training_service_preview_cancel_after_blocked_model_build_skips_estimat
 def test_training_service_preview_instantiates_tiny_real_eegnet_estimate(
     monkeypatch,
 ) -> None:
-    service, training = _service()
+    service, training = _configuration_service()
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
         "get_gpu_vram_status",
@@ -1023,15 +913,7 @@ def test_training_service_preview_instantiates_tiny_real_eegnet_estimate(
             }
         ),
     )
-    request = TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=3,
-        model_name="EEGNet",
-        model_params={"f1": 2, "f2": 4, "d": 1},
-        device="cuda:0",
-        batch_size=2,
-        optimizer="Adam",
-    )
+    request = _preview_request(1, 3, batch_size=2, params={"f1": 2, "f2": 4, "d": 1})
     context = resource_guard.TrainingResourcePreviewContext(
         input_shape=(2, 256),
         sample_count=4,
@@ -1049,37 +931,17 @@ def test_training_service_preview_instantiates_tiny_real_eegnet_estimate(
 
 
 def test_training_service_maps_auto_device_without_facade(monkeypatch) -> None:
-    service, training = _service()
-
-    def cuda_device_is_usable(_gpu_idx: int | None) -> tuple[bool, str | None]:
-        return True, None
-
     monkeypatch.setattr(
-        training_option_module,
-        "is_cuda_device_usable",
-        cuda_device_is_usable,
+        training_option_module, "is_cuda_device_usable", lambda _index: (True, None)
     )
-    _message, payload = _expect_payload(
-        service.handle_configure_training(
-            ConfigureTrainingCommand(
-                epoch=3,
-                batch_size=8,
-                learning_rate=0.002,
-                device="auto",
-            ),
-            _state(),
-        ),
-    )
-
-    option = training.training_option
-    assert option is not None
+    option, snapshot = _configured_option(learning_rate=0.002, device="auto")
     assert option.use_cpu is False
     assert option.gpu_idx == 0
-    assert payload["training_option"]["device"] == "cuda:0"
+    assert snapshot["device"] == "cuda:0"
 
 
 def test_training_service_start_and_clear_history() -> None:
-    service, training = _service()
+    service, training = _start_service()
 
     start_message, start_payload = _expect_payload(
         service.handle_train(
@@ -1120,7 +982,7 @@ def test_training_service_start_and_clear_history() -> None:
 
 
 def test_training_service_rejects_missing_terminal_handoff_generation() -> None:
-    service, training = _service()
+    service, training = _start_service()
     training.start_training = MagicMock(return_value=None)  # type: ignore[method-assign]
 
     with pytest.raises(ApplicationError, match="handoff generation") as raised:
@@ -1142,8 +1004,8 @@ def test_training_service_rejects_missing_terminal_handoff_generation() -> None:
     ],
 )
 def test_synchronous_training_requires_verified_completion(state, message):
-    service, training = _service()
-    training.terminal_outcome = TrainingTerminalOutcome(
+    service, training = _start_service()
+    training.outcome = TrainingTerminalOutcome(
         state=state,
         run=TrainingRunIdentity(trainer_id="test-trainer", run_id=2),
         detail=message if state is TrainingOutcomeState.FAILED else None,
@@ -1169,81 +1031,75 @@ def test_synchronous_training_requires_verified_completion(state, message):
         )
 
 
-def test_training_service_blocks_training_when_dataset_exceeds_available_ram(
-    monkeypatch,
-) -> None:
-    service, training = _service()
-    training.resource_context = {
-        "datasets": [_resource_dataset()],
+def _memory_inputs(monkeypatch, training, *, device, batch_size, ram, datasets):
+    training.context = {
+        "datasets": datasets,
         "training_option": SimpleNamespace(
-            use_cpu=True, bs=4, get_device=lambda: "cpu"
+            use_cpu=device == "cpu", gpu_idx=0, bs=batch_size, get_device=lambda: device
         ),
     }
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 5_000)
+    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: ram)
 
-    with pytest.raises(ApplicationError, match="available RAM") as raised:
+
+@pytest.mark.parametrize(
+    "device, reason", [("cpu", "available RAM"), ("cuda:0", "GPU memory")]
+)
+def test_training_blocks_insufficient_memory(monkeypatch, device, reason):
+    service, training = _start_service()
+    if device == "cpu":
+        _memory_inputs(
+            monkeypatch,
+            training,
+            device=device,
+            batch_size=4,
+            ram=5000,
+            datasets=[_resource_dataset()],
+        )
+    else:
+        _memory_inputs(
+            monkeypatch,
+            training,
+            device=device,
+            batch_size=10,
+            ram=10_000_000,
+            datasets=[_resource_dataset(samples=4_000)],
+        )
+        status = {
+            "gpu_name": "synthetic CUDA device",
+            "available_bytes": 5_000,
+            "total_bytes": 10_000,
+            "used_bytes": 5_000,
+            "allocated_bytes": 0,
+            "reserved_bytes": 0,
+        }
+        monkeypatch.setattr(
+            resource_guard.ResourceChecker,
+            "get_gpu_vram_status",
+            staticmethod(lambda _idx=None: status),
+        )
+
+    with pytest.raises(ApplicationError, match=reason) as raised:
         service.handle_train(TrainCommand())
     assert raised.value.error_type is ErrorType.PRECONDITION
     assert raised.value.diagnostics["state_preserved"] is True
-
-    assert training.started is False
-
-
-def test_training_service_blocks_cuda_training_when_batch_exceeds_available_vram(
-    monkeypatch,
-) -> None:
-    service, training = _service()
-    training.resource_context = {
-        "datasets": [
-            _resource_dataset(samples=4_000),
-        ],
-        "training_option": SimpleNamespace(
-            use_cpu=False,
-            gpu_idx=0,
-            bs=10,
-            get_device=lambda: "cuda:0",
-        ),
-    }
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(
-            lambda _idx=None: {
-                "gpu_name": "synthetic CUDA device",
-                "available_bytes": 5_000,
-                "total_bytes": 10_000,
-                "used_bytes": 5_000,
-                "allocated_bytes": 0,
-                "reserved_bytes": 0,
-            },
-        ),
-    )
-
-    with pytest.raises(ApplicationError, match="GPU memory") as raised:
-        service.handle_train(TrainCommand())
-    assert raised.value.error_type is ErrorType.PRECONDITION
-    assert raised.value.diagnostics["state_preserved"] is True
-
     assert training.started is False
 
 
 def test_training_service_returns_warning_before_start_and_requires_confirmation(
     monkeypatch,
 ) -> None:
-    service, training = _service()
-    training.resource_context = {
-        "datasets": [_resource_dataset()],
-        "training_option": SimpleNamespace(
-            use_cpu=True,
-            bs=4,
-            get_device=lambda: "cpu",
-        ),
-        "model_holder": ModelHolder(
-            torch.nn.Linear, {"in_features": 999, "out_features": 1}, model_id="EEGNet"
-        ),
-    }
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 90_000)
+    service, training = _start_service()
+    _memory_inputs(
+        monkeypatch,
+        training,
+        device="cpu",
+        batch_size=4,
+        ram=90_000,
+        datasets=[_resource_dataset()],
+    )
+    training.context["model_holder"] = ModelHolder(
+        torch.nn.Linear, {"in_features": 999, "out_features": 1}, model_id="EEGNet"
+    )
 
     receipt = _issue_receipt(service)
     assert training.started is False
@@ -1258,8 +1114,8 @@ def test_training_service_returns_warning_before_start_and_requires_confirmation
 
 
 def _warning_service(monkeypatch):
-    service, training = _service()
-    training.resource_context = _receipt_training_context()
+    service, training = _start_service()
+    training.context = _receipt_training_context()
     monkeypatch.setattr(
         training_service_module,
         "check_training_resource_preflight",
@@ -1373,7 +1229,7 @@ def test_training_receipt_scope_change_requires_fresh_confirmation(
     service, training = _warning_service(monkeypatch)
     old_receipt = _issue_receipt(service)
 
-    mutate_scope(training.resource_context)
+    mutate_scope(training.context)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as refreshed:
         service.handle_train(_confirmed_training(old_receipt["confirmation_token"]))
@@ -1432,17 +1288,15 @@ def test_training_blocking_preflight_cannot_use_warning_receipt(
 def test_training_service_keeps_unavailable_cuda_memory_explicit(
     monkeypatch,
 ) -> None:
-    service, training = _service()
-    training.resource_context = {
-        "datasets": [],
-        "training_option": SimpleNamespace(
-            use_cpu=False,
-            gpu_idx=0,
-            bs=32,
-            get_device=lambda: "cuda:0",
-        ),
-    }
-    monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
+    service, training = _start_service()
+    _memory_inputs(
+        monkeypatch,
+        training,
+        device="cuda:0",
+        batch_size=32,
+        ram=10_000_000,
+        datasets=[],
+    )
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
         "get_gpu_vram_status",
@@ -1459,29 +1313,20 @@ def test_training_service_keeps_unavailable_cuda_memory_explicit(
 def test_training_service_rechecks_unknown_preflight_before_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, training = _service()
-    calls = 0
-
-    def _recovering_preflight(
-        _datasets: Any,
-        _training_option: Any,
-        _model_holder: Any,
-    ) -> resource_guard.ResourcePreflightResult:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return resource_guard.ResourcePreflightResult(
-                issues=(),
-                warnings=(),
-                unknowns=("Unable to query GPU memory.",),
-                diagnostics={"vram_risk_level": resource_guard.RISK_UNKNOWN},
-            )
-        return resource_guard.ResourcePreflightResult(
-            issues=(),
-            warnings=(),
-            unknowns=(),
-            diagnostics={"vram_risk_level": resource_guard.RISK_SAFE},
-        )
+    service, training = _start_service()
+    unknown = resource_guard.ResourcePreflightResult(
+        issues=(),
+        warnings=(),
+        unknowns=("Unable to query GPU memory.",),
+        diagnostics={"vram_risk_level": resource_guard.RISK_UNKNOWN},
+    )
+    safe = resource_guard.ResourcePreflightResult(
+        issues=(),
+        warnings=(),
+        unknowns=(),
+        diagnostics={"vram_risk_level": resource_guard.RISK_SAFE},
+    )
+    _recovering_preflight = MagicMock(side_effect=[unknown, safe])
 
     monkeypatch.setattr(
         training_service_module,
@@ -1494,7 +1339,7 @@ def test_training_service_rechecks_unknown_preflight_before_retry(
 
     message, payload = _expect_payload(service.handle_train(TrainCommand()))
 
-    assert calls == 2
+    assert _recovering_preflight.call_count == 2
     assert training.start_count == 1
     assert message == "Training started."
     assert payload["resource_preflight"]["risk_level"] == resource_guard.RISK_SAFE

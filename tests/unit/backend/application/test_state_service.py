@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
+from contextlib import closing
 from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -156,34 +158,18 @@ class _PreprocessController(PreprocessStateService):
         }
 
 
-class _StableTrainer:
-    def __init__(self, outcome: TrainingOutcomeState = TrainingOutcomeState.COMPLETED):
-        self.outcome = outcome
-        self.plans: list[Any] = []
-
-    def get_training_plan_holders(self) -> list[Any]:
-        return self.plans
-
-    def is_running(self) -> bool:
-        return self.outcome is TrainingOutcomeState.RUNNING
-
-    def get_terminal_outcome(self) -> TrainingTerminalOutcome:
-        return TrainingTerminalOutcome(
-            state=self.outcome,
-            run=TrainingRunIdentity(trainer_id="trainer-state-test", run_id=4),
-        )
-
-    def get_state_snapshot_identity(self) -> str:
-        return "trainer-state-test"
-
-    def get_state_snapshot_token(self) -> TrainingStateToken:
-        return TrainingStateToken(generation=1, stable=True)
-
-    def get_progress_text(self) -> str:
-        return "Epoch 2/10"
-
-    def get_current_index(self) -> int:
-        return 0
+def _trainer(outcome=TrainingOutcomeState.COMPLETED, *, trainer_type=Trainer):
+    """Seed a deterministic run without a worker. All reads use Trainer's real tracker."""
+    trainer = trainer_type([])
+    trainer._trainer_id = "trainer-state-test"
+    trainer._terminal_outcome = TrainingTerminalOutcome(
+        state=outcome,
+        run=TrainingRunIdentity(
+            trainer_id=trainer.get_state_snapshot_identity(), run_id=4
+        ),
+    )
+    trainer.progress_text = "Epoch 2/10"
+    return trainer
 
 
 class _FinishedRun:
@@ -230,7 +216,7 @@ def _snapshot_service(
     study.set_loaded_data_list([raw])
     study.lock_dataset()
     study.training_manager.saliency_params = {"Gradient": {}}
-    trainer = _StableTrainer()
+    trainer = _trainer()
     training_runtime = StudyTrainingRuntime(study)
     service = StateSnapshotService(
         study=study,
@@ -646,8 +632,7 @@ def test_pending_training_submission_publishes_coherent_recommendation_once() ->
 
 
 def test_configure_training_publishes_saved_recommendation_provenance() -> None:
-    service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as service:
         starting_point = service.get_training_recommendation()
         values = starting_point.values
         command = attach_training_submission_provenance(
@@ -682,8 +667,6 @@ def test_configure_training_publishes_saved_recommendation_provenance() -> None:
         assert set(recommendation.provenance) == {
             field.value for field in TrainingRecommendationField
         }
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -777,9 +760,11 @@ def test_state_snapshot_publishes_backend_stage_contract(stage, expected_stage):
     if stage not in {"dataset", "running", "finished"}:
         study.data_manager.datasets = []
     if stage == "finished":
-        study.training_manager.trainer.plans = [_Plan([_FinishedRun(object())])]
+        study.training_manager.trainer.training_plan_holders = [
+            _Plan([_FinishedRun(object())])
+        ]
     elif stage == "running":
-        study.training_manager.trainer = _StableTrainer(TrainingOutcomeState.RUNNING)
+        study.training_manager.trainer = _trainer(TrainingOutcomeState.RUNNING)
     else:
         study.training_manager.trainer = None
 
@@ -815,86 +800,49 @@ def test_working_raw_copy_does_not_publish_preprocessed_stage_without_operations
 
 
 @pytest.mark.parametrize(
-    "terminal_outcome",
-    [TrainingOutcomeState.FAILED, TrainingOutcomeState.CANCELLED],
+    "outcome, finished",
+    [
+        (TrainingOutcomeState.FAILED, False),
+        (TrainingOutcomeState.CANCELLED, False),
+        (TrainingOutcomeState.FAILED, True),
+    ],
 )
-def test_trainer_without_finished_results_preserves_terminal_outcome_without_trained_stage(
-    terminal_outcome: TrainingOutcomeState,
-) -> None:
+def test_training_stage_preserves_prior_results_after_unsuccessful_run(
+    outcome, finished
+):
     service = _snapshot_service()
-    service.study.training_manager.trainer.outcome = terminal_outcome
-
+    trainer = _trainer(outcome)
+    if finished:
+        trainer.training_plan_holders = [_Plan([_FinishedRun(object())])]
+    service.study.training_manager.trainer = trainer
     state = _project(service)
-
-    assert state.evaluation.finished_runs == 0
-    assert state.pipeline_stage == "epoch_ready"
-    assert state.training.terminal_outcome.state is terminal_outcome
-
-
-def test_prior_finished_result_remains_available_after_later_training_failure() -> None:
-    service = _snapshot_service()
-    service.study.training_manager.trainer.outcome = TrainingOutcomeState.FAILED
-    service.study.training_manager.trainer.plans = [
-        _Plan([_FinishedRun(eval_record=object())])
-    ]
-
-    state = _project(service)
-
-    assert state.evaluation.finished_runs == 1
-    assert state.pipeline_stage == "trained"
-    assert state.training.terminal_outcome.state is TrainingOutcomeState.FAILED
+    assert state.evaluation.finished_runs == int(finished)
+    assert state.pipeline_stage == ("trained" if finished else "epoch_ready")
+    assert state.training.terminal_outcome.state is outcome
 
 
-def test_state_snapshot_retries_when_training_changes_during_build() -> None:
-    tokens = iter((1, 2, 2, 2))
-
-    class _TokenTrainer(_StableTrainer):
-        def get_state_snapshot_token(self) -> TrainingStateToken:
-            return TrainingStateToken(next(tokens), True)
-
+def test_state_snapshot_retries_when_training_changes_during_build():
     service = _snapshot_service()
     coordinator = _views(service)
-    service.study.training_manager.trainer = _TokenTrainer()
-    state = coordinator.refresh_strict()
+    tokens = iter((1, 2, 2, 2))
 
+    class Transition(Trainer):
+        def get_state_snapshot_token(self):
+            return TrainingStateToken(next(tokens), True)
+
+    trainer = _trainer(trainer_type=Transition)
+    service.study.training_manager.trainer = trainer
+    state = coordinator.refresh_strict()
     assert state.state_reliable
     assert state.training.read_generation == 2
-    assert (
-        state.training.terminal_outcome
-        == service.study.training_manager.trainer.get_terminal_outcome()
-    )
+    assert state.training.terminal_outcome == trainer.get_terminal_outcome()
     assert next(tokens, None) is None
 
 
-def test_state_snapshot_fails_closed_when_training_never_stabilizes() -> None:
-    class _ChangingTokenTrainer(_StableTrainer):
-        generation = 0
-
-        def get_state_snapshot_token(self) -> TrainingStateToken:
-            self.generation += 1
-            return TrainingStateToken(self.generation, True)
-
+def test_state_snapshot_fails_closed_for_mismatched_terminal_run_identity():
     service = _snapshot_service()
-    coordinator = _views(service)
-    service.study.training_manager.trainer = _ChangingTokenTrainer()
-    state = coordinator.refresh_strict()
-
-    assert state.state_reliable is False
-    assert state.training_liveness_reliable is False
-    assert state.active_training.is_running is True
-    assert "training state changed during snapshot" in state.read_errors
-
-
-def test_state_snapshot_fails_closed_for_mismatched_terminal_run_identity() -> None:
-    class _DifferentTrainer(_StableTrainer):
-        def get_state_snapshot_identity(self) -> str:
-            return "different-trainer"
-
-    service = _snapshot_service()
-    service.study.training_manager.trainer = _DifferentTrainer()
-
+    service.study.training_manager.trainer._trainer_id = "different-trainer"
     state = _project(service)
-
     assert state.state_reliable is False
     assert state.training_liveness_reliable is False
     assert state.pipeline_stage == "unavailable"
@@ -919,37 +867,31 @@ def test_state_snapshot_without_trainer_publishes_unknown_terminal_outcome() -> 
 
 
 @pytest.mark.parametrize(
-    "malformed_token",
-    ["not-a-token", (None, True), ("0", True)],
+    "source", ["not-a-token", (None, True), ("0", True), "changing", "untracked"]
 )
-def test_state_snapshot_fails_closed_for_malformed_explicit_trainer_token(
-    malformed_token,
-) -> None:
-    class _MalformedTokenTrainer(_StableTrainer):
-        def get_state_snapshot_token(self):
-            return malformed_token
-
+def test_state_snapshot_fails_closed_for_unverifiable_trainer(source):
     service = _snapshot_service()
     coordinator = _views(service)
-    service.study.training_manager.trainer = _MalformedTokenTrainer()
+    manager = service.study.training_manager
+    if source == "untracked":
+        manager.trainer = object()
+    else:
+        generations = count(1)
 
+        class UnreliableTrainer(Trainer):
+            def get_state_snapshot_token(self):
+                if source == "changing":
+                    return TrainingStateToken(next(generations), True)
+                return source
+
+        manager.trainer = _trainer(trainer_type=UnreliableTrainer)
     state = coordinator.refresh_strict()
-
     assert state.state_reliable is False
     assert state.pipeline_stage == "unavailable"
     assert "training state changed during snapshot" in state.read_errors
-
-
-def test_state_snapshot_fails_closed_for_untracked_active_trainer() -> None:
-    service = _snapshot_service()
-    coordinator = _views(service)
-    service.study.training_manager.trainer = object()
-
-    state = coordinator.refresh_strict()
-
-    assert state.state_reliable is False
-    assert state.pipeline_stage == "unavailable"
-    assert "training state changed during snapshot" in state.read_errors
+    if source == "changing":
+        assert state.training_liveness_reliable is False
+        assert state.active_training.is_running is True
 
 
 def test_state_snapshot_retries_record_transition_for_added_plan(
@@ -1038,99 +980,84 @@ def test_state_snapshot_records_critical_read_failures_and_fails_closed(
 
 
 @pytest.mark.parametrize(
-    ("owner", "method", "field", "error", "has_fallback"),
+    "method, attribute, error, fallback",
     [
-        (
-            "preprocess",
-            "is_epoched",
-            "preprocess.is_epoched",
-            "epoch state unavailable",
-            lambda state: state.preprocessed.is_epoched is False,
-        ),
-        (
-            "preprocess",
-            "get_channel_names",
-            "preprocess.channel_names",
-            "preprocess channels unavailable",
-            lambda state: state.preprocessed.channel_names == [],
-        ),
+        ("is_epoched", "is_epoched", "epoch state unavailable", False),
+        ("get_channel_names", "channel_names", "preprocess channels unavailable", []),
     ],
 )
-def test_authoritative_controller_read_failure_fails_state_and_publication_closed(
-    monkeypatch, owner, method, field, error, has_fallback
+@pytest.mark.parametrize("refresh", [False, True], ids=["initial", "refresh"])
+def test_authoritative_controller_failure_invalidates_initial_and_refreshed_views(
+    monkeypatch, method, attribute, error, fallback, refresh
 ):
     service = _snapshot_service()
-    _fail_read(monkeypatch, getattr(service, owner), method, error)
-    state = _project(service)
-    assert has_fallback(state)
+    if refresh:
+        coordinator = _views(service)
+        initial = coordinator.committed()
+    _fail_read(monkeypatch, service.preprocess, method, error)
+    state = coordinator.refresh_strict() if refresh else _project(service)
+    value = getattr(state.preprocessed, attribute)
+    if fallback is False:
+        assert value is False
+    else:
+        assert value == fallback
+    field = f"preprocess.{attribute}"
     _assert_unreliable_publication(state, field, error)
+    if refresh:
+        committed = coordinator.committed()
+        assert committed.generation == initial.generation
+        _assert_stale(committed, field)
 
 
 def _assert_unreliable_publication(state, field, error):
     assert state.state_reliable is False
     assert state.read_errors == [f"{field}: {error}"]
-    publication = ApplicationViewStore(state, TrainingReadBoundary.no_trainer()).read()
+    _assert_stale(
+        ApplicationViewStore(state, TrainingReadBoundary.no_trainer()).read(), field
+    )
+
+
+def _assert_stale(publication, field):
     assert publication.verified is False
     assert publication.stale is True
     assert field in str(publication.refresh_error)
     assert publication.effective_capabilities.get(CommandName.TRAIN).enabled is False
 
 
-def test_training_progress_failure_is_explicitly_optional_diagnostic(
-    monkeypatch,
-) -> None:
-    state_builder = _snapshot_service()
-    _fail_read(
-        monkeypatch,
-        state_builder.training_runtime,
-        "progress_text",
-        "training progress unavailable",
-    )
-
-    state = _project(state_builder)
-
-    assert state.training.progress_message is None
+@pytest.mark.parametrize("failure", ["progress", "diagnostics"])
+def test_optional_diagnostics_do_not_invalidate_workflow_state(monkeypatch, failure):
+    service = _snapshot_service()
+    if failure == "progress":
+        _fail_read(
+            monkeypatch,
+            service.training_runtime,
+            "progress_text",
+            "training progress unavailable",
+        )
+    else:
+        _fail_read(
+            monkeypatch, service.dataset, "get_event_info", "event summary unavailable"
+        )
+        for name in ("dataset", "preprocess"):
+            _fail_read(
+                monkeypatch,
+                getattr(service, name),
+                "get_runtime_diagnostics",
+                f"{name} diagnostics unavailable",
+            )
+    state = _project(service)
+    if failure == "progress":
+        assert state.training.progress_message is None
+    else:
+        assert state.raw.diagnostics == {}
+        assert state.raw.event_total == 0
+        assert state.raw.unique_events == []
+        assert state.preprocessed.diagnostics == {}
     assert state.state_reliable is True
     assert state.read_errors == []
-    publication = ApplicationViewStore(
-        state,
-        TrainingReadBoundary.no_trainer(),
-    ).read()
+    publication = ApplicationViewStore(state, TrainingReadBoundary.no_trainer()).read()
     assert publication.verified is True
     assert publication.stale is False
-
-
-def test_optional_diagnostic_failures_do_not_invalidate_workflow_state(
-    monkeypatch,
-) -> None:
-    state_builder = _snapshot_service()
-    _fail_read(
-        monkeypatch,
-        state_builder.dataset,
-        "get_runtime_diagnostics",
-        "dataset diagnostics unavailable",
-    )
-    _fail_read(
-        monkeypatch,
-        state_builder.dataset,
-        "get_event_info",
-        "event summary unavailable",
-    )
-    _fail_read(
-        monkeypatch,
-        state_builder.preprocess,
-        "get_runtime_diagnostics",
-        "preprocess diagnostics unavailable",
-    )
-
-    state = _project(state_builder)
-
-    assert state.raw.diagnostics == {}
-    assert state.raw.event_total == 0
-    assert state.raw.unique_events == []
-    assert state.preprocessed.diagnostics == {}
-    assert state.state_reliable is True
-    assert state.read_errors == []
 
 
 def test_absent_preprocess_context_does_not_read_authoritative_preprocess_fields(
@@ -1194,33 +1121,6 @@ def test_malformed_epoch_model_inputs_fail_capability_state_closed() -> None:
     assert policy.get(CommandName.TRAIN).enabled is False
 
 
-def test_authoritative_read_failure_marks_committed_publication_stale(
-    monkeypatch,
-) -> None:
-    state_builder = _snapshot_service()
-    coordinator = _views(state_builder)
-    initial = coordinator.committed()
-    _fail_read(
-        monkeypatch,
-        state_builder.preprocess,
-        "get_channel_names",
-        "preprocess channels unavailable",
-    )
-
-    refreshed = coordinator.refresh_strict()
-    committed = coordinator.committed()
-
-    assert refreshed.state_reliable is False
-    assert refreshed.read_errors == [
-        "preprocess.channel_names: preprocess channels unavailable",
-    ]
-    assert committed.generation == initial.generation
-    assert committed.verified is False
-    assert committed.stale is True
-    assert "preprocess.channel_names" in str(committed.refresh_error)
-    assert committed.effective_capabilities.get(CommandName.TRAIN).enabled is False
-
-
 @pytest.mark.parametrize(
     ("method", "field", "error", "total", "finished"),
     [
@@ -1248,7 +1148,7 @@ def test_evaluation_read_failure_preserves_known_counts_and_disables_actions(
     run = _FinishedRun(None)
     plan = _Plan([run])
     _fail_read(monkeypatch, plan if method == "get_plans" else run, method, error)
-    service.study.training_manager.trainer.plans = [plan]
+    service.study.training_manager.trainer.training_plan_holders = [plan]
     state = _project(service)
     assert state.evaluation.total_plans == 1
     assert state.evaluation.total_runs == total
@@ -1285,11 +1185,13 @@ def test_state_snapshot_lock_failure_blocks_raw_edits(monkeypatch) -> None:
     )
 
 
-def _finished_snapshot(eval_record, *, projector=None, params=None):
-    service = _snapshot_service(saliency_coverage_projector=projector)
+def _finished_snapshot(eval_record, *, params=None):
+    service = _snapshot_service()
     if params is not None:
         service.study.training_manager.saliency_params = params
-    service.study.training_manager.trainer.plans = [_Plan([_FinishedRun(eval_record)])]
+    service.study.training_manager.trainer.training_plan_holders = [
+        _Plan([_FinishedRun(eval_record)])
+    ]
     state = _project(service)
     assert state.evaluation.finished_runs == 1
     return state
@@ -1352,60 +1254,16 @@ def test_state_snapshot_reports_saliency_coverage_per_method_and_class() -> None
     assert serialized[0]["methods"][0]["classes"][1]["available"] is False
 
 
-def test_state_snapshot_consumes_injected_saliency_coverage_projector() -> None:
-    projector = MagicMock(spec=SaliencyCoverageProjector)
-    projector.label_items_from_epoch.return_value = [(769, "Left hand")]
-    projected_run = SaliencyRunCoverageSnapshot(
-        plan_index=0,
-        run_index=0,
-        methods=[
-            SaliencyMethodCoverageSnapshot(
-                method="Gradient",
-                available=True,
-                complete=True,
-            )
-        ],
-    )
-    projector.project_run.return_value = projected_run
-    state_builder = _snapshot_service(saliency_coverage_projector=projector)
-    eval_record = SimpleNamespace(gradient={0: [[1.0]]})
-    state_builder.study.training_manager.trainer.plans = [
-        _Plan([_FinishedRun(eval_record)])
-    ]
-
-    state = _project(state_builder)
-
-    projector.label_items_from_epoch.assert_called_once_with(
-        state_builder.study.epoch_data,
-    )
-    projector.project_run.assert_called_once_with(
-        eval_record,
-        plan_index=0,
-        run_index=0,
-        label_items=[(769, "Left hand")],
-    )
-    assert state.visualization.saliency_coverage == [
-        replace(
-            projected_run,
-            plan_name="Plan 1",
-            model_name="Unknown model",
-            run_name="Run 1",
-        )
-    ]
-    assert state.visualization.saliency_available is True
-
-
 @pytest.mark.parametrize(
-    ("available", "complete"),
-    [(True, False), (False, True)],
+    "available, complete", [(True, True), (True, False), (False, True)]
 )
-def test_state_snapshot_requires_consistent_complete_saliency_coverage_for_publication(
-    available: bool,
-    complete: bool,
-) -> None:
+def test_state_snapshot_consumes_projected_saliency_only_when_complete(
+    available, complete
+):
     projector = MagicMock(spec=SaliencyCoverageProjector)
-    projector.label_items_from_epoch.return_value = [(1, "left")]
-    projector.project_run.return_value = SaliencyRunCoverageSnapshot(
+    labels = [(769, "Left hand")] if available and complete else [(1, "left")]
+    projector.label_items_from_epoch.return_value = labels
+    projected = SaliencyRunCoverageSnapshot(
         plan_index=0,
         run_index=0,
         methods=[
@@ -1413,11 +1271,35 @@ def test_state_snapshot_requires_consistent_complete_saliency_coverage_for_publi
                 method="Gradient",
                 available=available,
                 complete=complete,
-            ),
+            )
         ],
     )
-    state = _finished_snapshot(SimpleNamespace(), projector=projector)
-    assert state.visualization.saliency_available is False
+    projector.project_run.return_value = projected
+    service = _snapshot_service(saliency_coverage_projector=projector)
+    record = (
+        SimpleNamespace(gradient={0: [[1.0]]})
+        if available and complete
+        else SimpleNamespace()
+    )
+    service.study.training_manager.trainer.training_plan_holders = [
+        _Plan([_FinishedRun(record)])
+    ]
+    state = _project(service)
+    assert state.evaluation.finished_runs == 1
+    projector.label_items_from_epoch.assert_called_once_with(service.study.epoch_data)
+    projector.project_run.assert_called_once_with(
+        record, plan_index=0, run_index=0, label_items=labels
+    )
+    assert state.visualization.saliency_available is (available and complete)
+    if available and complete:
+        assert state.visualization.saliency_coverage == [
+            replace(
+                projected,
+                plan_name="Plan 1",
+                model_name="Unknown model",
+                run_name="Run 1",
+            )
+        ]
 
 
 def test_state_snapshot_saliency_coverage_is_backward_compatible_when_empty() -> None:
@@ -1548,8 +1430,7 @@ def test_published_data_summary_preserves_recording_and_event_details() -> None:
 def test_data_lists_read_detached_recording_rows():
     study = Study()
     study.set_loaded_data_list([_recording()])
-    service = ApplicationService(study)
-    try:
+    with closing(ApplicationService(study)) as service:
         result = service.execute(QueryStateCommand(query="data_lists"))
         assert result.ok
         assert result.message == "Data list query ready."
@@ -1557,8 +1438,6 @@ def test_data_lists_read_detached_recording_rows():
         data_lists["raw_rows"][0]["subject"] = "changed"
         fresh = service.execute(QueryStateCommand(query="data_lists"))
         assert fresh.diagnostics["raw_rows"][0]["subject"] == "S01"
-    finally:
-        service.close()
     assert set(data_lists) == {
         "raw_count",
         "preprocessed_count",
@@ -1578,32 +1457,29 @@ def test_data_lists_read_detached_recording_rows():
 
 def test_live_history_reads_active_repeat_once_per_plan():
     study = Study()
-    trainer = _StableTrainer(TrainingOutcomeState.RUNNING)
+    trainer = _trainer(TrainingOutcomeState.RUNNING)
     study.training_manager.trainer = trainer
-    service = ApplicationService(study)
-    active_repeat = iter((2, 3))
-    trainer.plans = [
-        SimpleNamespace(
-            model_holder=SimpleNamespace(target_model=type("EEGNet", (), {})),
-            get_training_repeat=lambda: next(active_repeat),
-            get_plans=lambda: [
-                SimpleNamespace(
-                    epoch=2,
-                    repeat=repeat,
-                    get_saved_evaluation_record=lambda _split: None,
-                )
-                for repeat in (2, 3)
-            ],
-        )
-    ]
-    try:
+    with closing(ApplicationService(study)) as service:
+        active_repeat = iter((2, 3))
+        trainer.training_plan_holders = [
+            SimpleNamespace(
+                model_holder=SimpleNamespace(target_model=type("EEGNet", (), {})),
+                get_training_repeat=lambda: next(active_repeat),
+                get_plans=lambda: [
+                    SimpleNamespace(
+                        epoch=2,
+                        repeat=repeat,
+                        get_saved_evaluation_record=lambda _split: None,
+                    )
+                    for repeat in (2, 3)
+                ],
+            )
+        ]
         result = service.execute(QueryStateCommand(query="training_history"))
         assert result.ok
         assert result.message == "Training history query ready."
         history = result.diagnostics
         assert history["training_read_verified"]
-    finally:
-        service.close()
     assert history["row_count"] == 2
     assert not history["rows"][1]["is_current_run"]
     assert history["rows"][1]["identity"] == {"plan_index": 0, "run_index": 1}
@@ -1641,12 +1517,9 @@ def test_live_history_reads_active_repeat_once_per_plan():
 
 
 def test_unknown_query_rejected_through_service():
-    service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as service:
         result = service.execute(QueryStateCommand(query="dataset_generation_context"))
         assert result.failed
         assert (
             "Unknown query_state request: dataset_generation_context" in result.message
         )
-    finally:
-        service.close()
