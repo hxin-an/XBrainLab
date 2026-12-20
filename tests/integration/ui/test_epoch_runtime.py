@@ -9,17 +9,15 @@ import mne
 import numpy as np
 
 from tests.integration.data_interpretation_support import (
+    embedded_event_choices,
     embedded_fif_commands,
     execute_ok,
+    recording_commands,
 )
 from tests.integration.ui.modal_helpers import answer_dialogs, capture_modal_alerts
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
-    ApplyInterpretationCommand,
-    PreviewInterpretationCommand,
     QueryStateCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
     get_application_service,
 )
 from XBrainLab.backend.study import Study
@@ -57,31 +55,8 @@ def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
         "tests/fixtures/data/A02T.gdf",
         "tests/fixtures/data/A03T.gdf",
     ]
-    commands = (
-        ScanSourceCommand(source_path=paths[0], source_hint="file"),
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": paths,
-                "label_carrier": "embedded_events",
-                "class_map": {
-                    event_name: event_name
-                    for event_name in ("769", "770", "771", "772")
-                },
-                "internal_event_selection": {
-                    "label_event_codes": ["769", "770", "771", "772"],
-                    "class_map": {
-                        event_name: event_name
-                        for event_name in ("769", "770", "771", "772")
-                    },
-                },
-            },
-        ),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
-    )
-    for command in commands:
-        result = service.execute(command)
-        assert result.ok, result.message
+    classes = {code: code for code in ("769", "770", "771", "772")}
+    execute_ok(service, *recording_commands(paths, **embedded_event_choices(classes)))
     stub_system_ram(monkeypatch, total=2 * 10**12)
 
     preprocess_panel = _switch_and_wait_for_panel(window, 1, qtbot)

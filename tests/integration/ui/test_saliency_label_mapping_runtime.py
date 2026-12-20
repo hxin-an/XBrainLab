@@ -1,33 +1,28 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from tests.interpretation_choices import class_value_decisions
+from tests.integration.data_interpretation_support import (
+    GRAZ_LABELS,
+    GRAZ_RECORDING,
+    execute_ok,
+    import_graz_mat,
+    normalize_z_score,
+    save_trial_split,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     ConfigureTrainingCommand,
     CreateEpochCommand,
-    PreprocessCommand,
-    PreprocessOperation,
-    PreviewInterpretationCommand,
     SaliencyCommand,
-    SaveDatasetSplitCommand,
-    ScanSourceCommand,
     TrainCommand,
-    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.training.record.eval import EvalRecord
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 from XBrainLab.ui.main_window import MainWindow
-
-FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "data"
-GDF_PATH = FIXTURE_ROOT / "A01T.gdf"
-LABEL_PATH = FIXTURE_ROOT / "label" / "A01T.mat"
 
 
 def _render_evidence(widget: Any) -> dict[str, Any]:
@@ -67,44 +62,20 @@ def trained_service(tmp_path, request) -> ApplicationService:
     """Import and train an independent four-class study for each rendering path."""
     service = ApplicationService()
     request.addfinalizer(service.close)
-    scan_result = service.execute(
-        ScanSourceCommand(
-            source_path=str(GDF_PATH),
-            label_sources=[str(LABEL_PATH)],
-        ),
-    )
-    assert scan_result.ok is True
-
-    choices = {
-        "selected_eeg_files": [str(GDF_PATH)],
-        "label_carrier_choices": {
-            str(LABEL_PATH): {
-                "label_field": "classlabel",
-                "placement_method": "eeg_event",
-                "target_event_codes": ["768"],
-                "value_decisions": class_value_decisions(
-                    {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"}
-                ),
-            }
-        },
-    }
-    commands = [
-        PreviewInterpretationCommand(choices=choices),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
-        PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z-score"),
+    import_graz_mat(service, source_hint="auto", target_event_codes=["768"])
+    normalize_z_score(service)
+    execute_ok(
+        service,
         CreateEpochCommand(
             t_min=0.0,
             t_max=1.2,
             baseline=None,
             event_ids=["left hand", "right hand", "feet", "tongue"],
         ),
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
+    )
+    save_trial_split(service)
+    execute_ok(
+        service,
         ConfigureTrainingCommand(model_name="EEGNet"),
         ConfigureTrainingCommand(
             epoch=1,
@@ -114,16 +85,12 @@ def trained_service(tmp_path, request) -> ApplicationService:
             output_dir=str(tmp_path / "training-output"),
         ),
         TrainCommand(confirmed=True, interactive=False),
-    ]
-    for command in commands:
-        result = service.execute(command)
-        assert result.ok is True, result.message
-
+    )
     return service
 
 
 @pytest.mark.skipif(
-    not GDF_PATH.exists() or not LABEL_PATH.exists(),
+    not GRAZ_RECORDING.exists() or not GRAZ_LABELS.exists(),
     reason="Graz label-mapping fixtures are not available.",
 )
 def test_data_import_label_mapping_renders_saliency_maps(
@@ -209,7 +176,7 @@ def test_data_import_label_mapping_renders_saliency_maps(
 
 
 @pytest.mark.skipif(
-    not GDF_PATH.exists() or not LABEL_PATH.exists(),
+    not GRAZ_RECORDING.exists() or not GRAZ_LABELS.exists(),
     reason="Graz label-mapping fixtures are not available.",
 )
 def test_training_is_metric_only_until_explicit_saliency_command(

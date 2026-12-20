@@ -69,25 +69,15 @@ def _exercise_filters() -> None:
 
 def _run_session(app, service, paths):
     from scripts.validation.ui_navigation import open_workflow_panel
+    from tests.integration.data_interpretation_support import recording_commands
     from XBrainLab.backend.application import (
-        ApplyInterpretationCommand,
-        PreviewInterpretationCommand,
         ResetPreprocessCommand,
-        ScanSourceCommand,
-        ValidateInterpretationCommand,
     )
     from XBrainLab.ui.main_window import MainWindow
 
     window = None
     try:
-        for command in (
-            ScanSourceCommand(source_path=paths[0], source_hint="file"),
-            PreviewInterpretationCommand(
-                choices={"selected_eeg_files": paths, "skip_labels": True}
-            ),
-            ValidateInterpretationCommand(),
-            ApplyInterpretationCommand(confirmed=True),
-        ):
+        for command in recording_commands(paths, skip_labels=True):
             result = service.execute(command)
             if not result.ok:
                 raise RuntimeError(result.message)
