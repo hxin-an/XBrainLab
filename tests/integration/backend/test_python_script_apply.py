@@ -7,8 +7,10 @@ from tests.integration.backend.training_inputs import (
     one_epoch,
     write_synthetic_raw_fif,
 )
+from XBrainLab.backend.application import service as application
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
+    ConfigureTrainingCommand,
     EvaluateCommand,
     PreprocessCommand,
     PreviewInterpretationCommand,
@@ -194,15 +196,15 @@ def test_work_queued_during_script_preview_stays_with_original_recordings(
     target = live if scheduled_on == "destination" else staged
     original = target.study.preprocessed_data_list[0].get_filepath()
     generation = live.get_view_publication().generation
-    preview = staged.get_python_script_preview
+    preview = application.project_python_script
     command = PreprocessCommand("resample", rate=60)
 
-    def schedule_after_preview():
-        result = preview()
+    def schedule_after_preview(*args):
+        result = preview(*args)
         target.begin_owned_operation(command)
         return result
 
-    monkeypatch.setattr(staged, "get_python_script_preview", schedule_after_preview)
+    monkeypatch.setattr(application, "project_python_script", schedule_after_preview)
     with pytest.raises(PreconditionError, match="active operation"):
         scripts.apply_script(live, staged, generation)
     (pending,) = target.owned_work.active_snapshots()
@@ -219,20 +221,20 @@ def test_work_cannot_queue_against_either_study_during_script_publication(
 
     live, staged = studies
     command = PreprocessCommand("resample", rate=60)
-    verify = live._verify_script_replacement
+    verify = live._view_coordinator.refresh_strict
 
     def check_admission():
         for service in (live, staged):
             with pytest.raises(PreconditionError, match="active operation"):
                 service.begin_owned_operation(command)
 
-    with ThreadPoolExecutor(max_workers=1) as worker:
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
 
         def verify_while_scheduling():
             worker.submit(check_admission).result(timeout=2)
-            verify()
+            return verify()
 
-        monkeypatch.setattr(live, "_verify_script_replacement", verify_while_scheduling)
+        patch.setattr(live._view_coordinator, "refresh_strict", verify_while_scheduling)
         scripts.apply_script(live, staged, live.get_view_publication().generation)
     assert not staged.study.loaded_data_list
     for service in (live, staged):
@@ -382,3 +384,25 @@ def test_configured_study_before_import_roundtrips_and_cannot_silently_clear_eeg
             scripts.apply_script(
                 dest, configured, dest.get_view_publication().generation
             )
+
+
+@pytest.mark.parametrize("changed", ["source", "destination"])
+def test_script_transfer_rechecks_shared_study_before_replacement(changed):
+    with scripts.analysis() as (_, live), scripts.analysis() as (_, staged):
+        scripts.execute(
+            staged,
+            ConfigureTrainingCommand(
+                epoch=2, batch_size=4, learning_rate=0.001, device="cpu"
+            ),
+        )
+        generation = live.get_view_publication().generation
+        target = staged if changed == "source" else live
+        other = application.ApplicationService(target.study)
+        try:
+            scripts.execute(other, ConfigureTrainingCommand(model_name="EEGNet"))
+            with pytest.raises(PreconditionError):
+                scripts.apply_script(live, staged, generation)
+            assert target.get_state().training.has_model
+            assert not live.get_state().training.has_training_option
+        finally:
+            other.close()

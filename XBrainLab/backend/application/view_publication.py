@@ -343,7 +343,6 @@ class ApplicationViewStore:
         safe_state = deepcopy(state)
         if not safe_state.state_reliable:
             raise ValueError("Only verified application state may be published")
-        capabilities = build_capability_policy(safe_state)
         with self._lock:
             current = self._publication
             unchanged = (
@@ -353,11 +352,12 @@ class ApplicationViewStore:
                 and current.data_summary_rows == owned_data_summary_rows
             )
             if unchanged and current.usable and current.refresh_error is None:
-                return deepcopy(current.state)
+                # Already detached from both the caller and the published copy.
+                return safe_state
             self._publication = ApplicationViewPublication(
                 generation=current.generation if unchanged else next(self._generations),
                 state=safe_state,
-                capabilities=capabilities,
+                capabilities=build_capability_policy(safe_state),
                 revision=current.revision + 1,
                 training_boundary=deepcopy(training_boundary),
                 training_history=owned_training_history,
@@ -576,6 +576,15 @@ class ApplicationViewCoordinator:
         expected: ApplicationViewPublication,
     ) -> tuple[ApplicationStateSnapshot, bool]:
         """Restore a command's prior publication only after a strict state check."""
+        state, matches = self.verify_unchanged(expected)
+        if not matches:
+            return state, False
+        return self._store.restore_verified(expected), True
+
+    def verify_unchanged(
+        self, expected: ApplicationViewPublication
+    ) -> tuple[ApplicationStateSnapshot, bool]:
+        """Compare a complete publication with the locked Study without restoring it."""
         if not expected.usable:
             return deepcopy(expected.state), False
         try:
@@ -599,4 +608,4 @@ class ApplicationViewCoordinator:
             or data_summary_rows != expected.data_summary_rows
         ):
             return deepcopy(state), False
-        return self._store.restore_verified(expected), True
+        return deepcopy(state), True

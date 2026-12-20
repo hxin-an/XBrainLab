@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     from .analysis_service import AnalysisCommandService
     from .data_interpretation_apply_preparation import InterpretationApplyPlan
     from .data_interpretation_service import DataInterpretationCommandService
+    from .data_interpretation_state import ImportReplaySource
     from .dataset_generation_service import DatasetGenerationCommandService
     from .evaluation_render import EvaluationModelSummary
     from .training_service import TrainingCommandService
@@ -675,7 +676,7 @@ class ApplicationService(Observable):
         return self.evaluation_work.run(operation_id, request)
 
     @contextmanager
-    def _idle_script_boundary(self):
+    def _idle_script_boundary(self) -> Iterator[ApplicationViewPublication]:
         if not self._command_lock.acquire(blocking=False):
             raise PreconditionError("Wait for the active operation to finish.")
         try:
@@ -773,8 +774,10 @@ class ApplicationService(Observable):
                 expected_publication_generation=expected_publication_generation,
                 confirmed=confirmed,
             )
-        # A saved recipe may be on a slow drive. Verify before reserving either study.
-        _, blocker = source.get_python_script_preview()
+            _, blocker, recipe = source._project_script(prepared_publication)
+        # Read saved recipes off both locks. Recheck both studies before transfer.
+        if recipe is not None:
+            blocker = check_script_recipe(recipe) or blocker
         with (
             source._idle_script_boundary() as current_source,
             self._idle_script_boundary() as destination_publication,
@@ -816,9 +819,8 @@ class ApplicationService(Observable):
         )
         return {name: cache.pop(name) for name in names if name in cache}
 
-    @contextmanager
-    def _transfer_recordings(self, source: ApplicationService) -> Iterator[None]:
-        """Keep both pipelines recoverable until the caller verifies publication."""
+    def _transfer_recordings(self, source: ApplicationService) -> None:
+        """Keep both pipelines recoverable until the incoming study is verified."""
         review = vars(source).get("interpretation")
         with (
             source.training_runtime.replace_study_training() as completed,
@@ -851,28 +853,42 @@ class ApplicationService(Observable):
                 if split is not None
                 else None,
             ):
-                yield
+                self._last_error = None
+                source._view_coordinator.mark_stale(
+                    "The working session was transferred."
+                )
+                if not self._view_coordinator.refresh_strict().state_reliable:
+                    raise PreconditionError(
+                        "The completed Python study could not be verified."
+                    )
             rollback.pop_all()
         source._detach_recording_handlers()
 
     def _commit_python_study(self, source: ApplicationService) -> None:
         prior_publication = self._view_coordinator.committed()
         source_publication = source._view_coordinator.committed()
-        prior_error = self._last_error
-        with (
-            self._defer_publication_delivery(),
-            self._mutation(),
+        # A second service can mutate a shared Study without advancing this
+        # service's publication. Check both locked studies before the first write.
+        for views, publication in (
+            (self._view_coordinator, prior_publication),
+            (source._view_coordinator, source_publication),
         ):
+            _, matches = views.verify_unchanged(publication)
+            if not matches:
+                views.mark_stale(
+                    "The study changed. Review it before running the script."
+                )
+                raise PreconditionError(
+                    "The study changed. Review it before running the script."
+                )
+        prior_error = self._last_error
+        with self._mutation():
             try:
+                # Advance generation even when both studies have equal summaries.
                 self._view_coordinator.mark_stale(
                     "Publishing the completed Python study."
                 )
-                with self._transfer_recordings(source):
-                    self._last_error = None
-                    source._view_coordinator.mark_stale(
-                        "The working session was transferred."
-                    )
-                    self._verify_script_replacement()
+                self._transfer_recordings(source)
             except BaseException:
                 self._last_error = prior_error
                 try:
@@ -890,12 +906,28 @@ class ApplicationService(Observable):
                     )
                 raise
 
-    def _verify_script_replacement(self) -> None:
-        # Moving from the fenced, unavailable publication to verified EEG advances
-        # generation even when two successful runs produce equal summary values.
-        updated = self._view_coordinator.refresh_strict()
-        if not updated.state_reliable:
-            raise PreconditionError("The completed Python study could not be verified.")
+    def _project_script(
+        self, publication: ApplicationViewPublication
+    ) -> tuple[str, str, ImportReplaySource | None]:
+        """Project a locked study and retain only a recipe requiring external I/O."""
+        loaded = self.study.loaded_data_list
+        interpretation = vars(self).get("interpretation")
+        origin = (
+            interpretation.state.import_replay_source()
+            if loaded and interpretation is not None
+            else None
+        )
+        script, blocker = project_python_script(
+            loaded,
+            self.study.preprocessed_data_list,
+            origin,
+            publication.state,
+            self.training_runtime,
+            self.bids_montage_preparation.effective_montage(),
+        )
+        if script and origin and origin.candidate.choices.get("recipe_id"):
+            return script, blocker, origin
+        return script, blocker, None
 
     @contextmanager
     def _script_preview_publication(self) -> Iterator[ApplicationViewPublication]:
@@ -914,28 +946,10 @@ class ApplicationService(Observable):
         """Render one committed study; verify any external recipe outside its lock."""
         try:
             with self._script_preview_publication() as publication:
-                interpretation = vars(self).get("interpretation")
-                loaded = self.study.loaded_data_list
-                origin = (
-                    interpretation.state.import_replay_source()
-                    if loaded and interpretation is not None
-                    else None
-                )
-                script, blocker = project_python_script(
-                    loaded,
-                    self.study.preprocessed_data_list,
-                    origin,
-                    publication.state,
-                    self.training_runtime,
-                    self.bids_montage_preparation.effective_montage(),
-                )
-                if (
-                    not script
-                    or origin is None
-                    or not origin.candidate.choices.get("recipe_id")
-                ):
-                    return script, blocker
-            error = check_script_recipe(origin)
+                script, blocker, recipe = self._project_script(publication)
+            if recipe is None:
+                return script, blocker
+            error = check_script_recipe(recipe)
             with self._script_preview_publication() as current:
                 if current.revision != publication.revision:
                     return "", "Updating study. Reopen Python Script in a moment."
