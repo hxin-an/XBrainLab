@@ -131,37 +131,19 @@ class SaliencyResourceAdmission(PreflightReceiptAuthority):
         )
 
 
-def estimate_saliency_resources(
-    datasets: Iterable[Any],
-    training_option: Any,
-    model_holder: Any,
-    saliency_params: dict[str, Any],
-    *,
-    training_plan_holders: Iterable[Any] = (),
-) -> dict[str, Any]:
-    """Estimate incremental saliency RAM and device working sets."""
-    dataset_list = list(datasets or [])
-    if not dataset_list:
-        raise ValueError(
-            "Saliency resource admission requires a generated training dataset."
-        )
-    if training_option is None:
-        raise ValueError(
-            "Saliency resource admission requires saved training settings."
-        )
+_FinishedRecords = dict[int, list[tuple[Any, Any]]]
 
-    selected_methods = sorted(selected_saliency_methods_from_params(saliency_params))
-    if not selected_methods:
-        raise ValueError(
-            "Saliency resource admission requires at least one selected method."
-        )
+
+def _retained_training(
+    dataset_list: list[Any], holders: Iterable[Any]
+) -> tuple[_FinishedRecords, list[Any], list[Any]]:
     # A holder can outlive the active dataset list. Its model still contributes
     # to the device estimate, but its records cannot select a split here.
     dataset_ids = {id(dataset) for dataset in dataset_list}
-    finished: dict[int, list[tuple[Any, Any]]] = {}
+    finished: _FinishedRecords = {}
     retained_holders = []
     all_records = []
-    for holder in training_plan_holders:
+    for holder in holders:
         key = id(getattr(holder, "dataset", None))
         if key not in dataset_ids:
             records = read_optional_resource_input(holder, "get_plans")
@@ -177,22 +159,14 @@ def estimate_saliency_resources(
                 matching.append((holder, record))
         if len(matching) > before:
             retained_holders.append(holder)
-    execution_options = (
-        [holder.option for holder in retained_holders]
-        if retained_holders
-        else [training_option]
-    )
-    batch_size = max(
-        _positive_int(getattr(option, "bs", None), field="training batch size")
-        for option in execution_options
-    )
-    repeat_count = _positive_int(
-        getattr(training_option, "repeat_num", 1),
-        field="training repeat count",
-    )
+    return finished, retained_holders, all_records
+
+
+def _execution_devices(options: list[Any]) -> tuple[bool, list[int]]:
+    """Mixed runs require both the CPU working set and checks on every GPU."""
     includes_cpu_work = False
     devices: set[int] = set()
-    for option in execution_options:
+    for option in options:
         try:
             use_cpu = option.use_cpu
         except AttributeError as exc:
@@ -203,23 +177,30 @@ def estimate_saliency_resources(
             includes_cpu_work = True
         else:
             devices.add(training_gpu_index(option) or 0)
-    gpu_indices = sorted(devices)
-    uses_cpu = not gpu_indices
-    epochs = [
-        read_optional_resource_input(dataset, "get_epoch_data")
-        for dataset in dataset_list
-    ]
-    model_estimate = _estimate_model_memory(model_holder, epochs, all_records)
+    return includes_cpu_work, sorted(devices)
 
-    noise_details, peak_noise_partition = _noise_partition_details(
-        selected_methods,
-        saliency_params,
-    )
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationMemory:
+    datasets: list[dict[str, Any]]
+    retained: int
+    peak_batch: int
+    peak_record: int
+
+
+def _evaluation_memory(
+    dataset_list: list[Any],
+    epochs: list[Any],
+    finished: _FinishedRecords,
+    repeat_count: int,
+    batch_size: int,
+    method_count: int,
+) -> _EvaluationMemory:
+    """Sum retained results, but size transient buffers for the largest run."""
     dataset_details: list[dict[str, Any]] = []
-    retained_attribution_bytes = 0
-    peak_evaluation_input_bytes = 0
-    peak_record_attribution_bytes = 0
-    method_count = len(selected_methods)
+    retained = 0
+    peak_batch = 0
+    peak_record = 0
     for index, (dataset, epoch_data) in enumerate(
         zip(dataset_list, epochs, strict=True)
     ):
@@ -238,17 +219,10 @@ def estimate_saliency_resources(
         per_epoch_bytes = channel_count * sample_count * TRAINING_INPUT_DTYPE_BYTES
         evaluation_input_bytes = evaluation_count * per_epoch_bytes
         evaluation_batch_size = min(batch_size, evaluation_count)
-        evaluation_batch_bytes = evaluation_batch_size * per_epoch_bytes
         record_attribution_bytes = evaluation_input_bytes * method_count
-        retained_attribution_bytes += record_attribution_bytes * record_count
-        peak_evaluation_input_bytes = max(
-            peak_evaluation_input_bytes,
-            evaluation_batch_bytes,
-        )
-        peak_record_attribution_bytes = max(
-            peak_record_attribution_bytes,
-            record_attribution_bytes,
-        )
+        retained += record_attribution_bytes * record_count
+        peak_batch = max(peak_batch, evaluation_batch_size * per_epoch_bytes)
+        peak_record = max(peak_record, record_attribution_bytes)
         dataset_details.append(
             {
                 "dataset_index": index,
@@ -262,36 +236,77 @@ def estimate_saliency_resources(
             }
         )
 
-    concatenation_peak_bytes = (
-        peak_record_attribution_bytes * SALIENCY_RESULT_PEAK_COPIES
+    return _EvaluationMemory(dataset_details, retained, peak_batch, peak_record)
+
+
+def estimate_saliency_resources(
+    datasets: Iterable[Any],
+    training_option: Any,
+    model_holder: Any,
+    saliency_params: dict[str, Any],
+    *,
+    training_plan_holders: Iterable[Any] = (),
+) -> dict[str, Any]:
+    """Estimate incremental saliency RAM and device working sets."""
+    dataset_list = list(datasets or ())
+    if not dataset_list:
+        raise ValueError(
+            "Saliency resource admission requires a generated training dataset."
+        )
+    if training_option is None:
+        raise ValueError(
+            "Saliency resource admission requires saved training settings."
+        )
+
+    selected_methods = sorted(selected_saliency_methods_from_params(saliency_params))
+    if not selected_methods:
+        raise ValueError(
+            "Saliency resource admission requires at least one selected method."
+        )
+    finished, retained_holders, all_records = _retained_training(
+        dataset_list, training_plan_holders
     )
-    expanded_batch_bytes = peak_evaluation_input_bytes * peak_noise_partition
+    options = [holder.option for holder in retained_holders] or [training_option]
+    batch_size = max(
+        _positive_int(getattr(option, "bs", None), field="training batch size")
+        for option in options
+    )
+    repeat_count = _positive_int(
+        getattr(training_option, "repeat_num", 1),
+        field="training repeat count",
+    )
+    includes_cpu_work, gpu_indices = _execution_devices(options)
+    uses_cpu = not gpu_indices
+    epochs = [
+        read_optional_resource_input(dataset, "get_epoch_data")
+        for dataset in dataset_list
+    ]
+    model_estimate = _estimate_model_memory(model_holder, epochs, all_records)
+
+    noise_details, peak_noise_partition = _noise_partition_details(
+        selected_methods, saliency_params
+    )
+    method_count = len(selected_methods)
+    memory = _evaluation_memory(
+        dataset_list, epochs, finished, repeat_count, batch_size, method_count
+    )
+    concatenation_peak_bytes = memory.peak_record * SALIENCY_RESULT_PEAK_COPIES
+    expanded_batch_bytes = memory.peak_batch * peak_noise_partition
     tensor_copy_count = (
         SALIENCY_NOISE_TENSOR_COPIES if noise_details else SALIENCY_BASE_TENSOR_COPIES
     )
     tensor_workspace_bytes = expanded_batch_bytes * tensor_copy_count
-    activation_factor = (
-        max(model_activation_factor(holder.model_holder) for holder in retained_holders)
-        if retained_holders
-        else model_activation_factor(model_holder)
-    )
+    models = [holder.model_holder for holder in retained_holders] or [model_holder]
+    activation_factor = max(model_activation_factor(model) for model in models)
     activation_bytes = int(expanded_batch_bytes * activation_factor)
-    device_before_margin_bytes = int(
-        model_estimate.bytes
-        + tensor_workspace_bytes
-        + activation_bytes
-        + TRAINING_RUNTIME_WORKSPACE_BYTES
-    )
-    host_transfer_peak_bytes = peak_evaluation_input_bytes * 2
-    ram_before_margin_bytes = int(
-        retained_attribution_bytes
+    workspace = model_estimate.bytes + TRAINING_RUNTIME_WORKSPACE_BYTES
+    device_before_margin_bytes = workspace + tensor_workspace_bytes + activation_bytes
+    host_transfer_peak_bytes = memory.peak_batch * 2
+    ram_before_margin_bytes = (
+        memory.retained
         + concatenation_peak_bytes
         + host_transfer_peak_bytes
-        + (
-            device_before_margin_bytes
-            if includes_cpu_work
-            else model_estimate.bytes + TRAINING_RUNTIME_WORKSPACE_BYTES
-        )
+        + (device_before_margin_bytes if includes_cpu_work else workspace)
     )
     estimated_ram_bytes = math.ceil(ram_before_margin_bytes * RAM_SAFETY_MARGIN)
     estimated_vram_bytes = (
@@ -300,7 +315,7 @@ def estimate_saliency_resources(
     return {
         "operation": "saliency_recomputation",
         "dataset_count": len(dataset_list),
-        "datasets": dataset_details,
+        "datasets": memory.datasets,
         "selected_methods": selected_methods,
         "method_count": method_count,
         "noise_methods": sorted(noise_details),
@@ -313,7 +328,7 @@ def estimate_saliency_resources(
         "attribution_dtype": "float32",
         "attribution_dtype_bytes": TRAINING_INPUT_DTYPE_BYTES,
         "peak_noise_partition": peak_noise_partition,
-        "peak_evaluation_input_bytes": peak_evaluation_input_bytes,
+        "peak_evaluation_input_bytes": memory.peak_batch,
         "expanded_batch_bytes": expanded_batch_bytes,
         "tensor_copy_count": tensor_copy_count,
         "tensor_workspace_bytes": tensor_workspace_bytes,
@@ -321,7 +336,7 @@ def estimate_saliency_resources(
         "activation_bytes": activation_bytes,
         "model_parameter_bytes": model_estimate.bytes,
         "model_parameter_estimate_source": model_estimate.source,
-        "retained_attribution_bytes": retained_attribution_bytes,
+        "retained_attribution_bytes": memory.retained,
         "concatenation_peak_bytes": concatenation_peak_bytes,
         "host_transfer_peak_bytes": host_transfer_peak_bytes,
         "runtime_workspace_bytes": TRAINING_RUNTIME_WORKSPACE_BYTES,
