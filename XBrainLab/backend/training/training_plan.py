@@ -900,20 +900,6 @@ class TrainingPlanHolder:
         expected_classes = np.arange(outputs.shape[1], dtype=np.int64)
         return bool(np.array_equal(present_classes, expected_classes))
 
-    def prepare_saliency_update(
-        self,
-        saliency_params: dict | None,
-        *,
-        records: Sequence[TrainRecord] | None = None,
-        should_cancel: Callable[[], bool] | None = None,
-    ) -> PreparedSaliencyUpdate:
-        """Compute replacement evaluation records without mutating shared state."""
-        plan = self.prepare_saliency_update_plan(
-            saliency_params,
-            records=records,
-        )
-        return self.compute_saliency_update(plan, should_cancel=should_cancel)
-
     def get_training_status(self) -> str:
         """Return the current training status or error message.
 

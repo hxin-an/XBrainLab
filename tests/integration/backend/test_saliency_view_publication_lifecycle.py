@@ -2075,7 +2075,8 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
     assert holder.error is None
     record = holder.get_plans()[0]
     assert record.is_finished()
-    prepared = holder.prepare_saliency_update({"_methods": ["Gradient"]})
+    selection = holder.prepare_saliency_update_plan({"_methods": ["Gradient"]})
+    prepared = holder.compute_saliency_update(selection)
     publish_prepared_saliency_updates([prepared])
     sealed = record.get_saliency_eval_record()
     assert sealed is not None

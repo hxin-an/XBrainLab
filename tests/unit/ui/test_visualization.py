@@ -71,32 +71,14 @@ def _three_channel_render_data(method, values):
 
 
 class TestSaliency3DEngine:
-    def test_engine_is_qt_thread_agnostic_for_background_preparation(self):
-        """Heavy 3-D preparation must not return a thread-bound Qt object."""
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
+    def test_unloaded_engine_is_thread_agnostic_and_has_no_data(self):
+        with patch.object(Saliency3DEngine, "_load_models"):
             engine = Saliency3DEngine()
-
         assert not isinstance(engine, QObject)
-
-    def test_creates(self):
-        """Engine creates with default scale and begins async model loading."""
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            engine = Saliency3DEngine(mesh_scale_scalar=0.8)
-            assert engine.mesh_scale_scalar == 0.8
-            assert engine.head_mesh is None
-            assert engine.brain_mesh is None
-
-    def test_update_scalars_returns_none_when_no_data(self):
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            engine = Saliency3DEngine()
-            result = engine.update_scalars(0)
-            assert result is None
+        assert engine.mesh_scale_scalar == 0.8
+        assert engine.head_mesh is None
+        assert engine.brain_mesh is None
+        assert engine.update_scalars(0) is None
 
     def test_missing_3d_models_do_not_start_network_download(self, tmp_path):
         with (
@@ -115,46 +97,28 @@ class TestSaliency3DEngine:
         logger.warning.assert_called_once()
         init_meshes.assert_not_called()
 
-    def test_resolves_original_event_code_to_gradient_class_index(self):
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            eval_record = MagicMock()
-            eval_record.gradient = {
-                0: np.zeros((2, 4, 16)),
-                1: np.ones((2, 4, 16)),
-            }
-            epoch_data = MagicMock()
-            epoch_data.event_id = {"769": 769, "770": 770}
-
-            key = Saliency3DEngine._resolve_saliency_label_key(
-                eval_record.gradient,
-                epoch_data,
-                "769",
-            )
-
-        assert key == 0
-
-    def test_translated_channel_position_accepts_tuple_and_list(self):
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            translated = Saliency3DEngine._translated_channel_position(
-                (0.1, 0.2, 0.3),
-                [-0.01, 0.02, 0.03],
-            )
-
-        assert np.allclose(translated, np.array([0.09, 0.22, 0.33]))
-
-    def test_process_data_maps_tuple_montage_positions_without_type_error(self):
+    def test_original_event_codes_select_the_right_class_on_translated_mesh(self):
         with patch.object(Saliency3DEngine, "_load_models", load_test_meshes):
             engine = Saliency3DEngine()
-            data = _three_channel_render_data("Gradient", np.ones((2, 3, 5)))
-            channel_count = engine.process_data(data, "769")
-
-        assert channel_count == 3
-        assert engine.pos_on_3d is not None
-        assert engine.pos_on_3d.shape == (3, 3)
+        values = np.ones((2, 3, 5))
+        data = replace(
+            _three_channel_render_data("Gradient", values),
+            saliency_by_class={0: values, 1: values * 2},
+            class_map=((769, "769"), (770, "770")),
+            event_ids={"769": 769, "770": 770},
+        )
+        assert engine.process_data(data, "769") == 3
+        np.testing.assert_allclose(engine.saliency, 1)
+        assert engine.head_mesh is not None
+        z = engine.head_mesh.bounds[5] - 0.10024 + 0.007
+        expected = [
+            (-0.0004, 0.00917, z),
+            (0.0096, 0.02917, z + 0.03),
+            (0.0196, 0.03917, z + 0.04),
+        ]
+        np.testing.assert_allclose(engine.pos_on_3d, expected)
+        assert engine.process_data(data, "770") == 3
+        np.testing.assert_allclose(engine.saliency, 2)
 
     def test_process_data_uses_selected_method_and_absolute_value(self):
         with patch.object(Saliency3DEngine, "_load_models", load_test_meshes):

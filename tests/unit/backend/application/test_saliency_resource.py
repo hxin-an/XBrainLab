@@ -96,6 +96,18 @@ def test_recommended_preflight_tracks_available_memory(monkeypatch, risk):
         assert result.diagnostics["ram_risk_level"] == "unknown"
 
 
+def test_preflight_uses_the_same_epochs_for_model_and_batch_shape(monkeypatch):
+    dataset = analysis_dataset((8, 2, 16), test_count=4)
+    replacement = analysis_dataset((8, 6, 64), test_count=4)
+    reads = iter((dataset.epoch_data, replacement.epoch_data))
+    monkeypatch.setattr(dataset, "get_epoch_data", lambda: next(reads))
+    estimate = saliency_resource.estimate_saliency_resources(
+        [dataset], _option(), ModelHolder(_model, {}), baseline_saliency_params()
+    )
+    assert estimate["datasets"][0]["epoch_shape"] == [8, 2, 16]
+    assert estimate["datasets"][0]["evaluation_input_bytes"] == 4 * 2 * 16 * 4
+
+
 def test_preflight_fails_closed_when_epoch_shape_is_unavailable() -> None:
     dataset = analysis_dataset((8, 2, 16), test_count=4)
     dataset.epoch_data.data = object()

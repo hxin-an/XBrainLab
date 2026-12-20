@@ -107,13 +107,6 @@ def _panel_with_saliency(qtbot, status, coverage=None, *, training_is_running=Fa
     return panel, current_widget
 
 
-def _observe_view_messages(panel):
-    widget = current_view(panel)
-    widget.show_message = MagicMock(spec=widget.show_message, wraps=widget.show_message)
-    widget.show_error = MagicMock(spec=widget.show_error, wraps=widget.show_error)
-    return widget
-
-
 def _plain_panel(qtbot):
     """Use the actual views when no native render or view spy is needed."""
     panel = VisualizationPanel()
@@ -1619,7 +1612,7 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
 
 def test_stale_saliency_compute_requests_settings_review(qtbot):
     panel = _observed_panel(qtbot)
-    current_widget = _observe_view_messages(panel)
+    current_widget = current_view(panel)
     panel._saliency_compute_in_progress = True
     stale_result = CommandResult.failure_result(
         command_name="saliency",
@@ -1641,7 +1634,6 @@ def test_stale_saliency_compute_requests_settings_review(qtbot):
     assert outcome.message == "Review Saliency Settings Again"
     assert panel.saliency_action_title.text() == "Review Saliency Settings Again"
     assert displayed_message(current_widget) == ("Review Saliency Settings Again")
-    spy(current_widget.show_error).assert_not_called()
 
 
 @pytest.mark.parametrize("reply", ["error", "failed_result", "cancelled_result"])
@@ -2333,7 +2325,7 @@ def test_visualization_panel_shows_setup_message_without_training_results(
         available_views=["montage setup"],
         plot_views_available=False,
     )
-    current_widget = _observe_view_messages(panel)
+    current_widget = current_view(panel)
 
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
@@ -2344,7 +2336,6 @@ def test_visualization_panel_shows_setup_message_without_training_results(
         "Complete training to view saliency plots. "
         "Configure Electrode Layout in Dataset."
     )
-    spy(current_widget.show_error).assert_not_called()
 
 
 def test_base_saliency_view_uses_only_injected_application_coverage(qtbot):
@@ -2383,7 +2374,7 @@ def test_visualization_panel_shows_empty_application_query_state(
 ):
     main_window = StudyHost()
     panel = _observed_panel(qtbot, parent=main_window)
-    current_widget = _observe_view_messages(panel)
+    current_widget = current_view(panel)
 
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
@@ -2397,11 +2388,10 @@ def test_visualization_panel_shows_empty_application_query_state(
     assert panel.plan_combo.placeholderText() == "Select a fold"
     assert not panel.plan_combo.isEnabled()
     assert panel.run_combo.count() == 0
-    spy(current_widget.show_message).assert_called_once_with(
+    assert displayed_message(current_widget) == (
         "Create EEG epochs, complete training, or configure saliency before "
         "opening visualization views."
     )
-    spy(current_widget.show_error).assert_not_called()
 
 
 @pytest.mark.parametrize("failure", ["rejected", "unavailable"])

@@ -1447,6 +1447,17 @@ def _assert_placeholder(panel, expected):
 
 
 class TestOnUpdate:
+    def test_fold_change_cannot_render_the_previous_folds_run(self, panel):
+        _publish_eegnet_run(panel)
+        assert panel.saliency_settings_generation() is not None
+        # A signal may arrive while the two selectors are being refreshed.
+        with QSignalBlocker(panel.plan_combo):
+            panel.plan_combo.addItem("Fold 2", SaliencyPlanIdentity(1))
+            panel.plan_combo.setCurrentIndex(1)
+        assert panel.saliency_settings_generation() is None
+        assert panel._current_saliency_request() is None
+        _assert_placeholder(panel, "Select a fold and run to continue.")
+
     def test_without_valid_selection_shows_placeholder(self, panel):
         publish_panel_state(panel, _visualization_result())
         _assert_placeholder(panel, "Select a fold and run to continue.")

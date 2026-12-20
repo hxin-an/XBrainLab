@@ -1011,13 +1011,14 @@ def test_train_one_repeat_keeps_saliency_out_of_training_thread(
 ):
     base_holder.option.evaluation_option = TrainingEvaluation.LAST_EPOCH
     if configured:
-        prepared = base_holder.prepare_saliency_update(
+        selection = base_holder.prepare_saliency_update_plan(
             {
                 "SmoothGrad": {"nt_samples": 1},
                 "SmoothGrad_Squared": {"nt_samples": 1},
                 "VarGrad": {"nt_samples": 1},
             }
         )
+        prepared = base_holder.compute_saliency_update(selection)
         publish_prepared_saliency_updates([prepared])
     record = _pending_evaluation(base_holder)
     record.eval_record = None
@@ -1074,7 +1075,8 @@ def test_safe_move_to_cpu_releases_model_and_optimizer_gpu_state(base_holder):
 def test_prepared_update_cannot_cross_trainers_at_identical_generation(base_holder):
     first = Trainer([base_holder])
     previous = base_holder.saliency_params
-    update = base_holder.prepare_saliency_update({"Gradient": {}})
+    selection = base_holder.prepare_saliency_update_plan({"Gradient": {}})
+    update = base_holder.compute_saliency_update(selection)
     replacement = Trainer([base_holder])
     assert replacement.get_state_generation() == first.get_state_generation()
 
@@ -1086,13 +1088,14 @@ def test_prepared_update_cannot_cross_trainers_at_identical_generation(base_hold
 
 def test_saliency_update_recomputes_finished_metric_only_record(base_holder):
     (record,), (original,) = _mark_finished_records(base_holder, 1)
-    prepared = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {
             "SmoothGrad": {"nt_samples": 2},
             "SmoothGrad_Squared": {"nt_samples": 2},
             "VarGrad": {"nt_samples": 2},
         }
     )
+    prepared = base_holder.compute_saliency_update(selection)
     assert record.eval_record is original
     publish_prepared_saliency_updates([prepared])
     result = record.eval_record
@@ -1118,9 +1121,10 @@ def test_saliency_uses_validation_when_test_split_misses_a_model_class(
             np.array([0, 1]), np.array([[0.8, 0.2], [0.3, 0.7]]), split="validation"
         ),
     }
-    update = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {"_methods": ["Gradient"]}, records=[record]
     )
+    update = base_holder.compute_saliency_update(selection)
     prepared = update.eval_records[0][2]
     assert prepared.evaluation_split == "validation"
     assert len(prepared.label) == base_holder.dataset.get_val_len()
@@ -1130,9 +1134,10 @@ def test_saliency_uses_validation_when_test_split_misses_a_model_class(
     assert record.evaluation_records["validation"] is prepared
     assert record.get_saliency_eval_record() is prepared
 
-    next_update = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {"_methods": ["Gradient * Input"]}, records=[record]
     )
+    next_update = base_holder.compute_saliency_update(selection)
     combined = next_update.eval_records[0][2]
     assert set(combined.gradient_input) == set(range(CLASS_NUM))
     for key, values in prepared.gradient.items():
@@ -1166,9 +1171,10 @@ def test_saliency_marks_a_fold_unavailable_when_every_evaluation_split_lacks_cla
 
 def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
     (record,), (original,) = _mark_finished_records(base_holder, 1)
-    update = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {"_methods": ["Gradient"]}, records=[record]
     )
+    update = base_holder.compute_saliency_update(selection)
     prepared = update.eval_records[0][2]
 
     assert record.eval_record is original
@@ -1402,7 +1408,8 @@ def test_saliency_update_atomically_recomputes_multiple_finished_records(
             wraps=fingerprint_saliency_epoch_data,
         ) as hash_epoch_data,
     ):
-        prepared = base_holder.prepare_saliency_update(params)
+        selection = base_holder.prepare_saliency_update_plan(params)
+        prepared = base_holder.compute_saliency_update(selection)
         publish_prepared_saliency_updates([prepared])
 
     assert hash_epoch_data.call_count == 1
@@ -1435,9 +1442,10 @@ def test_saliency_update_second_record_failure_preserves_previous_state(
         _fail_second_evaluation(RuntimeError("second record failed")),
         pytest.raises(RuntimeError, match="second record failed"),
     ):
-        prepared = base_holder.prepare_saliency_update(
+        selection = base_holder.prepare_saliency_update_plan(
             {"SmoothGrad": {"nt_samples": 1}}
         )
+        prepared = base_holder.compute_saliency_update(selection)
         publish_prepared_saliency_updates([prepared])
 
     assert base_holder.saliency_params is old_params
@@ -1573,7 +1581,8 @@ def test_empty_saliency_update_atomically_recomputes_metric_only(base_holder):
     records, previous = _mark_finished_records(base_holder, 2, "validation")
     base_holder.saliency_params = {"SmoothGrad": {"nt_samples": 1}}
     base_holder.dataset.test_mask[:] = False
-    prepared = base_holder.prepare_saliency_update({})
+    selection = base_holder.prepare_saliency_update_plan({})
+    prepared = base_holder.compute_saliency_update(selection)
     assert [record.eval_record for record in records] == previous
     publish_prepared_saliency_updates([prepared])
 
@@ -1597,7 +1606,8 @@ def test_empty_saliency_update_propagates_oom_and_preserves_previous_state(
         patch.object(Evaluator, "evaluate", side_effect=[object(), oom]),
         pytest.raises(torch.cuda.OutOfMemoryError) as raised,
     ):
-        prepared = base_holder.prepare_saliency_update({})
+        selection = base_holder.prepare_saliency_update_plan({})
+        prepared = base_holder.compute_saliency_update(selection)
         publish_prepared_saliency_updates([prepared])
 
     assert raised.value is oom
@@ -1615,9 +1625,10 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
     with patch.object(
         base_holder.dataset, "get_epoch_data", side_effect=AssertionError
     ):
-        prepared = base_holder.prepare_saliency_update(
+        selection = base_holder.prepare_saliency_update_plan(
             {"SmoothGrad": {"nt_samples": 1}}
         )
+        prepared = base_holder.compute_saliency_update(selection)
         assert prepared.plan.records == ()
         assert prepared.eval_records == ()
         publish_prepared_saliency_updates([prepared])

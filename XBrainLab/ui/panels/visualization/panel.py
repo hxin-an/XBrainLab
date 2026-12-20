@@ -36,7 +36,6 @@ from XBrainLab.backend.application.resource_preflight import (
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.saliency_render import (
     SaliencyCrossFoldIdentity,
-    SaliencyPlanIdentity,
     SaliencyRenderPublication,
     SaliencyRenderRequest,
     SaliencyRenderView,
@@ -102,6 +101,8 @@ from XBrainLab.ui.panel_navigation import (
 )
 from XBrainLab.ui.panels.visualization.selection import (
     FoldGroup,
+    Plan,
+    Run,
     SaliencyChoices,
 )
 from XBrainLab.ui.status import show_status_message
@@ -738,11 +739,7 @@ class VisualizationPanel(BasePanel):
 
     def _sync_run_choices(self, preferred_run=None, preferred_run_text=""):
         plan = self.plan_combo.currentData()
-        options = (
-            self._choices.runs.get(plan, ())
-            if isinstance(plan, (SaliencyPlanIdentity, FoldGroup))
-            else ()
-        )
+        options = self._choices.runs.get(plan, ()) if isinstance(plan, Plan) else ()
         select_combo_option(self.run_combo, options, preferred_run, preferred_run_text)
         if preferred_run != self.run_combo.currentData():
             self._reset_subject_choices()
@@ -782,14 +779,24 @@ class VisualizationPanel(BasePanel):
                 self.subject_combo.count() > 1 and not self._saliency_busy()
             )
 
+    def _selected_run(self) -> Run | None:
+        """Never pair a previous run with a newly selected fold or fold set."""
+        run = self.run_combo.currentData()
+        plan = self.plan_combo.currentData()
+        if isinstance(run, SaliencyRunIdentity) and run.plan == plan:
+            return run
+        if (
+            isinstance(run, SaliencyCrossFoldIdentity)
+            and FoldGroup.from_run(run) == plan
+        ):
+            return run
+        return None
+
     def _refresh_selection_actions(self) -> None:
         """Keep Saliency settings bound to the exact selected result identity."""
-        selection = self.run_combo.currentData()
+        selection = self._selected_run()
         cross_fold = isinstance(selection, SaliencyCrossFoldIdentity)
-        selectable = isinstance(
-            selection,
-            (SaliencyRunIdentity, SaliencyCrossFoldIdentity),
-        )
+        selectable = selection is not None
         if hasattr(self, "sidebar") and hasattr(self.sidebar, "btn_saliency"):
             self.sidebar.btn_saliency.setEnabled(selectable)
             self.sidebar.btn_saliency.setToolTip(
@@ -809,7 +816,9 @@ class VisualizationPanel(BasePanel):
             else:
                 previous_widget.invalidate_render_publication()
         self._last_active_saliency_view = current_widget
-        self._refresh_explanation_context(self._selected_run_coverage())
+        self._refresh_explanation_context(
+            self._selected_run_coverage(self._selected_run())
+        )
         self._refresh_absolute_control()
         self._refresh_sidebar_view_controls()
         self.on_update()
@@ -948,14 +957,10 @@ class VisualizationPanel(BasePanel):
                 self.tabs.currentIndex(),
                 dataset_label=coverage.plan_name.strip() if coverage else "",
                 plan_label=plan.currentText()
-                if available
-                and isinstance(plan.currentData(), (SaliencyPlanIdentity, FoldGroup))
+                if available and isinstance(plan.currentData(), Plan)
                 else "",
                 run_label=run.currentText()
-                if available
-                and isinstance(
-                    run.currentData(), (SaliencyRunIdentity, SaliencyCrossFoldIdentity)
-                )
+                if available and self._selected_run() is not None
                 else "",
             )
         )
@@ -976,26 +981,23 @@ class VisualizationPanel(BasePanel):
             # still owned. Do not let that render replace Compute's Cancel.
             current_widget.show_message("Computing saliency...")
             return
-        run = self._selected_run_coverage()
+        run_identity = self._selected_run()
+        run = self._selected_run_coverage(run_identity)
         self._refresh_explanation_context(run)
-        coverage = self._published_coverage_for_selection(run)
+        if isinstance(run_identity, SaliencyCrossFoldIdentity):
+            summary = self._choices.summaries.get(run_identity)
+            coverage = summary.coverage if summary is not None else None
+        else:
+            coverage = (
+                {item.method: item for item in run.methods} if run is not None else None
+            )
         if self._show_query_block_if_needed(current_widget, coverage):
             return
 
-        plan_identity = self.plan_combo.currentData()
-        run_identity = self.run_combo.currentData()
         absolute = self.abs_check.isChecked() and current_widget is not self.tab_spectro
         normalize = self.normalize_check.isChecked()
 
-        single_selection = isinstance(
-            plan_identity,
-            SaliencyPlanIdentity,
-        ) and isinstance(run_identity, SaliencyRunIdentity)
-        cross_fold_selection = isinstance(
-            plan_identity,
-            FoldGroup,
-        ) and isinstance(run_identity, SaliencyCrossFoldIdentity)
-        if not single_selection and not cross_fold_selection:
+        if run_identity is None:
             self._sync_method_options({})
             current_widget.show_message(
                 self._setup_only_message() or "Select a fold and run to continue."
@@ -1304,12 +1306,8 @@ class VisualizationPanel(BasePanel):
 
     def _current_saliency_request(self) -> SaliencyRenderRequest | None:
         publication = self._application_view_publication
-        run = self.run_combo.currentData()
-        if (
-            publication is None
-            or not publication.usable
-            or not isinstance(run, (SaliencyRunIdentity, SaliencyCrossFoldIdentity))
-        ):
+        run = self._selected_run()
+        if publication is None or not publication.usable or run is None:
             return None
         return self._render_request(
             publication,
@@ -1841,7 +1839,7 @@ class VisualizationPanel(BasePanel):
             "publicationGeneration",
             publication.generation if publication is not None else None,
         )
-        run_identity = self.run_combo.currentData()
+        run_identity = self._selected_run()
         if isinstance(run_identity, SaliencyRunIdentity):
             plan_index = run_identity.plan.plan_index
             widget.setProperty("fold", plan_index)
@@ -2212,15 +2210,8 @@ class VisualizationPanel(BasePanel):
     def saliency_settings_generation(self) -> int | None:
         """Identify the publication whose selected run or cohort can use settings."""
         publication = self._application_view_publication
-        run_identity = self.run_combo.currentData()
-        if (
-            publication is None
-            or not publication.usable
-            or not isinstance(
-                run_identity,
-                (SaliencyRunIdentity, SaliencyCrossFoldIdentity),
-            )
-        ):
+        run_identity = self._selected_run()
+        if publication is None or not publication.usable or run_identity is None:
             return None
         if isinstance(run_identity, SaliencyCrossFoldIdentity):
             if run_identity not in self._choices.evaluation_cohorts:
@@ -2234,7 +2225,7 @@ class VisualizationPanel(BasePanel):
                 for member in run_identity.members
             ):
                 return None
-        elif self._selected_run_coverage() is None:
+        elif self._selected_run_coverage(run_identity) is None:
             return None
         return publication.generation
 
@@ -2260,32 +2251,10 @@ class VisualizationPanel(BasePanel):
             )
         show_status_message(self, _SALIENCY_SETTINGS_REVIEW_TITLE)
 
-    def _published_coverage_for_selection(
-        self,
-        run_coverage: SaliencyRunCoverageSnapshot | None,
-    ) -> dict[str, SaliencyMethodCoverageSnapshot] | None:
-        """Read selected-run coverage only from the Application publication."""
-        selection = self.run_combo.currentData()
-        if isinstance(selection, SaliencyCrossFoldIdentity):
-            choice = self._choices.summaries.get(selection)
-            if choice is None:
-                return None
-            return {
-                method: SaliencyMethodCoverageSnapshot(
-                    method=method,
-                    available=True,
-                    complete=True,
-                    classes=list(choice.classes),
-                )
-                for method in choice.methods
-            }
-        if run_coverage is None:
-            return None
-        return {item.method: item for item in run_coverage.methods}
-
-    def _selected_run_coverage(self) -> SaliencyRunCoverageSnapshot | None:
+    def _selected_run_coverage(
+        self, run_identity: Run | None
+    ) -> SaliencyRunCoverageSnapshot | None:
         """Return selected result coverage from the accepted publication only."""
-        run_identity = self.run_combo.currentData()
         if not isinstance(run_identity, SaliencyRunIdentity):
             return None
         publication = self._application_view_publication
@@ -2559,7 +2528,9 @@ class VisualizationPanel(BasePanel):
             self._clear_active_saliency_operation()
             self._clear_saliency_settings()
             self._release_saliency_compute_after_render()
-        self._refresh_explanation_context(self._selected_run_coverage())
+        self._refresh_explanation_context(
+            self._selected_run_coverage(self._selected_run())
+        )
         pending_generation = self._pending_saliency_generation
         if (
             pending_generation is not None
