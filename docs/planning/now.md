@@ -58,12 +58,20 @@ patch.object、monkeypatch、手工狀態等的 95 檔與新增命中。逐項�
 
 ## 進行中
 
-共用工作階段只持有資料、投影與交易。每個入口仍有自己的寫入識別、畫面簽收、背景工作與關閉狀態。
-直接共用讀取識別會讓同執行緒的另一入口讀到暫存值。分兩次判斷存活成員則可能在關閉中
-建立第二份訓練通知紀錄。已用受控交錯重現，另驗證送出前的等待者不能提前失敗。
-工作階段取代舊記錄物件，原本的單次寫入限制不變。資源估算抽離裝置查詢，兩組獨立比較涵蓋
-360 組完整診斷及 216 組公式輸入。測試改用實際匯入、切分與訓練物件。下一步核對整合結果、
-繼續收斂命令與查詢、模組內重複政策、驗證腳本和測試替身。下表保留開放，尚未進行最終評分。
+已提交至 16eeb5e8 的 Python 淨減 2,890 行，仍有 453,925 行。下表的未決數代表尚待完整
+驗收的工作包，開放中的項目只列目前可追溯的部分證據，不代表已達分數。
+
+- 共用交易只保留一份已提交狀態。入口仍有各自的寫入識別和簽收，避免同執行緒的其他入口
+  讀到暫存值。關閉交錯、送出前等待、背景工作世代與過期簽收已有受控測試。
+- 首次 BIDS 預覽保留一次目錄索引及失效檢查。切分已比對 432 組輸入的成功結果或拒絕，
+  包含 162 組成功的成員對應。尚待同版真實跨來源與大批資料回放。
+- 訓練用啟動時的計畫範圍，追加項目留給下一輪。兩個顯著圖準備工作互等的案例已重現，
+  改成新請求等待舊請求結束，關閉時仍等待全部。Windows 後端整合通過 2,386 項，略過 11 項。
+  Linux 抽取該版補驗檔案與生命週期通過 299 項，含前述 11 項，另略過 4 項 Windows 契約。
+
+目前整合座標共用判斷、Evaluation 和 Visualization、真實訓練與顯著圖的發布測試。
+下一步持續重構服務內部及測試、MainWindow、Assistant 與驗證工具。尚待大檔、長函式、高模擬、
+跨模組覆核與最後同版驗證，未進入手測。
 
 ## 清理結案核對
 
@@ -75,11 +83,11 @@ patch.object、monkeypatch、手工狀態等的 95 檔與新增命中。逐項�
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | 開發指引與驗收尺度 | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
 | 1 | 模組介面與資料所有權 | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
-| 2 | 工具鏈、腳本與 CI | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
+| 2 | 工具鏈、腳本與 CI | 1 | scripts/validation/run_public_cross_source_training_smoke.py:420 訓練證據只驗一次 | tests/integration/pipeline/test_public_cross_source_training_smoke.py:44 按來源驗證 | root | 待整合覆核 |
 | 3 | 應用服務及同步機制 | 1 | 共用交易 XBrainLab/backend/application/study_session.py:144 | 關閉交錯 tests/unit/backend/application/test_application_service_observer_lifetime.py:137 | root | study_design、validation_design 初審 |
-| 4 | 匯入與標籤 | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
-| 5 | 前處理至切分 | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
-| 6 | 訓練與結果 | 1 | 統一估算 XBrainLab/backend/application/training_resource_estimation.py:300 | 比對預覽 tests/unit/backend/application/test_resource_guard.py:1299 | study_design | study_comparison 初審 |
+| 4 | 匯入與標籤 | 1 | XBrainLab/backend/application/data_interpretation_review.py:117 重用索引 | tests/unit/backend/application/test_data_interpretation_service.py:471 首次預覽與失效 | root | 待整合覆核 |
+| 5 | 前處理至切分 | 1 | XBrainLab/backend/splitting/audit.py:218 分割證據 | tests/unit/backend/dataset/test_split_audit.py:119 重排後仍偵測重疊 | study_design | 待整合覆核 |
+| 6 | 訓練與結果 | 1 | XBrainLab/backend/training/manager.py:1185 新舊世代等待方向 | tests/unit/backend/training/test_post_training_saliency_lifecycle.py:879 同時準備 | study_design、study_comparison | validation_design 初審 |
 | 7 | 評估與顯著圖 | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
 | 8 | Assistant 與 Python | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
 | 9 | UI 生命週期 | 1 | 未覆核 | 待驗 | 未結 | 待核對 |
