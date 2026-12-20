@@ -20,10 +20,13 @@ def reviewed_event_targets(
     defaults: Sequence[str], aliases: Mapping[str, str]
 ) -> dict[str, list[str]]:
     """Exact codes take priority. Other display names can select several codes."""
-    targets = {name: [name] for name in defaults}
-    for code in dict.fromkeys(defaults):
+    # Keep exact names separate from added aliases so multiple codes may
+    # share a display label without repeatedly scanning the reviewed list.
+    exact = dict.fromkeys(defaults)
+    targets = {name: [name] for name in exact}
+    for code in exact:
         label = aliases.get(code)
-        if label and label not in defaults:
+        if label and label not in exact:
             targets.setdefault(label, []).append(code)
     return targets
 

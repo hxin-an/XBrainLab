@@ -112,11 +112,13 @@ class EpochHints:
 
 
 def read_epoch_hints(recordings: list[Any], *, key: str) -> EpochHints:
-    events, names_by_source = _available_events(recordings)
+    counts: Counter[str] = Counter()
+    unknown: set[str] = set()
     hints: list[dict[str, Any]] = []
     sources: list[_RecordingEvents] = []
     read_failed = False
-    for data, names in zip(recordings, names_by_source, strict=True):
+    for data in recordings:
+        names = _recording_event_names(data, counts, unknown)
         getter = getattr(data, "get_runtime_detail", None)
         try:
             hint = getter(key) if callable(getter) else None
@@ -145,8 +147,12 @@ def read_epoch_hints(recordings: list[Any], *, key: str) -> EpochHints:
     kind = _source_kind(source, placement)
     time_field = common("time_field")
     duration_field = common("duration_field")
+    event_names = counts.keys() | unknown
     return EpochHints(
-        available_events=events,
+        available_events=[
+            {"name": name, "count": None if name in unknown else counts[name]}
+            for name in sorted(event_names, key=event_code_sort_key)
+        ],
         recordings=tuple(sources),
         sampling_frequencies=sampling_frequencies_hz(recordings),
         hint_count=len(hints),
@@ -160,7 +166,7 @@ def read_epoch_hints(recordings: list[Any], *, key: str) -> EpochHints:
         duration=_duration_evidence(
             hints, bids=kind == "bids" and placement == "interval"
         ),
-        recommended_events=_recommended_events(hints, {row["name"] for row in events}),
+        recommended_events=_recommended_events(hints, event_names),
         semantic_errors=_semantic_errors(
             hints, source, placement, time_field, duration_field
         ),
@@ -329,34 +335,23 @@ def _duration_counts(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _available_events(
-    data_list: list[Any],
-) -> tuple[list[dict[str, Any]], list[frozenset[str]]]:
-    counts: Counter[str] = Counter()
-    names_by_source: list[frozenset[str]] = []
-    unknown_count_names: set[str] = set()
-    for data in data_list:
-        names: set[str] = set()
-        with contextlib.suppress(Exception):
-            events, event_id = data.get_event_list()
-            if not isinstance(event_id, Mapping):
-                event_id = {}
+def _recording_event_names(
+    data: Any, counts: Counter[str], unknown: set[str]
+) -> frozenset[str]:
+    """Keep this run's names alongside its hints while accumulating global counts."""
+    names: set[str] = set()
+    with contextlib.suppress(Exception):
+        events, event_id = data.get_event_list()
+        if isinstance(event_id, Mapping):
             by_code = _event_counts(events)
-            for name, event_code in event_id.items():
-                event_name = str(name).strip()
-                if not event_name:
-                    continue
-                names.add(event_name)
-                if by_code is None:
-                    unknown_count_names.add(event_name)
-                else:
-                    counts[event_name] += by_code[event_code]
-        names_by_source.append(frozenset(names))
-    rows = [
-        {"name": name, "count": None if name in unknown_count_names else counts[name]}
-        for name in sorted(counts.keys() | unknown_count_names, key=event_code_sort_key)
-    ]
-    return rows, names_by_source
+            for name, code in event_id.items():
+                if event := str(name).strip():
+                    names.add(event)
+                    if by_code is None:
+                        unknown.add(event)
+                    else:
+                        counts[event] += by_code[code]
+    return frozenset(names)
 
 
 def _event_counts(events: Any) -> Counter[int] | None:

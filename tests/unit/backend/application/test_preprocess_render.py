@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from unittest.mock import patch
 
 import mne
 import numpy as np
@@ -17,98 +17,34 @@ from XBrainLab.backend.application.preprocess_render import (
 from XBrainLab.backend.dataset.recording import Raw
 
 
-class _Signal:
-    def __init__(
-        self,
-        data: np.ndarray,
-        *,
-        sfreq: float,
-        channels: tuple[str, ...] = ("C3", "C4"),
-        annotations: tuple[dict[str, Any], ...] = (),
-    ) -> None:
-        self.data = data
-        self.info = {"sfreq": sfreq}
-        self.ch_names = list(channels)
-        self.annotations = list(annotations)
-        self.n_times = int(data.shape[-1])
-        self.reads: list[tuple[int, int, tuple[int, ...]]] = []
-
-    def get_data(
-        self,
-        *,
-        start: int,
-        stop: int,
-        picks: list[int],
-    ) -> np.ndarray:
-        self.reads.append((start, stop, tuple(picks)))
-        return self.data[picks, start:stop]
+def _publisher(current=None, original=None):
+    return PreprocessRenderPublisher(
+        dataset=SimpleNamespace(
+            get_preprocessed_data_list=lambda: [] if current is None else [current],
+            get_loaded_data_list=lambda: [] if original is None else [original],
+        ),
+        get_publication=render_publication,
+    )
 
 
-class _Data:
-    def __init__(
-        self,
-        signal: _Signal,
-        *,
-        raw: bool = True,
-        history: tuple[str, ...] = (),
-    ) -> None:
-        self.signal = signal
-        self.raw = raw
-        self.history = list(history)
-
-    def is_raw(self) -> bool:
-        return self.raw
-
-    def get_mne(self) -> _Signal:
-        return self.signal
-
-    def get_sfreq(self) -> float:
-        return float(self.signal.info["sfreq"])
-
-    def get_preprocess_history(self) -> list[str]:
-        return self.history
-
-
-class _Dataset:
-    def __init__(
-        self,
-        *,
-        current: list[_Data] | None = None,
-        original: list[_Data] | None = None,
-    ) -> None:
-        self.current = current or []
-        self.original = original or []
-        self.current_reads = 0
-
-    def get_preprocessed_data_list(self) -> list[_Data]:
-        self.current_reads += 1
-        return list(self.current)
-
-    def get_loaded_data_list(self) -> list[_Data]:
-        return list(self.original)
+def _signal(samples, rate, *, first_samp=0):
+    channels = ["Cz"] if len(samples) == 1 else ["C3", "C4"]
+    return mne.io.RawArray(
+        samples, mne.create_info(channels, rate, "eeg"), first_samp=first_samp
+    )
 
 
 def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
     current_values = np.arange(2000, dtype=np.float64).reshape(2, 1000)
     original_values = np.arange(1000, dtype=np.float64).reshape(2, 500)
-    current_signal = _Signal(
-        current_values,
-        sfreq=100.0,
-        annotations=(
-            {"onset": 0.5, "duration": 0.0, "description": "before"},
-            {"onset": 1.5, "duration": 0.4, "description": "cue"},
-            {"onset": 8.0, "duration": 0.0, "description": "after"},
-        ),
+    current_signal = _signal(current_values, 100)
+    current_signal.set_annotations(
+        mne.Annotations([0.5, 1.5, 8.0], [0, 0.4, 0], ["before", "cue", "after"])
     )
-    original_signal = _Signal(original_values, sfreq=50.0)
-    dataset = _Dataset(
-        current=[_Data(current_signal, history=("Band-pass",))],
-        original=[_Data(original_signal)],
-    )
-    publisher = PreprocessRenderPublisher(
-        dataset=dataset,
-        get_publication=render_publication,
-    )
+    original_signal = _signal(original_values, 50)
+    recording = Raw("current.fif", current_signal)
+    recording.add_preprocess("Band-pass")
+    publisher = _publisher(recording, Raw("original.fif", original_signal))
     request = PreprocessRenderRequest(
         publication_generation=3,
         channel_index=1,
@@ -116,7 +52,15 @@ def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
         duration_seconds=2.0,
     )
 
-    publication = publisher.publish(request)
+    with (
+        patch.object(
+            current_signal, "get_data", wraps=current_signal.get_data
+        ) as current_read,
+        patch.object(
+            original_signal, "get_data", wraps=original_signal.get_data
+        ) as original_read,
+    ):
+        publication = publisher.publish(request)
 
     assert publication.request == request
     assert publication.generation == 3
@@ -127,8 +71,8 @@ def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
     assert publication.data.sampling_frequency == 100.0
     assert publication.data.cursor_max_seconds == pytest.approx(9.99)
     assert publication.data.history == ("Band-pass",)
-    assert current_signal.reads == [(100, 300, (1,))]
-    assert original_signal.reads == [(50, 150, (1,))]
+    current_read.assert_called_once_with(start=100, stop=300, picks=[1])
+    original_read.assert_called_once_with(start=50, stop=150, picks=[1])
 
     current = publication.data.current
     original = publication.data.original
@@ -147,7 +91,7 @@ def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
     ] == [(1.5, "cue")]
 
     current_values[1, 100] = -999.0
-    dataset.current[0].history.append("Mutated")
+    recording.add_preprocess("Mutated")
     assert current.values_volts[0] != -999.0
     assert publication.data.history == ("Band-pass",)
     with pytest.raises(ValueError):
@@ -156,12 +100,28 @@ def test_raw_publication_is_bounded_detached_and_generation_bound() -> None:
         current.values_volts.setflags(write=True)
 
 
-def test_no_data_publication_has_no_signal_payload() -> None:
-    publisher = PreprocessRenderPublisher(
-        dataset=_Dataset(),
-        get_publication=render_publication,
+@pytest.mark.parametrize("start", [0.0, 2.0])
+def test_original_trace_uses_channel_name_and_never_repeats_its_last_sample(start):
+    current = Raw("current.fif", _signal(np.zeros((2, 500)), 100))
+    values = np.arange(200, dtype=float).reshape(2, 100)
+    original = _signal(values, 50)
+    original.reorder_channels(["C4", "C3"])
+    data = (
+        _publisher(current, Raw("original.fif", original))
+        .publish(PreprocessRenderRequest(3, start_seconds=start, duration_seconds=1.0))
+        .data
     )
+    assert data.current is not None
+    assert data.selected_channel_name == "C3"
+    if start == 0:
+        assert data.original is not None
+        np.testing.assert_array_equal(data.original.values_volts, np.arange(50))
+    else:
+        assert data.original is None
 
+
+def test_no_data_publication_has_no_signal_payload() -> None:
+    publisher = _publisher()
     publication = publisher.publish(PreprocessRenderRequest(publication_generation=3))
 
     assert publication.data.state is PreprocessSignalState.NO_DATA
@@ -173,21 +133,10 @@ def test_no_data_publication_has_no_signal_payload() -> None:
 
 @pytest.mark.parametrize("first_samp", [0, 500])
 def test_real_recording_event_markers_share_signal_relative_timeline(first_samp):
-    signal = mne.io.RawArray(
-        np.zeros((1, 1000)),
-        mne.create_info(["Cz"], 100.0, "eeg"),
-        first_samp=first_samp,
-    )
+    signal = _signal(np.zeros((1, 1000)), 100, first_samp=first_samp)
     signal.set_annotations(mne.Annotations([1.5], [0.4], ["cue"]))
     original_onsets = signal.annotations.onset.copy()
-    wrapped = Raw("offset.fif", signal)
-    publisher = PreprocessRenderPublisher(
-        dataset=SimpleNamespace(
-            get_preprocessed_data_list=lambda: [wrapped],
-            get_loaded_data_list=list,
-        ),
-        get_publication=render_publication,
-    )
+    publisher = _publisher(Raw("offset.fif", signal))
     data = publisher.publish(
         PreprocessRenderRequest(
             publication_generation=3, start_seconds=1.0, duration_seconds=2.0
@@ -203,80 +152,64 @@ def test_real_recording_event_markers_share_signal_relative_timeline(first_samp)
 
 
 def test_epoched_data_publishes_locked_state_without_reading_samples() -> None:
-    signal = _Signal(np.ones((2, 100)), sfreq=100.0)
-    data = _Data(signal, raw=False, history=("Epoching",))
-    publisher = PreprocessRenderPublisher(
-        dataset=_Dataset(current=[data], original=[data]),
-        get_publication=render_publication,
+    epochs = mne.EpochsArray(
+        np.ones((1, 2, 100)), mne.create_info(["C3", "C4"], 100, "eeg")
     )
-
-    publication = publisher.publish(PreprocessRenderRequest(publication_generation=3))
-
+    data = Raw("epochs.fif", epochs)
+    data.add_preprocess("Epoching")
+    with patch.object(epochs, "get_data", wraps=epochs.get_data) as read:
+        publication = _publisher(data, data).publish(PreprocessRenderRequest(3))
+    read.assert_not_called()
     assert publication.data.state is PreprocessSignalState.LOCKED
     assert publication.data.channels == ("C3", "C4")
     assert publication.data.history == ("Epoching",)
     assert publication.data.current is None
-    assert signal.reads == []
 
 
 def test_outdated_channel_index_falls_back_to_first_channel() -> None:
-    signal = _Signal(np.ones((2, 100)), sfreq=100.0)
-    publisher = PreprocessRenderPublisher(
-        dataset=_Dataset(current=[_Data(signal)]),
-        get_publication=render_publication,
-    )
-
-    publication = publisher.publish(
-        PreprocessRenderRequest(
-            publication_generation=3,
-            channel_index=99,
-        )
-    )
-
+    signal = _signal(np.ones((2, 100)), 100)
+    publisher = _publisher(Raw("recording.fif", signal))
+    with patch.object(signal, "get_data", wraps=signal.get_data) as read:
+        publication = publisher.publish(PreprocessRenderRequest(3, channel_index=99))
+    read.assert_called_once_with(start=0, stop=100, picks=[0])
     assert publication.data.selected_channel_index == 0
     assert publication.data.selected_channel_name == "C3"
-    assert signal.reads == [(0, 100, (0,))]
 
 
-def test_stale_generation_fails_before_reading_domain_data() -> None:
-    dataset = _Dataset(current=[_Data(_Signal(np.ones((1, 10)), sfreq=10.0))])
+@pytest.mark.parametrize(
+    "stale_before", [True, False], ids=["before-read", "during-read"]
+)
+def test_stale_generation_never_publishes_samples(stale_before):
+    signal = _signal(np.ones((1, 10)), 10)
+    initial = 4 if stale_before else 3
+    publications = iter([render_publication(initial), render_publication(4)])
+    data = Raw("recording.fif", signal)
+    reads = []
+
+    def current():
+        reads.append(data)
+        return [data]
+
     publisher = PreprocessRenderPublisher(
-        dataset=dataset,
-        get_publication=lambda: render_publication(4),
-    )
-
-    with pytest.raises(PreconditionError) as exc_info:
-        publisher.publish(PreprocessRenderRequest(publication_generation=3))
-
-    assert dataset.current_reads == 0
-    assert exc_info.value.diagnostics["preprocess_render_stale"] is True
-    assert exc_info.value.diagnostics["publication_generation_after"] == 4
-
-
-def test_publication_change_discards_copied_signal() -> None:
-    signal = _Signal(np.ones((1, 10)), sfreq=10.0)
-    publications = iter((render_publication(3), render_publication(4)))
-    publisher = PreprocessRenderPublisher(
-        dataset=_Dataset(current=[_Data(signal)]),
+        dataset=SimpleNamespace(
+            get_preprocessed_data_list=current, get_loaded_data_list=list
+        ),
         get_publication=lambda: next(publications),
     )
-
-    with pytest.raises(PreconditionError) as exc_info:
-        publisher.publish(PreprocessRenderRequest(publication_generation=3))
-
-    assert signal.reads == [(0, 10, (0,))]
+    with (
+        patch.object(signal, "get_data", wraps=signal.get_data) as read,
+        pytest.raises(PreconditionError) as exc_info,
+    ):
+        publisher.publish(PreprocessRenderRequest(3))
+    if stale_before:
+        assert not reads
+        read.assert_not_called()
+    else:
+        assert reads == [data]
+        read.assert_called_once_with(start=0, stop=10, picks=[0])
     assert exc_info.value.diagnostics["preprocess_render_stale"] is True
-    assert exc_info.value.diagnostics["publication_generation_before"] == 3
+    assert exc_info.value.diagnostics["publication_generation_before"] == initial
     assert exc_info.value.diagnostics["publication_generation_after"] == 4
-
-
-def _raw_publisher(wrapped: Raw) -> PreprocessRenderPublisher:
-    return PreprocessRenderPublisher(
-        dataset=SimpleNamespace(
-            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
-        ),
-        get_publication=render_publication,
-    )
 
 
 @pytest.mark.parametrize(
@@ -292,10 +225,8 @@ def test_real_preview_window_clips_to_recording_without_padding(
     start, duration, samples
 ):
     values = np.arange(1000, dtype=float)[None, :]
-    wrapped = Raw(
-        "bounds.fif", mne.io.RawArray(values, mne.create_info(["Cz"], 100, "eeg"))
-    )
-    publisher = _raw_publisher(wrapped)
+    wrapped = Raw("bounds.fif", _signal(values, 100))
+    publisher = _publisher(wrapped)
     data = publisher.publish(
         PreprocessRenderRequest(
             publication_generation=3, start_seconds=start, duration_seconds=duration
@@ -339,9 +270,9 @@ def test_preview_final_cursor_uses_final_sample_despite_float_roundoff(rate, n_t
     values = np.arange(n_times, dtype=float)[None, :]
     wrapped = Raw(
         "final-sample.fif",
-        mne.io.RawArray(values, mne.create_info(["Cz"], rate, "eeg")),
+        _signal(values, rate),
     )
-    publisher = _raw_publisher(wrapped)
+    publisher = _publisher(wrapped)
     data = publisher.publish(
         PreprocessRenderRequest(publication_generation=3, start_seconds=100.0)
     ).data

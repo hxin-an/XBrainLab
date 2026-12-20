@@ -249,16 +249,20 @@ class PreprocessCommandService:
     ) -> tuple[PreparedPreprocessData, HandlerResult]:
         """Prepare one non-raw preprocessing command without publication."""
         operation = PreprocessOperation(command.operation)
+        following: list[PreprocessStep] = []
+        normalization = None
         if operation == PreprocessOperation.STANDARD:
-            return self._prepare_standard(command, source_data)
-        if operation == PreprocessOperation.RESAMPLE:
+            step, following = self._standard_steps(command)
+            normalization = command.method or None
+            message = "Standard preprocessing applied."
+        elif operation == PreprocessOperation.RESAMPLE:
             rate = self._require(command.rate, "rate")
             step = _resample_step(rate)
             message = f"Resampled data to {rate} Hz."
         elif operation == PreprocessOperation.NORMALIZE:
-            method = self._require(command.method, "method")
-            prepared = self.preprocess.prepare(source_data, _normalize_step(method))
-            return prepared, self._normalization_result(str(method), source_data)
+            normalization = self._require(command.method, "method")
+            step = _normalize_step(normalization)
+            message = ""
         elif operation == PreprocessOperation.REREFERENCE:
             if command.channels:
                 step = _rereference_step(command.channels)
@@ -288,14 +292,18 @@ class PreprocessCommandService:
             raise ValueError(
                 f"Unsupported prepared preprocess operation: {operation.value}"
             )
-        return self.preprocess.prepare(source_data, step), message
+        prepared = self.preprocess.prepare(source_data, step, *following)
+        if normalization is None:
+            return prepared, message
+        detail, diagnostics = self._normalization_result(
+            str(normalization), source_data
+        )
+        return prepared, (f"{message} {detail}" if message else detail, diagnostics)
 
-    def _prepare_standard(
-        self,
-        command: PreprocessCommand,
-        source_data: Sequence[Raw],
-    ) -> tuple[PreparedPreprocessData, HandlerResult]:
-        """Preserve filter order and apply the compound command to one private batch."""
+    def _standard_steps(
+        self, command: PreprocessCommand
+    ) -> tuple[PreprocessStep, list[PreprocessStep]]:
+        """Keep the compound command's bandpass and notch as separate stages."""
         low = command.low_freq if command.low_freq is not None else 4
         high = command.high_freq if command.high_freq is not None else 40
         self._validate_bandpass(low, high)
@@ -321,12 +329,7 @@ class PreprocessCommandService:
         first = PreprocessStep(
             "Applying EEG bandpass filter", preprocessor.Filtering, (low, high)
         )
-        prepared = self.preprocess.prepare(source_data, first, *following)
-        message = "Standard preprocessing applied."
-        if not command.method:
-            return prepared, message
-        detail, diagnostics = self._normalization_result(command.method, source_data)
-        return prepared, (f"{message} {detail}", diagnostics)
+        return first, following
 
     @staticmethod
     def _validate_bandpass(low_freq: float, high_freq: float) -> None:
