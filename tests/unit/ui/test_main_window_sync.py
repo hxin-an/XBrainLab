@@ -47,7 +47,6 @@ from XBrainLab.ui import main_window as desktop
 from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.application_publication_renderer import (
     DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS,
-    DesktopApplicationPublicationRenderer,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.core.base_panel import BasePanel
@@ -751,22 +750,10 @@ def test_close_verifies_and_releases_owners_in_order(
     emitted = []
 
     class ObservedWindow(MainWindow):
-        def _ensure_shutdown_fence_for_close(self):
-            steps.append("fence")
-            return super()._ensure_shutdown_fence_for_close()
-
-        def _stop_training_for_close(self):
-            steps.append("training")
-            return super()._stop_training_for_close()
-
         def _arm_close_retry(self, delay_ms):
             # Observe the real scheduling path without leaving a timer in teardown.
             assert self._close_retry_pending and delay_ms >= 0
             steps.append("retry")
-
-        def _delegate_close_event_if_alive(self, event):
-            steps.append("qt-close")
-            return super()._delegate_close_event_if_alive(event)
 
     main_window = make_lazy_window(ObservedWindow)
     if geometry_saved:
@@ -789,6 +776,9 @@ def test_close_verifies_and_releases_owners_in_order(
     _observe_shutdown(
         monkeypatch,
         steps,
+        ("fence", main_window._ensure_shutdown_fence_for_close),
+        ("training", main_window._stop_training_for_close),
+        ("qt-close", main_window._delegate_close_event_if_alive),
         ("assistant", manager.close),
         ("processes", manager.assistant_owned_subprocess_count),
         ("idle", visualization.native_render_work_idle),
@@ -1037,42 +1027,31 @@ def test_force_close_does_not_pause_publications_before_application_work_is_idle
 
 
 @pytest.mark.parametrize("stage", ["queued", "gui", "background", "materialize"])
-def test_cancelled_close_resumes_pending_panel_request(lazy_window, stage, qtbot):
+def test_cancelled_close_resumes_pending_panel_request(
+    lazy_window, stage, qtbot, queued_imports
+):
     window = lazy_window
     ready = []
-
-    def panel(**kwargs):
-        return QWidget(kwargs["parent"])
-
-    # Evaluation uses GUI-only preparation without a compute prerequisite.
     index = 3 if stage == "gui" else 1
-    with (
-        _capture_worker_starts() as start,
-        patch.object(desktop, "_load_panel_class", lambda *_: panel),
-    ):
-        if stage == "queued":
-            window.switch_page(0)
-        window.switch_page(index, on_ready=ready.append)
-        job = window._panel_preparation
-        assert job is not None
-        if stage == "materialize":
-            job.handle_result(panel)
-            job.handle_finished()
-        window._begin_close_attempt()
-        if stage == "background":
-            job.handle_result(panel)
-        if stage in {"queued", "background"}:
-            job.handle_finished()
-        QCoreApplication.processEvents()
-        assert ready == []
-        window._restore_close_interaction()
-        if stage == "queued":
-            qtbot.waitUntil(lambda: len(start) == 2, timeout=1000)
-            start[-1].run()
-        qtbot.waitUntil(lambda: bool(ready), timeout=1000)
-        assert ready == [window.stack.currentWidget()]
-        assert not window._panel_prepare_queue
-        assert window._panel_preparation is None
+    if stage == "queued":
+        window.switch_page(0)
+    window.switch_page(index, on_ready=ready.append)
+    assert window._panel_preparation is not None
+    if stage == "materialize":
+        queued_imports[0].run()
+    window._begin_close_attempt()
+    if stage in {"queued", "background"}:
+        queued_imports[0].run()
+    QCoreApplication.processEvents()
+    assert ready == []
+    window._restore_close_interaction()
+    if stage == "queued":
+        qtbot.waitUntil(lambda: len(queued_imports) == 2, timeout=1000)
+        queued_imports[1].run()
+    qtbot.waitUntil(lambda: bool(ready), timeout=5000)
+    assert ready == [window.stack.currentWidget()]
+    assert not window._panel_prepare_queue
+    assert window._panel_preparation is None
 
 
 def test_close_disables_all_ui_before_training_check(
@@ -1122,98 +1101,69 @@ def test_close_retry_coalesces_and_arms_on_gui_thread(
 def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     main_window,
 ):
-    study = Study()
-    runtime = ApplicationUiRuntime(study)
+    runtime = main_window.application_runtime
     assert runtime is not None
-    service = get_application_service(study)
+    service = get_application_service(main_window.study)
     publication = service.get_view_publication()
-    panel = BasePanel(main_window, publication_port=runtime)
-    main_window.visualization_panel = panel
-    main_window._loaded_panel_indices.add(4)
-    main_window._application_publication_renderer = SimpleNamespace(
-        service=service,
+    panel = main_window._materialize_panel(
+        4,
+        panel_class=lambda parent, publication_port, **_: BasePanel(
+            parent, publication_port=publication_port
+        ),
     )
-
-    try:
-        assert panel.application_runtime is runtime
-        assert main_window._render_application_view_publication(publication) is False
-
-        assert panel._application_render_ledger.record_rendered(publication) is True
-        assert main_window._render_application_view_publication(publication) is True
-    finally:
-        service.close()
+    assert panel.application_runtime is runtime
+    assert not main_window._render_application_view_publication(publication)
+    assert panel._application_render_ledger.record_rendered(publication)
+    assert main_window._render_application_view_publication(publication)
 
 
 def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
     main_window,
 ):
-    from XBrainLab.ui.components.info_panel_service import InfoPanelService
-
-    study = Study()
-    service = ApplicationService(study)
-    initial = service.get_view_publication()
-    first = replace(
-        initial,
-        generation=initial.generation + 1,
-        revision=initial.revision + 1,
-    )
-    latest = replace(
-        first,
-        generation=first.generation + 1,
-        revision=first.revision + 1,
-    )
-    panel = BasePanel(main_window)
-    ledger = panel._application_render_ledger
-    main_window.dataset_panel = panel
-    main_window._loaded_panel_indices.add(0)
-    main_window.info_service = InfoPanelService()
-    renderer = DesktopApplicationPublicationRenderer(
-        service=service,
-        render_publication=main_window._render_application_view_publication,
-        parent=main_window,
-    )
-    main_window._application_publication_renderer = renderer
     from XBrainLab.ui import application_publication_renderer as publication_renderer
 
-    delivered = []
-    acknowledge = service.acknowledge_view_publication_delivery
+    renderer = main_window._ensure_application_publication_renderer()
+    service = renderer.service
+    initial = service.get_view_publication()
+    first = replace(
+        initial, generation=initial.generation + 1, revision=initial.revision + 1
+    )
+    latest = replace(
+        first, generation=first.generation + 1, revision=first.revision + 1
+    )
+    panel = main_window._materialize_panel(
+        0, panel_class=lambda parent, **_: BasePanel(parent)
+    )
+    ledger = panel._application_render_ledger
+    with (
+        patch.object(
+            service,
+            "acknowledge_view_publication_delivery",
+            wraps=service.acknowledge_view_publication_delivery,
+        ) as delivered,
+        forbid_calls(publication_renderer.logger, "error"),
+    ):
+        assert renderer._render_and_acknowledge(first) is not True
+        for _ in range(DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS):
+            assert renderer._attempt_pending_render() is False
 
-    def record_delivery(revision, *a, **kw):
-        delivered.append(revision)
-        return acknowledge(revision, *a, **kw)
+        assert renderer.pending_publication == first
+        assert renderer.retry_timer.isActive() is True
+        delivered.assert_not_called()
+        assert (
+            service._view_event_publisher.has_delivered_revision(first.revision)
+            is False
+        )
 
-    try:
-        with (
-            patch.object(
-                service, "acknowledge_view_publication_delivery", record_delivery
-            ),
-            forbid_calls(publication_renderer.logger, "error"),
-        ):
-            assert renderer._render_and_acknowledge(first) is not True
-            for _ in range(DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS):
-                assert renderer._attempt_pending_render() is False
+        assert renderer._render_and_acknowledge(latest) is not True
+        assert renderer.pending_publication == latest
+        assert ledger.record_rendered(latest) is True
+        assert renderer._attempt_pending_render() is True
 
-            assert renderer.pending_publication == first
-            assert renderer.retry_timer.isActive() is True
-            assert not delivered
-            assert (
-                service._view_event_publisher.has_delivered_revision(first.revision)
-                is False
-            )
-
-            assert renderer._render_and_acknowledge(latest) is not True
-            assert renderer.pending_publication == latest
-            assert ledger.record_rendered(latest) is True
-            assert renderer._attempt_pending_render() is True
-
-            assert delivered == [latest.revision]
-            assert service._view_event_publisher.has_delivered_revision(latest.revision)
-            assert renderer.pending_publication is None
-    finally:
-        renderer.cleanup()
-        ledger.cleanup()
-        main_window._application_publication_renderer = None
-        service.close()
+        assert delivered.call_count == 1
+        assert delivered.call_args.args[0] == latest.revision
+        assert service._view_event_publisher.has_delivered_revision(latest.revision)
+        assert renderer.pending_publication is None
 
 
 def test_materialized_panel_without_revision_ledger_blocks_desktop_revision(
@@ -1224,11 +1174,9 @@ def test_materialized_panel_without_revision_ledger_blocks_desktop_revision(
             super().__init__(parent)
             self._publication_port = Observable()
 
-    panel = PanelWithoutLedger(main_window)
-    main_window.visualization_panel = panel
-    main_window._loaded_panel_indices.add(4)
-    main_window._application_publication_renderer = SimpleNamespace(service=object())
-
+    main_window._materialize_panel(
+        4, panel_class=lambda parent, **_: PanelWithoutLedger(parent)
+    )
     publication = get_application_service(main_window.study).get_view_publication()
     assert main_window._render_application_view_publication(publication) is False
 
@@ -1388,7 +1336,9 @@ def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(
     assert dock.isEnabled() is False
 
 
-def test_close_does_not_wait_for_application_command_lock(main_window, qtbot):
+def test_close_does_not_wait_for_application_command_lock(
+    main_window, qtbot, close_retries
+):
     window = main_window
     study = window.study
     service = get_application_service(study)
@@ -1405,32 +1355,28 @@ def test_close_does_not_wait_for_application_command_lock(main_window, qtbot):
     try:
         assert lock_acquired.wait(timeout=1.0)
 
-        with patch.object(window, "_schedule_close_retry") as retry:
-            event = QCloseEvent()
-            started_at = time.monotonic()
-            window.closeEvent(event)
-            elapsed = time.monotonic() - started_at
+        event = QCloseEvent()
+        started_at = time.monotonic()
+        window.closeEvent(event)
+        elapsed = time.monotonic() - started_at
 
-            assert elapsed < 0.1
-            assert event.isAccepted() is False
-            assert window._shutdown_fence_active is True
-            assert window._training_close_check_in_flight is True
+        assert elapsed < 0.1
+        assert event.isAccepted() is False
+        assert window._shutdown_fence_active is True
+        assert window._training_close_check_in_flight is True
 
-            heartbeat: list[bool] = []
-            QTimer.singleShot(0, lambda: heartbeat.append(True))
-            qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
+        heartbeat: list[bool] = []
+        QTimer.singleShot(0, lambda: heartbeat.append(True))
+        qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
 
-            release_lock.set()
-            qtbot.waitUntil(lambda: window._training_close_ready, timeout=1000)
-            retry.assert_called_once()
+        release_lock.set()
+        qtbot.waitUntil(lambda: window._training_close_ready, timeout=1000)
+        assert len(close_retries) == 1
 
     finally:
         release_lock.set()
         lock_holder.join(timeout=1.0)
         assert not lock_holder.is_alive()
-    window._closing_in_progress = True
-    window._shutdown_fence_active = True
-    window._training_close_ready = True
 
 
 def test_close_fences_headless_training_before_async_stop_dispatch(
@@ -1452,11 +1398,9 @@ def test_close_fences_headless_training_before_async_stop_dispatch(
     assert blocked.failed is True
     assert "closing" in blocked.message
 
-    service.release_shutdown_fence()
-    window._training_close_check_in_flight = False
-    window._closing_in_progress = True
-    window._shutdown_fence_active = True
-    window._training_close_ready = True
+    [(complete, _)] = pending_stop
+    complete(service.execute(StopTrainingCommand(wait_timeout=0.0)))
+    assert window._training_close_ready
 
 
 def test_close_before_runtime_initialization_does_not_construct_service(
@@ -1602,46 +1546,21 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
     make_main_window,
 ):
     """Startup and the background prewarm result must share one Dataset widget."""
-    loaded = []
+    from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
-    def load(_module, name):
-        loaded.append(name)
-        return lambda **kwargs: QLabel("Ready", kwargs["parent"])
-
-    with (
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch.object(desktop, "_load_panel_class", load),
-    ):
+    with patch.object(
+        desktop, "_load_panel_class", wraps=desktop._load_panel_class
+    ) as load:
         window = make_main_window()
         dataset = window.stack.currentWidget()
-        assert isinstance(dataset, QLabel)
-        assert dataset is getattr(window, "dataset_panel", None)
+        assert isinstance(dataset, DatasetPanel)
+        assert dataset is window.dataset_panel
         assert window.stack.currentIndex() == 0
         assert window.nav_btns[0].isChecked()
-
         window._on_startup_prewarm_result({"loaded": [], "failed": []})
-
-    assert loaded == ["DatasetPanel"]
+    assert [call.args[1] for call in load.call_args_list] == ["DatasetPanel"]
     assert window.stack.currentWidget() is dataset
     assert window._loaded_panel_indices == {0}
-
-
-@contextmanager
-def _capture_worker_starts(*, reject_first=False):
-    """Queue actual workers and retain their Qt signals for deterministic delivery."""
-    workers = []
-
-    def start(worker):
-        workers.append(worker)
-        if reject_first and len(workers) == 1:
-            raise RuntimeError("worker rejected")
-
-    pool = QThreadPool()
-    with (
-        patch.object(desktop, "_require_global_thread_pool", lambda: pool),
-        patch.object(pool, "start", start),
-    ):
-        yield workers
 
 
 @pytest.mark.parametrize("panel", [False, True], ids=["startup", "panel"])
@@ -1655,14 +1574,17 @@ def test_worker_start_failure_releases_slot_for_retry(main_window, panel):
         window._start_startup_prewarm()
         return window._startup_prewarm_worker
 
-    with _capture_worker_starts(reject_first=True) as workers:
+    pool = desktop._require_global_thread_pool()
+    with patch.object(
+        pool, "start", side_effect=[RuntimeError("worker rejected"), None]
+    ) as start:
         assert submit() is None
-        assert len(workers) == 1
+        assert start.call_count == 1
         if panel:
             assert "Could not open Preprocess" in window.statusBar().currentMessage()
         retry = submit()
         assert retry is not None
-        [failed, started] = workers
+        [failed, started] = [call.args[0] for call in start.call_args_list]
         assert failed is not started
         if panel:
             assert retry.index == 1 and started is retry.worker
@@ -1683,6 +1605,7 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     lazy_window,
     qtbot,
     failure_kind,
+    queued_imports,
 ):
     """A bad prepared class must not poison the cache or replace its placeholder."""
     window = lazy_window
@@ -1699,10 +1622,6 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
         wrong_type_objects.append(wrong_type)
         return wrong_type
 
-    class _RetryPanel(QWidget):
-        def __init__(self, *_args, **_kwargs):
-            super().__init__()
-
     bad_prepared_class = (
         _ConstructorFailure if failure_kind == "constructor" else _wrong_type
     )
@@ -1710,7 +1629,7 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
 
     window._on_panel_prepare_result(1, bad_prepared_class)
     qtbot.waitUntil(
-        lambda: 1 not in window._panel_materialization_pending,
+        lambda: not window._mount_timer.isActive(),
         timeout=1_000,
     )
 
@@ -1726,18 +1645,16 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     if wrong_type_objects:
         assert sip.isdeleted(wrong_type_objects[0])
 
-    with _capture_worker_starts() as start:
-        assert window.switch_page(1) is False
-
+    assert not window.switch_page(1)
     retry_delivery = window._panel_preparation
     assert retry_delivery is not None and retry_delivery.index == 1
-    assert start == [retry_delivery.worker]
-    retry_delivery.handle_result(_RetryPanel)
-    retry_delivery.handle_finished()
+    assert queued_imports == [retry_delivery.worker]
+    queued_imports[0].run()
     qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices, timeout=1_000)
+    from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 
-    assert isinstance(window.stack.widget(1), _RetryPanel)
-    assert window.stack.widget(1) is getattr(window, "preprocess_panel", None)
+    assert isinstance(window.stack.widget(1), PreprocessPanel)
+    assert window.stack.widget(1) is window.preprocess_panel
     assert window._prepared_panel_classes == {}
     assert window._panel_preparation is None
 
@@ -1812,19 +1729,21 @@ def test_main_window_background_worker_construction_failures_release_ownership(
 
 
 @pytest.mark.parametrize(
-    ("entry", "panel_index", "panel_name"),
+    ("entry", "panel_index", "panel_name", "attribute"),
     [
-        ("button", 1, "PreprocessPanel"),
-        ("button", 2, "TrainingPanel"),
-        ("switch_page", 2, "TrainingPanel"),
+        ("button", 1, "PreprocessPanel", "preprocess_panel"),
+        ("button", 2, "TrainingPanel", "training_panel"),
+        ("switch_page", 2, "TrainingPanel", "training_panel"),
+        ("switch_page", 3, "EvaluationPanel", "evaluation_panel"),
+        ("switch_page", 4, "VisualizationPanel", "visualization_panel"),
     ],
 )
 def test_navigation_refreshes_first_open_on_gui_thread_without_blocking(
-    main_window, qtbot, entry, panel_index, panel_name
+    main_window, qtbot, entry, panel_index, panel_name, attribute
 ):
     """A slow import must yield to the GUI before the mounted panel is refreshed."""
     construction_threads: list[QThread] = []
-    load_calls: list[str] = []
+    load_calls = []
     ready_panels = []
 
     class PreparedPanel(QLabel):
@@ -1838,8 +1757,9 @@ def test_navigation_refreshes_first_open_on_gui_thread_without_blocking(
             self.setText("Refreshed")
 
     def slow_panel_load(_module: str, class_name: str):
-        load_calls.append(class_name)
-        time.sleep(0.18)
+        load_calls.append((class_name, QThread.currentThread()))
+        if panel_index <= 2:
+            time.sleep(0.18)
         return PreparedPanel
 
     def record_ready(panel):
@@ -1870,12 +1790,14 @@ def test_navigation_refreshes_first_open_on_gui_thread_without_blocking(
     application = QCoreApplication.instance()
     assert application is not None
     assert construction_threads == [application.thread()]
-    assert load_calls == [panel_name]
+    assert [name for name, _ in load_calls] == [panel_name]
+    if panel_index >= 2:
+        assert load_calls[0][1] == application.thread()
     panel = window.stack.currentWidget()
     assert isinstance(panel, PreparedPanel)
     assert panel.text() == "Refreshed"
     if entry == "switch_page":
-        assert panel is getattr(window, "training_panel", None)
+        assert panel is getattr(window, attribute)
         assert ready_panels == [(panel, panel, "Refreshed")]
 
 
@@ -2051,17 +1973,15 @@ def test_failed_assistant_keeps_ownership_until_terminal(
 
 @pytest.mark.parametrize("requested", [False, True])
 def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
-    lazy_window, qtbot, requested
+    lazy_window, qtbot, requested, queued_imports
 ):
     window = lazy_window
     state = ApplicationStateSnapshot.empty()
     state = replace(state, raw=replace(state.raw, loaded=True, count=1))
     publication = ApplicationViewPublication(1, state, build_capability_policy(state))
     failures = []
-    with (
-        _capture_worker_starts() as start,
-        patch.object(PythonThreadWorker, "start", autospec=True) as dependency,
-    ):
+    start = queued_imports
+    with patch.object(PythonThreadWorker, "start", autospec=True) as dependency:
         window._render_application_view_publication(publication)
         window._render_application_view_publication(publication)
         qtbot.waitUntil(lambda: bool(start) and dependency.called)
@@ -2083,8 +2003,7 @@ def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
         window.switch_page(1)
         assert len(start) == 2
         retry = start[-1]
-        retry.signals.result.emit(lambda **kwargs: QWidget(kwargs["parent"]))
-        retry.signals.finished.emit()
+        retry.run()
         qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices)
         assert window.stack.currentWidget() is window.preprocess_panel
 

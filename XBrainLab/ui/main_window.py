@@ -377,7 +377,11 @@ class MainWindow(QMainWindow):
         self._panel_preparation: _PanelPreparation | None = None
         self._panel_prepare_queue: list[int] = []
         self._prepared_panel_classes: dict[int, Any] = {}
-        self._panel_materialization_pending: set[int] = set()
+        # At most one page is visible. Qt cancels its pending callback when
+        # this window is deleted. Hidden prepared classes stay cached.
+        self._mount_timer = QTimer(self)
+        self._mount_timer.setSingleShot(True)
+        self._mount_timer.timeout.connect(self._mount_current_page)
         self._panel_callbacks: dict[int, list[_PanelCallbacks]] = {}
         self._close_retry_pending = False
         self._reset_close_attempt(None)
@@ -390,7 +394,9 @@ class MainWindow(QMainWindow):
         self._assistant_shutdown_slow_logged = False
         self._assistant_shutdown_sources: dict[str, Any] = {}
         self._defer_initial_application_runtime = True
-        self._startup_prewarm_retry_pending = False
+        self._prewarm_timer = QTimer(self)
+        self._prewarm_timer.setSingleShot(True)
+        self._prewarm_timer.timeout.connect(self._start_startup_prewarm)
         self._assistant_dock_resize_pending = False
         self._assistant_dock_expand_pending = False
         self._assistant_dock_collapsed_geometry: QRect | None = None
@@ -398,10 +404,8 @@ class MainWindow(QMainWindow):
         self._assistant_dock_shell_expanded = False
         self._assistant_dock_geometry_transition = False
 
-        # Apply VS Code Dark Theme (Adjusted for Top Bar)
         self.apply_vscode_theme()
 
-        # Central Widget & Main Layout
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
 
@@ -420,12 +424,42 @@ class MainWindow(QMainWindow):
         owned_operation_progress.setProperty("indeterminate", False)
         owned_operation_progress.setProperty("operationPhase", "idle")
 
-        # Vertical Layout: Top Bar | Main Content
         main_layout = QVBoxLayout(central_widget)
         main_layout.setSpacing(0)
         main_layout.setContentsMargins(0, 0, 0, 0)
 
-        # 1. Top Navigation Bar
+        self._build_navigation()
+        main_layout.addWidget(self.top_bar)
+        QTimer.singleShot(0, self._update_navigation_layout)
+
+        # Panels register with the shared information service on construction.
+        self.info_service = InfoPanelService()
+
+        self.stack = QStackedWidget()
+        main_layout.addWidget(self.stack)
+
+        self._python_script_run = None
+        self._application_publication_renderer = None
+        self._last_rendered_application_publication: (
+            ApplicationViewPublication | None
+        ) = None
+        self._application_status_restore_timer = QTimer(self)
+        self._application_status_restore_timer.setSingleShot(True)
+        self._application_status_restore_timer.timeout.connect(
+            self._restore_application_publication_status
+        )
+        owned_operation_progress.messageChanged.connect(
+            self._restore_training_status_when_idle
+        )
+
+        self.init_panels()
+
+        self._schedule_initial_panel_load()
+        self._schedule_startup_prewarm()
+
+        logger.info("MainWindow initialized")
+
+    def _build_navigation(self) -> None:
         self.top_bar = _ResponsiveTopBar()
         self.top_bar.setObjectName("TopBar")
         self.top_bar.setFixedHeight(50)
@@ -487,38 +521,6 @@ class MainWindow(QMainWindow):
         self.ai_btn.ensurePolished()
         self._sync_assistant_entry_width()
         self.top_bar_layout.addWidget(self.ai_btn)
-
-        main_layout.addWidget(self.top_bar)
-        QTimer.singleShot(0, self._update_navigation_layout)
-
-        # 2. Services (Must be before panels to allow registration)
-        self.info_service = InfoPanelService()
-
-        # 3. Stacked Widget (Content Area)
-        self.stack = QStackedWidget()
-        main_layout.addWidget(self.stack)
-
-        self._python_script_run = None
-        self._application_publication_renderer = None
-        self._last_rendered_application_publication: (
-            ApplicationViewPublication | None
-        ) = None
-        self._application_status_restore_timer = QTimer(self)
-        self._application_status_restore_timer.setSingleShot(True)
-        self._application_status_restore_timer.timeout.connect(
-            self._restore_application_publication_status
-        )
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.messageChanged.connect(self._restore_training_status_when_idle)
-
-        # Initialize Panels
-        self.init_panels()
-
-        self._schedule_initial_panel_load()
-        self._schedule_startup_prewarm()
-
-        logger.info("MainWindow initialized")
 
     def apply_vscode_theme(self):
         """Apply the VS Code dark theme stylesheet to the main window."""
@@ -724,11 +726,7 @@ class MainWindow(QMainWindow):
 
     def _request_panel_prepare(self, index: int) -> None:
         """Start at most one background class import for a hidden panel."""
-        if (
-            index in self._loaded_panel_indices
-            or index in self._panel_materialization_pending
-            or self._closing_in_progress
-        ):
+        if index in self._loaded_panel_indices or self._closing_in_progress:
             return
         if index in self._prepared_panel_classes:
             self._schedule_panel_materialization(index)
@@ -840,7 +838,6 @@ class MainWindow(QMainWindow):
             self._panel_prepare_queue.remove(index)
             if (
                 index in self._loaded_panel_indices
-                or index in self._panel_materialization_pending
                 or index in self._prepared_panel_classes
             ):
                 continue
@@ -852,8 +849,7 @@ class MainWindow(QMainWindow):
         if sip.isdeleted(self):
             return
         self._prepared_panel_classes[index] = panel_class
-        if self.stack.currentIndex() == index:
-            self._schedule_panel_materialization(index)
+        self._schedule_panel_materialization(index)
 
     def _on_panel_prepare_error(self, index: int, error: tuple) -> None:
         """Expose a recoverable inline first-open failure without a modal dialog."""
@@ -889,7 +885,6 @@ class MainWindow(QMainWindow):
             exc_info=True,
         )
         self._prepared_panel_classes.pop(index, None)
-        self._panel_materialization_pending.discard(index)
         self._loaded_panel_indices.discard(index)
         current = self.stack.widget(index)
         if isinstance(current, _LazyPanelPlaceholder):
@@ -899,36 +894,31 @@ class MainWindow(QMainWindow):
         self._show_panel_prepare_failure(index)
 
     def _schedule_panel_materialization(self, index: int) -> None:
-        """Queue QWidget creation after the navigation click has returned."""
+        """Let navigation return before creating the visible widget."""
         if (
-            index in self._loaded_panel_indices
-            or index in self._panel_materialization_pending
-            or index not in self._prepared_panel_classes
-            or self._closing_in_progress
+            not self._closing_in_progress
+            and self.stack.currentIndex() == index
+            and index in self._prepared_panel_classes
+            and index not in self._loaded_panel_indices
+            and not self._mount_timer.isActive()
         ):
+            self._mount_timer.start(0)
+
+    @pyqtSlot()
+    def _mount_current_page(self) -> None:
+        index = self.stack.currentIndex()
+        if self._closing_in_progress or index not in self._prepared_panel_classes:
             return
-        self._panel_materialization_pending.add(index)
-        window_ref = weakref.ref(self)
-
-        def _materialize_if_alive() -> None:
-            window = window_ref()
-            if window is None or sip.isdeleted(window):
-                return
-            window._panel_materialization_pending.discard(index)
-            if window._closing_in_progress or window.stack.currentIndex() != index:
-                return
-            try:
-                panel = window._materialize_panel(index)
-            except Exception as exc:
-                window._handle_panel_materialization_failure(index, exc)
-                return
-            if panel is not None:
-                window._finish_page_activation(index)
-                window._notify_panel_callbacks(
-                    index, window._panel_callbacks.pop(index, []), panel
-                )
-
-        QTimer.singleShot(0, _materialize_if_alive)
+        try:
+            panel = self._materialize_panel(index)
+        except Exception as exc:
+            self._handle_panel_materialization_failure(index, exc)
+            return
+        if panel is not None:
+            self._finish_page_activation(index)
+            self._notify_panel_callbacks(
+                index, self._panel_callbacks.pop(index, []), panel
+            )
 
     def _render_application_view_publication(
         self,
@@ -1079,30 +1069,16 @@ class MainWindow(QMainWindow):
         if not callable(panel_class):
             raise TypeError(f"{spec.class_name} did not resolve to a panel class")
         runtime = self.application_runtime
-        if spec.attr in {"dataset_panel", "preprocess_panel"}:
-            panel = panel_class(
-                parent=self, publication_port=runtime, desktop_dispatch=True
-            )
-        elif spec.attr in {"training_panel", "evaluation_panel", "visualization_panel"}:
-            extra = (
-                {
-                    "transient_port": runtime.training_progress
-                    if runtime is not None
-                    else None
-                }
-                if spec.attr == "training_panel"
-                else {}
-            )
-            panel = panel_class(
-                parent=self,
-                query_port=runtime,
-                publication_port=runtime,
-                desktop_dispatch=True,
-                action_port=runtime,
-                **extra,
-            )
-        else:
+        ports: dict[str, Any] = {"publication_port": runtime, "desktop_dispatch": True}
+        if spec.attr in {"training_panel", "evaluation_panel", "visualization_panel"}:
+            ports.update(query_port=runtime, action_port=runtime)
+            if spec.attr == "training_panel":
+                ports["transient_port"] = (
+                    runtime.training_progress if runtime is not None else None
+                )
+        elif spec.attr not in {"dataset_panel", "preprocess_panel"}:
             raise RuntimeError(f"No typed product bootstrap for {spec.class_name}")
+        panel = panel_class(parent=self, **ports)
         if isinstance(panel, QWidget):
             return panel
         if isinstance(panel, QObject) and not sip.isdeleted(panel):
@@ -1136,7 +1112,6 @@ class MainWindow(QMainWindow):
         self._replace_panel_widget(index, panel_widget)
         self._loaded_panel_indices.add(index)
         self._prepared_panel_classes.pop(index, None)
-        self._panel_materialization_pending.discard(index)
         renderer = self._application_publication_renderer
         if isinstance(panel_widget, BasePanel) and renderer is not None:
             latest = (
@@ -1416,7 +1391,7 @@ class MainWindow(QMainWindow):
         """Schedule safe background imports after the first UI frame."""
         if self._closing_in_progress or sip.isdeleted(self):
             return
-        QTimer.singleShot(1400, self._start_startup_prewarm)
+        self._prewarm_timer.start(1400)
 
     def _start_startup_prewarm(self) -> None:
         """Start non-UI background import prewarm without blocking startup."""
@@ -1427,9 +1402,8 @@ class MainWindow(QMainWindow):
         ):
             return
         if self._panel_preparation is not None or self._panel_prepare_queue:
-            if not self._startup_prewarm_retry_pending:
-                self._startup_prewarm_retry_pending = True
-                QTimer.singleShot(250, self._retry_startup_prewarm)
+            if not self._prewarm_timer.isActive():
+                self._prewarm_timer.start(250)
             return
         try:
             worker = Worker(_prewarm_startup_modules)
@@ -1442,12 +1416,6 @@ class MainWindow(QMainWindow):
             self._startup_prewarm_worker = None
             logger.warning("Could not start background module prewarm: %s", exc)
             QTimer.singleShot(0, self._start_next_panel_prepare)
-
-    def _retry_startup_prewarm(self) -> None:
-        """Retry prewarm only after lazy panel imports release the Qt pool."""
-        self._startup_prewarm_retry_pending = False
-        if not self._closing_in_progress:
-            self._start_startup_prewarm()
 
     def _on_startup_prewarm_result(self, result: dict[str, list[str]]) -> None:
         """Bind publication delivery after heavy imports leave the first paint."""
@@ -1610,7 +1578,6 @@ class MainWindow(QMainWindow):
         if self._force_shutdown_requested:
             logger.critical("Forcing GUI shutdown after safe recovery failed.")
         self._reset_close_attempt(uuid4().hex)
-        self._startup_prewarm_retry_pending = False
         self._assistant_shutdown_pending_logged = False
         self._assistant_shutdown_slow_logged = False
         self._set_close_interaction_enabled(False)
