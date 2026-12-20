@@ -28,7 +28,7 @@ from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 if TYPE_CHECKING:
     from PyQt6.QtCore import QPoint, QRect
     from PyQt6.QtGui import QImage, QPixmap
-    from PyQt6.QtWidgets import QApplication, QWidget
+    from PyQt6.QtWidgets import QAbstractButton, QApplication, QWidget
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_IDENTITY_VERSION = 3
@@ -147,10 +147,28 @@ def qt_control_text(control: QWidget) -> str:
     return ""
 
 
+def qt_action_text(button: QAbstractButton) -> str:
+    """Read the accessible action name before falling back to elided button text."""
+    accessible = " ".join(button.accessibleName().split())
+    if accessible:
+        return accessible
+    label = button.property("assistantFullLabel")
+    if isinstance(label, str) and label.strip():
+        return " ".join(label.split())
+    return qt_control_text(button)
+
+
+def qt_widget_rect(ancestor: QWidget, widget: QWidget) -> QRect:
+    """Map a widget's logical rectangle into one ancestor's coordinate space."""
+    from PyQt6.QtCore import QPoint, QRect
+
+    return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
+
+
 def qt_widget_bounds(widget: QWidget, ancestor: QWidget) -> list[int]:
     """Return logical x, y, width and height in ancestor coordinates."""
-    origin = widget.mapTo(ancestor, widget.rect().topLeft())
-    return [origin.x(), origin.y(), widget.width(), widget.height()]
+    bounds = qt_widget_rect(ancestor, widget)
+    return [bounds.x(), bounds.y(), bounds.width(), bounds.height()]
 
 
 def qt_control_bounds(
@@ -162,6 +180,18 @@ def qt_control_bounds(
         round(top_left.y() * scale_y),
         round((top_left.x() + control.width()) * scale_x),
         round((top_left.y() + control.height()) * scale_y),
+    )
+
+
+def qt_pixel_bounds(
+    image: Image.Image, owner: QWidget, rect: QRect
+) -> tuple[int, int, int, int]:
+    """Map a logical rectangle into a screenshot, including fractional DPI."""
+    return qt_control_bounds(
+        rect.topLeft(),
+        rect,
+        image.width / max(owner.width(), 1),
+        image.height / max(owner.height(), 1),
     )
 
 

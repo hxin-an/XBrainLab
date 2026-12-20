@@ -67,6 +67,7 @@ from PyQt6.QtWidgets import (
 )
 from scipy import ndimage
 
+from scripts.dev.evidence_io import file_sha256
 from scripts.validation.capture_artifacts import (
     capture_parser,
     collect_source_identity,
@@ -74,7 +75,9 @@ from scripts.validation.capture_artifacts import (
     publication_io_path,
     qt_control_bounds,
     qt_control_text,
+    qt_pixel_bounds,
     qt_reference_image,
+    qt_widget_rect,
     replace_capture_directory,
     write_capture_manifest,
 )
@@ -1804,10 +1807,8 @@ def _clipped_control_bounds(
     probe: QRect | None = None,
 ) -> tuple[int, int, int, int]:
     local = control.rect() if probe is None else probe
-    top_left = control.mapTo(root, local.topLeft())
-    scale_x = image.width / max(root.width(), 1)
-    scale_y = image.height / max(root.height(), 1)
-    left, top, right, bottom = qt_control_bounds(top_left, local, scale_x, scale_y)
+    rect = QRect(control.mapTo(root, local.topLeft()), local.size())
+    left, top, right, bottom = qt_pixel_bounds(image, root, rect)
     return max(left, 0), max(top, 0), min(right, image.width), min(bottom, image.height)
 
 
@@ -2201,9 +2202,10 @@ def _assistant_feedback(
 
 
 def _widget_inside_capture(root: QWidget, control: QWidget) -> bool:
-    top_left = control.mapTo(root, control.rect().topLeft())
-    bottom_right = control.mapTo(root, control.rect().bottomRight())
-    return root.rect().contains(top_left) and root.rect().contains(bottom_right)
+    rect = qt_widget_rect(root, control)
+    return root.rect().contains(rect.topLeft()) and root.rect().contains(
+        rect.bottomRight()
+    )
 
 
 def _assert_painted(
@@ -2625,7 +2627,7 @@ def _data_import_visual_evidence_failures(
             if path in screenshot_hashes:
                 digests.append(screenshot_hashes[path])
         elif Path(path).is_file():
-            digests.append(hashlib.sha256(Path(path).read_bytes()).hexdigest())
+            digests.append(file_sha256(Path(path)))
     if len(digests) != len(set(digests)):
         failures.append("Data Import walkthrough step screenshots are duplicated")
     return failures

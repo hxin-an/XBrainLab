@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
+from scripts.dev.evidence_io import file_sha256
 from XBrainLab.platform_paths import DATA_DIR_ENV, UserPaths
 
 REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
@@ -717,12 +718,6 @@ def download_file(url: str, destination: Path, *, max_bytes: int) -> None:
             handle.write(chunk)
 
 
-def sha256_file(path: Path) -> str:
-    """Return the SHA-256 digest for ``path``."""
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
-
-
 def fixture_file_is_valid(
     path: Path,
     expected_sha256: str,
@@ -753,7 +748,7 @@ def validate_fixture_file(
             f"Downloaded fixture size mismatch for {path.name}: "
             f"expected {expected_size_bytes}, got {size}"
         )
-    actual = sha256_file(path)
+    actual = file_sha256(path)
     if actual != expected_sha256:
         raise ValueError(
             f"Downloaded fixture hash mismatch for {path.name}: "

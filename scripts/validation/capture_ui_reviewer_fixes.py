@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -21,7 +20,6 @@ import numpy as np
 from PIL import Image, ImageStat
 from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import (
-    QPoint,
     QRect,
     QSize,
 )
@@ -43,15 +41,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.dev.evidence_io import source_file_digests
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
     publish_capture_files,
-    qt_control_bounds,
     qt_control_text,
+    qt_pixel_bounds,
     qt_reference_image,
+    qt_widget_rect,
     screenshot_manifest,
     write_capture_manifest,
 )
@@ -648,11 +648,11 @@ def _training_rows(
     }
 
     def contains(control: QWidget) -> bool:
-        return content.rect().contains(_widget_rect_in(content, control))
+        return content.rect().contains(qt_widget_rect(content, control))
 
     for section, index, label, field, button in _training_fields(dialog):
-        caption = " ".join(label.text().split())
-        left, right = _widget_rect_in(dialog, label), _widget_rect_in(dialog, field)
+        caption = qt_control_text(label)
+        left, right = qt_widget_rect(dialog, label), qt_widget_rect(dialog, field)
         gap = right.left() - left.right() - 1
         overlap = left.intersects(right)
         label_clipped = _control_text_is_clipped(label)
@@ -660,11 +660,11 @@ def _training_rows(
         contained = contains(label) and contains(field)
         action: dict[str, Any] = {}
         if button is not None:
-            rect = _widget_rect_in(dialog, button)
+            rect = qt_widget_rect(dialog, button)
             buttons.append(rect)
             action = {
                 "text": button.text(),
-                "geometry": _rect_payload(rect),
+                "geometry": list(rect.getRect()),
                 "horizontal_gap_px": rect.left() - right.right() - 1,
                 "overlap": right.intersects(rect),
                 "text_clipped": _control_text_is_clipped(button),
@@ -694,9 +694,9 @@ def _training_rows(
                 "section": section,
                 "row": index,
                 "label": caption,
-                "label_geometry": _rect_payload(left),
+                "label_geometry": list(left.getRect()),
                 "input_type": type(field).__name__,
-                "input_geometry": _rect_payload(right),
+                "input_geometry": list(right.getRect()),
                 "horizontal_gap_px": gap,
                 "overlap": overlap,
                 "label_text_clipped": label_clipped,
@@ -722,9 +722,9 @@ def _observe_training_setting_geometry(
     early_stopping = dialog.early_stopping_check
     if early_stopping is None:
         raise RuntimeError("Training Setting Early stopping control is missing.")
-    early_stop_rect = _widget_rect_in(content_ancestor, early_stopping)
+    early_stop_rect = qt_widget_rect(content_ancestor, early_stopping)
     early_stop = {
-        "geometry_in_content": _rect_payload(early_stop_rect),
+        "geometry_in_content": list(early_stop_rect.getRect()),
         "visible": early_stopping.isVisibleTo(dialog),
         "contained_in_content": content_ancestor.rect().contains(early_stop_rect),
         "text_clipped": _control_text_is_clipped(early_stopping),
@@ -742,12 +742,12 @@ def _observe_training_setting_geometry(
     button_box = dialog.findChild(QDialogButtonBox)
     if button_box is None:
         raise RuntimeError("Training Setting footer button box is missing.")
-    footer_rect = _widget_rect_in(dialog, button_box)
+    footer_rect = qt_widget_rect(dialog, button_box)
     footer_buttons = button_box.buttons()
-    footer_button_rects = [_widget_rect_in(dialog, button) for button in footer_buttons]
+    footer_button_rects = [qt_widget_rect(dialog, button) for button in footer_buttons]
     footer = {
-        "geometry": _rect_payload(footer_rect),
-        "button_geometries": [_rect_payload(rect) for rect in footer_button_rects],
+        "geometry": list(footer_rect.getRect()),
+        "button_geometries": [list(rect.getRect()) for rect in footer_button_rects],
         "button_texts": [button.text() for button in footer_buttons],
         "contained_in_dialog": all(
             dialog.rect().contains(rect) for rect in (footer_rect, *footer_button_rects)
@@ -762,7 +762,7 @@ def _observe_training_setting_geometry(
             a.intersects(b) for a, b in combinations(footer_button_rects, 2)
         ),
         "below_content": footer_rect.top()
-        >= _widget_rect_in(dialog, content_scroll).bottom(),
+        >= qt_widget_rect(dialog, content_scroll).bottom(),
     }
     footer["passed"] = (
         len(footer_buttons) == 2
@@ -772,18 +772,18 @@ def _observe_training_setting_geometry(
         and not footer["buttons_overlap"]
         and footer["below_content"]
     )
-    resource_preview_note = dialog.resource_preview_note
-    if resource_preview_note is None:
+    note = dialog.resource_preview_note
+    if note is None:
         raise RuntimeError("Training Setting resource preview UI is unavailable.")
-    scroll_bar_rect = _widget_rect_in(dialog, scroll_bar)
+    scroll_bar_rect = qt_widget_rect(dialog, scroll_bar)
     scrollbar_right_gap = dialog.rect().right() - scroll_bar_rect.right()
     set_to_scrollbar_gaps = [
         scroll_bar_rect.left() - set_rect.right() - 1 for set_rect in set_button_rects
     ]
     scrollbar = {
-        "geometry": _rect_payload(scroll_bar_rect),
-        "right_gap_px": int(scrollbar_right_gap),
-        "set_horizontal_gaps_px": [int(gap) for gap in set_to_scrollbar_gaps],
+        "geometry": list(scroll_bar_rect.getRect()),
+        "right_gap_px": scrollbar_right_gap,
+        "set_horizontal_gaps_px": set_to_scrollbar_gaps,
         "passed": bool(
             scrollbar_right_gap <= 1
             and all(gap >= 20 for gap in set_to_scrollbar_gaps)
@@ -793,38 +793,32 @@ def _observe_training_setting_geometry(
             )
         ),
     }
-    resource_viewport = content_scroll.viewport()
-    if resource_viewport is None:
+    viewport = content_scroll.viewport()
+    if viewport is None:
         raise RuntimeError("Training Setting scroll viewport is unavailable.")
-    resource_note_rect = _widget_rect_in(resource_viewport, resource_preview_note)
-    resource_note_visible = resource_preview_note.isVisibleTo(resource_viewport)
-    resource_note_contained = resource_viewport.rect().contains(resource_note_rect)
-    resource_note_text_complete = not _control_text_is_clipped(resource_preview_note)
-    batch_entry = dialog.bs_entry
-    if batch_entry is None:
+    batch = dialog.bs_entry
+    if batch is None:
         raise RuntimeError("Training Setting batch field is unavailable.")
-    batch_rect = _widget_rect_in(resource_viewport, batch_entry)
-    batch_visible_with_note = bool(
-        batch_entry.isVisibleTo(resource_viewport)
-        and resource_viewport.rect().contains(batch_rect)
-    )
+    note_rect = qt_widget_rect(viewport, note)
+    batch_rect = qt_widget_rect(viewport, batch)
     resource_preview = {
-        "text": " ".join(resource_preview_note.text().split()),
-        "geometry_in_viewport": _rect_payload(resource_note_rect),
-        "viewport_geometry": _rect_payload(resource_viewport.rect()),
-        "visible": resource_note_visible,
-        "contained_in_viewport": resource_note_contained,
-        "text_complete": resource_note_text_complete,
-        "batch_geometry_in_viewport": _rect_payload(batch_rect),
-        "batch_visible_with_note": batch_visible_with_note,
-        "passed": bool(
-            resource_note_visible
-            and resource_note_contained
-            and resource_note_text_complete
-            and batch_visible_with_note
-            and "adjusted to 8" in resource_preview_note.text()
-        ),
+        "text": qt_control_text(note),
+        "geometry_in_viewport": list(note_rect.getRect()),
+        "viewport_geometry": list(viewport.rect().getRect()),
+        "visible": note.isVisibleTo(viewport),
+        "contained_in_viewport": viewport.rect().contains(note_rect),
+        "text_complete": not _control_text_is_clipped(note),
+        "batch_geometry_in_viewport": list(batch_rect.getRect()),
+        "batch_visible_with_note": batch.isVisibleTo(viewport)
+        and viewport.rect().contains(batch_rect),
     }
+    resource_preview["passed"] = (
+        resource_preview["visible"]
+        and resource_preview["contained_in_viewport"]
+        and resource_preview["text_complete"]
+        and resource_preview["batch_visible_with_note"]
+        and "adjusted to 8" in note.text()
+    )
     percent = round(font_scale * 100)
     for issue, labels in issues.items():
         if labels:
@@ -861,14 +855,6 @@ def _observe_training_setting_geometry(
         "rows": rows,
         "passed": bool(rows) and not any(issues.values()),
     }
-
-
-def _widget_rect_in(ancestor: QWidget, widget: QWidget) -> QRect:
-    return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
-
-
-def _rect_payload(rect: QRect) -> list[int]:
-    return [rect.x(), rect.y(), rect.width(), rect.height()]
 
 
 def _control_text_is_clipped(widget: QWidget) -> bool:
@@ -1106,18 +1092,16 @@ def _fixture_evidence(fixture: Path) -> dict[str, Any]:
     fixture = fixture.expanduser().resolve()
     if not fixture.is_file():
         raise RuntimeError(f"Real EEG fixture is missing: {fixture}")
-    byte_size = fixture.stat().st_size
+    byte_size, digest, _ = source_file_digests(fixture, "sha256")
     if byte_size <= 0:
         raise RuntimeError(f"Real EEG fixture is empty: {fixture}")
-    with fixture.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256")
     try:
         path = fixture.relative_to(ROOT).as_posix()
     except ValueError:
         path = str(fixture)
     return {
         "path": path,
-        "sha256": digest.hexdigest(),
+        "sha256": digest,
         "byte_size": byte_size,
     }
 
@@ -1194,13 +1178,7 @@ def _observe_visible_plot_pixels(
     viewport = plot.viewport()
     if viewport is None:
         raise RuntimeError(f"Loaded preview has no plot viewport: {plot_name}.")
-    top_left = viewport.mapTo(preview, QPoint(0, 0))
-    bounds = qt_control_bounds(
-        top_left,
-        viewport,
-        captured.width / max(preview.width(), 1),
-        captured.height / max(preview.height(), 1),
-    )
+    bounds = qt_pixel_bounds(captured, preview, qt_widget_rect(preview, viewport))
     region = captured.crop(bounds).convert("RGB")
     if region.width <= 0 or region.height <= 0:
         raise RuntimeError(f"Loaded preview has a blank plot region: {plot_name}.")

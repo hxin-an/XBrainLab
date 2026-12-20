@@ -26,7 +26,7 @@ if __package__ in {None, ""}:
             package.__path__ = [str(REPO_ROOT.joinpath(*name.split(".")))]
             sys.modules[name] = package
 
-from scripts.dev.evidence_io import write_json_atomic
+from scripts.dev.evidence_io import file_sha256, write_json_atomic
 from scripts.dev.owned_process_group import spawn_owned_process
 from scripts.validation.active_checkout import assert_active_checkout_import
 from scripts.validation.moabb_user_journeys.import_catalog import (
@@ -40,7 +40,6 @@ from scripts.validation.moabb_user_journeys.import_conformance import (
     run_import_case,
 )
 from scripts.validation.moabb_user_journeys.storage import (
-    file_sha256,
     utc_now,
 )
 

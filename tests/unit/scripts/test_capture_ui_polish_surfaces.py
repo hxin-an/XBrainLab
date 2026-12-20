@@ -17,6 +17,7 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    qt_pixel_bounds,
     qt_reference_image,
 )
 from scripts.validation.capture_ui_polish_surfaces import (
@@ -35,7 +36,6 @@ from scripts.validation.capture_ui_polish_surfaces import (
     _epoching_internal_events_dialog,
     _evaluation_controls_panel,
     _model_selection_dialog,
-    _pixel_bounds,
     _settle_capture_widget,
     _surface_contract,
     _training_history_few_rows,
@@ -618,7 +618,7 @@ def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) ->
 
     from PyQt6.QtCore import QRect
 
-    cropped = rendered.crop(_pixel_bounds(rendered, owner, QRect(10, 5, 20, 10)))
+    cropped = rendered.crop(qt_pixel_bounds(rendered, owner, QRect(10, 5, 20, 10)))
 
     assert cropped.size == (40, 20)
 

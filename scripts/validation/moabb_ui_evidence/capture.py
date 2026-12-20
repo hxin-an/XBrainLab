@@ -13,7 +13,7 @@ from typing import Any
 
 from PIL import Image, ImageStat
 
-from scripts.dev.evidence_io import write_json_atomic
+from scripts.dev.evidence_io import file_sha256, write_json_atomic
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
@@ -28,7 +28,6 @@ from scripts.validation.moabb_user_journeys.product import (
 from scripts.validation.moabb_user_journeys.registry import (
     REPO_ROOT,
     materialize_dataset,
-    registry_sha256,
 )
 
 from .contract import (
@@ -136,7 +135,7 @@ def capture_all_datasets(
         records.append(record)
 
     source_at_completion = collect_source_identity(REPO_ROOT, refresh=True)
-    if registry_sha256(registry_path) != plan["registry_sha256"]:
+    if file_sha256(registry_path) != plan["registry_sha256"]:
         raise ValueError("MOABB registry changed during capture.")
     payload = build_capture_manifest(
         run_id=run_id,
@@ -718,7 +717,7 @@ def _execution_record(
     output_root: Path,
     profile: str,
 ) -> dict[str, Any]:
-    digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    digest = file_sha256(evidence_path)
     return {
         "profile": profile,
         "status": "failed" if evidence.get("failures") else "completed",

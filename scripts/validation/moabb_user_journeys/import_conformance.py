@@ -14,8 +14,10 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from scripts.dev.evidence_io import file_sha256
+
 from .import_catalog import resolve_data_path
-from .storage import RUN_ID_PATTERN, file_sha256
+from .storage import RUN_ID_PATTERN
 
 if TYPE_CHECKING:
     import mne

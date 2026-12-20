@@ -63,9 +63,12 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     dispose_capture_widget,
     publish_capture_files,
+    qt_action_text,
     qt_control_bounds,
     qt_control_text,
+    qt_pixel_bounds,
     qt_reference_image,
+    qt_widget_rect,
     save_capture_png,
     write_capture_manifest,
 )
@@ -750,22 +753,18 @@ def match_control_references(
     focused_review: bool = False,
 ) -> list[dict[str, object]]:
     """Compare each live control against the same decoded screenshot."""
-    scale_x = captured.width / max(widget.width(), 1)
-    scale_y = captured.height / max(widget.height(), 1)
     matches = []
     for surface_name, control in required.items():
         if not focused_review and not control.isVisibleTo(widget):
             raise RuntimeError(
-                f"{surface_name} is hidden in {Path(os.fsdecode(captured.filename)).name}."
+                f"{surface_name} is hidden in {Path(os.fsdecode(captured.filename or '<capture>')).name}."
             )
-        top_left = control.mapTo(widget, QPoint(0, 0))
-        if focused_review and not widget.rect().contains(
-            QRect(top_left, control.size())
-        ):
+        rect = qt_widget_rect(widget, control)
+        if focused_review and not widget.rect().contains(rect):
             raise RuntimeError(
                 f"{surface_name} is clipped outside the captured widget."
             )
-        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+        bounds = qt_pixel_bounds(captured, widget, rect)
         assert_region_has_no_unpainted_block(
             captured,
             bounds,
@@ -789,7 +788,7 @@ def match_control_references(
                 maximum_changed_pixel_ratio=1.0,
                 content_inset=inset,
             )
-            reference = widget.grab(QRect(top_left, control.size()))
+            reference = widget.grab(rect)
         matches.append(
             assert_region_matches_reference(
                 captured,
@@ -874,7 +873,7 @@ def _assistant_reference_controls(widget: ChatPanel) -> dict[str, QWidget]:
             widget.runtime_actions.findChildren(QAbstractButton)
         ):
             if action.isVisibleTo(widget):
-                label = _semantic_control_text(action) or type(action).__name__
+                label = qt_action_text(action) or type(action).__name__
                 controls[f"Assistant runtime action {index}: {label}"] = action
     if widget.is_processing:
         controls["Assistant activity feedback"] = widget.turn_activity_widget
@@ -884,8 +883,7 @@ def _assistant_reference_controls(widget: ChatPanel) -> dict[str, QWidget]:
 
 
 def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> bool:
-    top_left = control.mapTo(widget, QPoint(0, 0))
-    if not widget.rect().contains(QRect(top_left, control.size())):
+    if not widget.rect().contains(qt_widget_rect(widget, control)):
         return False
     if not control.visibleRegion().contains(control.rect()):
         return False
@@ -900,33 +898,11 @@ def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> b
             ):
                 viewport = parent.viewport()
                 if viewport is None or not viewport.rect().contains(
-                    QRect(control.mapTo(viewport, QPoint()), control.size())
+                    qt_widget_rect(viewport, control)
                 ):
                     return False
         parent = parent.parentWidget()
     return True
-
-
-def _semantic_control_text(control: QWidget) -> str:
-    if isinstance(control, QAbstractButton):
-        accessible_name = " ".join(control.accessibleName().split())
-        if accessible_name:
-            return accessible_name
-        full_label = control.property("assistantFullLabel")
-        if isinstance(full_label, str) and full_label.strip():
-            return " ".join(full_label.split())
-    return qt_control_text(control)
-
-
-def _pixel_bounds(
-    image: Image.Image, owner: QWidget, rect: QRect
-) -> tuple[int, int, int, int]:
-    return qt_control_bounds(
-        rect.topLeft(),
-        rect,
-        image.width / max(owner.width(), 1),
-        image.height / max(owner.height(), 1),
-    )
 
 
 def _training_history_matches(
@@ -955,7 +931,7 @@ def _training_history_matches(
         )
 
     def chrome(name: str, owner: QWidget, rendered: Image.Image, rect: QRect):
-        reference = rendered.crop(_pixel_bounds(rendered, owner, rect))
+        reference = rendered.crop(qt_pixel_bounds(rendered, owner, rect))
         return check(f"Training History chrome {name}", owner, rect, reference)
 
     plots = panel.plots_group

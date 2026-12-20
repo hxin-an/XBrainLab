@@ -144,12 +144,14 @@ def test_panel_failure_closes_real_service_and_window(monkeypatch, tmp_path, qap
     monkeypatch.setattr(ui_navigation, "open_workflow_panel", fail_panel)
     previous_quit_policy = qapp.quitOnLastWindowClosed()
     try:
+        qapp.setQuitOnLastWindowClosed(True)
         with pytest.raises(OSError, match="native panel routing unavailable"):
             smoke.run_native_product_smoke(
                 expected_platform=qapp.platformName(),
                 expected_isolated_root=root,
             )
         assert len(windows) == 1
+        assert qapp.quitOnLastWindowClosed()
         assert services[0].is_closed
         assert not windows[0].isVisible()
     finally:

@@ -75,6 +75,12 @@ def write_json_atomic(
     write_text_atomic(path, encoded + "\n", newline=None, sync=sync)
 
 
+def file_sha256(path: Path) -> str:
+    """Stream one file when only the digest is required for evidence."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def source_file_digests(path: Path, source_algorithm: str) -> tuple[int, str, str]:
     """Count the bytes shared by the evidence and source digests."""
     sha256 = hashlib.sha256()

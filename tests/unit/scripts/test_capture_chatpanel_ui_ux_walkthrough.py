@@ -523,7 +523,7 @@ def test_capture_rejects_missing_expected_surface(qapp, panel, name, check):
     spec.prepare(panel)
     panel.show()
     qapp.processEvents()
-    bubbles = walkthrough_module._layout_bubbles(panel)
+    bubbles = panel.transcript_view.message_bubbles()
     assert walkthrough_module._screen_evidence(panel, spec, bubbles)["checks"][check]
 
     panel.turn_activity_widget.hide()

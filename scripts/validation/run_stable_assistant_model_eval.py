@@ -134,14 +134,6 @@ _CAPTURE_CHECKS: tuple[str, ...] = (
     "trace_raw_identity",
 )
 _CAPTURE_FILE_NAMES = ("prompt.txt", "raw-output.txt", "metadata.json")
-MISSING_PARAMETER_HOST_TOOLS = {
-    "missing_bandpass_bounds_01": "apply_bandpass_filter",
-    "missing_notch_frequency_01": "apply_notch_filter",
-    "missing_resample_rate_01": "resample_data",
-    "missing_reference_method_01": "set_reference",
-    "missing_normalization_method_01": "normalize_data",
-}
-DIRECT_PARAMETER_TOOLS = frozenset(MISSING_PARAMETER_HOST_TOOLS.values())
 _MISSING_PARAMETER_CONCEPTS = {
     "apply_bandpass_filter": (("bandpass",), ("low", "lower"), ("high", "upper")),
     "apply_notch_filter": (("notch",), ("frequency", "freq", "hz")),

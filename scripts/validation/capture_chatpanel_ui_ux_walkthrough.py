@@ -60,6 +60,7 @@ from scripts.validation.capture_artifacts import (
     capture_parser,
     collect_source_identity,
     inspect_screenshot_artifact,
+    qt_control_text,
     qt_physical_dimension,
     qt_reference_image,
     qt_widget_bounds,
@@ -722,14 +723,6 @@ def _settle_layout(app: QApplication, widget: QWidget) -> None:
         app.processEvents()
 
 
-def _layout_bubbles(panel: ChatPanel) -> list[MessageBubble]:
-    return [
-        bubble
-        for bubble in panel.transcript_view.message_bubbles()
-        if bubble.isVisible()
-    ]
-
-
 def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]:
     records: list[dict[str, Any]] = []
     viewport = panel.transcript_view.viewport()
@@ -738,7 +731,6 @@ def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]
         if not button.isVisibleTo(panel):
             continue
         name = button.objectName() or f"{type(button).__name__}_{index}"
-        origin = button.mapTo(panel, QPoint(0, 0))
         inside_scroll_content = panel.transcript_view.isAncestorOf(button)
         if inside_scroll_content:
             inside = viewport is not None and (
@@ -748,15 +740,14 @@ def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]
             )
         else:
             inside = human_evidence._widget_inside(panel, button)
-        text = " ".join(str(button.text() or "").split())
         text_measurement = human_evidence.button_visible_text_measurement(button)
         records.append(
             {
                 "name": name,
-                "text": text,
+                "text": qt_control_text(button),
                 "text_rendered": bool(text_measurement["text_rendered"]),
                 "enabled": button.isEnabled(),
-                "bounds": [origin.x(), origin.y(), button.width(), button.height()],
+                "bounds": qt_widget_bounds(button, panel),
                 "inside_panel": inside,
                 "inside_scroll_content": inside_scroll_content,
                 "text_fits": bool(text_measurement["fits"]),
@@ -905,8 +896,9 @@ def _screen_evidence(
         "message_kinds": message_kinds,
         "state_labels": state_labels,
         "visible_messages": [
-            {"sender": message.sender, "text": message.text}
-            for message in human_evidence.collect_visible_messages(panel)
+            {"sender": "user" if bubble.is_user else "assistant", "text": text}
+            for bubble in bubbles
+            if (text := bubble.get_text().strip())
         ],
         "bubble_bounds": bubble_bounds,
         "message_horizontal_scroll_maxima": code_scroll_maxima,
@@ -1309,7 +1301,7 @@ def _main_window_screen_record(
     name = f"main_window_dock_420_{state}"
     filename = name.replace("_", "-") + ".png"
     _settle_layout(app, window)
-    bubbles = _layout_bubbles(panel)
+    bubbles = human_evidence.visible_message_bubbles(panel)
     summary_label = window.findChild(QLabel, "DataSummaryEmpty")
     checks = {
         "real_main_window_visible": window.isVisible(),
@@ -2292,7 +2284,7 @@ def _capture_scenario(
             if scrollbar is not None:
                 scrollbar.setValue(scrollbar.maximum())
                 app.processEvents()
-        bubbles = _layout_bubbles(panel)
+        bubbles = human_evidence.visible_message_bubbles(panel)
         evidence = _screen_evidence(panel, spec, bubbles)
         path = output_dir / spec.filename
         capture = _capture_widget(

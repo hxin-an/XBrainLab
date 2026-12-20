@@ -45,9 +45,7 @@ def _dispose(qapp: QApplication, widget) -> None:
     prepare_for_shutdown = getattr(widget, "prepare_for_shutdown", None)
     if callable(prepare_for_shutdown):
         prepare_for_shutdown()
-    widget.close()
-    widget.deleteLater()
-    qapp.processEvents()
+    dispose_capture_widget(qapp, widget)
 
 
 @contextmanager
@@ -488,9 +486,8 @@ def test_training_setting_reserves_stylesheet_combo_chrome(qapp) -> None:
             )
             for index in range(dialog.evaluation_combo.count())
         )
-        assert dialog.evaluation_combo.width() >= (
-            widest + dialog._COMBO_HORIZONTAL_CHROME_FALLBACK
-        )
+        # Reserve 64 logical pixels for the arrow and stylesheet padding.
+        assert dialog.evaluation_combo.width() >= widest + 64
         evaluation = _evaluation_geometry(dialog)
 
     assert evaluation["input_text_clipped"] is False

@@ -11,9 +11,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.evidence_io import write_json_atomic
+from scripts.dev.evidence_io import file_sha256, write_json_atomic
 from scripts.validation.moabb_user_journeys.registry import REPO_ROOT
-from scripts.validation.moabb_user_journeys.storage import file_sha256
 
 SCHEMA_VERSION = "1.0.0"
 ARTIFACT_TYPE = "xbrainlab.moabb_qt_user_journey_capture"
