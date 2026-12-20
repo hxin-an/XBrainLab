@@ -116,15 +116,15 @@ class InterpretationSessionCheckpoint:
         )
 
 
+@dataclass(slots=True, repr=False, eq=False)
 class StagedInterpretationSessionState:
     """Transfer detached session dictionaries exactly once."""
 
-    __slots__ = ("_checkpoint",)
+    _checkpoint: InterpretationSessionCheckpoint | None
 
-    def __init__(self, checkpoint: InterpretationSessionCheckpoint) -> None:
-        if not isinstance(checkpoint, InterpretationSessionCheckpoint):
+    def __post_init__(self) -> None:
+        if not isinstance(self._checkpoint, InterpretationSessionCheckpoint):
             raise TypeError("checkpoint must be InterpretationSessionCheckpoint")
-        self._checkpoint: InterpretationSessionCheckpoint | None = checkpoint
 
     def take(self) -> InterpretationSessionCheckpoint:
         checkpoint = self._checkpoint
@@ -151,15 +151,18 @@ class DataInterpretationSessionState:
         self._owner = object()
         self._session = InterpretationSessionCheckpoint()
 
+    def _advance(self, **changes: Any) -> None:
+        """Even a same-value edit invalidates outstanding preparations."""
+        self._session = replace(
+            self._session,
+            session_revision=self._session.session_revision + 1,
+            **changes,
+        )
+
     def next_id(self, prefix: str) -> str:
         """Return the next lifecycle identifier for a Data Interpretation object."""
-        session = self._session
-        counter = session.interpretation_counter + 1
-        self._session = replace(
-            session,
-            interpretation_counter=counter,
-            session_revision=session.session_revision + 1,
-        )
+        counter = self._session.interpretation_counter + 1
+        self._advance(interpretation_counter=counter)
         return f"{prefix}-{counter}"
 
     def checkpoint_session_state(self) -> InterpretationSessionCheckpoint:
@@ -169,8 +172,15 @@ class DataInterpretationSessionState:
     def bids_index(self, review_id: str) -> BidsDatasetIndex | None:
         return self._session.bids_indexes.get(review_id)
 
+    def latest_candidate_for_scan(
+        self, scan_id: str | None
+    ) -> InterpretationCandidate | None:
+        """Only the latest candidate of the same scan can supply cached identities."""
+        candidate = self._latest_candidate()
+        return candidate if candidate and candidate.scan_id == scan_id else None
+
     def stage_command(self, command: Command) -> StagedInterpretationSessionState:
-        """Detach just the selected inputs. Archived reviews stay with the session."""
+        """Copy only the selected review inputs. Never copy archived payloads."""
         current = self._session
         work = InterpretationSessionCheckpoint(
             session_revision=current.session_revision,
@@ -180,10 +190,7 @@ class DataInterpretationSessionState:
         )
         if isinstance(command, PreviewInterpretationCommand):
             scan_id = command.scan_id or current.latest_scan_id
-            # Only the latest candidate of the same scan can supply cached identities.
-            candidate = self._latest_candidate()
-            if candidate and candidate.scan_id != scan_id:
-                candidate = None
+            candidate = self.latest_candidate_for_scan(scan_id)
         elif isinstance(
             command, (ApplyInterpretationCommand, ValidateInterpretationCommand)
         ):
@@ -191,10 +198,10 @@ class DataInterpretationSessionState:
             candidate = current.candidates.get(key) if key else None
             scan_id = None
             if candidate and isinstance(command, ApplyInterpretationCommand):
-                key = candidate.candidate_id
                 scan_id = candidate.scan_id
-                if key in current.validation_decisions:
-                    work.validation_decisions[key] = current.validation_decisions[key]
+                decision = current.validation_decisions.get(candidate.candidate_id)
+                if decision is not None:
+                    work.validation_decisions[candidate.candidate_id] = decision
                 work = replace(work, recipe=current.recipe)
         else:
             return StagedInterpretationSessionState(work)
@@ -203,47 +210,43 @@ class DataInterpretationSessionState:
             work.scans[scan_id] = current.scans[scan_id]
         if candidate:
             work.candidates[candidate.candidate_id] = candidate
-            explicit_validation = (
-                isinstance(command, ValidateInterpretationCommand)
-                and command.candidate_id
-            )
-            if (
-                not explicit_validation
-                and candidate.candidate_id == current.latest_candidate_id
+            # Validation by explicit ID needs no preview, even for the latest review.
+            if candidate.candidate_id == current.latest_candidate_id and (
+                not isinstance(command, ValidateInterpretationCommand)
+                or not command.candidate_id
             ):
                 work = replace(work, preview=current.preview)
         return StagedInterpretationSessionState(work.detached())
 
     def publish_command(
-        self, command: Command, staged: InterpretationSessionCheckpoint
+        self, command: Command, work: InterpretationSessionCheckpoint
     ) -> InterpretationSessionCheckpoint:
-        """Merge only command outputs, preserving displaced maps for rollback."""
+        """Merge command outputs and retain the displaced maps for rollback."""
         current = self._session
         merged = replace(
             current,
-            session_revision=staged.session_revision,
-            interpretation_counter=staged.interpretation_counter,
+            session_revision=work.session_revision,
+            interpretation_counter=work.interpretation_counter,
             validation_decisions=current.validation_decisions
-            | staged.validation_decisions,
+            | work.validation_decisions,
         )
         if isinstance(command, ApplyInterpretationCommand):
             # Applying an older ID must not displace a newer pending preview.
             merged = replace(
                 merged,
-                applied=staged.applied,
+                applied=work.applied,
                 edited_import=None,
-                candidates=current.candidates | staged.candidates,
-                preview=staged.preview or current.preview,
+                candidates=current.candidates | work.candidates,
+                preview=work.preview or current.preview,
             )
-        elif staged.scans:
-            # Catalog-only discovery and validation publish no scan or preview.
+        elif not isinstance(command, ValidateInterpretationCommand):
             merged = replace(
                 merged,
-                scans=current.scans | staged.scans,
-                bids_indexes=staged.bids_indexes,
-                candidates=current.candidates | staged.candidates,
-                latest_scan_id=staged.latest_scan_id,
-                preview=staged.preview,
+                scans=current.scans | work.scans,
+                bids_indexes=work.bids_indexes,
+                candidates=current.candidates | work.candidates,
+                latest_scan_id=work.latest_scan_id,
+                preview=work.preview,
             )
         return self.publish_staged_session_state(merged)
 
@@ -263,10 +266,10 @@ class DataInterpretationSessionState:
             raise TypeError("identity must be InterpretationSessionIdentity")
         return identity == self.session_identity()
 
-    def stage_session_state(self) -> InterpretationSessionCheckpoint:
-        """Detach the complete session dictionaries for an ownership transfer."""
+    def stage_session_state(self) -> StagedInterpretationSessionState:
+        """Detach a completed preparation for one publication."""
         with self.transfer_session_state() as checkpoint:
-            return checkpoint
+            return StagedInterpretationSessionState(checkpoint)
 
     @contextmanager
     def transfer_session_state(self) -> Iterator[InterpretationSessionCheckpoint]:
@@ -297,12 +300,10 @@ class DataInterpretationSessionState:
     ) -> None:
         """Store a scan result and make it the latest review source."""
         self._session.scans[scan.scan_id] = scan
-        self._session = replace(
-            self._session,
+        self._advance(
             latest_scan_id=scan.scan_id,
             bids_indexes=self._session.with_index(index, scan.scan_id),
             preview=None,
-            session_revision=self._session.session_revision + 1,
         )
 
     def record_preview(
@@ -327,12 +328,10 @@ class DataInterpretationSessionState:
         if decision is not None:
             session.validation_decisions[key] = decision
         session.candidates[key] = candidate
-        self._session = replace(
-            session,
+        self._advance(
             latest_scan_id=candidate.scan_id,
             preview=preview,
             bids_indexes=bindings,
-            session_revision=session.session_revision + 1,
         )
 
     def record_validation(
@@ -342,18 +341,13 @@ class DataInterpretationSessionState:
     ) -> None:
         """Store a validation decision for a candidate."""
         self._session.validation_decisions[candidate_id] = decision
-        self._session = replace(
-            self._session,
-            session_revision=self._session.session_revision + 1,
-        )
+        self._advance()
 
     def record_applied(self, applied: AppliedInterpretation) -> None:
         """Store an applied interpretation as downstream workflow truth."""
-        self._session = replace(
-            self._session,
+        self._advance(
             edited_import=None,
             applied=applied,
-            session_revision=self._session.session_revision + 1,
         )
 
     def record_recipe(
@@ -366,11 +360,9 @@ class DataInterpretationSessionState:
         """Keep the original artifact path for every reloaded scan."""
         if reloaded_scan_id and recipe_path:
             self._session.recipe_paths_by_scan[reloaded_scan_id] = recipe_path
-        self._session = replace(
-            self._session,
+        self._advance(
             recipe=recipe,
             latest_recipe_path=recipe_path or None,
-            session_revision=self._session.session_revision + 1,
         )
 
     def reloaded_recipe_path(self, scan_id: str) -> str | None:
@@ -441,21 +433,19 @@ class DataInterpretationSessionState:
         candidate = self._latest_candidate()
         preview = self._session.preview
         decision = (
-            self._session.validation_decisions.get(self._session.latest_candidate_id)
-            if self._session.latest_candidate_id
+            self._session.validation_decisions.get(preview.candidate_id)
+            if preview
             else None
         )
         applied = self._session.applied
         # A new scan has no decisions. Never fall back to the previous
         # import's class map while the next review is pending.
-        current = (
-            scan is None
-            if candidate is None
-            else (
-                applied is not None and candidate.candidate_id == applied.candidate_id
-            )
-        )
-        applied_review = applied if current else None
+        applied_review = applied
+        if candidate is not None:
+            if applied and candidate.candidate_id != applied.candidate_id:
+                applied_review = None
+        elif scan is not None:
+            applied_review = None
         warnings = preview or scan
         actions = decision if decision and decision.action_items else preview
         candidate_review = None if applied_review else candidate
@@ -578,9 +568,7 @@ class DataInterpretationSessionState:
         try:
             return self._record_label_import_transaction(applied, plan, target_files)
         except Exception:
-            self._session = replace(
-                self._session, session_revision=self._session.session_revision + 1
-            )
+            self._advance()
             raise
 
     def _record_label_import_transaction(
@@ -608,8 +596,7 @@ class DataInterpretationSessionState:
                 resource_preflight=preview.resource_preflight,
             )
 
-        self._session = replace(
-            session,
+        self._advance(
             candidates={**session.candidates, updated.candidate_id: updated},
             validation_decisions={
                 **session.validation_decisions,
@@ -621,7 +608,6 @@ class DataInterpretationSessionState:
                 validation_decision=decision.decision,
                 confirmations=list(applied.confirmations),
             ),
-            session_revision=session.session_revision + 1,
         )
         return draft.label_imports[-1]
 

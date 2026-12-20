@@ -139,79 +139,16 @@ def _assert_annotations(raw, onsets, durations, names):
     assert list(annotations.description) == names
 
 
-def _check_timestamp_import(
-    eeg_path, label_path, *, sfreq, placement, samples, onsets, duration
-):
-    raw = _minimal_raw(eeg_path, sfreq=sfreq)
-    service, _ = _recording_service(raw)
-    choices = {
-        "label_carrier_choices": {
-            str(label_path): {
-                **placement,
-                "granularity": "trial",
-                "value_decisions": class_value_decisions(
-                    {"left": "left hand", "right": "right hand"}
-                ),
-            }
-        }
-    }
-    apply_result = _apply_preview(
-        service, eeg_path.parent, PreviewInterpretationCommand(choices=choices)
-    )
-    assert apply_result.ok is True
-    assert apply_result.diagnostics["label_apply"]["status"] == "applied"
-    events, event_id = raw.get_event_list()
-    np.testing.assert_array_equal(
-        events,
-        np.array([[samples[0], 0, 1], [samples[1], 0, 2]]),
-    )
-    assert event_id == {"left hand": 1, "right hand": 2}
-    _assert_annotations(raw, onsets, [duration, duration], ["left hand", "right hand"])
-    assert raw.is_labels_imported() is True
-    assert apply_result.state.interpretation.label_import_count == 1
-    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
-    assert (
-        "label_import:timestamp:1"
-        in apply_result.diagnostics["applied_interpretation"]["recipe_trace"]
-    )
-
-
-def test_apply_interpretation_applies_reviewed_timestamp_label_carrier(tmp_path):
-    source_dir, eeg_path = _source(
-        tmp_path, "reviewed_bids_events", "sub-01_task-mi_raw.fif"
-    )
-    events_path = source_dir / "events.tsv"
-    events_path.write_text(
-        "onset\tduration\ttrial_type\n0.5\t0.1\tleft\n1.5\t0.1\tright\n",
-        encoding="utf-8",
-    )
-    _check_timestamp_import(
-        eeg_path,
-        events_path,
-        sfreq=100.0,
-        placement={
-            "label_field": "trial_type",
-            "anchor": "onset",
-            "time_model": "seconds",
-        },
-        samples=(50, 150),
-        onsets=(0.5, 1.5),
-        duration=0.1,
-    )
-
-
-def test_apply_interpretation_converts_sample_index_csv_labels_to_seconds(tmp_path):
-    source_dir, eeg_path = _source(tmp_path, "reviewed_csv_sample_index")
-    labels_path = source_dir / "A01T_events.csv"
-    labels_path.write_text(
-        "sample,duration,label\n128,64,left\n256,64,right\n",
-        encoding="utf-8",
-    )
-    _check_timestamp_import(
-        eeg_path,
-        labels_path,
-        sfreq=128.0,
-        placement={
+@pytest.mark.parametrize(
+    "sample_index", [False, True], ids=["seconds-tsv", "samples-csv"]
+)
+def test_timestamp_labels_align_samples_seconds_and_durations(tmp_path, sample_index):
+    if sample_index:
+        path = tmp_path / "A01T_events.csv"
+        path.write_text(
+            "sample,duration,label\n128,64,left\n256,64,right\n", encoding="utf-8"
+        )
+        placement = {
             "label_field": "label",
             "anchor": "sample",
             "duration_field": "duration",
@@ -219,10 +156,47 @@ def test_apply_interpretation_converts_sample_index_csv_labels_to_seconds(tmp_pa
             "time_model": "sample_index",
             "sample_index_base": "zero_based",
             "sample_index_origin": "recording_relative",
-        },
-        samples=(128, 256),
-        onsets=(1.0, 2.0),
-        duration=0.5,
+        }
+        sfreq, samples, onsets, duration = 128.0, (128, 256), (1.0, 2.0), 0.5
+    else:
+        path = tmp_path / "events.tsv"
+        path.write_text(
+            "onset\tduration\ttrial_type\n0.5\t0.1\tleft\n1.5\t0.1\tright\n",
+            encoding="utf-8",
+        )
+        placement = {
+            "label_field": "trial_type",
+            "anchor": "onset",
+            "time_model": "seconds",
+        }
+        sfreq, samples, onsets, duration = 100.0, (50, 150), (0.5, 1.5), 0.1
+
+    eeg = tmp_path / "sub-01_task-mi_raw.fif"
+    _minimal_raw(eeg, sfreq=sfreq).get_mne().save(eeg, verbose=False)
+    placement["granularity"] = "trial"
+    placement["value_decisions"] = class_value_decisions(
+        {"left": "left hand", "right": "right hand"}
+    )
+    preview = PreviewInterpretationCommand(
+        choices={"label_carrier_choices": {str(path): placement}}
+    )
+    with closing(ApplicationService()) as service:
+        applied = _apply_preview(service, tmp_path, preview)
+        assert applied.ok, applied.message
+        [raw] = service.study.data_manager.loaded_data_list
+        events, event_id = raw.get_event_list()
+        np.testing.assert_array_equal(events, [[samples[0], 0, 1], [samples[1], 0, 2]])
+        assert event_id == {"left hand": 1, "right hand": 2}
+        _assert_annotations(
+            raw, onsets, [duration, duration], ["left hand", "right hand"]
+        )
+        assert raw.is_labels_imported()
+    assert applied.diagnostics["label_apply"]["status"] == "applied"
+    assert applied.state.interpretation.label_import_count == 1
+    assert applied.state.interpretation.label_imports[0]["mode"] == "timestamp"
+    assert (
+        "label_import:timestamp:1"
+        in applied.diagnostics["applied_interpretation"]["recipe_trace"]
     )
 
 
@@ -278,12 +252,12 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
     source_dir = tmp_path / "reviewed_bids_multi_events"
     source_dir.mkdir()
     choices = {}
-    recordings = {}
+    paths = []
     for run, onset, side in [(1, 0.5, "left"), (2, 1.5, "right")]:
         stem = f"sub-01_task-mi_run-{run}"
         eeg = source_dir / f"{stem}_raw.fif"
         events = source_dir / f"{stem}_events.tsv"
-        eeg.write_bytes(b"not loaded during scan")
+        _minimal_raw(eeg).get_mne().save(eeg, verbose=False)
         events.write_text(
             f"onset\tduration\ttrial_type\n{onset}\t0.1\t{side}\n", encoding="utf-8"
         )
@@ -294,15 +268,18 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
             "granularity": "trial",
             "value_decisions": class_value_decisions({side: f"{side} hand"}),
         }
-        recordings[str(eeg)] = _minimal_raw(eeg)
-    service, _ = _recording_service(recordings)
+        paths.append(str(eeg))
+    service = ApplicationService()
     preview = PreviewInterpretationCommand(choices={"label_carrier_choices": choices})
     result = _apply_preview(service, source_dir, preview)
     assert result.ok is True
     assert result.diagnostics["label_apply"]["status"] == "applied"
     assert result.diagnostics["label_apply"]["success_count"] == 2
     for raw, sample, name in zip(
-        recordings.values(), [50, 150], ["left hand", "right hand"], strict=True
+        service.study.data_manager.loaded_data_list,
+        [50, 150],
+        ["left hand", "right hand"],
+        strict=True,
     ):
         events, event_id = raw.get_event_list()
         np.testing.assert_array_equal(events, [[sample, 0, 1]])
@@ -310,7 +287,7 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
         assert raw.is_labels_imported() is True
     assert result.state.interpretation.label_import_count == 1
     assert result.state.interpretation.label_imports[0]["file_mapping"] == dict(
-        zip(recordings, choices, strict=True)
+        zip(paths, choices, strict=True)
     )
 
 
@@ -571,16 +548,15 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
 def test_apply_interpretation_honors_interval_end_field(
     tmp_path,
 ):
-    source_dir, eeg_path = _source(tmp_path, "reviewed_interval_end", "session.fif")
-    label_path = source_dir / "events.tsv"
+    eeg_path = tmp_path / "session_raw.fif"
+    _minimal_raw(eeg_path).get_mne().save(eeg_path, verbose=False)
+    label_path = tmp_path / "events.tsv"
     label_path.write_text(
         "onset\tend\tlabel\n0.1\t0.6\tleft\n1.0\t1.4\tright\n",
         encoding="utf-8",
     )
-    raw = _minimal_raw(eeg_path)
-    service, _ = _recording_service(raw)
-
-    scan_result = service.execute(ScanSourceCommand(source_path=str(source_dir)))
+    service = ApplicationService()
+    scan_result = service.execute(ScanSourceCommand(source_path=str(tmp_path)))
     preview = _trial_preview(
         label_path,
         label_field="label",
@@ -593,7 +569,8 @@ def test_apply_interpretation_honors_interval_end_field(
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
 
     assert scan_result.diagnostics["scan_result"]["source_kind"] == "folder"
-    assert apply_result.ok is True
+    assert apply_result.ok, apply_result.message
+    [raw] = service.study.data_manager.loaded_data_list
     events, event_id = raw.get_event_list()
     np.testing.assert_array_equal(
         events,

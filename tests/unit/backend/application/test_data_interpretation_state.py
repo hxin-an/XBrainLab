@@ -203,7 +203,7 @@ def test_staged_session_transfer_clears_old_owner_and_publishes_new_owner() -> N
     state.record_scan(scan)
 
     source_identity = state.session_identity()
-    staged = state.stage_session_state()
+    staged = state.stage_session_state().take()
     assert not state.session_identity_is_current(source_identity)
     published = _state()
     published.publish_staged_session_state(staged)

@@ -22,6 +22,7 @@ from tests.unit.backend.application.interpretation_service_support import (
 )
 from tests.unit.backend.load_data.interpretation_fixtures import (
     brainvision_integrity_fixture,
+    write_bids_run,
 )
 from XBrainLab.backend.application import (
     data_interpretation_resources as resources,
@@ -47,6 +48,7 @@ from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     PreparedCommandBoundary,
 )
+from XBrainLab.backend.load_data.bids_dataset_index import BidsDatasetIndex
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
 )
@@ -99,6 +101,34 @@ def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
         service.commit_prepared_interpretation_discovery(prepared)
 
     assert service.state.checkpoint_session_state() == committed
+
+
+def test_review_detaches_choices_and_published_diagnostics(tmp_path):
+    eeg = tmp_path / "subject.bdf"
+    eeg.write_bytes(b"stable EEG header")
+    service = _service()
+    metadata = {"session": "reviewed"}
+    command = ReviewInterpretationCommand(
+        source_path=str(eeg), choices={"metadata_overrides": {eeg.name: metadata}}
+    )
+    plan = service.begin_interpretation_discovery(
+        command,
+        application_boundary=PreparedCommandBoundary(
+            0, 0, ApplicationStateSnapshot.empty()
+        ),
+    )
+    metadata["session"] = "changed after admission"
+    prepared = service.prepare_interpretation_discovery(plan)
+    with pytest.raises(RuntimeError, match="already transferred"):
+        service.prepare_interpretation_discovery(plan)
+
+    payload = _payload(service.commit_prepared_interpretation_discovery(prepared))
+    assert payload["preview"]["metadata_preview"][0]["session"]["value"] == "reviewed"
+    review = service.current_review()
+    payload["preview"]["metadata_preview"].clear()
+    payload["candidate"]["choices"].clear()
+    payload["resource_preflight"].clear()
+    assert service.current_review() == review
 
 
 def test_discovery_commit_validates_cache_payload_before_live_publication(
@@ -436,6 +466,35 @@ def test_current_review_returns_exact_serialized_review_without_rescanning(
     assert review["candidate"] == payload["candidate"]
     assert review["preview"] == payload["preview"]
     assert review["validation_decision"] == payload["validation_decision"]
+
+
+def test_first_bids_preview_checks_the_cached_directory_snapshot_once(
+    tmp_path, monkeypatch
+):
+    for run in (1, 2, 3):
+        write_bids_run(tmp_path, run=run, event_rows=[("0.1", "0.1", "left")])
+    service = _service()
+    scan = ScanSourceCommand(source_path=str(tmp_path), source_hint="bids")
+    run_discovery(service, scan)
+    checks = []
+    verify = BidsDatasetIndex.is_current
+
+    def observe(index, **kwargs):
+        checks.append(index)
+        return verify(index, **kwargs)
+
+    monkeypatch.setattr(BidsDatasetIndex, "is_current", observe)
+    preview = _discovery_payload(service, PreviewInterpretationCommand())
+    assert preview["resource_preflight"]["admission_cache_reused"] is True
+    assert len(checks) == 1
+
+    # An additional run must still invalidate the candidate at validation.
+    write_bids_run(tmp_path, run=4, event_rows=[("0.2", "0.1", "right")])
+    result = _discovery_payload(service, ValidateInterpretationCommand())
+    assert any(
+        "structure changed" in reason
+        for reason in result["validation_decision"]["blocked_reasons"]
+    )
 
 
 def test_new_scan_avoids_copying_history_but_keeps_old_candidate_addressable(

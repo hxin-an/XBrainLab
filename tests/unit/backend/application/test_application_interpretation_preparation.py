@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +11,6 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     _review_replacement,
-    _use_test_raw_factory,
 )
 from tests.unit.backend.application.interpretation_test_support import (
     _pause_import_step,
@@ -242,7 +241,6 @@ def test_apply_rejects_source_changed_after_its_final_hash(
     study = Study()
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
-    _use_test_raw_factory(service)
     command = _replacement_command(service, eeg)
     original_hash = content_identity._stable_stream_sha256
     hashed = []
@@ -288,7 +286,7 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
 ) -> None:
     from XBrainLab.backend.application.data_interpretation_apply_preparation import (
         SourceFileBoundary,
-        capture_source_file_boundaries,
+        guard_reviewed_sources,
     )
 
     eeg_path = tmp_path / "subject01_run1_raw.fif"
@@ -302,10 +300,8 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     candidate = service.interpretation.state.resolve_candidate(candidate_id)
     initial_stat = eeg_path.stat()
     # Replay one stale file identity so only the final digest can catch the edit.
-    with ExitStack() as parents:
-        (untrusted_stat_boundary,), _ = capture_source_file_boundaries(
-            candidate.content_identity, parents
-        )
+    with guard_reviewed_sources(candidate) as (untrusted_stat_boundary,):
+        assert untrusted_stat_boundary.file_bytes == len(reviewed_bytes)
     with monkeypatch.context() as patcher:
         patcher.setattr(
             SourceFileBoundary,

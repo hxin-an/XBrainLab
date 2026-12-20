@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from json import dumps as json_dumps
-from json import loads as json_loads
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
@@ -191,42 +189,15 @@ class PreparedInterpretationDiscovery:
     """Detached review state and caches ready for one guarded publication."""
 
     plan: InterpretationDiscoveryPlan
-    message: str
-    diagnostics_json: str
     safe_preview_admissions: tuple[tuple[_AdmissionKey, _PreviewResourceAdmission], ...]
     _staged_state: StagedInterpretationSessionState
+    _response: tuple[str, dict[str, Any]] = field(repr=False)
 
-    @classmethod
-    def create(
-        cls,
-        *,
-        plan: InterpretationDiscoveryPlan,
-        staged_state: StagedInterpretationSessionState,
-        message: str,
-        diagnostics: dict[str, Any],
-        safe_preview_admissions: dict[_AdmissionKey, _PreviewResourceAdmission],
-    ) -> PreparedInterpretationDiscovery:
-        normalized_message = str(message).strip()
-        if not normalized_message:
-            raise ValueError("prepared discovery message cannot be empty")
-        return cls(
-            plan=plan,
-            message=normalized_message,
-            diagnostics_json=json_dumps(
-                diagnostics,
-                sort_keys=True,
-                separators=(",", ":"),
-            ),
-            safe_preview_admissions=tuple(safe_preview_admissions.items()),
-            _staged_state=staged_state,
-        )
-
-    def handler_result(self) -> tuple[str, dict[str, Any]]:
-        return self.message, json_loads(self.diagnostics_json)
-
-    def take_staged_state(self) -> InterpretationSessionCheckpoint:
-        """Transfer isolated publication ownership to the live session."""
-        return self._staged_state.take()
+    def take(
+        self,
+    ) -> tuple[InterpretationSessionCheckpoint, tuple[str, dict[str, Any]]]:
+        """Release the detached response only once, together with its review."""
+        return self._staged_state.take(), self._response
 
 
 __all__ = [

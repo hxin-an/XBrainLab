@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -62,7 +62,7 @@ class SourceFileBoundary:
         *,
         role: str,
         sha256: str,
-        file_bytes: int,
+        file_bytes: object,
     ) -> SourceFileBoundary:
         path = Path(raw_path).expanduser().resolve(strict=True)
         stat = path.stat()
@@ -245,67 +245,64 @@ def _parser_links(header: Path, reviewed: list[str]) -> dict[str, tuple[int, int
     return eeglab_dependency_links(header, reviewed)
 
 
-def capture_source_file_boundaries(
-    content_identity: Mapping[str, Any], parents: ExitStack
-) -> tuple[tuple[SourceFileBoundary, ...], Callable[[], None]]:
-    """Bind reviewed digests to file identities before loading any recordings."""
-    files = content_identity.get("files")
-    if not isinstance(files, list):
-        return (), lambda: None
-    rows = sorted(
-        (
-            item
-            for item in files
-            if isinstance(item, Mapping) and str(item.get("path") or "").strip()
-        ),
-        key=lambda item: str(item.get("path") or ""),
-    )
-    try:
-        # A restored parent leaves file timestamps and digests intact.
-        # String keys preserve distinct names on case-sensitive Windows shares.
-        links: dict[str, tuple[int, int, int]] = {}
-        for binding in content_identity.get("parser_dependencies", ()):
-            owned_work_checkpoint("Preparing EEG import")
-            aliases = _parser_links(Path(binding["path"]), binding["dependencies"])
-            for link, version in aliases.items():
-                links.setdefault(link, version)
+def _reviewed_files(identity: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    rows = identity.get("files")
+    if not isinstance(rows, list):
+        return []
+    return [
+        item
+        for item in rows
+        if isinstance(item, Mapping) and str(item.get("path") or "").strip()
+    ]
 
-        folders = chain(
-            _source_folders(rows), (str(Path(link).parent) for link in links)
-        )
-        moved = guard_source_directories(folders, parents, links=map(Path, links))
-        boundaries = tuple(_capture_source_identity_row(item) for item in rows)
-    except (OSError, FilesystemIdentityError, TypeError, ValueError) as exc:
-        raise PreconditionError(
-            "A reviewed import resource became unavailable before apply commit.",
-            diagnostics={
-                "code": "interpretation_apply_resource_unavailable",
-                "state_preserved": True,
-            },
-        ) from exc
 
-    def ensure_current() -> None:
+@contextmanager
+def guard_reviewed_sources(
+    candidate: InterpretationCandidate,
+) -> Iterator[tuple[SourceFileBoundary, ...]]:
+    """Keep every parent and parser link guarded through loading and the final hash."""
+    identity = candidate.content_identity
+    rows = sorted(_reviewed_files(identity), key=lambda item: str(item["path"]))
+    with ExitStack() as parents:
+        try:
+            # String keys preserve distinct names on case-sensitive Windows shares.
+            links: dict[str, tuple[int, int, int]] = {}
+            for binding in identity.get("parser_dependencies", ()):
+                owned_work_checkpoint("Preparing EEG import")
+                aliases = _parser_links(Path(binding["path"]), binding["dependencies"])
+                for link, version in aliases.items():
+                    links.setdefault(link, version)
+            folders = chain(
+                _source_folders(rows), (str(Path(link).parent) for link in links)
+            )
+            moved = guard_source_directories(folders, parents, links=map(Path, links))
+            boundaries = tuple(
+                SourceFileBoundary.capture(
+                    str(row["path"]),
+                    role=str(row.get("role") or ""),
+                    sha256=str(row.get("sha256") or ""),
+                    file_bytes=row.get("file_bytes"),
+                )
+                for row in rows
+            )
+        except (OSError, FilesystemIdentityError, TypeError, ValueError) as exc:
+            # Prefer actionable missing or resized input diagnostics when available.
+            candidate.verify_content()
+            raise PreconditionError(
+                "A reviewed import resource became unavailable before apply commit.",
+                diagnostics={
+                    "code": "interpretation_apply_resource_unavailable",
+                    "state_preserved": True,
+                },
+            ) from exc
+
+        yield boundaries
+
         try:
             if moved() or any(entry_version(Path(p)) != v for p, v in links.items()):
                 raise _source_resource_changed()
         except OSError as exc:
             raise _source_resource_changed() from exc
-
-    return boundaries, ensure_current
-
-
-def _capture_source_identity_row(
-    item: Mapping[str, Any],
-) -> SourceFileBoundary:
-    file_bytes = item.get("file_bytes")
-    if type(file_bytes) is not int:
-        raise ValueError("Verified source byte count is invalid.")
-    return SourceFileBoundary.capture(
-        str(item.get("path") or ""),
-        role=str(item.get("role") or ""),
-        sha256=str(item.get("sha256") or ""),
-        file_bytes=file_bytes,
-    )
 
 
 def _source_resource_changed() -> PreconditionError:
@@ -343,20 +340,14 @@ def assert_source_content_boundaries_match(
     observed: tuple[SourceFileBoundary, ...],
 ) -> None:
     """Reject a prepared payload not bound to every reviewed SHA-256 digest."""
-    files = expected_identity.get("files")
-    expected = (
-        sorted(
-            (
-                str(item.get("path") or ""),
-                str(item.get("role") or ""),
-                str(item.get("sha256") or "").strip().lower(),
-                item.get("file_bytes"),
-            )
-            for item in files
-            if isinstance(item, Mapping) and str(item.get("path") or "").strip()
+    expected = sorted(
+        (
+            str(item["path"]),
+            str(item.get("role") or ""),
+            str(item.get("sha256") or "").strip().lower(),
+            item.get("file_bytes"),
         )
-        if isinstance(files, list)
-        else []
+        for item in _reviewed_files(expected_identity)
     )
     actual = sorted(
         (item.path, item.role, item.sha256, item.file_bytes) for item in observed

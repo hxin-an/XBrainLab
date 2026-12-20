@@ -106,7 +106,10 @@ class ReviewPreparation:
                 else self._prepare_scan_source(command)
             )
         if isinstance(command, ReviewInterpretationCommand):
-            return self._prepare_review_interpretation(command)
+            request = resources.PreviewRequest(command, command.choices)
+            scan, admission = self._scan_after_resource_preflight(command, request)
+            owned_work_checkpoint("Preparing interpretation candidate")
+            return self._finish_review(scan, admission, request)
         if isinstance(command, PreviewInterpretationCommand):
             return self._prepare_preview_interpretation(command)
         return self._prepare_validate_interpretation(command)
@@ -162,20 +165,6 @@ class ReviewPreparation:
             },
         )
 
-    def _prepare_review_interpretation(
-        self,
-        command: ReviewInterpretationCommand,
-    ) -> tuple[str, dict[str, Any]]:
-        """Build and validate a review in the detached session."""
-        scan, admission = self._scan_after_resource_preflight(
-            request=resources.PreviewRequest(command, command.choices),
-            source_path=command.source_path,
-            source_hint=command.source_hint,
-            label_sources=command.label_sources,
-        )
-        owned_work_checkpoint("Preparing interpretation candidate")
-        return self._finish_review(scan, admission, command.choices)
-
     def _prepare_preview_interpretation(
         self,
         command: PreviewInterpretationCommand,
@@ -183,79 +172,67 @@ class ReviewPreparation:
         """Build one preview in the detached session."""
         scan = self.state.resolve_scan(command.scan_id)
         request = resources.PreviewRequest(command, command.choices, scan.scan_id)
-        replace_scan = False
-        selected_eeg_files = resources.resolved_paths(
+        selected = resources.resolved_paths(
             selected_eeg_paths(command.choices).values()
         )
-        scanned_eeg_files = resources.resolved_paths(scan.eeg_files)
-        selected_scope_changed = not selected_eeg_files.issubset(scanned_eeg_files)
-        scan_index = self.state.bids_index(scan.scan_id)
+        scanned = resources.resolved_paths(scan.eeg_files)
+        index = self.state.bids_index(scan.scan_id)
+        # Only reusing materialized metadata needs a live index here. Initial
+        # materialization validates its directory snapshot during cache admission.
         if (
-            not scan.bids.get("metadata_materialized")
-            or selected_scope_changed
-            or (
-                scan.bids.get("is_bids")
-                and (scan_index is None or not scan_index.is_current())
+            scan.bids.get("metadata_materialized")
+            and selected <= scanned
+            and (
+                not scan.bids.get("is_bids")
+                or (index is not None and index.is_current())
             )
         ):
-            # Keep discovery available when the preview selects a subset.
-            replace_scan = not (
-                selected_eeg_files
-                and scanned_eeg_files
-                and selected_eeg_files != scanned_eeg_files
-            )
-            cached_materialization = self._materialize_cached_bids_scan(
-                scan=scan,
-                choices=command.choices,
-            )
-            if cached_materialization is not None:
-                scan, admission = cached_materialization
-            else:
-                scan, admission = self._scan_after_resource_preflight(
-                    previous_scan=scan,
-                    source_path=scan.source_path,
-                    source_hint=scan.source_hint,
-                    label_sources=list(scan.label_sources),
-                    request=request,
-                )
-        else:
             admission = resources.admit_preview(
                 self.admissions,
-                self.receipts[request.command.name],
+                self.receipts[command.name],
                 scan=scan,
                 request=request,
-                scope=resolve_interpretation_resource_scope(scan, command.choices),
+                scope=resolve_interpretation_resource_scope(scan, request.choices),
             )
+            return self._finish_review(scan, admission, request, replace_scan=False)
+
+        # A subset preview must not overwrite the full discovery scan.
+        refreshed, admission = self._scan_after_resource_preflight(scan, request)
         return self._finish_review(
-            scan,
+            refreshed,
             admission,
-            command.choices,
-            preview_only=True,
-            replace_scan=replace_scan,
+            request,
+            replace_scan=not (selected and scanned and selected != scanned),
         )
 
-    def _build_review_candidate(
+    def _finish_review(
         self,
         scan: ScanResult,
         admission: _PreviewResourceAdmission,
-        choices: dict[str, Any],
+        request: resources.PreviewRequest,
         *,
-        candidate_id: str,
-        recipe: ImportRecipe | None,
-    ) -> InterpretationCandidate:
+        recipe: ImportRecipe | None = None,
+        replace_scan: bool = True,
+    ) -> tuple[str, dict[str, Any]]:
+        """Use one admitted candidate for the preview, validation and stored review."""
+        candidate_id = self.state.next_id("candidate")
+        preview_id = self.state.next_id("preview")
+        previous = self.state.latest_candidate_for_scan(scan.scan_id)
+        reuse_hashes = (
+            admission.admission_cache_reused
+            and resources.stat_change_time_is_reliable()
+        )
         candidate = build_interpretation_candidate(
             candidate_id=candidate_id,
             scan=scan,
-            choices=choices,
+            choices=request.choices,
             known_label_carriers=admission.known_label_carriers,
             bids_events_json_reader=admission.bids_events_json_reader,
             resource_reader=admission.resource_reader,
             resource_scope=admission.resource_scope,
             admitted_content_identities=(
-                self._latest_admitted_content_identities(
-                    admission, expected_scan_id=scan.scan_id
-                )
-                if admission.admission_cache_reused
+                admission.admitted_identities(previous)
+                if previous and reuse_hashes
                 else None
             ),
         )
@@ -267,25 +244,6 @@ class ReviewPreparation:
                 ),
                 admission,
             )
-        return candidate
-
-    def _finish_review(
-        self,
-        scan: ScanResult,
-        admission: _PreviewResourceAdmission,
-        choices: dict[str, Any],
-        *,
-        recipe: ImportRecipe | None = None,
-        recipe_path: str = "",
-        preview_only: bool = False,
-        replace_scan: bool = True,
-    ) -> tuple[str, dict[str, Any]]:
-        """Build one preview and project the same admitted data for every review."""
-        candidate_id = self.state.next_id("candidate")
-        preview_id = self.state.next_id("preview")
-        candidate = self._build_review_candidate(
-            scan, admission, choices, candidate_id=candidate_id, recipe=recipe
-        )
         preview = build_interpretation_preview(
             preview_id=preview_id,
             candidate=candidate,
@@ -302,7 +260,7 @@ class ReviewPreparation:
         # Only a combined review validates here. Validate and Apply recheck the bytes.
         decision = (
             None
-            if preview_only
+            if isinstance(request.command, PreviewInterpretationCommand)
             else validate_interpretation_candidate(
                 candidate, recheck_content_identity=False
             )
@@ -328,7 +286,7 @@ class ReviewPreparation:
                 **payload,
             }
         self.state.record_recipe(
-            recipe, recipe_path=recipe_path, reloaded_scan_id=scan.scan_id
+            recipe, recipe_path=request.recipe_path, reloaded_scan_id=scan.scan_id
         )
         return "Interpretation recipe reloaded for review.", {
             "payload_type": "recipe_reload_preview",
@@ -359,27 +317,6 @@ class ReviewPreparation:
             },
         )
 
-    def _materialize_cached_bids_scan(
-        self,
-        *,
-        scan: ScanResult,
-        choices: dict[str, Any],
-    ) -> tuple[ScanResult, _PreviewResourceAdmission] | None:
-        """Materialize one unchanged BIDS scan without repeating discovery."""
-        if not scan.bids.get("is_bids"):
-            return None
-        scope = resolve_interpretation_resource_scope(scan, choices)
-        admission = resources.reusable_safe_admission(
-            self.admissions,
-            cache_key=resources.preview_key(scan, scope.paths),
-            scope=scope,
-        )
-        if admission is None or admission.scan_preflight_scope is None:
-            return None
-        return self._materialize_admitted_scan(
-            scan.scan_id, admission.scan_preflight_scope, admission, choices
-        )
-
     @staticmethod
     def _materialize_admitted_scan(
         scan_id: str,
@@ -404,37 +341,28 @@ class ReviewPreparation:
             ),
         )
 
-    def _latest_admitted_content_identities(
-        self,
-        admission: _PreviewResourceAdmission,
-        *,
-        expected_scan_id: str,
-    ) -> dict[str, dict[str, Any]]:
-        if not resources.stat_change_time_is_reliable():
-            return {}
-        try:
-            candidate = self.state.resolve_candidate(None)
-        except PreconditionError:
-            return {}
-        if candidate.scan_id != expected_scan_id:
-            return {}
-        return admission.admitted_identities(candidate)
-
     def _scan_after_resource_preflight(
         self,
-        *,
+        source: ScanResult | ReviewInterpretationCommand | ImportRecipe,
         request: resources.PreviewRequest,
-        source_path: str,
-        source_hint: str,
-        label_sources: list[str],
-        previous_scan: ScanResult | None = None,
     ) -> tuple[ScanResult, _PreviewResourceAdmission]:
         """Admit scan payloads and metadata before BIDS tables are parsed."""
-        scan_id = previous_scan.scan_id if previous_scan else None
         choices = request.choices
-        scope = _review_scope(
-            source_path, source_hint, label_sources, choices, previous_scan
-        )
+        previous = source if isinstance(source, ScanResult) else None
+        scan_id = previous.scan_id if previous else None
+        if previous and previous.bids.get("is_bids"):
+            # Unchanged BIDS scans may reuse the admitted metadata catalog.
+            cached_scope = resolve_interpretation_resource_scope(previous, choices)
+            cached = resources.reusable_safe_admission(
+                self.admissions,
+                cache_key=resources.preview_key(previous, cached_scope.paths),
+                scope=cached_scope,
+            )
+            if cached and cached.scan_preflight_scope:
+                return self._materialize_admitted_scan(
+                    previous.scan_id, cached.scan_preflight_scope, cached, choices
+                )
+        scope = _review_scope(source, choices)
         provisional_scan_id = scan_id or "resource-preflight"
         selection_scan = scope.selection_scan_result(scan_id=provisional_scan_id)
         selection_resource_scope = resolve_interpretation_resource_scope(
@@ -471,25 +399,19 @@ class ReviewPreparation:
             command.recipe_path
         )
         choices = choices_from_import_recipe(recipe)
-        scan, admission = self._scan_after_resource_preflight(
-            source_path=recipe.source_path,
-            source_hint=recipe.source_kind or "recipe",
-            label_sources=recipe.label_sources,
-            request=resources.PreviewRequest(
-                command,
-                choices,
-                candidate_id=recipe.recipe_id,
-                recipe_path=recipe_path,
-                recipe_scope={
-                    "stage": "source_preview",
-                    "recipe_content_sha256": digest,
-                    "recipe": recipe.to_dict(),
-                },
-            ),
+        request = resources.PreviewRequest(
+            command,
+            choices,
+            candidate_id=recipe.recipe_id,
+            recipe_path=recipe_path,
+            recipe_scope={
+                "stage": "source_preview",
+                "recipe_content_sha256": digest,
+                "recipe": recipe.to_dict(),
+            },
         )
-        return self._finish_review(
-            scan, admission, choices, recipe=recipe, recipe_path=recipe_path
-        )
+        scan, admission = self._scan_after_resource_preflight(recipe, request)
+        return self._finish_review(scan, admission, request, recipe=recipe)
 
     def _catalog(self, command: ScanSourceCommand) -> tuple[str, dict[str, Any]]:
         source_hint = str(command.source_hint).strip().casefold()
@@ -540,12 +462,17 @@ def _bids_index_for_hint(source_path: str, source_hint: str) -> BidsDatasetIndex
 
 
 def _review_scope(
-    source_path: str,
-    source_hint: str,
-    label_sources: list[str],
+    source: ScanResult | ReviewInterpretationCommand | ImportRecipe,
     choices: dict[str, Any],
-    previous_scan: ScanResult | None,
 ) -> ScanPreflightScope:
+    previous_scan = source if isinstance(source, ScanResult) else None
+    source_path = source.source_path
+    source_hint = (
+        (source.source_kind or "recipe")
+        if isinstance(source, ImportRecipe)
+        else source.source_hint
+    )
+    label_sources = list(source.label_sources)
     selected_eeg_files = list(selected_eeg_paths(choices).values())
     if str(source_hint).strip().lower() == "file" and selected_eeg_files:
         scope = discover_explicit_file_preflight_scope(

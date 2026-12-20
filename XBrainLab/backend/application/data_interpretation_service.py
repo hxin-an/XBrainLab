@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
+from json import dumps as json_dumps
+from json import loads as json_loads
 from typing import Any
 
 from XBrainLab.backend.dataset.state import (
@@ -42,8 +43,8 @@ from .data_interpretation_apply_preparation import (
     apply_to_detached_recordings,
     assert_source_content_boundaries_match,
     assert_source_file_boundaries_current,
-    capture_source_file_boundaries,
     ensure_complete_import,
+    guard_reviewed_sources,
 )
 from .data_interpretation_discovery_preparation import (
     DiscoveryCommand,
@@ -141,14 +142,16 @@ class DataInterpretationCommandService:
             dict(plan.safe_preview_admissions),
         )
         message, diagnostics = review.prepare(plan.command)
-        prepared = PreparedInterpretationDiscovery.create(
+        if not message.strip():
+            raise ValueError("prepared discovery message cannot be empty")
+        # Preserve strict JSON conversion, key order and isolation from the session.
+        # Both conversion and decoding belong outside the command lock.
+        payload = json_dumps(diagnostics, sort_keys=True, separators=(",", ":"))
+        prepared = PreparedInterpretationDiscovery(
             plan=plan,
-            staged_state=StagedInterpretationSessionState(
-                review.state.stage_session_state()
-            ),
-            message=message,
-            diagnostics=diagnostics,
-            safe_preview_admissions=review.admissions,
+            safe_preview_admissions=tuple(review.admissions.items()),
+            _staged_state=review.state.stage_session_state(),
+            _response=(message.strip(), json_loads(payload)),
         )
         owned_work_checkpoint("Checking selected EEG data")
         return prepared
@@ -171,10 +174,9 @@ class DataInterpretationCommandService:
                 },
             )
         safe_preview_admissions = dict(prepared.safe_preview_admissions)
-        handler_result = prepared.handler_result()
         owned_work_commit_boundary("Publishing Data Import discovery")
+        staged, handler_result = prepared.take()
         command = prepared.plan.command
-        staged = prepared.take_staged_state()
         # A catalog query consumes its preparation but cannot supersede a review.
         if command_access(command, command.name) == "mutation":
             self.state.publish_command(command, staged)
@@ -255,15 +257,7 @@ class DataInterpretationCommandService:
             preflight,
         )
         self._ensure_apply_session_is_current(plan)
-        with ExitStack() as parents:
-            try:
-                source_files, ensure_current = capture_source_file_boundaries(
-                    candidate.content_identity, parents
-                )
-            except PreconditionError:
-                # Preserve actionable missing or resized input diagnostics.
-                candidate.verify_content()
-                raise
+        with guard_reviewed_sources(candidate) as source_files:
             prepared_dataset = self.dataset.prepare_replacement_import(
                 candidate.selected_eeg_files
             )
@@ -285,17 +279,13 @@ class DataInterpretationCommandService:
                 dataset=prepared_dataset,
                 candidate=candidate,
                 decision=decision,
-                staged_state=StagedInterpretationSessionState(
-                    detached_state.stage_session_state()
-                ),
+                staged_state=detached_state.stage_session_state(),
                 source_files=source_files,
                 message=message,
                 diagnostics=diagnostics,
             )
 
-            verified = self.verify_prepared_apply_content(prepared)
-            ensure_current()
-            return verified
+            return self.verify_prepared_apply_content(prepared)
 
     def verify_prepared_apply_content(
         self,

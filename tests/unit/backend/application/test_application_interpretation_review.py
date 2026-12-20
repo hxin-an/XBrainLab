@@ -16,8 +16,9 @@ from tests.unit.backend.application.interpretation_test_support import (
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
+    _write_reviewed_epoch_fixture,
 )
-from tests.unit.backend.recording_fixtures import stub_internal_event_counts
+from tests.unit.backend.load_data.interpretation_fixtures import eeg_with_triggers
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -103,31 +104,40 @@ def test_data_interpretation_review_command_scans_previews_and_validates(tmp_pat
     }
 
 
-def test_data_interpretation_choices_flow_into_recipe(tmp_path):
-    source_dir, _eeg_path = _source(tmp_path, "reviewed_source", "subject01_run1.fif")
-    recipe_path = tmp_path / "reviewed_recipe.json"
-    service, _ = _recording_service()
-
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    "subject01_run1.fif": {
-                        "session": "session-01",
-                        "task": "motor-imagery",
-                    }
-                },
-                "label_carrier": "embedded_events",
-                "class_map": {"1": "left hand", "2": "right hand"},
-            }
-        )
-    )
+def test_reviewed_metadata_and_classes_reach_recording_and_recipe(tmp_path):
+    eeg = tmp_path / "subject01_run1_raw.fif"
+    eeg_with_triggers(600, {100: 1, 200: 2}).save(eeg, verbose=False)
+    metadata = {
+        "subject": "S01",
+        "session": "session-01",
+        "task": "motor-imagery",
+        "run": "1",
+    }
+    choices = {
+        "metadata_overrides": {eeg.name: metadata},
+        "label_carrier": "embedded_events",
+        "class_map": {"1": "left hand", "2": "right hand"},
+    }
+    service = ApplicationService()
+    assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
+    preview = service.execute(PreviewInterpretationCommand(choices=choices))
+    assert preview.ok, preview.message
     assert service.execute(ValidateInterpretationCommand()).ok
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert apply_result.ok, apply_result.message
     save_result = service.execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+        SaveInterpretationRecipeCommand(
+            recipe_path=str(tmp_path / "reviewed_recipe.json")
+        ),
     )
+    assert save_result.ok, save_result.message
+    [committed] = service.study.data_manager.loaded_data_list
+    assert committed.get_subject_name() == "S01"
+    assert committed.get_session_name() == "session-01"
+    assert committed.get_runtime_detail("data_interpretation_metadata") == metadata
+    assert apply_result.diagnostics["metadata_apply"] == [
+        {"file": eeg.name, **metadata}
+    ]
 
     metadata_preview = preview.diagnostics["preview"]["metadata_preview"][0]
     assert metadata_preview["session"]["value"] == "session-01"
@@ -147,8 +157,11 @@ def test_data_interpretation_choices_flow_into_recipe(tmp_path):
     assert "choices:class_map" in recipe["recipe_trace"]
 
 
-def test_safe_data_interpretation_cannot_be_applied_twice(tmp_path):
-    _source_dir, eeg_path = _source(tmp_path, "safe_source", "subject01_run1.fif")
+def test_safe_import_requires_a_new_review_and_confirmation_before_replacement(
+    tmp_path,
+):
+    _, eeg_path = _source(tmp_path, "safe_source", "subject01_run1.fif")
+    recipe_path = tmp_path / "safe_reload_recipe.json"
     service, load_raw = _recording_service()
 
     validation = _review_rest_recording(service, eeg_path)
@@ -166,17 +179,6 @@ def test_safe_data_interpretation_cannot_be_applied_twice(tmp_path):
     assert second_apply.error_type == ErrorType.PRECONDITION
     assert len(load_raw) == 1
 
-
-def test_safe_recipe_reload_replaces_the_applied_candidate_in_same_service(tmp_path):
-    _source_dir, eeg_path = _source(
-        tmp_path, "safe_reload_source", "subject01_run1.fif"
-    )
-    recipe_path = tmp_path / "safe_reload_recipe.json"
-    service, load_raw = _recording_service()
-
-    _review_rest_recording(service, eeg_path)
-    first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
-    assert first_apply.ok
     assert service.execute(
         SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
     ).ok
@@ -215,23 +217,22 @@ def test_safe_recipe_reload_replaces_the_applied_candidate_in_same_service(tmp_p
     assert len(load_raw) == 2
 
 
-def test_data_interpretation_preview_exposes_internal_event_evidence(
-    tmp_path,
-    monkeypatch,
-):
-    source_dir, _eeg_path = _source(tmp_path, "source")
-    stub_internal_event_counts(
-        monkeypatch, {"768": 288, "769": 72, "770": 72, "1023": 15}
+def test_internal_event_evidence_and_applied_epoch_hints(tmp_path):
+    # Trial starts and rejected trials must not become recommended class events.
+    codes = [768] * 288 + [769] * 72 + [770] * 72 + [1023] * 15
+    _write_reviewed_epoch_fixture(
+        tmp_path / "session_raw.fif",
+        event_rows=np.array(
+            [[sample, 0, code] for sample, code in enumerate(codes, 1)]
+        ),
+        event_desc={code: str(code) for code in set(codes)},
     )
-    service = ApplicationService(Study())
-
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
+    service = ApplicationService()
+    assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
     result = service.execute(
-        PreviewInterpretationCommand(
-            choices={"label_carrier": "embedded_events"},
-        )
+        PreviewInterpretationCommand(choices={"label_carrier": "embedded_events"})
     )
-
+    assert result.ok, result.message
     preview_payload = result.diagnostics["preview"]["internal_event_preview"]
     candidate_payload = result.diagnostics["candidate"]["internal_event_preview"]
 
@@ -247,49 +248,20 @@ def test_data_interpretation_preview_exposes_internal_event_evidence(
         "1023",
     ]
 
-
-def test_data_interpretation_apply_updates_loaded_metadata(tmp_path):
-    source_dir, eeg_path = _source(tmp_path, "reviewed_source", "subject01_run1.fif")
-    service = ApplicationService(Study())
-
-    loaded = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, loaded)
-
-    apply_result = _apply_preview(
-        service,
-        source_dir,
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    "subject01_run1.fif": {
-                        "subject": "S01",
-                        "session": "session-01",
-                        "task": "motor-imagery",
-                        "run": "1",
-                    }
-                }
-            }
-        ),
-    )
-
-    committed = service.study.data_manager.loaded_data_list[0]
-    assert committed.get_subject_name() == "S01"
-    assert committed.get_session_name() == "session-01"
-    assert committed.get_runtime_detail("data_interpretation_metadata") == {
-        "subject": "S01",
-        "session": "session-01",
-        "task": "motor-imagery",
-        "run": "1",
-    }
-    assert apply_result.diagnostics["metadata_apply"] == [
-        {
-            "file": "subject01_run1.fif",
-            "subject": "S01",
-            "session": "session-01",
-            "task": "motor-imagery",
-            "run": "1",
-        }
-    ]
+    classes = {"769": "Left hand", "770": "Right hand"}
+    selected = {"label_carrier": "embedded_events", "class_map": classes}
+    assert service.execute(PreviewInterpretationCommand(choices=selected)).ok
+    assert service.execute(ValidateInterpretationCommand()).ok
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok, applied.message
+    [raw] = service.study.data_manager.loaded_data_list
+    hint = raw.get_runtime_detail("data_interpretation_epoch_hint")
+    assert isinstance(hint, dict)
+    assert hint["source"] == "Labels inside EEG files"
+    assert hint["placement_method"] == "internal_events"
+    assert hint["class_map"] == classes
+    assert hint["recommended_events"] == ["769", "770"]
+    assert hint["event_label_aliases"] == classes
 
 
 def test_data_interpretation_state_snapshot_preserves_import_review_truth(tmp_path):
@@ -394,39 +366,6 @@ def test_data_interpretation_scan_reports_format_capability_boundaries(tmp_path)
         "events.tsv",
         "labels.mat",
         "physionet.edf",
-    }
-
-
-def test_apply_interpretation_records_internal_event_epoch_hint(
-    tmp_path,
-    monkeypatch,
-):
-    source_dir, eeg_path = _source(tmp_path, "internal_event_epoch_hint")
-    stub_internal_event_counts(monkeypatch, {"769": 72, "770": 72, "768": 288})
-    raw = _minimal_raw(eeg_path)
-    service, _ = _recording_service(raw)
-
-    apply_result = _apply_preview(
-        service,
-        source_dir,
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier": "embedded_events",
-                "class_map": {"769": "Left hand", "770": "Right hand"},
-            },
-        ),
-    )
-
-    assert apply_result.ok is True
-    epoch_hint = raw.get_runtime_detail("data_interpretation_epoch_hint")
-    assert isinstance(epoch_hint, dict)
-    assert epoch_hint["source"] == "Labels inside EEG files"
-    assert epoch_hint["placement_method"] == "internal_events"
-    assert epoch_hint["class_map"] == {"769": "Left hand", "770": "Right hand"}
-    assert epoch_hint["recommended_events"] == ["769", "770"]
-    assert epoch_hint["event_label_aliases"] == {
-        "769": "Left hand",
-        "770": "Right hand",
     }
 
 
