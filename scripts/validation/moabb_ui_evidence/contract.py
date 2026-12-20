@@ -11,8 +11,11 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.evidence_io import file_sha256, write_json_atomic
-from scripts.validation.moabb_user_journeys.registry import REPO_ROOT
+from scripts.dev.evidence_io import source_file_digests, write_json_atomic
+from scripts.validation.moabb_user_journeys.registry import (
+    REPO_ROOT,
+    SUPPORTED_CHECKSUMS,
+)
 
 SCHEMA_VERSION = "1.0.0"
 ARTIFACT_TYPE = "xbrainlab.moabb_qt_user_journey_capture"
@@ -138,27 +141,77 @@ def write_capture_manifest(output_dir: Path, payload: Mapping[str, Any]) -> Path
     return destination
 
 
+class CaptureMeasurements:
+    """Measurements confined to a single publication review."""
+
+    def __init__(self) -> None:
+        self.executions: dict[tuple[Path, str], dict[str, Any]] = {}
+        self.screenshots: dict[Path, str] = {}
+        self._sources: dict[tuple[Path, str], tuple[int, str, str]] = {}
+        self._versions: dict[Path, tuple[int, ...]] = {}
+
+    def observe(self, path: Path) -> None:
+        stat = path.stat()
+        version = (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
+        if path.is_symlink():
+            raise ValueError(f"file is a symlink: {path}")
+        if self._versions.setdefault(path, version) != version:
+            raise ValueError(f"file changed during capture validation: {path}")
+
+    def verify_unchanged(self) -> None:
+        for path in self._versions:
+            self.observe(path)
+
+    def source(self, path: Path, algorithm: str) -> tuple[int, str, str]:
+        if algorithm not in SUPPORTED_CHECKSUMS:
+            raise ValueError("source checksum algorithm is unsupported")
+        self.observe(path)
+        key = (path, algorithm)
+        if key not in self._sources:
+            self._sources[key] = source_file_digests(path, algorithm)
+        return self._sources[key]
+
+
 def validate_capture_manifest(
     payload: Mapping[str, Any],
     *,
     output_dir: Path,
 ) -> tuple[bool, str]:
     """Validate exact sources, Qt screenshots, and derived site qualification."""
+    measured, reason = measure_capture_manifest(payload, output_dir=output_dir)
+    return measured is not None, reason
+
+
+def measure_capture_manifest(
+    payload: Mapping[str, Any], *, output_dir: Path
+) -> tuple[CaptureMeasurements | None, str]:
+    """Expose only the files validated together in this invocation."""
+    measurements = CaptureMeasurements()
     if reason := _manifest_header_error(payload):
-        return False, reason
+        return None, reason
 
     rows = payload.get("datasets")
     if not isinstance(rows, list) or not all(
         isinstance(item, Mapping) for item in rows
     ):
-        return False, "MOABB Qt dataset evidence list is invalid."
+        return None, "MOABB Qt dataset evidence list is invalid."
     observed_ids = [str(item.get("dataset_id") or "") for item in rows]
     if observed_ids != list(REQUIRED_DATASET_IDS):
-        return False, "MOABB Qt evidence does not cover the exact dataset inventory."
+        return None, "MOABB Qt evidence does not cover the exact dataset inventory."
     root = output_dir.expanduser().resolve()
-    for item in rows:
-        if reason := _dataset_error(item, root=root):
-            return False, reason
+    try:
+        for item in rows:
+            if reason := _dataset_error(item, root=root, measurements=measurements):
+                return None, reason
+        measurements.verify_unchanged()
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
 
     app_source = _mapping(payload.get("application_source"))
     capture_session = _mapping(payload.get("capture_session"))
@@ -175,8 +228,8 @@ def validate_capture_manifest(
     )
     if payload.get("site_qualification") != expected_qualification:
         if _contains_unverified_placeholder(rows):
-            return False, "UNVERIFIED placeholders can never qualify the user site."
-        return False, "MOABB Qt site qualification is inconsistent with evidence."
+            return None, "UNVERIFIED placeholders can never qualify the user site."
+        return None, "MOABB Qt site qualification is inconsistent with evidence."
     failures = payload.get("failures")
     expected_status = _capture_status(
         rows,
@@ -184,8 +237,8 @@ def validate_capture_manifest(
         has_failures=isinstance(failures, list) and bool(failures),
     )
     if payload.get("status") != expected_status:
-        return False, "MOABB Qt aggregate status is inconsistent with evidence."
-    return True, ""
+        return None, "MOABB Qt aggregate status is inconsistent with evidence."
+    return measurements, ""
 
 
 def _manifest_header_error(payload: Mapping[str, Any]) -> str | None:
@@ -230,6 +283,7 @@ def _dataset_error(
     item: Mapping[str, Any],
     *,
     root: Path,
+    measurements: CaptureMeasurements,
 ) -> str | None:
     dataset_id = str(item.get("dataset_id") or "")
     if not _HEX_SHA256.fullmatch(str(item.get("dataset_revision") or "")):
@@ -243,7 +297,7 @@ def _dataset_error(
     if not isinstance(files, list) or not files:
         return f"{dataset_id}: exact-source evidence has no files."
     for source in files:
-        if reason := _source_file_error(source):
+        if reason := _source_file_error(source, measurements):
             return f"{dataset_id}: exact-source {reason}"
 
     execution = _mapping(item.get("execution"))
@@ -251,20 +305,31 @@ def _dataset_error(
     if execution_status not in {"completed", "failed", "not_run", "pending"}:
         return f"{dataset_id}: execution status is invalid."
     if execution_status in {"completed", "failed"}:
-        if reason := _execution_error(execution, root=root):
+        if reason := _execution_error(execution, root=root, measurements=measurements):
             return f"{dataset_id}: {reason}"
 
     stages = _mapping(item.get("stages"))
     if set(stages) != set(REQUIRED_STAGES):
         return f"{dataset_id}: capture stages are incomplete."
     for name in REQUIRED_STAGES:
-        if issue := _stage_error(dataset_id, name, _mapping(stages[name]), root=root):
+        if issue := _stage_error(
+            dataset_id,
+            name,
+            _mapping(stages[name]),
+            root=root,
+            measurements=measurements,
+        ):
             return issue
     return None
 
 
 def _stage_error(
-    dataset_id: str, name: str, stage: Mapping[str, Any], *, root: Path
+    dataset_id: str,
+    name: str,
+    stage: Mapping[str, Any],
+    *,
+    root: Path,
+    measurements: CaptureMeasurements,
 ) -> str | None:
     status = str(stage.get("status") or "")
     if status not in {*PROMOTED_STAGE_STATUSES, "unverified"}:
@@ -288,7 +353,7 @@ def _stage_error(
             return f"{dataset_id}: {name} has no ApplicationService trace."
 
     if screenshot or status != "unverified":
-        if issue := _screenshot_error(screenshot, root=root):
+        if issue := _screenshot_error(screenshot, root=root, measurements=measurements):
             return f"{dataset_id}: {name} {issue}"
     if commands is None:
         if not str(stage.get("reason") or ""):
@@ -302,6 +367,7 @@ def _execution_error(
     execution: Mapping[str, Any],
     *,
     root: Path,
+    measurements: CaptureMeasurements,
 ) -> str | None:
     relative = Path(str(execution.get("evidence_path") or ""))
     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
@@ -310,6 +376,7 @@ def _execution_error(
     digest = str(execution.get("evidence_sha256") or "")
     if not path.is_relative_to(root) or not path.is_file():
         return "journey evidence file is missing."
+    measurements.observe(root / relative)
     try:
         content = path.read_bytes()
         if (
@@ -322,6 +389,7 @@ def _execution_error(
         return "journey evidence file is unreadable."
     if not isinstance(payload, dict):
         return "journey evidence root is invalid."
+    measurements.executions[path, digest] = payload
     return None
 
 
@@ -376,7 +444,7 @@ def _product_facts_error(
     return None
 
 
-def _source_file_error(value: object) -> str | None:
+def _source_file_error(value: object, measurements: CaptureMeasurements) -> str | None:
     source = _mapping(value)
     path = Path(str(source.get("path") or "")).expanduser()
     if not path.is_absolute() or not path.is_file():
@@ -387,13 +455,14 @@ def _source_file_error(value: object) -> str | None:
         return "size is invalid."
     if path.stat().st_size != expected_size:
         return "size no longer matches."
-    if not _HEX_SHA256.fullmatch(expected_sha) or file_sha256(path) != expected_sha:
-        return "hash no longer matches."
     checksum = _mapping(source.get("expected_checksum"))
     if not str(checksum.get("algorithm") or "") or not str(checksum.get("value") or ""):
         return "declared checksum is missing."
     if not str(source.get("url") or "").startswith("https://"):
         return "source URL is invalid."
+    _, digest, _ = measurements.source(path, str(checksum["algorithm"]).casefold())
+    if not _HEX_SHA256.fullmatch(expected_sha) or digest != expected_sha:
+        return "hash no longer matches."
     return None
 
 
@@ -401,6 +470,7 @@ def _screenshot_error(
     value: Mapping[str, Any],
     *,
     root: Path,
+    measurements: CaptureMeasurements,
 ) -> str | None:
     from PIL import Image
 
@@ -410,6 +480,7 @@ def _screenshot_error(
     path = (root / relative).resolve()
     if not path.is_relative_to(root) or not path.is_file():
         return "screenshot is missing."
+    measurements.observe(root / relative)
     content = path.read_bytes()
     if int(value.get("size_bytes") or 0) != len(content):
         return "screenshot size does not match."
@@ -428,6 +499,7 @@ def _screenshot_error(
         return "screenshot is unreadable."
     if value.get("dimensions") != dimensions or value.get("format") != image_format:
         return "screenshot decode metadata does not match."
+    measurements.screenshots[path] = digest
     return None
 
 

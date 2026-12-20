@@ -25,6 +25,7 @@ from scripts.validation.capture_artifacts import (
     source_identity_digest,
 )
 from scripts.validation.moabb_ui_evidence.contract import (
+    CaptureMeasurements,
     build_capture_manifest,
     dataset_revision,
 )
@@ -639,6 +640,12 @@ def test_normal_site_validation_rehashes_published_receipts(
         return failures
 
     assert not validate(record)
+    assert any(
+        "bounded metrics disagree on observed_metrics" in error
+        for error in validate(
+            record | {"observations": record["observations"] | {"metrics": []}}
+        )
+    )
     stages = record["stages"]
     wrong_stage = stages | {"saliency": stages["evaluation"]}
     assert validate(record | {"stages": wrong_stage})
@@ -858,7 +865,9 @@ def _validate_recording(cached, *, size, checksum, sha256):
         "sha256": sha256,
         "expected_checksum": checksum,
     }
-    _validate_source_files([observed], [row], dataset_id="fixture")
+    _validate_source_files(
+        [observed], [row], dataset_id="fixture", measurements=CaptureMeasurements()
+    )
 
 
 def test_website_rejects_source_digests_from_two_different_files(
@@ -888,3 +897,101 @@ def test_website_checks_size_against_the_bytes_that_were_hashed(
         _validate_recording(
             cached, size=len(original), checksum=checksum, sha256=digest
         )
+
+
+def test_publication_reads_each_input_once_per_review(publication_fixture, monkeypatch):
+    fixture = publication_fixture
+    row = fixture["capture"]["datasets"][0]
+    root = fixture["manifest_path"].parent
+    reads = {
+        Path(row["exact_source"]["files"][0]["path"]): 0,
+        root / row["execution"]["evidence_path"]: 0,
+        **{root / stage["screenshot"]["path"]: 0 for stage in row["stages"].values()},
+    }
+    open_path = Path.open
+
+    def count(path, mode="r", *args, **kwargs):
+        if mode == "rb" and path in reads:
+            reads[path] += 1
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count)
+    for review in (1, 2):
+        _publish(fixture)
+        assert set(reads.values()) == {review}, reads
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "source",
+        "screenshot",
+        "duplicate",
+        "unexpected_stage",
+        "other_path",
+        "replacement",
+    ],
+)
+def test_publication_checks_each_execution_claim(
+    publication_fixture, monkeypatch, mutation
+):
+    fixture = publication_fixture
+    row = fixture["capture"]["datasets"][0]
+    path = fixture["manifest_path"].parent / row["execution"]["evidence_path"]
+    evidence = json.loads(path.read_bytes())
+    source = evidence["source_artifacts"][0]
+    original = Path(source["path"])
+    other = original.with_suffix(".other")
+    other.write_bytes(b"x" * original.stat().st_size)
+    if mutation == "replacement":
+        open_path = Path.open
+
+        def replace(candidate, mode="r", *args, **kwargs):
+            if candidate == path and mode == "rb" and other.exists():
+                other.replace(original)
+            return open_path(candidate, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", replace)
+    else:
+        if mutation == "other_path":
+            source["path"] = str(other)
+        elif mutation == "source":
+            source["sha256"] = "0" * 64
+        elif mutation == "duplicate":
+            shots = evidence["screenshots"]
+            shots.insert(0, shots[0] | {"sha256": "0" * 64})
+        elif mutation == "unexpected_stage":
+            shots = evidence["screenshots"]
+            shots.append(shots[0] | {"stage": "import_review"})
+        else:
+            evidence["screenshots"][0]["sha256"] = "0" * 64
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+        _rewrite_capture(fixture)
+    with pytest.raises(EvidencePublicationError):
+        _publish(fixture)
+    assert not fixture["docs_dir"].exists()
+
+
+def test_publication_rejects_unsupported_capture_checksum(publication_fixture):
+    fixture = publication_fixture
+    source = fixture["capture"]["datasets"][0]["exact_source"]["files"][0]
+    source["expected_checksum"]["algorithm"] = "shake_128"
+    _rewrite_capture(fixture)
+    with pytest.raises(EvidencePublicationError, match="checksum algorithm"):
+        _publish(fixture)
+
+
+def test_publication_checks_the_actual_copy(publication_fixture, monkeypatch):
+    copy = shutil.copyfile
+
+    def corrupt(source, target):
+        copy(source, target)
+        if source.suffix == ".png":
+            target.write_bytes(b"x" * target.stat().st_size)
+
+    monkeypatch.setattr(shutil, "copyfile", corrupt)
+    with pytest.raises(EvidencePublicationError, match="changed during publication"):
+        _publish(publication_fixture)
+    assert not any(
+        path.is_file() for path in publication_fixture["docs_dir"].rglob("*")
+    )

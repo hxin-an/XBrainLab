@@ -14,15 +14,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.evidence_io import JsonDocument, file_sha256, source_file_digests
+from scripts.dev.evidence_io import JsonDocument, file_sha256
 from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
     publication_io_path,
     source_identity_digest,
 )
 from scripts.validation.moabb_ui_evidence.contract import (
+    CaptureMeasurements,
     dataset_revision,
-    validate_capture_manifest,
+    measure_capture_manifest,
 )
 from scripts.validation.moabb_user_journeys.evidence import has_training_curve
 
@@ -99,12 +100,17 @@ def publish_capture_manifest(
     capture = manifest.payload
     registry = _read_json(registry_path, "MOABB journey registry")
     manifest_sha = manifest.sha256
-    verified = _validate_capture(
-        capture,
-        capture_path=capture_path,
-        registry=registry,
-        case_map=case_map,
-    )
+    try:
+        verified = _validate_capture(
+            capture,
+            capture_path=capture_path,
+            registry=registry,
+            case_map=case_map,
+        )
+    except EvidencePublicationError:
+        raise
+    except (ValueError, OSError) as exc:
+        raise EvidencePublicationError(f"capture manifest is invalid: {exc}") from exc
     write_plans, published_datasets = _publication_plans(
         verified,
         capture=capture,
@@ -162,14 +168,10 @@ def _validate_capture(
             "capture run identity does not match its directory"
         )
     _validate_source_identity(_mapping(capture.get("application_source")))
-    try:
-        valid, reason = validate_capture_manifest(
-            capture,
-            output_dir=capture_path.parent,
-        )
-    except (OSError, ValueError) as exc:
-        raise EvidencePublicationError(f"capture manifest is invalid: {exc}") from exc
-    if not valid:
+    measurements, reason = measure_capture_manifest(
+        capture, output_dir=capture_path.parent
+    )
+    if measurements is None:
         raise EvidencePublicationError(f"capture manifest is invalid: {reason}")
     qualification = _mapping(capture.get("site_qualification"))
     if (
@@ -196,7 +198,7 @@ def _validate_capture(
     registry_by_id = registry_datasets(registry.payload)
     if list(registry_by_id) != list(case_map):
         raise EvidencePublicationError("registry dataset inventory is not exact")
-    # validate_capture_manifest has already checked the ordered, complete
+    # measure_capture_manifest has already checked the ordered, complete
     # capture inventory. Bind each row to the corresponding website case.
     verified: dict[str, Any] = {}
     for dataset_id, row in zip(case_map, capture["datasets"], strict=True):
@@ -205,9 +207,11 @@ def _validate_capture(
         verified[dataset_id] = _validate_dataset(
             row,
             registry_by_id[dataset_id],
+            measurements=measurements,
             capture_root=capture_path.parent,
             capture=capture,
         )
+    measurements.verify_unchanged()
     return verified
 
 
@@ -215,6 +219,7 @@ def _validate_dataset(
     capture_dataset: Mapping[str, Any],
     registry_dataset: Mapping[str, Any],
     *,
+    measurements: CaptureMeasurements,
     capture_root: Path,
     capture: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -226,6 +231,7 @@ def _validate_dataset(
     source_files = _validate_source_files(
         exact_source.get("files"),
         registry_dataset.get("files"),
+        measurements=measurements,
         dataset_id=dataset_id,
     )
     execution = _mapping(capture_dataset.get("execution"))
@@ -240,15 +246,12 @@ def _validate_dataset(
         raise EvidencePublicationError(
             f"{dataset_id}: execution evidence is incomplete"
         )
-    evidence_path = _relative_file(
-        capture_root,
-        execution.get("evidence_path"),
-        label=f"{dataset_id} execution evidence",
+    evidence_path = (capture_root / str(execution["evidence_path"])).resolve()
+    evidence = measurements.executions.get(
+        (evidence_path, str(execution["evidence_sha256"]))
     )
-    document = _read_json(evidence_path, f"{dataset_id} execution evidence")
-    if document.sha256 != execution.get("evidence_sha256"):
-        raise EvidencePublicationError(f"{dataset_id}: execution evidence hash changed")
-    evidence = document.payload
+    if evidence is None:
+        raise EvidencePublicationError(f"{dataset_id}: execution evidence path changed")
     if _mapping(evidence.get("dataset")).get("id") != dataset_id:
         raise EvidencePublicationError(f"{dataset_id}: execution run identity is wrong")
     if evidence.get("failures") != []:
@@ -258,6 +261,7 @@ def _validate_dataset(
     _validate_source_files(
         evidence.get("source_artifacts"),
         registry_dataset.get("files"),
+        measurements=measurements,
         dataset_id=dataset_id,
     )
     _validate_workflow_state(evidence, dataset_id=dataset_id)
@@ -276,6 +280,7 @@ def _validate_dataset(
     screenshots = _validate_screenshots(
         capture_dataset,
         evidence,
+        screenshots=measurements.screenshots,
         capture_root=capture_root,
         dataset_id=dataset_id,
     )
@@ -286,7 +291,6 @@ def _validate_dataset(
         dataset_id=dataset_id,
     )
     return {
-        "dataset_id": dataset_id,
         "dataset_revision": revision,
         "execution_sha256": str(execution["evidence_sha256"]),
         "source_files": source_files,
@@ -340,6 +344,7 @@ def _validate_source_files(
     observed: object,
     declared: object,
     *,
+    measurements: CaptureMeasurements,
     dataset_id: str,
 ) -> list[dict[str, Any]]:
     if not isinstance(observed, list) or not observed:
@@ -353,7 +358,7 @@ def _validate_source_files(
     for expected_value in declared:
         expected = _mapping(expected_value)
         url = str(expected.get("url") or "")
-        source = observed_by_url.get(url)
+        source = observed_by_url.pop(url, None)
         if source is None or not url.startswith("https://"):
             raise EvidencePublicationError(f"{dataset_id}: source URL does not match")
         checksum = _mapping(expected.get("checksum"))
@@ -377,16 +382,7 @@ def _validate_source_files(
             raise EvidencePublicationError(f"{dataset_id}: source size does not match")
         algorithm = str(checksum.get("algorithm") or "").casefold()
         expected_digest = str(checksum.get("value") or "").casefold()
-        try:
-            measured_size, sha256, actual_digest = source_file_digests(path, algorithm)
-        except ValueError as exc:
-            if source.get("sha256") != file_sha256(path):
-                raise EvidencePublicationError(
-                    f"{dataset_id}: source SHA-256 does not match"
-                ) from exc
-            raise EvidencePublicationError(
-                f"{dataset_id}: source checksum algorithm is unsupported"
-            ) from exc
+        measured_size, sha256, actual_digest = measurements.source(path, algorithm)
         if measured_size != size:
             raise EvidencePublicationError(f"{dataset_id}: source size does not match")
         if source.get("sha256") != sha256:
@@ -589,6 +585,7 @@ def _validate_screenshots(
     capture_dataset: Mapping[str, Any],
     evidence: Mapping[str, Any],
     *,
+    screenshots: Mapping[Path, str],
     capture_root: Path,
     dataset_id: str,
 ) -> dict[str, _CopySource]:
@@ -597,18 +594,15 @@ def _validate_screenshots(
     for stage_name in ("import_review", "evaluation", "saliency"):
         stage = _mapping(stages.get(stage_name))
         screenshot = _mapping(stage.get("screenshot"))
-        path = _relative_file(
-            capture_root,
-            screenshot.get("path"),
-            label=f"{dataset_id} {stage_name} screenshot",
-        )
+        path = (capture_root / str(screenshot["path"])).resolve()
         if path.suffix.casefold() != ".png":
             raise EvidencePublicationError(
                 f"{dataset_id}: {stage_name} screenshot is not PNG"
             )
-        digest = file_sha256(path)
+        digest = screenshots.get(path)
         if (
-            screenshot.get("sha256") != digest
+            digest is None
+            or screenshot.get("sha256") != digest
             or screenshot.get("size_bytes") != path.stat().st_size
         ):
             raise EvidencePublicationError(
@@ -629,14 +623,19 @@ def _validate_screenshots(
         str(_mapping(item).get("stage") or ""): _mapping(item)
         for item in execution_screens
     }
-    for stage_name in ("evaluation", "saliency"):
-        record = by_stage.get(stage_name)
+    required = {"evaluation", "saliency"}
+    if len(execution_screens) != len(required) or by_stage.keys() != required:
+        raise EvidencePublicationError(
+            f"{dataset_id}: execution screenshot inventory is not exact"
+        )
+    for stage_name, record in by_stage.items():
         artifact = _validate_artifact(
             record,
             capture_root,
             dataset_id=dataset_id,
             label=f"{stage_name} execution screenshot",
             required_kind="qt_screenshot",
+            screenshots=screenshots,
         )
         if artifact.sha256 != result[stage_name].sha256:
             raise EvidencePublicationError(
@@ -652,6 +651,7 @@ def _validate_artifact(
     dataset_id: str,
     label: str,
     required_kind: str | None = None,
+    screenshots: Mapping[Path, str] | None = None,
 ) -> _CopySource:
     record = _mapping(value)
     candidate = Path(str(record.get("path") or "")).expanduser()
@@ -684,8 +684,10 @@ def _validate_artifact(
             raise EvidencePublicationError(
                 f"{dataset_id}: training curve has no observed multi-point history"
             )
-    elif file_sha256(path) != digest:
-        raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
+    else:
+        measured = screenshots.get(path) if screenshots is not None else None
+        if (measured or file_sha256(path)) != digest:
+            raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
     return _CopySource(path=path, sha256=digest, size_bytes=size, kind=kind or label)
 
 
@@ -771,7 +773,26 @@ def _publication_plans(
             plans.append(plan)
             receipts.append(_receipt(plan))
 
-        summary = _bounded_summary(capture, evidence, manifest_sha)
+        identity = {
+            "manifest_id": f"sha256:{manifest_sha}",
+            "app_revision": capture["application_source"]["commit_sha"],
+            "run_id": capture["run_id"],
+            "dataset_revision": evidence["dataset_revision"],
+        }
+        publication = {
+            "schema_version": PUBLICATION_SCHEMA_VERSION,
+            "input_manifest_sha256": manifest_sha,
+            "application_source_digest": capture["application_source"]["source_digest"],
+            "registry_sha256": capture["registry"]["sha256"],
+            "execution_sha256": evidence["execution_sha256"],
+        }
+        observations = {
+            "metrics": evidence["metrics"],
+            "limitations": evidence["limitations"],
+            "saliency_methods": evidence["saliency_methods"],
+        }
+        summary = bounded_summary(dataset_id, identity, publication, observations)
+        summary["source_files"] = evidence["source_files"]
         summary_content = (
             json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         ).encode("utf-8")
@@ -792,26 +813,9 @@ def _publication_plans(
         evidence_files = [item["reference"] for item in receipts]
         published[dataset_id] = {
             "publication_status": PUBLICATION_STATUS,
-            "identity": {
-                "manifest_id": f"sha256:{manifest_sha}",
-                "app_revision": capture["application_source"]["commit_sha"],
-                "run_id": capture["run_id"],
-                "dataset_revision": evidence["dataset_revision"],
-                "evidence_files": evidence_files,
-            },
-            "publication": {
-                "schema_version": PUBLICATION_SCHEMA_VERSION,
-                "input_manifest_sha256": manifest_sha,
-                "application_source_digest": summary["application"]["source_digest"],
-                "registry_sha256": capture["registry"]["sha256"],
-                "execution_sha256": evidence["execution_sha256"],
-                "published_artifacts": receipts,
-            },
-            "observations": {
-                "metrics": evidence["metrics"],
-                "limitations": evidence["limitations"],
-                "saliency_methods": evidence["saliency_methods"],
-            },
+            "identity": {**identity, "evidence_files": evidence_files},
+            "publication": {**publication, "published_artifacts": receipts},
+            "observations": observations,
             "stages": bounded_stages(receipts, summary_ref),
         }
     total = sum(plan.size_bytes for plan in plans)
@@ -822,31 +826,32 @@ def _publication_plans(
     return plans, published
 
 
-def _bounded_summary(
-    capture: Mapping[str, Any],
-    evidence: Mapping[str, Any],
-    manifest_sha: str,
+def bounded_summary(
+    dataset_id: str,
+    identity: Mapping[str, Any],
+    publication: Mapping[str, Any],
+    observations: Mapping[str, Any],
 ) -> dict[str, Any]:
+    """Fields independently recoverable from the published case record."""
     return {
         "schema_version": PUBLICATION_SCHEMA_VERSION,
         "publication_status": PUBLICATION_STATUS,
-        "manifest_id": f"sha256:{manifest_sha}",
-        "run_id": capture["run_id"],
+        "manifest_id": identity.get("manifest_id"),
+        "run_id": identity.get("run_id"),
         "application": {
-            "commit_sha": capture["application_source"]["commit_sha"],
-            "source_digest": capture["application_source"]["source_digest"],
+            "commit_sha": identity.get("app_revision"),
+            "source_digest": publication.get("application_source_digest"),
         },
-        "registry_sha256": capture["registry"]["sha256"],
-        "dataset_id": evidence["dataset_id"],
-        "dataset_revision": evidence["dataset_revision"],
-        "source_files": evidence["source_files"],
+        "registry_sha256": publication.get("registry_sha256"),
+        "dataset_id": dataset_id,
+        "dataset_revision": identity.get("dataset_revision"),
         "successful_through": "saliency",
-        "observed_metrics": evidence["metrics"],
-        "saliency_methods": evidence["saliency_methods"],
-        "limitations": evidence["limitations"],
+        "observed_metrics": observations.get("metrics"),
+        "saliency_methods": observations.get("saliency_methods"),
+        "limitations": observations.get("limitations"),
         "source_evidence": {
-            "capture_manifest_sha256": manifest_sha,
-            "execution_sha256": evidence["execution_sha256"],
+            "capture_manifest_sha256": publication.get("input_manifest_sha256"),
+            "execution_sha256": publication.get("execution_sha256"),
         },
     }
 
@@ -947,23 +952,6 @@ def _validate_timestamps(capture: Mapping[str, Any]) -> None:
         raise EvidencePublicationError("capture run timestamps are invalid") from exc
     if started.tzinfo is None or completed.tzinfo is None or completed < started:
         raise EvidencePublicationError("capture run timestamps are not exact")
-
-
-def _relative_file(root: Path, value: object, *, label: str) -> Path:
-    relative = Path(str(value or ""))
-    if not relative.parts or relative.is_absolute() or ".." in relative.parts:
-        raise EvidencePublicationError(f"{label} path is not canonical")
-    candidate = root / relative
-    if candidate.is_symlink():
-        raise EvidencePublicationError(f"{label} file is a symlink")
-    target = candidate.resolve()
-    if (
-        not target.is_relative_to(root.resolve())
-        or target.is_symlink()
-        or not target.is_file()
-    ):
-        raise EvidencePublicationError(f"{label} file is missing")
-    return target
 
 
 def _read_json(path: Path, label: str) -> JsonDocument:

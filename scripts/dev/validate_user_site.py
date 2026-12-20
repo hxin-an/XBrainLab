@@ -34,6 +34,7 @@ from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
     artifact_name,
     bounded_stages,
+    bounded_summary,
     publish_capture_manifest,
     registry_datasets,
 )
@@ -1061,26 +1062,7 @@ def _check_moabb_publication_record(
     except (ValueError, OSError, RuntimeError) as exc:
         failures.append(f"{relative} {exc}")
         return
-    expected_summary = {
-        "saliency_methods": observations.get("saliency_methods"),
-        "source_evidence": {
-            "capture_manifest_sha256": manifest_sha,
-            "execution_sha256": publication.get("execution_sha256"),
-        },
-        "publication_status": "bounded",
-        "manifest_id": identity.get("manifest_id"),
-        "run_id": identity.get("run_id"),
-        "registry_sha256": source_digest,
-        "dataset_id": dataset_id,
-        "dataset_revision": identity.get("dataset_revision"),
-        "successful_through": "saliency",
-        "observed_metrics": observations.get("metrics"),
-        "limitations": observations.get("limitations"),
-        "application": {
-            "commit_sha": identity.get("app_revision"),
-            "source_digest": publication.get("application_source_digest"),
-        },
-    }
+    expected_summary = bounded_summary(dataset_id, identity, publication, observations)
     for field, expected in expected_summary.items():
         if summary.get(field) != expected:
             failures.append(f"{relative} bounded metrics disagree on {field}")
