@@ -1,6 +1,7 @@
 """Visualization panel: saliency maps, topomaps, spectrograms, and 3-D views."""
 
 from collections.abc import Callable
+from contextvars import Context
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -88,8 +89,10 @@ from XBrainLab.ui.components.presentation import select_combo_option, set_combo_
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.core.worker import PythonThreadWorker, worker_error_details
 from XBrainLab.ui.interaction_outcome import (
+    InteractionCommandCallbacks,
     InteractionContinuationLease,
     InteractionOutcome,
+    prepare_interaction_command_callbacks,
     reserve_interaction_continuation,
 )
 from XBrainLab.ui.owned_operation_presenter import OwnedOperationPresenter
@@ -194,6 +197,14 @@ def explanation_provenance_text(
 
 
 @dataclass(slots=True)
+class _SummaryRead:
+    """Only a background catalog read can be claimed by one Compute action."""
+
+    publication: ApplicationViewPublication
+    action: InteractionCommandCallbacks | None = None
+
+
+@dataclass(slots=True)
 class _SaliencyRenderJob:
     """One worker owns the pending selection until Qt delivers finished."""
 
@@ -250,7 +261,7 @@ class VisualizationPanel(BasePanel):
         ] = {}
         self._last_visualization_publication_signature: tuple[object, ...] | None = None
         self._application_summary_dirty = True
-        self._active_application_summary_request: object | None = None
+        self._active_application_summary_request: _SummaryRead | None = None
         self._saliency_compute_in_progress = False
         self._saliency_command_busy = False
         self._saliency_busy_control_states: list[tuple[QWidget, bool]] = []
@@ -811,6 +822,10 @@ class VisualizationPanel(BasePanel):
         ):
             return
         self._native_render_shutdown_requested = True
+        pending = self._active_application_summary_request
+        self._active_application_summary_request = None
+        if pending is not None and pending.action is not None:
+            pending.action.on_finished()
         operation_id = self._active_saliency_operation_id
         if operation_id is not None:
             cancel_application_operation(
@@ -1453,9 +1468,8 @@ class VisualizationPanel(BasePanel):
             and (self._application_summary_dirty or self.last_application_query is None)
             and self.saliency_settings_generation() is None
         ):
-            # Panel materialization precedes the asynchronous result catalog.
-            # Own a fresh read in this interaction before interpreting an empty
-            # selection as stale settings; its callback chains the real compute.
+            # Panel materialization may precede its result catalog. Bind Compute
+            # to that read before interpreting an empty selection as stale.
             if self._refresh_application_query(view="summary", on_ready=compute):
                 return InteractionOutcome.accepted("Loading saliency results...")
             return InteractionOutcome.blocked(_SALIENCY_PUBLICATION_UNAVAILABLE_MESSAGE)
@@ -1682,7 +1696,6 @@ class VisualizationPanel(BasePanel):
 
     def cleanup(self) -> None:
         """Cancel queued renders and release the publication subscription."""
-        self._active_application_summary_request = None
         self.begin_native_render_shutdown()
         self._saliency_render_cache.clear()
         super().cleanup()
@@ -2708,6 +2721,8 @@ class VisualizationPanel(BasePanel):
         on_ready: Callable[[], InteractionOutcome] | None = None,
     ) -> bool:
         """Dispatch one visualization readiness read outside the GUI thread."""
+        if self._native_render_shutdown_requested:
+            return False
         action_port = self._action_port
         publication = self._application_view_publication
         if publication is None and self._refresh_application_publication():
@@ -2715,55 +2730,88 @@ class VisualizationPanel(BasePanel):
         if action_port is None or publication is None:
             self.last_application_query = None
             return False
-        if self._active_application_summary_request is not None and on_ready is None:
+        # Every tab reads the same catalog. Claim an in-flight read only once
+        # and only for the generation the user reviewed.
+        command = VisualizeCommand(view=view)
+        pending = self._active_application_summary_request
+        request = pending or _SummaryRead(publication)
+        if (
+            request.publication.generation != publication.generation
+            or request.action is not None
+        ):
             return False
-        # A user action supersedes an uncorrelated background catalog read.
-        # The existing request identity rejects that older callback.
-        request = object()
+        if on_ready is not None:
+            request.action = prepare_interaction_command_callbacks(
+                context=self,
+                command_name=command.name.value,
+                on_result=lambda _result: self._resume_summary_action(
+                    publication.generation, on_ready
+                ),
+                on_error=None,
+            )
+        if pending is not None:
+            if request.action is None:
+                return False
+            request.action.mark_started(True)
+            return True
+
         self._active_application_summary_request = request
-
-        def accept_result(result: CommandResult | None) -> InteractionOutcome | None:
-            if self._active_application_summary_request is not request:
-                return (
-                    InteractionOutcome.cancelled(_SALIENCY_RESULTS_CHANGED_DETAIL)
-                    if on_ready is not None
-                    else None
-                )
-            self._active_application_summary_request = None
-            self._accept_application_query_result(result, publication)
-            if not self._application_summary_dirty:
-                self.update_panel()
-            return self._resume_summary_action(on_ready)
-
-        def accept_error(_error: tuple) -> None:
-            # The command runner logs the exception before delivering it.
-            accept_result(None)
-
-        started = execute_application_command_async(
+        # Navigation may itself run inside an Assistant interaction. Keep the
+        # catalog refresh independent so cancelling Compute never strands it.
+        accept = partial(self._finish_summary_read, request)
+        started = Context().run(
+            execute_application_command_async,
             self,
-            VisualizeCommand(view=view),
-            on_result=accept_result,
-            on_error=accept_error,
+            command,
+            on_result=accept,
+            on_error=partial(accept, None),
             busy_target=self.tabs,
             expected_publication_generation=publication.generation,
             runtime=action_port,
         )
+        if request.action is not None:
+            request.action.mark_started(started)
         if not started and self._active_application_summary_request is request:
             self._active_application_summary_request = None
             self._settle_application_query(publication)
         return started
 
+    def _finish_summary_read(
+        self,
+        request: _SummaryRead,
+        result: CommandResult | None,
+        error: tuple | None = None,
+    ) -> None:
+        if self._active_application_summary_request is not request:
+            return
+        self._active_application_summary_request = None
+        action = request.action
+        try:
+            self._accept_application_query_result(result, request.publication)
+            if not self._application_summary_dirty:
+                self.update_panel()
+            if action is None:
+                return
+            if result is not None:
+                action.on_result(result)
+            elif error is not None and action.on_error is not None:
+                action.on_error(error)
+        finally:
+            if action is not None:
+                action.on_finished()
+
     def _resume_summary_action(
-        self, on_ready: Callable[[], InteractionOutcome] | None
-    ) -> InteractionOutcome | None:
-        if on_ready is None:
-            return None
+        self, generation: int, on_ready: Callable[[], InteractionOutcome]
+    ) -> InteractionOutcome:
+        selected = self.saliency_settings_generation()
         if (
             self._application_summary_dirty
             or self._query_block() is not None
-            or self.saliency_settings_generation() is None
+            or selected is None
         ):
             return InteractionOutcome.blocked(self._application_query_message())
+        if selected != generation:
+            return InteractionOutcome.blocked(_SALIENCY_RESULTS_CHANGED_DETAIL)
         return on_ready()
 
     def _settle_application_query(

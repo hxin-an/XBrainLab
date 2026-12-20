@@ -396,7 +396,83 @@ def test_visualization_cleanup_ignores_a_late_summary_callback(qtbot) -> None:
     assert panel.last_application_query is None
 
 
-def test_action_owned_summary_stale_result_never_starts_saliency(qtbot) -> None:
+@pytest.mark.parametrize(
+    "finish", ["ready", "cancel", "cancel-bound", "cleanup", "shutdown", "error"]
+)
+def test_one_saliency_action_can_share_the_opening_catalog(qtbot, finish) -> None:
+    """Assistant may arrive while navigation is still reading this same catalog."""
+    port = _VisualizationApplicationPort()
+    port.visualize_gate = Event()
+    port.visualize_entered = Event()
+    port.publication = _publication(
+        generation=4,
+        revision=4,
+        visualization=VisualizationStateSnapshot(
+            saliency_coverage=[SaliencyRunCoverageSnapshot(plan_index=0, run_index=0)]
+        ),
+    )
+    panel = _panel(qtbot, port)
+    terminals = []
+    resumed = []
+    session = InteractionCompletionSession(
+        request_id="saliency-opening-catalog",
+        command_name="saliency",
+        on_terminal=terminals.append,
+    )
+
+    def compute():
+        resumed.append(panel.saliency_settings_generation())
+        return InteractionOutcome.completed("Computed")
+
+    if finish == "cancel-bound":
+        with bind_interaction_completion(session):
+            panel.update_panel()
+    else:
+        panel.update_panel()
+    try:
+        qtbot.waitUntil(port.visualize_entered.is_set)
+        with bind_interaction_completion(session):
+            assert panel._refresh_application_query(view="summary", on_ready=compute)
+        assert session.has_scheduled_command
+        assert not panel._refresh_application_query(
+            view="summary",
+            on_ready=lambda: pytest.fail("Second action overwrote first"),
+        )
+        assert application_command_registry().active_count(panel) == 1
+        assert not terminals
+        if finish.startswith("cancel"):
+            session.cancel("User cancelled")
+        elif finish == "cleanup":
+            panel.cleanup()
+        elif finish == "shutdown":
+            panel.begin_native_render_shutdown()
+        elif finish == "error":
+            port.publication_after_visualize = port.publication
+            port.superseded_outcome = "exception"
+    finally:
+        port.visualize_gate.set()
+    qtbot.waitUntil(lambda: application_command_registry().active_count(panel) == 0)
+    assert port.commands == [VisualizeCommand(view="summary")]
+    assert resumed == ([4] if finish == "ready" else [])
+    (terminal,) = terminals
+    if finish.startswith("cancel"):
+        assert terminal.status is InteractionCompletionStatus.CANCELLED
+        assert panel.last_application_query is not None
+        assert panel.last_application_query.success
+    elif finish == "error":
+        assert terminal.status is InteractionCompletionStatus.FAILED
+        assert terminal.message == "The asynchronous UI command failed."
+    elif finish in {"cleanup", "shutdown"}:
+        assert terminal.status is InteractionCompletionStatus.FAILED
+    else:
+        assert terminal.status is InteractionCompletionStatus.COMPLETED
+
+
+@pytest.mark.parametrize("opening", [False, True])
+@pytest.mark.parametrize("change_before_reply", [False, True])
+def test_action_owned_summary_stale_result_never_starts_saliency(
+    qtbot, opening, change_before_reply
+) -> None:
     """A stale catalog read must fail its handoff before its compute callback."""
     port = _VisualizationApplicationPort()
     port.visualize_gate = Event()
@@ -412,14 +488,27 @@ def test_action_owned_summary_stale_result_never_starts_saliency(qtbot) -> None:
         return_value=InteractionOutcome.accepted("Saliency computation started.")
     )
 
+    if opening:
+        panel.update_panel()
+        qtbot.waitUntil(port.visualize_entered.is_set)
     with bind_interaction_completion(session):
         assert panel._refresh_application_query(
             view="summary",
             on_ready=compute_after_catalog,
         )
     qtbot.waitUntil(port.visualize_entered.is_set, timeout=500)
-    port.publication_after_visualize = _publication(generation=5, revision=5)
-    port.notify_after_visualize = True
+    changed = _publication(
+        generation=5,
+        revision=5,
+        visualization=VisualizationStateSnapshot(
+            saliency_coverage=[SaliencyRunCoverageSnapshot(plan_index=0, run_index=0)]
+        ),
+    )
+    if change_before_reply:
+        port.publication = changed
+    else:
+        port.publication_after_visualize = changed
+        port.notify_after_visualize = True
     port.visualize_gate.set()
 
     qtbot.waitUntil(lambda: bool(terminals), timeout=3_000)

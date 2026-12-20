@@ -228,6 +228,9 @@ class _StressSaliencyFixture:
         self.prepare_saliency_render_variants = self._work.prepare_variants
         self.finish_saliency_render = self._work.finish
         self.enter_saliency_render_commit = self._work.enter_commit
+        self._registry = service.owned_work
+        self.begin_owned_operation = service.begin_owned_operation
+        self.fail_owned_operation = service.fail_owned_operation
         self.cancel_owned_operation = service.cancel_owned_operation
         self.get_owned_operation = service.get_owned_operation
 
@@ -254,22 +257,30 @@ class _StressSaliencyFixture:
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
-        if (
-            not isinstance(command, VisualizeCommand)
-            or expected_publication_generation != self._publication.generation
-            or reviewed_preprocess_boundary is not None
-            or operation_id is not None
+        if operation_id is None:
+            raise RuntimeError("Native stress expected a registered query.")
+        with self._registry.claim(
+            operation_id, kind=OwnedWorkKind.RENDER, command_identity=command.name.value
         ):
-            raise RuntimeError("Native stress expected a current visualization query.")
-        return CommandResult.success_result(
-            command_name=command.name.value,
-            message="Native saliency publication fixture ready.",
-            state=self._publication.state,
-            changed_state=ChangedState(),
-            diagnostics={
-                "visualization_publication_generation": self._publication.generation,
-            },
-        )
+            if (
+                not isinstance(command, VisualizeCommand)
+                or expected_publication_generation != self._publication.generation
+                or reviewed_preprocess_boundary is not None
+            ):
+                raise RuntimeError(
+                    "Native stress expected a current visualization query."
+                )
+            result = CommandResult.success_result(
+                command_name=command.name.value,
+                message="Native saliency publication fixture ready.",
+                state=self._publication.state,
+                changed_state=ChangedState(),
+                diagnostics={
+                    "visualization_publication_generation": self._publication.generation,
+                },
+            )
+            self._registry.complete(operation_id)
+            return result
 
     def get_saliency_render(
         self,
