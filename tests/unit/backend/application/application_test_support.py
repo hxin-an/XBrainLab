@@ -359,6 +359,15 @@ def mixed_placement_sources(tmp_path: Path, monkeypatch):
     return first, second, {"label_carrier_choices": carriers}
 
 
+def _use_trainer_for_plan_generation(
+    service: ApplicationService, trainer: Trainer
+) -> None:
+    def generate_plan(*, force_update: bool = False, append: bool = False) -> None:
+        service.study.training_manager.trainer = trainer
+
+    service.study.generate_plan = generate_plan  # type: ignore[method-assign]
+
+
 def _configured_training_service() -> ApplicationService:
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)

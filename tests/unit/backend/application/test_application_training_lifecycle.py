@@ -17,6 +17,7 @@ from tests.unit.backend.application.application_test_support import (
     _publish_mock_training_identity,
     _RecoveryBlockingPlan,
     _SlowCancellationPlan,
+    _use_trainer_for_plan_generation,
 )
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -40,15 +41,6 @@ from XBrainLab.backend.training.state import (
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-
-
-def _use_trainer_for_plan_generation(
-    service: ApplicationService, trainer: Trainer
-) -> None:
-    def generate_plan(*, force_update: bool = False, append: bool = False) -> None:
-        service.study.training_manager.trainer = trainer
-
-    service.study.generate_plan = generate_plan  # type: ignore[method-assign]
 
 
 def _ready_trainer(service: ApplicationService) -> Trainer:

@@ -122,12 +122,14 @@ class OwnedWorkRegistry:
 
     def __init__(self) -> None:
         self._condition = Condition(RLock())
-        self._operations: dict[str, _OwnedOperation] = {}
+        # Each ID belongs to exactly one collection. Polls never scan receipts.
+        self._active: dict[str, _OwnedOperation] = {}
+        self._terminal: dict[str, _OwnedOperation] = {}
         self._generation = 0
         self._replacing_study = False
 
     def _require_admission(self, *, require_idle: bool = False) -> None:
-        if self._replacing_study or (require_idle and self.active_snapshots()):
+        if self._replacing_study or (require_idle and self._active):
             from .errors import PreconditionError  # noqa: PLC0415
 
             raise PreconditionError("Wait for the active operation to finish.")
@@ -173,11 +175,10 @@ class OwnedWorkRegistry:
                 started_at_monotonic=None,
                 updated_at_monotonic=now,
             )
-            self._operations[operation_id] = _OwnedOperation(
+            self._active[operation_id] = _OwnedOperation(
                 snapshot,
                 public_diagnostic_text(command_identity),
             )
-            self._condition.notify_all()
             return snapshot
 
     def claim_start(
@@ -189,7 +190,7 @@ class OwnedWorkRegistry:
     ) -> OwnedOperationSnapshot:
         """Atomically admit the single command allowed to execute this ID."""
         with self._condition:
-            operation = self._operations.get(str(operation_id))
+            operation = self._lookup(operation_id)
             if operation is None:
                 raise OwnedOperationClaimError(operation_id, "unknown_operation")
             snapshot = operation.snapshot
@@ -205,33 +206,25 @@ class OwnedWorkRegistry:
                     "already_claimed",
                     snapshot=snapshot,
                 )
+            mismatch = None
             if kind is not None and kind is not snapshot.kind:
-                rejected = self._finish(
-                    operation,
-                    OwnedWorkPhase.FAILED,
-                    message="The operation kind did not match the scheduled command.",
-                )
-                raise OwnedOperationClaimError(
-                    operation_id,
-                    "kind_mismatch",
-                    snapshot=rejected,
-                )
-            if (
+                mismatch = "kind"
+            elif (
                 command_identity is not None
                 and public_diagnostic_text(command_identity)
                 != operation.command_identity
             ):
+                mismatch = "command"
+            if mismatch:
                 rejected = self._finish(
                     operation,
                     OwnedWorkPhase.FAILED,
                     message=(
-                        "The operation command did not match the scheduled command."
+                        f"The operation {mismatch} did not match the scheduled command."
                     ),
                 )
                 raise OwnedOperationClaimError(
-                    operation_id,
-                    "command_mismatch",
-                    snapshot=rejected,
+                    operation_id, f"{mismatch}_mismatch", snapshot=rejected
                 )
             phase = (
                 OwnedWorkPhase.CANCELLING
@@ -245,7 +238,6 @@ class OwnedWorkRegistry:
                 started_at_monotonic=now,
                 updated_at_monotonic=now,
             )
-            self._condition.notify_all()
             return operation.snapshot
 
     def update(
@@ -277,7 +269,6 @@ class OwnedWorkRegistry:
                 updated_at_monotonic=monotonic(),
                 message=public_diagnostic_text(message),
             )
-            self._condition.notify_all()
             return operation.snapshot
 
     @staticmethod
@@ -311,13 +302,11 @@ class OwnedWorkRegistry:
         """Mark the whole batch before invoking any worker outside the lock."""
         pending: dict[str, Callable[[], object] | None] = {}
         with self._condition:
-            for identity in self._operations if ids is None else ids:
-                operation = self._operations.get(identity)
-                if operation is None:
+            for identity in self._active if ids is None else ids:
+                operation = self._active.get(identity)
+                if operation is None or not operation.snapshot.cancellable:
                     continue
                 snapshot = operation.snapshot
-                if snapshot.phase.terminal or not snapshot.cancellable:
-                    continue
                 operation.snapshot = replace(
                     snapshot,
                     phase=OwnedWorkPhase.CANCELLING,
@@ -326,8 +315,6 @@ class OwnedWorkRegistry:
                 )
                 # Keep the binding until termination so a failed stop can be retried.
                 pending[identity] = operation.cancel_worker
-            if pending:
-                self._condition.notify_all()
         for cancel_worker in pending.values():
             self._forward_cancel(cancel_worker)
         return tuple(pending)
@@ -368,7 +355,6 @@ class OwnedWorkRegistry:
                 cancellable=False,
                 updated_at_monotonic=monotonic(),
             )
-            self._condition.notify_all()
             return operation.snapshot
 
     def complete(self, operation_id: str) -> OwnedOperationSnapshot:
@@ -403,24 +389,15 @@ class OwnedWorkRegistry:
 
     def active_snapshots(self) -> tuple[OwnedOperationSnapshot, ...]:
         with self._condition:
-            return tuple(
-                operation.snapshot
-                for operation in self._operations.values()
-                if not operation.snapshot.phase.terminal
-            )
+            return tuple(work.snapshot for work in self._active.values())
 
     def first_active(self, kind: OwnedWorkKind) -> OwnedOperationSnapshot | None:
         """Return the oldest active operation of one kind, if present."""
         with self._condition:
-            return next(
-                (
-                    operation.snapshot
-                    for operation in self._operations.values()
-                    if operation.snapshot.kind is kind
-                    and not operation.snapshot.phase.terminal
-                ),
-                None,
-            )
+            for work in self._active.values():
+                if work.snapshot.kind is kind:
+                    return work.snapshot
+            return None
 
     def wait_for_idle(
         self,
@@ -429,10 +406,8 @@ class OwnedWorkRegistry:
         excluding_operation_id: str | None = None,
     ) -> bool:
         def idle() -> bool:
-            return all(
-                operation.snapshot.phase.terminal
-                or operation.snapshot.operation_id == excluding_operation_id
-                for operation in self._operations.values()
+            return not self._active or (
+                len(self._active) == 1 and excluding_operation_id in self._active
             )
 
         return wait_for_work_idle(self._condition, idle, timeout)
@@ -493,26 +468,24 @@ class OwnedWorkRegistry:
             updated_at_monotonic=monotonic(),
             message=public_diagnostic_text(message),
         )
-        self._prune_terminal_operations_locked(
-            excluding=operation.snapshot.operation_id,
-        )
+        # Retain the just-finished receipt even when a slow job started first.
+        # Among older receipts, evict by admission generation, not finish order.
+        if len(self._terminal) == _MAX_RETAINED_TERMINAL_OPERATIONS:
+            oldest = min(
+                self._terminal, key=lambda key: self._terminal[key].snapshot.generation
+            )
+            del self._terminal[oldest]
+        self._terminal[snapshot.operation_id] = self._active.pop(snapshot.operation_id)
+        # Only terminal transitions can satisfy a waiter for idle work.
         self._condition.notify_all()
         return operation.snapshot
 
-    def _prune_terminal_operations_locked(self, *, excluding: str) -> None:
-        """Bound receipt history without ever discarding active or newest truth."""
-        if len(self._operations) <= _MAX_RETAINED_TERMINAL_OPERATIONS:
-            return
-        older = [
-            key
-            for key, item in self._operations.items()
-            if key != excluding and item.snapshot.phase.terminal
-        ]
-        for key in older[: max(0, len(older) + 1 - _MAX_RETAINED_TERMINAL_OPERATIONS)]:
-            del self._operations[key]
+    def _lookup(self, operation_id: str) -> _OwnedOperation | None:
+        key = str(operation_id)
+        return self._active.get(key) or self._terminal.get(key)
 
     def _require(self, operation_id: str) -> _OwnedOperation:
-        operation = self._operations.get(str(operation_id))
+        operation = self._lookup(operation_id)
         if operation is None:
             raise KeyError(f"Unknown owned operation: {operation_id}")
         return operation
