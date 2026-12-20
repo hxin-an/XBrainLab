@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,9 @@ from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     PreviewInterpretationCommand,
+    ReloadInterpretationRecipeCommand,
     SaveDatasetSplitCommand,
+    SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
@@ -82,6 +86,30 @@ def apply_reviewed(service: ApplicationService) -> CommandResult:
         ValidateInterpretationCommand(),
         ApplyInterpretationCommand(confirmed=True),
     )
+
+
+def check_bids_recipe_roundtrip(
+    root: Path,
+    choices: dict[str, Any],
+    recipe: Path,
+    check: Callable[[ApplicationService, CommandResult], None],
+) -> CommandResult:
+    """Check the same observations on a real import and a fresh recipe replay."""
+
+    def apply_and_check(service):
+        validated = execute_ok(service, ValidateInterpretationCommand())
+        assert not validated.state.interpretation.blocked_reasons
+        applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+        check(service, applied)
+
+    with closing(ApplicationService()) as writer:
+        preview = preview_bids(writer, root, choices)
+        apply_and_check(writer)
+        execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+        apply_and_check(replay)
+    return preview
 
 
 def embedded_event_choices(classes: dict[str, str]) -> dict[str, Any]:

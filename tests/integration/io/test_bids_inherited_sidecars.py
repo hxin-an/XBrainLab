@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from tests.integration.data_interpretation_support import (
+    check_bids_recipe_roundtrip,
     execute_ok,
     inherited_flash_dataset,
     preview_bids,
@@ -16,64 +17,68 @@ from tests.integration.data_interpretation_support import (
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
-    PreviewInterpretationCommand,
-    ReloadInterpretationRecipeCommand,
-    SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
 
 
-@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize(
+    ("rates", "sample_index"),
+    [((100.0,), False), ((100.0, 100.0), False), ((100.0, 200.0), True)],
+    ids=["single", "shared", "shared-sample-index"],
+)
 def test_inherited_tsv_apply_and_fresh_recipe_preserve_signal_and_events(
-    tmp_path: Path, multiple: bool
-) -> None:
+    tmp_path, rates, sample_index
+):
     root, recordings, choices, waveform, _channels = inherited_flash_dataset(
-        tmp_path, multiple=multiple
+        tmp_path, multiple=len(rates) > 1
     )
-    recipe = tmp_path / "recipe.json"
-    for replay in (False, True):
-        with closing(ApplicationService()) as service:
-            if replay:
-                result = service.execute(ReloadInterpretationRecipeCommand(str(recipe)))
-            else:
-                result = service.execute(
-                    ScanSourceCommand(str(root), source_hint="bids")
-                )
-                assert result.ok, result.message
-                result = service.execute(PreviewInterpretationCommand(choices=choices))
-            assert result.ok, result.message
-            validated = execute_ok(service, ValidateInterpretationCommand())
-            assert not validated.state.interpretation.blocked_reasons
-            applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
-            assert len(service.study.loaded_data_list) == len(recordings)
-            placement = applied.diagnostics["label_apply"]["bids_placement"]
-            assert {row["eeg_file"] for row in placement} == {
-                str(path) for path in recordings
-            }
-            assert all(
-                (
-                    row["source_event_count"],
-                    row["usable_event_count"],
-                    row["excluded_event_count"],
-                )
-                == (4, 2, 2)
-                for row in placement
-            )
-            for loaded in service.study.loaded_data_list:
-                raw = loaded.get_mne()
-                assert raw.get_channel_types() == ["eeg", "eog"]
-                assert raw.info["bads"] == ["C4"]
-                np.testing.assert_allclose(raw.get_data(), waveform, rtol=1e-7, atol=0)
-                events, classes = loaded.get_event_list()
-                assert events[:, 0].tolist() == [100, 300]
-                assert classes == {"Target 0": 1, "Target 1": 2}
-                hint = loaded.get_runtime_detail(EPOCH_HINT_KEY)
-                assert hint["placement_event_count"] == 2
-                assert hint["excluded_event_count"] == 2
-            if not replay:
-                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
+    if sample_index:
+        second = recordings[1]
+        second.write_text(
+            second.read_text(encoding="utf-8").replace(
+                "SamplingInterval=10000", "SamplingInterval=5000"
+            ),
+            encoding="utf-8",
+        )
+        events = root / "task-cvep_events.tsv"
+        events.write_text(
+            "onset\tduration\ttrial_id\tsample\n1\t0\t0\t100\n3\t0\t1\t300\n",
+            encoding="utf-8",
+        )
+        choices["label_carrier_choices"][str(events)].update(
+            anchor="sample",
+            time_model="sample_index",
+            sample_index_base="zero_based",
+            sample_index_origin="recording_relative",
+        )
+    source_count = 2 if sample_index else 4
+    excluded = source_count - 2
+
+    def check(service, applied):
+        placement = applied.diagnostics["label_apply"]["bids_placement"]
+        assert {row["eeg_file"] for row in placement} == {
+            str(path) for path in recordings
+        }
+        for row in placement:
+            assert row["source_event_count"] == source_count
+            assert row["usable_event_count"] == 2
+            assert row["excluded_event_count"] == excluded
+        for loaded, rate in zip(service.study.loaded_data_list, rates, strict=True):
+            raw = loaded.get_mne()
+            assert raw.info["sfreq"] == rate
+            assert raw.get_channel_types() == ["eeg", "eog"]
+            assert raw.info["bads"] == ["C4"]
+            np.testing.assert_allclose(raw.get_data(), waveform, rtol=1e-7, atol=0)
+            events, classes = loaded.get_event_list()
+            assert events[:, [0, 2]].tolist() == [[100, 1], [300, 2]]
+            assert classes == {"Target 0": 1, "Target 1": 2}
+            hint = loaded.get_runtime_detail(EPOCH_HINT_KEY)
+            assert hint["placement_event_count"] == 2
+            assert hint["excluded_event_count"] == excluded
+
+    check_bids_recipe_roundtrip(root, choices, tmp_path / "recipe.json", check)
 
 
 @pytest.mark.parametrize("change", ["modify", "add_override"])
