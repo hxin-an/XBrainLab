@@ -146,8 +146,6 @@ def _runtime(
         or ModelHolder(lambda **_: torch.nn.Linear(32, 32, bias=False), {}),
     )
     runtime.is_training.return_value = is_training
-    runtime.current_training_plan_index.return_value = None
-    runtime.progress_text.return_value = ""
     return runtime
 
 

@@ -2912,7 +2912,7 @@ class TestPipelineGate:
         service = get_application_service(study)
         empty = service.get_view_publication().state
         loaded = with_loaded_recording(empty)
-        service.state_snapshot.build = MagicMock(return_value=loaded)
+        service.state_snapshot.build = MagicMock(return_value=(loaded, ()))
         service.get_state()
         published = service.get_view_publication()
         _use_execution_study(ctrl, study)

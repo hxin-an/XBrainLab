@@ -171,12 +171,6 @@ class _Runtime:
     def is_training(self) -> bool:
         return False
 
-    def progress_text(self) -> str:
-        raise AssertionError("evaluation rendering must not read training progress")
-
-    def current_training_plan_index(self) -> int | None:
-        return None
-
 
 _FIRST_RUN = EvaluationRunIdentity(
     plan=EvaluationPlanIdentity(plan_index=0), run_index=0

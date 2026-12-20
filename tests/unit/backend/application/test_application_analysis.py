@@ -120,6 +120,40 @@ def _evaluated_plan(tmp_path, name):
     return plan
 
 
+def test_publication_reads_each_plan_once_for_evaluation_and_history(
+    tmp_path, monkeypatch
+):
+    service = ApplicationService(Study())
+    plans = [_evaluated_plan(tmp_path, name) for name in ("A", "B")]
+    run = plans[1].get_plans()[0]
+    run.evaluation_records = {"test": run.eval_record}
+    run.class_weighting = {"weights": [2.0]}
+    service.study.training_manager.trainer = Trainer(plans)
+    holders = MagicMock(wraps=service.training_runtime.training_plan_holders)
+    monkeypatch.setattr(service.training_runtime, "training_plan_holders", holders)
+    reads = [MagicMock(wraps=plan.get_plans) for plan in plans]
+    for plan, read in zip(plans, reads, strict=True):
+        monkeypatch.setattr(plan, "get_plans", read)
+
+    state = service.get_state()
+    publication = service.get_view_publication()
+    assert publication.usable
+    assert state.evaluation.finished_runs == 2
+    first, second = publication.training_history
+    assert first["identity"] == {"plan_index": 0, "run_index": 0}
+    assert second["identity"] == {"plan_index": 1, "run_index": 0}
+    assert first["metrics"]["test"]["accuracy"] == []
+    assert second["metrics"]["test"]["accuracy"] == [100.0]
+    run.class_weighting["weights"].clear()
+    second["metrics"]["test"]["accuracy"].clear()
+    committed = service.get_view_publication().training_history[1]
+    assert committed["class_weighting"] == {"weights": [2.0]}
+    assert committed["metrics"]["test"]["accuracy"] == [100.0]
+    holders.assert_called_once_with()
+    for read in reads:
+        read.assert_called_once_with()
+
+
 def test_evaluate_command_returns_typed_service_backed_summary(tmp_path):
     service = ApplicationService()
     service.study.training_manager.trainer = Trainer(
@@ -389,7 +423,7 @@ def test_query_rejects_training_generation_change(query, during, tmp_path, monke
     service.study.training_manager.trainer = trainer
     if query == "training_history":
         command = QueryStateCommand(query="training_history")
-        owner, method = service.training_state, "get_formatted_history"
+        owner, method = service.state_snapshot, "training_history"
     elif query == "model_summary":
         trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
         command = EvaluateCommand(

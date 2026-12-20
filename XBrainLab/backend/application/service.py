@@ -150,7 +150,6 @@ from .state import (
     PreparedCommandBoundary,
     only_montage_preparation_status_changed,
 )
-from .state_read_models import TrainingStateReadModel
 from .state_service import StateSnapshotService
 from .synchronous_training_lifecycle import (
     SynchronousTrainingLifecycleCoordinator,
@@ -275,7 +274,6 @@ class ApplicationService(Observable):
         self.visualization: VisualizationProductPort = (
             self.study.visualization_state_service
         )
-        self.training_state = TrainingStateReadModel(self.training_runtime)
         self._last_error: ErrorSnapshot | None = None
         self._command_admission_lock = Lock()
         self.owned_work = OwnedWorkRegistry()
@@ -323,7 +321,6 @@ class ApplicationService(Observable):
             study=self.study,
             dataset=self.dataset,
             preprocess=self.preprocess,
-            training=self.training_state,
             training_runtime=self.training_runtime,
             dataset_split_state=self._dataset_split_state,
             interpretation_snapshot=lambda: (
@@ -342,7 +339,6 @@ class ApplicationService(Observable):
             build_state=lambda boundary: self.state_snapshot.build(
                 boundary=boundary, last_error=self._last_error
             ),
-            build_training_history=self.state_snapshot.training_history,
             build_data_summary_rows=self.dataset.get_active_data_rows,
             capture_training_boundary=boundary,
             generations=self.study._application_view_generations,

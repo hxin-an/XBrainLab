@@ -19,7 +19,7 @@ from tests.unit.backend.training.plan_fixtures import (
     FakeModel,
     prediction_record,
 )
-from XBrainLab.backend.application.training_history import project_training_history_rows
+from XBrainLab.backend.application.training_history import project_plan_history
 from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
     StaleSaliencyUpdateError,
@@ -1700,9 +1700,9 @@ def test_early_stop_reopens_selected_checkpoint_and_all_splits(training_option):
     np.testing.assert_array_equal(reopened.output, before.output)
     np.testing.assert_array_equal(reopened.label, [0, 1])
 
-    row = project_training_history_rows(
-        [{"plan": holder, "record": record, "run_name": "Repeat-0"}]
-    )[0]
+    (row,) = project_plan_history(
+        holder, [record], 0, holder.model_holder.target_model.__name__, active=False
+    )
 
     assert row["status"] == "Completed early"
     assert "selected checkpoint epoch 2" in row["status_detail"]

@@ -372,17 +372,23 @@ def test_publication_digest_identifies_the_document_that_passed_review(
     )
 
 
-def test_publication_accepts_the_product_training_history(publication_fixture):
+def test_publication_accepts_the_product_training_history(
+    publication_fixture, tmp_path
+):
     from scripts.validation.moabb_user_journeys.evidence import persist_training_curves
+    from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
     from XBrainLab.backend.application.training_history import (
-        project_training_history_rows,
+        project_plan_history,
     )
 
     fixture = publication_fixture
     root = fixture["manifest_path"].parent
     path = root / fixture["capture"]["datasets"][0]["execution"]["evidence_path"]
     evidence = json.loads(path.read_bytes())
-    rows = project_training_history_rows([{"metrics": {"train": {"loss": [0.8, 0.5]}}}])
+    plan = tiny_cpu_plan(tmp_path, "training")
+    runs = plan.get_plans()
+    runs[0].train["loss"] = [0.8, 0.5]
+    rows = list(project_plan_history(plan, runs, 0, "TinyClassifier", active=False))
     curve = persist_training_curves(
         root / "actual.json", training_history={"rows": rows}
     )

@@ -201,7 +201,7 @@ def test_handler_error_and_refresh_failure_fails_closed_without_retry() -> None:
     service = ApplicationService(Study())
     before = service.get_state()
     service.state_snapshot.build = MagicMock(
-        side_effect=[before, RuntimeError("refresh unavailable")],
+        side_effect=[(before, ()), RuntimeError("refresh unavailable")],
     )
 
     result = service.execute(
@@ -359,7 +359,7 @@ def test_successful_mutation_fails_closed_when_updated_state_cannot_be_verified(
     )
     before = service.get_state()
     service.state_snapshot.build = MagicMock(
-        side_effect=[before, RuntimeError("refresh unavailable")],
+        side_effect=[(before, ()), RuntimeError("refresh unavailable")],
     )
 
     result = service.execute(NewSessionCommand(confirmed=True))

@@ -48,7 +48,7 @@ from .state import (
     VisualizationStateSnapshot,
     training_split_counts,
 )
-from .training_history import project_training_history_rows
+from .training_history import project_plan_history
 from .training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationContext,
@@ -74,7 +74,6 @@ class StateSnapshotService:
         study: Any,
         dataset: DatasetStateReadPort,
         preprocess: PreprocessStateReadPort,
-        training: Any,
         training_runtime: TrainingStateReadPort,
         dataset_split_state: Callable[[list[Any]], DatasetStateSnapshot],
         interpretation_snapshot: Callable[[], InterpretationStateSnapshot],
@@ -88,7 +87,6 @@ class StateSnapshotService:
         self.dataset = dataset
         self.preprocess = preprocess
         self.training_runtime = training_runtime
-        self.training_state = training
         self._dataset_split_state = dataset_split_state
         self._interpretation_snapshot = interpretation_snapshot
         self.saliency_coverage_projector = saliency_coverage_projector
@@ -120,8 +118,8 @@ class StateSnapshotService:
         boundary: TrainingReadBoundary,
         *,
         last_error: ErrorSnapshot | None = None,
-    ) -> ApplicationStateSnapshot:
-        """Project one read. The view coordinator verifies the full interval."""
+    ) -> tuple[ApplicationStateSnapshot, tuple[dict[str, Any], ...]]:
+        """Return state and detached history from the same training records."""
         read_errors: list[str] = []
         raw_data = list(getattr(self.study, "loaded_data_list", []) or [])
         preprocessed = list(getattr(self.study, "preprocessed_data_list", []) or [])
@@ -171,7 +169,9 @@ class StateSnapshotService:
             if raw_data
             else {}
         )
+        plans = self._read_training_plans(read_errors)
         evaluation, saliency_coverage = self._evaluation_snapshot(
+            plans,
             read_errors,
             label_items=self.saliency_coverage_projector.label_items_from_epoch(
                 epoch_data,
@@ -270,7 +270,7 @@ class StateSnapshotService:
             recommendation=recommendation,
             has_trainer=has_trainer,
             is_running=self._read_authoritative_bool(
-                getattr(self.training_state, "is_training", None),
+                self.training_runtime.is_training,
                 label="training.is_running",
                 errors=read_errors,
                 default=True,
@@ -280,7 +280,7 @@ class StateSnapshotService:
             finished_run_count=evaluation.finished_runs,
             read_generation=boundary.token.generation,
             progress_message=self._read_optional_string(
-                getattr(self.training_state, "get_progress_text", None),
+                self.training_runtime.progress_text,
                 label="training.progress",
             ),
             terminal_outcome=self.training_runtime.terminal_outcome(),
@@ -338,8 +338,10 @@ class StateSnapshotService:
 
         identity_error = self._training_identity_error(snapshot, boundary)
         if identity_error is not None:
-            return snapshot.with_unreliable_training(identity_error)
-        return snapshot
+            return snapshot.with_unreliable_training(identity_error), ()
+        if not snapshot.state_reliable or not boundary.stable:
+            return snapshot, ()
+        return snapshot, tuple(self._history_rows(plans, training.is_running))
 
     def _visualization_snapshot(
         self,
@@ -630,9 +632,19 @@ class StateSnapshotService:
 
     def training_history(self) -> list[dict[str, Any]]:
         """Return detached training-history rows for UI or headless queries."""
-        getter = getattr(self.training_state, "get_formatted_history", None)
-        rows = list(cast(Callable[[], Any], getter)() or []) if callable(getter) else []
-        return project_training_history_rows(rows)
+        plans = self._read_training_plans()
+        return list(self._history_rows(plans, self.training_runtime.is_training()))
+
+    def _history_rows(
+        self, plans: list[tuple[Any, list[Any]]], running: bool
+    ) -> Iterable[dict[str, Any]]:
+        active = (
+            self.training_runtime.current_training_plan_index() if running else None
+        )
+        for index, (plan, runs) in enumerate(plans):
+            yield from project_plan_history(
+                plan, runs, index, self._plan_model_name(plan), index == active
+            )
 
     @staticmethod
     def _raw_channels(raw_data: list[Any]) -> list[str]:
@@ -713,24 +725,41 @@ class StateSnapshotService:
                 logger.debug("Dataset name lookup failed", exc_info=True)
         return f"Dataset {idx + 1}"
 
+    def _read_training_plans(
+        self, read_errors: list[str] | None = None
+    ) -> list[tuple[Any, list[Any]]]:
+        """Keep indexes on snapshot errors. Standalone queries require all runs."""
+        try:
+            holders = self.training_runtime.training_plan_holders()
+        except Exception as exc:
+            if read_errors is None:
+                raise
+            read_errors.append(f"evaluation.plans: {exc}")
+            return []
+        plans = []
+        for index, plan in enumerate(holders):
+            try:
+                runs = list(plan.get_plans())
+            except Exception as exc:
+                if read_errors is None:
+                    raise
+                read_errors.append(f"evaluation.plan[{index}].runs: {exc}")
+                runs = []
+            plans.append((plan, runs))
+        return plans
+
     def _evaluation_snapshot(
         self,
+        plans: list[tuple[Any, list[Any]]],
         read_errors: list[str],
         *,
         label_items: Iterable[tuple[object, object]] | None = None,
     ) -> tuple[EvaluationStateSnapshot, list[SaliencyRunCoverageSnapshot]]:
-        """Read evaluation truth once and record every plan/run read failure."""
-        try:
-            plans = self.training_runtime.training_plan_holders()
-        except Exception as exc:
-            read_errors.append(f"evaluation.plans: {exc}")
-            plans = ()
         total_runs = 0
         finished_runs = 0
         metrics_available = False
         saliency_coverage: list[SaliencyRunCoverageSnapshot] = []
-        for plan_index, plan in enumerate(plans):
-            runs = self._read_plan_runs(plan, plan_index, read_errors)
+        for plan_index, (plan, runs) in enumerate(plans):
             total_runs += len(runs)
             for run_index, run in enumerate(runs):
                 run_context = f"evaluation.plan[{plan_index}].run[{run_index}]"
@@ -778,18 +807,6 @@ class StateSnapshotService:
             ),
             saliency_coverage,
         )
-
-    @staticmethod
-    def _read_plan_runs(
-        plan: Any,
-        plan_index: int,
-        read_errors: list[str],
-    ) -> list[Any]:
-        try:
-            return list(plan.get_plans() or [])
-        except Exception as exc:
-            read_errors.append(f"evaluation.plan[{plan_index}].runs: {exc}")
-            return []
 
     @staticmethod
     def _plan_model_name(plan: Any) -> str:

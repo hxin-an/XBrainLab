@@ -445,8 +445,10 @@ class ApplicationViewCoordinator:
     def __init__(
         self,
         *,
-        build_state: Callable[[TrainingReadBoundary], ApplicationStateSnapshot],
-        build_training_history: Callable[[], list[dict[str, Any]]] | None = None,
+        build_state: Callable[
+            [TrainingReadBoundary],
+            tuple[ApplicationStateSnapshot, tuple[dict[str, Any], ...]],
+        ],
         build_data_summary_rows: Callable[[], list[dict[str, Any]]] | None = None,
         capture_training_boundary: Callable[[], TrainingReadBoundary],
         training_snapshot_read: Callable[[], AbstractContextManager[None]] = (
@@ -455,19 +457,16 @@ class ApplicationViewCoordinator:
         generations: Iterator[int] | None = None,
     ) -> None:
         self._build_state = build_state
-        self._build_training_history = build_training_history
         self._build_data_summary_rows = build_data_summary_rows
         self._capture_training_boundary = capture_training_boundary
         self._training_snapshot_read = training_snapshot_read
 
         state, boundary, history, rows, stable = self._capture()
-        if history is None and build_training_history is not None:
-            history = ()
         self._store = ApplicationViewStore(
             state,
             boundary,
             generations=generations,
-            owned_training_history=history,
+            owned_training_history=history or (),
             owned_data_summary_rows=rows,
         )
         if not stable:
@@ -537,13 +536,11 @@ class ApplicationViewCoordinator:
         """Read state and detach both sets of rows within one training boundary."""
         with self._training_snapshot_read():
             before = self._capture_training_boundary()
-            state = self._build_state(before)
-            history = rows = None
-            if state.state_reliable and before.stable:
-                if self._build_training_history is not None:
-                    history = tuple(deepcopy(self._build_training_history()))
-                if self._build_data_summary_rows is not None:
-                    rows = tuple(deepcopy(self._build_data_summary_rows()))
+            state, captured = self._build_state(before)
+            history = captured if state.state_reliable and before.stable else None
+            rows = None
+            if history is not None and self._build_data_summary_rows is not None:
+                rows = tuple(deepcopy(self._build_data_summary_rows()))
             after = self._capture_training_boundary()
         return state, after, history, rows, before == after and after.stable
 

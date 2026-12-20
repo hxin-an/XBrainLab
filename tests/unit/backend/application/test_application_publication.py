@@ -450,7 +450,7 @@ def test_view_publication_read_never_rebuilds_backend_state(
 ) -> None:
     before = service.get_view_publication()
     updated_state = replace(before.state, pipeline_stage="training")
-    build = MagicMock(return_value=updated_state)
+    build = MagicMock(return_value=(updated_state, ()))
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
     after = service.get_view_publication()
@@ -465,7 +465,7 @@ def test_training_stopped_event_publishes_a_fresh_backend_generation(
 ) -> None:
     before = service.get_view_publication()
     updated_state = replace(before.state, pipeline_stage="trained")
-    build = MagicMock(return_value=updated_state)
+    build = MagicMock(return_value=(updated_state, ()))
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
     service.training.notify("training_stopped")
@@ -697,13 +697,13 @@ def test_training_updated_recovers_after_a_transient_unstable_snapshot(
     attempts = []
 
     def capture(**kwargs):
-        state = build(**kwargs)
+        state, history = build(**kwargs)
         attempts.append(state)
         if len(attempts) == 1:
             return state.with_unreliable_training(
                 "training state changed during snapshot"
-            )
-        return state
+            ), ()
+        return state, history
 
     monkeypatch.setattr(service.state_snapshot, "build", capture)
 

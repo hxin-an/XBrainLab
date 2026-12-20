@@ -176,7 +176,7 @@ class _StableTrainer:
     def get_training_plan_holders(self) -> list[Any]:
         return self.plans
 
-    def is_training(self) -> bool:
+    def is_running(self) -> bool:
         return self.outcome is TrainingOutcomeState.RUNNING
 
     def get_terminal_outcome(self) -> TrainingTerminalOutcome:
@@ -194,20 +194,8 @@ class _StableTrainer:
     def get_progress_text(self) -> str:
         return "Epoch 2/10"
 
-    def get_formatted_history(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "plan": object(),
-                "record": SimpleNamespace(
-                    epoch=2, get_saved_evaluation_record=lambda _split: None
-                ),
-                "group_name": "Group 1",
-                "run_name": "1",
-                "model_name": "EEGNet",
-                "is_active": True,
-                "is_current_run": True,
-            }
-        ]
+    def get_current_index(self) -> int:
+        return 0
 
 
 class _FinishedRun:
@@ -216,6 +204,9 @@ class _FinishedRun:
 
     def is_finished(self) -> bool:
         return True
+
+    def get_saved_evaluation_record(self, split):
+        return None
 
     def get_eval_record(self) -> Any:
         return self.eval_record
@@ -257,7 +248,6 @@ def _snapshot_service(
         study=study,
         dataset=_DatasetController(study),
         preprocess=_PreprocessController(study),
-        training=trainer,
         training_runtime=training_runtime,
         dataset_split_state=DatasetGenerationCommandService(
             study=study,
@@ -284,7 +274,7 @@ def _snapshot_service(
 
 
 def _project(service: StateSnapshotService) -> ApplicationStateSnapshot:
-    return service.build(service.capture_training_read_boundary())
+    return service.build(service.capture_training_read_boundary())[0]
 
 
 def _views(service: StateSnapshotService) -> ApplicationViewCoordinator:
@@ -1045,7 +1035,7 @@ def test_state_snapshot_records_critical_read_failures_and_fails_closed(
     state_builder = _snapshot_service()
     _fail_read(
         monkeypatch,
-        state_builder.training_state,
+        state_builder.training_runtime,
         "is_training",
         "training state unavailable",
     )
@@ -1118,8 +1108,8 @@ def test_training_progress_failure_is_explicitly_optional_diagnostic(
     state_builder = _snapshot_service()
     _fail_read(
         monkeypatch,
-        state_builder.training_state,
-        "get_progress_text",
+        state_builder.training_runtime,
+        "progress_text",
         "training progress unavailable",
     )
 
@@ -1291,6 +1281,9 @@ def test_evaluation_read_failure_preserves_known_counts_and_disables_actions(
     assert state.evaluation.finished_runs == finished
     assert state.evaluation.metrics_available is False
     _assert_unreliable_publication(state, f"evaluation.plan[0].{field}", error)
+    if method == "get_plans":
+        with pytest.raises(RuntimeError, match=error):
+            service.training_history()
     policy = build_capability_policy(state)
     for command in (
         CommandName.UPDATE_METADATA,
@@ -1620,13 +1613,32 @@ def test_query_state_service_returns_readonly_summaries() -> None:
     assert "loaded_data_list" not in data_lists
     assert "preprocessed_data_list" not in data_lists
 
+    trainer = state_builder.study.training_manager.trainer
+    trainer.outcome = TrainingOutcomeState.RUNNING
+    active_repeat = iter((2, 3))
+    trainer.plans = [
+        SimpleNamespace(
+            model_holder=SimpleNamespace(target_model=type("EEGNet", (), {})),
+            get_training_repeat=lambda: next(active_repeat),
+            get_plans=lambda: [
+                SimpleNamespace(
+                    epoch=2,
+                    repeat=repeat,
+                    get_saved_evaluation_record=lambda _split: None,
+                )
+                for repeat in (2, 3)
+            ],
+        )
+    ]
     history_message, history = _expect_payload(
         query.handle_query_state(
             QueryStateCommand(query="training_history"), state=state
         ),
     )
     assert history_message == "Training history query ready."
-    assert history["row_count"] == 1
+    assert history["row_count"] == 2
+    assert not history["rows"][1]["is_current_run"]
+    assert history["rows"][1]["identity"] == {"plan_index": 0, "run_index": 1}
     assert history["rows"][0] == {
         "identity": {"plan_index": 0, "run_index": 0},
         "group_name": "Group 1",

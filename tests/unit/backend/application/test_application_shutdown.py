@@ -176,7 +176,7 @@ def test_shutdown_fence_release_rejects_unusable_refresh_publication() -> None:
     service.request_shutdown_fence()
     fence_generation = service.shutdown_lifecycle.fence_generation
     original_build = service.state_snapshot.build
-    service.state_snapshot.build = MagicMock(return_value=unreliable_state)
+    service.state_snapshot.build = MagicMock(return_value=(unreliable_state, ()))
 
     assert service.release_shutdown_fence() is False
     assert service.shutdown_lifecycle.is_shutdown_fenced is True

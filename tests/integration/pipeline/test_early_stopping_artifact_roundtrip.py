@@ -17,7 +17,7 @@ from XBrainLab.backend.application.saliency_resource import (
     check_saliency_resource_preflight,
     estimate_saliency_resources,
 )
-from XBrainLab.backend.application.training_history import project_training_history_rows
+from XBrainLab.backend.application.training_history import project_plan_history
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.model_holder import ModelHolder
@@ -89,8 +89,10 @@ def holder(tiny_training) -> TrainingPlanHolder:
 
 
 def _history(holder: TrainingPlanHolder):
-    return project_training_history_rows(
-        [{"plan": holder, "record": record} for record in holder.get_plans()]
+    return list(
+        project_plan_history(
+            holder, holder.get_plans(), 0, TinyLinear.__name__, active=False
+        )
     )
 
 

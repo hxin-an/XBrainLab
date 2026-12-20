@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests.unit.llm.examples import PRIVATE_DIRECTORY_CASES, with_loaded_recording
+from tests.unit.llm.examples import PRIVATE_DIRECTORY_CASES
 from XBrainLab.backend.application import Command, CommandResult
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.commands import CommandName
@@ -1154,9 +1154,7 @@ def test_real_service_prompt_reads_one_committed_publication_generation():
 
     study = Study()
     service = get_application_service(study)
-    empty = ApplicationStateSnapshot.empty()
-    loaded = with_loaded_recording(empty)
-    service.state_snapshot.build = MagicMock(side_effect=[empty, loaded])
+    service.state_snapshot.build = MagicMock(wraps=service.state_snapshot.build)
     registry = _tools("import_eeg_data", "apply_bandpass_filter")
 
     messages = ContextAssembler(registry, study).get_messages(
