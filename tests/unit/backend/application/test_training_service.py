@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -14,7 +14,10 @@ import pytest
 import torch
 
 from tests.split_data import materialized_dataset, split_epochs
-from tests.unit.backend.resource_fixtures import training_preview_context
+from tests.unit.backend.resource_fixtures import (
+    stub_system_ram,
+    training_preview_context,
+)
 from tests.unit.backend.training import plan_fixtures
 from tests.unit.backend.training.option_inputs import (
     cpu_option_args,
@@ -97,7 +100,6 @@ class _TrainingWorker:
     """Observe starts and completion without running a model or allocating a GPU."""
 
     def __init__(self):
-        self.started = False
         self.start_count = 0
         self.history_cleared = False
         self.notifications: list[str] = []
@@ -116,7 +118,6 @@ class _TrainingWorker:
         )
 
     def start_training(self, *, append: bool = True, interactive: bool = True) -> int:
-        self.started = True
         self.start_count += 1
         self.started_append = append
         self.started_interactive = interactive
@@ -155,35 +156,6 @@ def _resource_dataset(samples=1_000):
 
 def _receipt_dataset():
     return materialized_dataset(split_epochs(stride=128, samples=128))
-
-
-def _receipt_training_context() -> dict[str, Any]:
-    return {
-        "datasets": [_receipt_dataset()],
-        "training_option": receipt_training_option(),
-        "model_holder": SimpleNamespace(
-            target_model=torch.nn.Linear,
-            model_params_map={"input_size": 256, "num_classes": 2},
-            pretrained_weight_path=None,
-        ),
-    }
-
-
-def _warning_training_preflight(
-    _datasets: Any,
-    _training_option: Any,
-    _model_holder: Any,
-) -> resource_guard.ResourcePreflightResult:
-    return resource_guard.ResourcePreflightResult(
-        issues=(),
-        warnings=("Training may use most available memory.",),
-        diagnostics={
-            "dataset_bytes": 11_000,
-            "peak_input_batch_bytes": 4_096,
-            "estimated_gpu_batch_working_set_bytes": 8_192,
-            "uses_cpu": True,
-        },
-    )
 
 
 def _state() -> ApplicationStateSnapshot:
@@ -868,7 +840,6 @@ def test_training_service_preview_cancel_after_blocked_model_build_skips_estimat
         cancellable=True,
         command_identity="training_resource_preview",
     )
-    errors: list[BaseException] = []
 
     def run_preview() -> None:
         registry.claim_start(
@@ -876,23 +847,18 @@ def test_training_service_preview_cancel_after_blocked_model_build_skips_estimat
             kind=OwnedWorkKind.TRAINING_RESOURCE_PREVIEW,
             command_identity="training_resource_preview",
         )
+        with registry.bind(operation.operation_id):
+            service.get_resource_preview(request, context)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        preview_task = executor.submit(run_preview)
         try:
-            with registry.bind(operation.operation_id):
-                service.get_resource_preview(request, context)
-        except BaseException as exc:
-            errors.append(exc)
-
-    worker = Thread(target=run_preview, name="blocked-training-preview-model")
-    worker.start()
-    assert model_build_started.wait(timeout=2.0)
-
-    assert registry.cancel(operation.operation_id) is True
-    release_model_build.set()
-    worker.join(timeout=2.0)
-
-    assert not worker.is_alive()
-    assert len(errors) == 1
-    assert isinstance(errors[0], OwnedOperationCancelledError)
+            assert model_build_started.wait(timeout=2.0)
+            assert registry.cancel(operation.operation_id)
+        finally:
+            release_model_build.set()
+        with pytest.raises(OwnedOperationCancelledError):
+            preview_task.result(timeout=2.0)
     assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
     preview.assert_not_called()
 
@@ -963,7 +929,7 @@ def test_training_service_start_and_clear_history() -> None:
     assert start_payload["training_handoff_generation"] == 1
     assert start_payload["resource_preflight"]["dataset_bytes"] == 0
     assert start_payload["resource_preflight"]["risk_level"] == "safe"
-    assert training.started is True
+    assert training.start_count == 1
     assert training.started_append is False
     assert training.started_interactive is True
     completion_message, completion_payload = service.complete_synchronous_training(
@@ -1018,7 +984,7 @@ def test_synchronous_training_requires_verified_completion(state, message):
             )
         )
     )
-    assert training.started is True
+    assert training.start_count == 1
     assert payload["synchronous_completion_deferred"] is True
     with pytest.raises(ApplicationError, match=message) as raised:
         service.complete_synchronous_training(payload["training_trainer_identity"])
@@ -1082,7 +1048,7 @@ def test_training_blocks_insufficient_memory(monkeypatch, device, reason):
         service.handle_train(TrainCommand())
     assert raised.value.error_type is ErrorType.PRECONDITION
     assert raised.value.diagnostics["state_preserved"] is True
-    assert training.started is False
+    assert training.start_count == 0
 
 
 def test_training_service_returns_warning_before_start_and_requires_confirmation(
@@ -1102,25 +1068,27 @@ def test_training_service_returns_warning_before_start_and_requires_confirmation
     )
 
     receipt = _issue_receipt(service)
-    assert training.started is False
+    assert training.start_count == 0
     assert receipt["risk_level"] == "warning"
     message, payload = _expect_payload(
         service.handle_train(_confirmed_training(receipt["confirmation_token"]))
     )
 
     assert message == "Training started."
-    assert training.started is True
+    assert training.start_count == 1
     assert payload["resource_preflight"]["risk_level"] == "warning"
 
 
 def _warning_service(monkeypatch):
     service, training = _start_service()
-    training.context = _receipt_training_context()
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        _warning_training_preflight,
-    )
+    # 12 two-channel trials and one small Adam record occupy about 31 KiB.
+    # Keep the estimate in the warning band across same-size scope changes.
+    training.context = {
+        "datasets": [_receipt_dataset()],
+        "training_option": receipt_training_option(),
+        "model_holder": ModelHolder(plan_fixtures.FakeModel, {"input_size": 256}),
+    }
+    stub_system_ram(monkeypatch, available=45_000)
     return service, training
 
 
@@ -1145,6 +1113,7 @@ def test_training_warning_issues_one_shot_backend_receipt(
 
     receipt = _issue_receipt(service)
     token = receipt["confirmation_token"]
+    assert receipt["risk_level"] == "warning"
     assert receipt["confirmation_command"] == "start_training"
     assert len(receipt["configuration_fingerprint"]) == 64
     assert len(receipt["preflight_fingerprint"]) == 64
@@ -1200,7 +1169,8 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
             id="batch-size",
         ),
         pytest.param(
-            lambda context: context["model_holder"].model_params_map.update(
+            # Change the configuration in place so identity alone cannot pass.
+            lambda context: context["model_holder"]._model_params_map.update(
                 {"input_size": 512}
             ),
             id="model",
@@ -1269,24 +1239,17 @@ def test_training_blocking_preflight_cannot_use_warning_receipt(
     service, training = _warning_service(monkeypatch)
     token = _issue_receipt(service)["confirmation_token"]
 
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        lambda *_args: resource_guard.ResourcePreflightResult(
-            issues=("Training exceeds available GPU memory.",),
-            warnings=(),
-            diagnostics={"risk_level": "blocking"},
-        ),
-    )
-
-    with pytest.raises(ApplicationError, match="exceeds available GPU memory"):
+    stub_system_ram(monkeypatch, available=5_000)
+    with pytest.raises(ApplicationError, match="available RAM"):
         service.handle_train(_confirmed_training(token))
 
     assert training.start_count == 0
 
 
-def test_training_service_keeps_unavailable_cuda_memory_explicit(
-    monkeypatch,
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_training_service_rechecks_unknown_preflight_before_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    confirmed,
 ) -> None:
     service, training = _start_service()
     _memory_inputs(
@@ -1297,49 +1260,25 @@ def test_training_service_keeps_unavailable_cuda_memory_explicit(
         ram=10_000_000,
         datasets=[],
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(lambda _idx=None: {"available_bytes": None, "gpu_name": None}),
-    )
+    training.context["model_holder"] = ModelHolder(plan_fixtures.FakeModel, {})
+    devices = iter((None, 10**12))
 
-    diagnostics = _issue_receipt(service)
-    assert diagnostics["risk_level"] == "unknown"
+    def read_gpu(_index=None):
+        return {"available_bytes": next(devices), "gpu_name": None}
+
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker, "get_gpu_vram_status", staticmethod(read_gpu)
+    )
+    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
+        service.handle_train(TrainCommand(confirmed=confirmed))
+    diagnostics = first.value.diagnostics["resource_preflight"]
+    assert diagnostics["risk_level"] == resource_guard.RISK_UNKNOWN
     assert diagnostics["requires_confirmation"] is True
     assert "Unable to estimate GPU memory" in diagnostics["message"]
-    assert training.started is False
-
-
-def test_training_service_rechecks_unknown_preflight_before_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, training = _start_service()
-    unknown = resource_guard.ResourcePreflightResult(
-        issues=(),
-        warnings=(),
-        unknowns=("Unable to query GPU memory.",),
-        diagnostics={"vram_risk_level": resource_guard.RISK_UNKNOWN},
-    )
-    safe = resource_guard.ResourcePreflightResult(
-        issues=(),
-        warnings=(),
-        unknowns=(),
-        diagnostics={"vram_risk_level": resource_guard.RISK_SAFE},
-    )
-    _recovering_preflight = MagicMock(side_effect=[unknown, safe])
-
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        _recovering_preflight,
-    )
-
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError):
-        service.handle_train(TrainCommand())
-
+    assert training.start_count == 0
     message, payload = _expect_payload(service.handle_train(TrainCommand()))
 
-    assert _recovering_preflight.call_count == 2
+    assert next(devices, "exhausted") == "exhausted"
     assert training.start_count == 1
     assert message == "Training started."
     assert payload["resource_preflight"]["risk_level"] == resource_guard.RISK_SAFE

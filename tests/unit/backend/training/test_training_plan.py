@@ -49,8 +49,6 @@ from XBrainLab.backend.training.saliency_update import publish_prepared_saliency
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
-    TrainingRunIdentity,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import (
@@ -1154,23 +1152,37 @@ def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
 def _post_training_job(
     manager, trainer, records, *, state=TrainingOutcomeState.COMPLETED, release=None
 ):
-    """Keep the same trainer outcome visible until the worker has finished."""
-    run = TrainingRunIdentity(trainer_id="trainer-under-test", run_id=1)
-    target = PostTrainingSaliencyTarget(run=run, finished_runs_after=len(records))
-    outcome = TrainingTerminalOutcome(state=state, run=run)
+    """Schedule only against the outcome and identity of a real run."""
+    if state is TrainingOutcomeState.COMPLETED:
+        # The fixture has already evaluated this holder.
+        trainer.current_idx = len(trainer.get_training_plan_holders())
+        trainer.run()
+    elif state is TrainingOutcomeState.CANCELLED:
+        trainer.set_interrupt()
+        trainer.job()
+    else:
+        trainer.get_training_plan_holders()[0].dataset.get_epoch_data().data[
+            0, 0, 0
+        ] = np.nan
+        trainer.run()
+    outcome = trainer.get_terminal_outcome()
+    assert outcome.state is state and outcome.run is not None
+    target = PostTrainingSaliencyTarget(
+        run=outcome.run, finished_runs_after=len(records)
+    )
     params = {
         "_profile": "recommended",
         "_methods": ["Gradient", "Gradient * Input"],
     }
-    with patch.object(trainer, "get_terminal_outcome", return_value=outcome):
-        try:
-            with post_training_saliency_target(target):
-                manager.set_saliency_params(params)
-            yield params
-        finally:
-            if release is not None:
-                release.set()
-                assert manager.wait_for_saliency_job(timeout=2.0)
+    try:
+        with post_training_saliency_target(target):
+            schedule = manager.set_saliency_params(params)
+        assert schedule is not None and schedule.scheduled == outcome.successful
+        yield params
+    finally:
+        if release is not None:
+            release.set()
+        assert manager.wait_for_saliency_job(timeout=2.0)
 
 
 def _mark_finished_records(base_holder, count: int, split="test"):
@@ -1191,8 +1203,10 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
     manager, trainer, _old_params = _gradient_training_manager(base_holder)
     compute_started = Event()
     release_compute = Event()
+    observed = []
 
     def block_evaluation(_index):
+        observed.append([record.eval_record for record in records])
         compute_started.set()
         assert release_compute.wait(timeout=2.0)
 
@@ -1206,6 +1220,7 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
         assert records[0].eval_record is old_eval_records[0]
         assert records[1].eval_record is old_eval_records[1]
 
+    assert observed == [old_eval_records, old_eval_records]
     assert [record.eval_record for record in records] == prepared
     for record, result in zip(records, prepared, strict=True):
         assert result.saliency_context is not None
@@ -1221,8 +1236,13 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
 
-    def race_with_append(_index):
-        trainer.add_training_plan_holders([])
+    pending = TrainingPlanHolder(
+        base_holder.model_holder, base_holder.dataset, base_holder.option, {}
+    )
+
+    def race_with_append(index):
+        if index == 0:
+            trainer.add_training_plan_holders([pending])
 
     with (
         _observe_saliency(race_with_append),
@@ -1230,6 +1250,7 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
     ):
         assert manager.wait_for_saliency_job(timeout=2.0)
 
+    assert trainer.get_training_plan_holders() == [base_holder, pending]
     assert [record.eval_record for record in records] == old_eval_records
     assert manager.saliency_params is old_params
     assert base_holder.saliency_params is old_params
@@ -1256,24 +1277,6 @@ def test_post_training_saliency_never_schedules_non_completed_run(base_holder, s
     evaluate.assert_not_called()
     assert manager.saliency_params is old_params
     assert base_holder.get_plans()[0].eval_record is old_eval_records[0]
-
-
-def test_post_training_saliency_publishes_multiple_records_atomically(base_holder):
-    records, old_eval_records = _mark_finished_records(base_holder, 2)
-    manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    observed = []
-
-    def observe_records(_index):
-        observed.append([record.eval_record for record in records])
-
-    with (
-        _observe_saliency(observe_records) as prepared,
-        _post_training_job(manager, trainer, records),
-    ):
-        assert manager.wait_for_saliency_job(timeout=2.0)
-
-    assert observed == [old_eval_records, old_eval_records]
-    assert [record.eval_record for record in records] == prepared
 
 
 def test_post_training_saliency_oom_preserves_existing_record_state(base_holder):

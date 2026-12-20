@@ -5,12 +5,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from tests.unit.backend.training.test_post_training_saliency_lifecycle import (
-    _BASELINE_PARAMS,
-    _Holder,
-    _target,
-    _Trainer,
-)
+from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
 from XBrainLab.backend.application import (
     ApplicationService,
     NewSessionCommand,
@@ -21,11 +16,12 @@ from XBrainLab.backend.application.runtime import (
     get_initialized_application_service,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.manager import post_training_saliency_target
-from XBrainLab.backend.training.state import (
-    PostTrainingSaliencyPhase,
-    TrainingRunIdentity,
+from XBrainLab.backend.training.manager import (
+    PostTrainingSaliencyTarget,
+    post_training_saliency_target,
 )
+from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_get_application_service_caches_service_on_study():
@@ -147,8 +143,15 @@ def test_get_application_service_is_atomic_per_study(monkeypatch):
 
 @pytest.mark.parametrize("before_eviction", [True, False])
 def test_close_and_concurrent_lookup_publish_one_open_replacement(
-    monkeypatch, before_eviction
+    monkeypatch, before_eviction, tmp_path
 ) -> None:
+    holder = tiny_cpu_plan(tmp_path, "replacement")
+    trainer = Trainer([holder])
+    trainer.run()
+    outcome = trainer.get_terminal_outcome()
+    assert outcome.successful and outcome.run is not None
+    target = PostTrainingSaliencyTarget(run=outcome.run, finished_runs_after=1)
+
     study = Study()
     closing = get_application_service(study)
     cleanup_started = Event()
@@ -189,20 +192,26 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(
         lookup_futures = [executor.submit(lookup) for _index in range(2)]
         replacements = [future.result(timeout=2.0) for future in lookup_futures]
         manager = replacements[0].study.training_manager
-        run = TrainingRunIdentity(trainer_id="replacement", run_id=1)
         started, finish = Event(), Event()
+        compute = holder.compute_saliency_update
 
-        def compute(plan, should_cancel):
+        def pause(plan, **kwargs):
+            prepared = compute(plan, **kwargs)
             started.set()
             assert finish.wait(2)
+            return prepared
 
-        holder = _Holder(compute)
-        holder.train_record_list[0].epoch = 1
         with monkeypatch.context() as patch:
-            patch.setattr(manager, "trainer", _Trainer(holder, run))
+            patch.setattr(manager, "trainer", trainer)
+            patch.setattr(holder, "compute_saliency_update", pause)
             try:
-                with post_training_saliency_target(_target(run)):
-                    manager.set_saliency_params(_BASELINE_PARAMS)
+                with post_training_saliency_target(target):
+                    manager.set_saliency_params(
+                        {
+                            "_profile": "recommended",
+                            "_methods": ["Gradient", "Gradient * Input"],
+                        }
+                    )
                 assert started.wait(2)
                 release_cleanup.set()
                 close_future.result(timeout=2.0)

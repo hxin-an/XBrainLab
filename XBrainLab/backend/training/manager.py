@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from threading import Event, RLock, Thread, current_thread
+from threading import Condition, Event, RLock, Thread, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -217,11 +217,11 @@ class _SaliencyRequest:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _SaliencyWorker:
     thread: Thread
-    cancel: Event
-    cleanup_complete: Event
+    cancel: Event = field(default_factory=Event)
+    cleanup_complete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,12 +307,12 @@ class TrainingManager:
         self.saliency_params: dict | None = None
         # Trainer and saliency generations publish together. Never join a worker
         # or deliver notifications under this lock.
-        self._training_pipeline_lock = RLock()
+        self._training_pipeline_lock = Condition()
         self._training_operation_owner: _TrainingPipelineOperationLease | None = None
         self._saliency_request_sequence = 0
         self._saliency_cancellation_epoch = 0
         self._saliency_request_owner: _SaliencyRequest | None = None
-        self._saliency_request_cleanup_events: dict[int, Event] = {}
+        self._saliency_preparations: set[int] = set()
         self._saliency_job_owner: _SaliencyRequest | None = None
         self._saliency_worker: _SaliencyWorker | None = None
         self._post_training_saliency_status = PostTrainingSaliencyStatus.idle()
@@ -800,7 +800,7 @@ class TrainingManager:
                 return self._decline_locked(request, _Reason.REQUEST_SUPERSEDED)
             self._saliency_request_sequence = request.generation
             self._saliency_request_owner = request
-            self._saliency_request_cleanup_events[request.generation] = Event()
+            self._saliency_preparations.add(request.generation)
         try:
             return self._prepare_and_start_post_training_saliency(
                 request, params, entries
@@ -809,7 +809,8 @@ class TrainingManager:
             with self._training_pipeline_lock:
                 if self._saliency_request_owner is request:
                     self._saliency_request_owner = None
-                self._saliency_request_cleanup_events.pop(request.generation).set()
+                self._saliency_preparations.remove(request.generation)
+                self._training_pipeline_lock.notify_all()
 
     def _can_admit_saliency_locked(self, request: _SaliencyRequest) -> bool:
         if (
@@ -881,15 +882,14 @@ class TrainingManager:
             training_generation=request.training_generation,
             methods=request.methods,
         )
-        cleanup = Event()
         try:
             thread = Thread(
                 target=self._run_post_training_saliency,
-                args=(request, cleanup, params, plans),
+                args=(request, params, plans),
                 name=f"xbrainlab-saliency-{request.target.run.run_id}",
                 daemon=True,
             )
-            worker = _SaliencyWorker(thread, Event(), cleanup)
+            worker = _SaliencyWorker(thread)
             thread.start()
         except Exception as exc:
             return self._decline_locked(request, _Reason.THREAD_START_FAILED, exc)
@@ -944,7 +944,6 @@ class TrainingManager:
     def _run_post_training_saliency(
         self,
         request: _SaliencyRequest,
-        cleanup_complete: Event,
         params: dict,
         plans: list[SaliencyUpdatePlan],
     ) -> None:
@@ -1016,7 +1015,6 @@ class TrainingManager:
             try:
                 release_cuda_cache(torch)
             finally:
-                cleanup_complete.set()
                 self._finish_saliency_worker(request, terminal_status)
 
     def _finish_saliency_worker(
@@ -1024,8 +1022,12 @@ class TrainingManager:
         request: _SaliencyRequest,
         status: PostTrainingSaliencyStatus | None,
     ) -> None:
-        if status is None:
-            with self._training_pipeline_lock:
+        with self._training_pipeline_lock:
+            worker = self._saliency_worker
+            if worker is not None and worker.thread is current_thread():
+                worker.cleanup_complete = True
+                self._training_pipeline_lock.notify_all()
+            if status is None:
                 status = self._transition_post_training_saliency_locked(
                     request.generation,
                     PostTrainingSaliencyPhase.CANCELLED,
@@ -1176,32 +1178,39 @@ class TrainingManager:
         def remaining() -> float | None:
             return None if deadline is None else max(0.0, deadline - monotonic())
 
+        def ready() -> bool:
+            # A successor already waits for this preparation to return.
+            # Shutdown and external waiters must drain every generation.
+            if any(
+                exclude_request_generation is None or g < exclude_request_generation
+                for g in self._saliency_preparations
+            ):
+                return False
+            # A terminal callback may need the command lock held by the caller.
+            # For GPU reuse wait for its resource cleanup only.
+            return (
+                cleanup_only is None
+                or self._saliency_worker is not cleanup_only
+                or cleanup_only.thread is current_thread()
+                or cleanup_only.cleanup_complete
+            )
+
         while True:
             with self._training_pipeline_lock:
-                preparations = self._saliency_request_cleanup_events
-                events = [
-                    event
-                    for generation, event in preparations.items()
-                    if generation != exclude_request_generation
-                ]
-                worker = self._saliency_worker
-                thread = None
-                if worker is not None and worker.thread is not current_thread():
-                    # A terminal callback may itself be waiting on the command lock.
-                    # For GPU reuse only its resource cleanup must have completed.
-                    if worker is cleanup_only:
-                        if not worker.cleanup_complete.is_set():
-                            events.append(worker.cleanup_complete)
-                    else:
-                        thread = worker.thread
-            if not events and thread is None:
-                return True
-            if not all(event.wait(timeout=remaining()) for event in events):
-                return False
-            if thread is not None:
-                thread.join(timeout=remaining())
-                if thread.is_alive():
+                if not self._training_pipeline_lock.wait_for(
+                    ready, timeout=remaining()
+                ):
                     return False
+                worker = self._saliency_worker
+                if (
+                    worker is None
+                    or worker is cleanup_only
+                    or worker.thread is current_thread()
+                ):
+                    return True
+            worker.thread.join(timeout=remaining())
+            if worker.thread.is_alive():
+                return False
 
     def cancel_saliency_job(self, *, expected_generation: int | None = None) -> None:
         """Cancel one scheduled generation, or all pending work on shutdown."""
@@ -1399,7 +1408,7 @@ class TrainingManager:
 
     def _has_active_saliency_work_locked(self) -> bool:
         return (
-            bool(self._saliency_request_cleanup_events)
+            bool(self._saliency_preparations)
             or self._saliency_worker is not None
             or self._post_training_saliency_status.phase.active
         )

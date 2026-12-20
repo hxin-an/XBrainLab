@@ -5,6 +5,7 @@ import json
 import math
 import os
 import secrets
+from dataclasses import InitVar, dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -355,90 +356,40 @@ def parse_optim_name(optim: type, optim_params: dict) -> str:
     return f"{optim.__name__} ({options})"
 
 
+@dataclass(eq=False, repr=False)
 class TrainingOption:
-    """Utility class for storing training options
+    """Validated runtime settings shared by all folds in one training round.
 
-    Attributes:
-        output_dir: Output directory
-        optim: Optimizer class of type :class:`torch.optim.Optimizer`
-        optim_params: Optimizer parameters
-        use_cpu: Whether to use CPU
-        gpu_idx: GPU index
-        epoch: Number of epochs
-        bs: Batch size
-        lr: Learning rate
-        checkpoint_epoch: Checkpoint epoch
-        evaluation_option: Model selection option
-        repeat_num: Number of repeats
-        seed: Unsigned 32-bit base seed. A base is generated once when omitted;
-            repeat ``i`` uses ``seed + i``.
-        criterion: Loss function
-
+    An omitted base seed is chosen once so that all repeat seeds fit in
+    unsigned 32 bits. Revalidating a copied option preserves that base seed.
     """
 
-    def __init__(
-        self,
-        output_dir: str,
-        optim: type | None,
-        optim_params: dict | None,
-        use_cpu: bool,
-        gpu_idx: int | None,
-        epoch: int,
-        bs: int,
-        lr: float,
-        checkpoint_epoch: int,
-        evaluation_option: TrainingEvaluation,
-        repeat_num: int,
-        seed: int | None = None,
-        class_weight_mode: ClassWeightMode | str = ClassWeightMode.OFF,
-        custom_class_weights: dict[str, float] | None = None,
-        class_map_fingerprint_value: str | None = None,
-        early_stopping_enabled: bool = False,
-        early_stopping_patience: int = 3,
-        early_stopping_min_delta: float = 0.0,
-    ):
-        """Initialize training options and validate them.
+    output_dir: str
+    optim: type | None
+    optim_params: dict | None
+    use_cpu: bool
+    gpu_idx: int | None
+    epoch: int
+    bs: int
+    lr: float
+    checkpoint_epoch: int
+    evaluation_option: TrainingEvaluation
+    repeat_num: int
+    seed: int | None = None
+    class_weight_mode: ClassWeightMode | str = ClassWeightMode.OFF
+    custom_class_weights: dict[str, float] | None = None
+    class_map_fingerprint_value: InitVar[str | None] = None
+    early_stopping_enabled: bool = False
+    early_stopping_patience: int = 3
+    early_stopping_min_delta: float = 0.0
 
-        Args:
-            output_dir: Directory path for saving training outputs.
-            optim: Optimizer class (subclass of :class:`torch.optim.Optimizer`),
-                or ``None``.
-            optim_params: Dictionary of optimizer-specific parameters, or ``None``.
-            use_cpu: Whether to train on CPU.
-            gpu_idx: GPU device index, or ``None`` if using CPU.
-            epoch: Total number of training epochs.
-            bs: Batch size.
-            lr: Learning rate.
-            checkpoint_epoch: Save checkpoint every N epochs.
-            evaluation_option: Model selection strategy.
-            repeat_num: Number of training repetitions.
-            seed: Optional reproducibility base seed in ``0..2^32-1``. When
-                omitted, one base is generated during validation. Each repeat
-                derives ``seed + repeat_index`` without wraparound.
+    class_map_fingerprint: str | None = field(init=False)
+    criterion: nn.CrossEntropyLoss = field(
+        init=False, default_factory=nn.CrossEntropyLoss
+    )
 
-        Raises:
-            ValueError: If any option is invalid or not set.
-
-        """
-        self.output_dir = output_dir
-        self.optim: type | None = optim
-        self.optim_params: dict | None = optim_params
-        self.use_cpu = use_cpu
-        self.gpu_idx = gpu_idx
-        self.epoch = epoch
-        self.bs = bs
-        self.lr = lr
-        self.checkpoint_epoch = checkpoint_epoch
-        self.evaluation_option = evaluation_option
-        self.repeat_num = repeat_num
-        self.seed = seed
-        self.class_weight_mode = class_weight_mode
-        self.custom_class_weights = custom_class_weights
+    def __post_init__(self, class_map_fingerprint_value: str | None) -> None:
         self.class_map_fingerprint = class_map_fingerprint_value
-        self.early_stopping_enabled = early_stopping_enabled
-        self.early_stopping_patience = early_stopping_patience
-        self.early_stopping_min_delta = early_stopping_min_delta
-        self.criterion = nn.CrossEntropyLoss()
         self.validate()
         self._normalize_runtime_device()
 
@@ -506,18 +457,11 @@ class TrainingOption:
         if normalized_output_dir is None:
             raise ValueError("output_dir must be a non-empty path.")
         self.output_dir = normalized_output_dir
-        self.epoch = int(normalized["epoch"])
-        self.bs = int(normalized["bs"])
-        self.lr = float(normalized["lr"])
-        self.checkpoint_epoch = int(normalized["checkpoint_epoch"])
-        self.repeat_num = int(normalized["repeat_num"])
-        self.early_stopping_patience = int(normalized["early_stopping_patience"])
-        self.early_stopping_min_delta = float(normalized["early_stopping_min_delta"])
+        for key, value in normalized.items():
+            setattr(self, key, value)
         self.seed = normalized_seed
         self.class_weight_mode = mode
         self.custom_class_weights = custom
-        if self.gpu_idx is not None:
-            self.gpu_idx = int(normalized["gpu_idx"])
 
     def _validate_configuration(self, errors: list[str]) -> None:
         if (

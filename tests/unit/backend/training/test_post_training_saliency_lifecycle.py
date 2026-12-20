@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import replace
-from threading import Event, Lock
+from threading import Barrier, Condition, Event, Lock
 from threading import Thread as WorkerThread
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -35,7 +35,6 @@ from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingRunIdentity,
-    TrainingStateToken,
     TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.state import (
@@ -44,6 +43,7 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyScheduleReason as ScheduleReason,
 )
+from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 _BASELINE_PARAMS = {
@@ -73,17 +73,11 @@ class _Holder(TrainingPlanHolder):
     def __init__(self, compute) -> None:
         self.train_record_list = [_FinishedRecord()]
         self.compute = compute
-        self.generation = 7
         self._state_tracker = None
 
     def get_saliency_evaluation_split(self, train_record: TrainRecord) -> None:
         # These legacy records have a primary evaluation only.
         return None
-
-    def prepare_saliency_update_plan(self, saliency_params, *, records=None):
-        assert records
-        plan = super().prepare_saliency_update_plan(saliency_params, records=records)
-        return replace(plan, tracker_generation=self.generation)
 
     def compute_saliency_update(
         self,
@@ -105,41 +99,12 @@ class _Holder(TrainingPlanHolder):
         )
 
 
-class _Trainer:
-    def __init__(self, holder: _Holder, run: TrainingRunIdentity) -> None:
-        self.holder = holder
-        self.additional_holders: list[_Holder] = []
-        self.outcome = TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=run,
-        )
-        self.run_calls: list[bool] = []
-        self.generation = 7
-        self.stable = True
-
-    def get_terminal_outcome(self) -> TrainingTerminalOutcome:
-        return self.outcome
-
-    def get_state_snapshot_token(self) -> TrainingStateToken:
-        return TrainingStateToken(generation=self.generation, stable=self.stable)
-
-    def get_state_snapshot_identity(self) -> str:
-        run = self.outcome.run
-        if run is None:
-            raise AssertionError("completed test trainer must expose a run identity")
-        return run.trainer_id
-
-    def get_training_plan_holders(self) -> list[_Holder]:
-        return [self.holder, *self.additional_holders]
-
-    def is_running(self) -> bool:
-        return False
-
-    def clean(self, *, force_update: bool) -> None:
-        assert force_update is False
-
-    def run(self, *, interact: bool) -> None:
-        self.run_calls.append(interact)
+def _completed_run(trainer: Trainer) -> TrainingRunIdentity:
+    """The fixture represents finished records, so only advance the run identity."""
+    trainer.run()
+    outcome = trainer.get_terminal_outcome()
+    assert outcome.successful and outcome.run is not None
+    return outcome.run
 
 
 def _target(run: TrainingRunIdentity) -> PostTrainingSaliencyTarget:
@@ -150,22 +115,20 @@ def _target(run: TrainingRunIdentity) -> PostTrainingSaliencyTarget:
 
 
 @pytest.fixture
-def make_manager(monkeypatch):
-    def create(
-        compute=None, *, trainer_id="saliency-lifecycle"
-    ) -> tuple[TrainingManager, TrainingRunIdentity]:
-        run = TrainingRunIdentity(trainer_id=trainer_id, run_id=1)
+def make_manager():
+    def create(compute=None) -> tuple[TrainingManager, TrainingRunIdentity]:
         manager = TrainingManager()
-        monkeypatch.setattr(manager, "trainer", _Trainer(_Holder(compute), run))
-        return manager, run
+        trainer = Trainer([_Holder(compute)])
+        trainer.current_idx = 1
+        manager.trainer = trainer
+        return manager, _completed_run(trainer)
 
     return create
 
 
-def _trainer(manager: TrainingManager) -> _Trainer:
-    trainer = manager.trainer
-    assert isinstance(trainer, _Trainer)
-    return trainer
+def _trainer(manager: TrainingManager) -> Trainer:
+    assert manager.trainer is not None
+    return manager.trainer
 
 
 def _run_baseline(
@@ -345,7 +308,7 @@ def test_post_training_saliency_reports_expected_class_coverage_unavailability_w
     manager, run = make_manager(
         lambda plan, _should_cancel: PreparedSaliencyUpdate(plan, ())
     )
-    record = _trainer(manager).holder.train_record_list[0]
+    record = _trainer(manager).training_plan_holders[0].train_record_list[0]
     previous = record.eval_record
     status = _run_baseline(manager, run)
     assert status.phase is PostTrainingSaliencyPhase.FAILED
@@ -393,8 +356,8 @@ def test_all_finished_failure_keeps_both_folds_and_params_unchanged(
 
     manager, run = make_manager(compute)
     trainer = _trainer(manager)
-    holders = [trainer.holder, _Holder(compute)]
-    trainer.additional_holders = holders[1:]
+    holders = [trainer.training_plan_holders[0], _Holder(compute)]
+    trainer.add_training_plan_holders(holders[1:])
     manager.saliency_params = {"_methods": ["Gradient"]}
     before = [holder.train_record_list[0].eval_record for holder in holders]
     status = _run_baseline(manager, run, count=2)
@@ -409,8 +372,7 @@ def test_all_finished_failure_keeps_both_folds_and_params_unchanged(
 
 def test_duplicate_source_record_cannot_complete_a_two_record_request(make_manager):
     manager, run = make_manager()
-    assert isinstance(manager.trainer, _Trainer)
-    holder = manager.trainer.holder
+    holder = _trainer(manager).training_plan_holders[0]
     previous = holder.train_record_list[0].eval_record
     holder.train_record_list *= 2
     status = _run_baseline(manager, run, count=2)
@@ -424,13 +386,13 @@ def test_duplicate_source_record_cannot_complete_a_two_record_request(make_manag
 def test_untracked_membership_change_cancels_publication(make_manager, replacement):
     def compute(plan, _should_cancel):
         if replacement == "holder":
-            trainer.holder = _Holder(compute)
+            trainer.training_plan_holders[0] = _Holder(compute)
         else:
             plan.holder.train_record_list.append(_FinishedRecord())
 
     manager, run = make_manager(compute)
     trainer = _trainer(manager)
-    record = trainer.holder.train_record_list[0]
+    record = trainer.training_plan_holders[0].train_record_list[0]
     previous = record.eval_record
     status = _run_baseline(manager, run)
     assert status.phase is PostTrainingSaliencyPhase.CANCELLED
@@ -461,9 +423,9 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch(
             raise StaleSaliencyUpdateError
         return object()
 
-    manager, run = make_manager(compute, trainer_id="retry-selected-members")
+    manager, run = make_manager(compute)
     trainer = _trainer(manager)
-    trainer.additional_holders.append(_Holder(compute))
+    trainer.add_training_plan_holders([_Holder(compute)])
     holders.extend(trainer.get_training_plan_holders())
     manager.saliency_params = {"_methods": ["Gradient"]}
 
@@ -514,11 +476,7 @@ class _ThreadStartFailure:
         raise RuntimeError("thread start failed")
 
 
-def _replace_trainer_on_cancel(
-    manager: TrainingManager, trainer: _Trainer, run: TrainingRunIdentity
-):
-    replacement = _Trainer(trainer.holder, run)
-
+def _replace_trainer_on_cancel(manager: TrainingManager):
     def replace_trainer(
         *,
         wait: bool,
@@ -526,7 +484,7 @@ def _replace_trainer_on_cancel(
     ) -> bool:
         assert wait is True
         assert request_generation is not None
-        manager.trainer = cast(Any, replacement)
+        manager.trainer = Trainer([])
         return True
 
     return patch.object(
@@ -567,15 +525,12 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
     if reason is ScheduleReason.TRAINER_UNAVAILABLE:
         manager.trainer = None
     elif reason is ScheduleReason.TRAINING_NOT_COMPLETED:
-        trainer.outcome = TrainingTerminalOutcome(
+        trainer._terminal_outcome = TrainingTerminalOutcome(
             state=TrainingOutcomeState.FAILED,
             run=run,
         )
     elif reason is ScheduleReason.TRAINING_RUN_CHANGED:
-        trainer.outcome = TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=TrainingRunIdentity(trainer_id=run.trainer_id, run_id=run.run_id + 1),
-        )
+        _completed_run(trainer)
     elif reason is ScheduleReason.TRAINING_STATE_UNAVAILABLE:
         fault = patch.object(
             trainer,
@@ -583,26 +538,33 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             side_effect=RuntimeError("private token failure"),
         )
     elif reason is ScheduleReason.TRAINING_STATE_UNSTABLE:
-        trainer.stable = False
+        fault = trainer._state_tracker.mutation()
     elif reason is ScheduleReason.FINISHED_RUN_COUNT_CHANGED:
         target = PostTrainingSaliencyTarget(
             run=run,
             finished_runs_after=2,
         )
     elif reason is ScheduleReason.NO_FINISHED_RECORDS:
-        trainer.holder.train_record_list = []
+        trainer.training_plan_holders[0].train_record_list = []
         target = PostTrainingSaliencyTarget(
             run=run,
             finished_runs_after=0,
         )
     elif reason is ScheduleReason.PLAN_PREPARATION_FAILED:
         fault = patch.object(
-            trainer.holder,
+            trainer.training_plan_holders[0],
             "prepare_saliency_update_plan",
             side_effect=RuntimeError("private plan failure"),
         )
     elif reason is ScheduleReason.TRAINING_GENERATION_CHANGED:
-        trainer.holder.generation = trainer.generation + 1
+        fault = patch.object(
+            trainer,
+            "get_state_snapshot_token",
+            return_value=replace(
+                trainer.get_state_snapshot_token(),
+                generation=trainer.get_state_generation() + 2,
+            ),
+        )
     elif reason is ScheduleReason.PREVIOUS_JOB_NOT_CANCELLED:
         fault = patch.object(
             manager,
@@ -610,7 +572,7 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             side_effect=SaliencyCancellationTimeoutError,
         )
     elif reason is ScheduleReason.TRAINER_REPLACED:
-        fault = _replace_trainer_on_cancel(manager, trainer, run)
+        fault = _replace_trainer_on_cancel(manager)
     elif reason is ScheduleReason.THREAD_START_FAILED:
         fault = patch("XBrainLab.backend.training.manager.Thread", _ThreadStartFailure)
     else:  # pragma: no cover - parametrization is exhaustive
@@ -640,7 +602,7 @@ def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release(
     monkeypatch,
 ) -> None:
     manager, run = make_manager()
-    monkeypatch.setattr(manager, "_training_pipeline_lock", Lock())
+    monkeypatch.setattr(manager, "_training_pipeline_lock", Condition(Lock()))
     target = _target(run)
     terminal_events: list[PostTrainingSaliencyStatus] = []
     lock_states: list[bool] = []
@@ -676,14 +638,13 @@ def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
     scenario: str,
 ) -> None:
     manager, run = make_manager()
-    monkeypatch.setattr(manager, "_training_pipeline_lock", Lock())
-    trainer = _trainer(manager)
+    monkeypatch.setattr(manager, "_training_pipeline_lock", Condition(Lock()))
     target = _target(run)
     schedules: list[PostTrainingSaliencyScheduleOutcome | None] = []
     errors: list[BaseException] = []
 
     if scenario == "trainer_replaced":
-        scheduler_patch = _replace_trainer_on_cancel(manager, trainer, run)
+        scheduler_patch = _replace_trainer_on_cancel(manager)
         expected_reason = ScheduleReason.TRAINER_REPLACED
     else:
 
@@ -757,7 +718,8 @@ def test_starting_new_training_retires_previous_saliency_success_generation(
     assert fresh.phase is PostTrainingSaliencyPhase.IDLE
     assert fresh.generation > succeeded.generation
     assert fresh.run is None
-    assert trainer.run_calls == [True]
+    assert trainer.wait_for_completion(timeout=2)
+    assert trainer.get_terminal_outcome().run == replace(run, run_id=run.run_id + 1)
 
 
 @pytest.mark.parametrize(
@@ -796,7 +758,7 @@ def test_post_training_saliency_cancel_is_terminal_and_never_publishes(
     blocked_job,
 ) -> None:
     manager, run, compute_started, release_compute = blocked_job
-    record = _trainer(manager).holder.train_record_list[0]
+    record = _trainer(manager).training_plan_holders[0].train_record_list[0]
     previous = record.eval_record
     with post_training_saliency_target(_target(run)):
         manager.set_saliency_params(_BASELINE_PARAMS)
@@ -815,15 +777,7 @@ def test_stale_request_cannot_cancel_or_replace_newer_running_generation(
     blocked_job,
 ) -> None:
     manager, initial_run, compute_started, release_compute = blocked_job
-    newer_run = TrainingRunIdentity(
-        trainer_id=initial_run.trainer_id,
-        run_id=initial_run.run_id + 1,
-    )
-    trainer = _trainer(manager)
-    trainer.outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=newer_run,
-    )
+    newer_run = _completed_run(_trainer(manager))
     newer_target = _target(newer_run)
 
     with post_training_saliency_target(newer_target):
@@ -876,15 +830,7 @@ def test_stale_request_after_terminal_cleanup_cannot_rewrite_current_lifecycle(
         return object()
 
     manager, stale_run = make_manager(compute)
-    current_run = TrainingRunIdentity(
-        trainer_id=stale_run.trainer_id,
-        run_id=stale_run.run_id + 1,
-    )
-    trainer = _trainer(manager)
-    trainer.outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=current_run,
-    )
+    current_run = _completed_run(_trainer(manager))
     terminal_events: list[PostTrainingSaliencyStatus] = []
 
     def observe_terminal(status: PostTrainingSaliencyStatus) -> None:
@@ -915,17 +861,12 @@ def test_stale_request_after_terminal_cleanup_cannot_rewrite_current_lifecycle(
 
 
 def _schedule_next_completed_run(manager, trainer, first_run):
-    second_run = TrainingRunIdentity(
-        trainer_id=first_run.trainer_id,
-        run_id=first_run.run_id + 1,
-    )
-    trainer.outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=second_run,
-    )
-    trainer.generation += 1
-    trainer.holder.generation = trainer.generation
-    trainer.holder.train_record_list.append(_FinishedRecord())
+    record = _FinishedRecord()
+    record.bind_state_tracker(trainer._state_tracker)
+    with trainer._state_tracker.exclusive_mutation():
+        trainer.training_plan_holders[0].train_record_list.append(record)
+    second_run = _completed_run(trainer)
+    assert second_run == replace(first_run, run_id=first_run.run_id + 1)
     second_target = PostTrainingSaliencyTarget(
         run=second_run,
         finished_runs_after=2,
@@ -935,11 +876,52 @@ def _schedule_next_completed_run(manager, trainer, first_run):
     return second_run, second_schedule
 
 
+def test_superseded_preparation_does_not_wait_for_its_successor(
+    make_manager, monkeypatch
+):
+    """Both preparations reach cleanup before either can start a worker."""
+    manager, first_run = make_manager()
+    first_wait = Event()
+    handoff = Barrier(2, timeout=2.0)
+    original_wait = manager._wait_for_saliency_work
+
+    def wait_together(**kwargs):
+        if kwargs.get("exclude_request_generation") is not None:
+            first_wait.set()
+            handoff.wait()
+        return original_wait(**kwargs)
+
+    monkeypatch.setattr(manager, "_wait_for_saliency_work", wait_together)
+    first = _target(first_run)
+
+    def schedule_first():
+        with post_training_saliency_target(first):
+            manager.set_saliency_params(_BASELINE_PARAMS)
+
+    thread = WorkerThread(target=schedule_first)
+    thread.start()
+    try:
+        assert first_wait.wait(timeout=2.0)
+        second_run, schedule = _schedule_next_completed_run(
+            manager, _trainer(manager), first_run
+        )
+    finally:
+        thread.join(timeout=3.0)
+
+    assert not thread.is_alive()
+    assert first.schedule_outcome.reason is ScheduleReason.REQUEST_SUPERSEDED
+    assert schedule.disposition is ScheduleDisposition.SCHEDULED
+    assert manager.wait_for_saliency_job(timeout=2.0)
+    status = manager.get_post_training_saliency_status()
+    assert status.run == second_run
+    assert status.phase is PostTrainingSaliencyPhase.SUCCEEDED
+
+
 def test_newer_training_run_supersedes_terminal_saliency_owner(make_manager) -> None:
     compute_calls: list[tuple[TrainingRunIdentity, int]] = []
 
     def compute(plan, _should_cancel):
-        run = trainer.outcome.run
+        run = trainer.get_terminal_outcome().run
         assert run is not None
         compute_calls.append((run, len(plan.records)))
 
@@ -1312,7 +1294,7 @@ def test_reset_during_post_training_saliency_cancels_before_retiring_status(
         return object()
 
     manager, run = make_manager(compute)
-    record = _trainer(manager).holder.train_record_list[0]
+    record = _trainer(manager).training_plan_holders[0].train_record_list[0]
     previous = record.eval_record
     with post_training_saliency_target(_target(run)):
         manager.set_saliency_params(_BASELINE_PARAMS)
@@ -1343,14 +1325,16 @@ def test_cancel_during_plan_preparation_invalidates_request_and_waits_for_cleanu
         lambda _plan, _should_cancel: compute_started.set(),
     )
     trainer = _trainer(manager)
-    original_prepare = trainer.holder.prepare_saliency_update_plan
+    original_prepare = trainer.training_plan_holders[0].prepare_saliency_update_plan
 
     def prepare_after_barrier(saliency_params, *, records=None):
         prepare_started.set()
         assert release_prepare.wait(timeout=2.0)
         return original_prepare(saliency_params, records=records)
 
-    trainer.holder.prepare_saliency_update_plan = prepare_after_barrier
+    trainer.training_plan_holders[
+        0
+    ].prepare_saliency_update_plan = prepare_after_barrier
 
     def schedule() -> None:
         with post_training_saliency_target(_target(run)):

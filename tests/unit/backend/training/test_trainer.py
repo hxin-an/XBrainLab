@@ -555,14 +555,42 @@ def test_new_run_preserves_terminal_error_on_prior_history_holder(
 
 def test_trainer_interrupt(training_plan_holders):
     trainer = Trainer(training_plan_holders)
-    holder = training_plan_holders[0]
-
-    with patch.object(holder, "train") as train_mock:
-        trainer.set_interrupt()
-        trainer.job()
-        train_mock.assert_not_called()
-
+    trainer.set_interrupt()
+    trainer.job()
+    assert all(
+        holder.get_plans()[0].start_timestamp is None
+        for holder in training_plan_holders
+    )
     assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_append_during_training_is_reserved_for_the_next_run(
+    training_plan_holders, cancel
+):
+    admitted, later = training_plan_holders
+    trainer = Trainer([admitted])
+
+    def append_during_step(optimizer, args, kwargs):
+        trainer.add_training_plan_holders([later])
+        if cancel:
+            trainer.stop()
+
+    with admitted.get_plans()[0].optim.register_step_pre_hook(append_during_step):
+        trainer.run()
+
+    first = trainer.get_terminal_outcome()
+    assert first.state is (
+        TrainingOutcomeState.CANCELLED if cancel else TrainingOutcomeState.COMPLETED
+    )
+    assert trainer.get_current_index() == 1
+    assert later.get_plans()[0].start_timestamp is None
+    assert later.get_training_status() == "Pending"
+
+    trainer.run()
+    assert trainer.get_terminal_outcome().successful
+    assert trainer.get_terminal_outcome().run != first.run
+    assert later.is_finished()
 
 
 @pytest.mark.parametrize("force_clean", [False, True], ids=["stop", "clean"])
