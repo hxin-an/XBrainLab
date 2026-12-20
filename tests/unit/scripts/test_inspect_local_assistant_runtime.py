@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 
@@ -17,6 +17,7 @@ from scripts.validation.inspect_local_assistant_runtime import (
 )
 from tests.model_cache import create_hf_cache
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.engine import LLMEngine
 from XBrainLab.llm.core.generation import GenerationProfile
 
 
@@ -142,6 +143,16 @@ def engine_type(runtime, monkeypatch):
         yield engine
 
 
+def _separate_engines(engine_type, streams):
+    engines = []
+    for stream in streams:
+        engine = create_autospec(LLMEngine, instance=True)
+        engine.generate_stream.return_value = stream
+        engines.append(engine)
+    engine_type.side_effect = engines
+    return engines
+
+
 def _proposal(action="switch_panel", parameters=None, **extra):
     values = {"panel_name": "dataset"} if parameters is None else parameters
     return json.dumps({"tool_name": action, "parameters": values, **extra})
@@ -149,20 +160,23 @@ def _proposal(action="switch_panel", parameters=None, **extra):
 
 def test_smokes_use_independent_budgets_and_close_both_engines(engine_type, runtime):
     config = runtime
-    engine = engine_type.return_value
-    engine.generate_stream.side_effect = [iter(["READY"]), iter([_proposal()])]
+    prompt_engine, structured_engine = _separate_engines(
+        engine_type, [iter(["READY"]), iter([_proposal()])]
+    )
     prompt = run_prompt_smoke(config, prompt="Ready?")
     assert prompt["status"] == "passed"
     assert prompt["response"] == "READY"
-    engine.close.assert_called_once_with()
+    prompt_engine.close.assert_called_once_with()
     assert run_structured_output_smoke(config)["status"] == "passed"
-    assert engine.close.call_count == 2
+    for engine in (prompt_engine, structured_engine):
+        engine.close.assert_called_once_with()
     configs = [call.args[0] for call in engine_type.call_args_list]
     assert [item.max_new_tokens for item in configs] == [32, 256]
     assert all(not item.do_sample for item in configs)
     assert config.max_new_tokens == 512
     assert config.do_sample
-    first, second = engine.generate_stream.call_args_list
+    [first] = prompt_engine.generate_stream.call_args_list
+    [second] = structured_engine.generate_stream.call_args_list
     assert first.args[0][-1]["content"] == "Ready?"
     assert first.kwargs["profile"] is GenerationProfile.INFORMATIONAL_TEXT
     assert second.kwargs["profile"] is GenerationProfile.STRUCTURED_DECISION
@@ -222,13 +236,12 @@ def test_strict_cli_runs_requested_smokes_without_polluting_json(
     logger.addHandler(handler)
     original_level = logger.level
     logger.setLevel(logging.INFO)
-    responses = iter(replies)
 
-    def generate(*args, **kwargs):
+    def generate(reply):
         logger.info("runtime detail that must not corrupt JSON")
-        return iter([next(responses)])
+        yield reply
 
-    engine_type.return_value.generate_stream.side_effect = generate
+    engines = _separate_engines(engine_type, map(generate, replies))
     try:
         with patch.object(LLMConfig, "load_from_file", return_value=runtime):
             status = main(["--format", "json", *options, "--strict"])
@@ -241,4 +254,5 @@ def test_strict_cli_runs_requested_smokes_without_polluting_json(
     assert {
         key: row["status"] for key, row in result.items() if key.endswith("_smoke")
     } == expected
-    assert engine_type.return_value.close.call_count == len(replies)
+    for engine in engines:
+        engine.close.assert_called_once_with()

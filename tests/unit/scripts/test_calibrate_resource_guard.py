@@ -174,8 +174,19 @@ def measured_report(
     )
     monkeypatch.setattr(calibration, "_nvidia_driver_version", lambda: "999.0")
     resource_snapshot.update(_gpu_status(available_bytes=4 * 1024**3))
-    monkeypatch.setattr(calibration, "_run_one_training_step", lambda *_: {"loss": 0.5})
+    steps = []
+
+    def measure(model_type, device):
+        steps.append((model_type, device))
+        return {"loss": 0.5}
+
+    monkeypatch.setattr(calibration, "_run_one_training_step", measure)
     report = calibration.build_calibration_report()
+    assert steps == [
+        (calibration.EEGNet, "cuda:0"),
+        (calibration.SCCNet, "cuda:0"),
+        (calibration.ShallowConvNet, "cuda:0"),
+    ]
     calibration_reports[peak] = deepcopy(report)
     return report
 
