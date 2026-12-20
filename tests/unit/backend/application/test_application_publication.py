@@ -137,6 +137,7 @@ def test_application_services_share_one_study_mutation_boundary(
     study = Study()
     writer = make_service(study)
     reader = make_service(study)
+    committed = writer.get_view_publication()
     reset = writer.dataset.clean_dataset
     entered, release = Event(), Event()
 
@@ -161,7 +162,14 @@ def test_application_services_share_one_study_mutation_boundary(
                 conflict = worker.submit(reader.execute, command).result(timeout=1)
                 assert conflict.error_type is ErrorType.PRECONDITION
                 assert conflict.diagnostics["application_busy"]
-            assert reader.execute(QueryStateCommand()).ok
+            for service in (writer, reader):
+                view = worker.submit(service.get_view_publication).result(timeout=1)
+                assert view == committed
+                query = worker.submit(service.execute, QueryStateCommand()).result(
+                    timeout=1
+                )
+                assert query.ok and query.state == committed.state
+                assert not query.diagnostics["view_stale"]
         finally:
             release.set()
         assert pending.result(timeout=5).ok

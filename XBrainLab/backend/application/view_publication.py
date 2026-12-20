@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext, supp
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import count
-from threading import Lock
+from threading import Lock, Thread, current_thread
 from typing import Any, Literal
 
 from XBrainLab.backend.training.state import (
@@ -305,7 +305,8 @@ class ApplicationViewStore:
     ) -> None:
         self._write_lock = Lock()
         self._staged: (
-            tuple[ApplicationViewCoordinator, ApplicationViewPublication] | None
+            tuple[tuple[ApplicationViewCoordinator, Thread], ApplicationViewPublication]
+            | None
         ) = None
         self._generations = count(1) if generations is None else generations
         safe_state = deepcopy(initial_state)
@@ -343,11 +344,11 @@ class ApplicationViewStore:
         self, reader: ApplicationViewCoordinator | None
     ) -> ApplicationViewPublication:
         staged = self._staged
-        return (
-            staged[1]
-            if staged is not None and reader is staged[0]
-            else self._publication
-        )
+        # GUI and worker threads can share a service. Only a reentrant read
+        # inside the writer may see its provisional state.
+        if staged is not None and staged[0] == (reader, current_thread()):
+            return staged[1]
+        return self._publication
 
     @contextmanager
     def mutation(
@@ -355,7 +356,7 @@ class ApplicationViewStore:
     ) -> Iterator[None]:
         """Publish the writer's final revision after verification or recovery."""
         with self._write_lock:
-            self._staged = (writer, self._publication)
+            self._staged = ((writer, current_thread()), self._publication)
         try:
             self.mark_stale(reason)
             yield
