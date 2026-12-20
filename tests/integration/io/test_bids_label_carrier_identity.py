@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shutil
-from contextlib import closing
 from pathlib import Path
 
 import mne
@@ -13,14 +12,15 @@ import pytest
 
 from tests.integration.data_interpretation_support import (
     apply_reviewed,
+    assert_apply_rejected,
     check_bids_recipe_roundtrip,
     execute_ok,
     flash_trial_choices,
     preview_bids,
     write_flash_bids,
 )
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
-    ApplicationService,
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
     QueryStateCommand,
@@ -29,12 +29,6 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.load_data.recipe import ImportRecipe
-
-
-@pytest.fixture
-def service():
-    with closing(ApplicationService()) as instance:
-        yield instance
 
 
 def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -124,14 +118,6 @@ def _entity_subset_fixture(tmp_path: Path, variant: str):
     return root, eeg, events, metadata, prefix
 
 
-def _assert_no_publication(service: ApplicationService, applied) -> None:
-    assert not applied.ok, applied.message
-    assert not applied.changed_state.raw_changed
-    assert not applied.changed_state.preprocessed_changed
-    summary = execute_ok(service, QueryStateCommand(query="data_summary"))
-    assert summary.diagnostics["count"] == 0
-
-
 @pytest.mark.parametrize("variant", ["subject", "acquisition"])
 def test_entity_subset_json_suggestions_preserve_explicit_classes_and_signal(
     service, tmp_path: Path, variant: str
@@ -164,9 +150,7 @@ def test_applicable_json_change_after_validation_refuses_publication(
     _write_level_names(metadata, "New" if new_file else "Modified")
     if not new_file:
         assert metadata.parent.stat().st_mtime_ns == directory_mtime
-    _assert_no_publication(
-        service, service.execute(ApplyInterpretationCommand(confirmed=True))
-    )
+    assert_apply_rejected(service)
 
 
 def test_same_level_applicable_json_ambiguity_cannot_publish(
@@ -196,9 +180,7 @@ def test_same_level_applicable_json_ambiguity_cannot_publish(
         for result in (scan, preview, validated)
     )
     assert "ambiguous" in failures.lower()
-    _assert_no_publication(
-        service, service.execute(ApplyInterpretationCommand(confirmed=True))
-    )
+    assert_apply_rejected(service)
 
 
 @pytest.mark.parametrize(
@@ -232,9 +214,8 @@ def test_new_json_during_detached_prepare_cannot_publish(
         seam,
         prepare_then_add_json,
     )
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert_apply_rejected(service)
     assert len(prepared_calls) == 1, "The real detached loader must complete"
-    _assert_no_publication(service, applied)
 
 
 def test_unselected_subject_json_ambiguity_does_not_block_selected_run(
@@ -432,14 +413,7 @@ def test_recipe_requires_original_carrier_even_when_only_one_namesake_is_active(
                 "selected_duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": {
-                    "right": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "right",
-                    }
-                },
+                "value_decisions": class_value_decisions({"right": "right"}),
             }
         ],
     ).write_json(str(recipe_path))
@@ -462,10 +436,7 @@ def test_recipe_requires_original_carrier_even_when_only_one_namesake_is_active(
     else:
         assert decision["decision"] == "blocked", decision
         assert any(saved[required] in reason for reason in decision["blocked_reasons"])
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert not applied.ok
-        assert applied.state.raw.count == 0
-        assert not service.study.loaded_data_list
+        assert_apply_rejected(service)
 
 
 @pytest.mark.parametrize("required_count", [0, 1, 2])
@@ -490,8 +461,7 @@ def test_remap_cannot_overwrite_another_carriers_classes(
     assert preview.state.interpretation.class_map == {"0": "Target 0", "1": "Target 1"}
     decision = service.execute(ValidateInterpretationCommand())
     assert decision.diagnostics["validation_decision"]["decision"] == "blocked"
-    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-    assert not service.study.loaded_data_list
+    assert_apply_rejected(service)
 
 
 @pytest.mark.parametrize("keep_unknown", [True, False], ids=["retained", "omitted"])
@@ -527,8 +497,7 @@ def _check_generic(service, eeg, events, choices, expected_error, *, explicit=Fa
         )
     if expected_error:
         assert any(expected_error in reason for reason in reasons), reasons
-        assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-        assert not service.study.loaded_data_list
+        assert_apply_rejected(service)
     else:
         assert not reasons, reasons
         _assert_applied_labels(service, apply_reviewed(service))

@@ -15,11 +15,13 @@ from scipy.io import savemat
 from tests.eeg_annotations import annotation_rows
 from tests.integration import script_study as scripts
 from tests.integration.data_interpretation_support import (
+    assert_apply_rejected,
     execute_ok,
     import_recording_through_interpretation,
     interval_choices,
     preview_bids,
 )
+from tests.interpretation_choices import class_value_decisions, event_value_choice
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -96,20 +98,29 @@ def test_unlabelled_import_preprocesses_but_cannot_create_supervised_epochs(
         assert path.read_bytes() == original_bytes
 
 
-def _decision(
-    role: str,
+def _timestamp_choices(
+    eeg: Path,
+    labels: Path,
+    classes,
     *,
-    use_as_class: bool,
-    class_name: str = "",
-) -> dict[str, object]:
-    result: dict[str, object] = {
-        "role": role,
-        "keep_event": True,
-        "use_as_class": use_as_class,
+    label_field="label",
+    granularity="event",
+    **timing,
+):
+    recording = str(eeg.resolve())
+    return {
+        "selected_eeg_files": [recording],
+        "label_carrier_choices": {
+            str(labels.resolve()): {
+                "target_file": recording,
+                "label_field": label_field,
+                "granularity": granularity,
+                "placement_method": "time_field",
+                "value_decisions": class_value_decisions(classes),
+                **timing,
+            }
+        },
     }
-    if use_as_class:
-        result["class_name"] = class_name
-    return result
 
 
 def _write_raw(
@@ -133,13 +144,13 @@ def _write_raw(
         )
     )
     raw.save(path, overwrite=True, verbose=False)
-    persisted = mne.io.read_raw_fif(path, preload=False, verbose=False)
-    return persisted.annotations.orig_time, annotation_rows(persisted.annotations)
+    with mne.io.read_raw_fif(path, preload=False, verbose=False) as persisted:
+        return persisted.annotations.orig_time, annotation_rows(persisted.annotations)
 
 
 def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
     tmp_path: Path,
-    request: pytest.FixtureRequest,
+    service: ApplicationService,
 ) -> None:
     root = tmp_path / "bids"
     root.mkdir()
@@ -165,23 +176,12 @@ def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
         eeg_path.resolve(),
         events_path.resolve(),
         {
-            "left": _decision(
-                "stimulus",
-                use_as_class=True,
-                class_name="Left hand",
-            ),
-            "right": _decision(
-                "stimulus",
-                use_as_class=True,
-                class_name="Right hand",
-            ),
-            "ocular": _decision("artifact", use_as_class=False),
-            "run_break": _decision("boundary", use_as_class=False),
+            **class_value_decisions({"left": "Left hand", "right": "Right hand"}),
+            "ocular": event_value_choice("artifact", use_as_class=False),
+            "run_break": event_value_choice("boundary", use_as_class=False),
         },
         granularity="event",
     )
-    service = ApplicationService()
-    request.addfinalizer(service.close)
 
     preview_bids(service, root, choices)
     validation = execute_ok(service, ValidateInterpretationCommand())
@@ -236,7 +236,7 @@ def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
 )
 def test_sample_index_contract_produces_consistent_events_through_epoch(
     tmp_path: Path,
-    request: pytest.FixtureRequest,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
     carrier_format: str,
     index_base: str,
@@ -249,60 +249,40 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
         eeg_path,
         first_samp=500,
     )
+    samples = [first_index, first_index, first_index + 100]
     if carrier_format == "mat":
         label_path = root / "sample.mat"
         savemat(
             label_path,
             {
                 "classlabel": np.array([1, 1, 2]),
-                "sample": np.array([first_index, first_index, first_index + 100]),
+                "sample": np.array(samples),
             },
         )
-        label_field = "classlabel"
-        value_decisions = {
-            "1": _decision("stimulus", use_as_class=True, class_name="Left"),
-            "2": _decision("stimulus", use_as_class=True, class_name="Right"),
-        }
-        granularity = "trial"
+        classes = {"1": "Left", "2": "Right"}
+        label_field, granularity = "classlabel", "trial"
     else:
         label_path = root / f"sample_labels.{carrier_format}"
         delimiter = "\t" if carrier_format == "tsv" else ","
+        rows = zip(samples, ("left", "left", "right"), strict=True)
         label_path.write_text(
-            delimiter.join(["sample", "label"])
-            + "\n"
-            + delimiter.join([str(first_index), "left"])
-            + "\n"
-            + delimiter.join([str(first_index), "left"])
-            + "\n"
-            + delimiter.join([str(first_index + 100), "right"])
-            + "\n",
+            f"sample{delimiter}label\n"
+            + "".join(f"{sample}{delimiter}{label}\n" for sample, label in rows),
             encoding="utf-8",
         )
-        label_field = "label"
-        value_decisions = {
-            "left": _decision("stimulus", use_as_class=True, class_name="Left"),
-            "right": _decision("stimulus", use_as_class=True, class_name="Right"),
-        }
-        granularity = "event"
-    choices = {
-        "selected_eeg_files": [str(eeg_path.resolve())],
-        "label_carrier_choices": {
-            str(label_path.resolve()): {
-                "target_file": str(eeg_path.resolve()),
-                "label_field": label_field,
-                "anchor": "sample",
-                "time_model": "sample_index",
-                "sample_index_base": index_base,
-                "sample_index_origin": index_origin,
-                "placement_method": "time_field",
-                "granularity": granularity,
-                "value_decisions": value_decisions,
-            }
-        },
-    }
-    service = ApplicationService()
-    request.addfinalizer(service.close)
-
+        classes = {"left": "Left", "right": "Right"}
+        label_field, granularity = "label", "event"
+    choices = _timestamp_choices(
+        eeg_path,
+        label_path,
+        classes,
+        label_field=label_field,
+        granularity=granularity,
+        anchor="sample",
+        time_model="sample_index",
+        sample_index_base=index_base,
+        sample_index_origin=index_origin,
+    )
     execute_ok(service, ScanSourceCommand(str(root)))
     preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
     execute_ok(service, ValidateInterpretationCommand())
@@ -355,7 +335,7 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
 
 def test_generic_timestamp_apply_rolls_back_when_any_row_is_out_of_range(
     tmp_path: Path,
-    request: pytest.FixtureRequest,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Model a preflight with unknown header bounds. Apply must still check the
@@ -369,47 +349,25 @@ def test_generic_timestamp_apply_rolls_back_when_any_row_is_out_of_range(
         "onset,label\n1.0,left\n5.0,right\n",
         encoding="utf-8",
     )
-    service = ApplicationService()
-    request.addfinalizer(service.close)
-    service.execute(ScanSourceCommand(str(root)))
+    choices = _timestamp_choices(
+        eeg_path,
+        labels_path,
+        {"left": "Left", "right": "Right"},
+        anchor="onset",
+        time_model="seconds",
+    )
     execute_ok(
         service,
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path.resolve())],
-                "label_carrier_choices": {
-                    str(labels_path.resolve()): {
-                        "target_file": str(eeg_path.resolve()),
-                        "label_field": "label",
-                        "anchor": "onset",
-                        "time_model": "seconds",
-                        "placement_method": "time_field",
-                        "granularity": "event",
-                        "value_decisions": {
-                            "left": _decision(
-                                "stimulus",
-                                use_as_class=True,
-                                class_name="Left",
-                            ),
-                            "right": _decision(
-                                "stimulus",
-                                use_as_class=True,
-                                class_name="Right",
-                            ),
-                        },
-                    }
-                },
-            }
-        ),
+        ScanSourceCommand(str(root)),
+        PreviewInterpretationCommand(choices=choices),
     )
     validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    applied = assert_apply_rejected(service)
 
     assert validation.diagnostics["validation_decision"]["decision"] in {
         "safe",
         "needs_confirmation",
     }
-    assert applied.ok is False
     assert "outside the stored EEG range" in applied.message
     assert "Applied labels to 0/1" not in applied.message
     assert applied.diagnostics["label_apply"]["reason"] == (
@@ -421,5 +379,4 @@ def test_generic_timestamp_apply_rolls_back_when_any_row_is_out_of_range(
         "recoverable": True,
         "state_unknown": False,
     }
-    assert applied.state.raw.count == 0
     assert applied.state.interpretation.label_import_count == 0

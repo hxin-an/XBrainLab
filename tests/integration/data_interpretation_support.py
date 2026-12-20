@@ -18,6 +18,7 @@ from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     PreviewInterpretationCommand,
+    QueryStateCommand,
     ReloadInterpretationRecipeCommand,
     SaveDatasetSplitCommand,
     SaveInterpretationRecipeCommand,
@@ -86,6 +87,20 @@ def apply_reviewed(service: ApplicationService) -> CommandResult:
         ValidateInterpretationCommand(),
         ApplyInterpretationCommand(confirmed=True),
     )
+
+
+def assert_apply_rejected(service: ApplicationService) -> CommandResult:
+    """A rejected first import must leave both recordings and public views empty."""
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok is False, applied.message
+    assert not applied.changed_state.raw_changed
+    assert not applied.changed_state.preprocessed_changed
+    assert applied.state.raw.count == 0
+    assert service.study.loaded_data_list == []
+    assert service.study.preprocessed_data_list == []
+    summary = execute_ok(service, QueryStateCommand(query="data_summary"))
+    assert summary.diagnostics["count"] == 0
+    return applied
 
 
 def check_bids_recipe_roundtrip(

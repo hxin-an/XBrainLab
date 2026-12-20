@@ -105,16 +105,15 @@ def _apply_duration_review_bids_run(
 
 
 @pytest.fixture
-def challenged_epoch(tmp_path: Path):
-    with closing(ApplicationService()) as service:
-        _context, command = _apply_duration_review_bids_run(service, tmp_path / "bids")
-        challenged = service.execute(command)
-        assert challenged.ok is False
-        assert challenged.error_type is ErrorType.CONFIRMATION_REQUIRED
-        requirement = challenged.diagnostics["confirmation_requirement"]
-        assert requirement["code"] == "bids_duration_review"
-        assert challenged.state.epoch.available is False
-        yield service, replace(command, confirmation_receipt=requirement["receipt"])
+def challenged_epoch(tmp_path: Path, service):
+    _context, command = _apply_duration_review_bids_run(service, tmp_path / "bids")
+    challenged = service.execute(command)
+    assert challenged.ok is False
+    assert challenged.error_type is ErrorType.CONFIRMATION_REQUIRED
+    requirement = challenged.diagnostics["confirmation_requirement"]
+    assert requirement["code"] == "bids_duration_review"
+    assert challenged.state.epoch.available is False
+    return service, replace(command, confirmation_receipt=requirement["receipt"])
 
 
 def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
@@ -227,25 +226,14 @@ def test_bids_per_run_labels_already_applied_to_events_survive_epoch(tmp_path):
 
 def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
     tmp_path: Path,
-    request,
+    service: ApplicationService,
 ) -> None:
     bids_root = tmp_path / "bids"
-    first_eeg, first_events = _write_exact_end_bids_run(
-        bids_root,
-        sfreq=100.0,
-        run_id="01",
-    )
-    second_eeg, second_events = _write_exact_end_bids_run(
-        bids_root,
-        sfreq=256.0,
-        run_id="02",
-    )
-    service = ApplicationService()
-    request.addfinalizer(service.close)
-
-    _preview_intervals(
-        service, bids_root, [(first_eeg, first_events), (second_eeg, second_events)]
-    )
+    recordings = [
+        _write_exact_end_bids_run(bids_root, sfreq=100.0, run_id="01"),
+        _write_exact_end_bids_run(bids_root, sfreq=256.0, run_id="02"),
+    ]
+    _preview_intervals(service, bids_root, recordings)
     apply_result = apply_reviewed(service)
 
     assert apply_result.state.epoch.exists is False
@@ -337,14 +325,13 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
     tmp_path: Path,
     sfreq: float,
     expected_tmax: float,
-    request,
+    service_factory,
 ) -> None:
     bids_root = tmp_path / "bids"
     eeg_path, events_path = _write_exact_end_bids_run(bids_root, sfreq=sfreq)
     recipe_path = tmp_path / "exact-end-recipe.json"
-    service = ApplicationService()
-    request.addfinalizer(service.close)
 
+    service = service_factory()
     preview_result = _preview_intervals(service, bids_root, [(eeg_path, events_path)])
     apply_reviewed(service)
     recipe_result = execute_ok(
@@ -364,8 +351,7 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
         == "duration"
     )
 
-    replay_service = ApplicationService()
-    request.addfinalizer(replay_service.close)
+    replay_service = service_factory()
     execute_ok(
         replay_service, ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
@@ -396,12 +382,10 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
 
 def test_bids_exact_end_manual_inclusive_tmax_is_not_silently_rewritten(
     tmp_path: Path,
-    request,
+    service: ApplicationService,
 ) -> None:
     bids_root = tmp_path / "bids"
     eeg_path, events_path = _write_exact_end_bids_run(bids_root)
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     _preview_intervals(service, bids_root, [(eeg_path, events_path)])
     apply_reviewed(service)
 

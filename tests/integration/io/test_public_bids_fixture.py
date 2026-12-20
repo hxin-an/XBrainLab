@@ -60,12 +60,6 @@ def tiny_bids(tmp_path):
     )
 
 
-@pytest.fixture
-def service():
-    with closing(ApplicationService()) as app:
-        yield app
-
-
 def _assert_source_preserved(service, eeg):
     loaded = service.study.preprocessed_data_list[0].get_mne()
     with mne.io.read_raw_brainvision(eeg, verbose="ERROR") as original:

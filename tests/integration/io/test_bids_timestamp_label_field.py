@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from tests.integration.data_interpretation_support import (
+    assert_apply_rejected,
     check_bids_recipe_roundtrip,
     execute_ok,
     flash_class_event_samples,
@@ -75,8 +76,7 @@ def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
             for issue in reviewed["issues"]
         )
         execute_ok(service, ValidateInterpretationCommand())
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert not applied.ok
+        applied = assert_apply_rejected(service)
         assert "multiple classes" in applied.message
 
 
@@ -237,9 +237,7 @@ def test_bids_rejects_unapplicable_timestamp_choices_during_review(
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert validation.state.interpretation.blocked_reasons
         assert service.study.loaded_data_list == []
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert not applied.ok
-        assert service.study.loaded_data_list == []
+        assert_apply_rejected(service)
         assert events.read_bytes() == original_events
 
 

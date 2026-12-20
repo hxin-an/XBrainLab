@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from tests.integration.data_interpretation_support import (
+    assert_apply_rejected,
     check_bids_recipe_roundtrip,
     execute_ok,
     inherited_flash_dataset,
@@ -16,7 +17,6 @@ from tests.integration.data_interpretation_support import (
 )
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
@@ -96,9 +96,7 @@ def test_inherited_channel_change_after_validation_cannot_publish(
             "name\ttype\tunits\tstatus\nC3\tEEG\tuV\tgood\nC4\tEEG\tuV\tgood\n",
             encoding="utf-8",
         )
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert not applied.ok
-        assert not service.study.loaded_data_list
+        assert_apply_rejected(service)
 
 
 def test_ambiguous_channels_are_blocked_before_apply(tmp_path: Path) -> None:
@@ -114,5 +112,4 @@ def test_ambiguous_channels_are_blocked_before_apply(tmp_path: Path) -> None:
             "ambiguous" in reason
             for reason in validated.state.interpretation.blocked_reasons
         )
-        assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-        assert not service.study.loaded_data_list
+        assert_apply_rejected(service)

@@ -13,6 +13,7 @@ import pytest
 
 from tests.integration.data_interpretation_support import (
     apply_reviewed,
+    assert_apply_rejected,
     execute_ok,
 )
 from XBrainLab.backend.application import (
@@ -27,12 +28,6 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.load_data.recipe import ImportRecipe
-
-
-@pytest.fixture
-def service():
-    with closing(ApplicationService()) as instance:
-        yield instance
 
 
 def _write_runs(root: Path, *, same_name: bool = False) -> list[Path]:
@@ -248,8 +243,7 @@ def test_recipe_cannot_replace_a_missing_recording_with_its_namesake(
     eeg = next(row for row in summary["diff_rows"] if row["item"] == "EEG files")
     assert "Matched 1 saved file" in eeg["detail"]
     assert "Missing from scan" in eeg["detail"]
-    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-    assert not service.study.loaded_data_list
+    assert_apply_rejected(service)
 
     execute_ok(
         service,
@@ -299,8 +293,7 @@ def test_remap_cannot_overwrite_another_recordings_metadata(tmp_path, service, a
     assert review.diagnostics["validation_decision"]["decision"] == "blocked"
     metadata = review.state.interpretation.metadata_preview
     assert "kept" in {row["subject"]["value"] for row in metadata}
-    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-    assert not service.study.loaded_data_list
+    assert_apply_rejected(service)
 
 
 @pytest.mark.parametrize(
@@ -394,8 +387,7 @@ def test_invalid_selection_cannot_import_the_whole_folder(tmp_path, service, inv
         )
     )
     assert not review.ok
-    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-    assert not service.study.loaded_data_list
+    assert_apply_rejected(service)
 
 
 def test_selected_recording_does_not_include_same_named_sibling_metadata(

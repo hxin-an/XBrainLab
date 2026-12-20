@@ -1,13 +1,13 @@
-"""Real application ownership for backend workflows."""
+"""Real application ownership for integration workflows."""
 
 import pytest
-
-from XBrainLab.backend.application import ApplicationService
 
 
 @pytest.fixture
 def service_factory(request):
     """Recipe replay can need several independent sessions in one workflow."""
+
+    from XBrainLab.backend.application import ApplicationService
 
     def create():
         service = ApplicationService()
