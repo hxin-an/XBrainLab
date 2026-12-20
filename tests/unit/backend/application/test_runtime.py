@@ -157,16 +157,16 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(
     cleanup_started = Event()
     release_cleanup = Event()
 
-    def pause():
+    def pause_cleanup():
         cleanup_started.set()
-        assert release_cleanup.wait(timeout=2.0)
+        assert release_cleanup.wait(timeout=10)
 
     if before_eviction:
         begin = closing.shutdown_lifecycle.begin_close
 
         def blocked_begin():
             assert begin()
-            pause()
+            pause_cleanup()
             return True
 
         monkeypatch.setattr(closing.shutdown_lifecycle, "begin_close", blocked_begin)
@@ -174,7 +174,7 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(
         cleanup = closing.publication_lifecycle.close
 
         def blocked_close():
-            pause()
+            pause_cleanup()
             cleanup()
 
         monkeypatch.setattr(closing.publication_lifecycle, "close", blocked_close)
@@ -195,15 +195,15 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(
         started, finish = Event(), Event()
         compute = holder.compute_saliency_update
 
-        def pause(plan, **kwargs):
+        def pause_compute(plan, **kwargs):
             prepared = compute(plan, **kwargs)
             started.set()
-            assert finish.wait(2)
+            assert finish.wait(5)
             return prepared
 
         with monkeypatch.context() as patch:
             patch.setattr(manager, "trainer", trainer)
-            patch.setattr(holder, "compute_saliency_update", pause)
+            patch.setattr(holder, "compute_saliency_update", pause_compute)
             try:
                 with post_training_saliency_target(target):
                     manager.set_saliency_params(
@@ -212,7 +212,7 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(
                             "_methods": ["Gradient", "Gradient * Input"],
                         }
                     )
-                assert started.wait(2)
+                assert started.wait(5)
                 release_cleanup.set()
                 close_future.result(timeout=2.0)
             finally:

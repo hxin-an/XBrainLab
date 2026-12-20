@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from tests.unit.backend.training.option_inputs import cpu_option_args
+from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
@@ -48,7 +49,7 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import eval as eval_module
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.record.train import TrainRecord, _off_class_weighting
+from XBrainLab.backend.training.record.train import TrainRecord
 from XBrainLab.backend.training.saliency_update import (
     PreparedSaliencyUpdate,
     publish_prepared_saliency_updates,
@@ -77,60 +78,25 @@ class _TrainerAliasRaisesStudy(Study):
         raise AssertionError("Study.trainer alias must not be read")
 
 
-class _SaliencyEpochData:
-    """Small deterministic epoch contract used by publication lifecycle tests."""
-
-    def __init__(self) -> None:
-        self.label_map = {0: "left"}
-        self.event_id = {"left": 0}
-        self.data = np.zeros((1, 2, 8), dtype=np.float32)
-        self.tmin = 0.0
-        self.sfreq = 128.0
-
-    def get_model_args(self) -> dict[str, int | float]:
-        return {
-            "n_classes": 1,
-            "channels": 2,
-            "samples": 8,
-            "sfreq": self.sfreq,
-        }
-
-    def get_channel_names(self) -> list[str]:
-        return ["C3", "C4"]
-
-    def get_montage_position(self) -> list[tuple[float, float, float]]:
-        return [(-0.04, 0.0, 0.08), (0.04, 0.0, 0.08)]
-
-
-def _training_option() -> TrainingOption:
-    return TrainingOption(**cpu_option_args("./test-output", bs=1))
-
-
-def _eval_record(*, with_saliency: bool, saliency_value: float = 1.0) -> EvalRecord:
-    saliency = (
-        {0: np.full((1, 2, 8), saliency_value, dtype=np.float32)}
-        if with_saliency
-        else {}
-    )
-    return EvalRecord(
-        label=np.array([0], dtype=int),
-        output=np.array([[1.0]], dtype=np.float32),
-        gradient=saliency,
-        gradient_input=dict(saliency),
-        smoothgrad={},
-        smoothgrad_sq={},
-        vargrad={},
-        evaluation_split="test",
-    )
-
-
 def _bound_saliency_eval_record(
     holder: TrainingPlanHolder,
     record: TrainRecord,
     *,
     saliency_value: float = 1.0,
 ) -> EvalRecord:
-    eval_record = _eval_record(with_saliency=True, saliency_value=saliency_value)
+    maps = {
+        index: np.full((1, 1, 2), saliency_value, dtype=np.float32) for index in (0, 1)
+    }
+    eval_record = EvalRecord(
+        label=np.array([0, 1]),
+        output=np.eye(2),
+        gradient=maps,
+        gradient_input=dict(maps),
+        smoothgrad={},
+        smoothgrad_sq={},
+        vargrad={},
+        evaluation_split="test",
+    )
     eval_record.bind_saliency_context(
         holder.dataset.get_epoch_data(),
         producer_identity=holder.build_saliency_producer_identity(
@@ -153,53 +119,21 @@ def _completed_training_service(
     EvalRecord,
 ]:
     target_study = study if study is not None else Study()
-    option = _training_option()
-    model_holder = ModelHolder(EEGNet, {})
-    initial_eval_record = _eval_record(with_saliency=False)
-    epoch_data = _SaliencyEpochData()
-    dataset = SimpleNamespace(
-        get_name=lambda: "saliency-publication",
-        get_epoch_data=lambda: epoch_data,
-        get_test_len=lambda: int(dataset.test_mask.sum()),
-        get_val_len=lambda: int(dataset.val_mask.sum()),
-        train_mask=np.array([False]),
-        val_mask=np.array([False]),
-        test_mask=np.array([True]),
+    # Train on a disjoint pair, then exercise publication entirely in memory.
+    with TemporaryDirectory() as output:
+        holder = tiny_cpu_plan(Path(output), "saliency-publication")
+        trainer = Trainer([holder])
+        trainer.run()
+    outcome = trainer.get_terminal_outcome()
+    assert outcome.successful and outcome.run is not None
+    [record] = holder.get_plans()
+    initial_eval_record = record.get_eval_record()
+    assert (
+        initial_eval_record is not None and not initial_eval_record.has_saliency_data()
     )
 
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
-    record.epoch = option.epoch
-    record.option = option
-    record.eval_record = initial_eval_record
-    record.model = torch.nn.Linear(1, 1, bias=False)
-    record.repeat = 0
-    record.seed = 7
-    record.plan_id = "saliency-publication"
-    record.model_identity = model_holder.catalog_identity
-    record.class_weighting = _off_class_weighting()
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.model_holder = model_holder
-    holder.dataset = cast(Any, dataset)
-    holder.option = option
-    holder.plan_id = "saliency-publication"
-    holder.saliency_params = {}
-    holder.train_record_list = [record]
-    holder._state_tracker = None
-    holder._interrupt = Event()
-    holder.error = None
-    holder.status = "Done"
-
-    trainer = Trainer([holder])
-    trainer.current_idx = 1
-    trainer.run(interact=False)
-    outcome = trainer.get_terminal_outcome()
-    assert outcome.state is TrainingOutcomeState.COMPLETED
-    assert outcome.run is not None
-
     target_study.training_manager.apply_configuration(
-        model_holder=model_holder, training_option=option
+        model_holder=holder.model_holder, training_option=holder.option
     )
     target_study.training_manager.trainer = trainer
     service = (
@@ -237,18 +171,20 @@ def _pause_saliency_compute(
 ) -> tuple[Event, Event]:
     """Pause the worker at compute while its real publication lifecycle runs."""
     started, release = Event(), Event()
-    terminal_record = _bound_saliency_eval_record(holder, record)
+    prepare = holder.compute_saliency_update
 
-    def compute(plan, *, should_cancel, epoch_data_fingerprints=None):
+    def compute(plan, *, should_cancel, **kwargs):
+        prepared = prepare(plan, should_cancel=should_cancel, **kwargs)
+        [(source, previous, result)] = prepared.eval_records
+        assert source is record and previous is initial_eval_record
+        assert set(result.gradient) == {0, 1}
         started.set()
         assert release.wait(timeout=_THREAD_WATCHDOG_SECONDS)
         if expect_cancel is not None:
             assert should_cancel() is expect_cancel
         if fail:
             raise RuntimeError("bounded saliency failure")
-        return PreparedSaliencyUpdate(
-            plan=plan, eval_records=((record, initial_eval_record, terminal_record),)
-        )
+        return prepared
 
     monkeypatch.setattr(holder, "compute_saliency_update", compute)
     return started, release
@@ -1938,8 +1874,7 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
     dataset.test_mask[10:] = True
     dataset.remaining_mask[:] = False
     model_holder = ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1})
-    option = _training_option()
-    option.output_dir = str(tmp_path)
+    option = TrainingOption(**cpu_option_args(str(tmp_path), bs=1))
     holder = TrainingPlanHolder(model_holder, dataset, option, {})
     trainer = Trainer([holder])
     trainer.job()
@@ -2100,7 +2035,7 @@ def test_sealed_single_render_does_not_rehash_eeg_or_payload(
     render = service.get_saliency_render(_render_request(publication))
 
     np.testing.assert_array_equal(
-        render.data.saliency_by_class[0], np.ones((1, 2, 8), dtype=np.float32)
+        render.data.saliency_by_class[0], np.ones((1, 1, 2), dtype=np.float32)
     )
 
 
