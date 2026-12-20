@@ -17,9 +17,10 @@ from tests.unit.backend.application.application_test_support import (
     _validated_candidate,
     trial_order_label_choice,
 )
-from tests.unit.backend.application.discovery_commands import (
-    resource_preflight,
-    track_preflight,
+from tests.unit.backend.application.interpretation_service_support import (
+    _record_preflight_scopes,
+    _set_import_ram,
+    _warn_for,
 )
 from tests.unit.backend.application.interpretation_test_support import (
     _service_with_previous_recording,
@@ -129,11 +130,34 @@ def _expect_apply_precondition(service: ApplicationService, candidate_id: str):
     return rejected
 
 
+def _recording_reads(service, monkeypatch, *, fail_path=None):
+    read = service.dataset._read_recording
+    paths = []
+
+    def observe(path):
+        paths.append(path)
+        if fail_path is not None and path == str(fail_path):
+            raise RuntimeError("second recording cannot load")
+        return read(path)
+
+    monkeypatch.setattr(service.dataset, "_read_recording", observe)
+    return paths
+
+
+@pytest.fixture
+def observed_import(monkeypatch):
+    service = ApplicationService()
+    try:
+        yield service, _recording_reads(service, monkeypatch)
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize(
     "include_second", [False, True], ids=["selected-only", "second-fails"]
 )
 def test_apply_reads_only_selected_files_and_rolls_back_partial_load(
-    tmp_path, include_second
+    tmp_path, include_second, monkeypatch
 ):
     first = tmp_path / "first_raw.fif"
     second = tmp_path / "second_raw.fif"
@@ -145,16 +169,7 @@ def test_apply_reads_only_selected_files_and_rolls_back_partial_load(
     else:
         service = ApplicationService()
         selected = [first]
-    read = service.dataset._read_recording
-    reads = []
-
-    def read_recording(path):
-        reads.append(path)
-        if path == str(second):
-            raise RuntimeError("second recording cannot load")
-        return read(path)
-
-    service.dataset._read_recording = read_recording
+    reads = _recording_reads(service, monkeypatch, fail_path=second)
     candidate = _review_replacement(service, *selected)
     assert not reads
     result = service.execute(
@@ -262,12 +277,12 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
     _assert_content_rejected(service, candidate_id, old_raw)
 
 
-def _force_apply_preflight(monkeypatch, risk):
+def _observe_apply_preflight(monkeypatch):
     # Simulate a host where ctime cannot authorize reuse of the review's estimate.
     monkeypatch.setattr(
         data_interpretation_resources, "stat_change_time_is_reliable", lambda: False
     )
-    return track_preflight(monkeypatch, risk=risk)
+    return _record_preflight_scopes(monkeypatch)
 
 
 def _apply_warning(service, candidate_id, load):
@@ -283,15 +298,18 @@ def _apply_warning(service, candidate_id, load):
     )
 
 
-@pytest.mark.parametrize("retry", ["unchanged", "blocked", "file_changed"])
+@pytest.mark.parametrize(
+    "retry", ["unchanged", "blocked", "file_changed", "same_size_rewrite"]
+)
 def test_prepared_apply_warning_receipt_rechecks_before_materializing(
-    tmp_path, monkeypatch, retry
+    tmp_path, monkeypatch, retry, observed_import
 ):
-    eeg = tmp_path / "subject.fif"
-    eeg.write_bytes(b"reviewed EEG content")
-    service, load = _recording_service()
+    eeg = tmp_path / "subject_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    service, load = observed_import
     candidate_id = _review_prepared_apply_candidate(service, eeg, entrypoint="preview")
-    check = _force_apply_preflight(monkeypatch, "warning")
+    _warn_for(monkeypatch, eeg)
+    scopes = _observe_apply_preflight(monkeypatch)
     command = _apply_warning(service, candidate_id, load)
 
     if retry == "unchanged":
@@ -309,12 +327,15 @@ def test_prepared_apply_warning_receipt_rechecks_before_materializing(
         assert continued.diagnostics["resource_preflight"][
             "confirmation_receipt_reused"
         ]
-        assert check.call_count == 3
+        assert scopes == [(str(eeg),)] * 3
+        assert continued.state.raw.count == 1
     else:
         if retry == "blocked":
-            check.side_effect = lambda paths: resource_preflight("blocking", paths)
+            _set_import_ram(monkeypatch, 1)
+        elif retry == "file_changed":
+            eeg.write_bytes(eeg.read_bytes() + b"changed after warning")
         else:
-            eeg.write_bytes(b"reviewed EEG content changed after warning")
+            _mutate_file_same_size(eeg)
         rejected = service.execute(command)
         assert rejected.failed
         assert load == []
@@ -329,14 +350,13 @@ def test_prepared_apply_warning_receipt_rechecks_before_materializing(
 
 
 def test_prepared_apply_warning_receipt_is_bound_to_exact_candidate_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path, monkeypatch, observed_import
+):
     first = tmp_path / "first.fif"
     second = tmp_path / "second.fif"
-    first.write_bytes(b"first reviewed EEG")
-    second.write_bytes(b"second reviewed EEG")
-    service, load = _recording_service()
+    _write_reviewed_epoch_fixture(first)
+    _write_reviewed_epoch_fixture(second)
+    service, load = observed_import
     assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
 
     def preview_recording(recording: Path) -> str:
@@ -346,7 +366,8 @@ def test_prepared_apply_warning_receipt_is_bound_to_exact_candidate_scope(
 
     first_id = preview_recording(first)
     second_candidate_id = preview_recording(second)
-    _force_apply_preflight(monkeypatch, "warning")
+    _warn_for(monkeypatch, first)
+    _observe_apply_preflight(monkeypatch)
     command = _apply_warning(service, first_id, load)
     rejected = service.execute(replace(command, candidate_id=second_candidate_id))
     assert rejected.failed
@@ -374,24 +395,23 @@ def _onset_choices(events):
 
 
 def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path, monkeypatch, observed_import
+):
     eeg_path = tmp_path / "subject.fif"
     label_path = tmp_path / "subject_events.tsv"
-    eeg_path.write_bytes(b"reviewed EEG content")
+    _write_reviewed_epoch_fixture(eeg_path)
     label_path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    service, load = _recording_service()
+    service, load = observed_import
     assert service.execute(
         ScanSourceCommand(source_path=str(eeg_path), label_sources=[str(label_path)])
     ).ok
     candidate_id = _validated_candidate(
         service, label_carrier_choices=_onset_choices(label_path)
     )
-    check = _force_apply_preflight(monkeypatch, "blocking")
+    _set_import_ram(monkeypatch, 1)
+    scopes = _observe_apply_preflight(monkeypatch)
     _expect_apply_precondition(service, candidate_id)
-    check.assert_called_once()
-    assert list(check.call_args.args[0]) == [str(eeg_path), str(label_path)]
+    assert scopes == [(str(eeg_path), str(label_path))]
     assert load == []
 
 
@@ -470,18 +490,18 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
 
 
 def test_prepared_apply_blocking_preflight_never_materializes_data(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path, monkeypatch, observed_import
+):
     eeg_path = tmp_path / "subject.fif"
-    eeg_path.write_bytes(b"reviewed EEG content")
-    service, load = _recording_service()
+    _write_reviewed_epoch_fixture(eeg_path)
+    service, load = observed_import
     candidate_id = _review_prepared_apply_candidate(
         service,
         eeg_path,
         entrypoint="review",
     )
-    _force_apply_preflight(monkeypatch, "blocking")
+    _set_import_ram(monkeypatch, 1)
+    _observe_apply_preflight(monkeypatch)
     _expect_apply_precondition(service, candidate_id)
     assert load == []
     assert service.study.data_manager.loaded_data_list == []
@@ -497,7 +517,7 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
     service, _ = _recording_service()
     if not changed:
         assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    check = track_preflight(monkeypatch)
+    scopes = _record_preflight_scopes(monkeypatch)
 
     review = service.execute(
         ReviewInterpretationCommand(
@@ -510,11 +530,11 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
     assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
 
     if changed:
-        check.reset_mock()
+        scopes.clear()
         eeg.write_bytes(b"reviewed EEG identity b")
         rejected = _expect_apply_precondition(service, candidate_id)
         assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
-        check.assert_called_once()
+        assert len(scopes) == 1
         assert service.study.data_manager.loaded_data_list == []
         assert rejected.state.interpretation.has_applied_interpretation is False
     else:
@@ -532,7 +552,7 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
             ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
         )
         assert applied.ok
-        assert check.call_count == (
+        assert len(scopes) == (
             1 if data_interpretation_resources.stat_change_time_is_reliable() else 2
         )
         assert hashed == [(eeg, len(payload), hashlib.sha256(payload).hexdigest())]

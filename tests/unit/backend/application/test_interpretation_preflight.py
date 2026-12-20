@@ -14,15 +14,17 @@ import pytest
 from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.discovery_commands import (
     run_discovery,
-    track_preflight,
 )
 from tests.unit.backend.application.interpretation_service_support import (
     _CANDIDATE_BUILDER,
     _blocked_before,
     _discovery_payload,
+    _record_preflight_scopes,
     _reload,
     _scan_recording_with_labels,
     _service,
+    _set_import_ram,
+    _warn_for,
     _write_recipe,
 )
 from tests.unit.backend.load_data.interpretation_fixtures import (
@@ -328,11 +330,11 @@ def test_repeated_preview_rechecks_source_identity(tmp_path, monkeypatch, change
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
     choices = {"selected_eeg_files": [str(eeg_path.resolve())]}
     run_discovery(service, PreviewInterpretationCommand(choices=choices))
-    check = track_preflight(monkeypatch)
+    scopes = _record_preflight_scopes(monkeypatch)
     if changed:
         eeg_path.write_bytes(b"other EEG header")
     payload = _discovery_payload(service, PreviewInterpretationCommand(choices=choices))
-    assert check.call_count == int(changed)
+    assert len(scopes) == int(changed)
     assert payload["resource_preflight"]["admission_cache_reused"] is (not changed)
 
 
@@ -355,13 +357,16 @@ def test_apply_rechecks_resources_when_safe_review_no_longer_applies(
     )
     candidate = service.state.resolve_candidate(None)
     command = ApplyInterpretationCommand(candidate_id=candidate.candidate_id)
+    scopes = _record_preflight_scopes(monkeypatch)
     if change == "low_ram":
-        monkeypatch.setattr(resources, "available_ram_bytes", lambda: 0)
-        check = track_preflight(monkeypatch, risk="blocking")
-        with pytest.raises(ApplicationError):
+        _set_import_ram(monkeypatch, 1)
+        with pytest.raises(ApplicationError) as rejected:
             service._resolve_apply_resource_preflight(
                 command=command, candidate=candidate
             )
+        assert (
+            rejected.value.diagnostics["resource_preflight"]["risk_level"] == "blocking"
+        )
     else:
         if change == "unreliable_ctime":
             monkeypatch.setattr(
@@ -375,13 +380,12 @@ def test_apply_rechecks_resources_when_safe_review_no_longer_applies(
                     str(extra_path.resolve()),
                 ],
             )
-        check = track_preflight(monkeypatch)
         preflight, reused = service._resolve_apply_resource_preflight(
             command=command, candidate=candidate
         )
         assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
         assert reused is False
-    check.assert_called_once()
+    assert len(scopes) == 1
 
 
 def test_first_safe_preview_reuses_matching_scan_admission(bids_recording, monkeypatch):
@@ -395,7 +399,7 @@ def test_first_safe_preview_reuses_matching_scan_admission(bids_recording, monke
     run_discovery(
         service, ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
     )
-    check = track_preflight(monkeypatch)
+    scopes = _record_preflight_scopes(monkeypatch)
     monkeypatch.setattr(
         review_module,
         "discover_source_preflight_scope",
@@ -409,7 +413,7 @@ def test_first_safe_preview_reuses_matching_scan_admission(bids_recording, monke
         ),
     )
 
-    assert check.call_count == 0
+    assert len(scopes) == 0
     assert payload["resource_preflight"]["admission_cache_reused"] is True
 
 
@@ -420,7 +424,8 @@ def test_scan_does_not_cache_warning_resource_admission(
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     eeg_path.write_bytes(b"stable EEG header")
     service = _service()
-    check = track_preflight(monkeypatch, risk="warning")
+    _warn_for(monkeypatch, eeg_path)
+    scopes = _record_preflight_scopes(monkeypatch)
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError):
@@ -431,7 +436,7 @@ def test_scan_does_not_cache_warning_resource_admission(
             ),
         )
 
-    assert check.call_count == 2
+    assert len(scopes) == 2
 
 
 @pytest.mark.parametrize("reliable", [False, True])

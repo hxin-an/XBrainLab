@@ -10,19 +10,18 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.unit.backend.application.discovery_commands import (
-    resource_preflight,
-    track_preflight,
-)
 from tests.unit.backend.application.interpretation_service_support import (
     _CANDIDATE_BUILDER,
     _blocked_before,
+    _confirm,
     _payload,
     _record_preflight_scopes,
     _reload,
     _resource_challenge,
     _service,
+    _set_import_ram,
     _skip_recipe,
+    _warn_for,
     _write_recipe,
 )
 from tests.unit.backend.application.preprocess_test_support import (
@@ -199,7 +198,8 @@ def test_reload_admits_recipe_before_json_loader(tmp_path, monkeypatch, oversize
         with recipe_path.open("ab") as handle:
             handle.truncate(resources.IMPORT_RECIPE_MAX_BYTES + 1)
     else:
-        scopes = _record_preflight_scopes(monkeypatch, "blocking")
+        _set_import_ram(monkeypatch, 1)
+        scopes = _record_preflight_scopes(monkeypatch)
 
     parser = Mock(
         side_effect=pytest.fail.Exception("recipe JSON loaded before admission")
@@ -231,31 +231,29 @@ def test_reload_includes_bounded_recipe_file_in_resource_admission(
     assert str(recipe.resolve()) in second
 
 
+@pytest.mark.parametrize("change", ["recording", "only-recipe-bytes"])
 def test_reload_warning_receipt_is_bound_to_recipe_content_not_only_path(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path, monkeypatch, change
+):
     first_eeg = tmp_path / "first.fif"
     second_eeg = tmp_path / "second.fif"
     first_eeg.write_bytes(b"first header")
     second_eeg.write_bytes(b"second header")
     recipe_path = _write_recipe(tmp_path, first_eeg, skip_labels=True)
+    _warn_for(monkeypatch, first_eeg, recipe_path)
     service = _service()
-    track_preflight(monkeypatch, risk="warning")
-
+    command = ReloadInterpretationRecipeCommand(str(recipe_path))
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
-        _reload(service, recipe_path)
+        service.handle_reload_interpretation_recipe(command)
     first_challenge = _resource_challenge(first.value)
 
-    _write_recipe(tmp_path, second_eeg, skip_labels=True)
+    if change == "recording":
+        _write_recipe(tmp_path, second_eeg, skip_labels=True)
+    else:
+        # Keep all parsed fields identical. Only the original bytes bind this receipt.
+        recipe_path.write_bytes(recipe_path.read_bytes() + b" ")
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
-        service.handle_reload_interpretation_recipe(
-            ReloadInterpretationRecipeCommand(
-                recipe_path=str(recipe_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            )
-        )
+        service.handle_reload_interpretation_recipe(_confirm(command, first_challenge))
     changed_challenge = _resource_challenge(changed.value)
 
     assert changed_challenge["challenge_id"] != first_challenge["challenge_id"]
@@ -274,6 +272,7 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
     service = _service()
     admission_calls = 0
     original_read_text = Path.read_text
+    check = resources.check_import_resource_preflight
 
     def _check(paths: list[str]) -> ResourcePreflightResult:
         nonlocal admission_calls
@@ -281,7 +280,7 @@ def test_reload_recipe_reader_blocks_growth_after_admission(
         if admission_calls == 1:
             with recipe_path.open("ab") as handle:
                 handle.truncate(resources.IMPORT_RECIPE_MAX_BYTES + 100)
-        return resource_preflight("safe", paths)
+        return check(paths)
 
     def _guarded_read_text(path: Path, *args, **kwargs):
         if path == recipe_path:

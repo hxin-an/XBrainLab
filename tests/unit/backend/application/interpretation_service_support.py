@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.unit.backend.application.discovery_commands import (
-    resource_preflight,
     run_discovery,
 )
 from XBrainLab.backend.application import (
@@ -99,14 +99,36 @@ def _scan_recording_with_labels(eeg_path: Path, label_path: Path):
     return service
 
 
-def _record_preflight_scopes(monkeypatch, risk="safe"):
-    scopes: list[tuple[str, ...]] = []
+def _set_import_ram(monkeypatch, available):
+    """Both cached and fresh preflight must see the same available RAM."""
+    for module in (resources, resource_guard):
+        monkeypatch.setattr(module, "available_ram_bytes", lambda: available)
 
-    def check(paths):
+
+def _warn_for(monkeypatch, *files):
+    estimate = resource_guard.check_import_resource_preflight(
+        [str(path) for path in files]
+    )
+    _set_import_ram(monkeypatch, estimate.diagnostics["required_memory_bytes"] * 3 // 2)
+
+
+def _confirm(command, challenge):
+    return replace(
+        command,
+        resource_preflight_confirmed=True,
+        resource_preflight_token=challenge["challenge_id"],
+    )
+
+
+def _record_preflight_scopes(monkeypatch):
+    scopes = []
+    check = resources.check_import_resource_preflight
+
+    def observe(paths):
         scopes.append(tuple(paths))
-        return resource_preflight(risk, None if risk == "blocking" else paths)
+        return check(paths)
 
-    monkeypatch.setattr(resources, "check_import_resource_preflight", check)
+    monkeypatch.setattr(resources, "check_import_resource_preflight", observe)
     return scopes
 
 
