@@ -668,7 +668,9 @@ def test_saliency_rechecks_resources_and_consumes_receipt_once(
     setter.assert_called_once_with(expected)
 
 
-@pytest.mark.parametrize("case", ["tokenless", "mismatched", "expired"])
+@pytest.mark.parametrize(
+    "case", ["tokenless", "mismatched", "expired", "changed-warning"]
+)
 def test_analysis_service_rejects_invalid_saliency_confirmation(monkeypatch, case):
     now = [100.0]
     if case == "expired":
@@ -683,6 +685,8 @@ def test_analysis_service_rejects_invalid_saliency_confirmation(monkeypatch, cas
     first = _resource_challenge(initial.value)
     if case == "expired":
         now[0] += 121.0
+    elif case == "changed-warning":
+        stub_system_ram(monkeypatch, available=116 * 1024**2)
     command = SaliencyCommand(
         method="SmoothGrad" if case == "mismatched" else "Gradient",
         params={"nt_samples": 2} if case == "mismatched" else {},
@@ -695,7 +699,7 @@ def test_analysis_service_rejects_invalid_saliency_confirmation(monkeypatch, cas
     assert replacement.command_name == "saliency"
     assert replacement.challenge_id != first.challenge_id
     assert (replacement.scope_fingerprint != first.scope_fingerprint) is (
-        case == "mismatched"
+        case in {"mismatched", "changed-warning"}
     )
     assert service.visualization.get_saliency_params() is None
     setter.assert_not_called()

@@ -804,6 +804,22 @@ def _memory_check_result(
     )
 
 
+def _available_memory_line(resource: str, available: int) -> str:
+    return f"Available {resource}: {_format_bytes(available)}"
+
+
+def memory_warning_scope(warning: str, diagnostics: Mapping[str, Any]) -> str:
+    """Remove only the current reading from a generated RAM or VRAM warning."""
+    for name, check in (("RAM", diagnostics), ("GPU memory", diagnostics.get("vram"))):
+        if not isinstance(check, Mapping) or check.get("message") != warning:
+            continue
+        available = check.get("available_memory_bytes")
+        if isinstance(available, int):
+            line = _available_memory_line(name, available)
+            return warning.replace(f"\n{line}\n", "\n", 1)
+    return warning
+
+
 def _resource_message(
     *,
     title: str,
@@ -818,7 +834,7 @@ def _resource_message(
         title,
         "",
         f"Estimated memory required: {_format_bytes(required)}",
-        f"Available {resource_name}: {_format_bytes(available)}",
+        _available_memory_line(resource_name, available),
         f"Risk level: {risk_text}",
     ]
     if operation_risk:

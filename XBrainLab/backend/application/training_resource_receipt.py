@@ -53,7 +53,7 @@ class TrainingResourceReceiptAuthority(PreflightReceiptAuthority):
     ) -> ResourcePreflightResult:
         """Attach deterministic fingerprints without issuing a token."""
         configuration_fingerprint = _configuration_fingerprint(command, context)
-        preflight_fingerprint = _preflight_fingerprint(preflight)
+        preflight_fingerprint = fingerprint_resource_preflight(preflight)
         scope_fingerprint = fingerprint_resource_scope(
             {
                 "command": "start_training",
@@ -345,18 +345,6 @@ def _path_descriptor(value: Any) -> dict[str, Any] | None:
         }
     )
     return descriptor
-
-
-def _preflight_fingerprint(preflight: ResourcePreflightResult) -> str:
-    return fingerprint_resource_preflight(
-        {
-            "risk_level": preflight.risk_level.value,
-            "issue_count": len(preflight.issues),
-            "warning_count": len(preflight.warnings),
-            "unknown_count": len(preflight.unknowns),
-            "diagnostics": preflight.diagnostics,
-        }
-    )
 
 
 def _safe_int(value: Any) -> int | None:

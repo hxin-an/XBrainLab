@@ -972,7 +972,7 @@ def test_training_blocks_insufficient_memory(
     assert training.start_count == 0
 
 
-def _warning_service(monkeypatch, *, linear=False):
+def _warning_service(monkeypatch, *, linear=False, device="cpu"):
     service, training = _start_service()
     if linear:
         model = ModelHolder(
@@ -981,7 +981,7 @@ def _warning_service(monkeypatch, *, linear=False):
         _memory_inputs(
             monkeypatch,
             training,
-            device="cpu",
+            device=device,
             batch_size=4,
             ram=90_000,
             datasets=[_resource_dataset()],
@@ -1041,6 +1041,51 @@ def test_training_warning_issues_one_shot_backend_receipt(monkeypatch, linear):
     )
 
 
+@pytest.mark.parametrize(
+    ("initial_vram", "ram", "vram", "expected_risks"),
+    [
+        (200, 92_000, 202, ("warning", "safe")),
+        (100, 92_000, 102, ("warning", "warning")),
+        (200, 200_000, 100, ("safe", "warning")),
+        (200, 92_000, None, ("warning", "unknown")),
+        (200, None, 202, ("unknown", "safe")),
+    ],
+)
+def test_training_confirmation_tracks_individual_memory_risks(
+    monkeypatch, initial_vram, ram, vram, expected_risks
+):
+    service, training = _warning_service(monkeypatch, linear=True, device="cuda:0")
+    gpu = {"available_bytes": initial_vram * 1024**2}
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker, "get_gpu_vram_status", lambda _idx: gpu
+    )
+    receipt = _issue_receipt(service)
+    initial_risks = (receipt["dataset_ram_risk_level"], receipt["vram_risk_level"])
+    assert initial_risks == ("warning", "safe" if initial_vram == 200 else "warning")
+    command = _confirmed_training(receipt["confirmation_token"])
+
+    stub_system_ram(monkeypatch, available=ram)
+    gpu["available_bytes"] = vram * 1024**2 if vram is not None else None
+    if expected_risks == initial_risks:
+        _, payload = _expect_payload(service.handle_train(command))
+        current = payload["resource_preflight"]
+        assert current["confirmation_receipt_reused"]
+        assert current["available_memory_bytes"] == ram
+        assert current["available_vram_bytes"] == gpu["available_bytes"]
+        assert current["warnings"] != receipt["warnings"]
+        assert training.start_count == 1
+    else:
+        with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
+            service.handle_train(command)
+        current = raised.value.diagnostics["resource_preflight"]
+        assert current["confirmation_token"] != receipt["confirmation_token"]
+        assert training.start_count == 0
+    assert (
+        current["dataset_ram_risk_level"],
+        current["vram_risk_level"],
+    ) == expected_risks
+
+
 def test_training_receipt_is_consumed_once_under_concurrent_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1066,7 +1111,8 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
 
 
 @pytest.mark.parametrize(
-    "change", ["batch-size", "model", "input-shape", "dataset-instance", "expiry"]
+    "change",
+    ["batch-size", "model", "input-shape", "dataset-instance", "expiry", "threshold"],
 )
 def test_training_receipt_must_be_current_and_unexpired(monkeypatch, change):
     service, training = _warning_service(monkeypatch)
@@ -1084,8 +1130,15 @@ def test_training_receipt_must_be_current_and_unexpired(monkeypatch, change):
         context.datasets[0].epoch_data.data = np.zeros((12, 4, 64), dtype=np.float32)
     elif change == "dataset-instance":
         training.context = replace(context, datasets=(_receipt_dataset(),))
+    elif change == "threshold":
+        monkeypatch.setattr(resource_guard, "RAM_WARNING_RATIO", 0.61)
     else:
-        now += training_receipt_module.TRAINING_PREFLIGHT_RECEIPT_TTL_SECONDS
+        now += training_receipt_module.TRAINING_PREFLIGHT_RECEIPT_TTL_SECONDS - 1
+        stub_system_ram(monkeypatch, available=45_001)
+        pending = _issue_receipt(service)
+        assert pending["confirmation_challenge"] == receipt["confirmation_challenge"]
+        assert pending["available_memory_bytes"] == 45_001
+        now += 1  # Redisplaying the warning must not reset its lifetime.
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as refreshed:
         service.handle_train(_confirmed_training(receipt["confirmation_token"]))

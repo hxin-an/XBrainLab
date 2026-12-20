@@ -112,7 +112,7 @@ class SaliencyResourceAdmission(PreflightReceiptAuthority):
                 "issues": preflight.issues,
                 "warnings": preflight.warnings,
                 "unknowns": preflight.unknowns,
-                "diagnostics": _without_live_memory_ratio(preflight.diagnostics),
+                "diagnostics": preflight.diagnostics,
             }
         )
         scope_fingerprint = fingerprint_resource_scope(
@@ -652,19 +652,6 @@ def _optional_non_negative_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return max(normalized, 0)
-
-
-def _without_live_memory_ratio(value: Any) -> Any:
-    """Exclude volatile occupancy ratios while retaining estimated resource scope."""
-    if isinstance(value, dict):
-        return {
-            str(key): _without_live_memory_ratio(item)
-            for key, item in value.items()
-            if str(key) != "required_to_available_ratio"
-        }
-    if isinstance(value, (list, tuple)):
-        return [_without_live_memory_ratio(item) for item in value]
-    return value
 
 
 def _with_diagnostics(
