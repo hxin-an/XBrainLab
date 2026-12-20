@@ -233,6 +233,14 @@ class _NativeRenderBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class _ReviewedSaliency:
+    """The staged profile belongs to one reviewed publication."""
+
+    generation: int
+    params: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
 class _SaliencyAttempt:
     """One reviewed computation, shared by the first dispatch and its sole retry."""
 
@@ -293,8 +301,7 @@ class VisualizationPanel(BasePanel):
         self._saliency_command_busy = False
         self._saliency_busy_control_states: list[tuple[QWidget, bool]] = []
         self._saliency_compute_attempted: set[tuple[object, ...]] = set()
-        self._pending_saliency_params: dict[str, object] | None = None
-        self._pending_saliency_generation: int | None = None
+        self._staged_saliency: _ReviewedSaliency | None = None
         self._saliency_settings_review_required = False
         self._active_saliency_operation_id: str | None = None
         self._active_saliency_generation: int | None = None
@@ -1496,8 +1503,8 @@ class VisualizationPanel(BasePanel):
             self._saliency_settings_review_required
             or current_generation is None
             or (
-                self._pending_saliency_params is not None
-                and self._pending_saliency_generation != current_generation
+                self._staged_saliency is not None
+                and self._staged_saliency.generation != current_generation
             )
         ):
             self._require_saliency_settings_review(
@@ -1554,8 +1561,7 @@ class VisualizationPanel(BasePanel):
                 current_widget=self._current_saliency_view(),
             )
             return False
-        self._pending_saliency_params = deepcopy(params)
-        self._pending_saliency_generation = reviewed_generation
+        self._staged_saliency = _ReviewedSaliency(reviewed_generation, deepcopy(params))
         self._saliency_settings_review_required = False
         self._saliency_compute_attempted.clear()
         self._show_saliency_action_bar(self._saliency_compute_method_name())
@@ -1582,7 +1588,7 @@ class VisualizationPanel(BasePanel):
         training = self._training_is_running()
         blocked = training or self._saliency_settings_review_required
         self._saliency_action_requires_recompute = not blocked and (
-            self._pending_saliency_params is not None
+            self._staged_saliency is not None
             or (coverage is not None and self._coverage_requires_recompute(coverage))
         )
         busy = not blocked and self._saliency_compute_in_progress
@@ -1609,7 +1615,7 @@ class VisualizationPanel(BasePanel):
                 )
                 + " in the background."
             )
-        elif self._pending_saliency_params is not None:
+        elif self._staged_saliency is not None:
             title = "Saliency settings ready"
             detail = "Use Recompute Saliency to apply the selected settings."
         elif self._saliency_action_requires_recompute and coverage is not None:
@@ -1629,10 +1635,7 @@ class VisualizationPanel(BasePanel):
     def _hide_saliency_action_bar(self) -> None:
         if not hasattr(self, "saliency_action_bar"):
             return
-        if (
-            self._saliency_compute_in_progress
-            or self._pending_saliency_params is not None
-        ):
+        if self._saliency_compute_in_progress or self._staged_saliency is not None:
             return
         self.saliency_action_bar.setVisible(False)
         self._saliency_action_requires_recompute = False
@@ -2177,8 +2180,7 @@ class VisualizationPanel(BasePanel):
 
     def _clear_saliency_settings(self, *, review_required: bool = False) -> None:
         """Release applied or superseded settings together with their generation."""
-        self._pending_saliency_params = None
-        self._pending_saliency_generation = None
+        self._staged_saliency = None
         self._saliency_settings_review_required = review_required
 
     def _require_saliency_settings_review(
@@ -2337,12 +2339,14 @@ class VisualizationPanel(BasePanel):
     @property
     def pending_saliency_params(self) -> dict[str, object] | None:
         """Return the staged settings without exposing mutable dialog state."""
-        return deepcopy(self._pending_saliency_params)
+        staged = self._staged_saliency
+        return deepcopy(staged.params) if staged is not None else None
 
     def _effective_saliency_params(self) -> dict[str, object]:
         """Return compute settings independently of the rendered result selector."""
-        if self._pending_saliency_params is not None:
-            return deepcopy(self._pending_saliency_params)
+        staged = self.pending_saliency_params
+        if staged is not None:
+            return staged
         publication = self._application_view_publication
         if publication is not None:
             params = publication.state.visualization.saliency_params
@@ -2475,13 +2479,12 @@ class VisualizationPanel(BasePanel):
         self._refresh_explanation_context(
             self._selected_run_coverage(self._selected_run())
         )
-        pending_generation = self._pending_saliency_generation
-        if (
-            pending_generation is not None
-            and pending_generation != publication.generation
-        ):
+        staged = self._staged_saliency
+        if staged is not None and staged.generation != publication.generation:
             if owned_update:
-                self._pending_saliency_generation = publication.generation
+                self._staged_saliency = replace(
+                    staged, generation=publication.generation
+                )
             else:
                 self._require_saliency_settings_review()
         return True

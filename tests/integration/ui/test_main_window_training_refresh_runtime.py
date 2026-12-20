@@ -1502,10 +1502,11 @@ def _stage_saliency_settings(
         panel.sidebar.set_saliency()
         assert panel.compute_saliency_btn.text() == "Recompute Saliency"
         assert _visible_methods(panel) == expected_results
-        staged = dict(panel._pending_saliency_params)
+        staged = panel.pending_saliency_params
+        assert staged is not None
         ui.expect(SaliencySettingDialog, cancel_settings)
         panel.sidebar.set_saliency()
-    assert panel._pending_saliency_params == staged
+    assert panel.pending_saliency_params == staged
     panel.on_update()
     assert panel.saliency_action_bar.isVisible()
 
@@ -1594,7 +1595,9 @@ def _check_interruption(qtbot, study, service, panel, interruption, expected_res
             and not service.training_runtime.has_active_saliency_work(),
             timeout=10_000,
         )
-        assert panel._pending_saliency_params["methods"] == ["SmoothGrad"]
+        pending = panel.pending_saliency_params
+        assert pending is not None
+        assert pending["methods"] == ["SmoothGrad"]
         assert panel.saliency_action_bar.isVisible()
         assert _visible_methods(panel) == expected_results
         expected_phase = "failed" if interruption == "failure" else "cancelled"

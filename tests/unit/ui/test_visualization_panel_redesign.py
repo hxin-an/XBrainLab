@@ -1816,8 +1816,8 @@ def test_terminal_saliency_success_settles_staged_settings_before_retraining(
 
     assert panel._accept_application_publication(terminal_publication)
 
-    assert panel._pending_saliency_params is None
-    assert panel._pending_saliency_generation is None
+    assert panel.pending_saliency_params is None
+    assert panel._staged_saliency is None
     assert panel._saliency_settings_review_required is False
 
     retrained_publication = replace(
@@ -1864,7 +1864,7 @@ def test_reset_publication_releases_default_compute_without_staged_settings(
     _start_compute(panel, monkeypatch, generation=3)
     publication = _saliency_publication(PostTrainingSaliencyPhase.RUNNING)
     assert panel._accept_application_publication(publication)
-    assert panel._pending_saliency_generation is None
+    assert panel._staged_saliency is None
 
     reset = replace(
         publication,

@@ -242,18 +242,27 @@ def test_inline_failure_refreshes_the_new_catalog_before_committing(
 
 def test_delayed_notification_cannot_discard_current_saliency_settings(port, qtbot):
     panel = _panel(qtbot, port)
-    port.publish(_publication(6))
-    panel._pending_saliency_generation = 6
+    port.publish(_single_run(6))
+    panel.update_panel()
+    qtbot.waitUntil(lambda: panel.saliency_settings_generation() == 6)
+    settings = {"methods": ["Gradient"]}
+    assert panel.stage_saliency_params(settings, reviewed_generation=6)
+    settings["methods"].clear()
 
     port.notify(
         APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         _publication(5),
     )
 
-    assert panel._pending_saliency_generation == 6
+    assert panel._staged_saliency is not None
+    assert panel._staged_saliency.generation == 6
     assert not panel._saliency_settings_review_required
     qtbot.waitUntil(lambda: panel._last_application_revision == 6)
     assert panel._application_view_publication == port.publication
+    assert panel.saliency_settings_generation() == 6
+    assert panel.pending_saliency_params == {"methods": ["Gradient"]}
+    assert panel.saliency_action_title.text() == "Saliency settings ready"
+    assert not panel._saliency_settings_review_required
 
 
 def test_visualization_redelivery_during_summary_render_settles_once(
