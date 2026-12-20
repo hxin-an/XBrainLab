@@ -50,12 +50,12 @@ def filename_entities(name: str) -> dict[str, str]:
     return result
 
 
-_JsonIndex = dict[str, list[tuple[Path, dict[str, str]]]]
+JsonSidecarIndex = dict[str, list[tuple[Path, dict[str, str]]]]
 
 
-def index_json(paths: Iterable[Path], *, eeg: bool = False) -> _JsonIndex:
+def index_json(paths: Iterable[Path], *, eeg: bool = False) -> JsonSidecarIndex:
     """Group an already bounded inventory once per selection, never across scans."""
-    result: _JsonIndex = {}
+    result: JsonSidecarIndex = {}
     is_sidecar = _is_bids_eeg_json_sidecar if eeg else is_bids_events_json_sidecar
     for path in paths:
         if not is_sidecar(path):
@@ -71,7 +71,7 @@ def index_json(paths: Iterable[Path], *, eeg: bool = False) -> _JsonIndex:
 
 
 def matching_sidecars(
-    path: Path, directories: Iterable[Path], index: _JsonIndex
+    path: Path, directories: Iterable[Path], index: JsonSidecarIndex
 ) -> Iterator[Path]:
     """Match entities within each level, in the caller's inheritance order."""
     entities = filename_entities(path.name)

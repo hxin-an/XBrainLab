@@ -99,66 +99,54 @@ def test_strict_bids_scope_excludes_other_datatypes_and_derivatives(
     tmp_path: Path,
 ) -> None:
     _write_valid_bids_description(tmp_path)
-    raw_eeg_1 = tmp_path / "sub-01/eeg/sub-01_task-mi_run-1_eeg.edf"
-    raw_eeg_2 = tmp_path / "sub-01/eeg/sub-01_task-mi_run-2_eeg.edf"
-    raw_events_1 = tmp_path / "sub-01/eeg/sub-01_task-mi_run-1_events.tsv"
-    raw_events_2 = tmp_path / "sub-01/eeg/sub-01_task-mi_run-2_events.tsv"
-    meg_file = tmp_path / "sub-01/meg/sub-01_task-mi_meg.fif"
-    ieeg_file = tmp_path / "sub-01/ieeg/sub-01_task-mi_ieeg.edf"
-    beh_file = tmp_path / "sub-01/beh/sub-01_task-mi_beh.edf"
-    derivative_eeg = (
-        tmp_path
-        / "derivatives/clean/sub-01/eeg/sub-01_task-mi_run-1_desc-clean_eeg.edf"
-    )
-    derivative_events = (
-        tmp_path
-        / "derivatives/clean/sub-01/eeg/sub-01_task-mi_run-1_desc-clean_events.tsv"
-    )
-    for path in (
-        raw_eeg_1,
-        raw_eeg_2,
-        meg_file,
-        ieeg_file,
-        beh_file,
-        derivative_eeg,
-    ):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"header only")
-    for path in (raw_events_1, raw_events_2, derivative_events):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "onset\tduration\ttrial_type\n0\t1\tleft\n",
-            encoding="utf-8",
-        )
+    eeg_dir = tmp_path / "sub-01/eeg"
 
-    scan = scan_fixture(
-        scan_id="scan-mixed-bids",
-        source_path=str(tmp_path),
-        source_hint="bids",
-    )
+    def write_pair(directory: Path, stem: str):
+        directory.mkdir(parents=True, exist_ok=True)
+        eeg = directory / f"{stem}_eeg.edf"
+        events = directory / f"{stem}_events.tsv"
+        eeg.write_bytes(b"header only")
+        events.write_text("onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8")
+        return str(eeg.resolve()), str(events.resolve())
 
-    assert scan.eeg_files == [str(raw_eeg_1.resolve()), str(raw_eeg_2.resolve())]
-    assert scan.label_carriers == [
-        str(raw_events_1.resolve()),
-        str(raw_events_2.resolve()),
-    ]
+    runs = [write_pair(eeg_dir, f"sub-01_task-mi_run-{n}") for n in (1, 2)]
+    write_pair(
+        tmp_path / "derivatives/clean/sub-01/eeg", "sub-01_task-mi_run-1_desc-clean"
+    )
+    for kind, suffix in (("meg", "fif"), ("ieeg", "edf"), ("beh", "edf")):
+        directory = tmp_path / "sub-01" / kind
+        directory.mkdir()
+        (directory / f"sub-01_task-mi_{kind}.{suffix}").write_bytes(b"header only")
+
+    scan = scan_fixture(source_path=str(tmp_path), source_hint="bids")
+    assert scan.eeg_files == [eeg for eeg, _ in runs]
+    assert scan.label_carriers == [events for _, events in runs]
     assert scan.bids["datatypes"] == ["eeg"]
     assert scan.bids["eeg_file_count"] == 2
-    assert not any("derivatives" in path for path in scan.eeg_files)
-    assert not any(
-        f"/{datatype}/" in path
-        for path in scan.eeg_files
-        for datatype in ("meg", "ieeg", "beh")
-    )
 
-    selected_scope = resolve_interpretation_resource_scope(
-        scan,
-        {"selected_eeg_files": [str(raw_eeg_2)]},
+    eeg, events = runs[1]
+    selected = resolve_interpretation_resource_scope(
+        scan, {"selected_eeg_files": [eeg]}
     )
+    assert selected.selected_eeg_files == selected.materializable_eeg_files == [eeg]
+    assert selected.label_carriers == [events]
 
-    assert selected_scope.selected_eeg_files == [str(raw_eeg_2.resolve())]
-    assert selected_scope.materializable_eeg_files == [str(raw_eeg_2.resolve())]
-    assert selected_scope.label_carriers == [str(raw_events_2.resolve())]
+
+def _bids_header(root: Path) -> Path:
+    eeg = root / "sub-01/eeg/sub-01_task-mi_eeg.fif"
+    eeg.parent.mkdir(parents=True)
+    eeg.write_bytes(b"header only")
+    return eeg
+
+
+def _bids_tables(root: Path) -> tuple[Path, Path, Path]:
+    _write_valid_bids_description(root)
+    eeg = _bids_header(root)
+    events = eeg.with_name("sub-01_task-mi_events.tsv")
+    participants = root / "participants.tsv"
+    events.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
+    participants.write_text("participant_id\nsub-01\n", encoding="utf-8")
+    return eeg, events, participants
 
 
 def test_multiple_eeg_files_are_not_a_warning_without_a_concrete_ambiguity(
@@ -181,34 +169,22 @@ def test_bids_preflight_scope_discovers_all_scan_materialization_paths_without_t
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_valid_bids_description(tmp_path)
-    eeg_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    events_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_events.tsv"
-    events_json = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_events.json"
-    channels_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_channels.tsv"
-    participants_file = tmp_path / "participants.tsv"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"header only")
-    events_file.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
+    eeg_file, events_file, participants_file = _bids_tables(tmp_path)
+    events_json = events_file.with_suffix(".json")
+    channels_file = events_file.with_name("sub-01_task-mi_channels.tsv")
     events_json.write_text(
         json.dumps({"trial_type": {"Description": "Task condition"}}),
         encoding="utf-8",
     )
     channels_file.write_text("name\tstatus\nC3\tgood\n", encoding="utf-8")
-    participants_file.write_text("participant_id\nsub-01\n", encoding="utf-8")
 
-    def _must_not_read_tsv(_path: Path) -> list[dict[str, str]]:
-        pytest.fail("bounded preflight discovery materialized a BIDS TSV")
+    def reject_payload(path: Path):
+        pytest.fail(f"preflight materialized {path} before admission")
 
-    monkeypatch.setattr(
-        data_interpretation_metadata, "_read_tsv_rows", _must_not_read_tsv
-    )
-
+    monkeypatch.setattr(data_interpretation_metadata, "_read_tsv_rows", reject_payload)
     scope = discover_source_preflight_scope(
-        source_path=str(tmp_path),
-        source_hint="bids",
+        source_path=str(tmp_path), source_hint="bids"
     )
-
     assert scope.eeg_files == [str(eeg_file.resolve())]
     assert scope.label_carriers == [str(events_file.resolve())]
     assert scope.metadata_files == [
@@ -220,10 +196,7 @@ def test_bids_preflight_scope_discovers_all_scan_materialization_paths_without_t
     assert set(scope.paths) == {
         str(eeg_file.resolve()),
         str(events_file.resolve()),
-        str((tmp_path / "dataset_description.json").resolve()),
-        str(participants_file.resolve()),
-        str(channels_file.resolve()),
-        str(events_json.resolve()),
+        *scope.metadata_files,
     }
 
 
@@ -231,9 +204,7 @@ def test_bids_preflight_rejects_dataset_description_symlink_outside_selected_roo
     tmp_path: Path,
 ) -> None:
     selected_root = tmp_path / "selected"
-    eeg_file = selected_root / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"header only")
+    _bids_header(selected_root)
     outside_description = tmp_path / "outside-dataset-description.json"
     outside_description.write_text(
         '{"Name": "outside", "BIDSVersion": "1.11.1"}',
@@ -334,9 +305,7 @@ def test_bids_preflight_rejects_metadata_symlinks_outside_selected_root(
     selected_root = tmp_path / "selected"
     selected_root.mkdir()
     _write_valid_bids_description(selected_root)
-    eeg_file = selected_root / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"header only")
+    eeg_file = _bids_header(selected_root)
     outside_root = tmp_path / "outside"
     outside_root.mkdir()
     outside_participants = outside_root / "participants.tsv"
@@ -376,17 +345,9 @@ def test_bids_preflight_rejects_metadata_symlinks_outside_selected_root(
 def test_bids_metadata_materialization_rejects_changed_admitted_file(
     tmp_path: Path,
 ) -> None:
-    _write_valid_bids_description(tmp_path)
-    eeg_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    events_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_events.tsv"
-    participants_file = tmp_path / "participants.tsv"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"header only")
-    events_file.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    participants_file.write_text("participant_id\nsub-01\n", encoding="utf-8")
+    _, _, participants_file = _bids_tables(tmp_path)
     scope = discover_source_preflight_scope(
-        source_path=str(tmp_path),
-        source_hint="bids",
+        source_path=str(tmp_path), source_hint="bids"
     )
     reader = admitted_reader(scope.paths)
     participants_file.write_text("participant_id\nsub-02\n", encoding="utf-8")
@@ -411,9 +372,7 @@ def test_oversized_dataset_description_is_bounded_before_admission(
     source_hint: str,
     expected_surface: str,
 ) -> None:
-    eeg_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"header only")
+    _bids_header(tmp_path)
     description = tmp_path / "dataset_description.json"
     description.write_text("{}", encoding="utf-8")
     with description.open("ab") as handle:
@@ -552,9 +511,7 @@ def test_invalid_bids_description_warns_in_auto_and_blocks_explicit_import(
     dataset_description: str | None,
     hint: str,
 ) -> None:
-    eeg_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"not loaded during scan")
+    eeg_file = _bids_header(tmp_path)
     if dataset_description is not None:
         (tmp_path / "dataset_description.json").write_text(
             dataset_description,
@@ -617,29 +574,15 @@ def test_scan_source_path_blocks_stream_export_without_selectable_eeg(tmp_path: 
     assert "XDF / LSL stream selection is not available" in scan.blocked_reasons[0]
 
 
-def test_scan_source_path_respects_explicit_file_hint(tmp_path: Path):
-    eeg_file = tmp_path / "subject.fif"
-    eeg_file.write_text("", encoding="utf-8")
+@pytest.mark.parametrize("hint", ["auto", "file"])
+def test_single_recording_scope_ignores_siblings(tmp_path: Path, hint: str) -> None:
+    selected_eeg = tmp_path / "subject.fif"
+    selected_eeg.touch()
+    if hint == "auto":
+        selected_eeg.write_bytes(b"not loaded during scan")
+        (tmp_path / "sibling.fif").write_bytes(b"not part of explicit file scan")
 
-    scan = scan_fixture(
-        source_path=str(eeg_file),
-        source_hint="file",
-    )
-
-    assert scan.source_kind == "file"
-    assert scan.source_path == str(eeg_file.resolve())
-    assert scan.eeg_files == [str(eeg_file.resolve())]
-
-
-def test_scan_source_path_for_single_eeg_file_does_not_select_siblings(
-    tmp_path: Path,
-) -> None:
-    selected_eeg = tmp_path / "selected.fif"
-    sibling_eeg = tmp_path / "sibling.fif"
-    selected_eeg.write_bytes(b"not loaded during scan")
-    sibling_eeg.write_bytes(b"not part of explicit file scan")
-
-    scan = scan_fixture(source_path=str(selected_eeg))
+    scan = scan_fixture(source_path=str(selected_eeg), source_hint=hint)
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
         scan=scan,
@@ -649,7 +592,6 @@ def test_scan_source_path_for_single_eeg_file_does_not_select_siblings(
     assert scan.source_kind == "file"
     assert scan.source_path == str(selected_eeg.resolve())
     assert scan.eeg_files == [str(selected_eeg.resolve())]
-    assert str(sibling_eeg.resolve()) not in scan.eeg_files
     assert candidate.selected_eeg_files == [str(selected_eeg.resolve())]
 
 
@@ -952,8 +894,8 @@ def test_scan_source_path_skips_symbolic_links(tmp_path: Path):
     link_path = tmp_path / "linked.gdf"
     try:
         link_path.symlink_to(eeg_file)
-    except OSError:
-        return
+    except OSError as error:
+        pytest.skip(f"symlink unavailable: {error}")
 
     scan = scan_fixture(source_path=str(tmp_path))
 

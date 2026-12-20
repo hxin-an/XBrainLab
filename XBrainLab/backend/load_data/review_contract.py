@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from functools import partial
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
-from .choices import VALUE_DECISION_FIELDS
+from .choices import CARRIER_CHOICE_FIELDS, VALUE_DECISION_FIELDS
 from .path_identity import (
     CanonicalPathIdentityScope,
     lexical_path_identity,
@@ -14,19 +16,7 @@ from .path_identity import (
     resolved_path_value,
 )
 
-_PLAN_BINDING_FIELDS = (
-    "format",
-    "selected_target_file",
-    "selected_label_field",
-    "selected_anchor",
-    "selected_duration_field",
-    "time_model",
-    "sample_index_base",
-    "sample_index_origin",
-    "placement_method",
-    "granularity",
-    "role",
-)
+_PLAN_BINDING_FIELDS = ("format", *CARRIER_CHOICE_FIELDS.values())
 
 
 def normalized_bindings(
@@ -40,36 +30,26 @@ def normalized_bindings(
         if not raw_path:
             continue
         binding: dict[str, Any] = {
-            "path": path_value(
-                raw_path,
-                path_identity_scope=path_identity_scope,
-            )
+            "path": path_value(raw_path, path_identity_scope=path_identity_scope)
         }
         for field in _PLAN_BINDING_FIELDS:
-            value = str(plan.get(field) or "").strip()
-            if not value:
-                continue
-            if field == "selected_target_file":
-                value = path_value(
-                    value,
-                    path_identity_scope=path_identity_scope,
-                )
-            binding[field] = value
+            if value := str(plan.get(field) or "").strip():
+                binding[field] = value
+        if target := binding.get("selected_target_file"):
+            binding["selected_target_file"] = path_value(
+                target, path_identity_scope=path_identity_scope
+            )
         target_files = normalized_paths(
-            (
-                str(item)
-                for item in plan.get("selected_target_files", []) or []
-                if str(item).strip()
-            ),
+            plan.get("selected_target_files") or (),
             path_identity_scope=path_identity_scope,
         )
         if target_files:
             binding["selected_target_files"] = target_files
         target_codes = sorted(
             {
-                str(item).strip()
-                for item in plan.get("selected_target_event_codes", []) or []
-                if str(item).strip()
+                code
+                for item in plan.get("selected_target_event_codes") or ()
+                if (code := str(item).strip())
             }
         )
         if target_codes:
@@ -191,35 +171,23 @@ def identity_files(
     rows = identity.get("files")
     if not isinstance(rows, list):
         return []
-    result: list[tuple[str, dict[str, Any]]] = []
-    seen: set[str] = set()
+    # Spellings are distinct on case-sensitive volumes even when lookup keys tie.
+    files: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row, Mapping):
+        if not isinstance(row, Mapping) or not (
+            path := str(row.get("path") or "").strip()
+        ):
             continue
-        path = str(row.get("path") or "").strip()
-        if not path:
-            continue
-        resolved = path_value(
-            path,
-            path_identity_scope=path_identity_scope,
-        )
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        normalized = {
-            "path": resolved,
-            "role": str(row.get("role") or "label_carrier"),
-            "file_bytes": row.get("file_bytes"),
-            "sha256": str(row.get("sha256") or ""),
-        }
-        result.append((lexical_path_identity(resolved), normalized))
-    return [
-        row
-        for _identity, row in sorted(
-            result,
-            key=lambda item: (item[0], item[1]["path"]),
-        )
-    ]
+        resolved = path_value(path, path_identity_scope=path_identity_scope)
+        if resolved not in files:
+            files[resolved] = {
+                "path": resolved,
+                "role": str(row.get("role") or "label_carrier"),
+                "file_bytes": row.get("file_bytes"),
+                "sha256": str(row.get("sha256") or ""),
+            }
+    ordered = sorted(files, key=lambda path: (lexical_path_identity(path), path))
+    return [files[path] for path in ordered]
 
 
 def normalized_string_mapping(payload: Any) -> dict[str, str]:
@@ -266,12 +234,8 @@ def file_identity_payload(
     *,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> dict[str, Any]:
-    payload = dict(row)
-    payload["path"] = path_key(
-        str(row.get("path") or ""),
-        path_identity_scope=path_identity_scope,
-    )
-    return payload
+    path = path_key(str(row.get("path") or ""), path_identity_scope=path_identity_scope)
+    return {**row, "path": path}
 
 
 def files_identity_payload(
@@ -279,16 +243,8 @@ def files_identity_payload(
     *,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> list[dict[str, Any]]:
-    return sorted(
-        (
-            file_identity_payload(
-                row,
-                path_identity_scope=path_identity_scope,
-            )
-            for row in files
-        ),
-        key=lambda row: str(row["path"]),
-    )
+    project = partial(file_identity_payload, path_identity_scope=path_identity_scope)
+    return sorted(map(project, files), key=itemgetter("path"))
 
 
 def contract_identity_payload(
@@ -296,55 +252,31 @@ def contract_identity_payload(
     *,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> dict[str, Any]:
-    bindings: list[dict[str, Any]] = []
-    for raw_binding in contract.get("bindings", []) or []:
-        binding = dict(raw_binding)
-        binding["path"] = path_key(
-            str(binding.get("path") or ""),
-            path_identity_scope=path_identity_scope,
+    """Project only identity-bearing paths. Raw decisions retain literal names."""
+    key = partial(path_key, path_identity_scope=path_identity_scope)
+
+    def ordered_keys(paths: Iterable[Any]) -> list[str]:
+        return sorted(key(str(path)) for path in paths)
+
+    def rows(name: str) -> list[dict[str, Any]]:
+        return files_identity_payload(
+            contract.get(name) or (), path_identity_scope=path_identity_scope
         )
-        if binding.get("selected_target_file"):
-            binding["selected_target_file"] = path_key(
-                str(binding["selected_target_file"]),
-                path_identity_scope=path_identity_scope,
-            )
-        if binding.get("selected_target_files"):
-            binding["selected_target_files"] = sorted(
-                path_key(
-                    str(path),
-                    path_identity_scope=path_identity_scope,
-                )
-                for path in binding["selected_target_files"]
-            )
-        bindings.append(binding)
-    parser_dependencies = [
-        {
-            **dict(row),
-            "path": path_key(
-                str(row.get("path") or ""),
-                path_identity_scope=path_identity_scope,
-            ),
-            "dependencies": sorted(
-                path_key(
-                    str(path),
-                    path_identity_scope=path_identity_scope,
-                )
-                for path in row.get("dependencies", [])
-            ),
-        }
-        for row in contract.get("parser_dependencies", []) or []
-    ]
+
+    bindings = rows("bindings")
+    for binding in bindings:
+        if target := binding.get("selected_target_file"):
+            binding["selected_target_file"] = key(str(target))
+        if targets := binding.get("selected_target_files"):
+            binding["selected_target_files"] = ordered_keys(targets)
+    dependencies = rows("parser_dependencies")
+    for row in dependencies:
+        row["dependencies"] = ordered_keys(row.get("dependencies", []))
     return {
-        **dict(contract),
-        "selected_eeg_files": sorted(
-            path_key(str(path), path_identity_scope=path_identity_scope)
-            for path in contract.get("selected_eeg_files", []) or []
-        ),
-        "parser_dependencies": sorted(
-            parser_dependencies,
-            key=lambda row: str(row["path"]),
-        ),
-        "bindings": sorted(bindings, key=lambda row: str(row["path"])),
+        **contract,
+        "selected_eeg_files": ordered_keys(contract.get("selected_eeg_files") or ()),
+        "parser_dependencies": dependencies,
+        "bindings": bindings,
     }
 
 

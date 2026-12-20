@@ -252,33 +252,38 @@ def assert_review_content_unchanged(
         expected_identity,
         path_identity_scope=path_identity_scope,
     )
-    bindings = contract.normalized_bindings(
-        label_carrier_plan,
-        path_identity_scope=path_identity_scope,
-    )
-    selected_paths = (
-        contract.normalized_paths(
-            selected_eeg_files,
-            path_identity_scope=path_identity_scope,
+    if selected_eeg_files is None:
+        selected_eeg_files = contract.identity_selected_eeg_files(
+            expected_identity, path_identity_scope=path_identity_scope
         )
-        if selected_eeg_files is not None
-        else contract.identity_selected_eeg_files(
-            expected_identity,
-            path_identity_scope=path_identity_scope,
-        )
-    )
-    _check_reviewed_inputs(
-        expected_identity, expected_files, bindings, selected_paths, candidate_id
-    )
     if not expected_identity:
-        return {}
+        selected = contract.normalized_paths(selected_eeg_files)
+        bindings = contract.normalized_bindings(label_carrier_plan)
+        if not selected and not bindings:
+            return {}
+        raise _content_changed_error(
+            expected=expected_identity,
+            observed={},
+            changed_paths=[*selected, *(binding["path"] for binding in bindings)],
+            reason="reviewed_content_identity_missing",
+            candidate_id=candidate_id,
+        )
+
+    if changed := _size_changed_paths(expected_files):
+        raise _content_changed_error(
+            expected=expected_identity,
+            observed={},
+            changed_paths=changed,
+            reason="reviewed_content_size_changed",
+            candidate_id=candidate_id,
+        )
 
     try:
         observed = rebuild_review_content_identity(
             expected_identity,
             files=expected_files,
-            label_carrier_plan=bindings,
-            selected_eeg_files=selected_paths,
+            label_carrier_plan=label_carrier_plan,
+            selected_eeg_files=selected_eeg_files,
             class_map=class_map,
             event_roles=event_roles,
             run_event_mappings=run_event_mappings,
@@ -504,33 +509,24 @@ def _changed_paths(
     expected_files: Iterable[Mapping[str, Any]],
     observed_files: Iterable[Mapping[str, Any]],
 ) -> list[str]:
-    expected_rows = list(expected_files)
-    observed_rows = list(observed_files)
-    expected = {
-        contract.path_key(str(row.get("path") or "")): contract.file_identity_payload(
-            row
-        )
-        for row in expected_rows
-        if str(row.get("path") or "").strip()
-    }
-    observed = {
-        contract.path_key(str(row.get("path") or "")): contract.file_identity_payload(
-            row
-        )
-        for row in observed_rows
-        if str(row.get("path") or "").strip()
-    }
-    display_paths = {
-        contract.path_key(str(row.get("path") or "")): contract.path_value(
-            str(row.get("path") or "")
-        )
-        for row in [*expected_rows, *observed_rows]
-        if str(row.get("path") or "").strip()
-    }
+    display_paths: dict[str, str] = {}
+
+    def index(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+        indexed = {}
+        for row in rows:
+            if path := str(row.get("path") or "").strip():
+                payload = contract.file_identity_payload(row)
+                key = payload["path"]
+                display_paths[key] = contract.path_value(path)
+                indexed[key] = payload
+        return indexed
+
+    expected = index(expected_files)
+    observed = index(observed_files)
     return sorted(
-        display_paths[identity]
-        for identity in set(expected) | set(observed)
-        if expected.get(identity) != observed.get(identity)
+        path
+        for key, path in display_paths.items()
+        if expected.get(key) != observed.get(key)
     )
 
 
@@ -605,40 +601,6 @@ def _expected_scope(expected_identity: Mapping[str, Any]) -> CanonicalPathIdenti
         else []
     )
     return CanonicalPathIdentityScope.from_admitted_paths(paths)
-
-
-def _check_reviewed_inputs(
-    expected_identity: Mapping[str, Any],
-    expected_files: list[dict[str, Any]],
-    bindings: list[dict[str, Any]],
-    selected_paths: list[str],
-    candidate_id: str | None,
-) -> None:
-    if not expected_identity:
-        if bindings or selected_paths:
-            raise _content_changed_error(
-                expected=expected_identity,
-                observed={},
-                changed_paths=sorted(
-                    {
-                        *selected_paths,
-                        *(binding["path"] for binding in bindings),
-                    }
-                ),
-                reason="reviewed_content_identity_missing",
-                candidate_id=candidate_id,
-            )
-        return
-
-    size_changed_paths = _size_changed_paths(expected_files)
-    if size_changed_paths:
-        raise _content_changed_error(
-            expected=expected_identity,
-            observed={},
-            changed_paths=size_changed_paths,
-            reason="reviewed_content_size_changed",
-            candidate_id=candidate_id,
-        )
 
 
 def _verify_digests(

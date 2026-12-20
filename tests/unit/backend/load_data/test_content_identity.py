@@ -41,13 +41,24 @@ def _plan(path: Path, *, label_field: str = "trial_type") -> dict[str, str]:
 @pytest.mark.parametrize(
     ("field", "changed_value"),
     [
+        ("format", "CSV"),
+        ("selected_target_file", "other.fif"),
+        ("selected_label_field", "value"),
+        ("selected_anchor", "onset"),
+        ("selected_duration_field", "length"),
+        ("time_model", "seconds"),
         ("sample_index_base", "one_based"),
         ("sample_index_origin", "absolute"),
+        ("placement_method", "eeg_event"),
+        ("granularity", "trial"),
+        ("role", "class cue labels"),
+        ("selected_target_files", ["other.fif"]),
+        ("selected_target_event_codes", ["769"]),
+        ("value_decisions", {"left": {"use_as_class": False}}),
+        ("run_class_map", {"left": "A"}),
     ],
 )
-def test_review_identity_rejects_changed_sample_coordinates(
-    tmp_path: Path, field: str, changed_value: str
-) -> None:
+def test_review_identity_binds_each_carrier_choice(tmp_path, field, changed_value):
     labels = tmp_path / "events.tsv"
     labels.write_text("sample\ttrial_type\n100\tleft\n", encoding="utf-8")
     plan = {
@@ -57,13 +68,18 @@ def test_review_identity_rejects_changed_sample_coordinates(
         "sample_index_base": "zero_based",
         "sample_index_origin": "recording_relative",
     }
-    identity = build_review_content_identity(label_carrier_plan=[plan])
+    expected = build_review_content_identity(label_carrier_plan=[plan])
 
-    with pytest.raises(PreconditionError):
+    with pytest.raises(PreconditionError) as raised:
         assert_review_content_unchanged(
-            expected=identity,
+            expected=expected,
             label_carrier_plan=[{**plan, field: changed_value}],
         )
+
+    diagnostics = raised.value.diagnostics
+    assert diagnostics["reason"] == "reviewed_content_or_contract_changed"
+    assert diagnostics["changed_paths"] == []
+    assert diagnostics["expected_scope_sha256"] != diagnostics["observed_scope_sha256"]
 
 
 def test_review_identity_preserves_path_spelling_with_windows_identity_keys(

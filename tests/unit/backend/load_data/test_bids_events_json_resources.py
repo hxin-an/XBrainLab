@@ -138,6 +138,29 @@ def test_events_json_inheritance_stops_at_dataset_root(
     )
 
 
+def test_shared_directory_keeps_run_specific_inheritance_and_refreshes_per_scan(
+    tmp_path,
+):
+    root = tmp_path / "bids"
+    _, first = _write_bids_run(root)
+    _, second = _write_bids_run(root, run=2)
+    inherited = root / "events.json"
+    local = second.with_suffix(".json")
+    _write_left_level(inherited)
+    _write_left_level(local)
+    carriers = [str(first), str(second)]
+    assert bids_resources.bids_events_json_resources_by_carrier(carriers) == {
+        str(first): (str(inherited),),
+        str(second): (str(local), str(inherited)),
+    }
+
+    local.rename(first.with_suffix(".json"))
+    assert bids_resources.bids_events_json_resources_by_carrier(carriers) == {
+        str(first): (str(first.with_suffix(".json")), str(inherited)),
+        str(second): (str(inherited),),
+    }
+
+
 @pytest.mark.parametrize(
     "kind,alias",
     [

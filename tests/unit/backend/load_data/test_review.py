@@ -68,8 +68,7 @@ def _candidate(**overrides) -> InterpretationCandidate:
             ],
         },
     }
-    data.update(overrides)
-    return InterpretationCandidate(**data)
+    return InterpretationCandidate(**{**data, **overrides})
 
 
 def test_build_interpretation_preview_serializes_review_payload():
@@ -217,36 +216,21 @@ def test_recipe_reload_duplicate_basename_preserves_full_identity_and_remap_opti
     saved = "/recipe/old/run_raw.fif"
     current = ["/scan/site-a/run_raw.fif", "/scan/site-b/run_raw.fif"]
     recipe = ImportRecipe(
-        interpretation_id="review",
-        source_kind="folder",
-        recipe_id="recipe-1",
-        source_path="/recipe",
+        "recipe-1", "review", "/recipe", "folder", selected_eeg_files=[saved]
+    )
+    candidate = _candidate(
         selected_eeg_files=[saved],
         label_carriers=[],
-        content_identity={},
+        blocked_reasons=[
+            "Selected EEG file run_raw.fif is ambiguous in the current scan."
+        ],
+        choices={"recipe_id": recipe.recipe_id, "selected_eeg_files": [saved]},
     )
-    scan = ScanResult(
-        scan_id="scan",
-        source_path="/scan",
-        eeg_files=current,
-        label_carriers=[],
-    )
-
     preview = build_interpretation_preview(
         preview_id="preview-ambiguous",
-        candidate=_candidate(
-            selected_eeg_files=[saved],
-            label_carriers=[],
-            blocked_reasons=[
-                "Selected EEG file run_raw.fif is ambiguous in the current scan."
-            ],
-            choices={
-                "recipe_id": "recipe-1",
-                "selected_eeg_files": [saved],
-            },
-        ),
+        candidate=candidate,
         recipe=recipe,
-        scan=scan,
+        scan=ScanResult("scan", "/scan", eeg_files=current),
     )
 
     summary = preview.recipe_reload_summary
@@ -384,18 +368,24 @@ def test_confirmation_action_items_use_step_specific_guidance(
     assert item["next_action"] != "Review the target step and confirm the choice."
 
 
-def test_build_interpretation_preview_marks_skipped_labels_as_limited():
-    preview = build_interpretation_preview(
-        preview_id="preview-1",
-        candidate=_candidate(
-            label_carriers=[],
-            label_carrier_plan=[],
-            choices={"skip_labels": True},
-            warnings=[],
-            confirmation_items=[],
-        ),
+def _actions_without_external_labels(
+    *, choices=None, warnings=(), confirmations=(), **kwargs
+):
+    candidate = _candidate(
+        label_carriers=[],
+        label_carrier_plan=[],
+        choices=choices or {},
+        warnings=list(warnings),
+        confirmation_items=list(confirmations),
+        **kwargs,
     )
+    return build_interpretation_preview(
+        preview_id="preview-1", candidate=candidate
+    ).action_items
 
+
+def test_build_interpretation_preview_marks_skipped_labels_as_limited():
+    actions = _actions_without_external_labels(choices={"skip_labels": True})
     assert {
         "issue": "Labels skipped for now.",
         "impact": (
@@ -408,44 +398,16 @@ def test_build_interpretation_preview_marks_skipped_labels_as_limited():
         ),
         "target_step": "Load Labels",
         "severity": "limited",
-    } in preview.action_items
+    } in actions
 
 
-def test_build_interpretation_preview_does_not_ask_for_external_labels_when_embedded_events_selected():
-    preview = build_interpretation_preview(
-        preview_id="preview-1",
-        candidate=_candidate(
-            label_carriers=[],
-            label_carrier_plan=[],
-            choices={"label_carrier": "embedded_events"},
-            internal_event_selection={"label_event_codes": ["769", "770"]},
-            warnings=[],
-            confirmation_items=["Confirm internal event labels."],
-        ),
+def test_embedded_events_do_not_request_external_labels():
+    actions = _actions_without_external_labels(
+        choices={"label_carrier": "embedded_events"},
+        internal_event_selection={"label_event_codes": ["769", "770"]},
+        confirmations=["Confirm internal event labels."],
     )
-
-    issues = {item["issue"] for item in preview.action_items}
-
-    assert "No external label file or folder is attached." not in issues
-    assert "Confirm internal event labels." in issues
-
-
-def test_build_interpretation_preview_dedupes_bids_no_events_action_item_to_load_labels():
-    warning = "BIDS folder has no events.tsv carrier for the selected scan scope."
-    preview = build_interpretation_preview(
-        preview_id="preview-1",
-        candidate=_candidate(
-            label_carriers=[],
-            label_carrier_plan=[],
-            warnings=[warning, warning],
-            confirmation_items=[],
-        ),
-    )
-
-    matching = [item for item in preview.action_items if item["issue"] == warning]
-
-    assert len(matching) == 1
-    assert matching[0]["target_step"] == "Load Labels"
+    assert [item["issue"] for item in actions] == ["Confirm internal event labels."]
 
 
 def test_missing_bids_events_file_blocker_routes_to_load_labels():
@@ -457,20 +419,17 @@ def test_missing_bids_events_file_blocker_routes_to_load_labels():
     assert target_step_for_interpretation_text(blocker) == "Load Labels"
 
 
-def test_build_interpretation_preview_routes_empty_label_source_to_load_labels():
-    warning = "Label source did not contain a supported label/event file: /tmp/empty"
-    preview = build_interpretation_preview(
-        preview_id="preview-1",
-        candidate=_candidate(
-            label_carriers=[],
-            label_carrier_plan=[],
-            warnings=[warning],
-            confirmation_items=[],
-        ),
-    )
-
-    matching = [item for item in preview.action_items if item["issue"] == warning]
-
+@pytest.mark.parametrize(
+    "warnings",
+    [
+        ["BIDS folder has no events.tsv carrier for the selected scan scope."] * 2,
+        ["Label source did not contain a supported label/event file: /tmp/empty"],
+    ],
+)
+def test_missing_label_warnings_appear_once_and_route_to_load_labels(warnings):
+    warning = warnings[0]
+    actions = _actions_without_external_labels(warnings=warnings)
+    matching = [item for item in actions if item["issue"] == warning]
     assert matching == [
         {
             "issue": warning,

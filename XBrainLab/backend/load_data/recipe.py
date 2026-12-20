@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -161,7 +162,7 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         selected_eeg_files=[
             str(item) for item in payload.get("selected_eeg_files", [])
         ],
-        bids=_mapping_copy(payload.get("bids")),
+        bids=dict(_choice_mapping(payload, "bids")),
         metadata=[
             file_metadata_from_dict(item) for item in payload.get("metadata", [])
         ],
@@ -180,10 +181,12 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         ],
         event_roles=string_mapping(labels.get("event_roles")),
         class_map=string_mapping(labels.get("class_map")),
-        internal_event_selection=_mapping_copy(labels.get("internal_event_selection")),
+        internal_event_selection=dict(
+            _choice_mapping(labels, "internal_event_selection")
+        ),
         run_event_mappings=nested_string_mapping(labels.get("run_event_mappings")),
         label_imports=_mapping_rows(labels.get("label_imports", [])),
-        content_identity=_mapping_copy(labels.get("content_identity")),
+        content_identity=dict(_choice_mapping(labels, "content_identity")),
     )
 
 
@@ -191,8 +194,9 @@ def _mapping_rows(rows: list[Any]) -> list[dict[str, Any]]:
     return [dict(item) for item in rows if isinstance(item, dict)]
 
 
-def _mapping_copy(value: object) -> dict[str, Any]:
-    return dict(value) if isinstance(value, dict) else {}
+def _choice_mapping(row: dict[str, Any], key: str) -> dict[Any, Any]:
+    value = row.get(key)
+    return value if isinstance(value, dict) else {}
 
 
 def build_import_recipe(
@@ -271,12 +275,14 @@ def required_label_carriers_from_recipe(recipe: ImportRecipe | None) -> list[str
     """Read persisted carrier and plan identities together for replay and review."""
     if recipe is None or recipe.skip_labels:
         return []
-    paths = list(recipe.label_carriers)
-    paths.extend(
-        row.get("path", "")
-        for row in recipe.label_carrier_plan
-        if isinstance(row, dict)
+    planned = (
+        row.get("path") for row in recipe.label_carrier_plan if isinstance(row, dict)
     )
+    return recipe_paths([*recipe.label_carriers, *planned])
+
+
+def recipe_paths(paths: Iterable[Any]) -> list[str]:
+    """Compare and replay the same ordered paths, dropping blank legacy entries."""
     normalized = (str(value or "").strip() for value in paths)
     return list(dict.fromkeys(path for path in normalized if path))
 
@@ -304,11 +310,6 @@ def _metadata_overrides_from_recipe(
 def _choice_values(row: dict[str, Any], key: str) -> list[str]:
     """Preserve order and duplicates until the choice-specific replay step."""
     return [text for item in row.get(key, []) if (text := str(item).strip())]
-
-
-def _choice_mapping(row: dict[str, Any], key: str) -> dict[Any, Any]:
-    value = row.get(key)
-    return value if isinstance(value, dict) else {}
 
 
 def _label_carrier_choices_from_recipe(

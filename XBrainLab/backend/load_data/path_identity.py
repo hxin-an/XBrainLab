@@ -136,18 +136,11 @@ def resolved_path_identity(value: Any) -> str:
 
 def deduplicate_resolved_paths(values: Iterable[Any]) -> list[str]:
     """Deduplicate native paths by identity while preserving the first spelling."""
-    result: list[str] = []
-    seen: set[str] = set()
+    first: dict[str, str] = {}
     for value in values:
         path = resolved_path_value(value)
-        # ``path`` is already canonical. Resolving it again is particularly costly
-        # on WSL-mounted drives and adds no identity information.
-        identity = _native_path_key(path)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        result.append(path)
-    return result
+        first.setdefault(_native_path_key(path), path)
+    return list(first.values())
 
 
 def resolve_scan_paths(requested: list[str], scanned: list[str]) -> list[ScanPathMatch]:
@@ -212,9 +205,6 @@ def resolve_required_paths(
         elif match.accepted:
             source = full_paths.get(path.casefold()) or normalized_path_identity(path)
             sources.setdefault(match.resolved, set()).add(source)
-    active_keys = (
-        None if active is None else {normalized_path_identity(path) for path in active}
-    )
     for index, match in enumerate(matches):
         if not match.accepted:
             continue
@@ -225,9 +215,20 @@ def resolve_required_paths(
             and original.casefold() != path_basename(match.resolved).casefold()
         ):
             matches[index] = ScanPathMatch(original, "missing")
-        elif active_keys is not None and target not in active_keys:
-            matches[index] = ScanPathMatch(match.requested, "missing")
-    return matches
+    return matches if active is None else active_scan_matches(matches, active)
+
+
+def active_scan_matches(
+    matches: list[ScanPathMatch], active: list[str]
+) -> list[ScanPathMatch]:
+    """Narrow accepted matches without resolving aliases against a smaller scan."""
+    keys = {normalized_path_identity(path) for path in active}
+    return [
+        ScanPathMatch(match.requested, "missing")
+        if match.accepted and normalized_path_identity(match.resolved) not in keys
+        else match
+        for match in matches
+    ]
 
 
 def unresolved_scan_path_descriptions(

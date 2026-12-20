@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,37 +104,56 @@ class AdmittedResourceReader:
                     purpose="resource admission",
                 )
             admitted[key] = identity
-        explicit_dependencies = _explicit_dependencies(
-            dependent_files,
-            admitted=expected,
-            path_identity_scope=retained_scope,
-        )
-        return cls(
+        reader = cls(
             admitted_files=admitted,
-            dependent_files=_merge_dependencies(
-                preflight_dependencies,
-                explicit_dependencies,
-            ),
+            dependent_files={
+                owner: tuple(dict.fromkeys(paths))
+                for owner, paths in preflight_dependencies.items()
+            },
             recording_bounds=bounds,
             path_identity_scope=retained_scope,
+        )
+        return (
+            reader.with_dependent_files(dependent_files) if dependent_files else reader
         )
 
     def with_dependent_files(
         self,
         dependent_files: Mapping[str, Iterable[str | Path]],
     ) -> AdmittedResourceReader:
-        """Bind freshly resolved parser dependencies to this admitted scope."""
-        explicit_dependencies = _explicit_dependencies(
-            dependent_files,
-            admitted=set(self.admitted_files),
-            path_identity_scope=self.path_identity_scope,
-        )
+        """Validate explicit bindings before merging with preflight dependencies."""
+        explicit: dict[str, tuple[str, ...]] = {}
+        for raw_owner, paths in dependent_files.items():
+            owner = self.canonical_key(raw_owner)
+            dependencies = tuple(dict.fromkeys(map(self.canonical_key, paths)))
+            missing = [
+                path
+                for path in (owner, *dependencies)
+                if path not in self.admitted_files
+            ]
+            if missing:
+                raise _resource_error(
+                    code="interpretation_resource_not_admitted",
+                    message=(
+                        "Data Interpretation parser dependencies were not all admitted "
+                        "by resource preflight."
+                    ),
+                    path=Path(missing[0]),
+                    parse_started=False,
+                    details={"owner_path": owner, "missing_paths": missing},
+                )
+            if dependencies:
+                explicit[owner] = dependencies
+
+        merged = {
+            owner: tuple(dict.fromkeys(paths))
+            for owner, paths in self.dependent_files.items()
+        }
+        for owner, paths in explicit.items():
+            merged[owner] = tuple(dict.fromkeys((*merged.get(owner, ()), *paths)))
         return AdmittedResourceReader(
             admitted_files=dict(self.admitted_files),
-            dependent_files=_merge_dependencies(
-                self.dependent_files,
-                explicit_dependencies,
-            ),
+            dependent_files=merged,
             recording_bounds=dict(self.recording_bounds),
             path_identity_scope=self.path_identity_scope,
         )
@@ -269,6 +288,21 @@ class AdmittedResourceReader:
         }
 
 
+def preflight_file_rows(
+    files: object,
+    expected: set[str],
+    canonical_key: Callable[[str], str] = resolved_path_value,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Match preflight records only to the requested reader scope."""
+    if not isinstance(files, list):
+        return
+    for row in files:
+        if isinstance(row, dict) and (path := str(row.get("path") or "").strip()):
+            key = canonical_key(path)
+            if key in expected:
+                yield key, row
+
+
 def _preflight_inputs(
     files: object,
     expected: set[str],
@@ -278,15 +312,7 @@ def _preflight_inputs(
     sizes: dict[str, int] = {}
     dependencies: dict[str, list[str]] = {}
     bounds: dict[str, AdmittedRecordingBounds] = {}
-    for row in files if isinstance(files, list) else ():
-        if not isinstance(row, dict):
-            continue
-        raw_path = str(row.get("path") or "").strip()
-        if not raw_path:
-            continue
-        key = path_identity_scope.value(raw_path)
-        if key not in expected:
-            continue
+    for key, row in preflight_file_rows(files, expected, path_identity_scope.value):
         file_bytes = row.get("file_bytes")
         if isinstance(file_bytes, int) and file_bytes >= 0:
             sizes[key] = file_bytes
@@ -334,48 +360,6 @@ def _is_continuous_recording(raw_trials: Any) -> bool:
     if isinstance(raw_trials, bool) or not isinstance(raw_trials, int | float):
         return False
     return math.isfinite(float(raw_trials)) and float(raw_trials) == 1.0
-
-
-def _explicit_dependencies(
-    dependencies: Mapping[str, Iterable[str | Path]] | None,
-    *,
-    admitted: set[str],
-    path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, tuple[str, ...]]:
-    result: dict[str, tuple[str, ...]] = {}
-    for raw_owner, raw_dependencies in (dependencies or {}).items():
-        owner = path_identity_scope.value(raw_owner)
-        dependency_paths = tuple(
-            dict.fromkeys(path_identity_scope.value(path) for path in raw_dependencies)
-        )
-        missing = [path for path in (owner, *dependency_paths) if path not in admitted]
-        if missing:
-            raise _resource_error(
-                code="interpretation_resource_not_admitted",
-                message=(
-                    "Data Interpretation parser dependencies were not all admitted "
-                    "by resource preflight."
-                ),
-                path=Path(missing[0]),
-                parse_started=False,
-                details={
-                    "owner_path": owner,
-                    "missing_paths": missing,
-                },
-            )
-        if dependency_paths:
-            result[owner] = dependency_paths
-    return result
-
-
-def _merge_dependencies(
-    *dependency_maps: Mapping[str, Iterable[str]],
-) -> dict[str, tuple[str, ...]]:
-    merged: dict[str, list[str]] = {}
-    for dependency_map in dependency_maps:
-        for owner, dependencies in dependency_map.items():
-            merged.setdefault(owner, []).extend(dependencies)
-    return {owner: tuple(dict.fromkeys(paths)) for owner, paths in merged.items()}
 
 
 def _current_identity(path: Path) -> FileObservation:

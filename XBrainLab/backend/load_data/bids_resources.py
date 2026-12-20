@@ -21,14 +21,15 @@ from XBrainLab.backend.utils.filesystem_identity import (
 
 from . import scan_walk
 from .bids_inheritance import (
+    JsonSidecarIndex,
     bids_eeg_json_resources_by_recording,
-    filename_entities,
     index_json,
     is_bids_events_json_sidecar,
     matching_sidecars,
 )
 from .parsed_cache import default_parsed_content_cache
 from .path_identity import absolute_path_value, resolved_path_value
+from .resource_reader import preflight_file_rows
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
@@ -74,7 +75,7 @@ def bids_events_json_candidates(
         matches = matching_sidecars(path, directories, index_json(indexed_sidecars))
         return list(dict.fromkeys(matches))
     return _bids_events_json_candidates_in_directories(
-        path, directories, scan_budget=scan_walk._ScanBudget()
+        path, directories, scan_budget=scan_walk._ScanBudget(), index={}
     )
 
 
@@ -83,21 +84,20 @@ def _bids_events_json_candidates_in_directories(
     directories: Iterable[Path],
     *,
     scan_budget: scan_walk._ScanBudget,
+    index: JsonSidecarIndex,
 ) -> list[Path]:
-    entities = filename_entities(path.name)
-    candidates: list[Path] = []
+    # Parse each bounded directory only once, but verify it for every carrier.
+    candidates: dict[Path, None] = {}
     for directory in directories:
-        entries = scan_budget.directory_entries(directory)
-        for candidate in sorted(entries, key=lambda item: item.name.casefold()):
-            if not is_bids_events_json_sidecar(candidate):
-                continue
-            required = filename_entities(candidate.name)
-            if (
-                required.items() <= entities.items()
-                and _regular_sidecar(candidate)
-                and candidate not in candidates
-            ):
-                candidates.append(candidate)
+        key = absolute_path_value(directory)
+        if key not in index:
+            entries = scan_budget.directory_entries(directory)
+            index[key] = index_json(entries).get(key, [])
+        elif not scan_budget.retains_directory_identity(directory):
+            continue
+        for candidate in matching_sidecars(path, [directory], index):
+            if _regular_sidecar(candidate):
+                candidates[candidate] = None
     scan_budget.revalidate_traversed_directories()
     if scan_budget.warnings:
         raise _resource_error(
@@ -107,7 +107,7 @@ def _bids_events_json_candidates_in_directories(
             parse_started=False,
             details={"warnings": list(scan_budget.warnings)},
         )
-    return candidates
+    return list(candidates)
 
 
 def _regular_sidecar(path: Path, *, allow_missing: bool = False) -> bool:
@@ -136,6 +136,7 @@ def bids_events_json_resources_by_carrier(
 ) -> dict[str, tuple[str, ...]]:
     """Discover contained existing sidecars once for an admitted scan scope."""
     scan_budget = scan_walk._ScanBudget()
+    index: JsonSidecarIndex = {}
     result: dict[str, tuple[str, ...]] = {}
     for carrier in label_carriers:
         carrier_path = Path(carrier)
@@ -159,6 +160,7 @@ def bids_events_json_resources_by_carrier(
                 carrier_path,
                 directories,
                 scan_budget=scan_budget,
+                index=index,
             ):
                 # Recheck after directory validation. A vanished candidate is
                 # tolerated here only if it was present during discovery.
@@ -304,7 +306,13 @@ class BidsEventsJsonReader:
     ) -> BidsEventsJsonReader:
         """Build a reader only from files recorded by authoritative preflight."""
         expected = {resolved_path_value(path) for path in paths}
-        admitted_bytes = _preflight_sizes(preflight, expected)
+        admitted_bytes = {
+            key: size
+            for key, row in preflight_file_rows(
+                preflight.to_diagnostics().get("files"), expected
+            )
+            if isinstance(size := row.get("file_bytes"), int) and size >= 0
+        }
         missing = sorted(expected - admitted_bytes.keys())
         if missing:
             raise _resource_error(
@@ -632,25 +640,6 @@ def _canonical_bids_resource_path(
             },
         )
     return resolved_path
-
-
-def _preflight_sizes(
-    preflight: ResourcePreflightResult, expected: set[str]
-) -> dict[str, int]:
-    """Limit materialization to admitted files with a recorded size."""
-    admitted_bytes: dict[str, int] = {}
-    file_rows = preflight.to_diagnostics().get("files")
-    for row in file_rows if isinstance(file_rows, list) else ():
-        if not isinstance(row, dict):
-            continue
-        raw_path = str(row.get("path") or "").strip()
-        if not raw_path:
-            continue
-        key = resolved_path_value(raw_path)
-        size = row.get("file_bytes")
-        if key in expected and isinstance(size, int) and size >= 0:
-            admitted_bytes[key] = size
-    return admitted_bytes
 
 
 def _check_admission_budget(sizes: dict[str, int], limit: int) -> None:
