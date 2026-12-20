@@ -1246,6 +1246,29 @@ def test_newer_terminal_generation_supersedes_failed_old_public_delivery() -> No
     assert service.publication_lifecycle.pending_saliency_terminal() is None
 
 
+def _retry_fenced_terminal_delivery(
+    service, terminal_status, application_events, saliency_events
+):
+    """A failed delivery keeps writes fenced until the terminal ledger catches up."""
+    assert service.release_shutdown_fence() is False
+    assert service.shutdown_lifecycle.is_shutdown_fenced is True
+    assert service.publication_lifecycle.pending_saliency_terminal() == terminal_status
+    assert application_events == []
+    assert saliency_events == []
+    blocked = service.execute(ResetSessionCommand(confirmed=True))
+    assert blocked.failed is True
+    assert blocked.diagnostics["shutdown_fenced"] is True
+
+    assert service.release_shutdown_fence() is False
+    publication = service.get_view_publication()
+    assert service.shutdown_lifecycle.is_shutdown_fenced is True
+    assert service.publication_lifecycle.pending_saliency_terminal() is None
+    assert publication.state.visualization.post_training_saliency == terminal_status
+    assert len(application_events) == 1
+    assert application_events[0].publication_generation == publication.generation
+    assert saliency_events == ["saliency_changed"]
+
+
 def test_shutdown_release_retries_saliency_handoff_before_reopening(
     monkeypatch,
 ) -> None:
@@ -1274,25 +1297,10 @@ def test_shutdown_release_retries_saliency_handoff_before_reopening(
 
     monkeypatch.setattr(boundary, "_enqueue_deliveries", fail_first_handoff)
 
-    assert service.release_shutdown_fence() is False
-    assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    assert service.publication_lifecycle.pending_saliency_terminal() == terminal_status
-    assert application_events == []
-    assert saliency_events == []
-    blocked = service.execute(ResetSessionCommand(confirmed=True))
-    assert blocked.failed is True
-    assert blocked.diagnostics["shutdown_fenced"] is True
-
-    assert service.release_shutdown_fence() is False
-    publication = service.get_view_publication()
-    assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    assert service.publication_lifecycle.pending_saliency_terminal() is None
-    assert publication.state.visualization.post_training_saliency == terminal_status
+    _retry_fenced_terminal_delivery(
+        service, terminal_status, application_events, saliency_events
+    )
     assert handoff_attempts == 2
-    assert len(application_events) == 1
-    assert application_events[0].publication_generation == publication.generation
-    assert saliency_events == ["saliency_changed"]
-
     manager._notify_post_training_saliency_terminal(terminal_status)
 
     assert service.release_shutdown_fence() is True
@@ -1407,24 +1415,9 @@ def test_shutdown_release_stays_fenced_when_refresh_fails_before_pending_exists(
     monkeypatch.setattr(service.state_snapshot, "build", fail_first_refresh)
     service.request_shutdown_fence()
 
-    assert service.release_shutdown_fence() is False
-    assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    assert service.publication_lifecycle.pending_saliency_terminal() == terminal_status
-    assert application_events == []
-    assert saliency_events == []
-    blocked = service.execute(ResetSessionCommand(confirmed=True))
-    assert blocked.failed is True
-    assert blocked.diagnostics["shutdown_fenced"] is True
-
-    assert service.release_shutdown_fence() is False
-    publication = service.get_view_publication()
-    assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    assert publication.state.visualization.post_training_saliency == terminal_status
-    assert len(application_events) == 1
-    assert application_events[0].publication_generation == publication.generation
-    assert saliency_events == ["saliency_changed"]
-    assert service.publication_lifecycle.pending_saliency_terminal() is None
-
+    _retry_fenced_terminal_delivery(
+        service, terminal_status, application_events, saliency_events
+    )
     manager._notify_post_training_saliency_terminal(terminal_status)
 
     assert service.release_shutdown_fence() is True

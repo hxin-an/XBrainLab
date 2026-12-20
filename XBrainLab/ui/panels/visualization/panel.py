@@ -74,6 +74,7 @@ from XBrainLab.ui.application_capabilities import (
     fail_application_operation,
     get_application_operation,
     is_stale_publication_result,
+    resolve_application_port,
 )
 from XBrainLab.ui.application_publication_renderer import (
     is_valid_application_view_publication,
@@ -273,17 +274,9 @@ class VisualizationPanel(BasePanel):
         self._native_render_bindings: dict[_SaliencyView, _NativeRenderBinding] = {}
 
         super().__init__(parent=parent, publication_port=publication_port)
-        self._publication_port = (
-            publication_port
-            if publication_port is not None
-            else self.application_runtime
-        )
-        self._query_port = (
-            query_port if query_port is not None else self.application_runtime
-        )
-        self._action_port = (
-            action_port if action_port is not None else self.application_runtime
-        )
+        self._publication_port = resolve_application_port(self, publication_port)
+        self._query_port = resolve_application_port(self, query_port)
+        self._action_port = resolve_application_port(self, action_port)
         self._subscribe_to_publications(self._publication_port)
         self.init_ui()
 

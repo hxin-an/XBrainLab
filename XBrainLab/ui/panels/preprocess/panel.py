@@ -11,6 +11,7 @@ from XBrainLab.backend.application.view_publication import (
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     ApplicationViewPublicationPort,
+    resolve_application_port,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.panels.preprocess.data_query import (
@@ -37,11 +38,7 @@ class PreprocessPanel(BasePanel):
         publication_port: ApplicationViewPublicationPort | None = None,
     ):
         super().__init__(parent=parent, publication_port=publication_port)
-        self._publication_port = (
-            publication_port
-            if publication_port is not None
-            else self.application_runtime
-        )
+        self._publication_port = resolve_application_port(self, publication_port)
 
         self.preview_widget = PreviewWidget(self)
         self.history_widget = HistoryWidget(self)

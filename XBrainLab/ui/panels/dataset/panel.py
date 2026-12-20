@@ -37,6 +37,7 @@ from XBrainLab.ui.application_capabilities import (
     is_application_runtime_deferred,
     is_stale_publication_result,
     published_capability,
+    resolve_application_port,
 )
 from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.core.base_panel import BasePanel
@@ -110,11 +111,7 @@ class DatasetPanel(BasePanel):
         publication_port: ApplicationViewPublicationPort | None = None,
     ):
         super().__init__(parent=parent, publication_port=publication_port)
-        self._publication_port = (
-            publication_port
-            if publication_port is not None
-            else self.application_runtime
-        )
+        self._publication_port = resolve_application_port(self, publication_port)
 
         self.action_handler = DatasetActionHandler(self)
         self._table_fit_pending = False

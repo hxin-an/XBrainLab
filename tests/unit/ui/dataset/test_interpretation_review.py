@@ -6,7 +6,7 @@ import gc
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any
-from unittest.mock import MagicMock, call
+from unittest.mock import call, patch
 from weakref import ref
 
 import pytest
@@ -37,6 +37,7 @@ from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
 from .interpretation_support import (
     _command_replies,
     _drain_deferred_deletes,
+    _publish_review,
     _record_handoff,
     _recoverable_failure,
     _review_publication,
@@ -123,11 +124,12 @@ def published_review(handler, monkeypatch):
     service = handler.panel.application_runtime.existing_service()
     monkeypatch.setattr(service, "get_view_publication", read_publication)
     monkeypatch.setattr(service, "get_interpretation_review", read_review)
-    resume = MagicMock(return_value=InteractionOutcome.completed("Applied."))
-    monkeypatch.setattr(
-        handler._data_interpretation, "_continue_data_interpretation_import", resume
-    )
-    return identity, review, publications, reads, resume
+    with patch.object(
+        handler._data_interpretation,
+        "_continue_data_interpretation_import",
+        return_value=InteractionOutcome.completed("Applied."),
+    ) as resume:
+        yield identity, review, publications, reads, resume
 
 
 @pytest.mark.parametrize("with_identity", [False, True])
@@ -170,11 +172,11 @@ def test_review_current_import_preserves_the_published_choices_and_step(
     "failure", ["unavailable", "before", "during", "payload", "decision"]
 )
 def test_review_current_import_rejects_superseded_review(
-    handler, published_review, modal_alerts, monkeypatch, failure
+    handler, published_review, modal_alerts, failure
 ):
     identity, review, publications, reads, resume = published_review
     if failure == "unavailable":
-        monkeypatch.setattr(handler.panel, "application_runtime", None)
+        handler.panel.application_runtime = None
     elif failure in {"before", "during"}:
         publications[0 if failure == "before" else 1] = _review_publication(
             generation=10, candidate_id="candidate-new"
@@ -408,7 +410,9 @@ def test_changed_choices_reopen_fresh_review_without_applying(
     messages: list[str] = []
     status.messageChanged.connect(messages.append)
     coordinator = handler._data_interpretation
-    refreshed = _review_state(18)
+    previous = handler.panel.application_runtime.get_view_publication().generation
+    generation = _publish_review(handler, candidate_id="candidate-1").generation
+    refreshed = _review_state(generation)
     if decision == "blocked":
         source = _ReviewSource("/data/ssvep.bdf", "file")
         choices = {"class_map": {"1": "10 Hz"}}
@@ -441,7 +445,6 @@ def test_changed_choices_reopen_fresh_review_without_applying(
         _success_result(
             "validate_interpretation", validation_decision=refreshed.decision
         ),
-        publication=_review_publication(generation=18, candidate_id="candidate-1"),
     )
     with _record_handoff(
         "edited-review", "preview_interpretation", enabled=bool(initial_step)
@@ -449,7 +452,7 @@ def test_changed_choices_reopen_fresh_review_without_applying(
         outcome = coordinator._prepare_review_async(
             source=source,
             choices=choices,
-            review_state=_review_state(17),
+            review_state=_review_state(previous),
             initial_step=initial_step,
         )
         assert outcome.status is InteractionStatus.ACCEPTED
@@ -475,11 +478,11 @@ def test_changed_choices_reopen_fresh_review_without_applying(
     assert commands == [
         call(
             PreviewInterpretationCommand(scan_id="scan-1", choices=choices),
-            expected_publication_generation=17,
+            expected_publication_generation=previous,
         ),
         call(
             ValidateInterpretationCommand(candidate_id="candidate-1"),
-            expected_publication_generation=18,
+            expected_publication_generation=generation,
         ),
     ]
 
@@ -517,7 +520,9 @@ def test_retry_after_failed_validation_uses_the_preview_generation(
     handler, qtbot, monkeypatch, dismissed_previews
 ):
     coordinator = handler._data_interpretation
-    state = _review_state(18)
+    previous = handler.panel.application_runtime.get_view_publication().generation
+    generation = _publish_review(handler, candidate_id="candidate-1").generation
+    state = _review_state(generation)
     preview = _success_result("preview_interpretation", candidate=state.candidate)
     commands = _command_replies(
         monkeypatch,
@@ -526,12 +531,11 @@ def test_retry_after_failed_validation_uses_the_preview_generation(
         _recoverable_failure("validate_interpretation", ErrorType.VALIDATION, "Retry"),
         preview,
         _success_result("validate_interpretation", validation_decision=state.decision),
-        publication=_review_publication(generation=18, candidate_id="candidate-1"),
     )
     coordinator._prepare_review_async(
         source=_ReviewSource("/data", "file"),
         choices={},
-        review_state=_review_state(17),
+        review_state=_review_state(previous),
         initial_step="Match Labels",
     )
     retry = coordinator.surface.loading.dialog.retry_button
@@ -539,8 +543,8 @@ def test_retry_after_failed_validation_uses_the_preview_generation(
     retry.click()
     qtbot.waitUntil(lambda: bool(dismissed_previews))
     assert [entry.kwargs["expected_publication_generation"] for entry in commands] == [
-        17,
-        18,
-        18,
-        18,
+        previous,
+        generation,
+        generation,
+        generation,
     ]

@@ -1659,7 +1659,7 @@ class MainWindow(QMainWindow):
         self._assistant_shutdown_slow_logged = False
         self._set_close_interaction_enabled(False)
         _notify_shutdown(
-            getattr(self.training_panel, "sidebar", None),
+            self._training_sidebar(),
             "pause_training_resource_previews",
         )
         _notify_shutdown(
@@ -1676,6 +1676,9 @@ class MainWindow(QMainWindow):
         self._desktop_render_shutdown_started = True
         _notify_shutdown(self._application_publication_renderer, "pause_for_shutdown")
         _notify_shutdown(self._preprocess_preview(), "prepare_for_shutdown")
+
+    def _training_sidebar(self) -> Any:
+        return getattr(getattr(self, "training_panel", None), "sidebar", None)
 
     def _preprocess_preview(self) -> Any:
         return getattr(getattr(self, "preprocess_panel", None), "preview_widget", None)
@@ -2082,7 +2085,7 @@ class MainWindow(QMainWindow):
             getattr(self, "evaluation_panel", None), "cancel_evaluation_render_shutdown"
         )
         _notify_shutdown(
-            getattr(self.training_panel, "sidebar", None),
+            self._training_sidebar(),
             "resume_training_resource_previews",
         )
         _notify_shutdown(self._preprocess_preview(), "resume_after_cancelled_shutdown")

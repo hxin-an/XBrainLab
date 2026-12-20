@@ -63,8 +63,8 @@ from .interpretation_support import (
     _cancelled_result,
     _command_replies,
     _ImportPanel,
+    _publish_review,
     _record_handoff,
-    _review_publication,
     _review_state,
     _save_reviewed_recipe,
     _submit_preview_dialog,
@@ -442,12 +442,12 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
     monkeypatch,
 ) -> None:
     source = "/bids/MNE-BIDS-example"
+    generation = _publish_review(handler, candidate_id="candidate-1").generation
     commands = _command_replies(
         monkeypatch,
         handler,
         _successful_review_result(),
         _cancelled_result(),
-        publication=_review_publication(generation=17, candidate_id="candidate-1"),
     )
     coordinator = handler._data_interpretation
     reopen = MagicMock(return_value=InteractionOutcome.completed("reopened"))
@@ -473,12 +473,14 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
         ),
         call(
             ApplyInterpretationCommand(candidate_id="candidate-1", confirmed=True),
-            expected_publication_generation=17,
+            expected_publication_generation=generation,
         ),
     ]
     reopen.assert_called_once_with(
         initial_step="Review and Import",
-        expected_identity=InterpretationReviewIdentity(17, "scan-1", "candidate-1"),
+        expected_identity=InterpretationReviewIdentity(
+            generation, "scan-1", "candidate-1"
+        ),
     )
 
 
@@ -598,11 +600,8 @@ def test_abandoned_import_never_dispatches_after_a_modal(
         request_id="abandoned", command_name="scan_source", on_terminal=terminal.append
     )
 
-    commands = _command_replies(
-        monkeypatch,
-        handler,
-        publication=_review_publication(interpretation_id="applied"),
-    )
+    _publish_review(handler, interpretation_id="applied")
+    commands = _command_replies(monkeypatch, handler)
 
     def stop():
         if abandon == "stop":

@@ -126,22 +126,30 @@ def _capture_queued_workers(monkeypatch):
 
 
 def test_saved_preview_callback_resolves_current_desktop_service(lazy_window):
+    from tests.unit.backend.application.application_test_support import (
+        _positive_epoch_data,
+    )
+    from XBrainLab.backend.application.dataset_split_preview import _ActivePreview
+    from XBrainLab.backend.splitting.allocation import DatasetGenerator
+    from XBrainLab.backend.splitting.config import DataSplittingConfig, TrainingType
+
     runtime = lazy_window.application_runtime
     cancel = runtime.cancel_dataset_split_preview
+    epochs = _positive_epoch_data()
+    config = DataSplittingConfig(TrainingType.FULL, False, [], [])
     first = get_application_service(runtime.study)
-    with patch.object(
-        first, "cancel_dataset_split_preview", return_value=True
-    ) as original:
-        assert cancel("first")
-        first.close()
-        replacement = get_application_service(runtime.study)
-        assert replacement is not first
-        with patch.object(
-            replacement, "cancel_dataset_split_preview", return_value=True
-        ) as current:
-            assert cancel("second")
-    original.assert_called_once_with("first")
-    current.assert_called_once_with("second")
+    for request_id in ("first", "second"):
+        service = get_application_service(runtime.study)
+        assert (service is first) == (request_id == "first")
+        generator = DatasetGenerator(epochs, config)
+        active = _ActivePreview(request_id, generator)
+        service.dataset_split_preview._register(request_id, active)
+        try:
+            assert cancel(request_id)
+            assert active.cancelled and generator.interrupted
+        finally:
+            service.dataset_split_preview._unregister(request_id, active)
+            service.close()
 
 
 def test_ui_capability_helper_returns_application_policy(qtbot):

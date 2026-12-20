@@ -35,10 +35,10 @@ from .interpretation_support import (
     _confirmed_retry,
     _drain_deferred_deletes,
     _ImportPanel,
+    _publish_review,
     _record_handoff,
     _resource_blocking_result,
     _resource_confirmation_result,
-    _review_publication,
     _review_state,
     _submit_edit,
     _success_result,
@@ -94,12 +94,12 @@ def test_review_retries_only_with_an_applicable_challenge(
             else None,
         )
     )
+    _publish_review(handler, candidate_id="candidate-1")
     commands = _command_replies(
         monkeypatch,
         handler,
         response,
         _successful_review_result(),
-        publication=_review_publication(candidate_id="candidate-1"),
     )
     with patch.object(
         coordinator,
@@ -142,7 +142,8 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
 ):
     coordinator = handler._data_interpretation
     expected_receipt = "preview-receipt-1"
-    state = _review_state(22)
+    generation = _publish_review(handler, candidate_id="candidate-1").generation
+    state = _review_state(generation)
     commands = _command_replies(
         monkeypatch,
         handler,
@@ -151,7 +152,6 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
         ),
         _success_result("preview_interpretation", candidate=state.candidate),
         _success_result("validate_interpretation", validation_decision=state.decision),
-        publication=_review_publication(generation=22, candidate_id="candidate-1"),
     )
     questions = _answer_resource_question(monkeypatch)
 
@@ -176,14 +176,14 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
         scan_id=state.identity.scan_id, choices={"skip_labels": True}
     )
     assert commands == [
-        call(initial, expected_publication_generation=22),
+        call(initial, expected_publication_generation=generation),
         call(
             _confirmed_retry(initial, expected_receipt),
-            expected_publication_generation=22,
+            expected_publication_generation=generation,
         ),
         call(
             ValidateInterpretationCommand(candidate_id=state.identity.candidate_id),
-            expected_publication_generation=22,
+            expected_publication_generation=generation,
         ),
     ]
 

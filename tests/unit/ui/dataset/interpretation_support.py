@@ -63,7 +63,7 @@ class _ImportPanel(QWidget):
         self.busy_states.append(busy)
 
 
-def _command_replies(monkeypatch, handler, *results, publication=None, pause_last=None):
+def _command_replies(monkeypatch, handler, *results, pause_last=None):
     """Keep real registration and terminal delivery around controlled replies."""
     commands = []
     service = get_application_service(handler.panel.application_runtime.study)
@@ -84,8 +84,6 @@ def _command_replies(monkeypatch, handler, *results, publication=None, pause_las
         return result
 
     monkeypatch.setattr(service, "_execute_command", execute)
-    if publication is not None:
-        monkeypatch.setattr(service, "get_view_publication", lambda: publication)
     return commands
 
 
@@ -154,6 +152,16 @@ def _review_publication(
         state=state,
         capabilities=build_capability_policy(state),
     )
+
+
+def _publish_review(handler, **fields) -> ApplicationViewPublication:
+    """Commit a detached review through the real store, including its generation."""
+    service = get_application_service(handler.panel.application_runtime.study)
+    current = service.get_view_publication()
+    service._view_coordinator._store.publish(
+        _review_publication(**fields).state, current.training_boundary
+    )
+    return service.get_view_publication()
 
 
 def _success_result(command_name: str, **diagnostics: Any) -> CommandResult:

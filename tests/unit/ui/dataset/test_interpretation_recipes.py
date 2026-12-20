@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock, call
+from unittest.mock import call
 
 import mne
 import numpy as np
@@ -50,6 +50,7 @@ from .interpretation_support import (
     _apply_review,
     _command_replies,
     _confirmed_retry,
+    _publish_review,
     _record_handoff,
     _resource_confirmation_result,
     _review_publication,
@@ -64,18 +65,18 @@ from .interpretation_support import (
         "completion_point",
         "identity_changes",
         "retry_stales",
-        "expected_generations",
+        "expected_offsets",
     ),
     [
         pytest.param(
             "before-chooser", True, False, [], id="replacement-before-chooser"
         ),
-        pytest.param("chooser", False, False, [5, 6], id="completion-during-chooser"),
+        pytest.param("chooser", False, False, [0, 1], id="completion-during-chooser"),
         pytest.param(
-            "admission", False, False, [5, 6], id="completion-before-admission"
+            "admission", False, False, [0, 1], id="completion-before-admission"
         ),
-        pytest.param("admission", True, False, [5], id="interpretation-change-blocks"),
-        pytest.param("admission", False, True, [5, 6], id="second-stale-stops"),
+        pytest.param("admission", True, False, [0], id="interpretation-change-blocks"),
+        pytest.param("admission", False, True, [0, 1], id="second-stale-stops"),
     ],
 )
 @pytest.mark.parametrize("handoff", [False, True])
@@ -88,40 +89,46 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
     completion_point,
     identity_changes,
     retry_stales,
-    expected_generations,
+    expected_offsets,
 ):
     """The chooser and worker may both race a BIDS montage update."""
-    current = _review_publication(
-        generation=5,
+    current = _publish_review(
+        handler,
         candidate_id="candidate-1",
         interpretation_id="interpretation-1",
         montage_preparation_state="pending",
     )
-    updated = _review_publication(
-        generation=6,
-        scan_id="scan-2" if identity_changes else "scan-1",
-        candidate_id="candidate-2" if identity_changes else "candidate-1",
-        interpretation_id="interpretation-2"
-        if identity_changes
-        else "interpretation-1",
-        montage_preparation_state="ready",
-    )
+    initial = current.generation
+
+    def finish_montage():
+        return _publish_review(
+            handler,
+            scan_id="scan-2" if identity_changes else "scan-1",
+            candidate_id="candidate-2" if identity_changes else "candidate-1",
+            interpretation_id="interpretation-2"
+            if identity_changes
+            else "interpretation-1",
+            montage_preparation_state="ready",
+        )
+
     save_generations = []
     saved_paths = []
     recipe = "/tmp/import_recipe.json"
 
+    chooser_calls = 0
+
     def choose(*_args, **_kwargs):
-        nonlocal current
+        nonlocal chooser_calls
+        chooser_calls += 1
         if completion_point == "chooser":
-            current = updated
+            finish_montage()
         return recipe, ""
 
     def execute(command, *, expected_publication_generation, **_kwargs):
-        nonlocal current
         if isinstance(command, ApplyInterpretationCommand):
-            assert expected_publication_generation == 5
+            assert expected_publication_generation == initial
             if completion_point == "before-chooser":
-                current = updated
+                finish_montage()
             return _success_result(
                 "apply_interpretation",
                 applied_interpretation={"interpretation_id": "interpretation-1"},
@@ -130,7 +137,8 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
         assert command.recipe_path == recipe
         save_generations.append(expected_publication_generation)
         if completion_point == "admission":
-            current = updated
+            finish_montage()
+        current = service.get_view_publication()
         if expected_publication_generation != current.generation or retry_stales:
             return CommandResult.failure_result(
                 command_name="save_interpretation_recipe",
@@ -144,15 +152,13 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
         saved_paths.append(command.recipe_path)
         return _success_result("save_interpretation_recipe")
 
-    chooser = MagicMock(side_effect=choose)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", chooser)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", choose)
     service = handler.panel.application_runtime.existing_service()
     monkeypatch.setattr(service, "_execute_command", execute)
-    monkeypatch.setattr(service, "get_view_publication", lambda: current)
     with _record_handoff(
         "bids-recipe-save-retry", "apply_interpretation", enabled=handoff
     ) as terminal:
-        outcome = _apply_review(handler, 5, save_recipe=True)
+        outcome = _apply_review(handler, initial, save_recipe=True)
 
     assert outcome.status is InteractionStatus.ACCEPTED
     qtbot.waitUntil(
@@ -160,8 +166,8 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
         and application_command_registry().active_count(handler.panel) == 0
     )
     assert len(terminal) == int(handoff)
-    assert chooser.call_count == int(completion_point != "before-chooser")
-    assert save_generations == expected_generations
+    assert chooser_calls == int(completion_point != "before-chooser")
+    assert save_generations == [initial + offset for offset in expected_offsets]
     if identity_changes or retry_stales:
         assert not saved_paths
         [alert] = modal_alerts
@@ -182,11 +188,11 @@ def test_save_recipe_keeps_gui_responsive_until_worker_finishes(
     hold_worker, resume_after_heartbeat = paused_worker
 
     recipe = "/tmp/import_recipe.json"
+    generation = _publish_review(handler, interpretation_id="applied").generation
     commands = _command_replies(
         monkeypatch,
         handler,
         _success_result("save_interpretation_recipe"),
-        publication=_review_publication(generation=13, interpretation_id="applied"),
         pause_last=hold_worker,
     )
     monkeypatch.setattr(
@@ -201,7 +207,8 @@ def test_save_recipe_keeps_gui_responsive_until_worker_finishes(
     qtbot.waitUntil(lambda: registry.active_count(handler.panel) == 0)
     assert commands == [
         call(
-            SaveInterpretationRecipeCommand(recipe), expected_publication_generation=13
+            SaveInterpretationRecipeCommand(recipe),
+            expected_publication_generation=generation,
         )
     ]
 
@@ -243,11 +250,11 @@ def test_reload_recipe_resumes_once_after_worker_finishes(
         replies.insert(
             0, _resource_confirmation_result(receipt, command_name=initial.name.value)
         )
+    generation = _publish_review(handler, candidate_id="candidate-1").generation
     commands = _command_replies(
         monkeypatch,
         handler,
         *replies,
-        publication=_review_publication(generation=21, candidate_id="candidate-1"),
         pause_last=hold,
     )
     handler.reload_interpretation_recipe()
@@ -257,11 +264,11 @@ def test_reload_recipe_resumes_once_after_worker_finishes(
         lambda: application_command_registry().active_count(handler.panel) == 0
     )
     assert dismissed_previews == [(scan, {"summary": "rest"}, decision, choices, "")]
-    expected = [call(initial, expected_publication_generation=21)]
+    expected = [call(initial, expected_publication_generation=generation)]
     if warning:
         assert resource_questions == [("Dataset Resource Check", "Continue")]
         confirmed = _confirmed_retry(initial, receipt)
-        expected.append(call(confirmed, expected_publication_generation=21))
+        expected.append(call(confirmed, expected_publication_generation=generation))
     else:
         assert not resource_questions
     assert commands == expected

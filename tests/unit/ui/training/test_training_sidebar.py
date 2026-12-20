@@ -346,23 +346,12 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(
 
 
 def test_desktop_fences_preview_once_and_reopens_after_cancel(
-    make_main_window, preview_runtime, qtbot, monkeypatch
+    make_main_window, preview_runtime, qtbot
 ):
-    from XBrainLab.ui.main_window import MainWindow
-
     service, drafts = preview_runtime
-    with (
-        patch.object(MainWindow, "_schedule_initial_panel_load"),
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-    ):
-        window = make_main_window(service.study)
+    window = make_main_window(service.study)
     panel = window._materialize_panel(2)
     assert panel is window.training_panel
-    monkeypatch.setattr(
-        service.training_commands,
-        "get_resource_preview",
-        lambda request, _context: _resource_preview_result(request),
-    )
     preview = service.training_resource_preview
     before = service.shutdown_lifecycle.snapshot()
     with (
@@ -380,8 +369,9 @@ def test_desktop_fences_preview_once_and_reopens_after_cancel(
     begin.assert_called_once_with()
     cancel.assert_called_once_with()
     retried: list[TrainingResourcePreviewResult] = []
-    assert panel.sidebar._dispatch_training_resource_preview(drafts[1], retried.append)
-    qtbot.waitUntil(lambda: len(retried) == 1, timeout=1000)
+    draft = replace(drafts[1], device="cpu")
+    assert panel.sidebar._dispatch_training_resource_preview(draft, retried.append)
+    qtbot.waitUntil(lambda: len(retried) == 1, timeout=5000)
     assert retried[0].request_generation == 2
 
 

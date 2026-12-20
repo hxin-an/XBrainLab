@@ -694,17 +694,19 @@ def test_background_snapshot_reports_each_panels_workers(
     def snapshot():
         return {"idle": False, "remaining_workers": 2, "alive_workers": 1}
 
+    service = get_application_service(main_window.study)
     if panel_name == "training_panel":
-        monkeypatch.setattr(get_application_service(main_window.study), read, snapshot)
+        monkeypatch.setattr(service, read, snapshot)
+        work = service.owned_work.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)
+        try:
+            observed = main_window.background_work_snapshot()
+        finally:
+            service.owned_work.complete(work.operation_id)
     else:
         monkeypatch.setattr(
             main_window, panel_name, SimpleNamespace(**{read: snapshot})
         )
-    monkeypatch.setattr(
-        "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks",
-        lambda *_args, **_kwargs: application_idle,
-    )
-    observed = main_window.background_work_snapshot()
+        observed = main_window.background_work_snapshot()
     assert observed["idle"] is False
     assert observed["application_idle"] is application_idle
     assert observed[metric] == observed["remaining_workers"] == 2
