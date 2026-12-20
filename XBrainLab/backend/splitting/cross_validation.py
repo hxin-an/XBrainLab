@@ -8,6 +8,12 @@ import numpy as np
 FoldMasks = tuple[np.ndarray, np.ndarray]
 
 
+def proportional_deviation(counts: np.ndarray, proportions: np.ndarray) -> np.ndarray:
+    """L1 class imbalance against the source for one or many candidate partitions."""
+    expected = counts.sum(axis=-1, keepdims=True) * proportions
+    return np.abs(counts - expected).sum(axis=-1)
+
+
 def allocate_group_folds(
     keys: Sequence[int],
     fold_count: int,
@@ -21,16 +27,18 @@ def allocate_group_folds(
     partitions: list[list[int]] = [[] for _ in range(fold_count)]
     fold_counts = np.zeros((fold_count, len(counts)), dtype=int)
 
+    capacity = np.full(fold_count, base)
+    capacity[:remainder] += 1
+    sizes = np.zeros(fold_count, dtype=int)
     for key, group_counts in zip(keys, counts_by_group, strict=True):
         check_interrupted()
-        scores = []
-        for index, partition in enumerate(partitions):
-            capacity = base + int(index < remainder)
-            if len(partition) < capacity:
-                proposed = fold_counts[index] + group_counts
-                deviation = float(np.abs(proposed - proposed.sum() * proportions).sum())
-                scores.append((deviation, len(partition), index))
-        fold = min(scores)[2]
+        eligible = np.flatnonzero(sizes < capacity)
+        scores = proportional_deviation(
+            fold_counts[eligible] + group_counts, proportions
+        )
+        ranking = np.lexsort((eligible, sizes[eligible], scores))
+        fold = eligible[ranking[0]]
+        sizes[fold] += 1
         partitions[fold].append(key)
         fold_counts[fold] += group_counts
     return partitions

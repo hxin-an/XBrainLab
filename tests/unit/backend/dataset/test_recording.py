@@ -132,16 +132,29 @@ def _assert_raw_replacement(mne_raw_2, raw):
     assert raw.is_raw()
 
 
-# raw without event
-def test_raw_empty_event(raw):
-    assert raw.has_event() is False
-    assert list(raw.get_event_list()[1]) == []
-    events, event_id = raw.get_event_list()
-    assert len(events) == 0
-    assert len(event_id) == 0
-    events, event_id = raw.get_raw_event_list()
-    assert len(events) == 0
-    assert len(event_id) == 0
+@pytest.mark.parametrize(
+    "source,labels,initial",
+    [
+        ("raw", [], "not_scanned"),
+        ("stim_raw", ["1", "2", "3"], "not_scanned"),
+        ("annot_raw", ["a", "b", "c"], "annotations"),
+        ("epoch", ["a", "b", "c", "d"], "epochs"),
+    ],
+)
+def test_event_sources_before_and_after_detection(source, labels, initial, request):
+    recording = request.getfixturevalue(source)
+    assert recording.get_event_summary(allow_scan=False)["source"] == initial
+    assert recording.has_event() is bool(labels)
+    for events, ids in (recording.get_event_list(), recording.get_raw_event_list()):
+        assert list(ids) == labels
+        assert len(events) == len(labels)
+    assert recording.get_event_summary(allow_scan=False) == {
+        "available": bool(labels),
+        "count": len(labels),
+        "labels": labels,
+        "source": "detected_events",
+        "scanned": True,
+    }
 
 
 # raw with stim event
@@ -162,17 +175,6 @@ def mne_raw_stim():
 def stim_raw(mne_raw_stim):
     path = "tests/test_data/sub-01_ses-01_task-rest_eeg.fif"
     return Raw(path, mne_raw_stim)
-
-
-def test_raw_stim_event(stim_raw):
-    assert stim_raw.has_event() is True
-    assert list(stim_raw.get_event_list()[1]) == ["1", "2", "3"]
-    events, event_id = stim_raw.get_event_list()
-    assert len(events) == 3
-    assert len(event_id) == 3
-    events, event_id = stim_raw.get_raw_event_list()
-    assert len(events) == 3
-    assert len(event_id) == 3
 
 
 def test_get_event_list_caches_detected_raw_events(stim_raw, monkeypatch):
@@ -212,17 +214,6 @@ def test_event_summary_can_skip_expensive_raw_event_scan(stim_raw, monkeypatch):
     }
 
 
-def test_event_summary_uses_cached_raw_events(stim_raw):
-    stim_raw.get_event_list()
-
-    summary = stim_raw.get_event_summary(allow_scan=False)
-
-    assert summary["available"] is True
-    assert summary["count"] == 3
-    assert summary["labels"] == ["1", "2", "3"]
-    assert summary["source"] == "detected_events"
-
-
 def test_set_event_invalidates_detected_event_cache(stim_raw):
     detected_events, _detected_event_id = stim_raw.get_event_list()
     imported_events = np.array([[1, 0, 9]])
@@ -234,6 +225,15 @@ def test_set_event_invalidates_detected_event_cache(stim_raw):
     assert events is imported_events
     assert event_id is imported_event_id
     assert events is not detected_events
+    assert stim_raw.get_event_summary()["source"] == "stored_events"
+    stim_raw.set_labels_imported(True)
+    assert stim_raw.get_event_summary(allow_scan=False) == {
+        "available": True,
+        "count": 1,
+        "labels": ["external"],
+        "source": "attached_labels",
+        "scanned": True,
+    }
 
 
 # raw with annotation event
@@ -257,17 +257,6 @@ def annot_raw(mne_raw_annot):
     return Raw(path, mne_raw_annot)
 
 
-def test_raw_annotation_event(annot_raw):
-    assert annot_raw.has_event() is True
-    assert list(annot_raw.get_event_list()[1]) == ["a", "b", "c"]
-    events, event_id = annot_raw.get_event_list()
-    assert len(events) == 3
-    assert len(event_id) == 3
-    events, event_id = annot_raw.get_raw_event_list()
-    assert len(events) == 3
-    assert len(event_id) == 3
-
-
 # epoch
 def _assert_epoch_replacement(mne_epoch, epoch):
     assert mne_epoch == epoch.get_mne()
@@ -278,17 +267,6 @@ def _assert_epoch_replacement(mne_epoch, epoch):
     assert epoch.get_epochs_length() == 4
     assert epoch.get_epoch_duration() == base_fs * 0.1 + 1
     assert not epoch.is_raw()
-
-
-def test_epoch(epoch):
-    assert epoch.has_event() is True
-    assert list(epoch.get_event_list()[1]) == ["a", "b", "c", "d"]
-    events, event_id = epoch.get_event_list()
-    assert len(events) == 4
-    assert len(event_id) == 4
-    events, event_id = epoch.get_raw_event_list()
-    assert len(events) == 4
-    assert len(event_id) == 4
 
 
 @pytest.mark.parametrize("target", ["raw", "epoch"])

@@ -103,7 +103,7 @@ class DatasetSplitContext:
     def __post_init__(self) -> None:
         if type(self.epoch_available) is not bool:
             raise TypeError("epoch_available must be a bool")
-        for field_name in (
+        counts = (
             "subject_count",
             "session_count",
             "label_count",
@@ -111,7 +111,8 @@ class DatasetSplitContext:
             "trial_group_count",
             "minimum_subject_trial_group_count",
             "minimum_subject_session_count",
-        ):
+        )
+        for field_name in counts:
             value = getattr(self, field_name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field_name} must be a non-negative integer")
@@ -119,17 +120,8 @@ class DatasetSplitContext:
             not isinstance(choice, DatasetSplitChoice) for choice in self.label_choices
         ):
             raise TypeError("Dataset split choices must be DatasetSplitChoice values")
-        if not self.epoch_available and any(
-            (
-                self.subject_count,
-                self.session_count,
-                self.label_count,
-                self.trial_count,
-                self.trial_group_count,
-                self.minimum_subject_trial_group_count,
-                self.minimum_subject_session_count,
-                self.label_choices,
-            )
+        if not self.epoch_available and (
+            self.label_choices or any(getattr(self, name) for name in counts)
         ):
             raise ValueError("Missing epoch context cannot publish dataset details")
 
@@ -437,7 +429,7 @@ class DatasetSplitPreviewPublisher:
                 f"Dataset split preview is infeasible: {exc}"
             ) from exc
         active = _ActivePreview(request.request_id, self._generator_factory(config))
-        self._register(request.request_id, active)
+        self._register(active)
         try:
             with self._generation_lock:
                 datasets = active.generate()
@@ -459,7 +451,7 @@ class DatasetSplitPreviewPublisher:
                 active.checkpoint()
             after = self._get_publication()
             self._validate_generation(request.publication_generation, after)
-            if not self._claim_preview_completion(request.request_id, active):
+            if not self._retire(active):
                 raise active.cancellation_error()
             return DatasetSplitPreviewPublication(
                 request=request,
@@ -473,7 +465,7 @@ class DatasetSplitPreviewPublisher:
                 raise active.cancellation_error() from exc
             raise
         finally:
-            self._unregister(request.request_id, active)
+            self._retire(active)
 
     def cancel_preview(self, request_id: str) -> bool:
         """Interrupt one active application-owned generator."""
@@ -498,7 +490,8 @@ class DatasetSplitPreviewPublisher:
             active.generator.set_interrupt()
         return len(active_items)
 
-    def _register(self, request_id: str, active: _ActivePreview) -> None:
+    def _register(self, active: _ActivePreview) -> None:
+        request_id = active.request_id
         with self._active_lock:
             if request_id in self._active:
                 raise PreconditionError(
@@ -507,22 +500,13 @@ class DatasetSplitPreviewPublisher:
                 )
             self._active[request_id] = active
 
-    def _unregister(self, request_id: str, active: _ActivePreview) -> None:
+    def _retire(self, active: _ActivePreview) -> bool:
+        """Only a live, uncancelled preview may publish. Ignore a reused ID."""
         with self._active_lock:
-            if self._active.get(request_id) is active:
-                del self._active[request_id]
-
-    def _claim_preview_completion(
-        self,
-        request_id: str,
-        active: _ActivePreview,
-    ) -> bool:
-        """Atomically retire a successful preview before publishing its receipt."""
-        with self._active_lock:
-            if self._active.get(request_id) is not active or active.cancelled:
+            if self._active.get(active.request_id) is not active:
                 return False
-            del self._active[request_id]
-            return True
+            del self._active[active.request_id]
+            return not active.cancelled
 
     @staticmethod
     def _copy_context(epoch_data: Epochs | None) -> DatasetSplitContext:

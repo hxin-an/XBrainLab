@@ -78,43 +78,34 @@ def _build_atomic_trial_groups(
 ) -> np.ndarray:
     """Build connected overlap components in source-recording coordinates."""
     group_ids = np.full(len(provenance), -1, dtype=int)
-    by_source: dict[str, list[tuple[int, EpochWindowProvenance]]] = {}
-    for index, item in enumerate(provenance):
-        if item.source_coordinates_verified and is_opaque_source_recording_id(
+    # Source and start order make each connected component contiguous. Sort
+    # ties by end and epoch index, preserving the original seeded group IDs.
+    windows = sorted(
+        (
             item.source_recording_id,
-        ):
-            by_source.setdefault(item.source_recording_id, []).append((index, item))
-
-    next_group_id = 0
-    for source_id in sorted(by_source):
-        windows = sorted(
-            by_source[source_id],
-            key=lambda pair: (
-                pair[1].window_start_sample,
-                pair[1].window_end_sample_exclusive,
-                pair[0],
-            ),
+            item.window_start_sample,
+            item.window_end_sample_exclusive,
+            index,
         )
-        component_end: int | None = None
-        component_id = -1
-        for index, item in windows:
-            if component_end is None or item.window_start_sample >= component_end:
-                component_id = next_group_id
-                next_group_id += 1
-                component_end = item.window_end_sample_exclusive
-            else:
-                component_end = max(
-                    component_end,
-                    item.window_end_sample_exclusive,
-                )
-            group_ids[index] = component_id
+        for index, item in enumerate(provenance)
+        if item.source_coordinates_verified
+        and is_opaque_source_recording_id(item.source_recording_id)
+    )
+    source = None
+    component = -1
+    end = 0
+    for recording, start, stop, index in windows:
+        if recording != source or start >= end:
+            source = recording
+            component += 1
+            end = stop
+        else:
+            end = max(end, stop)
+        group_ids[index] = component
 
-    # Unverified source coordinates cannot safely imply relationships. Keeping
-    # each such epoch independent avoids fabricating overlap groups; the
-    # trial-wise split audit blocks this provenance state.
-    for unverified in np.flatnonzero(group_ids < 0):
-        group_ids[unverified] = next_group_id
-        next_group_id += 1
+    # Leave unverified epochs independent. Trial-wise audit blocks them.
+    unverified = np.flatnonzero(group_ids < 0)
+    group_ids[unverified] = component + 1 + np.arange(len(unverified))
     return group_ids
 
 
@@ -858,7 +849,8 @@ class Epochs:
         if not np.isfinite(positions).all():
             raise ValueError("Montage positions must contain finite values.")
 
-        unknown = [name for name in requested_names if name not in self.ch_names]
+        channel_index = {name: i for i, name in enumerate(self.ch_names)}
+        unknown = [name for name in requested_names if name not in channel_index]
         if unknown:
             raise ValueError(
                 f"Montage contains unknown channel(s): {', '.join(unknown)}."
@@ -868,7 +860,7 @@ class Epochs:
                 "Epoch data channel axis does not match the current channel names."
             )
 
-        channel_indices = [self.ch_names.index(name) for name in requested_names]
+        channel_indices = [channel_index[name] for name in requested_names]
         reordered_data = self.data[:, channel_indices, :]
         normalized_positions = [tuple(position) for position in positions.tolist()]
 

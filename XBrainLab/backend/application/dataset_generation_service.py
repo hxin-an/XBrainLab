@@ -70,6 +70,12 @@ class _ActiveSplit:
     dataset_identity: tuple[tuple[int, int, int, int, int, int], ...]
     summary: dict[str, Any]
 
+    def matches(self, saved: _SavedSplit) -> bool:
+        return (
+            self.fingerprint == saved.fingerprint
+            and self.epoch_revision == saved.epoch_revision
+        )
+
 
 @dataclass(frozen=True)
 class PreparedDatasetSplitCandidate:
@@ -147,7 +153,7 @@ class DatasetGenerationCommandService:
                 self.study.datasets
                 and (
                     saved is None
-                    or source._matching_active(saved, self.study.datasets) is None
+                    or source._active_for(self.study.datasets, saved) is None
                 )
             )
         ):
@@ -171,7 +177,7 @@ class DatasetGenerationCommandService:
         fingerprint = specification.fingerprint
         saved = _SavedSplit(specification, fingerprint, epoch_revision, receipt)
         datasets = self.study.datasets
-        reuse_verified = self._matching_active(saved, datasets) is not None
+        reuse_verified = self._active_for(datasets, saved) is not None
         cached = self._prepared_candidate
         if cached is not None and not self._candidate_matches_current_state(
             cached, saved
@@ -212,7 +218,7 @@ class DatasetGenerationCommandService:
     def prepare_saved_split_candidate(self) -> PreparedDatasetSplitCandidate:
         """Materialize and audit without publishing or retiring training state."""
         saved = self._require_saved_split()
-        active = self._matching_active(saved, self.study.datasets)
+        active = self._active_for(self.study.datasets, saved)
         cached = self._prepared_candidate
         if (
             active is None
@@ -330,7 +336,7 @@ class DatasetGenerationCommandService:
         saved = self._require_saved_split()
         if (
             candidate.already_committed
-            and self._matching_active(saved, self.study.datasets) is not None
+            and self._active_for(self.study.datasets, saved) is not None
         ):
             return candidate._diagnostics(trainer_retired=False)
         if (
@@ -453,26 +459,34 @@ class DatasetGenerationCommandService:
             },
         ) from exc
 
-    def active_split_summary(self, datasets: list[Any]) -> dict[str, Any]:
-        """Return only the summary verified for the currently active datasets."""
+    def _active_for(
+        self, datasets: Sequence[Any], saved: _SavedSplit | None = None
+    ) -> _ActiveSplit | None:
+        """Verify the published datasets, optionally against a saved specification."""
         active = self._active_split
         if (
             active is None
             or not datasets
+            or (saved is not None and not active.matches(saved))
             or active.dataset_identity != self._dataset_identity(datasets)
         ):
-            return {}
-        return deepcopy(active.summary)
+            return None
+        return active
+
+    def active_split_summary(self, datasets: list[Any]) -> dict[str, Any]:
+        """Return only the summary verified for the currently active datasets."""
+        active = self._active_for(datasets)
+        return deepcopy(active.summary) if active else {}
 
     def dataset_split_state(self, datasets: list[Any]) -> DatasetStateSnapshot:
         """Return detached saved/materialized state for ApplicationService snapshots."""
         epoch_revision = self._observe_epoch()
         saved = self._saved_split
+        active = self._active_for(datasets)
+        summary = deepcopy(active.summary) if active else {}
         if saved is None or saved.epoch_revision != epoch_revision:
-            return DatasetStateSnapshot(
-                active_split_summary=self.active_split_summary(datasets)
-            )
-        materialized = self._matching_active(saved, datasets) is not None
+            return DatasetStateSnapshot(active_split_summary=summary)
+        materialized = active is not None and active.matches(saved)
         lifecycle = DatasetSplitLifecycle.SAVED
         if self._materializing_key == (saved.epoch_revision, saved.fingerprint):
             lifecycle = DatasetSplitLifecycle.MATERIALIZING
@@ -488,7 +502,7 @@ class DatasetGenerationCommandService:
             split_preview_summary=saved.preview_summary(),
             split_lifecycle=lifecycle,
             split_materialized=materialized,
-            active_split_summary=self.active_split_summary(datasets),
+            active_split_summary=summary,
             last_split_attempt=deepcopy(self._last_split_attempt),
         )
 
@@ -540,15 +554,12 @@ class DatasetGenerationCommandService:
 
     def _observe_epoch(self) -> int:
         epoch = getattr(getattr(self.study, "data_manager", None), "epoch_data", None)
-        if self._observed_epoch is _UNOBSERVED_EPOCH:
+        if epoch is not self._observed_epoch:
+            first_observation = self._observed_epoch is _UNOBSERVED_EPOCH
             self._observed_epoch = epoch
-            self._epoch_revision = 1
-            return self._epoch_revision
-        if epoch is self._observed_epoch:
-            return self._epoch_revision
-        self._observed_epoch = epoch
-        self._epoch_revision += 1
-        self._clear_split_state()
+            self._epoch_revision += 1
+            if not first_observation:
+                self._clear_split_state()
         return self._epoch_revision
 
     @staticmethod
@@ -567,20 +578,6 @@ class DatasetGenerationCommandService:
             )
             for dataset in datasets
         )
-
-    def _matching_active(
-        self, saved: _SavedSplit, datasets: Sequence[Dataset]
-    ) -> _ActiveSplit | None:
-        active = self._active_split
-        if (
-            active is not None
-            and datasets
-            and active.fingerprint == saved.fingerprint
-            and active.epoch_revision == saved.epoch_revision
-            and active.dataset_identity == self._dataset_identity(datasets)
-        ):
-            return active
-        return None
 
     def _candidate_matches_current_state(
         self,

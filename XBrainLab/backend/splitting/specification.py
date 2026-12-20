@@ -49,13 +49,9 @@ class DatasetSplitRule:
         if value is None:
             value = payload.get("value_var")
         return cls(
-            split_type=str(payload.get("split_type") or ""),
-            split_unit=(
-                None
-                if payload.get("split_unit") is None
-                else str(payload.get("split_unit"))
-            ),
-            value=None if value is None else str(value),
+            split_type=payload.get("split_type") or "",
+            split_unit=payload.get("split_unit"),
+            value=value,
             is_option=_strict_bool(payload.get("is_option", True), "is_option"),
         )
 
@@ -188,36 +184,12 @@ class DatasetSplitSpecification:
                 rule.to_config(SplitByType) for rule in self.test_splitters
             ],
         )
-        self._validate_split_config(config)
-        return config
-
-    @staticmethod
-    def _validate_split_config(config: DataSplittingConfig) -> None:
-        DatasetSplitSpecification._validate_split_contract(config)
-        for splitter in (*config.val_splitter_list, *config.test_splitter_list):
-            if (
-                splitter.split_unit is None
-                or splitter.value_var is None
-                or not str(splitter.value_var).strip()
-            ):
-                raise ValueError(
-                    "Enabled dataset split rules require a unit and amount."
-                )
-            if not splitter.is_valid():
-                raise ValueError("Dataset split rule has an invalid unit or amount.")
-
-    @staticmethod
-    def _validate_split_contract(config: DataSplittingConfig) -> None:
-        """Reject configurations the supported workflow cannot materialize."""
-        if any(
-            not bool(rule.is_option)
-            for rule in (*config.test_splitter_list, *config.val_splitter_list)
-        ):
+        test_rules = config.test_splitter_list
+        val_rules = config.val_splitter_list
+        if any(not rule.is_option for rule in (*test_rules, *val_rules)):
             raise ValueError(
                 "Inactive split rules are not supported; reconfigure data splitting."
             )
-        test_rules = config.test_splitter_list
-        val_rules = config.val_splitter_list
         if len(test_rules) != 1:
             raise ValueError(
                 "Dataset splitting requires exactly one supported test rule."
@@ -233,6 +205,19 @@ class DatasetSplitSpecification:
                 "Validation split strategy is not supported by this workflow."
             )
         config.validate_strategy(test_rule, val_rules[0] if val_rules else None)
+
+        for splitter in (*val_rules, test_rule):
+            if (
+                splitter.split_unit is None
+                or splitter.value_var is None
+                or not str(splitter.value_var).strip()
+            ):
+                raise ValueError(
+                    "Enabled dataset split rules require a unit and amount."
+                )
+            if not splitter.is_valid():
+                raise ValueError("Dataset split rule has an invalid unit or amount.")
+        return config
 
     @property
     def fingerprint(self) -> str:

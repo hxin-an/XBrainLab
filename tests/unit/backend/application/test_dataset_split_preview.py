@@ -353,13 +353,15 @@ def test_preview_cancellation_and_completion_boundaries(monkeypatch, request, ph
         monkeypatch.setattr(DatasetGenerator, "_select_non_cv_keys", pause_selection)
     if phase == "retired":
         publisher = service.dataset_split_preview
-        unregister = publisher._unregister
+        retire = publisher._retire
 
-        def pause_after_claim(request_id, active):
-            pause()
-            unregister(request_id, active)
+        def pause_after_claim(active):
+            claimed = retire(active)
+            if claimed:
+                pause()
+            return claimed
 
-        monkeypatch.setattr(publisher, "_unregister", pause_after_claim)
+        monkeypatch.setattr(publisher, "_retire", pause_after_claim)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         result = pool.submit(service.get_dataset_split_preview, preview)

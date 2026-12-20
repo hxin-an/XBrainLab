@@ -312,25 +312,6 @@ def _unique_ints(values: np.ndarray) -> list[int]:
     return [int(value) for value in sorted(set(np.asarray(values).tolist()))]
 
 
-def _epoch_window_provenance(
-    dataset: Dataset,
-) -> tuple[list[EpochWindowProvenance | None], int]:
-    """Return provenance aligned to dataset epoch indices and reported count."""
-    expected_count = len(np.asarray(dataset.train_mask))
-    epoch_data = dataset.get_epoch_data()
-    try:
-        reported = tuple(epoch_data.get_epoch_window_provenance())
-    except Exception:
-        logger.debug("Failed to read epoch-window provenance", exc_info=True)
-        return [None] * expected_count, 0
-
-    aligned: list[EpochWindowProvenance | None] = []
-    for index in range(expected_count):
-        item = reported[index] if index < len(reported) else None
-        aligned.append(item if _is_valid_epoch_window(item) else None)
-    return aligned, len(reported)
-
-
 def _is_valid_epoch_window(value: Any) -> bool:
     return (
         isinstance(value, EpochWindowProvenance)
@@ -350,16 +331,38 @@ def _epoch_window_leakage_issues(
     protocol: str,
     protocols: Mapping[str, str] | None = None,
 ) -> list[SplitAuditIssue]:
-    provenance, reported_count = _epoch_window_provenance(dataset)
-    partition_indices = set().union(*partitions.values())
-    unavailable = {
-        index
-        for index in partition_indices
-        if (window := provenance[index]) is None
-        or not window.source_coordinates_verified
-    }
+    epoch_data = dataset.get_epoch_data()
+    try:
+        reported = tuple(epoch_data.get_epoch_window_provenance())
+    except Exception:
+        logger.debug("Failed to read epoch-window provenance", exc_info=True)
+        reported = ()
+
+    # Individual datasets share the cohort provenance. Only index the epochs
+    # in this dataset and keep missing coordinates distinct from unverified ones.
+    missing_indices: set[int] = set()
+    unavailable: set[int] = set()
+    split_windows: dict[str, dict[str, list[_Window]]] = {}
+    for role, indices in partitions.items():
+        by_source: dict[str, list[_Window]] = {}
+        for index in indices:
+            item = reported[index] if index < len(reported) else None
+            if item is None or not _is_valid_epoch_window(item):
+                missing_indices.add(index)
+                unavailable.add(index)
+            elif not item.source_coordinates_verified:
+                unavailable.add(index)
+            else:
+                by_source.setdefault(item.source_recording_id, []).append(
+                    (item.window_start_sample, item.window_end_sample_exclusive, index)
+                )
+        for windows in by_source.values():
+            windows.sort()
+        split_windows[role] = by_source
+
     issues: list[SplitAuditIssue] = []
     if unavailable:
+        partition_indices = set().union(*partitions.values())
         trial_indices, trial_protocol = _trial_protocol_epoch_indices(
             partitions, protocol=protocol, protocols=protocols
         )
@@ -373,14 +376,13 @@ def _epoch_window_leakage_issues(
                         dataset,
                         indices=missing,
                         scope_indices=scope,
-                        provenance=provenance,
-                        reported_count=reported_count,
+                        missing_count=len(missing_indices & scope),
+                        reported_count=len(reported),
                         protocol=selected,
                         severity=severity,
                     )
                 )
 
-    split_windows = _split_epoch_windows(partitions, provenance)
     issues.extend(_overlap_issues(dataset, split_windows))
     return issues
 
@@ -463,13 +465,12 @@ def _missing_epoch_window_issue(
     *,
     indices: list[int],
     scope_indices: set[int],
-    provenance: list[EpochWindowProvenance | None],
+    missing_count: int,
     reported_count: int,
     protocol: str,
     severity: str,
 ) -> SplitAuditIssue:
     displayed_indices = indices[:MAX_DIAGNOSTIC_INDICES]
-    missing_count = sum(provenance[index] is None for index in indices)
     unverified_count = len(indices) - missing_count
     trial_wise = severity == "error"
     return SplitAuditIssue(
@@ -492,7 +493,7 @@ def _missing_epoch_window_issue(
             "protocol": protocol,
             "interval_semantics": EPOCH_WINDOW_INTERVAL_SEMANTICS,
             "epoch_count": len(scope_indices),
-            "total_epoch_count": len(provenance),
+            "total_epoch_count": len(dataset.train_mask),
             "reported_count": reported_count,
             "available_count": len(scope_indices) - len(indices),
             "missing_count": missing_count,
@@ -501,26 +502,6 @@ def _missing_epoch_window_issue(
             "indices_truncated": len(displayed_indices) < len(indices),
         },
     )
-
-
-def _split_epoch_windows(
-    partitions: dict[str, set[int]],
-    provenance: list[EpochWindowProvenance | None],
-) -> dict[str, dict[str, list[_Window]]]:
-    result: dict[str, dict[str, list[_Window]]] = {}
-    for split_name, indices in partitions.items():
-        by_source: dict[str, list[_Window]] = {}
-        for index in indices:
-            item = provenance[index]
-            if item is None or not item.source_coordinates_verified:
-                continue
-            by_source.setdefault(item.source_recording_id, []).append(
-                (item.window_start_sample, item.window_end_sample_exclusive, index)
-            )
-        for windows in by_source.values():
-            windows.sort()
-        result[split_name] = by_source
-    return result
 
 
 def _first_epoch_window_overlap(
@@ -629,6 +610,7 @@ def _group_leakage_issues(
 ) -> list[SplitAuditIssue]:
     issues: list[SplitAuditIssue] = []
     groups_by_key: dict[str, dict[str, set[Any]]] = {}
+    epoch_data = dataset.get_epoch_data()
     for selected_protocol, pairs in _protocol_pairs(protocol, protocols):
         normalized = selected_protocol.strip().lower()
         if normalized in _TRIAL_PROTOCOLS:
@@ -652,11 +634,16 @@ def _group_leakage_issues(
             )
             continue
         if key not in groups_by_key:
-            groups_by_key[key] = _split_groups(dataset, key=key)
+            groups_by_key[key] = {
+                role: set(_group_values(epoch_data, mask, key))
+                for role, mask in _partitions(dataset).items()
+            }
         groups = groups_by_key[key]
         for left_name, right_name in pairs:
-            overlap = sorted(groups[left_name] & groups[right_name])
+            overlap = groups[left_name] & groups[right_name]
             if overlap:
+                all_epochs = np.ones_like(dataset.train_mask, dtype=bool)
+                values = _group_values(epoch_data, all_epochs, key)
                 issues.append(
                     SplitAuditIssue(
                         dataset_name=dataset.get_name(),
@@ -666,7 +653,9 @@ def _group_leakage_issues(
                             f"{right_name}; this violates "
                             f"{selected_protocol} validation."
                         ),
-                        indices=_indices_for_groups(dataset, groups=overlap, key=key),
+                        indices=[
+                            i for i, value in enumerate(values) if value in overlap
+                        ],
                     )
                 )
     return issues
@@ -686,19 +675,3 @@ def _group_values(epoch_data: Epochs, mask: np.ndarray, key: str) -> Iterable[An
             strict=True,
         )
     )
-
-
-def _split_groups(dataset: Dataset, *, key: str) -> dict[str, set[Any]]:
-    epoch_data = dataset.get_epoch_data()
-    return {
-        role: set(_group_values(epoch_data, mask, key))
-        for role, mask in _partitions(dataset).items()
-    }
-
-
-def _indices_for_groups(dataset: Dataset, *, groups: list[Any], key: str) -> list[int]:
-    values = _group_values(
-        dataset.get_epoch_data(), np.ones_like(dataset.train_mask, dtype=bool), key
-    )
-    selected = set(groups)
-    return [index for index, value in enumerate(values) if value in selected]

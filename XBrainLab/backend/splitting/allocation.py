@@ -13,7 +13,12 @@ from ..dataset.epochs import Epochs
 from ..utils import validate_type
 from ..utils.filesystem_identity import validate_filesystem_metadata
 from .config import DataSplitter, DataSplittingConfig
-from .cross_validation import FoldMasks, allocate_group_folds, repair_group_folds
+from .cross_validation import (
+    FoldMasks,
+    allocate_group_folds,
+    proportional_deviation,
+    repair_group_folds,
+)
 from .options import (
     SplitByType,
     SplitUnit,
@@ -55,21 +60,25 @@ class _GroupCounts:
             self.scope_size,
         )
 
-    def offsets(self) -> list[int]:
+    def offsets(self) -> Iterator[int]:
         """Prioritize different class supports, then retry equivalent starts."""
+        # The unconstrained pass usually succeeds. Only scan the supports on
+        # failure, keeping at most the remaining 31 alternate starts.
+        yield 0
         seen = set()
-        diverse, repeated = [], []
+        repeated = []
         for index, counts in enumerate(self.counts):
             support = (counts > 0).tobytes()
-            # Offset zero leaves the greedy pass unconstrained. A full rotation
-            # forces the first seeded group without changing the tie order.
+            # A full rotation forces the first seeded group without changing ties.
             offset = index or len(self.keys)
-            if support in seen:
-                repeated.append(offset)
-            else:
-                diverse.append(offset)
+            if support not in seen:
+                yield offset
                 seen.add(support)
-        return [0, *diverse, *repeated][:32]
+                if len(seen) == 31:
+                    return
+            elif len(repeated) < 31:
+                repeated.append(offset)
+        yield from repeated[: 31 - len(seen)]
 
 
 class DatasetGenerator:
@@ -336,8 +345,7 @@ class DatasetGenerator:
                     "all training classes",
                 )
             proposed = selected_counts + group_label_counts[positions]
-            expected = proposed.sum(axis=1, keepdims=True) * proportions
-            imbalance = np.abs(proposed - expected).sum(axis=1)
+            imbalance = proportional_deviation(proposed, proportions)
             ranking = np.lexsort(
                 (tie_order[positions], group_sizes[positions], imbalance)
             )
@@ -429,7 +437,7 @@ class DatasetGenerator:
             )
             if np.any(source_counts - counts <= 0):
                 continue
-            deviation = float(np.abs(counts - counts.sum() * proportions).sum())
+            deviation = float(proportional_deviation(counts, proportions))
             candidates.append((deviation, order, removed, added))
         # Retain the source-proportion objective among the bounded alternatives;
         # seeded allocation order settles equal scores. Validation still uses its

@@ -396,18 +396,28 @@ def test_mixed_session_test_and_trial_validation_blocks_unverified_coordinates()
     assert issue.details["protocol"] == "trial-wise"
 
 
-def test_mixed_trial_validation_ignores_unavailable_test_only_coordinates():
-    """A Session test partition is outside the Trial validation pair."""
+@pytest.mark.parametrize(
+    "unverified,reported,expected",
+    [
+        ([4, 5], 6, [("warning", [4, 5], 2, 0, 2)]),
+        ([1], 3, [("error", [1, 3], 4, 1, 1), ("warning", [4, 5], 2, 2, 0)]),
+    ],
+)
+def test_mixed_trial_validation_audits_the_two_provenance_scopes_separately(
+    unverified, reported, expected
+):
     dataset = _recording_window_dataset(
         [100, 250, 400, 550, 700, 850],
         train=[0, 1],
         validation=[2, 3],
         test=[4, 5],
     )
-    epoch_data = dataset.get_epoch_data()
-    epoch_data.epoch_window_provenance = tuple(
-        item if index < 4 else replace(item, source_coordinates_verified=False)
-        for index, item in enumerate(epoch_data.get_epoch_window_provenance())
+    epochs = dataset.get_epoch_data()
+    epochs.epoch_window_provenance = tuple(
+        replace(item, source_coordinates_verified=False)
+        if index in unverified
+        else item
+        for index, item in enumerate(epochs.get_epoch_window_provenance()[:reported])
     )
 
     result = audit_dataset_splits(
@@ -415,16 +425,22 @@ def test_mixed_trial_validation_ignores_unavailable_test_only_coordinates():
         protocol="session-wise",
         protocols={"test": "session-wise", "validation": "trial-wise"},
     )
-
-    provenance_issues = [
+    issues = [
         issue
         for issue in result.issues
         if issue.details.get("kind") == "missing_epoch_window_provenance"
     ]
-    assert not any(issue.severity == "error" for issue in provenance_issues)
-    assert provenance_issues[0].indices == [4, 5]
-    assert provenance_issues[0].details["epoch_count"] == 2
-    assert provenance_issues[0].details["available_count"] == 0
+    for issue, (severity, indices, scope, missing, unverified_count) in zip(
+        issues, expected, strict=True
+    ):
+        assert issue.severity == severity
+        assert issue.indices == indices
+        assert issue.details["epoch_count"] == scope
+        assert issue.details["available_count"] == scope - len(indices)
+        assert issue.details["total_epoch_count"] == 6
+        assert issue.details["reported_count"] == reported
+        assert issue.details["missing_count"] == missing
+        assert issue.details["unverified_count"] == unverified_count
 
 
 def test_epoch_window_audit_ignores_unavailable_epochs_outside_dataset_scope():
