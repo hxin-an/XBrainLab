@@ -7,14 +7,17 @@ from pathlib import Path
 import mne
 import numpy as np
 
+from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    embedded_left_right_choices,
+    execute_ok,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     PreprocessCommand,
     PreprocessOperation,
     PreviewInterpretationCommand,
     ScanSourceCommand,
-    ValidateInterpretationCommand,
 )
 
 
@@ -22,35 +25,28 @@ def _normalize() -> PreprocessCommand:
     return PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z-score")
 
 
+def motor_event_choices():
+    """Map embedded event labels to the two recorded cue codes."""
+    return {
+        **embedded_left_right_choices(),
+        "event_roles": {"internal_events": "class cue"},
+        "class_map": {"1": "left", "2": "right"},
+    }
+
+
 def _apply_synthetic_internal_event_interpretation(
     service: ApplicationService,
     fif_path: Path,
 ):
-    """Review embedded event timing before a synthetic FIF success workflow."""
-    scan_result = service.execute(ScanSourceCommand(source_path=str(fif_path)))
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(fif_path)],
-                "internal_event_selection": {
-                    "label_event_codes": ["left", "right"],
-                    "class_map": {"left": "left", "right": "right"},
-                },
-                "label_carrier": "embedded_events",
-                "event_roles": {"internal_events": "class cue"},
-                "class_map": {"1": "left", "2": "right"},
-            },
-        )
+    choices = {"selected_eeg_files": [str(fif_path)], **motor_event_choices()}
+    execute_ok(
+        service,
+        ScanSourceCommand(str(fif_path)),
+        PreviewInterpretationCommand(choices=choices),
     )
-    validation_result = service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert scan_result.ok is True
-    assert preview_result.ok is True
-    assert validation_result.ok is True
-    assert apply_result.ok is True
-    assert apply_result.state.interpretation.epoch_handoff["supervised_ready"] is True
-    return apply_result
+    applied = apply_reviewed(service)
+    assert applied.state.interpretation.epoch_handoff["supervised_ready"] is True
+    return applied
 
 
 def _write_bids_eeg_motor_imagery_fixture(tmp_path):

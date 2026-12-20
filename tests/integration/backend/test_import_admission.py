@@ -10,10 +10,12 @@ from scipy.io import savemat
 
 from tests.integration.backend.interpretation_inputs import (
     _apply_synthetic_internal_event_interpretation,
+    _write_bids_eeg_motor_imagery_fixture,
 )
 from tests.integration.backend.training_inputs import (
     write_synthetic_raw_fif,
 )
+from tests.integration.data_interpretation_support import execute_ok
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
@@ -35,39 +37,24 @@ from XBrainLab.backend.load_data.parsed_cache import (
 )
 
 
-def _write_resource_preflight_bids_fixture(tmp_path):
-    bids_root = tmp_path / "resource_bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text(
-        '{"Name":"Resource preflight","BIDSVersion":"1.10.0"}',
-        encoding="utf-8",
-    )
-    participants = bids_root / "participants.tsv"
-    participants.write_text("participant_id\nsub-01\n", encoding="utf-8")
-    eeg_path = eeg_dir / "sub-01_task-mi_eeg.fif"
-    events_path = eeg_dir / "sub-01_task-mi_events.tsv"
-    channels = eeg_dir / "sub-01_task-mi_channels.tsv"
-    eeg_path.write_bytes(b"header only")
-    events_path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    channels.write_text("name\tstatus\nC3\tgood\n", encoding="utf-8")
-    return bids_root, eeg_path, events_path, participants, channels
-
-
 def _observe_reader(monkeypatch, module, name):
     reader = Mock(wraps=getattr(module, name))
     monkeypatch.setattr(module, name, reader)
     return reader
 
 
+@pytest.mark.parametrize("incomplete", [False, True])
 def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admission(
     tmp_path,
     monkeypatch,
     service,
+    incomplete,
 ):
-    bids_root, _eeg_path, events_path, _participants, _channels = (
-        _write_resource_preflight_bids_fixture(tmp_path)
-    )
+    bids_root, eeg, events_path, _ = _write_bids_eeg_motor_imagery_fixture(tmp_path)
+    if incomplete:
+        eeg.write_bytes(b"header only")
+        events_path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
+        events_path.with_suffix(".json").unlink()
     external_mat = tmp_path / "external-labels.mat"
     savemat(external_mat, {"classlabel": np.array([1, 2])})
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1)
@@ -79,7 +66,8 @@ def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admis
     )
     loadmat = _observe_reader(monkeypatch, label_observations, "loadmat")
 
-    scan_result = service.execute(
+    scan_result = execute_ok(
+        service,
         ScanSourceCommand(
             source_path=str(bids_root),
             source_hint="bids",
@@ -87,7 +75,6 @@ def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admis
         ),
     )
 
-    assert scan_result.ok is True
     shallow = scan_result.diagnostics["scan_result"]
     assert shallow["bids"]["metadata_materialized"] is False
     assert shallow["bids"]["participants"] == []
@@ -100,17 +87,20 @@ def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admis
     loadmat.assert_not_called()
 
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1_000_000_000)
-    preview_result = service.execute(
+    preview_result = execute_ok(
+        service,
         PreviewInterpretationCommand(
             choices={"excluded_label_carriers": [str(external_mat.resolve())]},
         ),
     )
 
-    assert preview_result.ok is True
     assert (
         preview_result.diagnostics["preview"]["bids"]["metadata_materialized"] is True
     )
     assert preview_result.diagnostics["preview"]["bids"]["participant_count"] == 1
+    blockers = " ".join(preview_result.diagnostics["candidate"]["blocked_reasons"])
+    assert ("recording bounds were not established" in blockers) is incomplete
+    assert ("duration column is missing" in blockers) is incomplete
     read_tsv.assert_called()
     read_events.assert_called()
     loadmat.assert_not_called()
@@ -124,10 +114,8 @@ def test_bids_description_payload_is_parsed_only_after_resource_admission(
     service,
 ):
     default_parsed_content_cache().clear()
-    bids_root, _eeg_path, _events_path, _participants, _channels = (
-        _write_resource_preflight_bids_fixture(tmp_path)
-    )
-    description = (bids_root / "dataset_description.json").resolve()
+    bids_root, *_ = _write_bids_eeg_motor_imagery_fixture(tmp_path)
+    description = (bids_root / "dataset_description.json").read_text(encoding="utf-8")
     ordering = []
     real_json_loads = data_interpretation_metadata.json.loads
     real_preflight = resources.check_import_resource_preflight
@@ -138,7 +126,7 @@ def test_bids_description_payload_is_parsed_only_after_resource_admission(
             if isinstance(payload, bytes)
             else str(payload)
         )
-        if "Resource preflight" in payload_text:
+        if payload_text == description:
             ordering.append("description:json.loads")
         return real_json_loads(payload, *args, **kwargs)
 
@@ -151,36 +139,20 @@ def test_bids_description_payload_is_parsed_only_after_resource_admission(
         resources, "check_import_resource_preflight", _observed_preflight
     )
     if workflow == "preview":
-        scan_result = service.execute(
-            ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
-        )
-        assert scan_result.ok is True
+        execute_ok(service, ScanSourceCommand(str(bids_root), source_hint="bids"))
         assert ordering == ["resource:admission"]
         ordering.clear()
-        result = service.execute(PreviewInterpretationCommand())
+        result = execute_ok(service, PreviewInterpretationCommand())
+        assert ordering == ["description:json.loads"]
     else:
-        result = service.execute(
-            ReviewInterpretationCommand(
-                source_path=str(bids_root),
-                source_hint="bids",
-            ),
+        result = execute_ok(
+            service, ReviewInterpretationCommand(str(bids_root), source_hint="bids")
         )
+        assert ordering == ["resource:admission", "description:json.loads"]
 
-    assert result.ok is True
-    cache_reused = bool(
+    assert bool(
         result.diagnostics["resource_preflight"].get("admission_cache_reused")
-    )
-    if workflow == "preview":
-        assert cache_reused is True
-        assert "resource:admission" not in ordering
-    else:
-        assert cache_reused is False
-        assert ordering[0] == "resource:admission"
-    assert ordering.count("description:json.loads") == 1
-    if workflow == "review":
-        assert ordering.index("description:json.loads") > ordering.index(
-            "resource:admission"
-        )
+    ) is (workflow == "preview")
 
 
 @pytest.mark.parametrize("suffix", [".mat", ".csv"])
@@ -204,7 +176,6 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: available)
     monkeypatch.setattr(resources, "available_ram_bytes", lambda: available)
     initial_load = _apply_synthetic_internal_event_interpretation(service, eeg_path)
-    assert initial_load.ok is True
     raw_before = initial_load.state.raw
     dataset_before = initial_load.state.dataset
 
@@ -264,10 +235,14 @@ def test_application_service_bids_scan_metadata_is_admitted_in_source_order(
     large_metadata_kind,
     service,
 ):
-    bids_root, eeg_path, events_path, participants, channels = (
-        _write_resource_preflight_bids_fixture(tmp_path)
+    bids_root, eeg_path, events_path, channels = _write_bids_eeg_motor_imagery_fixture(
+        tmp_path
     )
-    large_path = participants if large_metadata_kind == "participants" else channels
+    large_path = (
+        bids_root / "participants.tsv"
+        if large_metadata_kind == "participants"
+        else channels
+    )
     with large_path.open("ab") as handle:
         handle.truncate(2_000_000)
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)

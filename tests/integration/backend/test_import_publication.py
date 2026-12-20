@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from threading import Event
 
+import pytest
+
 from tests.integration.backend.interpretation_inputs import (
     _normalize,
     _write_bids_eeg_motor_imagery_fixture,
@@ -12,7 +14,10 @@ from tests.integration.backend.training_inputs import (
     write_synthetic_raw_fif,
 )
 from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    execute_ok,
     interval_choices,
+    preview_bids,
 )
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
@@ -31,11 +36,14 @@ from XBrainLab.backend.application import (
 )
 
 
-def _bids_motor_imagery_preview(eeg_path, events_path):
+def _motor_choices(eeg, events):
     decisions = class_value_decisions({"left": "Left hand", "right": "Right hand"})
-    return PreviewInterpretationCommand(
-        choices=interval_choices(eeg_path, events_path, decisions)
-    )
+    return interval_choices(eeg, events, decisions)
+
+
+def _apply_motor_recording(service, root, eeg, events):
+    preview_bids(service, root, _motor_choices(eeg, events))
+    return apply_reviewed(service)
 
 
 def test_product_smoke_bids_import_apply_create_epoch(tmp_path, service_factory):
@@ -49,7 +57,7 @@ def test_product_smoke_bids_import_apply_create_epoch(tmp_path, service_factory)
         ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
     )
     preview_result = service.execute(
-        _bids_motor_imagery_preview(eeg_path, events_path),
+        PreviewInterpretationCommand(choices=_motor_choices(eeg_path, events_path)),
     )
     validation_result = service.execute(ValidateInterpretationCommand())
 
@@ -136,16 +144,7 @@ def test_data_summary_stays_available_during_optional_montage_commit(tmp_path):
 
     service.bids_montage_preparation._commit_publication = block_optional_commit
     try:
-        for command in (
-            ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
-            _bids_motor_imagery_preview(eeg_path, events_path),
-            ValidateInterpretationCommand(),
-        ):
-            result = service.execute(command)
-            assert result.ok, result.message
-        load_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert load_result.ok is True
+        _apply_motor_recording(service, bids_root, eeg_path, events_path)
         assert commit_entered.wait(timeout=5.0)
         committed_during_load = service.get_view_publication()
 
@@ -208,26 +207,12 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
         _blocked_prepare,
     )
     try:
-        assert service.execute(
-            ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
-        ).ok
-        assert service.execute(_bids_motor_imagery_preview(eeg_path, events_path)).ok
-        assert service.execute(ValidateInterpretationCommand()).ok
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert applied.ok
+        applied = _apply_motor_recording(service, bids_root, eeg_path, events_path)
         assert preparation_started.wait(timeout=2.0)
         pending = service.get_view_publication()
         applied_identity = applied.diagnostics["applied_interpretation"]
         assert pending.state.visualization.montage_preparation_state == "pending"
-        assert (
-            pending.state.interpretation.latest_scan_id
-            == applied.state.interpretation.latest_scan_id
-        )
-        assert (
-            pending.state.interpretation.latest_candidate_id
-            == applied.state.interpretation.latest_candidate_id
-        )
+        assert pending.state.interpretation == applied.state.interpretation
         assert (
             pending.state.interpretation.latest_interpretation_id
             == applied_identity["interpretation_id"]
@@ -250,18 +235,7 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
             settled.state.visualization.montage_preparation_state
             != pending.state.visualization.montage_preparation_state
         )
-        assert (
-            settled.state.interpretation.latest_scan_id
-            == pending.state.interpretation.latest_scan_id
-        )
-        assert (
-            settled.state.interpretation.latest_candidate_id
-            == pending.state.interpretation.latest_candidate_id
-        )
-        assert (
-            settled.state.interpretation.latest_interpretation_id
-            == pending.state.interpretation.latest_interpretation_id
-        )
+        assert settled.state.interpretation == pending.state.interpretation
         assert stale_save.failed
         assert stale_save.diagnostics["stale_publication"] is True
         assert fresh_save.ok
@@ -271,67 +245,54 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
         service.close()
 
 
-def test_reload_recipe_blocks_missing_saved_eeg_file(tmp_path, service):
-    fif_path = write_synthetic_raw_fif(tmp_path)
-    recipe_path = tmp_path / "missing-file-recipe.json"
-    missing_path = tmp_path / "missing_raw.fif"
+def _reload_blocked_recipe(service, root, recordings, **selection):
+    recipe = root / "recipe.json"
     ImportRecipe(
         recipe_id="recipe-missing",
         interpretation_id="interpretation-1",
-        source_path=str(tmp_path),
+        source_path=str(root),
         source_kind="folder",
-        selected_eeg_files=[str(fif_path), str(missing_path)],
-    ).write_json(str(recipe_path))
+        selected_eeg_files=[str(path) for path in recordings],
+        **selection,
+    ).write_json(str(recipe))
+    result = execute_ok(service, ReloadInterpretationRecipeCommand(str(recipe)))
+    assert result.diagnostics["validation_decision"]["decision"] == "blocked"
+    assert result.state.interpretation.validation_decision == "blocked"
+    blocked = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert blocked.failed
+    assert blocked.changed_state.raw_changed is False
+    assert blocked.changed_state.preprocessed_changed is False
+    summary = execute_ok(service, QueryStateCommand(query="data_summary"))
+    assert summary.diagnostics["count"] == 0
+    return result.diagnostics
 
-    reload_result = service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+
+@pytest.mark.parametrize("missing", ["missing_raw.fif", "missing_events.tsv"])
+def test_reload_recipe_blocks_missing_saved_input(tmp_path, service, missing):
+    recordings = [write_synthetic_raw_fif(tmp_path)]
+    labels = []
+    path = tmp_path / missing
+    if path.suffix == ".fif":
+        recordings.append(path)
+    else:
+        labels.append(str(path))
+    review = _reload_blocked_recipe(
+        service, tmp_path, recordings, label_carriers=labels
     )
-
-    assert reload_result.ok is True
-    decision = reload_result.diagnostics["validation_decision"]
-    assert decision["decision"] == "blocked"
-    assert "missing_raw.fif" in decision["blocked_reasons"][0]
-    assert reload_result.state.interpretation.validation_decision == "blocked"
+    reason = review["validation_decision"]["blocked_reasons"][0]
+    assert missing in reason
+    if labels:
+        assert "label/event carrier" in reason
 
 
-def test_reload_recipe_blocks_missing_saved_label_carrier(tmp_path, service):
-    fif_path = write_synthetic_raw_fif(tmp_path)
-    recipe_path = tmp_path / "missing-label-carrier-recipe.json"
-    missing_events = tmp_path / "missing_events.tsv"
-    ImportRecipe(
-        recipe_id="recipe-missing-label",
-        interpretation_id="interpretation-1",
-        source_path=str(tmp_path),
-        source_kind="folder",
-        selected_eeg_files=[str(fif_path)],
-        label_carriers=[str(missing_events)],
-    ).write_json(str(recipe_path))
-
-    reload_result = service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+def _validate_recipe_remap(service, scan, choices):
+    preview = execute_ok(
+        service, PreviewInterpretationCommand(scan_id=scan["scan_id"], choices=choices)
     )
-
-    assert reload_result.ok is True
-    decision = reload_result.diagnostics["validation_decision"]
-    assert decision["decision"] == "blocked"
-    assert "missing_events.tsv" in decision["blocked_reasons"][0]
-    assert "label/event carrier" in decision["blocked_reasons"][0]
-    assert reload_result.state.interpretation.validation_decision == "blocked"
-
-
-def _validate_recipe_remap(service, scan, choices, reload_result):
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            scan_id=scan["scan_id"],
-            choices=choices,
-        ),
-    )
-    validation_result = service.execute(ValidateInterpretationCommand())
-
-    assert reload_result.diagnostics["validation_decision"]["decision"] == "blocked"
-    assert preview_result.ok is True
-    assert validation_result.ok is True
-    return preview_result, validation_result
+    validation = execute_ok(service, ValidateInterpretationCommand())
+    return preview.diagnostics["candidate"], validation.diagnostics[
+        "validation_decision"
+    ]["decision"]
 
 
 def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service):
@@ -339,13 +300,10 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service):
     old_events = tmp_path / "old_events.tsv"
     new_events = tmp_path / "renamed_events.tsv"
     new_events.write_text("onset\tduration\ttrial_type\n1\t0\tleft\n", encoding="utf-8")
-    recipe_path = tmp_path / "remap-label-carrier-recipe.json"
-    ImportRecipe(
-        recipe_id="recipe-remap-label",
-        interpretation_id="interpretation-1",
-        source_path=str(tmp_path),
-        source_kind="folder",
-        selected_eeg_files=[str(fif_path)],
+    review = _reload_blocked_recipe(
+        service,
+        tmp_path,
+        [fif_path],
         label_carriers=[str(old_events)],
         label_carrier_plan=[
             {
@@ -357,22 +315,9 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service):
                 "role": "class cue labels",
             }
         ],
-    ).write_json(str(recipe_path))
-
-    reload_result = service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
     )
-    assert reload_result.ok, reload_result.message
-    assert reload_result.diagnostics["validation_decision"]["decision"] == "blocked"
-    blocked_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
-    assert not blocked_apply.ok
-    assert blocked_apply.changed_state.raw_changed is False
-    assert blocked_apply.changed_state.preprocessed_changed is False
-    blocked_summary = service.execute(QueryStateCommand(query="data_summary"))
-    assert blocked_summary.ok, blocked_summary.message
-    assert blocked_summary.diagnostics["count"] == 0
-    scan = reload_result.diagnostics["scan_result"]
-    candidate = reload_result.diagnostics["candidate"]
+    scan = review["scan_result"]
+    candidate = review["candidate"]
     assert str(old_events) not in scan["label_carriers"]
     assert all(
         row["path"] != str(old_events) for row in candidate["label_carrier_plan"]
@@ -386,19 +331,12 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service):
         class_value_decisions({"left": "Remapped left"})
     )
 
-    preview_result, validation_result = _validate_recipe_remap(
-        service, scan, choices, reload_result
-    )
-    assert validation_result.diagnostics["validation_decision"]["decision"] == (
-        "needs_confirmation"
-    )
-    remapped = preview_result.diagnostics["candidate"]["label_carrier_plan"][0]
-    assert remapped["path"] == str(new_events)
-    assert remapped["selected_label_field"] == "trial_type"
-    assert (
-        "choices:label_carrier_remap"
-        in preview_result.diagnostics["candidate"]["recipe_trace"]
-    )
+    remapped, decision = _validate_recipe_remap(service, scan, choices)
+    assert decision == "needs_confirmation"
+    plan = remapped["label_carrier_plan"][0]
+    assert plan["path"] == str(new_events)
+    assert plan["selected_label_field"] == "trial_type"
+    assert "choices:label_carrier_remap" in remapped["recipe_trace"]
     applied = service.execute(ApplyInterpretationCommand(confirmed=True))
     assert applied.ok, applied.message
     summary = service.execute(QueryStateCommand(query="data_summary"))
@@ -430,32 +368,12 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service):
 def test_reload_recipe_accepts_explicit_eeg_file_remap(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
     old_fif = tmp_path / "old_raw.fif"
-    recipe_path = tmp_path / "remap-eeg-file-recipe.json"
-    ImportRecipe(
-        recipe_id="recipe-remap-eeg",
-        interpretation_id="interpretation-1",
-        source_path=str(tmp_path),
-        source_kind="folder",
-        selected_eeg_files=[str(old_fif)],
-    ).write_json(str(recipe_path))
-
-    reload_result = service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-    )
-    scan = reload_result.diagnostics["scan_result"]
-    candidate = reload_result.diagnostics["candidate"]
-    choices = dict(candidate["choices"])
-    choices["eeg_file_remap"] = {
-        str(old_fif): str(fif_path),
-    }
-
-    preview_result, validation_result = _validate_recipe_remap(
-        service, scan, choices, reload_result
-    )
-    assert validation_result.diagnostics["validation_decision"]["decision"] in {
-        "safe",
-        "needs_confirmation",
-    }
-    remapped = preview_result.diagnostics["candidate"]
+    review = _reload_blocked_recipe(service, tmp_path, [old_fif])
+    choices = dict(review["candidate"]["choices"])
+    choices["eeg_file_remap"] = {str(old_fif): str(fif_path)}
+    remapped, decision = _validate_recipe_remap(service, review["scan_result"], choices)
+    assert decision in {"safe", "needs_confirmation"}
     assert remapped["selected_eeg_files"] == [str(fif_path)]
     assert "choices:eeg_file_remap" in remapped["recipe_trace"]
+    applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+    assert [row["file"] for row in applied.state.raw.metadata] == [fif_path.name]

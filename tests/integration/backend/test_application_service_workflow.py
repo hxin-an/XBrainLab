@@ -10,6 +10,7 @@ import pytest
 from tests.integration.backend.interpretation_inputs import (
     _apply_synthetic_internal_event_interpretation,
     _normalize,
+    motor_event_choices,
 )
 from tests.integration.backend.training_inputs import (
     EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY,
@@ -17,6 +18,7 @@ from tests.integration.backend.training_inputs import (
     write_synthetic_raw_fif,
 )
 from tests.integration.data_interpretation_support import (
+    apply_reviewed,
     execute_ok,
     import_recording_through_interpretation,
     save_trial_split,
@@ -103,23 +105,19 @@ def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service):
     second_path = tmp_path / "second_synthetic_raw.fif"
     second_path.write_bytes(first_path.read_bytes())
 
-    scan = service.execute(ScanSourceCommand(source_path=str(tmp_path)))
-    preview = service.execute(
+    execute_ok(
+        service,
+        ScanSourceCommand(str(tmp_path)),
         PreviewInterpretationCommand(
             choices={
                 "selected_eeg_files": [str(first_path), str(second_path)],
                 "skip_labels": True,
             }
-        )
+        ),
     )
-    validated = service.execute(ValidateInterpretationCommand())
-    loaded = service.execute(ApplyInterpretationCommand(confirmed=True))
+    loaded = apply_reviewed(service)
     removed = service.execute(RemoveFilesCommand(indices=[0]))
 
-    assert scan.ok is True
-    assert preview.ok is True
-    assert validated.ok is True
-    assert loaded.ok is True
     assert loaded.state.raw.count == 2
     assert removed.ok is True
     assert removed.diagnostics["success_count"] == 1
@@ -134,26 +132,28 @@ def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service):
     ]
 
 
-def test_update_metadata_persists_exact_subject_and_session_for_real_raw(
-    tmp_path, service
+@pytest.mark.parametrize(
+    "method,subject,session",
+    [("manual", "Sub001", "Ses01"), ("smart", "Sub002", "Ses02")],
+)
+def test_recording_metadata_persists_after_edit(
+    tmp_path, service, method, subject, session
 ):
     fif_path = write_synthetic_raw_fif(tmp_path)
     import_recording_through_interpretation(service, fif_path)
-
-    updated = service.execute(
-        UpdateMetadataCommand(index=0, subject="Sub001", session="Ses01")
+    command = (
+        UpdateMetadataCommand(index=0, subject=subject, session=session)
+        if method == "manual"
+        else ApplySmartParseCommand(
+            results={str(fif_path.resolve()): (subject, session)}
+        )
     )
-
-    assert updated.ok is True
+    updated = execute_ok(service, command)
     assert updated.diagnostics["success_count"] == 1
     assert updated.state.raw.metadata == [
-        {
-            "index": "0",
-            "file": fif_path.name,
-            "subject": "Sub001",
-            "session": "Ses01",
-        }
+        {"index": "0", "file": fif_path.name, "subject": subject, "session": session}
     ]
+    assert service.get_view_publication().state.raw == updated.state.raw
 
 
 def test_reset_session_clears_real_raw_data_and_downstream_state(tmp_path, service):
@@ -171,28 +171,6 @@ def test_reset_session_clears_real_raw_data_and_downstream_state(tmp_path, servi
     assert reset.state.epoch.available is False
     assert reset.state.dataset.available is False
     assert reset.state.training.has_model is False
-
-
-def test_apply_smart_parse_persists_exact_metadata_for_real_raw(tmp_path, service):
-    fif_path = write_synthetic_raw_fif(tmp_path)
-    import_recording_through_interpretation(service, fif_path)
-
-    parsed = service.execute(
-        ApplySmartParseCommand(
-            results={str(fif_path.resolve()): ("Sub002", "Ses02")},
-        )
-    )
-
-    assert parsed.ok is True
-    assert parsed.diagnostics["success_count"] == 1
-    assert parsed.state.raw.metadata == [
-        {
-            "index": "0",
-            "file": fif_path.name,
-            "subject": "Sub002",
-            "session": "Ses02",
-        }
-    ]
 
 
 def test_application_service_load_epoch_saved_split_workflow(tmp_path, service):
@@ -666,13 +644,7 @@ def test_data_interpretation_to_deferred_split_workflow_is_non_mocked(
                 "task": "motor-imagery",
             }
         },
-        "internal_event_selection": {
-            "label_event_codes": ["left", "right"],
-            "class_map": {"left": "left", "right": "right"},
-        },
-        "label_carrier": "embedded_events",
-        "event_roles": {"internal_events": "class cue"},
-        "class_map": {"1": "left", "2": "right"},
+        **motor_event_choices(),
     }
     preview_result = service.execute(
         PreviewInterpretationCommand(choices=recipe_choices),

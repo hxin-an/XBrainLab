@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.integration.data_interpretation_support import interval_choices, preview_bids
+from tests.integration.data_interpretation_support import (
+    execute_ok,
+    interval_choices,
+    normalize_z_score,
+    preview_bids,
+)
 from tests.interpretation_choices import event_value_choice, mixed_bids_recording
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     CreateEpochCommand,
-    PreprocessCommand,
-    PreprocessOperation,
     ReloadInterpretationRecipeCommand,
     SaveInterpretationRecipeCommand,
     ValidateInterpretationCommand,
@@ -29,6 +32,19 @@ def _mixed_event_decisions():
     }
 
 
+def _apply_and_check_recording(service):
+    applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+    assert applied.diagnostics["channels_apply"][0]["bad_channels"] == ["C4"]
+    raw = service.study.loaded_data_list[0].get_mne()
+    assert raw.info["bads"] == ["C4"]
+    assert set(raw.annotations.description) == {
+        "Left hand",
+        "Right hand",
+        "response/button_press",
+        "BAD_boundary/boundary",
+    }
+
+
 def test_save_reload_apply_epoch_preserves_event_value_truth(
     tmp_path: Path, service_factory
 ) -> None:
@@ -42,26 +58,12 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
             eeg, events, granularity="event", value_decisions=_mixed_event_decisions()
         ),
     )
-    validated = writer.execute(ValidateInterpretationCommand())
-    assert validated.ok
-    assert validated.diagnostics["validation_decision"]["decision"] == "safe"
-    action_items = validated.diagnostics["validation_decision"]["action_items"]
-    assert all(item["severity"] != "blocking" for item in action_items)
-    applied = writer.execute(ApplyInterpretationCommand(confirmed=True))
-    assert applied.ok
-    assert applied.diagnostics["channels_apply"][0]["bad_channels"] == ["C4"]
-    writer_raw = writer.study.loaded_data_list[0]
-    assert writer_raw.get_mne().info["bads"] == ["C4"]
-    assert set(writer_raw.get_mne().annotations.description) == {
-        "Left hand",
-        "Right hand",
-        "response/button_press",
-        "BAD_boundary/boundary",
-    }
-    saved = writer.execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
-    )
-    assert saved.ok
+    validated = execute_ok(writer, ValidateInterpretationCommand())
+    decision = validated.diagnostics["validation_decision"]
+    assert decision["decision"] == "safe"
+    assert all(item["severity"] != "blocking" for item in decision["action_items"])
+    _apply_and_check_recording(writer)
+    saved = execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe_path)))
     saved_decisions = saved.diagnostics["recipe"]["label_carrier_plan"][0][
         "value_decisions"
     ]
@@ -72,28 +74,15 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
     )
 
     reader = service_factory()
-    reloaded = reader.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
-    )
-    assert reloaded.ok
+    reload_recipe = ReloadInterpretationRecipeCommand(str(recipe_path))
+    reloaded = execute_ok(reader, reload_recipe)
     reloaded_plan = reloaded.diagnostics["candidate"]["label_carrier_plan"][0]
     assert reloaded_plan["value_decisions"] == saved_decisions
     assert reloaded_plan["value_decisions"]["boundary"]["role"] == "boundary"
-    reapplied = reader.execute(ApplyInterpretationCommand(confirmed=True))
-    assert reapplied.ok
-    reader_raw = reader.study.loaded_data_list[0]
-    assert reader_raw.get_mne().info["bads"] == ["C4"]
-    assert "BAD_boundary/boundary" in set(reader_raw.get_mne().annotations.description)
+    _apply_and_check_recording(reader)
 
-    preprocessed = reader.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        )
-    )
-    assert preprocessed.ok
-    epoch = reader.execute(CreateEpochCommand(t_min=0.0, t_max=0.2))
-    assert epoch.ok
+    normalize_z_score(reader)
+    epoch = execute_ok(reader, CreateEpochCommand(t_min=0.0, t_max=0.2))
     assert set(epoch.state.epoch.event_ids or {}) == {"Left hand", "Right hand"}
     handoff = epoch.state.interpretation.epoch_handoff
     assert handoff["default_epoch_events"] == ["Left hand", "Right hand"]
@@ -107,25 +96,20 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
         if row["keep_event"] is True and row["use_as_class"] is False
     } == {"button_press", "boundary"}
 
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0.5\t0\tleft\t1\n"
-        "1.5\t0\tnew_value\t2\n"
-        "2.5\t0\tbutton_press\t3\n"
-        "3.5\t0.2\tbad_segment\t4\n"
-        "4.5\t0\tboundary\t5\n",
-        encoding="utf-8",
-    )
-    changed = service_factory().execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
-    )
-    assert changed.ok
+    before = events.read_text(encoding="utf-8")
+    assert before.count("\tright\t") == 1
+    events.write_text(before.replace("\tright\t", "\tnew_value\t"), encoding="utf-8")
+    changed_session = service_factory()
+    changed = execute_ok(changed_session, reload_recipe)
     changed_candidate = changed.diagnostics["candidate"]
     assert changed.diagnostics["validation_decision"]["decision"] == "blocked"
     assert changed_candidate["label_carrier_plan"][0]["unresolved_values"] == [
         "new_value"
     ]
     assert any("right" in warning for warning in changed_candidate["warnings"])
+    blocked = changed_session.execute(ApplyInterpretationCommand(confirmed=True))
+    assert blocked.failed
+    assert not blocked.state.raw.loaded
 
 
 def test_confirmed_apply_cannot_override_unresolved_bids_values(
