@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -541,6 +542,48 @@ def test_application_operation_cancel_does_not_wait_for_command_lock() -> None:
         service.get_owned_operation(operation.operation_id).phase
         is OwnedWorkPhase.CANCELLED
     )
+
+
+@pytest.mark.parametrize("timeout", [0.0, 0.01])
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "registry",
+        "monitor",
+        "montage",
+        "preview",
+        "handoff",
+        "publication",
+        "delivery",
+        "saliency",
+    ],
+)
+def test_background_wait_counts_lock_contention(boundary, timeout):
+    service = ApplicationService(Study())
+    lock = {
+        "registry": service.owned_work._condition,
+        "monitor": service.training_operation_monitor._lock,
+        "montage": service.bids_montage_preparation._idle,
+        "preview": service.training_resource_preview._idle,
+        "handoff": service.training._terminal_handoff_lock,
+        "publication": service._command_lock,
+        "delivery": service.training_publications._condition,
+        "saliency": service.study.training_manager._training_pipeline_lock,
+    }[boundary]
+    wait = service.wait_for_background_tasks
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with lock:
+                pending = worker.submit(wait, timeout=timeout)
+                assert pending.result(timeout=1) is False
+                if boundary in {"saliency", "handoff"}:
+                    restart = worker.submit(
+                        service.training.wait_until_restart_safe, timeout=timeout
+                    )
+                    assert restart.result(timeout=1) is False
+            assert wait(timeout=1)
+    finally:
+        service.close()
 
 
 def test_application_background_idle_includes_owned_command_work() -> None:

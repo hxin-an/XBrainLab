@@ -8,7 +8,6 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from threading import current_thread
-from time import monotonic
 from typing import TYPE_CHECKING, Any, TypeGuard
 from weakref import ref
 
@@ -33,6 +32,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_exception_message,
     safe_exception_type_name,
 )
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 from XBrainLab.scripting.projection import check_script_recipe, project_python_script
 
 from . import evaluation_work, saliency_render_work
@@ -268,7 +268,7 @@ class ApplicationService(Observable):
             else:
                 # A direct Study change may predate attachment. Never sample a
                 # writer's staged data or wait on it with the runtime cache locked.
-                with self._try_study_lock() as acquired:
+                with try_lock(self._command_lock) as acquired:
                     if (
                         acquired
                         and not self.study._publication_deferred
@@ -489,19 +489,6 @@ class ApplicationService(Observable):
                 self.publication_lifecycle.reconcile_pending_saliency_terminal()
             return state
 
-    @contextmanager
-    def _try_study_lock(self, timeout: float = 0) -> Iterator[bool]:
-        """Bound the wait for live data. Callers choose their busy response."""
-        lock = self._command_lock
-        acquired = (
-            lock.acquire(timeout=timeout) if timeout else lock.acquire(blocking=False)
-        )
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                lock.release()
-
     def get_capabilities(self) -> CapabilityPolicy:
         """Return capabilities from one committed application publication."""
         return self.get_view_publication().effective_capabilities
@@ -515,7 +502,7 @@ class ApplicationService(Observable):
             and publication.state.visualization.montage_preparation_state != "pending"
         ):
             return publication
-        with self._try_study_lock() as acquired:
+        with try_lock(self._command_lock) as acquired:
             if not acquired:
                 return publication
             self._ensure_open()
@@ -620,7 +607,7 @@ class ApplicationService(Observable):
     ) -> Iterator[ApplicationViewPublication]:
         if not self._reserve_writer(writers):
             raise PreconditionError(_BUSY_MESSAGE)
-        with self._try_study_lock() as acquired:
+        with try_lock(self._command_lock) as acquired:
             if not acquired:
                 raise PreconditionError(_BUSY_MESSAGE)
             admission = self.shutdown_lifecycle.snapshot()
@@ -855,7 +842,7 @@ class ApplicationService(Observable):
         self, *, busy: str, changing: str, unavailable: str | None = None
     ) -> Iterator[None]:
         """Read one consistent application result without queuing behind a mutation."""
-        with self._try_study_lock() as acquired:
+        with try_lock(self._command_lock) as acquired:
             if acquired:
                 self._ensure_open()
                 if not self.study._application_mutating:
@@ -881,7 +868,7 @@ class ApplicationService(Observable):
     def get_epoch_dialog_context(self) -> EpochDialogContext:
         """Return one detached epoch setup bound to a committed publication."""
         # A click can coincide with a brief background publication commit.
-        with self._try_study_lock(_CONTEXT_READ_LOCK_WAIT_SECONDS) as acquired:
+        with try_lock(self._command_lock, _CONTEXT_READ_LOCK_WAIT_SECONDS) as acquired:
             if not acquired:
                 return EpochDialogContext.unavailable(
                     reason=(
@@ -912,7 +899,7 @@ class ApplicationService(Observable):
 
     def get_training_model_signal_context(self) -> dict[str, Any] | None:
         """Return detached epoch metadata used to admit model selections."""
-        with self._try_study_lock(_CONTEXT_READ_LOCK_WAIT_SECONDS) as acquired:
+        with try_lock(self._command_lock, _CONTEXT_READ_LOCK_WAIT_SECONDS) as acquired:
             if not acquired:
                 return None
             try:
@@ -1085,10 +1072,7 @@ class ApplicationService(Observable):
         training_handoff_generation: int | None = None,
     ) -> bool:
         """Wait within one timeout for headless reads or shutdown, never on the UI."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-
-        def remaining() -> float | None:
-            return None if deadline is None else max(0.0, deadline - monotonic())
+        remaining = wait_budget(timeout)
 
         montage = self.bids_montage_preparation
         if not (
@@ -1118,7 +1102,9 @@ class ApplicationService(Observable):
         # before retrying an unsuccessful reconciliation, even with an empty ledger.
         publications = self.training_publications
         runtime = self.training_runtime
-        reconciled = self.publication_lifecycle.publish_training_terminal_state()
+        reconciled = self.publication_lifecycle.publish_training_terminal_state(
+            timeout=remaining()
+        )
         if not (
             publications.wait_for_training_delivery(timeout=remaining())
             and runtime.wait_for_saliency_job(timeout=remaining())
@@ -1130,8 +1116,8 @@ class ApplicationService(Observable):
             and publications.wait_for_saliency_delivery(timeout=remaining())
         ):
             return False
-        return (
-            reconciled or self.publication_lifecycle.publish_training_terminal_state()
+        return reconciled or self.publication_lifecycle.publish_training_terminal_state(
+            timeout=remaining()
         )
 
     def _execute_query(
@@ -1141,7 +1127,7 @@ class ApplicationService(Observable):
         queries = self.query_state_commands
         query = str(command.query or "state").lower()
         published = queries.is_published(query)
-        read = nullcontext(True) if published else self._try_study_lock()
+        read = nullcontext(True) if published else try_lock(self._command_lock)
         with read as ready:
             if not ready or (not published and self.study._application_mutating):
                 return queries.rejected_read(
@@ -1401,7 +1387,7 @@ class ApplicationService(Observable):
     def _enter_command_boundary(self, scope: ExitStack, access: CommandAccess) -> bool:
         """Only a reserved writer may wait for an in-flight reader."""
         if access == "query":
-            if not scope.enter_context(self._try_study_lock()):
+            if not scope.enter_context(try_lock(self._command_lock)):
                 return False
         else:
             scope.enter_context(self._command_lock)

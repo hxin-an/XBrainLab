@@ -15,6 +15,7 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
 )
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 from .post_training_saliency import (
     PostCommandSaliencyNotificationBoundary,
@@ -205,10 +206,11 @@ class TrainingPublicationLifecycleCoordinator:
 
     def wait_for_training_delivery(self, timeout: float | None = None) -> bool:
         """Observe the active pass and delayed attempts without restarting either."""
-        with self._condition:
-            idle = self._condition.wait_for(
+        remaining = wait_budget(timeout)
+        with try_lock(self._condition, remaining()) as acquired:
+            idle = acquired and self._condition.wait_for(
                 lambda: not self._training_draining and not self._retry_running,
-                timeout=timeout,
+                timeout=remaining(),
             )
             return idle and not self._training_pending
 

@@ -13,6 +13,7 @@ from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
 )
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 from .application_shutdown_lifecycle import ApplicationShutdownLifecycleCoordinator
 from .post_training_saliency import (
@@ -265,16 +266,21 @@ class ApplicationPublicationLifecycle:
     def publish_training_terminal_state(
         self,
         *_args: Any,
+        timeout: float | None = None,
         **_kwargs: Any,
     ) -> bool:
         """Commit terminal training truth from the backend monitor thread."""
+        remaining = wait_budget(timeout)
         try:
-            with self._command_lock:
-                if self._study._application_mutating:
+            with try_lock(self._command_lock, remaining()) as acquired:
+                if not acquired or self._study._application_mutating:
                     return False
-                state = self._views.refresh_strict()
-                publication = self._views.committed()
-                event = self._terminal_event(publication, state)
+                with self._training_events.try_pipeline_read(remaining()) as ready:
+                    if not ready:
+                        return False
+                    state = self._views.refresh_strict()
+                    publication = self._views.committed()
+                    event = self._terminal_event(publication, state)
         except Exception:
             logger.exception("Could not publish terminal training state")
             return False

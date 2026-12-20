@@ -12,6 +12,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
+
 from ..exceptions import (
     SaliencyCancellationTimeoutError,
     SaliencyRecomputationResourceError,
@@ -1173,10 +1175,7 @@ class TrainingManager:
         cleanup_only: _SaliencyWorker | None = None,
     ) -> bool:
         """Use one deadline across preparation, worker handoff, and cleanup."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-
-        def remaining() -> float | None:
-            return None if deadline is None else max(0.0, deadline - monotonic())
+        remaining = wait_budget(timeout)
 
         def ready() -> bool:
             # A successor already waits for this preparation to return.
@@ -1196,8 +1195,8 @@ class TrainingManager:
             )
 
         while True:
-            with self._training_pipeline_lock:
-                if not self._training_pipeline_lock.wait_for(
+            with self.try_pipeline_read(remaining()) as acquired:
+                if not acquired or not self._training_pipeline_lock.wait_for(
                     ready, timeout=remaining()
                 ):
                     return False
@@ -1223,6 +1222,10 @@ class TrainingManager:
         self.saliency_params = params
 
     # --- State Queries ---
+
+    def try_pipeline_read(self, timeout: float | None) -> AbstractContextManager[bool]:
+        """Bound entry into short, reentrant pipeline reads."""
+        return try_lock(self._training_pipeline_lock, timeout)
 
     def capture_training_read_boundary(self) -> TrainingReadBoundary:
         """Capture trainer identity and generation under the lifecycle lock."""

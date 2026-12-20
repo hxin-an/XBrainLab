@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from threading import Condition, RLock, Thread, current_thread
-from time import monotonic
 from typing import Any, cast
 
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.public_diagnostics import public_exception_message
+from XBrainLab.backend.utils.waiting import wait_budget
 
 from .bids_montage_preparation import (
     BidsMontageRecordingRequest,
@@ -469,7 +469,7 @@ class BidsMontagePreparationCoordinator:
 
     def close(self, timeout: float | None = 2.0) -> bool:
         """Fence and join the owned non-daemon parser worker within a bound."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+        remaining = wait_budget(timeout)
         with self._idle:
             if not self._closed:
                 self._closed = True
@@ -480,8 +480,7 @@ class BidsMontagePreparationCoordinator:
                 self._idle.notify_all()
             worker = self._worker
         if worker is not None and worker is not current_thread() and worker.is_alive():
-            remaining = None if deadline is None else max(0.0, deadline - monotonic())
-            worker.join(timeout=remaining)
+            worker.join(timeout=remaining())
         with self._idle:
             worker = self._worker
             if worker is not None and not worker.is_alive():

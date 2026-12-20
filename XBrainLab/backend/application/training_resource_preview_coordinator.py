@@ -6,8 +6,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from secrets import token_urlsafe
 from threading import Condition, Event, Thread, current_thread
-from time import monotonic
 from typing import Any
+
+from XBrainLab.backend.utils.waiting import wait_budget
 
 from .commands import ConfigureTrainingCommand
 from .errors import PreconditionError
@@ -187,12 +188,11 @@ class TrainingResourcePreviewCoordinator:
     def close(self, timeout: float | None = 2.0) -> bool:
         """Fence and join the owned non-daemon worker within a bounded wait."""
         self.begin_close()
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+        remaining = wait_budget(timeout)
         with self._idle:
             worker = self._worker
         if worker is not None and worker is not current_thread():
-            remaining = None if deadline is None else max(0.0, deadline - monotonic())
-            worker.join(timeout=remaining)
+            worker.join(timeout=remaining())
         with self._idle:
             if self._worker is not None and not self._worker.is_alive():
                 self._worker = None

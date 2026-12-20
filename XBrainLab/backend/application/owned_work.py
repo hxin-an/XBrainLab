@@ -16,6 +16,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_diagnostic_text,
     public_exception_message,
 )
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 _MAX_RETAINED_TERMINAL_OPERATIONS = 256
 
@@ -111,10 +112,9 @@ def wait_for_work_idle(
     timeout: float | None,
 ) -> bool:
     """Check ownership under its lock and include lock contention in the timeout."""
-    deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-    with condition:
-        remaining = None if deadline is None else max(0.0, deadline - monotonic())
-        return condition.wait_for(is_idle, timeout=remaining)
+    remaining = wait_budget(timeout)
+    with try_lock(condition, remaining()) as acquired:
+        return acquired and condition.wait_for(is_idle, timeout=remaining())
 
 
 class OwnedWorkRegistry:

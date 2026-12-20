@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from threading import Lock, Thread, current_thread
-from time import monotonic
 
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
@@ -12,6 +11,7 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
 )
 from XBrainLab.backend.utils.public_diagnostics import public_exception_message
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 from .application_shutdown_lifecycle import ApplicationShutdownSnapshot
 from .owned_work import (
@@ -82,21 +82,21 @@ class TrainingOperationMonitor:
 
     def wait_until_idle(self, *, timeout: float | None) -> bool:
         """Join monitor threads before reporting application idleness."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+        remaining = wait_budget(timeout)
         caller = current_thread()
+        monitor = None
         while True:
-            with self._lock:
-                if caller in self._threads:
+            with try_lock(self._lock, remaining()) as acquired:
+                if not acquired or caller in self._threads:
                     return False
-                monitor = next(iter(self._threads), None)
-            if monitor is None:
-                return True
-            remaining = None if deadline is None else max(0.0, deadline - monotonic())
-            monitor.join(timeout=remaining)
+                if monitor is not None:
+                    self._threads.discard(monitor)
+                if not self._threads:
+                    return True
+                monitor = next(iter(self._threads))
+            monitor.join(timeout=remaining())
             if monitor.is_alive():
                 return False
-            with self._lock:
-                self._threads.discard(monitor)
 
     def _start(
         self,

@@ -7,6 +7,7 @@ import pytest
 from XBrainLab.backend.application import ApplicationService
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.lifecycle import TrainingStateService
+from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
@@ -33,6 +34,7 @@ class _Trainer(Trainer):
 
 class _TrainingStudy:
     def __init__(self, trace: list[str]) -> None:
+        self.training_manager = TrainingManager()
         self.trace = trace
         self.running = False
         self.trainer = _Trainer()

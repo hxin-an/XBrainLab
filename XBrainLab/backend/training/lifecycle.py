@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread, Timer, current_thread
-from time import monotonic
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
 
 from XBrainLab.backend.training.state import (
@@ -17,14 +17,18 @@ from XBrainLab.backend.training.state import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 if TYPE_CHECKING:
     from XBrainLab.backend.dataset.epochs import Epochs
+    from XBrainLab.backend.training.manager import TrainingManager
     from XBrainLab.backend.training.trainer import Trainer
 
 
 class TrainingStudyPort(Protocol):
     """Study state and mutations required by training product operations."""
+
+    training_manager: TrainingManager
 
     @property
     def trainer(self) -> Trainer | None: ...
@@ -331,27 +335,31 @@ class TrainingStateService(Observable):
         *,
         timeout: float | None = None,
     ) -> bool:
-        with self._terminal_handoff_lock:
+        remaining = wait_budget(timeout)
+        with try_lock(self._terminal_handoff_lock, remaining()) as acquired:
+            if not acquired:
+                return False
             if generation is None:
                 generation = next(reversed(self._terminal_handoffs), 0)
             if generation == 0:
                 return True
             handoff = self._terminal_handoffs.get(generation)
-        return handoff is not None and handoff.wait(timeout)
+        return handoff is not None and handoff.wait(remaining())
+
+    def try_pipeline_read(self, timeout: float | None) -> AbstractContextManager[bool]:
+        """Check the training pipeline without waiting past a caller's deadline."""
+        return self._study.training_manager.try_pipeline_read(timeout)
 
     def wait_until_restart_safe(self, *, timeout: float | None = None) -> bool:
         """Wait until terminal publication and its monitor have both retired."""
-        if self._study.is_training():
-            return False
+        remaining = wait_budget(timeout)
+        with self.try_pipeline_read(remaining()) as acquired:
+            if not acquired or self._study.is_training():
+                return False
 
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-
-        def remaining() -> float | None:
-            if deadline is None:
-                return None
-            return max(0.0, deadline - monotonic())
-
-        with self._terminal_handoff_lock:
+        with try_lock(self._terminal_handoff_lock, remaining()) as acquired:
+            if not acquired:
+                return False
             handoff = self._pending_handoff_locked()
         if handoff is not None and not handoff.wait(remaining()):
             return False
