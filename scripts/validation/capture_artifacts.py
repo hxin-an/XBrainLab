@@ -115,6 +115,23 @@ def capture_widget_scope(app: QApplication, widget: _Widget) -> Iterator[_Widget
         dispose_capture_widget(app, widget)
 
 
+def artist_bounds(
+    bounds: Any, width: float, height: float, *, tolerance: float, precision: int
+) -> dict[str, float | bool]:
+    """Decide clipping on original Matplotlib pixels before rounding the evidence."""
+    x0, y0, x1, y1 = bounds.x0, bounds.y0, bounds.x1, bounds.y1
+    return {
+        "x0": round(float(x0), precision),
+        "y0": round(float(y0), precision),
+        "x1": round(float(x1), precision),
+        "y1": round(float(y1), precision),
+        "clipped": not (
+            -tolerance <= x0 <= x1 <= width + tolerance
+            and -tolerance <= y0 <= y1 <= height + tolerance
+        ),
+    }
+
+
 def qt_physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
     """Match Qt's positive rounding for backing-store dimensions."""
     return max(int(logical_size * device_pixel_ratio + 0.5), 1)

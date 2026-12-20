@@ -1,6 +1,7 @@
 import hashlib
 import json
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -9,10 +10,11 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PIL import Image
-from PyQt6.QtCore import QTimer
-from PyQt6.QtGui import QColor, QPixmap
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -54,6 +56,7 @@ from scripts.validation.capture_visualization_render_walkthrough import (
     validate_visualization_render_payload,
 )
 from XBrainLab.backend.application import (
+    ApplicationStateSnapshot,
     ApplyMontageCommand,
     SaliencyCommand,
     TrainCommand,
@@ -237,13 +240,23 @@ def test_capture_saliency_uses_explicit_panel_action_and_waits_for_terminal(
             )
             return InteractionOutcome.accepted("Saliency computation started.")
 
-    def snapshot():
-        ready = button.property("operationPhase") == "completed"
-        return {"visualization": {"saliency_available": ready}}
+    class Service:
+        # The panel can finish before the saliency publication arrives.
+        completed_polls = 0
+
+        def get_state(self):
+            if button.property("operationPhase") == "completed":
+                self.completed_polls += 1
+            state = ApplicationStateSnapshot.empty()
+            return replace(
+                state,
+                visualization=replace(
+                    state.visualization, saliency_available=self.completed_polls >= 2
+                ),
+            )
 
     panel = Panel()
-    service = SimpleNamespace(get_state=lambda: SimpleNamespace(to_dict=snapshot))
-    evidence = _compute_saliency_for_capture(qapp, panel, service, timeout_seconds=1)
+    evidence = _compute_saliency_for_capture(qapp, panel, Service(), timeout_seconds=1)
 
     assert panel.compute_calls == 1
     assert evidence == {
@@ -453,17 +466,10 @@ def test_native_framebuffer_composite_places_render_in_plotter_geometry() -> Non
     assert image.getpixel((60, 40)) == (180, 70, 45)
 
 
-class _FramebufferCanvas(QWidget):
-    def draw(self) -> None:
-        return None
-
-    def buffer_rgba(self) -> np.ndarray:
-        frame = np.zeros((60, 160, 4), dtype=np.uint8)
-        frame[:, :, 0] = 180
-        frame[:, :, 1] = 70
-        frame[:, :, 2] = 45
-        frame[:, :, 3] = 255
-        return frame
+@pytest.fixture
+def capture_canvas(qapp):
+    """Render the same distinct RGB surface through the real QtAgg backend."""
+    return FigureCanvasQTAgg(Figure(figsize=(2, 2), dpi=80, facecolor="#b4462d"))
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -471,6 +477,7 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     qapp,
     tmp_path,
     fallback,
+    capture_canvas,
     monkeypatch,
 ) -> None:
     window = QMainWindow()
@@ -479,16 +486,17 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     header = QLabel("Visualization shell")
     header.setStyleSheet("background: rgb(40, 45, 50); color: white;")
     header.setFixedHeight(30)
-    canvas = _FramebufferCanvas()
+    canvas = capture_canvas
+    # A widget grab includes this child, but an Agg framebuffer cannot.
+    overlay = QWidget(canvas)
+    overlay.setGeometry(20, 20, 140, 120)
+    overlay.setStyleSheet("background: rgb(160, 80, 55);")
     if fallback:
 
         def released():
             raise RuntimeError("renderer was released")
 
         monkeypatch.setattr(canvas, "buffer_rgba", released)
-        canvas.setStyleSheet("background: rgb(160, 80, 55);")
-    else:
-        canvas.setStyleSheet("background: rgb(16, 18, 20);")
     canvas.setMinimumSize(160, 160)
     footer = QLabel("Application status")
     footer.setStyleSheet("background: rgb(35, 40, 45); color: white;")
@@ -518,16 +526,16 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
         assert image.getpixel((20, 15)) != expected
 
 
-@pytest.mark.parametrize("missing_scrollbar", [False, True])
+@pytest.mark.parametrize("fault", ["none", "missing_scrollbar", "shell_error"])
 def test_matplotlib_window_capture_preserves_scroll_area_canvas(
-    qapp, tmp_path, monkeypatch, missing_scrollbar
+    qapp, tmp_path, monkeypatch, fault, capture_canvas
 ) -> None:
+    canvas = capture_canvas
     window = QMainWindow()
     content = QWidget()
     layout = QHBoxLayout(content)
     scroll_area = QScrollArea()
     scroll_area.setWidgetResizable(False)
-    canvas = _FramebufferCanvas()
     canvas.setFixedSize(460, 380)
     scroll_area.setWidget(canvas)
     sidebar = QLabel("Sidebar")
@@ -552,11 +560,15 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     capture_window = capture_script._grab_window
 
     def observe_capture(*args, **kwargs):
+        assert scroll_area.widget() is canvas
+        assert not canvas.isVisible()
         captured_scroll.append((horizontal.value(), vertical.value()))
+        if fault == "shell_error":
+            raise RuntimeError("lost capture surface")
         return capture_window(*args, **kwargs)
 
     monkeypatch.setattr(capture_script, "_grab_window", observe_capture)
-    if missing_scrollbar:
+    if fault == "missing_scrollbar":
         monkeypatch.setattr(scroll_area, "horizontalScrollBar", lambda: None)
     capture_code = _capture_matplotlib_window(
         window,
@@ -565,12 +577,13 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
         canvas_geometry=geometry,
     )
 
-    assert captured_scroll == ([] if missing_scrollbar else [(33, 47)])
-    assert capture_code == (3 if missing_scrollbar else 0)
+    assert captured_scroll == ([] if fault == "missing_scrollbar" else [(33, 47)])
+    assert capture_code == (0 if fault == "none" else 3)
     assert (horizontal.value(), vertical.value()) == (33, 47)
     assert scroll_area.widget() is canvas
     assert canvas.isVisible()
-    if missing_scrollbar:
+    assert not canvas.sizePolicy().retainSizeWhenHidden()
+    if fault != "none":
         assert not screenshot.exists()
         return
     with Image.open(screenshot) as image:
@@ -918,13 +931,25 @@ def test_validate_visualization_payload_requires_clean_shutdown(payload, shutdow
     )
 
 
-def test_validate_visualization_payload_requires_explicit_compute_terminal(payload):
-    payload["saliency_compute"] = {
-        "ok": False,
-        "action_status": "accepted",
-        "operation_phase": "pending",
-        "saliency_available": False,
-    }
+@pytest.mark.parametrize(
+    "change",
+    [
+        {
+            "ok": False,
+            "action_status": "accepted",
+            "operation_phase": "pending",
+            "saliency_available": False,
+        },
+        {"ok": False},
+        {"action_status": "rejected"},
+        {"operation_phase": "pending"},
+        {"saliency_available": False},
+    ],
+)
+def test_validate_visualization_payload_requires_explicit_compute_terminal(
+    payload, change
+):
+    payload["saliency_compute"].update(change)
 
     assert (
         _rejection(payload) == "The visible Compute Saliency action did not complete."
@@ -1527,22 +1552,23 @@ def test_matplotlib_layout_evidence_detects_clipped_axis_label():
 
 def test_qt_window_capture_writes_opaque_rgb(qapp, tmp_path):
     path = tmp_path / "qt-capture.png"
-    pixmap = QPixmap(24, 16)
-    pixmap.fill(QColor(45, 45, 45, 127))
-    window = SimpleNamespace(
-        ensurePolished=lambda: None,
-        update=lambda: None,
-        repaint=lambda: None,
-        grab=lambda: pixmap,
-    )
-    assert not capture_script._capture_qt_window(cast(Any, window), path)
+
+    class TranslucentWindow(QWidget):
+        def paintEvent(self, event):
+            with QPainter(self) as painter:
+                painter.fillRect(self.rect(), QColor(45, 45, 45, 127))
+
+    window = TranslucentWindow()
+    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    window.resize(24, 16)
+    source = window.grab().toImage()
+    pixel = source.pixelColor(0, 0)
+    assert pixel.alpha() == 127
+    assert not capture_script._capture_qt_window(window, path)
     with Image.open(path) as normalized:
         assert normalized.mode == "RGB"
-        assert normalized.size == (24, 16)
-        assert (
-            normalized.getpixel((0, 0))
-            == pixmap.toImage().pixelColor(0, 0).getRgb()[:3]
-        )
+        assert normalized.size == (source.width(), source.height())
+        assert normalized.getpixel((0, 0)) == pixel.getRgb()[:3]
 
 
 def test_failed_capture_does_not_publish_an_older_screenshot(tmp_path):

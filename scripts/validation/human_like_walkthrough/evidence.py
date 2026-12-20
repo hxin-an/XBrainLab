@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.validation.capture_artifacts import (
+    artist_bounds,
     qt_action_text,
     qt_control_text,
     qt_pixel_bounds,
@@ -382,6 +383,40 @@ def _evaluation_scroll_reachability(
     }
 
 
+def _matrix_labels(figure, renderer) -> Iterator[dict[str, Any]]:
+    matrix = next(
+        (axis for axis in figure.axes if "confusion" in str(axis.get_title()).lower()),
+        figure.axes[0],
+    )
+    for role, labels in (
+        ("x_tick", matrix.get_xticklabels()),
+        ("y_tick", matrix.get_yticklabels()),
+        ("x_axis", (matrix.xaxis.label,)),
+        ("y_axis", (matrix.yaxis.label,)),
+        ("title", (matrix.title,)),
+    ):
+        for label in labels:
+            text = " ".join(str(label.get_text() or "").split())
+            if not text or not label.get_visible():
+                continue
+            bounds = label.get_window_extent(renderer=renderer)
+            x, y = label.get_transform().transform(label.get_position())
+            yield {
+                "text": text,
+                "role": role,
+                **artist_bounds(
+                    bounds,
+                    figure.bbox.width,
+                    figure.bbox.height,
+                    tolerance=0,
+                    precision=2,
+                ),
+                "anchor_x": round(float(x), 2),
+                "anchor_y": round(float(y), 2),
+                "rotation": round(float(label.get_rotation()), 2),
+            }
+
+
 def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
     """Measure responsive layout and all confusion-matrix decorations."""
     panel = getattr(window, "evaluation_panel", None)
@@ -397,16 +432,7 @@ def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
         }
 
     canvas.draw()
-    renderer = canvas.get_renderer()
-    matrix_axes = next(
-        (
-            axes
-            for axes in figure.axes
-            if "confusion" in str(axes.get_title() or "").lower()
-        ),
-        figure.axes[0] if figure.axes else None,
-    )
-    if matrix_axes is None:
+    if not figure.axes:
         return {
             "available": False,
             "fully_visible": False,
@@ -414,60 +440,26 @@ def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
             "labels": [],
         }
 
+    renderer = canvas.get_renderer()
     figure_width = float(figure.bbox.width)
     figure_height = float(figure.bbox.height)
-    rows: list[dict[str, Any]] = []
-
-    def record_label(label: Any, role: str) -> None:
-        text = " ".join(str(label.get_text() or "").split())
-        if not text or not label.get_visible():
-            return
-        bounds = label.get_window_extent(renderer=renderer)
-        anchor = label.get_transform().transform(label.get_position())
-        clipped = bool(
-            bounds.x0 < 0
-            or bounds.y0 < 0
-            or bounds.x1 > figure_width
-            or bounds.y1 > figure_height
-        )
-        rows.append(
-            {
-                "text": text,
-                "role": role,
-                "x0": round(float(bounds.x0), 2),
-                "x1": round(float(bounds.x1), 2),
-                "y0": round(float(bounds.y0), 2),
-                "y1": round(float(bounds.y1), 2),
-                "anchor_x": round(float(anchor[0]), 2),
-                "anchor_y": round(float(anchor[1]), 2),
-                "rotation": round(float(label.get_rotation()), 2),
-                "clipped": clipped,
-            }
-        )
-
-    for label in matrix_axes.get_xticklabels():
-        record_label(label, "x_tick")
-    for label in matrix_axes.get_yticklabels():
-        record_label(label, "y_tick")
-    record_label(matrix_axes.xaxis.label, "x_axis")
-    record_label(matrix_axes.yaxis.label, "y_axis")
-    record_label(matrix_axes.title, "title")
-
+    rows = list(_matrix_labels(figure, renderer))
     x_tick_rows = sorted(
         (row for row in rows if row["role"] == "x_tick"),
         key=lambda row: float(row["x0"]),
     )
     overlapping_x_ticks = _overlapping_x_tick_labels(x_tick_rows)
-    axes_outside_figure = []
-    for index, axes in enumerate(figure.axes):
-        bounds = axes.get_window_extent(renderer=renderer)
-        if (
-            bounds.x0 < -1
-            or bounds.y0 < -1
-            or bounds.x1 > figure_width + 1
-            or bounds.y1 > figure_height + 1
-        ):
-            axes_outside_figure.append(index)
+    axes_outside_figure = [
+        index
+        for index, axis in enumerate(figure.axes)
+        if artist_bounds(
+            axis.get_window_extent(renderer=renderer),
+            figure_width,
+            figure_height,
+            tolerance=1,
+            precision=2,
+        )["clipped"]
+    ]
 
     chart_tabs = getattr(panel, "chart_tabs", None)
     charts_container = getattr(panel, "charts_container", None)
@@ -486,13 +478,9 @@ def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
     content_readable = (
         bool(rows)
         and canvas_size_ok
-        and not (
-            clipped_labels
-            or overlapping_x_ticks
-            or axes_outside_figure
-            or not responsive_layout_ok
-            or not aggregate_info["fully_readable"]
-        )
+        and responsive_layout_ok
+        and aggregate_info["fully_readable"]
+        and not (clipped_labels or overlapping_x_ticks or axes_outside_figure)
     )
     # Figure bounds include content outside the visible scroll viewport. A
     # complete offscreen canvas is not proof of a complete screenshot.

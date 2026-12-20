@@ -690,16 +690,9 @@ def _training_rows(
     return rows, buttons, issues
 
 
-def _observe_training_setting_geometry(
-    dialog: TrainingSettingDialog,
-    *,
-    font_scale: float,
+def _early_stopping_geometry(
+    dialog: TrainingSettingDialog, content_ancestor: QWidget
 ) -> dict[str, Any]:
-    content_scroll, scroll_bar = _training_scroll_controls(dialog)
-    scroll_bar.setValue(scroll_bar.maximum())
-    QApplication.processEvents()
-    content_ancestor = dialog.content_widget or dialog
-    rows, set_button_rects, issues = _training_rows(dialog, content_ancestor)
     early_stopping = dialog.early_stopping_check
     if early_stopping is None:
         raise RuntimeError("Training Setting Early stopping control is missing.")
@@ -720,6 +713,12 @@ def _observe_training_setting_geometry(
         raise RuntimeError(
             "Training Setting Early stopping control is hidden or clipped."
         )
+    return early_stop
+
+
+def _training_footer_geometry(
+    dialog: TrainingSettingDialog, content_scroll: QScrollArea
+) -> dict[str, Any]:
     button_box = dialog.findChild(QDialogButtonBox)
     if button_box is None:
         raise RuntimeError("Training Setting footer button box is missing.")
@@ -753,6 +752,21 @@ def _observe_training_setting_geometry(
         and not footer["buttons_overlap"]
         and footer["below_content"]
     )
+    return footer
+
+
+def _observe_training_setting_geometry(
+    dialog: TrainingSettingDialog,
+    *,
+    font_scale: float,
+) -> dict[str, Any]:
+    content_scroll, scroll_bar = _training_scroll_controls(dialog)
+    scroll_bar.setValue(scroll_bar.maximum())
+    QApplication.processEvents()
+    content_ancestor = dialog.content_widget or dialog
+    rows, set_button_rects, issues = _training_rows(dialog, content_ancestor)
+    early_stop = _early_stopping_geometry(dialog, content_ancestor)
+    footer = _training_footer_geometry(dialog, content_scroll)
     note = dialog.resource_preview_note
     if note is None:
         raise RuntimeError("Training Setting resource preview UI is unavailable.")

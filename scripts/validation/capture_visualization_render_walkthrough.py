@@ -39,14 +39,13 @@ from PyQt6.QtCore import QRect, QSignalBlocker, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QLabel,
-    QLayout,
     QMessageBox,
     QScrollArea,
-    QScrollBar,
     QWidget,
 )
 
 from scripts.validation.capture_artifacts import (
+    artist_bounds,
     capture_parser,
     collect_source_identity,
     image_is_nearly_black,
@@ -72,6 +71,7 @@ from scripts.validation.ui_navigation import (
     shutdown_evidence_is_clean,
 )
 from XBrainLab.backend.application import (
+    ApplicationService,
     ApplyMontageCommand,
     ConfigureTrainingCommand,
     EvaluateCommand,
@@ -413,7 +413,7 @@ def _capture_visualization(
 
 def _prepare_tiny_trained_state(
     app: QApplication,
-    service: Any,
+    service: ApplicationService,
     training_output_dir: Path,
     timeout_seconds: int,
     started_at: float,
@@ -443,19 +443,15 @@ def _prepare_tiny_trained_state(
             return False
 
     while time.monotonic() - started_at < timeout_seconds:
-        state = service.get_state().to_dict()
-        training = _section(state, "training")
-        evaluation = _section(state, "evaluation")
-        visualization = _section(state, "visualization")
-        if training.get("has_trainer") and not training.get("is_running"):
+        state = service.get_state()
+        training = state.training
+        if training.has_trainer and not training.is_running:
             payload["training"].update(
-                {
-                    "finished_run_count": training.get("finished_run_count"),
-                    "metrics_available": evaluation.get("metrics_available"),
-                    "saliency_available": visualization.get("saliency_available"),
-                },
+                finished_run_count=training.finished_run_count,
+                metrics_available=state.evaluation.metrics_available,
+                saliency_available=state.visualization.saliency_available,
             )
-            return int(training.get("finished_run_count") or 0) >= 1
+            return training.finished_run_count >= 1
         app.processEvents()
         time.sleep(0.5)
     payload["failure_reason"] = f"Timed out after {timeout_seconds} seconds."
@@ -595,10 +591,18 @@ def _capture_polls(app: QApplication, timeout_seconds: float) -> Iterator[None]:
         time.sleep(0.01)
 
 
+def _saliency_completed(action: str, phase: str, available: bool) -> bool:
+    return (
+        action in ("accepted", "completed")
+        and phase == "completed"
+        and available is True
+    )
+
+
 def _compute_saliency_for_capture(
     app: QApplication,
     panel: Any,
-    service: Any,
+    service: ApplicationService,
     *,
     timeout_seconds: int,
 ) -> dict[str, Any]:
@@ -618,13 +622,12 @@ def _compute_saliency_for_capture(
         return evidence
 
     for _ in _capture_polls(app, timeout_seconds):
-        state = service.get_state().to_dict()
-        available = bool(_section(state, "visualization").get("saliency_available"))
+        available = service.get_state().visualization.saliency_available
         phase = str(button.property("operationPhase") or "")
         evidence.update(operation_phase=phase, saliency_available=available)
         if phase in {"cancelled", "failed"}:
             break
-        if phase == "completed" and available:
+        if _saliency_completed(action_status, phase, available):
             evidence["ok"] = True
             break
     return evidence
@@ -1013,31 +1016,15 @@ def _matplotlib_layout_evidence(fig: Any, canvas: Any) -> dict[str, Any]:
     canvas.draw()
     renderer = canvas.get_renderer()
     width, height = canvas.get_width_height()
-    tolerance = 2.0
-    axes_bounds: list[dict[str, float | int | bool]] = []
-    clipped_axes: list[int] = []
-    for index, axis in enumerate(list(getattr(fig, "axes", []) or [])):
-        bounds = axis.get_tightbbox(renderer)
-        if bounds is None:
-            continue
-        clipped = bool(
-            bounds.x0 < -tolerance
-            or bounds.y0 < -tolerance
-            or bounds.x1 > float(width) + tolerance
-            or bounds.y1 > float(height) + tolerance
-        )
-        axes_bounds.append(
-            {
-                "axis": index,
-                "x0": round(float(bounds.x0), 3),
-                "y0": round(float(bounds.y0), 3),
-                "x1": round(float(bounds.x1), 3),
-                "y1": round(float(bounds.y1), 3),
-                "clipped": clipped,
-            }
-        )
-        if clipped:
-            clipped_axes.append(index)
+    axes_bounds = [
+        {
+            "axis": index,
+            **artist_bounds(bounds, width, height, tolerance=2, precision=3),
+        }
+        for index, axis in enumerate(getattr(fig, "axes", None) or ())
+        if (bounds := axis.get_tightbbox(renderer)) is not None
+    ]
+    clipped_axes = [row["axis"] for row in axes_bounds if row["clipped"]]
     reason = (
         f"axes {', '.join(str(index) for index in clipped_axes)} extend beyond the canvas"
         if clipped_axes
@@ -1356,7 +1343,12 @@ def _workflow_failure(payload: dict[str, Any]) -> str:
         return "Evaluation metrics were not available after tiny training."
     # Training now finishes with metric-only evaluation. The walkthrough must
     # exercise the same explicit Compute Saliency action as the visible panel.
-    if not (payload.get("saliency_compute") or {}).get("ok"):
+    compute = _section(payload, "saliency_compute")
+    if compute.get("ok") is not True or not _saliency_completed(
+        compute.get("action_status", ""),
+        compute.get("operation_phase", ""),
+        compute.get("saliency_available", False),
+    ):
         return "The visible Compute Saliency action did not complete."
 
     app_visualize = payload.get("application_visualize") or {}
@@ -1660,8 +1652,8 @@ def _capture_matplotlib_window(
 
     WSLg can return an all-black native-window framebuffer, while QTAgg child
     painting can escape its widget geometry during recursive QWidget capture.
-    Replacing the canvas with a same-size placeholder prevents that child paint
-    from obscuring the surrounding application shell.
+    Hide the canvas while retaining its allocation so its native paint cannot
+    obscure the surrounding application shell.
     """
     if canvas is None or canvas_geometry.get("ok") is False:
         print("Matplotlib canvas geometry is unavailable.", file=sys.stderr)
@@ -1691,20 +1683,18 @@ def _capture_matplotlib_window(
     parent = canvas.parentWidget()
     layout = parent.layout() if parent is not None else None
     scroll_area = _canvas_scroll_area(canvas)
-    owner: QLayout | QScrollArea
-    if scroll_area is not None:
-        owner = scroll_area
-    elif layout is not None and layout.indexOf(canvas) >= 0:
-        owner = layout
+    positions = ()
+    if scroll_area is None:
+        if layout is None or layout.indexOf(canvas) < 0:
+            print(
+                "Matplotlib canvas is not owned by a visible Qt layout.",
+                file=sys.stderr,
+            )
+            return 3
     else:
-        print("Matplotlib canvas is not owned by a visible Qt layout.", file=sys.stderr)
-        return 3
-
-    scroll_positions: tuple[tuple[QScrollBar, int], ...] = ()
-    if isinstance(owner, QScrollArea):
-        viewport = owner.viewport()
-        horizontal = owner.horizontalScrollBar()
-        vertical = owner.verticalScrollBar()
+        viewport = scroll_area.viewport()
+        horizontal = scroll_area.horizontalScrollBar()
+        vertical = scroll_area.verticalScrollBar()
         if viewport is None or horizontal is None or vertical is None:
             print(
                 "Scrollable Matplotlib canvas has incomplete controls.", file=sys.stderr
@@ -1714,7 +1704,7 @@ def _capture_matplotlib_window(
         canvas_width = max(int(canvas.width()), 1)
         canvas_height = max(int(canvas.height()), 1)
         x_offset, y_offset = horizontal.value(), vertical.value()
-        scroll_positions = ((horizontal, x_offset), (vertical, y_offset))
+        positions = ((horizontal, x_offset), (vertical, y_offset))
         visible_width = min(int(viewport.width()), canvas_width - x_offset)
         visible_height = min(int(viewport.height()), canvas_height - y_offset)
         if visible_width <= 0 or visible_height <= 0:
@@ -1731,7 +1721,7 @@ def _capture_matplotlib_window(
         framebuffer = array[y0:y1, x0:x1].copy()
 
     try:
-        shell = _capture_shell_without_canvas(window, canvas, owner, scroll_positions)
+        shell = _capture_shell_without_canvas(window, canvas, positions)
         _compose_native_framebuffer(
             shell,
             framebuffer,
@@ -1746,57 +1736,25 @@ def _capture_matplotlib_window(
 
 
 def _capture_shell_without_canvas(
-    window: QWidget,
-    canvas: QWidget,
-    owner: QLayout | QScrollArea,
-    scroll_positions: tuple[tuple[QScrollBar, int], ...],
+    window: QWidget, canvas: QWidget, positions: tuple
 ) -> Image.Image:
-    """Replace the live canvas during shell capture, then restore its UI state."""
-    parent = canvas.parentWidget()
-    layout = parent.layout() if parent is not None else None
-    placeholder = QWidget(parent)
-    placeholder.setObjectName("VisualizationCaptureCanvasPlaceholder")
-    placeholder.setFixedSize(canvas.size())
-    placeholder.setStyleSheet("background: transparent; border: none;")
-    if isinstance(owner, QScrollArea):
-        detached_canvas = owner.takeWidget()
-        if detached_canvas is not canvas:
-            if detached_canvas is not None:
-                owner.setWidget(detached_canvas)
-            placeholder.deleteLater()
-            raise RuntimeError("Failed to isolate the scrollable Matplotlib canvas.")
-        owner.setWidget(placeholder)
-    else:
-        replaced_item = owner.replaceWidget(canvas, placeholder)
-        if replaced_item is None:
-            placeholder.deleteLater()
-            raise RuntimeError("Failed to isolate the Matplotlib canvas for capture.")
-
-    def restore_scroll_positions() -> None:
-        for scrollbar, value in scroll_positions:
-            scrollbar.setValue(value)
-
+    """Keep layout ownership intact, including any QScrollArea viewport."""
+    policy = canvas.sizePolicy()
+    retained = canvas.sizePolicy()
+    retained.setRetainSizeWhenHidden(True)
     try:
+        canvas.setSizePolicy(retained)
         canvas.hide()
-        placeholder.show()
-        if layout is not None:
-            layout.activate()
         QApplication.sendPostedEvents()
         QApplication.processEvents()
-        restore_scroll_positions()
+        for bar, value in positions:
+            bar.setValue(value)
         return _grab_window(window)
     finally:
-        if isinstance(owner, QScrollArea):
-            owner.takeWidget()
-            owner.setWidget(canvas)
-        else:
-            owner.replaceWidget(placeholder, canvas)
-        placeholder.hide()
+        canvas.setSizePolicy(policy)
         canvas.show()
-        if layout is not None:
-            layout.activate()
-        placeholder.deleteLater()
-        restore_scroll_positions()
+        for bar, value in positions:
+            bar.setValue(value)
         QApplication.sendPostedEvents()
         QApplication.processEvents()
 
