@@ -43,7 +43,12 @@ from .capabilities import (
     RECOVERY_COMMAND_NAMES,
     CapabilityPolicy,
 )
-from .command_gate import CommandAccess, command_access, ensure_command_allowed
+from .command_gate import (
+    CommandAccess,
+    command_access,
+    ensure_command_allowed,
+    validated_command_name,
+)
 from .commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
@@ -1245,6 +1250,14 @@ class ApplicationService(Observable):
             if closed is not None:
                 return closed
             publication = self._view_coordinator.committed_summary()
+            admission = _Admission(
+                CommandName.QUERY_STATE, "query", publication.state, publication
+            )
+            if published_query is not None:
+                try:
+                    validated_command_name(command)
+                except Exception as exc:
+                    return self._handler_failure_result(admission, exc)
             if (
                 published_query == "state"
                 and not publication.usable
@@ -1267,12 +1280,7 @@ class ApplicationService(Observable):
                 return queries.rejected_read(command, publication, exc)
             return self._run_admitted(
                 command,
-                _Admission(
-                    CommandName.QUERY_STATE,
-                    "query",
-                    publication.state,
-                    publication,
-                ),
+                admission,
                 training_boundary=training_boundary,
             )
 
@@ -1520,6 +1528,7 @@ class ApplicationService(Observable):
         before = self._view_coordinator.committed_state()
         name = CommandName.STOP_TRAINING.value
         try:
+            validated_command_name(command)
             stopped = self.training_runtime.stop_training(
                 wait_timeout=command.wait_timeout, expected_run=command.expected_run
             )

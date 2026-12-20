@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.summary_data import raw_summary_row
-from XBrainLab.backend.application.commands import QueryStateCommand
+from XBrainLab.backend.application.commands import CommandName, QueryStateCommand
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import (
@@ -381,6 +381,34 @@ def test_stale_publication_read_does_not_wait_for_the_command_lock(
     build_state.assert_not_called()
 
 
+def _cancelled_saliency() -> PostTrainingSaliencyStatus:
+    return PostTrainingSaliencyStatus(
+        phase=PostTrainingSaliencyPhase.CANCELLED,
+        generation=1,
+        run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
+        training_generation=None,
+        methods=("Gradient",),
+        message="Automatic saliency was cancelled.",
+    )
+
+
+def test_rejected_query_preserves_pending_saliency_until_a_valid_read() -> None:
+    class MisnamedQuery(QueryStateCommand):
+        _name = CommandName.RESET_SESSION
+
+    service = ApplicationService(Study())
+    service._view_coordinator.mark_stale("pending saliency delivery")
+    pending = _cancelled_saliency()
+    service.training_publications.remember_saliency_terminal(pending)
+    try:
+        assert service.execute(MisnamedQuery()).failed
+        assert service.training_publications.pending_saliency_terminal() == pending
+        service.execute(QueryStateCommand())
+        assert service.training_publications.pending_saliency_terminal() is None
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize("stale", [False, True])
 def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
     stale,
@@ -390,16 +418,7 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
         service._view_coordinator.mark_stale("pending saliency delivery")
     publication = service._view_coordinator.committed()
     results = []
-    service.training_publications.remember_saliency_terminal(
-        PostTrainingSaliencyStatus(
-            phase=PostTrainingSaliencyPhase.CANCELLED,
-            generation=1,
-            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
-            training_generation=None,
-            methods=("Gradient",),
-            message="Automatic saliency was cancelled.",
-        )
-    )
+    service.training_publications.remember_saliency_terminal(_cancelled_saliency())
     lock_acquired = Event()
     release_lock = Event()
     query_finished = Event()

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event, Thread
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -23,6 +24,7 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     CommandName,
+    ConfigureTrainingCommand,
     ErrorType,
     QueryStateCommand,
     ReloadInterpretationRecipeCommand,
@@ -207,6 +209,30 @@ def test_generation_bound_state_query_returns_one_atomic_publication() -> None:
     assert result.diagnostics["publication_generation"] == reviewed.generation
     assert result.diagnostics["publication_revision"] == reviewed.revision
     assert committed_read.call_count == 1
+
+
+@pytest.mark.parametrize("name", ["evaluate", "visualize", "query_state"])
+def test_invalid_read_preserves_the_last_mutation_error(name: str) -> None:
+    with closing(ApplicationService()) as service:
+        failure = service.execute(ConfigureTrainingCommand(model_name="invalid-model"))
+        assert failure.failed and failure.state.last_error is not None
+
+        result = service.execute(SimpleNamespace(name=name))
+
+        assert result.failed and result.error_type is ErrorType.VALIDATION
+        assert result.diagnostics["read_only_query"] is True
+        assert service.get_state().last_error == failure.state.last_error
+
+
+@pytest.mark.parametrize("query", ["state", "data_summary", "data_lists"])
+def test_misnamed_query_is_rejected_for_snapshot_and_live_reads(query: str) -> None:
+    class MisnamedQuery(QueryStateCommand):
+        _name = CommandName.RESET_SESSION
+
+    with closing(ApplicationService()) as service:
+        result = service.execute(MisnamedQuery(query=query))
+        assert result.failed and result.error_type is ErrorType.VALIDATION
+        assert not result.changed_state.any_changed()
 
 
 def test_misnamed_reset_cannot_use_scan_permission():

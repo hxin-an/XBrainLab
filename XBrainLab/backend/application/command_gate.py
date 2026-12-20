@@ -45,12 +45,8 @@ def command_access(command: Command, name: CommandName) -> CommandAccess:
     return "mutation"
 
 
-def ensure_command_allowed(
-    command: Command,
-    state: ApplicationStateSnapshot,
-    publication: ApplicationViewPublication,
-) -> None:
-    """Validate backend capability and confirmation policy before execution."""
+def validated_command_name(command: Command) -> CommandName:
+    """Require one matching command type even on lock-free reads and stops."""
     name = command_name(command)
     # A command cannot claim another operation's confirmation policy.
     names = [
@@ -62,6 +58,16 @@ def ensure_command_allowed(
             error_type=ErrorType.VALIDATION,
             recoverable=True,
         )
+    return name
+
+
+def ensure_command_allowed(
+    command: Command,
+    state: ApplicationStateSnapshot,
+    publication: ApplicationViewPublication,
+) -> None:
+    """Validate backend capability and confirmation policy before execution."""
+    name = validated_command_name(command)
     _validate_confirmation_fields(command, name.value)
     # During reentrant reads the Study can already be newer than its publication.
     policy = (

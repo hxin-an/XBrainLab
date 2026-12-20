@@ -173,6 +173,9 @@ def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() 
 
 
 def test_stop_command_reports_requested_until_real_worker_exit() -> None:
+    class MisnamedStop(StopTrainingCommand):
+        _name = CommandName.QUERY_STATE
+
     service = ApplicationService(Study())
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
@@ -182,6 +185,11 @@ def test_stop_command_reports_requested_until_real_worker_exit() -> None:
     committed_before_stop = service.get_view_publication().state
 
     try:
+        rejected = service.execute(MisnamedStop(wait_timeout=0.01))
+        assert not plan.interrupt_requested.is_set()
+        assert rejected.failed and rejected.error_type is ErrorType.VALIDATION
+        assert rejected.state == committed_before_stop
+
         result = service.execute(StopTrainingCommand(wait_timeout=0.01))
 
         assert result.ok is True
