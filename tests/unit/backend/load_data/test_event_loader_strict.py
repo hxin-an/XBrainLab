@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from tests.eeg_annotations import annotation_rows
+from tests.unit.backend.load_data.interpretation_fixtures import timestamp_row
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
 from XBrainLab.backend.load_data.event_loader import EventLoader
@@ -333,34 +334,10 @@ def test_timestamp_semantic_rows_create_safety_annotations_and_class_only_events
     raw = Raw("semantic.fif", raw_mne)
     loader = EventLoader(raw)
     loader.label_list = [
-        {
-            "onset": 1.0,
-            "duration": 0.0,
-            "label": "left",
-            "role": "stimulus",
-            "use_as_class": True,
-        },
-        {
-            "onset": 1.1,
-            "duration": 0.2,
-            "label": "ocular",
-            "role": "artifact",
-            "use_as_class": False,
-        },
-        {
-            "onset": 2.0,
-            "duration": 0.1,
-            "label": "run_break",
-            "role": "boundary",
-            "use_as_class": False,
-        },
-        {
-            "onset": 2.5,
-            "duration": 0.0,
-            "label": "button",
-            "role": "response",
-            "use_as_class": False,
-        },
+        timestamp_row(1.0, 0.0, "left", "stimulus", use_as_class=True),
+        timestamp_row(1.1, 0.2, "ocular", "artifact"),
+        timestamp_row(2.0, 0.1, "run_break", "boundary"),
+        timestamp_row(2.5, 0.0, "button", "response"),
     ]
 
     events, event_id = loader.create_event({"left": "Left hand"})
@@ -403,13 +380,7 @@ def test_timestamp_class_names_excluded_by_mne_are_rejected_without_mutation(
     raw.set_event(np.array([[50, 0, 7]]), {"original": 7})
     loader = EventLoader(raw)
     loader.label_list = [
-        {
-            "onset": 1.0,
-            "duration": 0.1,
-            "label": "left",
-            "role": "stimulus",
-            "use_as_class": True,
-        }
+        timestamp_row(1.0, 0.1, "left", "stimulus", use_as_class=True),
     ]
 
     with pytest.raises(ValueError, match="MNE excludes class description"):

@@ -441,8 +441,9 @@ def test_percent_encoded_private_path_projection_is_safe_and_idempotent(
     assert "[PATH_REF:" in serialized
 
 
+@pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize(
-    ("encoded", "private_fragments", "expected_marker"),
+    ("value", "private_fragments", "expected_marker"),
     [
         (
             "%2Fsrv%2Fclinical%2FMary%20Example%2Fsession.edf",
@@ -450,50 +451,27 @@ def test_percent_encoded_private_path_projection_is_safe_and_idempotent(
             "[REDACTED_PATH]",
         ),
         (
-            "%252Fsrv%252Fclinical%252Fsub-P001%252Fsession.edf",
+            "%2Fsrv%2Fclinical%2Fsub-P001%2Fsession.edf",
             ("/srv/clinical", "sub-P001"),
             "[REDACTED_PATH]",
         ),
-        (
-            "%25252Fsrv%25252Fclinical%25252Fsub-P001%25252Fsession.edf",
-            ("/srv/clinical", "sub-P001"),
-            "[REDACTED_PATH]",
-        ),
-        (
-            "subject_id%3DMary%20Example",
-            ("Mary Example",),
-            "[SUBJECT_REF:",
-        ),
-        (
-            "subject%255Fid%253DMary%2520Example",
-            ("Mary Example",),
-            "[SUBJECT_REF:",
-        ),
-        (
-            "subject%25255Fid%25253DMary%252520Example",
-            ("Mary Example",),
-            "[SUBJECT_REF:",
-        ),
-        (
-            "api%5Fkey%3Ds3cr3tvalue",
-            ("s3cr3tvalue",),
-            "[REDACTED_SECRET]",
-        ),
-        (
-            "api%255Fkey%253Ds3cr3tvalue",
-            ("s3cr3tvalue",),
-            "[REDACTED_SECRET]",
-        ),
-        (
-            "api%25255Fkey%25253Ds3cr3tvalue",
-            ("s3cr3tvalue",),
-            "[REDACTED_SECRET]",
-        ),
-        (
-            "pass%2500word%253Dnul-secret",
-            ("nul-secret",),
-            "[REDACTED_SECRET]",
-        ),
+        ("subject_id%3DMary%20Example", ("Mary Example",), "[SUBJECT_REF:"),
+        ("subject%5Fid%3DMary%20Example", ("Mary Example",), "[SUBJECT_REF:"),
+        ("api%5Fkey%3Ds3cr3tvalue", ("s3cr3tvalue",), "[REDACTED_SECRET]"),
+        ("pass%00word%3Dnul-secret", ("nul-secret",), "[REDACTED_SECRET]"),
+        ("alice%40clinical.example", ("alice@clinical.example",), "[REDACTED_EMAIL]"),
+    ],
+)
+def test_percent_encoded_sensitive_text_fails_closed(
+    value, private_fragments, expected_marker, depth
+):
+    encoded = value.replace("%", "%" + "25" * (depth - 1))
+    _assert_encoded_redaction(encoded, private_fragments, expected_marker)
+
+
+@pytest.mark.parametrize(
+    ("encoded", "private_fragments", "expected_marker"),
+    [
         (
             "api%5Fkey=correct horse battery staple",
             ("correct", "horse", "battery", "staple"),
@@ -515,18 +493,15 @@ def test_percent_encoded_private_path_projection_is_safe_and_idempotent(
             ("deep", "private", "secret"),
             "[REDACTED_SECRET]",
         ),
-        (
-            "alice%40clinical.example",
-            ("alice@clinical.example",),
-            "[REDACTED_EMAIL]",
-        ),
     ],
 )
-def test_percent_encoded_sensitive_text_fails_closed(
-    encoded: str,
-    private_fragments: tuple[str, ...],
-    expected_marker: str,
-) -> None:
+def test_partial_or_deep_encoding_fails_closed(
+    encoded, private_fragments, expected_marker
+):
+    _assert_encoded_redaction(encoded, private_fragments, expected_marker)
+
+
+def _assert_encoded_redaction(encoded, private_fragments, expected_marker):
     rendered = public_diagnostic_text(f"Diagnostic: {encoded}")
 
     assert encoded not in rendered
@@ -693,19 +668,10 @@ def test_public_diagnostic_redacts_generic_uri_and_aws_signature_credentials() -
     assert redacted.count("[REDACTED_SECRET]") >= 3
 
 
-def test_public_diagnostic_secret_assignment_preserves_next_instruction() -> None:
-    redacted = public_diagnostic_text(
-        "password=correct horse battery staple. Retry with another account."
-    )
-
-    for private_value in ("correct", "horse", "battery", "staple"):
-        assert private_value not in redacted
-    assert "Retry with another account." in redacted
-
-
 @pytest.mark.parametrize(
     "instruction",
     [
+        "Retry with another account.",
         "retry with another account.",
         "2 attempts remain.",
         "請重新登入。",
@@ -717,8 +683,8 @@ def test_public_diagnostic_secret_assignment_preserves_any_next_sentence(
     redacted = public_diagnostic_text(
         f"password=correct horse battery staple. {instruction}"
     )
-
-    assert "correct horse battery staple" not in redacted
+    for word in ("correct", "horse", "battery", "staple"):
+        assert word not in redacted
     assert instruction in redacted
 
 
@@ -726,6 +692,7 @@ def test_public_diagnostic_secret_assignment_preserves_any_next_sentence(
     "identity",
     [
         "María García",
+        "Mary Example",
         "王小明",
         "Mary van Example",
         "Mary Anne van Example",
@@ -739,301 +706,96 @@ def test_public_diagnostic_redacts_unquoted_identities(
     redacted = public_diagnostic_text(
         f"Import failed for subject_id={identity}; retry after review."
     )
-
+    for name in identity.split():
+        assert name not in redacted
     assert identity not in redacted
     assert "subject_id=[SUBJECT_REF:" in redacted
     assert "; retry after review." in redacted
 
 
-def test_public_diagnostic_redacts_multiword_unquoted_identity() -> None:
-    redacted = public_diagnostic_text(
-        "Import failed for subject_id=Mary Example; retry after review."
-    )
-
-    assert "Mary" not in redacted
-    assert "Example" not in redacted
-    assert "subject_id=[SUBJECT_REF:" in redacted
-    assert "; retry after review." in redacted
-
-
 @pytest.mark.parametrize(
-    ("message", "private_values", "preserved"),
+    ("assignment", "private_values", "action"),
     [
         (
-            "subject_name=Mary Example failed validation. Choose another file.",
+            "subject_name=Mary Example ",
             ("Mary Example",),
             "failed validation. Choose another file.",
         ),
-        (
-            "participant_code=P001; retry after review.",
-            ("P001",),
-            "; retry after review.",
-        ),
-        (
-            "subject_ids=P001,P002, retry after review.",
-            ("P001", "P002"),
-            ", retry after review.",
-        ),
-        (
-            "Subject ID: Mary Example; continue.",
-            ("Mary Example",),
-            "; continue.",
-        ),
-        (
-            "BIDS participant sub-control failed validation.",
-            ("sub-control",),
-            "failed validation.",
-        ),
-        (
-            'subject_name="Mary O\'Connor"; retry.',
-            ("Mary", "O'Connor"),
-            "; retry.",
-        ),
-        (
-            'subject_name="Mary \\"M\\" Example"; retry.',
-            ("Mary", "Example"),
-            "; retry.",
-        ),
-        (
-            "subject_name=Mary A. Smith; retry.",
-            ("Mary", "Smith"),
-            "; retry.",
-        ),
-        (
-            "participant_name=Dr. María García; choose another.",
-            ("María", "García"),
-            "; choose another.",
-        ),
-        (
-            "subjects=S01,S02; retry.",
-            ("S01", "S02"),
-            "; retry.",
-        ),
-        (
-            "participants=P001,P002; retry.",
-            ("P001", "P002"),
-            "; retry.",
-        ),
-        (
-            "subject_id=Alice. participant_id=Bob; retry.",
-            ("Alice", "Bob"),
-            "; retry.",
-        ),
+        ("participant_code=P001", ("P001",), "; retry after review."),
+        ("subject_ids=P001,P002", ("P001", "P002"), ", retry after review."),
+        ("Subject ID: Mary Example", ("Mary Example",), "; continue."),
+        ("BIDS participant sub-control ", ("sub-control",), "failed validation."),
+        ('subject_name="Mary O\'Connor"', ("Mary", "O'Connor"), "; retry."),
+        ('subject_name="Mary \\"M\\" Example"', ("Mary", "Example"), "; retry."),
+        ("subject_name=Mary A. Smith", ("Mary", "Smith"), "; retry."),
+        ("participant_name=Dr. María García", ("María", "García"), "; choose another."),
+        ("subjects=S01,S02", ("S01", "S02"), "; retry."),
+        ("participants=P001,P002", ("P001", "P002"), "; retry."),
+        ("subject_id=Alice. participant_id=Bob", ("Alice", "Bob"), "; retry."),
     ],
 )
 def test_public_diagnostic_redacts_extended_text_identity_without_losing_action(
-    message: str, private_values: tuple[str, ...], preserved: str
-) -> None:
-    redacted = public_diagnostic_text(message)
+    assignment, private_values, action
+):
+    redacted = public_diagnostic_text(assignment + action)
     for private_value in private_values:
         assert private_value not in redacted
     assert "[SUBJECT_REF:" in redacted
-    assert preserved in redacted
+    assert action in redacted
 
 
 @pytest.mark.parametrize(
-    ("message", "identity", "preserved"),
+    ("prefix", "identity", "status"),
     [
+        ("Subject ", "Jane Doe", " failed preprocessing. Retry after review."),
+        ("受試者", "王小明", "前處理失敗。請檢查資料。"),
+        ("受试者", "张伟", "预处理失败。请检查数据。"),
+        ("Subject ", "José Álvarez", " completed preprocessing."),
+        ("Participant ", "Zoë François", " was accepted."),
+        ("Patient ", "王小明", " loaded successfully."),
+        ("參與者", "陳小明", "已完成匯入。"),
+        ("subject_name=", "王小明", "\uff0c請重新選擇。"),
+        ("subject_id=", "Alice", " is invalid. Choose another file."),
+        ("participant_id=", "P001", " is missing. Retry."),
+        ("Error for patient ", "Mary Example", " at preprocessing."),
         (
-            "Subject Jane Doe failed preprocessing. Retry after review.",
-            "Jane Doe",
-            "failed preprocessing. Retry after review.",
-        ),
-        (
-            "受試者王小明前處理失敗。請檢查資料。",
-            "王小明",
-            "前處理失敗。請檢查資料。",
-        ),
-        (
-            "受试者张伟预处理失败。请检查数据。",
-            "张伟",
-            "预处理失败。请检查数据。",
-        ),
-        (
-            "Subject Jos\u00e9 \u00c1lvarez completed preprocessing.",
-            "Jos\u00e9 \u00c1lvarez",
-            "completed preprocessing.",
-        ),
-        (
-            "Participant Zo\u00eb Fran\u00e7ois was accepted.",
-            "Zo\u00eb Fran\u00e7ois",
-            "was accepted.",
-        ),
-        (
-            "Patient \u738b\u5c0f\u660e loaded successfully.",
-            "\u738b\u5c0f\u660e",
-            "loaded successfully.",
-        ),
-        (
-            "\u53c3\u8207\u8005\u9673\u5c0f\u660e\u5df2\u5b8c\u6210\u532f\u5165\u3002",
-            "\u9673\u5c0f\u660e",
-            "\u5df2\u5b8c\u6210\u532f\u5165\u3002",
-        ),
-        (
-            "subject_name=王小明\uff0c請重新選擇。",
-            "王小明",
-            "\uff0c請重新選擇。",
-        ),
-        (
-            "subject_id=Alice is invalid. Choose another file.",
-            "Alice",
-            "is invalid. Choose another file.",
-        ),
-        (
-            "participant_id=P001 is missing. Retry.",
-            "P001",
-            "is missing. Retry.",
-        ),
-        (
-            "Error for patient Mary Example at preprocessing.",
-            "Mary Example",
-            " at preprocessing.",
-        ),
-        (
-            "Import failed for subject Alice Smith because the header is invalid.",
+            "Import failed for subject ",
             "Alice Smith",
             " because the header is invalid.",
         ),
-        (
-            "Review participant Jane Doe in the validation report.",
-            "Jane Doe",
-            " in the validation report.",
-        ),
-        (
-            "受試者王小明在前處理時發生錯誤。",
-            "王小明",
-            "在前處理時發生錯誤。",
-        ),
-        (
-            "患者陳大文因為匯入失敗，請檢查來源。",  # noqa: RUF001
-            "陳大文",
-            "因為匯入失敗，請檢查來源。",  # noqa: RUF001
-        ),
-        (
-            "參與者林小華於驗證階段被拒絕。",
-            "林小華",
-            "於驗證階段被拒絕。",
-        ),
-        (
-            "Import failed for subject Jane Doe during validation.",
-            "Jane Doe",
-            " during validation.",
-        ),
-        (
-            "Import failed for client Mary Example during validation.",
-            "Mary Example",
-            " during validation.",
-        ),
-        (
-            "Import failed for patient Bob Jones during validation.",
-            "Bob Jones",
-            " during validation.",
-        ),
-        (
-            "Import failed for subject 王小明 during validation.",
-            "王小明",
-            " during validation.",
-        ),
-        (
-            "Client Jane Doe failed validation. Retry.",
-            "Jane Doe",
-            " failed validation. Retry.",
-        ),
-        (
-            "Clie\u200bnt Mary Example was rejected. Retry.",
-            "Mary Example",
-            " was rejected. Retry.",
-        ),
-        (
-            "client_identity=Bob Jones; retry.",
-            "Bob Jones",
-            "; retry.",
-        ),
-        (
-            "client_\u200bname=Jane Doe; retry.",
-            "Jane Doe",
-            "; retry.",
-        ),
-        (
-            "客戶王小明從匯入畫面載入成功。",
-            "王小明",
-            "從匯入畫面載入成功。",
-        ),
-        (
-            "客\u200b戶王小明從\u200b匯入畫面載入成功。",
-            "王小明",
-            "從匯入畫面載入成功。",
-        ),
-        (
-            "客户王小明从导入画面加载成功。",
-            "王小明",
-            "从导入画面加载成功。",
-        ),
-        (
-            "客\u200b户王小明从\u200b导入画面加载成功。",
-            "王小明",
-            "从导入画面加载成功。",
-        ),
-        (
-            "Patient maría garcía encountered an import error.",
-            "maría garcía",
-            "encountered an import error",
-        ),
-        (
-            "患者王小明發生匯入錯誤，請重試。",  # noqa: RUF001
-            "王小明",
-            "發生匯入錯誤，請重試",  # noqa: RUF001
-        ),
-        (
-            "Could not load subject Jane Doe",
-            "Jane Doe",
-            "Could not load subject",
-        ),
-        (
-            "Failed to import participant Mary Example",
-            "Mary Example",
-            "Failed to import participant",
-        ),
-        (
-            "Training failed for patient Bob Jones",
-            "Bob Jones",
-            "Training failed for patient",
-        ),
-        (
-            "無法匯入受試者王小明",
-            "王小明",
-            "無法匯入受試者",
-        ),
-        (
-            "受試者王小明無法完成前處理",
-            "王小明",
-            "無法完成前處理",
-        ),
+        ("Review participant ", "Jane Doe", " in the validation report."),
+        ("受試者", "王小明", "在前處理時發生錯誤。"),
+        ("患者", "陳大文", "因為匯入失敗\uff0c請檢查來源。"),
+        ("參與者", "林小華", "於驗證階段被拒絕。"),
+        ("Import failed for subject ", "Jane Doe", " during validation."),
+        ("Import failed for client ", "Mary Example", " during validation."),
+        ("Import failed for patient ", "Bob Jones", " during validation."),
+        ("Import failed for subject ", "王小明", " during validation."),
+        ("Client ", "Jane Doe", " failed validation. Retry."),
+        ("Clie\u200bnt ", "Mary Example", " was rejected. Retry."),
+        ("client_identity=", "Bob Jones", "; retry."),
+        ("client_\u200bname=", "Jane Doe", "; retry."),
+        ("客戶", "王小明", "從匯入畫面載入成功。"),
+        ("客\u200b戶", "王小明", "從\u200b匯入畫面載入成功。"),
+        ("客户", "王小明", "从导入画面加载成功。"),
+        ("客\u200b户", "王小明", "从\u200b导入画面加载成功。"),
+        ("Patient ", "maría garcía", " encountered an import error."),
+        ("患者", "王小明", "發生匯入錯誤\uff0c請重試。"),
+        ("Could not load subject ", "Jane Doe", ""),
+        ("Failed to import participant ", "Mary Example", ""),
+        ("Training failed for patient ", "Bob Jones", ""),
+        ("無法匯入受試者", "王小明", ""),
+        ("受試者", "王小明", "無法完成前處理"),
     ],
 )
 def test_public_diagnostic_redacts_labeled_identities_in_context(
-    message: str, identity: str, preserved: str
+    prefix: str, identity: str, status: str
 ) -> None:
-    redacted = public_diagnostic_text(message)
+    redacted = public_diagnostic_text(prefix + identity + status)
     assert identity not in redacted
     assert "[SUBJECT_REF:" in redacted
-    assert preserved in redacted
-
-
-def test_public_diagnostic_preserves_non_identity_sub_prefix_terms() -> None:
-    message = (
-        "Compare sub-band, sub-threshold, sub-sampling, sub-second, sub-sample, "
-        "sub-harmonic, sub-Gaussian, sub-Nyquist, and sub-1Hz features with "
-        "subject-matched, participant-facing, and patient-reported outcomes."
-    )
-
-    assert public_diagnostic_text(message) == message
-
-
-def test_public_diagnostic_preserves_scientific_digest_language() -> None:
-    message = "Compute a SHA-256 digest for the BIDS file before validation."
-
-    assert public_diagnostic_text(message) == message
+    preserved = status or prefix.rstrip()
+    assert preserved.replace("\u200b", "") in redacted
 
 
 def test_public_diagnostic_redacts_lowercase_bids_identifier_in_filename() -> None:
@@ -1362,6 +1124,17 @@ def test_quoted_identity_projection_is_idempotent() -> None:
 @pytest.mark.parametrize(
     "message",
     [
+        "Compare sub-band, sub-threshold, sub-sampling, sub-second, sub-sample, "
+        "sub-harmonic, sub-Gaussian, sub-Nyquist, and sub-1Hz features with "
+        "subject-matched, participant-facing, and patient-reported outcomes.",
+        "Compute a SHA-256 digest for the BIDS file before validation.",
+        "Use subject-specific and subject-independent validation. "
+        "Compare participant-level and patient-centered summaries. "
+        "Ask the subject-matter expert. Subject: Missing. Subject: not set.",
+        "https://docs.example.test/product/guide",
+        "https://docs.example.test/product/guide.json",
+        "https://docs-example.test/product/guide.json",
+        "https://docs.example-test/product/guide.json",
         "Digest alpha=8, beta=13 frequency-band results before review.",
         "Digest value=SHA256(data), then compare the BIDS manifest.",
         "PASSWORD requirements are missing.",
@@ -1430,28 +1203,6 @@ def test_detailed_diagnostics_are_explicit_and_still_log_injection_safe() -> Non
     assert "\r" not in detailed
 
 
-def test_public_diagnostic_preserves_https_urls() -> None:
-    public_urls = (
-        "https://docs.example.test/product/guide",
-        "https://docs.example.test/product/guide.json",
-        "https://docs-example.test/product/guide.json",
-        "https://docs.example-test/product/guide.json",
-    )
-
-    for public_url in public_urls:
-        assert public_diagnostic_text(public_url) == public_url
-
-
-def test_public_diagnostic_preserves_eeg_domain_language_and_missing_status() -> None:
-    message = (
-        "Use subject-specific and subject-independent validation. "
-        "Compare participant-level and patient-centered summaries. "
-        "Ask the subject-matter expert. Subject: Missing. Subject: not set."
-    )
-
-    assert public_diagnostic_text(message) == message
-
-
 @pytest.mark.parametrize(
     "email",
     (
@@ -1459,14 +1210,15 @@ def test_public_diagnostic_preserves_eeg_domain_language_and_missing_status() ->
         "δοκιμή@παράδειγμα.δοκιμή",
         "mary@xn--exmple-cua.test",
         "mary@example.xn--p1ai",
+        '"Mary Example"@example.com',
+        "user@[192.168.10.25]",
     ),
 )
-def test_public_diagnostic_redacts_unicode_and_punycode_email_identities(
-    email: str,
-) -> None:
+def test_public_diagnostic_redacts_email_identities(email: str) -> None:
     rendered = public_diagnostic_text(f"Contact {email} after import review.")
 
     assert email not in rendered
+    assert "Mary Example" not in rendered
     assert "[REDACTED_EMAIL]" in rendered
     assert rendered.endswith(" after import review.")
 
@@ -1534,8 +1286,7 @@ def test_public_diagnostic_redacts_delimited_labeled_identities() -> None:
             "王小明",
         ),
         (
-            "訓練病患王小明失敗，來源 "  # noqa: RUF001
-            "ftp://user:pass@host/private/王小明.edf",
+            "訓練病患王小明失敗\uff0c來源 ftp://user:pass@host/private/王小明.edf",
             "王小明",
         ),
     ],
@@ -1586,38 +1337,10 @@ def test_public_diagnostic_output_expansion_has_a_global_byte_bound() -> None:
     assert public_diagnostic_text(rendered) == rendered
 
 
-@pytest.mark.parametrize(
-    "private_value",
-    (
-        "file://research-nas/Clinical Records/Mary Example",
-        "Clinical Records/Mary Example",
-    ),
-)
-def test_public_diagnostic_redacts_authority_uri_and_directory_only_paths(
-    private_value: str,
-) -> None:
-    rendered = public_diagnostic_text(
-        f"Import failed for {private_value}; choose another source."
-    )
-
-    assert private_value not in rendered
-    assert "Mary Example" not in rendered
-    assert "[REDACTED_PATH]" in rendered
-    assert "Import failed for" in rendered
-    assert "choose another source" in rendered
-
-
-@pytest.mark.parametrize(
-    "private_uri",
-    (
-        "sftp://research-nas/Clinical Records/Mary Example",
-        "smb://research-nas/Clinical Records/Mary Example",
-        "ftp://research-nas/Clinical Records/Mary Example",
-    ),
-)
-def test_public_diagnostic_atomically_redacts_private_remote_uris(
-    private_uri: str,
-) -> None:
+@pytest.mark.parametrize("scheme", ["file", "sftp", "smb", "ftp", ""])
+def test_public_diagnostic_atomically_redacts_private_directories(scheme):
+    authority = f"{scheme}://research-nas/" if scheme else ""
+    private_uri = f"{authority}Clinical Records/Mary Example"
     rendered = public_diagnostic_text(
         f"Import failed for {private_uri}; choose another source."
     )
@@ -1652,24 +1375,6 @@ def test_public_diagnostic_redacts_quoted_paths_with_embedded_quotes(
     assert "Example" not in rendered
     assert "[REDACTED_PATH]" in rendered
     assert "because retry is available" in rendered
-
-
-@pytest.mark.parametrize(
-    "email",
-    (
-        '"Mary Example"@example.com',
-        "user@[192.168.10.25]",
-    ),
-)
-def test_public_diagnostic_redacts_quoted_and_address_literal_emails(
-    email: str,
-) -> None:
-    rendered = public_diagnostic_text(f"Contact {email} after import review.")
-
-    assert email not in rendered
-    assert "Mary Example" not in rendered
-    assert "[REDACTED_EMAIL]" in rendered
-    assert "after import review" in rendered
 
 
 def test_public_diagnostic_projection_classifies_normalized_sensitive_keys() -> None:

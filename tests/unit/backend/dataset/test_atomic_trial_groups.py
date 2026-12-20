@@ -32,9 +32,8 @@ def _atomic_epochs() -> Epochs:
     )
 
 
-def _assert_groups_are_atomic(
-    epoch_data: Epochs, split_masks: list[np.ndarray]
-) -> None:
+def _assert_groups_are_atomic(epoch_data: Epochs, dataset: Dataset) -> None:
+    split_masks = [dataset.train_mask, dataset.val_mask, dataset.test_mask]
     group_ids = epoch_data.get_trial_group_list()
     for group_id in np.unique(group_ids):
         group_mask = group_ids == group_id
@@ -403,9 +402,7 @@ def test_generator_mixed_units_keep_required_partitions_nonempty(test_type, val_
         assert not test_sessions & set(epoch_data.session[dataset.val_mask & scope])
         assert (dataset.val_mask & scope).any()
         assert (dataset.train_mask & scope).any()
-    _assert_groups_are_atomic(
-        epoch_data, [dataset.train_mask, dataset.val_mask, dataset.test_mask]
-    )
+    _assert_groups_are_atomic(epoch_data, dataset)
 
 
 def _four_atomic_group_epochs(labels: list[int]) -> Epochs:
@@ -603,10 +600,7 @@ def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
     assert dataset.get_test_len() == 2
     assert dataset.get_val_len() == 1
     assert dataset.get_train_len() == 2
-    _assert_groups_are_atomic(
-        epoch_data,
-        [dataset.train_mask, dataset.val_mask, dataset.test_mask],
-    )
+    _assert_groups_are_atomic(epoch_data, dataset)
 
 
 def test_non_cv_ratio_without_validation_rejects_target_that_removes_train_classes():
@@ -697,29 +691,12 @@ def _cv_subject_validation_epochs(session_count: int) -> Epochs:
 
 
 @pytest.mark.parametrize("fold_count", [2, 3])
-def test_cv_trial_kfold_with_number_subject_validation_is_rejected(
-    fold_count: int,
-) -> None:
+@pytest.mark.parametrize("split_by", [SplitByType.TRIAL, SplitByType.SESSION])
+def test_cv_kfold_with_number_subject_validation_is_rejected(fold_count, split_by):
     epoch_data = _cv_subject_validation_epochs(session_count=3)
     config = _kfold(
         TrainingType.FULL,
-        SplitByType.TRIAL,
-        fold_count,
-        validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
-    )
-
-    with pytest.raises(ValueError):
-        DatasetGenerator(epoch_data, config).generate()
-
-
-@pytest.mark.parametrize("fold_count", [2, 3])
-def test_cv_session_kfold_with_number_subject_validation_is_rejected(
-    fold_count: int,
-) -> None:
-    epoch_data = _cv_subject_validation_epochs(session_count=3)
-    config = _kfold(
-        TrainingType.FULL,
-        SplitByType.SESSION,
+        split_by,
         fold_count,
         validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
     )
@@ -744,10 +721,7 @@ def test_dataset_generator_keeps_atomic_groups_across_kfold_test_val_and_train()
     assert len(datasets) == 3
     assert audit_dataset_splits(datasets, protocol="trial-wise").ok is True
     for dataset in datasets:
-        _assert_groups_are_atomic(
-            epoch_data,
-            [dataset.train_mask, dataset.val_mask, dataset.test_mask],
-        )
+        _assert_groups_are_atomic(epoch_data, dataset)
 
 
 def test_class_coverage_audit_does_not_break_atomic_group_to_repair_train_split():

@@ -1,9 +1,7 @@
 import io
 import logging
 import os
-import shutil
 import stat
-import tempfile
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -113,40 +111,51 @@ def test_mne_product_logging_preserves_explicit_user_verbosity(
 
 
 @pytest.fixture
-def temp_log_dir():
-    # Create a temporary directory for logs
-    temp_dir = tempfile.mkdtemp()
-    yield temp_dir
-    # Cleanup after test
-    shutil.rmtree(temp_dir)
+def file_logger(tmp_path, request):
+    yield from _logged_file(tmp_path, "Test", **getattr(request, "param", {}))
 
 
-def test_setup_logger(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "test.log")
-    # Use unique name to ensure fresh logger
-    logger_name = f"TestLogger_{uuid.uuid4()}"
+@pytest.fixture
+def product_logger(tmp_path):
+    yield from _logged_file(tmp_path, "XBrainLab.Test")
 
-    # Setup logger
-    logger = setup_logger(name=logger_name, log_file=log_file, level=logging.DEBUG)
 
-    # Check if logger is created correctly
-    assert isinstance(logger, logging.Logger)
-    assert logger.name == logger_name
-    assert logger.level == logging.DEBUG
-
-    # Check handlers (File + Console)
-    # Note: pytest might add its own handlers, so we check if OUR handlers are present
-
-    has_file_handler = any(isinstance(h, logging.FileHandler) for h in logger.handlers)
-    has_stream_handler = any(
-        isinstance(h, logging.StreamHandler) for h in logger.handlers
+def _logged_file(tmp_path, namespace, **options):
+    path = tmp_path / "test.log"
+    logger = setup_logger(
+        name=f"{namespace}.{uuid.uuid4()}", log_file=str(path), **options
     )
+    try:
+        yield logger, path
+    finally:
+        for handler in logger.handlers.copy():
+            logger.removeHandler(handler)
+            handler.close()
 
-    assert has_file_handler, "FileHandler not found"
-    assert has_stream_handler, "StreamHandler not found"
 
+def _contents(logger, path):
     for handler in logger.handlers:
-        handler.close()
+        handler.flush()
+    return path.read_text(encoding="utf-8")
+
+
+def test_setup_logger(tmp_path):
+    path = tmp_path / "test.log"
+    name = f"TestLogger_{uuid.uuid4()}"
+    logger = setup_logger(name=name, log_file=str(path), level=logging.DEBUG)
+    try:
+        assert isinstance(logger, logging.Logger)
+        assert logger.name == name
+        assert logger.level == logging.DEBUG
+        assert any(isinstance(h, logging.FileHandler) for h in logger.handlers)
+        assert any(
+            isinstance(h, logging.StreamHandler)
+            and not isinstance(h, logging.FileHandler)
+            for h in logger.handlers
+        )
+    finally:
+        for handler in logger.handlers:
+            handler.close()
 
 
 @pytest.mark.parametrize("encoding", ["cp950", "ascii", "utf-8"])
@@ -213,10 +222,10 @@ def test_console_encoding_preserves_private_metrics_and_utf8_file(
 
 
 def test_setup_logger_default_uses_per_user_state_directory(
-    temp_log_dir,
+    tmp_path,
     monkeypatch,
 ) -> None:
-    expected_directory = Path(temp_log_dir) / "user-state" / "logs"
+    expected_directory = tmp_path / "user-state" / "logs"
     monkeypatch.setenv("XBRAINLAB_LOG_DIR", str(expected_directory))
     configured = setup_logger(name=f"DefaultPathLogger_{uuid.uuid4()}")
 
@@ -234,7 +243,7 @@ def test_setup_logger_default_uses_per_user_state_directory(
 
 
 def test_setup_logger_disables_file_sink_when_owner_only_access_cannot_be_verified(
-    temp_log_dir,
+    tmp_path,
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
@@ -247,7 +256,7 @@ def test_setup_logger_disables_file_sink_when_owner_only_access_cannot_be_verifi
 
     configured = setup_logger(
         name=f"UnavailableFileSinkLogger_{uuid.uuid4()}",
-        log_file=os.path.join(temp_log_dir, "unavailable.log"),
+        log_file=os.path.join(tmp_path, "unavailable.log"),
     )
 
     try:
@@ -260,51 +269,25 @@ def test_setup_logger_disables_file_sink_when_owner_only_access_cannot_be_verifi
             handler.close()
 
 
-def test_logger_file_creation(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "test_write.log")
-    logger_name = f"WriteLogger_{uuid.uuid4()}"
-    logger = setup_logger(name=logger_name, log_file=log_file)
-
-    # Write a log message
-    test_message = "This is a test log message."
-    logger.info(test_message)
-
-    # Close handlers to flush to file
-    for handler in logger.handlers:
-        handler.close()
-
-    # Check if file exists and contains the message
-    assert os.path.exists(log_file), f"Log file {log_file} does not exist"
-    with open(log_file) as f:
-        content = f.read()
-        assert test_message in content
+def test_logger_file_creation(file_logger):
+    logger, path = file_logger
+    message = "This is a test log message."
+    logger.info(message)
+    assert message in _contents(logger, path)
 
 
-def test_logger_singleton_behavior(temp_log_dir):
-    # setup_logger should return the same logger instance if called with same name
-    # and not add duplicate handlers
-    log_file = os.path.join(temp_log_dir, "test_singleton.log")
-    name = f"SingletonLogger_{uuid.uuid4()}"
-
-    logger1 = setup_logger(name=name, log_file=log_file)
-    initial_handlers = len(logger1.handlers)
-
-    logger2 = setup_logger(name=name, log_file=log_file)
-
-    assert logger1 is logger2
-    assert len(logger2.handlers) == initial_handlers  # Should not increase
-
-    for handler in logger1.handlers:
-        handler.close()
+def test_logger_singleton_behavior(file_logger):
+    logger, path = file_logger
+    count = len(logger.handlers)
+    assert setup_logger(name=logger.name, log_file=str(path)) is logger
+    assert len(logger.handlers) == count
 
 
 def test_default_logger_redacts_private_exception_path_subject_and_controls(
-    temp_log_dir,
+    product_logger,
 ):
-    log_file = os.path.join(temp_log_dir, "private-default.log")
-    logger_name = f"XBrainLab.SecurityDefault.{uuid.uuid4()}"
-    configured = setup_logger(name=logger_name, log_file=log_file)
-    child = logging.getLogger(f"{logger_name}.import")
+    configured, log_file = product_logger
+    child = logging.getLogger(f"{configured.name}.import")
     private_path = "/srv/private/subject-17/sub-P001_events.tsv"
 
     try:
@@ -312,9 +295,7 @@ def test_default_logger_redacts_private_exception_path_subject_and_controls(
     except OSError:
         child.exception("Data import failed for %s", private_path)
 
-    for handler in configured.handlers:
-        handler.flush()
-    content = Path(log_file).read_text(encoding="utf-8")
+    content = _contents(configured, log_file)
 
     assert private_path not in content
     assert "/srv/private" not in content
@@ -330,14 +311,9 @@ def test_default_logger_redacts_private_exception_path_subject_and_controls(
     assert "FORGED" in content
     assert content.count("\n") == 1
 
-    for handler in configured.handlers:
-        handler.close()
 
-
-def test_public_child_record_cannot_bypass_owned_handlers_via_root(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "child-propagation.log")
-    logger_name = f"XBrainLab.ChildBoundary.{uuid.uuid4()}"
-    configured = setup_logger(name=logger_name, log_file=log_file)
+def test_public_child_record_cannot_bypass_owned_handlers_via_root(product_logger):
+    configured, _log_file = product_logger
     root = logging.getLogger()
     root_stream = io.StringIO()
     root_handler = logging.StreamHandler(root_stream)
@@ -349,7 +325,7 @@ def test_public_child_record_cannot_bypass_owned_handlers_via_root(temp_log_dir)
         logging.Formatter("%(pathname)s | %(name)s | %(message)s")
     )
     child_handler.setLevel(logging.DEBUG)
-    child = logging.getLogger(f"{logger_name}.subject_id=Mary Example")
+    child = logging.getLogger(f"{configured.name}.subject_id=Mary Example")
     child.setLevel(logging.DEBUG)
     child.addHandler(child_handler)
     private_path = "/srv/clinical/sub-P001/events.tsv"
@@ -369,13 +345,11 @@ def test_public_child_record_cannot_bypass_owned_handlers_via_root(temp_log_dir)
     assert str(Path(__file__).resolve()) not in child_stream.getvalue()
     assert "Mary Example" not in child_stream.getvalue()
     assert "[REDACTED_PATH]" in child_stream.getvalue()
-    for handler in configured.handlers:
-        handler.close()
 
 
-def test_setup_logger_reinstalls_descendant_factory_guard(temp_log_dir) -> None:
+def test_setup_logger_reinstalls_descendant_factory_guard(tmp_path) -> None:
     previous_factory = logging.getLogRecordFactory()
-    log_file = os.path.join(temp_log_dir, "factory-guard.log")
+    log_file = os.path.join(tmp_path, "factory-guard.log")
     logger_name = f"XBrainLab.FactoryGuard.{uuid.uuid4()}"
     child_stream = io.StringIO()
     child_handler = logging.StreamHandler(child_stream)
@@ -410,12 +384,10 @@ def test_setup_logger_reinstalls_descendant_factory_guard(temp_log_dir) -> None:
 
 
 def test_descendant_extra_metadata_is_sanitized_before_custom_handler_formats_it(
-    temp_log_dir,
+    product_logger,
 ) -> None:
-    log_file = os.path.join(temp_log_dir, "descendant-extra.log")
-    logger_name = f"XBrainLab.DescendantExtra.{uuid.uuid4()}"
-    configured = setup_logger(name=logger_name, log_file=log_file)
-    child = logging.getLogger(f"{logger_name}.child")
+    configured, _log_file = product_logger
+    child = logging.getLogger(f"{configured.name}.child")
     child.propagate = False
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
@@ -432,8 +404,6 @@ def test_descendant_extra_metadata_is_sanitized_before_custom_handler_formats_it
         child.removeHandler(handler)
         handler.close()
         child.propagate = True
-        for configured_handler in configured.handlers:
-            configured_handler.close()
 
     rendered = stream.getvalue()
     assert private_path not in rendered
@@ -441,7 +411,7 @@ def test_descendant_extra_metadata_is_sanitized_before_custom_handler_formats_it
     assert "[REDACTED_PATH]" in rendered or "[UNSUPPORTED_VALUE]" in rendered
 
 
-def test_logger_does_not_execute_hostile_argument_protocols(temp_log_dir) -> None:
+def test_logger_does_not_execute_hostile_argument_protocols(product_logger) -> None:
     class HostileMapping(Mapping):
         def __iter__(self):
             raise AssertionError("hostile Mapping.__iter__ executed")
@@ -464,27 +434,15 @@ def test_logger_does_not_execute_hostile_argument_protocols(temp_log_dir) -> Non
         def args(self):
             raise AssertionError("hostile exception args executed")
 
-    log_file = os.path.join(temp_log_dir, "hostile-arguments.log")
-    configured = setup_logger(
-        name=f"XBrainLab.HostileArguments.{uuid.uuid4()}",
-        log_file=log_file,
-    )
-
-    try:
-        configured.error("mapping=%s", HostileMapping())
-        configured.error("path=%s", HostilePath())
-        configured.exception("error", exc_info=HostileError())
-        for handler in configured.handlers:
-            handler.flush()
-    finally:
-        for handler in configured.handlers:
-            handler.close()
-
-    content = Path(log_file).read_text(encoding="utf-8")
+    configured, log_file = product_logger
+    configured.error("mapping=%s", HostileMapping())
+    configured.error("path=%s", HostilePath())
+    configured.exception("error", exc_info=HostileError())
+    content = _contents(configured, log_file)
     assert content.count("[UNSUPPORTED_VALUE]") >= 2
 
 
-def test_logger_does_not_execute_hostile_exception_metaclass(temp_log_dir) -> None:
+def test_logger_does_not_execute_hostile_exception_metaclass(product_logger) -> None:
     class HostileMeta(type):
         def __getattribute__(cls, name: str) -> object:
             if name == "__name__":
@@ -495,36 +453,22 @@ def test_logger_does_not_execute_hostile_exception_metaclass(temp_log_dir) -> No
         def __str__(self) -> str:
             raise AssertionError("hostile exception string protocol executed")
 
-    log_file = os.path.join(temp_log_dir, "hostile-metaclass.log")
-    configured = setup_logger(
-        name=f"XBrainLab.HostileMetaclass.{uuid.uuid4()}",
-        log_file=log_file,
+    configured, log_file = product_logger
+    configured.error(
+        "Unexpected boundary failure: %s",
+        HostileError("/srv/Clinical Records/Mary Example"),
     )
-
-    try:
-        configured.error(
-            "Unexpected boundary failure: %s",
-            HostileError("/srv/Clinical Records/Mary Example"),
-        )
-        for handler in configured.handlers:
-            handler.flush()
-    finally:
-        for handler in configured.handlers:
-            handler.close()
-
-    content = Path(log_file).read_text(encoding="utf-8")
+    content = _contents(configured, log_file)
     assert "Mary Example" not in content
     assert "Exception" in content
 
 
 def test_descendant_factory_failure_clears_message_and_metadata(
-    temp_log_dir,
+    product_logger,
     monkeypatch,
 ) -> None:
-    log_file = os.path.join(temp_log_dir, "factory-failure.log")
-    logger_name = f"XBrainLab.FactoryFailure.{uuid.uuid4()}"
-    configured = setup_logger(name=logger_name, log_file=log_file)
-    child = logging.getLogger(f"{logger_name}.subject_id=Mary Example")
+    configured, _log_file = product_logger
+    child = logging.getLogger(f"{configured.name}.subject_id=Mary Example")
     child.propagate = False
     child_stream = io.StringIO()
     child_handler = logging.StreamHandler(child_stream)
@@ -547,8 +491,6 @@ def test_descendant_factory_failure_clears_message_and_metadata(
         child.removeHandler(child_handler)
         child_handler.close()
         child.propagate = True
-        for handler in configured.handlers:
-            handler.close()
 
     rendered = child_stream.getvalue()
     assert private_path not in rendered
@@ -557,16 +499,13 @@ def test_descendant_factory_failure_clears_message_and_metadata(
     assert "[DIAGNOSTIC_REDACTION_FAILED]" in rendered
 
 
+@pytest.mark.parametrize(
+    "file_logger", [{"disclosure": DiagnosticDisclosure.DETAILED}], indirect=True
+)
 def test_detailed_logger_requires_explicit_disclosure_and_strips_controls(
-    temp_log_dir,
+    file_logger,
 ):
-    log_file = os.path.join(temp_log_dir, "private-detailed.log")
-    logger_name = f"DetailedLogger_{uuid.uuid4()}"
-    configured = setup_logger(
-        name=logger_name,
-        log_file=log_file,
-        disclosure=DiagnosticDisclosure.DETAILED,
-    )
+    configured, log_file = file_logger
     private_path = "/srv/private/sub-P001/session.edf"
 
     assert configured.propagate is False
@@ -574,31 +513,22 @@ def test_detailed_logger_requires_explicit_disclosure_and_strips_controls(
         "Detailed failure for %s subject_id=Alice\r\nFORGED",
         private_path,
     )
-    for handler in configured.handlers:
-        handler.flush()
-    content = Path(log_file).read_text(encoding="utf-8")
+    content = _contents(configured, log_file)
 
     assert private_path in content
     assert "subject_id=Alice" in content
     assert "FORGED" in content
     assert content.count("\n") == 1
 
-    for handler in configured.handlers:
-        handler.close()
-
 
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
-def test_logger_files_are_owner_only_by_default(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "private-mode.log")
-    logger_name = f"PrivateModeLogger_{uuid.uuid4()}"
-    configured = setup_logger(name=logger_name, log_file=log_file)
+def test_logger_files_are_owner_only_by_default(file_logger):
+    _configured, log_file = file_logger
 
     mode = stat.S_IMODE(os.stat(log_file).st_mode)
 
     assert mode == 0o600
-    for handler in configured.handlers:
-        handler.close()
 
 
 def test_default_log_retention_is_bounded():
@@ -708,8 +638,8 @@ def _write_bounded_log(directory, *messages, formatter=None):
     return backup
 
 
-def test_single_oversized_record_cannot_exceed_handler_file_bound(temp_log_dir):
-    _write_bounded_log(temp_log_dir, "x" * 1000)
+def test_single_oversized_record_cannot_exceed_handler_file_bound(tmp_path):
+    _write_bounded_log(tmp_path, "x" * 1000)
 
 
 @pytest.mark.parametrize(
@@ -720,20 +650,20 @@ def test_single_oversized_record_cannot_exceed_handler_file_bound(temp_log_dir):
     ],
 )
 def test_bounded_handler_honors_utf8_limit_with_real_formatter(
-    temp_log_dir,
+    tmp_path,
     formatter,
     message,
 ):
-    _write_bounded_log(temp_log_dir, message, formatter=formatter)
+    _write_bounded_log(tmp_path, message, formatter=formatter)
 
 
-def test_bounded_handler_uses_encoded_size_across_multiple_records(temp_log_dir):
-    backup = _write_bounded_log(temp_log_dir, "a" * 68, "🧠" * 3)
+def test_bounded_handler_uses_encoded_size_across_multiple_records(tmp_path):
+    backup = _write_bounded_log(tmp_path, "a" * 68, "🧠" * 3)
     assert backup.exists()
 
 
-def test_setup_logger_replaces_a_handler_with_the_wrong_disclosure(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "reconfigured.log")
+def test_setup_logger_replaces_a_handler_with_the_wrong_disclosure(tmp_path):
+    log_file = os.path.join(tmp_path, "reconfigured.log")
     logger_name = f"ReconfiguredLogger_{uuid.uuid4()}"
     configured = setup_logger(
         name=logger_name,
@@ -776,10 +706,10 @@ def test_setup_logger_replaces_a_handler_with_the_wrong_disclosure(temp_log_dir)
 
 
 def test_setup_logger_removes_uncontrolled_handler_before_private_record(
-    temp_log_dir,
+    tmp_path,
 ):
-    protected_log = os.path.join(temp_log_dir, "protected.log")
-    uncontrolled_log = os.path.join(temp_log_dir, "uncontrolled.log")
+    protected_log = os.path.join(tmp_path, "protected.log")
+    uncontrolled_log = os.path.join(tmp_path, "uncontrolled.log")
     logger_name = f"UncontrolledHandlerLogger_{uuid.uuid4()}"
     configured = logging.getLogger(logger_name)
     uncontrolled_handler = logging.FileHandler(uncontrolled_log, encoding="utf-8")
@@ -802,8 +732,8 @@ def test_setup_logger_removes_uncontrolled_handler_before_private_record(
 
 
 @pytest.fixture
-def small_file_logger(temp_log_dir):
-    log_file = Path(temp_log_dir) / "rollover-failure.log"
+def small_file_logger(tmp_path):
+    log_file = tmp_path / "rollover-failure.log"
     handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger(f"RolloverFailureLogger_{uuid.uuid4()}")
@@ -859,8 +789,8 @@ def test_log_size_probe_failure_disables_file_logging(
     assert log_file.stat().st_size <= 80
 
 
-def test_existing_log_family_is_bounded_when_handler_opens(temp_log_dir) -> None:
-    log_file = Path(temp_log_dir) / "legacy.log"
+def test_existing_log_family_is_bounded_when_handler_opens(tmp_path) -> None:
+    log_file = tmp_path / "legacy.log"
     log_file.write_bytes(b"a" * 200)
     Path(f"{log_file}.1").write_bytes(b"b" * 250)
     Path(f"{log_file}.2").write_bytes(b"c" * 300)
@@ -885,12 +815,12 @@ def test_existing_log_family_is_bounded_when_handler_opens(temp_log_dir) -> None
 
 
 def test_idempotent_setup_rebounds_externally_oversized_active_and_backup(
-    temp_log_dir,
+    tmp_path,
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(logger_module, "LOG_MAX_BYTES", 128)
     monkeypatch.setattr(logger_module, "LOG_BACKUP_COUNT", 2)
-    log_file = Path(temp_log_dir) / "rebound.log"
+    log_file = tmp_path / "rebound.log"
     backup = Path(f"{log_file}.1")
     logger_name = f"ReboundLogger_{uuid.uuid4()}"
     configured = setup_logger(name=logger_name, log_file=str(log_file))
@@ -916,9 +846,9 @@ def test_idempotent_setup_rebounds_externally_oversized_active_and_backup(
 
 
 def test_existing_legacy_log_family_is_purged_before_new_public_records(
-    temp_log_dir,
+    tmp_path,
 ) -> None:
-    log_file = Path(temp_log_dir) / "legacy-private.log"
+    log_file = tmp_path / "legacy-private.log"
     backup = Path(f"{log_file}.1")
     private_values = (
         "/srv/clinical/sub-P001/events.tsv",
@@ -945,55 +875,34 @@ def test_existing_legacy_log_family_is_purged_before_new_public_records(
         handler.close()
 
 
-def test_forged_privacy_marker_cannot_preserve_legacy_private_logs(
-    temp_log_dir,
-) -> None:
-    log_file = Path(temp_log_dir) / "forged-marker.log"
-    marker = log_file.with_name(f".{log_file.name}.privacy-v1")
+@pytest.mark.parametrize(
+    "marker_content", [b"forged" * 100, b"xbrainlab-public-diagnostics-v1\n"]
+)
+def test_privacy_marker_cannot_preserve_unsanitized_legacy_logs(
+    tmp_path, marker_content
+):
+    path = tmp_path / "legacy.log"
+    marker = path.with_name(f".{path.name}.privacy-v1")
     private_path = "/srv/clinical/sub-P001/events.tsv"
-    log_file.write_text(private_path, encoding="utf-8")
-    marker.write_bytes(b"forged" * 100)
-
-    configured = setup_logger(
-        name=f"ForgedPrivacyMarkerLogger_{uuid.uuid4()}",
-        log_file=str(log_file),
-    )
-    for handler in configured.handlers:
-        handler.flush()
-        handler.close()
-
-    assert private_path not in log_file.read_text(encoding="utf-8")
-    assert marker.read_bytes() == b"xbrainlab-public-diagnostics-v1\n"
-
-
-def test_public_marker_cannot_preserve_unsanitized_legacy_private_logs(
-    temp_log_dir,
-) -> None:
-    log_file = Path(temp_log_dir) / "known-marker.log"
-    marker = log_file.with_name(f".{log_file.name}.privacy-v1")
-    private_path = "/srv/clinical/sub-P001/events.tsv"
-    log_file.write_text(private_path, encoding="utf-8")
-    marker.write_bytes(b"xbrainlab-public-diagnostics-v1\n")
-
-    configured = setup_logger(
-        name=f"KnownMarkerLogger_{uuid.uuid4()}",
-        log_file=str(log_file),
-    )
-    for handler in configured.handlers:
-        handler.flush()
-
-    content = log_file.read_text(encoding="utf-8")
-    assert private_path not in content
-    assert "sub-P001" not in content
-    assert "[REDACTED_PATH]" in content
-    for handler in configured.handlers:
-        handler.close()
+    path.write_text(private_path, encoding="utf-8")
+    marker.write_bytes(marker_content)
+    configured = setup_logger(name=f"MarkerLogger_{uuid.uuid4()}", log_file=str(path))
+    try:
+        content = _contents(configured, path)
+        assert private_path not in content
+        assert "sub-P001" not in content
+        assert marker.read_bytes() == b"xbrainlab-public-diagnostics-v1\n"
+        if marker_content == marker.read_bytes():
+            assert "[REDACTED_PATH]" in content
+    finally:
+        for handler in configured.handlers:
+            handler.close()
 
 
 def test_existing_log_family_removes_noncanonical_and_excess_numeric_backups(
-    temp_log_dir,
+    tmp_path,
 ) -> None:
-    log_file = Path(temp_log_dir) / "legacy-numeric.log"
+    log_file = tmp_path / "legacy-numeric.log"
     log_file.write_bytes(b"a" * 200)
     Path(f"{log_file}.1").write_bytes(b"b" * 200)
     Path(f"{log_file}.01").write_bytes(b"c" * 200)
@@ -1017,11 +926,11 @@ def test_existing_log_family_removes_noncanonical_and_excess_numeric_backups(
 
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX no-follow semantics")
-def test_active_log_symlink_fails_closed_without_touching_target(temp_log_dir) -> None:
-    target = Path(temp_log_dir) / "outside.log"
+def test_active_log_symlink_fails_closed_without_touching_target(tmp_path) -> None:
+    target = tmp_path / "outside.log"
     target.write_bytes(b"private" * 50)
     original = target.read_bytes()
-    log_file = Path(temp_log_dir) / "active.log"
+    log_file = tmp_path / "active.log"
     log_file.symlink_to(target)
 
     with pytest.raises(OSError):
@@ -1034,14 +943,14 @@ def test_active_log_symlink_fails_closed_without_touching_target(temp_log_dir) -
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX hard-link semantics")
 def test_active_log_hard_link_fails_closed_without_touching_target(
-    temp_log_dir,
+    tmp_path,
 ) -> None:
-    target = Path(temp_log_dir) / "outside-hard-link.log"
+    target = tmp_path / "outside-hard-link.log"
     target.write_bytes(b"private" * 50)
     target.chmod(0o640)
     original = target.read_bytes()
     original_mode = target.stat().st_mode
-    log_file = Path(temp_log_dir) / "active-hard-link.log"
+    log_file = tmp_path / "active-hard-link.log"
     os.link(target, log_file)
 
     with pytest.raises(OSError, match=r"regular file without links"):
@@ -1054,10 +963,10 @@ def test_active_log_hard_link_fails_closed_without_touching_target(
 
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX no-follow semantics")
-def test_symlinked_parent_log_directory_fails_closed(temp_log_dir) -> None:
-    target = Path(temp_log_dir) / "real-directory"
+def test_symlinked_parent_log_directory_fails_closed(tmp_path) -> None:
+    target = tmp_path / "real-directory"
     target.mkdir()
-    linked_directory = Path(temp_log_dir) / "linked-directory"
+    linked_directory = tmp_path / "linked-directory"
     linked_directory.symlink_to(target, target_is_directory=True)
 
     with pytest.raises(OSError, match=r"directory.*links|symlink"):
@@ -1069,10 +978,10 @@ def test_symlinked_parent_log_directory_fails_closed(temp_log_dir) -> None:
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
 def test_log_descriptor_rejects_ineffective_owner_only_mode(
-    temp_log_dir,
+    tmp_path,
     monkeypatch,
 ) -> None:
-    log_file = Path(temp_log_dir) / "mode-not-enforced.log"
+    log_file = tmp_path / "mode-not-enforced.log"
     log_file.write_text("", encoding="utf-8")
     log_file.chmod(0o666)
     monkeypatch.setattr(secure_log_storage.os, "fchmod", lambda *_args: None)
@@ -1087,12 +996,12 @@ def test_log_descriptor_rejects_ineffective_owner_only_mode(
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX no-follow semantics")
 def test_backup_log_symlink_disables_handler_without_touching_target(
-    temp_log_dir,
+    tmp_path,
 ) -> None:
-    target = Path(temp_log_dir) / "outside-backup.log"
+    target = tmp_path / "outside-backup.log"
     target.write_bytes(b"private" * 50)
     original = target.read_bytes()
-    log_file = Path(temp_log_dir) / "active-backup.log"
+    log_file = tmp_path / "active-backup.log"
     log_file.write_bytes(b"active")
     Path(f"{log_file}.1").symlink_to(target)
 
@@ -1107,14 +1016,14 @@ def test_backup_log_symlink_disables_handler_without_touching_target(
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX hard-link semantics")
 def test_backup_log_hard_link_fails_closed_without_touching_target(
-    temp_log_dir,
+    tmp_path,
 ) -> None:
-    target = Path(temp_log_dir) / "outside-backup-hard-link.log"
+    target = tmp_path / "outside-backup-hard-link.log"
     target.write_bytes(b"private" * 50)
     target.chmod(0o640)
     original = target.read_bytes()
     original_mode = target.stat().st_mode
-    log_file = Path(temp_log_dir) / "active-backup-hard-link.log"
+    log_file = tmp_path / "active-backup-hard-link.log"
     log_file.write_bytes(b"active")
     os.link(target, Path(f"{log_file}.1"))
 
@@ -1127,72 +1036,32 @@ def test_backup_log_hard_link_fails_closed_without_touching_target(
 
 
 @pytest.mark.parametrize(
-    "disclosure",
-    [DiagnosticDisclosure.PUBLIC, DiagnosticDisclosure.DETAILED],
+    "file_logger", [{"disclosure": d} for d in DiagnosticDisclosure], indirect=True
 )
-def test_logger_redacts_control_obfuscated_secret_in_all_disclosure_modes(
-    temp_log_dir,
-    disclosure,
-) -> None:
-    log_file = os.path.join(temp_log_dir, f"obfuscated-{disclosure.value}.log")
-    configured = setup_logger(
-        name=f"ObfuscatedSecretLogger_{uuid.uuid4()}",
-        log_file=log_file,
-        disclosure=disclosure,
-    )
-
-    configured.error("pass\x1b[31mword=topsecret; retry.")
-    for handler in configured.handlers:
-        handler.flush()
-    content = Path(log_file).read_text(encoding="utf-8")
-
-    assert "topsecret" not in content
-    assert "[REDACTED_SECRET]" in content
-    for handler in configured.handlers:
-        handler.close()
-
-
 @pytest.mark.parametrize(
-    "disclosure",
-    [DiagnosticDisclosure.PUBLIC, DiagnosticDisclosure.DETAILED],
+    ("message", "secrets"),
+    [
+        ("pass\x1b[31mword=topsecret; retry.", ("topsecret",)),
+        (
+            "pass\x00word=nul-secret; pass\tword=tab-secret; "
+            'Dige\x00st username="alice", response="deadbeef". Retry.',
+            ("nul-secret", "tab-secret", "alice", "deadbeef"),
+        ),
+    ],
 )
-def test_logger_redacts_nul_and_tab_obfuscated_secrets_in_all_modes(
-    temp_log_dir,
-    disclosure,
-) -> None:
-    log_file = os.path.join(
-        temp_log_dir,
-        f"control-obfuscated-{disclosure.value}.log",
-    )
-    configured = setup_logger(
-        name=f"ControlObfuscatedSecretLogger_{uuid.uuid4()}",
-        log_file=log_file,
-        disclosure=disclosure,
-    )
-
-    configured.error(
-        "pass\x00word=nul-secret; pass\tword=tab-secret; "
-        'Dige\x00st username="alice", response="deadbeef". Retry.'
-    )
-    for handler in configured.handlers:
-        handler.flush()
-    content = Path(log_file).read_text(encoding="utf-8")
-
-    for private_value in ("nul-secret", "tab-secret", "alice", "deadbeef"):
-        assert private_value not in content
+def test_logger_redacts_obfuscated_secrets_in_all_modes(file_logger, message, secrets):
+    logger, path = file_logger
+    logger.error(message)
+    content = _contents(logger, path)
+    for secret in secrets:
+        assert secret not in content
     assert "[REDACTED_SECRET]" in content
-    for handler in configured.handlers:
-        handler.close()
 
 
 def test_forged_log_record_disclosure_marker_cannot_skip_redaction(
-    temp_log_dir,
+    file_logger,
 ) -> None:
-    log_file = os.path.join(temp_log_dir, "forged-disclosure-marker.log")
-    configured = setup_logger(
-        name=f"ForgedDisclosureMarkerLogger_{uuid.uuid4()}",
-        log_file=log_file,
-    )
+    configured, log_file = file_logger
     private_path = "/srv/private/sub-P001/events.tsv"
 
     configured.error(
@@ -1200,23 +1069,19 @@ def test_forged_log_record_disclosure_marker_cannot_skip_redaction(
         private_path,
         extra={"_xbrainlab_diagnostic_disclosure": "public"},
     )
-    for handler in configured.handlers:
-        handler.flush()
-    content = Path(log_file).read_text(encoding="utf-8")
+    content = _contents(configured, log_file)
 
     for private_value in ("forged-secret", "Forged Subject", private_path, "sub-P001"):
         assert private_value not in content
     assert "[REDACTED_SECRET]" in content
     assert "[REDACTED_PATH]" in content
     assert "[SUBJECT_REF:" in content
-    for handler in configured.handlers:
-        handler.close()
 
 
 @pytest.mark.platform_contract
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
-def test_rotated_log_files_are_owner_only(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "rotated-mode.log")
+def test_rotated_log_files_are_owner_only(tmp_path):
+    log_file = os.path.join(tmp_path, "rotated-mode.log")
     handler = SafeRotatingFileHandler(
         log_file,
         maxBytes=40,

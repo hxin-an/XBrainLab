@@ -55,32 +55,26 @@ class TestNotify:
         obs.notify("evt")
         assert calls == ["a", "b"]
 
-    def test_notify_delivery_preserves_deferred_consumer_result(self, obs):
-        obs.subscribe("evt", lambda: ObserverDeliveryStatus.DEFERRED)
-        obs.subscribe("evt", lambda: None)
-
-        assert obs.notify_delivery("evt") is ObserverDeliveryStatus.DEFERRED
-
-    def test_notify_delivery_fails_when_any_consumer_rejects(self, obs):
-        obs.subscribe("evt", lambda: ObserverDeliveryStatus.DEFERRED)
-        obs.subscribe("evt", lambda: False)
-
-        assert obs.notify_delivery("evt") is ObserverDeliveryStatus.FAILED
-
-    def test_notify_delivery_does_not_acknowledge_zero_subscribers(self, obs):
-        assert obs.notify_delivery("evt") is ObserverDeliveryStatus.NO_SUBSCRIBERS
-
-    def test_notify_delivery_requires_an_explicit_acknowledgement(self, obs):
-        obs.subscribe("evt", lambda: None)
-
-        assert obs.notify_delivery("evt") is ObserverDeliveryStatus.UNACKNOWLEDGED
-
-    def test_notify_delivery_keeps_deferred_owner_pending_despite_other_ack(self, obs):
-        obs.subscribe("evt", lambda: None)
-        obs.subscribe("evt", lambda: ObserverDeliveryStatus.DEFERRED)
-        obs.subscribe("evt", lambda: True)
-
-        assert obs.notify_delivery("evt") is ObserverDeliveryStatus.DEFERRED
+    @pytest.mark.parametrize(
+        ("outcomes", "expected"),
+        [
+            ([], ObserverDeliveryStatus.NO_SUBSCRIBERS),
+            ([None], ObserverDeliveryStatus.UNACKNOWLEDGED),
+            ([ObserverDeliveryStatus.DEFERRED, None], ObserverDeliveryStatus.DEFERRED),
+            ([ObserverDeliveryStatus.DEFERRED, False], ObserverDeliveryStatus.FAILED),
+            (
+                [None, ObserverDeliveryStatus.DEFERRED, True],
+                ObserverDeliveryStatus.DEFERRED,
+            ),
+            ([None, True], ObserverDeliveryStatus.DELIVERED),
+        ],
+    )
+    def test_notify_delivery_combines_subscriber_responses(
+        self, obs, outcomes, expected
+    ):
+        for outcome in outcomes:
+            obs.subscribe("evt", lambda result=outcome: result)
+        assert obs.notify_delivery("evt") is expected
 
 
 class TestSafeCall:

@@ -21,6 +21,17 @@ from XBrainLab.backend.load_data.scan import (
 )
 
 
+def timestamp_row(onset, duration, label, role, *, use_as_class=False, **metadata):
+    return {
+        "onset": onset,
+        "duration": duration,
+        "label": label,
+        "role": role,
+        "use_as_class": use_as_class,
+        **metadata,
+    }
+
+
 def eeg_signal(n_times: int, *, sfreq: float = 100.0) -> mne.io.RawArray:
     info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
     return mne.io.RawArray(np.zeros((1, n_times)), info, verbose="ERROR")
@@ -43,7 +54,7 @@ def write_bids_run(
     run: str | int = "1",
     session: str | None = None,
     dataset_name: str = "strict-bids-test",
-    event_rows: list[tuple[str, str, str, str]],
+    event_rows: list[tuple[str, str, str, str]] | list[tuple[str, str, str]],
     sfreq: float = 100.0,
     n_times: int = 1000,
 ) -> tuple[Path, Path]:
@@ -63,7 +74,11 @@ def write_bids_run(
     events_path = eeg_dir / f"{stem}_events.tsv"
     eeg_signal(n_times, sfreq=sfreq).save(eeg_path, overwrite=True, verbose="ERROR")
     events_path.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
+        (
+            "onset\tduration\ttrial_type\n"
+            if event_rows and len(event_rows[0]) == 3
+            else "onset\tduration\ttrial_type\tvalue\n"
+        )
         + "".join("\t".join(row) + "\n" for row in event_rows),
         encoding="utf-8",
     )

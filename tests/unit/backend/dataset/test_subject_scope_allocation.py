@@ -68,6 +68,22 @@ def test_full_holdout_applies_requested_counts_to_every_subject(
         assert set(epochs.label[scope & dataset.train_mask]) == {0, 1}
 
 
+def _assert_fold_unions(epochs, args, folds):
+    full = DatasetGenerator(epochs, config(**args)).generate()
+    individual = DatasetGenerator(
+        epochs, config(**args, train_type=TrainingType.IND)
+    ).generate()
+    assert len(full) == folds
+    assert len(individual) == folds * len(epochs.subject_map)
+    for fold, dataset in enumerate(full):
+        for partition in ("train_mask", "val_mask", "test_mask"):
+            masks = [getattr(item, partition) for item in individual[fold::folds]]
+            np.testing.assert_array_equal(
+                getattr(dataset, partition), np.logical_or.reduce(masks)
+            )
+    return full, individual
+
+
 @pytest.mark.parametrize("cv", [False, True])
 @pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])
 def test_full_masks_are_foldwise_union_of_individual_masks(cv, split_type):
@@ -79,20 +95,7 @@ def test_full_masks_are_foldwise_union_of_individual_masks(cv, split_type):
         "validation": DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO),
         "cv": cv,
     }
-    full = DatasetGenerator(epochs, config(**args)).generate()
-    individual = DatasetGenerator(
-        epochs, config(**args, train_type=TrainingType.IND)
-    ).generate()
-    folds = 3 if cv else 1
-    for fold in range(folds):
-        for partition in ("train_mask", "val_mask", "test_mask"):
-            union = np.logical_or.reduce(
-                [
-                    getattr(individual[subject * folds + fold], partition)
-                    for subject in range(5)
-                ]
-            )
-            assert np.array_equal(getattr(full[fold], partition), union)
+    _assert_fold_unions(epochs, args, 3 if cv else 1)
 
 
 def test_finer_validation_ratio_uses_remaining_scope_of_each_subject():
@@ -285,12 +288,7 @@ def test_unequal_subject_group_counts_keep_exact_cv_coverage_and_fold_unions(
         ),
         "cv": True,
     }
-    full = DatasetGenerator(epochs, config(**args)).generate()
-    individual = DatasetGenerator(
-        epochs, config(**args, train_type=TrainingType.IND)
-    ).generate()
-    assert len(full) == 3
-    assert len(individual) == 9
+    full, individual = _assert_fold_unions(epochs, args, 3)
     assert np.all(np.sum([dataset.test_mask for dataset in full], axis=0) == 1)
     values = epochs.trial_group if split_type is SplitByType.TRIAL else epochs.session
     for subject, count in enumerate(group_counts):
@@ -314,16 +312,6 @@ def test_unequal_subject_group_counts_keep_exact_cv_coverage_and_fold_unions(
             + full[fold].test_mask
             == 1
         )
-        for partition in ("train_mask", "val_mask", "test_mask"):
-            assert np.array_equal(
-                getattr(full[fold], partition),
-                np.logical_or.reduce(
-                    [
-                        getattr(individual[subject * 3 + fold], partition)
-                        for subject in range(3)
-                    ]
-                ),
-            )
 
 
 def _uneven_group_epochs(class_counts, split_type, *, extra_training_class=False):

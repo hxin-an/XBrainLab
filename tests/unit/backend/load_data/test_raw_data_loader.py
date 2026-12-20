@@ -82,31 +82,6 @@ def test_real_epochs_fif_fallback_is_debug_not_warning(
     assert not any(record.levelno >= logging.WARNING for record in caplog.records)
 
 
-def test_set_epochs_probe_is_debug_not_warning(capture_product_logs) -> None:
-    """An expected EEGLAB raw-reader rejection must stay diagnostic-only."""
-    epochs = _epochs()
-    with (
-        patch(
-            "mne.io.read_raw_eeglab",
-            side_effect=ValueError("not continuous raw"),
-        ),
-        patch(
-            "mne.io.read_epochs_eeglab",
-            return_value=epochs,
-        ),
-        capture_product_logs(level=logging.DEBUG) as caplog,
-    ):
-        loaded = load_set_file("epoched.set")
-
-    assert isinstance(loaded, Raw)
-    assert loaded.get_mne() is epochs
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "Failed to load as Raw; trying epochs" in message for message in messages
-    )
-    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
-
-
 def _duplicate_channel_reader(source):
     def fake_read(*args, **kwargs):
         warnings.warn(
@@ -120,25 +95,37 @@ def _duplicate_channel_reader(source):
     return fake_read
 
 
+def _read_duplicate_channels(source, filename, capture_product_logs, level):
+    with (
+        patch.object(
+            mne.io, "read_raw_gdf", side_effect=_duplicate_channel_reader(source)
+        ) as reader,
+        warnings.catch_warnings(record=True) as caught,
+        capture_product_logs(level=level) as caplog,
+    ):
+        warnings.simplefilter("always")
+        result = load_gdf_file(filename)
+
+    reader.assert_called_once_with(filename, preload=False)
+    assert isinstance(result, Raw)
+    assert result.get_mne() is source
+    duplicate_warning = any(
+        "Channel names are not unique" in str(item.message) for item in caught
+    )
+    return result, caplog.records, duplicate_warning
+
+
 class TestRawDataLoaderUnit:
     def test_load_gdf_logs_duplicate_channel_signal(self, capture_product_logs):
         """Surface a warning when MNE auto-renames duplicate names."""
         source = _raw(["EEG-Fz", "EEG-0", "EEG-1", "EEG-Cz"])
 
-        with (
-            patch.object(
-                mne.io, "read_raw_gdf", side_effect=_duplicate_channel_reader(source)
-            ),
-            warnings.catch_warnings(record=True) as caught_warnings,
-            capture_product_logs(level=logging.WARNING) as caplog,
-        ):
-            warnings.simplefilter("always")
-            result = load_gdf_file("dummy.gdf")
-
-        assert isinstance(result, Raw)
-        assert result.get_mne() is source
+        result, records, warned = _read_duplicate_channels(
+            source, "dummy.gdf", capture_product_logs, logging.WARNING
+        )
+        assert warned
         assert [
-            record.getMessage() for record in caplog.records
+            record.getMessage() for record in records
         ] == result.get_runtime_signals()
         assert "dummy.gdf" in result.get_runtime_signals()[0]
         assert (
@@ -152,10 +139,6 @@ class TestRawDataLoaderUnit:
             "generated_channels": ["EEG-0", "EEG-1"],
             "message": result.get_runtime_signals()[0],
         }
-        assert any(
-            "Channel names are not unique" in str(caught_warning.message)
-            for caught_warning in caught_warnings
-        )
 
     @pytest.mark.parametrize(
         "pattern",
@@ -167,60 +150,20 @@ class TestRawDataLoaderUnit:
         capture_product_logs,
     ):
         """Restore only known labels, preserving waveforms and channel order."""
-        ch_names = [
-            "EEG-Fz",
-            "EEG-0",
-            "EEG-1",
-            "EEG-2",
-            "EEG-3",
-            "EEG-4",
-            "EEG-5",
-            "EEG-C3",
-            "EEG-6",
-            "EEG-Cz",
-            "EEG-7",
-            "EEG-C4",
-            "EEG-8",
-            "EEG-9",
-            "EEG-10",
-            "EEG-11",
-            "EEG-12",
-            "EEG-13",
-            "EEG-14",
-            "EEG-Pz",
-            "EEG-15",
-            "EEG-16",
-            "EOG-left",
-            "EOG-central",
-            "EOG-right",
+        eog = ["EOG-left", "EOG-central", "EOG-right"]
+        ch_names = [f"EEG-{i}" for i in range(17)]
+        for index, name in [(0, "Fz"), (7, "C3"), (9, "Cz"), (11, "C4"), (19, "Pz")]:
+            ch_names.insert(index, f"EEG-{name}")
+        ch_names.extend(eog)
+        montage = [
+            ["Fz"],
+            ["FC3", "FC1", "FCz", "FC2", "FC4"],
+            ["C5", "C3", "C1", "Cz", "C2", "C4", "C6"],
+            ["CP3", "CP1", "CPz", "CP2", "CP4"],
+            ["P1", "Pz", "P2"],
+            ["POz"],
         ]
-        canonical_names = [
-            "EEG-Fz",
-            "EEG-FC3",
-            "EEG-FC1",
-            "EEG-FCz",
-            "EEG-FC2",
-            "EEG-FC4",
-            "EEG-C5",
-            "EEG-C3",
-            "EEG-C1",
-            "EEG-Cz",
-            "EEG-C2",
-            "EEG-C4",
-            "EEG-C6",
-            "EEG-CP3",
-            "EEG-CP1",
-            "EEG-CPz",
-            "EEG-CP2",
-            "EEG-CP4",
-            "EEG-P1",
-            "EEG-Pz",
-            "EEG-P2",
-            "EEG-POz",
-            "EOG-left",
-            "EOG-central",
-            "EOG-right",
-        ]
+        canonical_names = [f"EEG-{name}" for row in montage for name in row] + eog
         if pattern == "changed_name":
             ch_names[0] = "EEG-Fpz"
         elif pattern == "swapped_order":
@@ -238,21 +181,10 @@ class TestRawDataLoaderUnit:
         original_waveform = np.copy(source.get_data())
         original_types = source.get_channel_types()
 
-        with (
-            patch(
-                "mne.io.read_raw_gdf",
-                side_effect=_duplicate_channel_reader(source),
-            ) as reader,
-            warnings.catch_warnings(record=True) as caught_warnings,
-            capture_product_logs(level=logging.INFO) as caplog,
-        ):
-            warnings.simplefilter("always")
-            result = load_gdf_file("A01T.gdf")
-
-        reader.assert_called_once_with("A01T.gdf", preload=False)
-        assert isinstance(result, Raw)
+        result, records, duplicate_warning = _read_duplicate_channels(
+            source, "A01T.gdf", capture_product_logs, logging.INFO
+        )
         loaded = result.get_mne()
-        assert loaded is source
         np.testing.assert_array_equal(loaded.get_data(), original_waveform)
         assert loaded.get_channel_types() == original_types
         assert loaded.info["sfreq"] == 250.0
@@ -262,10 +194,6 @@ class TestRawDataLoaderUnit:
         assert detail["filepath"] == "A01T.gdf"
         assert detail["generated_bases"] == ["EEG"]
         assert "EEG-0" in detail["generated_channels"]
-        duplicate_warning = any(
-            "Channel names are not unique" in str(caught_warning.message)
-            for caught_warning in caught_warnings
-        )
         if pattern == "known":
             assert loaded.ch_names == canonical_names
             assert result.get_runtime_signals() == []
@@ -281,12 +209,10 @@ class TestRawDataLoaderUnit:
             assert not duplicate_warning
             assert [
                 record.levelno
-                for record in caplog.records
+                for record in records
                 if record.getMessage() == detail["message"]
             ] == [logging.INFO]
-            assert not any(
-                record.levelno >= logging.WARNING for record in caplog.records
-            )
+            assert not any(record.levelno >= logging.WARNING for record in records)
         else:
             assert loaded.ch_names == original_names
             assert not detail.get("resolved", False)
@@ -297,7 +223,7 @@ class TestRawDataLoaderUnit:
             assert duplicate_warning
             assert [
                 record.levelno
-                for record in caplog.records
+                for record in records
                 if record.getMessage() == detail["message"]
             ] == [logging.WARNING]
 
@@ -333,7 +259,7 @@ class TestRawDataLoaderUnit:
 
     @pytest.mark.parametrize(
         ("loader", "reader_name", "extension"),
-        [*_continuous_formats, _fif, _gdf],
+        [*_continuous_formats, _fif, _gdf, (load_set_file, "read_raw_eeglab", "set")],
     )
     def test_format_loader_wraps_reader_result(self, loader, reader_name, extension):
         filename = f"recording.{extension}"
@@ -343,7 +269,8 @@ class TestRawDataLoaderUnit:
 
         assert isinstance(result, Raw)
         assert result.get_mne() is source
-        reader.assert_called_once_with(filename, preload=False)
+        codec = {"uint16_codec": "latin1"} if extension == "set" else {}
+        reader.assert_called_once_with(filename, preload=False, **codec)
 
     @pytest.mark.parametrize(
         ("loader", "reader_name", "extension"),
@@ -455,111 +382,51 @@ class TestRawDataLoaderUnit:
             "inference was unavailable" in record.getMessage() for record in log.records
         )
 
-    @pytest.mark.parametrize(
-        "raw_error",
-        [TypeError("not raw"), ValueError("not raw")],
-        ids=("type-error", "value-error"),
-    )
-    @pytest.mark.parametrize(
-        ("path", "load", "raw_reader", "epochs_reader", "raw_kwargs", "epochs_kwargs"),
-        [
-            (
-                "epochs.fif",
-                load_fif_file,
-                "mne.io.read_raw_fif",
-                "mne.read_epochs",
-                {"preload": False},
-                {"preload": False},
-            ),
-            (
-                "epochs.set",
-                load_set_file,
-                "mne.io.read_raw_eeglab",
-                "mne.io.read_epochs_eeglab",
-                {"uint16_codec": "latin1", "preload": False},
-                {"uint16_codec": "latin1"},
-            ),
-        ],
-        ids=("fif", "set"),
-    )
-    def test_load_falls_back_to_epochs(
-        self,
-        raw_error,
-        path,
-        load,
-        raw_reader,
-        epochs_reader,
-        raw_kwargs,
-        epochs_kwargs,
-    ):
+    @pytest.mark.parametrize("broken", [True, False])
+    @pytest.mark.parametrize("raw_error", [TypeError("not raw"), ValueError("not raw")])
+    @pytest.mark.parametrize("fif", [True, False], ids=["fif", "set"])
+    def test_epochs_fallback(self, capture_product_logs, fif, raw_error, broken):
+        path = "epochs.fif" if fif else "epochs.set"
+        load = load_fif_file if fif else load_set_file
+        raw_reader = "mne.io.read_raw_fif" if fif else "mne.io.read_raw_eeglab"
+        epochs_reader = "mne.read_epochs" if fif else "mne.io.read_epochs_eeglab"
+        prefix = "Failed to load FIF" if fif else "Failed to load"
+        codec = {} if fif else {"uint16_codec": "latin1"}
+        epochs_error = RuntimeError("epochs unreadable")
         epochs = _epochs()
         with (
             patch(raw_reader, side_effect=raw_error) as read_raw,
-            patch(epochs_reader, return_value=epochs) as read_epochs,
+            patch(
+                epochs_reader, side_effect=[epochs_error if broken else epochs]
+            ) as read_epochs,
+            capture_product_logs(level=logging.DEBUG) as logs,
         ):
-            result = load(path)
-
-        assert result.get_mne() is epochs
-        read_raw.assert_called_once_with(path, **raw_kwargs)
-        read_epochs.assert_called_once_with(path, **epochs_kwargs)
-
-    @patch("mne.io.read_raw_eeglab")
-    def test_load_set_raw_success(self, mock_read_eeglab):
-        """Test successful SET loading as Raw."""
-        source = _raw(["Cz"])
-        mock_read_eeglab.return_value = source
-
-        result = load_set_file("dummy.set")
-
-        mock_read_eeglab.assert_called_once_with(
-            "dummy.set", uint16_codec="latin1", preload=False
+            if broken:
+                with pytest.raises(FileCorruptedError) as raised:
+                    load(path)
+                assert path in str(raised.value)
+                if isinstance(raw_error, TypeError):
+                    assert f"{prefix} as Epochs: epochs unreadable" in str(raised.value)
+                    assert raised.value.__cause__ is epochs_error
+                else:
+                    assert f"{prefix} as Raw or Epochs: not raw" in str(raised.value)
+                    assert raised.value.__cause__ is raw_error
+            else:
+                result = load(path)
+                assert isinstance(result, Raw)
+                assert result.get_mne() is epochs
+                if isinstance(raw_error, ValueError):
+                    assert any(
+                        f"{prefix} as Raw; trying epochs" in record.getMessage()
+                        for record in logs.records
+                    )
+                assert not any(
+                    record.levelno >= logging.WARNING for record in logs.records
+                )
+        read_raw.assert_called_once_with(path, preload=False, **codec)
+        read_epochs.assert_called_once_with(
+            path, **({"preload": False} if fif else codec)
         )
-        assert isinstance(result, Raw)
-        assert result.get_mne() is source
-
-    @pytest.mark.parametrize(
-        "raw_error",
-        [TypeError("not raw"), ValueError("not raw")],
-        ids=("type-error", "value-error"),
-    )
-    @pytest.mark.parametrize(
-        ("path", "load", "raw_reader", "epochs_reader", "prefix"),
-        [
-            (
-                "broken.fif",
-                load_fif_file,
-                "mne.io.read_raw_fif",
-                "mne.read_epochs",
-                "Failed to load FIF",
-            ),
-            (
-                "broken.set",
-                load_set_file,
-                "mne.io.read_raw_eeglab",
-                "mne.io.read_epochs_eeglab",
-                "Failed to load",
-            ),
-        ],
-        ids=("fif", "set"),
-    )
-    def test_failure_from_both_readers(
-        self, raw_error, path, load, raw_reader, epochs_reader, prefix
-    ):
-        epochs_error = RuntimeError("epochs unreadable")
-        with (
-            patch(raw_reader, side_effect=raw_error),
-            patch(epochs_reader, side_effect=epochs_error),
-            pytest.raises(FileCorruptedError) as raised,
-        ):
-            load(path)
-
-        assert path in str(raised.value)
-        if isinstance(raw_error, TypeError):
-            assert f"{prefix} as Epochs: epochs unreadable" in str(raised.value)
-            assert raised.value.__cause__ is epochs_error
-        else:
-            assert f"{prefix} as Raw or Epochs: not raw" in str(raised.value)
-            assert raised.value.__cause__ is raw_error
 
     def test_load_raw_data_rejects_empty_reader_result(self, tmp_path):
         path = tmp_path / "recording.edf"

@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.load_data.label_carriers import (
     review_label_carriers,
 )
@@ -95,14 +96,7 @@ def test_timestamp_placement_blocks_mne_excluded_class_description(
                 "time_model": "seconds",
                 "placement_method": "time_field",
                 "granularity": "event",
-                "value_decisions": {
-                    "left": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "BadTrial",
-                    }
-                },
+                "value_decisions": class_value_decisions({"left": "BadTrial"}),
             }
         },
     )
@@ -162,20 +156,25 @@ def _shared_session_carrier(tmp_path: Path):
     return target_a, target_b, carrier
 
 
+@pytest.mark.parametrize(
+    "committed", [False, True], ids=["preview", "applied-without-preview"]
+)
 def test_shared_carrier_scopes_duplicate_basenames_by_full_target_path(
-    tmp_path: Path,
-) -> None:
+    tmp_path, committed
+):
     target_a, target_b, carrier = _shared_session_carrier(tmp_path)
-    internal_events = _two_run_event_counts(target_a, target_b)
+    counts = {str(target_a): 288, str(target_b): 288}
+    if committed:
+        carrier["applied_event_counts_by_target"] = counts.copy()
+        internal_events = {}
+    else:
+        internal_events = _two_run_event_counts(target_a, target_b)
 
     reviewed = annotate_label_carrier_placements([carrier], internal_events)[0]
-
-    assert reviewed["placement_review"]["status"] == "ready"
-    assert reviewed["placement_review"]["selected_eeg_events"] == 288
-    assert reviewed["placement_review"]["selected_eeg_events_by_target"] == {
-        str(target_a): 288,
-        str(target_b): 288,
-    }
+    review = reviewed["placement_review"]
+    assert review["status"] == "ready"
+    assert review["selected_eeg_events"] == 288
+    assert review["selected_eeg_events_by_target"] == counts
 
 
 @pytest.mark.parametrize(
@@ -208,25 +207,6 @@ def test_review_uses_only_the_selected_recordings_event_counts(
     review = reviewed["placement_review"]
     assert review["status"] == ("ready" if ready else "needs_review")
     assert review["selected_eeg_events"] == (3 if ready else None)
-
-
-def test_committed_event_order_placement_uses_applied_scope_when_preview_was_skipped(
-    tmp_path: Path,
-) -> None:
-    target_a, target_b, carrier = _shared_session_carrier(tmp_path)
-    carrier["applied_event_counts_by_target"] = {
-        str(target_a): 288,
-        str(target_b): 288,
-    }
-
-    reviewed = annotate_label_carrier_placements([carrier], {})[0]
-
-    assert reviewed["placement_review"]["status"] == "ready"
-    assert reviewed["placement_review"]["selected_eeg_events"] == 288
-    assert reviewed["placement_review"]["selected_eeg_events_by_target"] == {
-        str(target_a): 288,
-        str(target_b): 288,
-    }
 
 
 def test_committed_event_order_placement_keeps_applied_count_mismatch_blocked(

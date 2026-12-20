@@ -52,86 +52,55 @@ def test_apply_rechecks_all_recordings_before_replacing_study():
 
 
 def test_raw_data_loader_allows_mixed_sampling_rates_before_resampling() -> None:
-    raw_100_hz = Raw(
-        "tests/raw-100.fif",
-        _generate_mne(100, ["Fp1", "Fp2", "F3", "F4"], "eeg"),
-    )
-    raw_256_hz = Raw(
-        "tests/raw-256.fif",
-        _generate_mne(256, ["Fp1", "Fp2", "F3", "F4"], "eeg"),
-    )
+    def recording(rate):
+        return Raw(
+            f"tests/raw-{rate}.fif",
+            _generate_mne(rate, ["Fp1", "Fp2", "F3", "F4"], "eeg"),
+        )
 
-    loader = RawDataLoader([raw_100_hz])
-    loader.append(raw_256_hz)
-
+    loader = RawDataLoader([recording(100)])
+    loader.append(recording(256))
     assert [item.get_sfreq() for item in loader] == [100.0, 256.0]
 
 
 def test_raw_data_loader_append_error():
-    raw_mne = _generate_mne(500, ["Fp1", "Fp2", "F3", "F4"], "eeg")
-    raw_1 = _generate_epoch("1", raw_mne, 0.1)
-
-    _set_event(raw_1)
-
-    raw_miss_channel = _generate_epoch(
-        "mc", _generate_mne(500, ["Fp1", "Fp2", "F3"], "eeg"), 0.1
-    )
-    raw_miss_sf = _generate_epoch(
-        "ms", _generate_mne(5, ["Fp1", "Fp2", "F3", "F4"], "eeg"), 0.1
-    )
-    raw_miss_duration = _generate_epoch("ms", raw_mne, 0.2)
-    raw_miss_type = Raw("test/mt.fif", raw_mne)
-
-    raw_data_loader = RawDataLoader()
-    raw_data_loader.append(raw_1)
-
-    assert len(raw_data_loader) == 1
-
-    with pytest.raises(DataMismatchError, match=r".*channel numbers inconsistent.*"):
-        raw_data_loader.append(raw_miss_channel)
-
-    with pytest.raises(DataMismatchError, match=r".*sample frequency inconsistent.*"):
-        raw_data_loader.append(raw_miss_sf)
-
-    with pytest.raises(DataMismatchError, match=r".*type inconsistent.*"):
-        raw_data_loader.append(raw_miss_type)
-
-    with pytest.raises(DataMismatchError, match=r".*duration inconsistent.*"):
-        raw_data_loader.append(raw_miss_duration)
-    assert len(raw_data_loader) == 1
-    assert raw_data_loader[0] is raw_1
+    channels = ["Fp1", "Fp2", "F3", "F4"]
+    signal = _generate_mne(500, channels, "eeg")
+    reference = _generate_epoch("1", signal, 0.1)
+    _set_event(reference)
+    loader = RawDataLoader()
+    loader.append(reference)
+    assert len(loader) == 1
+    missing_channel = _generate_mne(500, channels[:-1], "eeg")
+    low_rate = _generate_mne(5, channels, "eeg")
+    for candidate, message in [
+        (_generate_epoch("mc", missing_channel, 0.1), "channel numbers"),
+        (_generate_epoch("ms", low_rate, 0.1), "sample frequency"),
+        (Raw("test/mt.fif", signal), "type"),
+        (_generate_epoch("ms", signal, 0.2), "duration"),
+    ]:
+        with pytest.raises(DataMismatchError, match=f"{message} inconsistent"):
+            loader.append(candidate)
+        assert len(loader) == 1
+        assert loader[0] is reference
 
 
-def test_raw_data_loader_rejects_swapped_channel_identity() -> None:
-    reference = Raw(
-        "tests/reference.fif",
-        _generate_mne(500, ["C3", "C4"], "eeg"),
-    )
-    swapped = Raw(
-        "tests/swapped.fif",
-        _generate_mne(500, ["C4", "C3"], "eeg"),
-    )
-
+@pytest.mark.parametrize(
+    ("channels", "types", "other_channels", "other_types", "message"),
+    [
+        (["C3", "C4"], "eeg", ["C4", "C3"], "eeg", "channel names or order"),
+        (["C3", "EOG"], ["eeg", "eog"], ["C3", "EOG"], ["eeg", "eeg"], "channel types"),
+    ],
+)
+def test_raw_data_loader_rejects_changed_channel_layout(
+    channels, types, other_channels, other_types, message
+):
+    reference = Raw("tests/reference.fif", _generate_mne(500, channels, types))
+    changed = Raw("tests/changed.fif", _generate_mne(500, other_channels, other_types))
     loader = RawDataLoader([reference])
-
-    with pytest.raises(DataMismatchError, match="channel names or order"):
-        loader.append(swapped)
-
-
-def test_raw_data_loader_rejects_changed_channel_types() -> None:
-    reference = Raw(
-        "tests/reference.fif",
-        _generate_mne(500, ["C3", "EOG"], ["eeg", "eog"]),
-    )
-    changed_type = Raw(
-        "tests/changed-type.fif",
-        _generate_mne(500, ["C3", "EOG"], ["eeg", "eeg"]),
-    )
-
-    loader = RawDataLoader([reference])
-
-    with pytest.raises(DataMismatchError, match="channel types"):
-        loader.append(changed_type)
+    with pytest.raises(DataMismatchError, match=message):
+        loader.append(changed)
+    assert loader == [reference]
 
 
 def test_apply_detaches_study_membership_from_the_loader():

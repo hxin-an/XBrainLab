@@ -156,85 +156,74 @@ def test_review_command_materializes_only_selected_bids_subject(
     assert all("sub-02" in path for path in selected["label_carriers"])
 
 
-def _review_at_checkpoint(
-    service: ApplicationService,
-    command: ReviewInterpretationCommand,
-    operation: OwnedOperationSnapshot,
-    *,
-    started: Event,
-    release: Event,
-    name: str,
-    cancel: bool = False,
-):
-    with _paused_command(
-        service, command, operation, started=started, release=release, name=name
-    ) as results:
-        snapshot = service.get_owned_operation(operation.operation_id)
-        if cancel:
-            assert service.cancel_owned_operation(operation.operation_id) is True
+@pytest.fixture
+def review_at_checkpoint(service, bids_root, monkeypatch):
+    def pause(module, name, *, when=None, cancel=False):
+        assert service.execute(_catalog_scan(bids_root)).ok
+        before = service.get_view_publication()
+        command = _subject_review(bids_root, "02")
+        operation = service.begin_owned_operation(command)
+        original = getattr(module, name)
+        started = Event()
+        release = Event()
 
-    assert snapshot.phase is OwnedWorkPhase.RUNNING
-    assert len(results) == 1
-    result = results[0]
-    if cancel:
-        assert result.failed
-        assert result.error_type is ErrorType.CANCELLED
-        assert service.get_owned_operation(operation.operation_id).phase is (
-            OwnedWorkPhase.CANCELLED
-        )
-    else:
-        assert result.ok
-    return snapshot, result
+        def blocking(*args, **kwargs):
+            if not started.is_set() and (
+                when is None or when(operation, *args, **kwargs)
+            ):
+                started.set()
+                assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, blocking)
+        with _paused_command(
+            service,
+            command,
+            operation,
+            started=started,
+            release=release,
+            name=f"bids-review-{name}",
+        ) as results:
+            snapshot = service.get_owned_operation(operation.operation_id)
+            if cancel:
+                assert service.cancel_owned_operation(operation.operation_id) is True
+
+        assert snapshot.phase is OwnedWorkPhase.RUNNING
+        assert len(results) == 1
+        result = results[0]
+        if cancel:
+            assert result.failed
+            assert result.error_type is ErrorType.CANCELLED
+            assert service.get_owned_operation(operation.operation_id).phase is (
+                OwnedWorkPhase.CANCELLED
+            )
+            assert result.diagnostics["state_preserved"] is True
+            assert result.changed_state.interpretation_changed is False
+            assert service.get_view_publication() == before
+        else:
+            assert result.ok
+        return snapshot
+
+    return pause
 
 
 def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage(
-    bids_root: Path,
-    service: ApplicationService,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert service.execute(_catalog_scan(bids_root)).ok
-    before = service.get_view_publication()
-
-    original_bids_summary = scan._bids_summary
-    materialization_started = Event()
-    release_materialization = Event()
-
-    def _blocking_bids_summary(*args, **kwargs):
-        if kwargs.get("materialize") is not True:
-            return original_bids_summary(*args, **kwargs)
-        materialization_started.set()
-        assert release_materialization.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_bids_summary(*args, **kwargs)
-
-    monkeypatch.setattr(
+    review_at_checkpoint,
+):
+    snapshot = review_at_checkpoint(
         scan,
         "_bids_summary",
-        _blocking_bids_summary,
-    )
-    command = _subject_review(bids_root, "02")
-    operation = service.begin_owned_operation(command)
-    snapshot, cancelled = _review_at_checkpoint(
-        service,
-        command,
-        operation,
-        started=materialization_started,
-        release=release_materialization,
-        name="cached-bids-review-cancel",
+        when=lambda _operation, *args, **kwargs: kwargs.get("materialize") is True,
         cancel=True,
     )
-
     assert snapshot.stage == "Materializing BIDS review metadata"
     assert snapshot.completed == 0
     assert snapshot.total == 8
-    assert cancelled.diagnostics["state_preserved"] is True
-    assert cancelled.changed_state.interpretation_changed is False
-    assert service.get_view_publication() == before
 
 
 def test_bids_review_advances_progress_before_slow_channel_metadata_read(
     bids_root: Path,
-    service: ApplicationService,
-    monkeypatch: pytest.MonkeyPatch,
+    review_at_checkpoint,
 ) -> None:
     channels_path = (
         bids_root
@@ -244,79 +233,26 @@ def test_bids_review_advances_progress_before_slow_channel_metadata_read(
         / "sub-02_ses-02_task-mi_run-1_channels.tsv"
     )
     channels_path.write_text("name\tstatus\nCz\tgood\n", encoding="utf-8")
-    assert service.execute(_catalog_scan(bids_root)).ok
-
-    original_read_tsv = metadata._read_tsv_rows
-    channel_read_started = Event()
-    release_channel_read = Event()
-
-    def _blocking_channel_read(path: Path):
-        if path.name.endswith("_channels.tsv"):
-            channel_read_started.set()
-            assert release_channel_read.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_read_tsv(path)
-
-    monkeypatch.setattr(
+    snapshot = review_at_checkpoint(
         metadata,
         "_read_tsv_rows",
-        _blocking_channel_read,
+        when=lambda _operation, path: path.name.endswith("_channels.tsv"),
     )
-    command = _subject_review(bids_root, "02")
-    snapshot, _result = _review_at_checkpoint(
-        service,
-        command,
-        service.begin_owned_operation(command),
-        started=channel_read_started,
-        release=release_channel_read,
-        name="bids-review-progress",
-    )
-
     assert snapshot.stage == "Materializing BIDS review metadata"
     assert snapshot.completed == 7
     assert snapshot.total == 10
 
 
 def test_bids_review_checkpoints_before_slow_metadata_preparation(
-    bids_root: Path,
-    service: ApplicationService,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert service.execute(_catalog_scan(bids_root)).ok
+    service, review_at_checkpoint
+):
+    def materializing(operation: OwnedOperationSnapshot, values):
+        current = service.get_owned_operation(operation.operation_id)
+        return current.stage == "Materializing BIDS review metadata"
 
-    original_canonical_paths = metadata._canonical_path_keys
-    preparation_started = Event()
-    release_preparation = Event()
-    block_first_call = True
-
-    def _blocking_canonical_paths(values):
-        nonlocal block_first_call
-        if (
-            block_first_call
-            and service.get_owned_operation(operation.operation_id).stage
-            == "Materializing BIDS review metadata"
-        ):
-            block_first_call = False
-            preparation_started.set()
-            assert release_preparation.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_canonical_paths(values)
-
-    monkeypatch.setattr(
-        metadata,
-        "_canonical_path_keys",
-        _blocking_canonical_paths,
+    snapshot = review_at_checkpoint(
+        metadata, "_canonical_path_keys", when=materializing, cancel=True
     )
-    command = _subject_review(bids_root, "02")
-    operation = service.begin_owned_operation(command)
-    snapshot, _cancelled = _review_at_checkpoint(
-        service,
-        command,
-        operation,
-        started=preparation_started,
-        release=release_preparation,
-        name="bids-review-metadata-preparation-progress",
-        cancel=True,
-    )
-
     assert snapshot.stage == "Materializing BIDS review metadata"
     assert snapshot.completed == 1
     assert snapshot.total == 8
@@ -354,38 +290,13 @@ def test_cached_selected_bids_review_metadata_progress_is_monotonic(
 
 
 def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
-    bids_root: Path,
-    service: ApplicationService,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert service.execute(_catalog_scan(bids_root)).ok
-
+    review_at_checkpoint,
+):
     from XBrainLab.backend.application import data_interpretation_review
 
-    original_build_candidate = data_interpretation_review.build_interpretation_candidate
-    candidate_started = Event()
-    release_candidate = Event()
-
-    def _blocking_build_candidate(*args, **kwargs):
-        candidate_started.set()
-        assert release_candidate.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_build_candidate(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_review,
-        "build_interpretation_candidate",
-        _blocking_build_candidate,
+    snapshot = review_at_checkpoint(
+        data_interpretation_review, "build_interpretation_candidate"
     )
-    command = _subject_review(bids_root, "02")
-    snapshot, _result = _review_at_checkpoint(
-        service,
-        command,
-        service.begin_owned_operation(command),
-        started=candidate_started,
-        release=release_candidate,
-        name="bids-review-candidate-progress",
-    )
-
     assert snapshot.stage == "Preparing interpretation candidate"
     assert snapshot.indeterminate is True
     assert snapshot.completed is None

@@ -345,22 +345,14 @@ def test_audit_dataset_splits_blocks_missing_class_coverage():
     assert "train split is missing class label(s) 1." in messages
 
 
-def test_audit_dataset_splits_detects_subject_wise_leakage():
-    dataset = _legacy_dataset(train=[0], validation=[1], test=[2])
-
-    result = audit_dataset_splits([dataset], protocol="subject-wise")
-
+@pytest.mark.parametrize(
+    ("group", "validation", "test"), [("subject", [1], [2]), ("session", [], [1])]
+)
+def test_audit_dataset_splits_detects_group_leakage(group, validation, test):
+    dataset = _legacy_dataset(train=[0], validation=validation, test=test)
+    result = audit_dataset_splits([dataset], protocol=f"{group}-wise")
     assert result.ok is False
-    assert any("subject groups overlap" in issue.message for issue in result.issues)
-
-
-def test_audit_dataset_splits_detects_session_wise_leakage():
-    dataset = _legacy_dataset(train=[0], validation=[], test=[1])
-
-    result = audit_dataset_splits([dataset], protocol="session-wise")
-
-    assert result.ok is False
-    assert any("session groups overlap" in issue.message for issue in result.issues)
+    assert any(f"{group} groups overlap" in issue.message for issue in result.issues)
 
 
 def test_session_audit_distinguishes_same_named_sessions_of_different_subjects():

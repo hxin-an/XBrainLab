@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
-import mne
 import numpy as np
 import pytest
 
@@ -17,6 +15,7 @@ from tests.integration.data_interpretation_support import (
     preview_bids,
 )
 from tests.interpretation_choices import class_value_decisions
+from tests.unit.backend.load_data.interpretation_fixtures import write_bids_run
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandName,
@@ -33,26 +32,14 @@ from XBrainLab.backend.application.results import ErrorType
 def _write_exact_end_bids_run(
     root: Path, *, sfreq: float = 100.0, run_id: str = "01"
 ) -> tuple[Path, Path]:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "exact-end", "BIDSVersion": "1.11.1"}),
-        encoding="utf-8",
+    return write_bids_run(
+        root,
+        dataset_name="exact-end",
+        run=run_id,
+        sfreq=sfreq,
+        n_times=round(sfreq * 10.0),
+        event_rows=[("1.0", "0.5", "early_event"), ("9.5", "0.5", "late_event")],
     )
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"sub-01_task-mi_run-{run_id}"
-    eeg_path = eeg_dir / f"{stem}_eeg.fif"
-    events_path = eeg_dir / f"{stem}_events.tsv"
-
-    info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    n_times = round(sfreq * 10.0)
-    raw = mne.io.RawArray(np.zeros((1, n_times)), info, verbose="ERROR")
-    raw.save(eeg_path, overwrite=True, verbose="ERROR")
-    events_path.write_text(
-        ("onset\tduration\ttrial_type\n1.0\t0.5\tearly_event\n9.5\t0.5\tlate_event\n"),
-        encoding="utf-8",
-    )
-    return eeg_path.resolve(), events_path.resolve()
 
 
 def _write_duration_review_bids_run(
@@ -60,27 +47,16 @@ def _write_duration_review_bids_run(
     *,
     long_duration: float = 12.0,
 ) -> tuple[Path, Path]:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "duration-review", "BIDSVersion": "1.11.1"}),
-        encoding="utf-8",
+    return write_bids_run(
+        root,
+        dataset_name="duration-review",
+        run="01",
+        n_times=3000,
+        event_rows=[
+            ("1.0", "0.25", "short_event"),
+            ("15.0", str(long_duration), "long_event"),
+        ],
     )
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True, exist_ok=True)
-    stem = "sub-01_task-mi_run-01"
-    eeg_path = eeg_dir / f"{stem}_eeg.fif"
-    events_path = eeg_dir / f"{stem}_events.tsv"
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, 3_000)), info, verbose="ERROR")
-    raw.save(eeg_path, overwrite=True, verbose="ERROR")
-    events_path.write_text(
-        (
-            "onset\tduration\ttrial_type\n"
-            f"1.0\t0.25\tshort_event\n15.0\t{long_duration}\tlong_event\n"
-        ),
-        encoding="utf-8",
-    )
-    return eeg_path.resolve(), events_path.resolve()
 
 
 def _preview_intervals(
