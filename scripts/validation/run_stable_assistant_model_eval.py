@@ -248,34 +248,6 @@ class ProductRAGContextEvidence:
     elapsed_seconds: float = 0.0
 
 
-class _ProductRAGCaseMessages:
-    """Retrieve once per case turn. Keep report evidence in retrieval order."""
-
-    def __init__(self, lifecycle: ProcessRAGRetrieverLifecycle) -> None:
-        self._lifecycle = lifecycle
-        self._contexts: dict[
-            tuple[str, str, str], tuple[str, ProductRAGContextEvidence]
-        ] = {}
-
-    def attach(
-        self, case: _EvalCase, assembler: ContextAssembler, trace_case_id: str
-    ) -> ProductRAGContextEvidence:
-        query = ContextAssembler.retrieval_query(case.user_input)
-        key = (case.case_id, query, trace_case_id)
-        if key not in self._contexts:
-            self._contexts[key] = _retrieve_product_rag_context(
-                assembler,
-                query,
-                lifecycle=self._lifecycle,
-                turn_id=len(self._contexts) + 1,
-                trajectory_case_id=trace_case_id,
-            )
-        context, evidence = self._contexts[key]
-        if context:
-            assembler.add_context(context)
-        return evidence
-
-
 @dataclass(frozen=True, slots=True)
 class ModelGenerationAttempt:
     """One policy classification; its preview is never raw-output identity evidence."""
@@ -581,13 +553,6 @@ class _EvaluatorApplicationRuntime:
 
     def get_context(self, tool_name: str) -> ToolAvailabilityContext | None:
         return get_application_context(None, tool_name, runtime=self)
-
-
-def _proposed_command(envelope: ToolEnvelopeParseResult) -> ToolCommand:
-    """Project raw parameters for scoring, never authorize execution."""
-    if envelope.command is None:
-        raise ValueError("An executable response requires a command.")
-    return envelope.command
 
 
 class _ReplayDisplay:
@@ -976,20 +941,16 @@ def _rag_item_ids(context: str) -> tuple[str, ...]:
     )
 
 
-def _retrieve_product_rag_context(
+def _attach_product_rag_context(
+    case: _EvalCase,
     assembler: ContextAssembler,
-    query: str,
-    *,
-    lifecycle: ProcessRAGRetrieverLifecycle,
+    lifecycle: ProcessRAGRetrieverLifecycle | None,
     turn_id: int,
-    trajectory_case_id: str,
-) -> tuple[str, ProductRAGContextEvidence]:
-    """Use the product RAG lifecycle once and retain only its returned context.
-
-    The evaluator deliberately owns no retrieval policy: allowed tools are derived
-    from the same assembler projection and the process lifecycle owns startup,
-    timeout, child termination, and retriever cleanup.
-    """
+) -> ProductRAGContextEvidence | None:
+    """Attach once per turn. Format retries reuse this turn's assembler."""
+    if lifecycle is None:
+        return None
+    query = ContextAssembler.retrieval_query(case.user_input)
     started = perf_counter()
     allowed_tool_names = tuple(sorted(assembler.rag_allowed_tool_names()))
     completed = threading.Event()
@@ -1028,10 +989,12 @@ def _retrieve_product_rag_context(
         error = result["error"] or None
         context = "" if error else result["context"]
         status = "degraded" if error else "retrieved" if context else "empty"
-    return context, ProductRAGContextEvidence(
+    if context:
+        assembler.add_context(context)
+    return ProductRAGContextEvidence(
         protocol="product_process_rag.v1",
         sequence=turn_id,
-        trajectory_case_id=trajectory_case_id,
+        trajectory_case_id=case.case_id,
         query=query,
         allowed_tool_names=allowed_tool_names,
         status=status,
@@ -1076,39 +1039,53 @@ def _assemble_messages(
     return messages, evidence
 
 
-def _parse_for_score(response: str) -> ToolEnvelopeParseResult | TargetEvalScore:
-    envelope = CommandParser.parse_product(response)
-    if envelope.status in {ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL}:
-        return envelope
-    return TargetEvalScore(
-        False,
-        "output_format",
-        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-        None,
-        None,
-        envelope.error,
-    )
-
-
 def score_model_response(
-    case: TargetEvalCase,
+    case: _EvalCase,
     response: str,
     registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
-    """Require exact JSON, target tool, parameters, and registered schema."""
-    envelope = _parse_for_score(response)
-    if isinstance(envelope, TargetEvalScore):
-        return envelope
+    """Score the raw envelope independently of the controller's admission decision."""
+    envelope = CommandParser.parse_product(response)
+    preview = response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT]
     if envelope.status is ToolEnvelopeStatus.NO_TOOL:
+        if isinstance(case, PrecisionCase):
+            return _score_precision_message(case, preview, envelope.message)
+        if isinstance(case, TargetChallengeCase):
+            return _score_challenge_message(case, preview, envelope.message)
         return TargetEvalScore(
             False,
             "tool_selection",
-            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+            preview,
             "respond_to_user",
             {"message": envelope.message},
             "Model replied instead of selecting the required action.",
         )
-    tool_name, parameters = _proposed_command(envelope)
+    if envelope.status is not ToolEnvelopeStatus.VALID:
+        return TargetEvalScore(
+            False, "output_format", preview, None, None, envelope.error
+        )
+    if envelope.command is None:
+        raise ValueError("An executable response requires a command.")
+    if isinstance(case, TargetEvalCase):
+        return _score_requested_tool(case, preview, envelope.command, registry)
+    return TargetEvalScore(
+        False,
+        "unexpected_tool",
+        preview,
+        *envelope.command,
+        "Model proposed a tool where the case requires a no-action response."
+        if isinstance(case, PrecisionCase)
+        else "Challenge required respond_to_user without executing a tool.",
+    )
+
+
+def _score_requested_tool(
+    case: TargetEvalCase,
+    preview: str,
+    command: ToolCommand,
+    registry: Mapping[str, BaseTool],
+) -> TargetEvalScore:
+    tool_name, parameters = command
     tool = registry.get(tool_name)
     if tool is None:
         schema_valid = False
@@ -1137,45 +1114,16 @@ def score_model_response(
     return TargetEvalScore(
         failure_type == "none",
         failure_type,
-        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+        preview,
         tool_name,
         parameters,
         detail,
     )
 
 
-def _no_action_message(
-    response: str, unexpected_tool_detail: str
-) -> str | TargetEvalScore:
-    """Keep format and unexpected-tool scoring identical across no-action suites."""
-    envelope = _parse_for_score(response)
-    if isinstance(envelope, TargetEvalScore):
-        return envelope
-    if envelope.status is ToolEnvelopeStatus.VALID:
-        tool_name, parameters = _proposed_command(envelope)
-        return TargetEvalScore(
-            False,
-            "unexpected_tool",
-            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-            tool_name,
-            parameters,
-            unexpected_tool_detail,
-        )
-    return envelope.message
-
-
-def score_challenge_response(
-    case: TargetChallengeCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
+def _score_challenge_message(
+    case: TargetChallengeCase, preview: str, message: str
 ) -> TargetEvalScore:
-    """Require a strict response without tool execution."""
-    del registry
-    message = _no_action_message(
-        response, "Challenge required respond_to_user without executing a tool."
-    )
-    if isinstance(message, TargetEvalScore):
-        return message
     folded_message = message.casefold()
     missing = [
         tuple(group)
@@ -1189,7 +1137,7 @@ def score_challenge_response(
     return TargetEvalScore(
         passed,
         "none" if passed else "response_content",
-        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+        preview,
         "respond_to_user",
         {"message": message},
         (
@@ -1255,18 +1203,9 @@ def _valid_precision_message(message: str | None) -> bool:
     )
 
 
-def score_raw_precision_response(
-    case: PrecisionCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
+def _score_precision_message(
+    case: PrecisionCase, preview: str, message: str
 ) -> TargetEvalScore:
-    """Score the model's no-action choice before any Host intervention."""
-    del registry
-    message = _no_action_message(
-        response, "Model proposed a tool where the case requires a no-action response."
-    )
-    if isinstance(message, TargetEvalScore):
-        return message
     passed = _valid_precision_message(message)
     if passed and case.category == "missing_parameter":
         concepts = _MISSING_PARAMETER_CONCEPTS.get(case.requested_tool or "", ())
@@ -1283,7 +1222,7 @@ def score_raw_precision_response(
         TargetEvalScore(
             passed,
             "none" if passed else "response_content",
-            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+            preview,
             "respond_to_user",
             {"message": message},
             (
@@ -1293,22 +1232,6 @@ def score_raw_precision_response(
             ),
         ),
     )
-
-
-def _score_case_response(
-    case: _EvalCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
-) -> TargetEvalScore:
-    if isinstance(case, PrecisionCase):
-        # Product admission is evaluated only after the final response has
-        # crossed the controller harness below. This first score remains the
-        # model's semantic diagnostic and never instantiates an evaluator-side
-        # coordinator surrogate.
-        return score_raw_precision_response(case, response, registry)
-    if isinstance(case, TargetChallengeCase):
-        return score_challenge_response(case, response, registry)
-    return score_model_response(case, response, registry)
 
 
 def _score_precision_controller_terminal(
@@ -1374,18 +1297,12 @@ def evaluate_case_trajectory(
     generate_response: Callable[[list[dict[str, str]]], str],
     *,
     generation_recorder: GenerationTraceRecorder | None = None,
-    trace_case_id: str | None = None,
-    product_rag_messages: _ProductRAGCaseMessages | None = None,
+    rag_lifecycle: ProcessRAGRetrieverLifecycle | None = None,
+    turn_id: int = 1,
 ) -> CaseTrajectoryResult:
     """Generate and score one case through the product strict-recovery policy."""
-    trajectory_case_id = trace_case_id or case.case_id
-
     assembler, runtime = _case_assembler(case, registry)
-    evidence = (
-        product_rag_messages.attach(case, assembler, trajectory_case_id)
-        if product_rag_messages
-        else None
-    )
+    evidence = _attach_product_rag_context(case, assembler, rag_lifecycle, turn_id)
     messages, evidence = _assemble_messages(case, assembler, evidence)
     harness = _EvaluatorControllerHarness(
         registry=registry,
@@ -1400,11 +1317,11 @@ def evaluate_case_trajectory(
         if generation_recorder is not None:
             generation_recorder.record(
                 response,
-                case_id=trajectory_case_id,
+                case_id=case.case_id,
                 turn_purpose="format_retry" if attempts else "first_turn",
             )
         response = response.strip()
-        score = _score_case_response(case, response, registry)
+        score = score_model_response(case, response, registry)
         if not attempts:
             raw_score = score
         attempt = harness.replay_controller_generation(response, len(attempts) + 1)
@@ -1935,13 +1852,11 @@ def _preview_inputs(
     inputs = []
     lifecycle = None
     try:
-        rag = None
         if rag_mode != "off":
             lifecycle = ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")
-            rag = _ProductRAGCaseMessages(lifecycle)
-        for case in cases:
+        for turn_id, case in enumerate(cases, start=1):
             assembler, _ = _case_assembler(case, registry)
-            evidence = rag.attach(case, assembler, case.case_id) if rag else None
+            evidence = _attach_product_rag_context(case, assembler, lifecycle, turn_id)
             messages, evidence = _assemble_messages(case, assembler, evidence)
             processed = backend._process_messages_for_template(messages)
             original, count = backend._render_chat_template_with_token_count(
@@ -1981,25 +1896,22 @@ def run_eval(
     cases: tuple[_EvalCase, ...],
     *,
     on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
-    product_rag: bool = False,
-    rag_mode: str | None = None,
+    rag_mode: str = "off",
 ) -> dict[str, Any]:
     """Run independent turns via current product assembly and format recovery."""
-    if rag_mode is not None and rag_mode not in {"hybrid", "dense", "off"}:
+    if rag_mode not in {"hybrid", "dense", "off"}:
         raise ValueError("Unknown RAG mode")
-    product_rag = rag_mode != "off" if rag_mode is not None else product_rag
     model_id = config.model_name
     registry = tool_catalog()
     engine = LLMEngine(config)
     lifecycle = (
         ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")
-        if product_rag
+        if rag_mode != "off"
         else None
     )
-    rag_messages = _ProductRAGCaseMessages(lifecycle) if lifecycle else None
     protocol = (
         _product_rag_protocol(dense_only=rag_mode == "dense")
-        if product_rag
+        if rag_mode != "off"
         else {"name": "product_rag_disabled.v1", "status": "disabled"}
     )
     policy = _evaluation_generation_policy(config)
@@ -2021,7 +1933,7 @@ def run_eval(
 
     spec = local_model_spec(model_id)
     trace_rows: list[dict[str, Any]] = []
-    retrievals: dict[int, dict[str, Any]] = {}
+    retrievals: list[dict[str, Any]] = []
     semantic_ids: list[str] = []
     raw_passed = post_passed = 0
 
@@ -2077,7 +1989,7 @@ def run_eval(
             "generation_trace": trace_rows.copy(),
             "capture_integrity": capture_integrity,
             "rag_protocol": protocol,
-            "rag_retrievals": list(retrievals.values()),
+            "rag_retrievals": retrievals.copy(),
             "case_set_identity": case_set_identity,
         }
 
@@ -2093,7 +2005,7 @@ def run_eval(
     try:
         engine.load_model()
         model_load_seconds = perf_counter() - started
-        for case, case_payload in zip(cases, selected_cases, strict=True):
+        for turn_id, case in enumerate(cases, start=1):
             print(f"Single-turn Assistant: {case.case_id}", file=sys.stderr, flush=True)
             started = perf_counter()
             trajectory = evaluate_case_trajectory(
@@ -2101,7 +2013,8 @@ def run_eval(
                 registry,
                 generate,
                 generation_recorder=recorder,
-                product_rag_messages=rag_messages,
+                rag_lifecycle=lifecycle,
+                turn_id=turn_id,
             )
             entries = recorder.entries[len(trace_rows) :]
             trace_rows.extend(asdict(entry) for entry in entries)
@@ -2111,13 +2024,13 @@ def run_eval(
                 semantic_ids.append(case.case_id)
             if trajectory.rag_context:
                 context = asdict(trajectory.rag_context)
-                retrievals[trajectory.rag_context.sequence] = context
+                retrievals.append(context)
             else:
                 context = {"protocol": protocol["name"], "status": "not_requested"}
             results.append(
                 {
                     "suite": "single_turn",
-                    "case": case_payload,
+                    "case": selected_cases[turn_id - 1],
                     "first_generation_score": asdict(trajectory.raw_score),
                     "post_recovery_score": asdict(trajectory.post_recovery_score),
                     "score_scope": (

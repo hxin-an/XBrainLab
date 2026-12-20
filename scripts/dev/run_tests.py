@@ -244,9 +244,10 @@ def platform_ci_groups(*, windows: bool) -> dict[str, tuple[_Shard, ...]]:
     }
 
 
-PLATFORM_CI_GROUPS = tuple(platform_ci_groups(windows=sys.platform == "win32").items())
-PLATFORM_SHARDS = tuple(shard for _, shards in PLATFORM_CI_GROUPS for shard in shards)
-PLATFORM_CI_COMMANDS = tuple(command for command, _shards in PLATFORM_CI_GROUPS)
+PLATFORM_CI_GROUPS = platform_ci_groups(windows=sys.platform == "win32")
+PLATFORM_SHARDS = tuple(
+    shard for shards in PLATFORM_CI_GROUPS.values() for shard in shards
+)
 LINUX_CI_GROUPS: tuple[tuple[str, tuple[_Shard, ...]], ...] = (
     ("linux-unit-backend", (_BACKEND,)),
     ("linux-unit-llm-agent", tuple(shard for shard in _LLM if shard[0] == "llm-agent")),
@@ -422,7 +423,10 @@ _SUITES = {
     "regression": ("Regression", REGRESSION_SHARDS),
     "platform": ("Platform", PLATFORM_SHARDS),
     **{name: (f"Linux CI {name}", shards) for name, shards in LINUX_CI_GROUPS},
-    **{name: (f"Platform CI {name}", shards) for name, shards in PLATFORM_CI_GROUPS},
+    **{
+        name: (f"Platform CI {name}", shards)
+        for name, shards in PLATFORM_CI_GROUPS.items()
+    },
 }
 _SUITE_ROOTS = {
     "unit": "tests/unit",
@@ -689,13 +693,11 @@ def _verify_local_coverage_summary() -> int:
     return verify_coverage_summary(LOCAL_COVERAGE_SUMMARY_PATH)
 
 
-def _run_shards(
-    *,
-    gate_name: str,
-    shards: Sequence[_Shard],
-    attestation_sink: list[dict[str, Any]] | None = None,
-) -> None:
-    """Run all declared test paths without sharing native-library state."""
+def _run_shards(command: str, attestation_sink: list[dict[str, Any]] | None) -> int:
+    """Finish every domain in this group before reporting any failures."""
+    gate_name, shards = _SUITES[command]
+    if command in _SUITE_ROOTS:
+        _check_partition(_SUITE_ROOTS[command], shards)
     failures: list[tuple[str, int]] = []
 
     for label, paths in shards:
@@ -720,9 +722,10 @@ def _run_shards(
         )
         print(f"\n{gate_name} gate failed: {formatted}", file=sys.stderr)
         # The standalone backend command exposes pytest's status to its caller.
-        raise SystemExit(failures[0][1] if gate_name == _SUITES["backend"][0] else 1)
+        return failures[0][1] if command == "backend" else 1
 
     print(f"\n{gate_name} gate passed in isolated domain processes.")
+    return 0
 
 
 def _configure_linux_ci_coverage(command: str) -> bool:
@@ -897,35 +900,8 @@ def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     return parsed
 
 
-def _dispatch(
-    command: str,
-    attestation_sink: list[dict[str, Any]] | None,
-) -> None:
-    if command == "all":
-        print("Running All Tests...")
-        covered = os.environ.get("XBL_TEST_COVERAGE") == "1"
-        commands = (
-            LINUX_CI_COMMANDS if covered else ("unit", "integration", "regression")
-        )
-        try:
-            for group in commands:
-                if covered:
-                    _configure_linux_ci_coverage(group)
-                _dispatch(group, attestation_sink)
-        finally:
-            if covered:
-                os.environ["XBL_TEST_COVERAGE"] = "1"
-        return
-
-    configure_headless_ui_env()
-    gate_name, shards = _SUITES[command]
-    if command in _SUITE_ROOTS:
-        _check_partition(_SUITE_ROOTS[command], shards)
-    _run_shards(gate_name=gate_name, shards=shards, attestation_sink=attestation_sink)
-
-
 def _run_suite(command: str, attestations: list[dict[str, Any]] | None) -> int:
-    """Report coverage locally only after every selected domain completed."""
+    """Stop at a failed group and report coverage only for a complete local run."""
     linux_group = command in LINUX_CI_COMMANDS
     covered = (
         _configure_linux_ci_coverage(command)
@@ -934,11 +910,21 @@ def _run_suite(command: str, attestations: list[dict[str, Any]] | None) -> int:
     )
     if covered and (failure := _run_coverage_command("erase")):
         return failure
+    groups: tuple[str, ...] = (command,)
+    if command == "all":
+        print("Running All Tests...")
+        groups = LINUX_CI_COMMANDS if covered else ("unit", "integration", "regression")
+
+    configure_headless_ui_env()
     try:
-        _dispatch(command, attestations)
-    except SystemExit as error:
-        if error.code:
-            return int(error.code)
+        for group in groups:
+            if command == "all" and covered:
+                _configure_linux_ci_coverage(group)
+            if status := _run_shards(group, attestations):
+                return status
+    finally:
+        if command == "all" and covered:
+            os.environ["XBL_TEST_COVERAGE"] = "1"
     if covered and not linux_group:
         return (
             _run_coverage_command("report", "--fail-under=0")

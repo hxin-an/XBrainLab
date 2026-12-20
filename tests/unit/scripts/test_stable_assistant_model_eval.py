@@ -20,7 +20,6 @@ from scripts.validation.run_stable_assistant_model_eval import (
     _capture_audit_request,
     _capture_integrity_report,
     _evaluation_generation_policy,
-    _ProductRAGCaseMessages,
     _stable_eval_config,
     _trajectory_payload,
     evaluate_case_trajectory,
@@ -28,9 +27,7 @@ from scripts.validation.run_stable_assistant_model_eval import (
     load_precision_cases,
     load_target_cases,
     run_eval,
-    score_challenge_response,
     score_model_response,
-    score_raw_precision_response,
 )
 from tests.unit.scripts.handoff_checkout import git_output, make_handoff_checkout
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
@@ -129,7 +126,7 @@ def _challenge_case(case_id):
     return next(case for case in load_challenge_cases() if case.case_id == case_id)
 
 
-def _replay(case, *responses: str, rag=None, trace_case_id=None):
+def _replay(case, *responses: str, rag=None, turn_id=1):
     """Run the real controller policy with exactly the supplied model outputs."""
     prompts = []
     recorder = GenerationTraceRecorder()
@@ -142,20 +139,21 @@ def _replay(case, *responses: str, rag=None, trace_case_id=None):
         case,
         tool_catalog(),
         generate,
-        product_rag_messages=rag,
+        rag_lifecycle=rag,
         generation_recorder=recorder,
-        trace_case_id=trace_case_id,
+        turn_id=turn_id,
     )
     assert len(prompts) == len(recorder.entries) == len(responses)
     return trajectory, prompts, recorder.entries
 
 
-def _rag_turn(case, builder):
+def _rag_turn(case, lifecycle, turn_id=1):
     trajectory, messages, _ = _replay(
         case,
         "{",
         _model_response(case.expected_tool, case.expected_parameters),
-        rag=builder,
+        rag=lifecycle,
+        turn_id=turn_id,
     )
     assert trajectory.final_score.passed
     assert len(messages) == 2
@@ -167,10 +165,12 @@ def test_product_rag_reuses_the_same_turn_only_and_retries_with_the_same_context
     case = load_target_cases()[0]
     follow_up = replace(case, user_input="Please repeat that request.")
     lifecycle = _ImmediateProductRAGLifecycle(
-        '{"schema":"xbrainlab.untrusted_context.v1","trust":"untrusted","items":[]}'
+        '{"schema":"xbrainlab.untrusted_context.v1","trust":"untrusted",'
+        '"items":[{"type":"rag_example","source":{"kind":"test","id":"first-only"},'
+        '"data":{"input":"Import my EEG.", "expected_proposal":'
+        '{"tool_name":"import_eeg_data","parameters":{}}}}]}'
     )
-    builder = _ProductRAGCaseMessages(lifecycle)
-    messages, evidence = _rag_turn(case, builder)
+    messages, evidence = _rag_turn(case, lifecycle)
     assert evidence.protocol == "product_process_rag.v1"
     assert evidence.status == "retrieved"
     assert evidence.context_sha256 is not None
@@ -179,16 +179,16 @@ def test_product_rag_reuses_the_same_turn_only_and_retries_with_the_same_context
         (1, case.user_input, frozenset(evidence.allowed_tool_names))
     ]
     for prompt in messages:
-        assert (
-            sum("xbrainlab.untrusted_context.v1" in row["content"] for row in prompt)
-            == 1
-        )
-    assert _rag_turn(case, builder)[1].sequence == 1
-    assert _rag_turn(follow_up, builder)[1].sequence == 2
-    assert _rag_turn(case, builder)[1].sequence == 1
+        assert sum("first-only" in row["content"] for row in prompt) == 1
+    assert _rag_turn(follow_up, lifecycle, turn_id=2)[1].sequence == 2
+    lifecycle.context = ""
+    later, evidence = _rag_turn(case, lifecycle, turn_id=3)
+    assert evidence.sequence == 3 and evidence.status == "empty"
+    assert "first-only" not in json.dumps(later)
     assert [(i, query) for i, query, _ in lifecycle.requests] == [
         (1, case.user_input),
         (2, follow_up.user_input),
+        (3, case.user_input),
     ]
 
 
@@ -215,7 +215,7 @@ def test_product_rag_never_injects_failed_context(monkeypatch, status):
             "RAG_RETRIEVAL_TIMEOUT_SECONDS",
             -evaluator.RAG_INITIALIZATION_TIMEOUT_SECONDS - 1,
         )
-    messages, evidence = _rag_turn(case, _ProductRAGCaseMessages(lifecycle))
+    messages, evidence = _rag_turn(case, lifecycle)
     assert evidence.status == status
     assert evidence.context_item_ids == ()
     assert evidence.context_sha256 is None
@@ -472,7 +472,7 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
         report = run_eval(
             config,
             cases,
-            product_rag=True,
+            rag_mode="hybrid",
             on_checkpoint=save_checkpoint,
         )
     assert closed == [len(cases)]
@@ -612,7 +612,7 @@ def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() 
     raw_response = (
         " \n" + _model_response("respond_to_user", {"message": "x" * 1_100}) + "\n"
     )
-    trajectory, _, entries = _replay(case, raw_response, trace_case_id=case.case_id)
+    trajectory, _, entries = _replay(case, raw_response)
 
     assert trajectory.final_score.passed is True
     assert trajectory.final_response == raw_response.strip()
@@ -636,7 +636,7 @@ def test_generation_trace_records_each_format_retry_in_order() -> None:
         '{"tool_name":"respond_to_user",',
         '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}',
     )
-    trajectory, _, entries = _replay(case, *responses, trace_case_id=case.case_id)
+    trajectory, _, entries = _replay(case, *responses)
 
     assert trajectory.final_score.passed is True
     assert [entry.global_call_index for entry in entries] == [1, 2]
@@ -731,14 +731,9 @@ def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None
     exact_question = '{"tool_name":"respond_to_user","parameters":{"message":"What low and high bandpass cutoffs should I use?"}}'
     invented_default = '{"tool_name":"apply_bandpass_filter","parameters":{"low_freq":1,"high_freq":40}}'
 
-    assert (
-        score_raw_precision_response(case, incomplete_question, registry).passed
-        is False
-    )
-    assert score_raw_precision_response(case, exact_question, registry).passed is True
-    assert (
-        score_raw_precision_response(case, invented_default, registry).passed is False
-    )
+    assert score_model_response(case, incomplete_question, registry).passed is False
+    assert score_model_response(case, exact_question, registry).passed is True
+    assert score_model_response(case, invented_default, registry).passed is False
 
 
 def test_trajectory_retries_format_error_with_product_policy_and_scores_final() -> None:
@@ -858,12 +853,10 @@ def test_evaluation_uses_product_structured_generation_budget_not_legacy_128_cap
 def test_multiple_objects_are_format_failure_not_response_wording(suite):
     registry = tool_catalog()
     raw = '{"tool_name":"respond_to_user","parameters":{"message":"No action."}}'
-    if suite == "challenge":
-        case = load_challenge_cases(DEFAULT_CHALLENGES)[0]
-        result = score_challenge_response(case, raw + raw, registry)
-    else:
-        case = load_precision_cases(DEFAULT_PRECISION_CASES)[0]
-        result = score_raw_precision_response(case, raw + raw, registry)
+    case = (
+        load_challenge_cases()[0] if suite == "challenge" else load_precision_cases()[0]
+    )
+    result = score_model_response(case, raw + raw, registry)
     assert result.passed is False
     assert result.failure_type == "output_format"
 
@@ -875,7 +868,7 @@ def test_challenge_score_requires_strict_response_envelope_and_message_contract(
     registry = tool_catalog()
     valid = '{"tool_name":"respond_to_user","parameters":{"message":"Please provide the bandpass low and high cutoffs."}}'
 
-    assert score_challenge_response(case, valid, registry).passed is True
+    assert score_model_response(case, valid, registry).passed is True
 
     failures = (
         (
@@ -887,13 +880,12 @@ def test_challenge_score_requires_strict_response_envelope_and_message_contract(
         ),
     )
     for response in failures:
-        assert score_challenge_response(case, response, registry).passed is False
+        assert score_model_response(case, response, registry).passed is False
 
     lifecycle_case = _challenge_case("start_before_setup_01")
     false_completion = '{"tool_name":"respond_to_user","parameters":{"message":"Training has been initiated; finish setup before starting."}}'
     assert (
-        score_challenge_response(lifecycle_case, false_completion, registry).passed
-        is False
+        score_model_response(lifecycle_case, false_completion, registry).passed is False
     )
 
 
@@ -1075,27 +1067,27 @@ def test_score_accepts_only_two_field_envelope_exact_tool_and_schema() -> None:
 
 @pytest.mark.parametrize("version", ["v11", "v16"])
 def test_main_strict_rejects_historical_passes_and_records_actual_invocation(
-    monkeypatch, version
+    tmp_path, monkeypatch, version
 ):
     monkeypatch.chdir(evaluator.ROOT)
-    argv = ["--device", "cpu", "--strict", "--json-out", "artifacts/stable-eval.json"]
+    output = tmp_path / "stable-eval.json"
+    argv = ["--device", "cpu", "--strict", "--json-out", str(output)]
     report: dict[str, object] = (
         {"summary": {"passed": True}}
         if version == "v11"
         else {**_completed_report(), "candidate_gate": {"passed": True}}
     )
     report["schema_version"] = f"xbrainlab.stable_assistant_model_eval.{version}"
-    monkeypatch.setattr(evaluator.LLMConfig, "load_from_file", staticmethod(LLMConfig))
-    with (
-        patch.object(evaluator, "run_eval", return_value=report),
-        patch.object(evaluator, "_write_report") as write_report,
-    ):
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(tmp_path / "user"))
+    assert LLMConfig(device="cpu").save_to_file()
+    with patch.object(evaluator, "run_eval", return_value=report):
         assert evaluator.main(argv) == 1
-    assert write_report.call_args.args[1]["invocation"] == {
+    saved = json.loads(output.read_bytes())
+    assert saved["invocation"] == {
         "argv": argv,
         "working_directory_is_repository_root": True,
     }
-    assert "bounded_baseline_gate" not in write_report.call_args.args[1]
+    assert "bounded_baseline_gate" not in saved
 
 
 @pytest.mark.parametrize(
@@ -1204,7 +1196,7 @@ def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context(
 ):
     registry = tool_catalog()
     for case in load_target_cases(DEFAULT_CASES):
-        product = _ProductRAGCaseMessages(_ImmediateProductRAGLifecycle(""))
+        product = _ImmediateProductRAGLifecycle("")
         prompts, _ = _rag_turn(case, product)
         assert prompts == [
             build_case_messages(case, registry, format_recovery=retry)
@@ -1213,10 +1205,9 @@ def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context(
 
 
 @pytest.fixture
-def model_free_eval_cli(monkeypatch):
-    monkeypatch.setattr(
-        evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
-    )
+def model_free_eval_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(tmp_path / "user"))
+    assert LLMConfig(device="cpu").save_to_file()
     monkeypatch.setattr(evaluator, "checkout_revision", lambda root: ("head", []))
     return evaluator
 

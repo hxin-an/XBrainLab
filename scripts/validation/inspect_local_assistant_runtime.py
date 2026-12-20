@@ -310,27 +310,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.model:
             config = config.for_local_model(args.model)
         result = classify_runtime(config)
-        if args.prompt_smoke:
-            result["prompt_smoke"] = run_prompt_smoke(config)
-        if args.structured_smoke:
-            result["structured_output_smoke"] = run_structured_output_smoke(config)
+        failed = False
+        for requested, key, run in (
+            (args.prompt_smoke, "prompt_smoke", run_prompt_smoke),
+            (
+                args.structured_smoke,
+                "structured_output_smoke",
+                run_structured_output_smoke,
+            ),
+        ):
+            if requested:
+                smoke = run(config)
+                result[key] = smoke
+                if not isinstance(smoke, dict) or smoke.get("status") != "passed":
+                    failed = True
     finally:
         logging.disable(previous_logging_disable)
 
     print(json.dumps(_public_runtime_result(result), indent=2, ensure_ascii=False))
-    requested_smokes = [
-        result.get(key)
-        for requested, key in (
-            (args.prompt_smoke, "prompt_smoke"),
-            (args.structured_smoke, "structured_output_smoke"),
-        )
-        if requested
-    ]
-    smoke_failed = any(
-        not isinstance(smoke, dict) or smoke.get("status") != "passed"
-        for smoke in requested_smokes
-    )
-    return 1 if args.strict and smoke_failed else 0
+    return int(args.strict and failed)
 
 
 if __name__ == "__main__":

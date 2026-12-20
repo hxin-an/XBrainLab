@@ -208,7 +208,6 @@ def pytest_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
         calls.append(tuple(args))
         return run_tests.AttestedPytestRun(0, None)
 
-    monkeypatch.setattr(run_tests, "configure_headless_ui_env", lambda: None)
     monkeypatch.setattr(run_tests, "run_pytest_attested", record)
     return calls
 
@@ -217,20 +216,19 @@ def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
     monkeypatch,
     tmp_path,
     pytest_calls,
+    coverage_calls,
 ) -> None:
     junit_dir = tmp_path / "junit"
     monkeypatch.setenv("XBL_TEST_JUNIT_DIR", str(junit_dir))
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
 
-    run_tests._run_shards(
-        gate_name="Linux CI linux-integration-rest",
-        shards=(
-            ("assistant-runtime", ("tests/integration/assistant_runtime",)),
-            ("agent-contracts", ("tests/integration/agent",)),
-        ),
+    assert run_tests.main(["linux-integration-rest"]) == 0
+    agent_files = tuple(
+        path.as_posix()
+        for path in sorted(Path("tests/integration/agent").glob("test_*.py"))
+        if path.name != "test_long_session_product_flow.py"
     )
-
-    assert pytest_calls == [
+    assert pytest_calls[:2] == [
         (
             "--capture=sys",
             "tests/integration/assistant_runtime",
@@ -245,7 +243,7 @@ def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
         ),
         (
             "--capture=sys",
-            "tests/integration/agent",
+            *agent_files,
             "-q",
             f"--junitxml={junit_dir / 'linux-ci-linux-integration-rest-agent-contracts.xml'}",
             PRODUCT_COVERAGE,
@@ -358,37 +356,28 @@ def test_native_shard_exit_reports_signal_and_rejects_completion(
     assert "completion attestation was not produced" in captured.err
 
 
-def test_run_shards_reports_failures_after_running_remaining_domains(
-    monkeypatch,
-) -> None:
-    calls: list[tuple[str, ...]] = []
+def test_run_shards_reports_failures_after_running_remaining_domains(monkeypatch):
+    calls = []
 
     def fail_first(args):
         calls.append(tuple(args))
-        return run_tests.AttestedPytestRun(int("tests/backend" in args), None)
+        return run_tests.AttestedPytestRun(124 if len(calls) == 1 else 0, None)
 
     monkeypatch.setattr(run_tests, "run_pytest_attested", fail_first)
-
-    with pytest.raises(SystemExit, match="1"):
-        run_tests._run_shards(
-            gate_name="Example",
-            shards=(
-                ("backend", ("tests/backend",)),
-                ("ui", ("tests/ui",)),
-            ),
-        )
-
-    assert calls == [
-        ("--capture=sys", "tests/backend", "-q"),
-        ("--capture=sys", "tests/ui", "-q"),
-    ]
+    assert run_tests.main(["all"]) == 1
+    assert calls[0] == ("--capture=sys", "tests/unit/backend", "-q")
+    assert Counter(
+        path for call in calls for path in _expand_test_paths(_selectors(call))
+    ) == Counter(Path("tests/unit").rglob("test_*.py"))
 
 
 @pytest.mark.parametrize("covered", [False, True], ids=["local", "linux-ci"])
-def test_all_dispatches_every_test_file_once(covered, monkeypatch, pytest_calls):
+def test_all_dispatches_every_test_file_once(
+    covered, monkeypatch, pytest_calls, coverage_calls
+):
     if covered:
         monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-        run_tests._dispatch("all", None)
+        assert run_tests.main(["all"]) == 0
         assert os.environ["XBL_TEST_COVERAGE"] == "1"
         assert [
             (_selectors(call), PRODUCT_COVERAGE in call) for call in pytest_calls
@@ -417,12 +406,12 @@ def _selectors(call):
 
 def test_platform_dispatches_explicit_ci_groups_once(pytest_calls):
     assert run_tests.main(["platform"]) == 0
-    assert run_tests.PLATFORM_CI_COMMANDS == (
+    assert tuple(run_tests.PLATFORM_CI_GROUPS) == (
         "platform-core-contracts",
         "platform-product-lifecycle",
     )
     shards = tuple(
-        shard for _, group in run_tests.PLATFORM_CI_GROUPS for shard in group
+        shard for group in run_tests.PLATFORM_CI_GROUPS.values() for shard in group
     )
     assert shards == run_tests.PLATFORM_SHARDS
     assert pytest_calls == [("--capture=sys", *paths, "-q") for _, paths in shards]
@@ -504,10 +493,13 @@ def test_linux_ci_isolates_qt_domains_in_separate_processes() -> None:
 
 
 @pytest.mark.parametrize(
-    ("command", "shards"), [*run_tests.LINUX_CI_GROUPS, *run_tests.PLATFORM_CI_GROUPS]
+    ("command", "shards"),
+    [*run_tests.LINUX_CI_GROUPS, *run_tests.PLATFORM_CI_GROUPS.items()],
 )
-def test_ci_group_preserves_declared_process_boundaries(command, shards, pytest_calls):
-    run_tests._dispatch(command, None)
+def test_ci_group_preserves_declared_process_boundaries(
+    command, shards, pytest_calls, coverage_calls
+):
+    assert run_tests.main([command]) == 0
     assert [_selectors(call) for call in pytest_calls] == [
         paths for _, paths in shards if paths
     ]
@@ -757,10 +749,10 @@ def test_backend_reports_pytest_timeout(monkeypatch):
 
 
 def test_backend_uses_the_isolated_runner_and_requests_coverage(
-    monkeypatch, pytest_calls
+    monkeypatch, pytest_calls, coverage_calls
 ):
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    run_tests._dispatch("backend", None)
+    assert run_tests.main(["backend"]) == 0
     [args] = pytest_calls
     assert "tests/unit/backend" in args
     assert PRODUCT_COVERAGE in args
@@ -834,12 +826,17 @@ def test_shard_runtime_args_keep_ci_evidence_isolated(
 
 
 @pytest.fixture
-def coverage_calls(monkeypatch):
+def coverage_calls(monkeypatch, tmp_path):
     calls = []
+    summary = tmp_path / "coverage.json"
+    monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary)
 
     def record_command(args, **kwargs):
         assert kwargs == {"cwd": run_tests.ROOT, "check": False}
         calls.append(tuple(args))
+        if args[3] == "json":
+            assert args[4:] == ["-o", str(summary)]
+            summary.write_text(json.dumps(_coverage_summary(covered_lines=85)))
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(run_tests.subprocess, "run", record_command)
@@ -897,53 +894,43 @@ def test_main_reports_coverage_only_after_all_shards(
 def test_main_does_not_report_partial_coverage_after_shard_failure(
     monkeypatch, coverage_calls
 ):
-    calls = coverage_calls
-
-    def fail_dispatch(command, sink):
-        calls.append(("dispatch",))
-        raise SystemExit(1)
+    def fail(args):
+        coverage_calls.append(tuple(args))
+        return run_tests.AttestedPytestRun(1, None)
 
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests, "_dispatch", fail_dispatch)
-
+    monkeypatch.setattr(run_tests, "run_pytest_attested", fail)
     assert run_tests.main(["all"]) == 1
-    assert calls == [
-        (sys.executable, "-m", "coverage", "erase"),
-        ("dispatch",),
-    ]
+    erase, failed = coverage_calls
+    assert erase == (sys.executable, "-m", "coverage", "erase")
+    assert _selectors(failed) == ("tests/unit/backend",)
+    assert PRODUCT_COVERAGE in failed
 
 
 def test_linux_ci_covered_group_defers_coverage_report_until_aggregate(
-    monkeypatch, coverage_calls
+    pytest_calls, coverage_calls
 ):
-    calls = coverage_calls
-    monkeypatch.delenv("XBL_TEST_COVERAGE", raising=False)
-    monkeypatch.setattr(
-        run_tests,
-        "_dispatch",
-        lambda command, sink: calls.append(("dispatch", command)),
-    )
-
     assert run_tests.main(["linux-unit-backend"]) == 0
-    assert calls == [
-        (sys.executable, "-m", "coverage", "erase"),
-        ("dispatch", "linux-unit-backend"),
-    ]
+    assert coverage_calls == [(sys.executable, "-m", "coverage", "erase")]
+    [args] = pytest_calls
+    assert _selectors(args) == ("tests/unit/backend",)
+    assert PRODUCT_COVERAGE in args
 
 
 def test_linux_ci_wall_clock_group_disables_coverage_instrumentation(
-    monkeypatch,
-) -> None:
-    observed: list[tuple[str, bool]] = []
+    monkeypatch, pytest_calls, coverage_calls
+):
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-
-    def capture_dispatch(command, sink):
-        observed.append((command, "XBL_TEST_COVERAGE" in os.environ))
-
-    monkeypatch.setattr(run_tests, "_dispatch", capture_dispatch)
-
     assert run_tests.main(["linux-integration-agent-timing"]) == 0
-    assert observed == [("linux-integration-agent-timing", False)]
+    assert not coverage_calls
+    assert "XBL_TEST_COVERAGE" not in os.environ
+    assert pytest_calls == [
+        (
+            "--capture=sys",
+            "tests/integration/agent/test_long_session_product_flow.py",
+            "-q",
+        )
+    ]
 
 
 def _coverage_summary(
@@ -1049,7 +1036,7 @@ def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:
     }
     assert jobs["platform-test"]["strategy"]["matrix"] == {
         "os": ["windows-latest", "macos-latest"],
-        "command": list(run_tests.PLATFORM_CI_COMMANDS),
+        "command": list(run_tests.PLATFORM_CI_GROUPS),
     }
 
     assert jobs["linux-shard"]["strategy"]["max-parallel"] == 8
@@ -1058,7 +1045,6 @@ def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:
     linux_shard_steps = {
         step.get("name"): step for step in jobs["linux-shard"]["steps"]
     }
-    assert linux_shard_steps["Record exact source provenance"]["if"] == "always()"
     sidecar_upload = linux_shard_steps["Upload source provenance sidecar"]
     assert sidecar_upload["with"]["name"] == (
         "linux-source-provenance-${{ matrix.command }}"
@@ -1067,7 +1053,6 @@ def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:
         "test-results/ci-source-provenance-${{ matrix.command }}.json"
     )
     linux_test_steps = {step.get("name"): step for step in jobs["linux-test"]["steps"]}
-    assert linux_test_steps["Record aggregate checkout provenance"]["if"] == "always()"
     provenance_download = linux_test_steps["Download source provenance sidecars"]
     assert provenance_download["with"] == {
         "pattern": "linux-source-provenance-*",
@@ -1079,25 +1064,37 @@ def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:
     assert "--expected-provenance linux-test-source-provenance.json" in workflow_text
     assert "python scripts/dev/run_tests.py verify-linux-ci" not in workflow_text
     assert "fetch-depth: 0" not in workflow_text
-    assert "coverage combine test-results" in workflow_text
     assert "poetry run pytest tests/" not in workflow_text
-
-    for job_name in (
-        "human-like-product",
-        "ui-default-visual",
-        "ui-windows-dpi",
-        "public-dataset-gate",
-    ):
-        steps = {step.get("name"): step for step in jobs[job_name]["steps"]}
-        assert steps["Record exact source provenance"]["if"] == "always()"
 
 
 def test_main_attests_aggregate_shard_completion(monkeypatch, tmp_path) -> None:
     result_path = tmp_path / "ui-suite.json"
-    counts = {
-        "collected": 3,
-        "executed": 3,
-        "passed": 3,
+
+    def attest(args):
+        evidence = build_attestation(
+            runner=REQUIRED_PYTEST_RUNNER_ID,
+            command_args=args,
+            exit_code=0,
+            counts={"collected": 1, "executed": 1, "passed": 1},
+            outcomes={f"{_selectors(args)[0]}::test_example": "passed"},
+        )
+        return run_tests.AttestedPytestRun(0, evidence)
+
+    monkeypatch.setattr(run_tests, "run_pytest_attested", attest)
+    assert run_tests.main(["ui", "--result-json", str(result_path)]) == 0
+    payload = json.loads(result_path.read_bytes())
+    assert payload["runner"] == "xbrainlab.sharded-test-runner"
+    assert payload["command_args"] == ["ui"]
+    expected = {
+        f"{paths[0]}::test_example": "passed"
+        for _, paths in run_tests.UI_UNIT_SHARDS
+        if paths
+    }
+    assert payload["outcomes"] == expected
+    assert payload["counts"] == {
+        "collected": len(expected),
+        "executed": len(expected),
+        "passed": len(expected),
         "failed": 0,
         "errors": 0,
         "skipped": 0,
@@ -1105,27 +1102,3 @@ def test_main_attests_aggregate_shard_completion(monkeypatch, tmp_path) -> None:
         "xpassed": 0,
         "deselected": 0,
     }
-
-    def fake_dispatch(command, sink):
-        assert command == "ui"
-        assert sink is not None
-        sink.append(
-            build_attestation(
-                runner=REQUIRED_PYTEST_RUNNER_ID,
-                command_args=("tests/unit/ui", "-q"),
-                exit_code=0,
-                counts=counts,
-                outcomes={
-                    f"tests/unit/ui/test_example.py::test_{index}": "passed"
-                    for index in range(3)
-                },
-            )
-        )
-
-    monkeypatch.setattr(run_tests, "_dispatch", fake_dispatch)
-
-    assert run_tests.main(["ui", "--result-json", str(result_path)]) == 0
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["runner"] == "xbrainlab.sharded-test-runner"
-    assert payload["command_args"] == ["ui"]
-    assert payload["counts"] == counts

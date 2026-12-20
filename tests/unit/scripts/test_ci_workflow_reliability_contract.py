@@ -339,39 +339,17 @@ def test_authoritative_ci_artifacts_fail_closed_and_include_provenance() -> None
         for name in upload_names:
             upload = next(step for step in steps if step.get("name") == name)
             assert upload["with"]["if-no-files-found"] == "error"
+            if job_key in {"platform-test", "public-dataset-gate"}:
+                assert (
+                    "test-results/ci-source-provenance.json" in upload["with"]["path"]
+                )
 
-    provenance_jobs = {
-        "linux-shard",
-        "linux-test",
-        "human-like-product",
-        "platform-test",
-        "native-platform-source",
-        "ui-default-visual",
-        "ui-windows-dpi",
-        "public-dataset-gate",
-    }
-    for job_key in provenance_jobs:
-        steps = workflow["jobs"][job_key]["steps"]
-        recorders = [
-            step
-            for step in steps
-            if step.get("name")
-            in {
-                "Record exact source provenance",
-                "Record aggregate checkout provenance",
-            }
-        ]
-        assert recorders, job_key
-        assert all("ci_source_provenance.py" in step["run"] for step in recorders)
-
-    assert (
-        "test-results/ci-source-provenance.json"
-        in next(
-            step
-            for step in workflow["jobs"]["platform-test"]["steps"]
-            if step.get("name") == "Upload test results"
-        )["with"]["path"]
-    )
+        aggregate = "Record aggregate checkout provenance"
+        exact = "Record exact source provenance"
+        [recorder] = [step for step in steps if step.get("name") in {aggregate, exact}]
+        assert recorder["name"] == (aggregate if job_key == "linux-test" else exact)
+        assert "ci_source_provenance.py" in recorder["run"]
+        assert recorder["if"] == "always()"
 
 
 def test_multifile_authoritative_jobs_verify_every_primary_result_before_upload() -> (
@@ -426,11 +404,3 @@ def test_multifile_authoritative_jobs_verify_every_primary_result_before_upload(
             assert "--required-artifact" in step["run"]
             assert f"--required-artifact {contract}=" in step["run"]
             assert path in step["run"]
-    assert (
-        "test-results/ci-source-provenance.json"
-        in next(
-            step
-            for step in jobs["public-dataset-gate"]["steps"]
-            if step.get("name") == "Upload public dataset gate reports"
-        )["with"]["path"]
-    )

@@ -35,7 +35,6 @@ is duplicated or obsolete and how you verified that. Mark unresolved assumptions
 A finding grants no permission to edit.
 
 ## Maintainability guard
-
 - Flag god objects, mixed UI/application/domain responsibilities, repeated workflow truth, hidden
   compatibility branches, and unbounded caches.
 - Check production LOC, files, owner delta, and root complexity triggers without treating raw size
