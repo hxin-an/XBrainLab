@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 from threading import Condition, Event, Lock, Thread, current_thread
 from typing import Any, cast
 from unittest.mock import MagicMock
+from weakref import ref
 
 import pytest
 
@@ -65,6 +67,45 @@ def _train_synchronously(service):
             resource_preflight_confirmed=True,
         ),
     )
+
+
+def test_peer_train_rejected_during_training_started_callback():
+    service = _configured_training_service()
+    peer = ApplicationService(service.study)
+    _ready_trainer(service)
+    results = []
+
+    def try_peer():
+        results.append(_train_synchronously(peer))
+
+    service.training.subscribe("training_started", try_peer)
+    worker = Thread(target=_train_synchronously, args=(service,), daemon=True)
+    worker.start()
+    worker.join(THREAD_WATCHDOG_SECONDS)
+    assert not worker.is_alive()
+    assert results[0].failed and results[0].diagnostics["application_busy"]
+    peer.close()
+    service.close()
+
+
+def test_training_started_close_leaves_a_retryable_fence():
+    service = _configured_training_service()
+    _ready_trainer(service)
+    callbacks = []
+
+    def close():
+        service.close()
+        callbacks.append(service.shutdown_lifecycle.snapshot())
+
+    service.training.subscribe("training_started", close)
+    worker = Thread(target=_train_synchronously, args=(service,), daemon=True)
+    worker.start()
+    worker.join(THREAD_WATCHDOG_SECONDS)
+    assert not worker.is_alive()
+    (state,) = callbacks
+    assert state.fenced and not state.stopping
+    service.close()
+    assert service.is_closed
 
 
 def test_unowned_training_does_not_belong_to_an_outer_study() -> None:
@@ -707,7 +748,7 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
             self.close_queued = Event()
             self.train_queued = Event()
 
-        def __enter__(self) -> _FifoLifecycleLock:
+        def acquire(self, *, timeout: float) -> bool:
             with self._condition:
                 ticket = self._next_ticket
                 self._next_ticket += 1
@@ -717,13 +758,13 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
                     self.train_queued.set()
                 admitted = self._condition.wait_for(
                     lambda: ticket == self._serving and not self._held,
-                    timeout=THREAD_WATCHDOG_SECONDS,
+                    timeout=timeout,
                 )
                 assert admitted and ticket == self._serving and not self._held
                 self._held = True
-            return self
+            return True
 
-        def __exit__(self, *_args: Any) -> None:
+        def release(self) -> None:
             with self._condition:
                 self._held = False
                 self._serving += 1
@@ -745,7 +786,7 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
         close_done.set()
 
     closing = Thread(target=close_service, name="application-service-close")
-    lifecycle_lock.__enter__()
+    lifecycle_lock.acquire(timeout=THREAD_WATCHDOG_SECONDS)
     try:
         closing.start()
         assert lifecycle_lock.close_queued.wait(timeout=THREAD_WATCHDOG_SECONDS)
@@ -753,7 +794,7 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
         queued_train.start()
         assert lifecycle_lock.train_queued.wait(timeout=THREAD_WATCHDOG_SECONDS)
     finally:
-        lifecycle_lock.__exit__(None, None, None)
+        lifecycle_lock.release()
 
     assert close_done.wait(timeout=THREAD_WATCHDOG_SECONDS)
     queued_train.join(timeout=THREAD_WATCHDOG_SECONDS)
@@ -782,7 +823,7 @@ def test_application_service_keeps_training_admitted_until_delivery(
     generations = []
 
     def checkpoint(stage):
-        assert not service.study._training_completion_idle.is_set()
+        assert service.study._application_writer.locked()
         assert not service.study._training_startup_lock.locked()
         stages.append(stage)
         if stage == interrupt:
@@ -816,7 +857,7 @@ def test_application_service_keeps_training_admitted_until_delivery(
     else:
         assert _train_synchronously(service).ok
         assert stages == ["completion", "handoff", "publication"]
-    assert service.study._training_completion_idle.is_set()
+    assert not service.study._application_writer.locked()
     service.close()
     assert service.is_closed
 
@@ -912,3 +953,60 @@ def test_published_state_query_does_not_retry_training_terminal_delivery() -> No
 
     assert result.ok is True
     service.training_publications.retry_training_terminal_delivery.assert_not_called()
+
+
+@pytest.mark.parametrize("remaining_renderer", [True, False])
+@pytest.mark.parametrize("collect", [True, False])
+def test_closing_renderer_preserves_shared_terminal_handoff(
+    remaining_renderer, collect
+):
+    service = _configured_training_service()
+    desktop = ApplicationService(service.study)
+    desktop.require_visible_view_publication_acknowledgement(object())
+    owner = object()
+    if remaining_renderer:
+        service.require_visible_view_publication_acknowledgement(owner)
+    stopped = Event()
+    published = Event()
+    service.training.subscribe("training_stopped", stopped.set)
+    service.training.subscribe("training_terminal_published", lambda _: published.set())
+    _ready_trainer(service)
+    try:
+        result = service.execute(
+            TrainCommand(
+                confirmed=True, interactive=True, resource_preflight_confirmed=True
+            )
+        )
+        assert result.ok
+        assert stopped.wait(THREAD_WATCHDOG_SECONDS)
+        deliveries = service.training_publications
+        assert not deliveries.wait_for_training_delivery(
+            timeout=THREAD_WATCHDOG_SECONDS
+        )
+        assert deliveries.training_delivery_state().retry_exhausted
+        assert not published.is_set()
+
+        if collect:
+            renderer = ref(desktop)
+            desktop = None
+            gc.collect()
+            assert renderer() is None
+        else:
+            desktop.close()
+            assert desktop.is_closed
+        if remaining_renderer:
+            assert not service.training.wait_until_restart_safe(timeout=0.2)
+            assert not published.is_set()
+            assert service.acknowledge_view_publication_delivery(
+                service.get_view_publication().revision, owner=owner
+            )
+
+        assert published.wait(THREAD_WATCHDOG_SECONDS)
+        assert service.training.wait_for_terminal_notification(
+            result.diagnostics["training_handoff_generation"],
+            timeout=THREAD_WATCHDOG_SECONDS,
+        )
+    finally:
+        if desktop is not None:
+            desktop.close()
+        service.close()

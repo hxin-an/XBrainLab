@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import count
@@ -304,6 +304,9 @@ class ApplicationViewStore:
         owned_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
         self._write_lock = Lock()
+        self._staged: (
+            tuple[ApplicationViewCoordinator, ApplicationViewPublication] | None
+        ) = None
         self._generations = count(1) if generations is None else generations
         safe_state = deepcopy(initial_state)
         diagnostic_error = (
@@ -332,13 +335,60 @@ class ApplicationViewStore:
     def revision(self) -> int:
         return self._publication.revision
 
-    def read_state(self) -> ApplicationStateSnapshot:
-        """Detach only the state needed for a control or cancellation result."""
-        return deepcopy(self._publication.state)
+    def current_generation(self) -> int:
+        """Provide split admission with a callback independent of any service."""
+        return self.generation
 
-    def read(self, *, include_rows: bool = True) -> ApplicationViewPublication:
+    def _pin(
+        self, reader: ApplicationViewCoordinator | None
+    ) -> ApplicationViewPublication:
+        staged = self._staged
+        return (
+            staged[1]
+            if staged is not None and reader is staged[0]
+            else self._publication
+        )
+
+    @contextmanager
+    def mutation(
+        self, writer: ApplicationViewCoordinator, reason: str
+    ) -> Iterator[None]:
+        """Publish the writer's final revision after verification or recovery."""
+        with self._write_lock:
+            self._staged = (writer, self._publication)
+        try:
+            self.mark_stale(reason)
+            yield
+        finally:
+            with self._write_lock:
+                self._publication = self._staged[1]
+                self._staged = None
+
+    @property
+    def _current(self) -> ApplicationViewPublication:
+        return self._staged[1] if self._staged else self._publication
+
+    @_current.setter
+    def _current(self, view: ApplicationViewPublication) -> None:
+        if self._staged:
+            self._staged = (self._staged[0], view)
+        else:
+            self._publication = view
+
+    def read_state(
+        self, reader: ApplicationViewCoordinator | None = None
+    ) -> ApplicationStateSnapshot:
+        """Detach only the state needed for a control or cancellation result."""
+        return deepcopy(self._pin(reader).state)
+
+    def read(
+        self,
+        reader: ApplicationViewCoordinator | None = None,
+        *,
+        include_rows: bool = True,
+    ) -> ApplicationViewPublication:
         """Detach the requested fields from a single committed revision."""
-        publication = self._publication
+        publication = self._pin(reader)
         if not include_rows:
             publication = replace(
                 publication, training_history=None, data_summary_rows=None
@@ -358,7 +408,7 @@ class ApplicationViewStore:
         if not safe_state.state_reliable:
             raise ValueError("Only verified application state may be published")
         with self._write_lock:
-            current = self._publication
+            current = self._current
             unchanged = _matches_publication(
                 current,
                 safe_state,
@@ -369,7 +419,7 @@ class ApplicationViewStore:
             if unchanged and current.usable and current.refresh_error is None:
                 # Already detached from both the caller and the published copy.
                 return safe_state
-            self._publication = ApplicationViewPublication(
+            self._current = ApplicationViewPublication(
                 generation=current.generation if unchanged else next(self._generations),
                 state=safe_state,
                 capabilities=build_capability_policy(safe_state),
@@ -387,7 +437,7 @@ class ApplicationViewStore:
         """Publish a conservative state so stale data cannot look actionable."""
         message = str(error) or "application state could not be refreshed"
         with self._write_lock:
-            current = self._publication
+            current = self._current
             fail_closed_state = current.state.unavailable(
                 PUBLIC_VIEW_UNAVAILABLE_MESSAGE
             )
@@ -398,7 +448,7 @@ class ApplicationViewStore:
                 and current.state == fail_closed_state
             ):
                 return
-            self._publication = replace(
+            self._current = replace(
                 current,
                 state=fail_closed_state,
                 capabilities=build_capability_policy(fail_closed_state),
@@ -422,7 +472,7 @@ class ApplicationViewStore:
         if not expected.usable or not expected.state.state_reliable:
             raise ValueError("Only a verified application publication may be restored")
         with self._write_lock:
-            current = self._publication
+            current = self._current
             if current.generation != expected.generation:
                 raise RuntimeError(
                     "Application publication changed during control-flow recovery"
@@ -433,7 +483,7 @@ class ApplicationViewStore:
                 raise RuntimeError(
                     "A different verified application publication is already current"
                 )
-            self._publication = replace(
+            self._current = replace(
                 expected,
                 capabilities=build_capability_policy(expected.state),
                 revision=current.revision + 1,
@@ -470,12 +520,16 @@ class ApplicationViewCoordinator:
             nullcontext
         ),
         generations: Iterator[int] | None = None,
+        peer: ApplicationViewCoordinator | None = None,
     ) -> None:
         self._build_state = build_state
         self._build_data_summary_rows = build_data_summary_rows
         self._capture_training_boundary = capture_training_boundary
         self._training_snapshot_read = training_snapshot_read
 
+        if peer is not None:
+            self._store = peer._store
+            return
         state, boundary, history, rows, stable = self._capture()
         self._store = ApplicationViewStore(
             state,
@@ -489,27 +543,31 @@ class ApplicationViewCoordinator:
                 "Training state changed during application initialization."
             )
 
+    def mutation(self, reason: str) -> AbstractContextManager[None]:
+        """Only the writer sees the interim stale revision under the Study lock."""
+        return self._store.mutation(self, reason)
+
     @property
     def generation(self) -> int:
         """Read split admission identity without detaching training history."""
-        return self._store.generation
+        return self._store._pin(self).generation
 
     @property
     def revision(self) -> int:
         """Check for an unseen version without copying history or dataset rows."""
-        return self._store.revision
+        return self._store._pin(self).revision
 
     def committed_state(self) -> ApplicationStateSnapshot:
         """Read the stored state without copying history or data-table rows."""
-        return self._store.read_state()
+        return self._store.read_state(self)
 
     def committed(self) -> ApplicationViewPublication:
         """Return a complete, isolated publication for delivery or recovery."""
-        return self._store.read()
+        return self._store.read(self)
 
     def committed_summary(self) -> ApplicationViewPublication:
         """Read state and metadata atomically without copying either table."""
-        return self._store.read(include_rows=False)
+        return self._store.read(self, include_rows=False)
 
     def refresh_strict(self, *, publish: bool = True) -> ApplicationStateSnapshot:
         """Read verified state, marking failures stale before propagating them."""

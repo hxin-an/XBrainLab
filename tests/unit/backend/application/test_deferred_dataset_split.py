@@ -501,7 +501,7 @@ def test_real_cross_split_preview_save_and_preparation_preserve_reviewed_members
 
     # Preview validates the canonical split contract but must not construct the
     # generation command service or mutate its saved/materialized state.
-    assert "dataset_generation" not in vars(service)
+    assert service._recordings.split is None
 
     saved = _save_split(service, specification, generation, receipt=preview.receipt)
     candidate = service.dataset_generation.prepare_saved_split_candidate()

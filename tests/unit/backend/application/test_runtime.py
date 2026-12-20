@@ -5,12 +5,27 @@ from threading import Barrier, Event
 
 import pytest
 
-from XBrainLab.backend.application import ApplicationService, get_application_service
+from tests.unit.backend.training.test_post_training_saliency_lifecycle import (
+    _BASELINE_PARAMS,
+    _Holder,
+    _target,
+    _Trainer,
+)
+from XBrainLab.backend.application import (
+    ApplicationService,
+    NewSessionCommand,
+    get_application_service,
+)
 from XBrainLab.backend.application.runtime import (
     application_service_initialized,
     get_initialized_application_service,
 )
 from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.manager import post_training_saliency_target
+from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    TrainingRunIdentity,
+)
 
 
 def test_get_application_service_caches_service_on_study():
@@ -173,8 +188,32 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(
 
         lookup_futures = [executor.submit(lookup) for _index in range(2)]
         replacements = [future.result(timeout=2.0) for future in lookup_futures]
-        release_cleanup.set()
-        close_future.result(timeout=2.0)
+        manager = replacements[0].study.training_manager
+        run = TrainingRunIdentity(trainer_id="replacement", run_id=1)
+        started, finish = Event(), Event()
+
+        def compute(plan, should_cancel):
+            started.set()
+            assert finish.wait(2)
+
+        holder = _Holder(compute)
+        holder.train_record_list[0].epoch = 1
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "trainer", _Trainer(holder, run))
+            try:
+                with post_training_saliency_target(_target(run)):
+                    manager.set_saliency_params(_BASELINE_PARAMS)
+                assert started.wait(2)
+                release_cleanup.set()
+                close_future.result(timeout=2.0)
+            finally:
+                release_cleanup.set()
+                finish.set()
+                assert manager.wait_for_saliency_job(timeout=2)
+            assert (
+                manager.get_post_training_saliency_status().phase
+                is PostTrainingSaliencyPhase.SUCCEEDED
+            )
 
     replacement = replacements[0]
     assert replacement is replacements[1]
@@ -215,6 +254,35 @@ def test_lookup_during_close_can_read_fence_and_create_an_independent_service(
     assert independent.study is independent_study
     assert independent_study._application_service is independent
     independent.close()
+
+
+def test_saliency_cleanup_keeps_peer_writes_out_and_lookup_available(monkeypatch):
+    study = Study()
+    closing = get_application_service(study)
+    peer = ApplicationService(study)
+    entered, release = Event(), Event()
+    cancel = closing.training_runtime.cancel_saliency_job
+
+    def pause_cancel():
+        entered.set()
+        release.wait(2)
+        cancel()
+
+    monkeypatch.setattr(closing.training_runtime, "cancel_saliency_job", pause_cancel)
+    command = NewSessionCommand(confirmed=True)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        close = executor.submit(closing.close)
+        try:
+            assert entered.wait(2)
+            lookup = executor.submit(get_application_service, study)
+            assert lookup.result(timeout=1) is closing
+            assert peer.execute(command).diagnostics["application_busy"]
+        finally:
+            release.set()
+            close.result(timeout=2)
+    assert closing.is_closed
+    assert peer.execute(command).ok
+    peer.close()
 
 
 def test_failed_training_stop_keeps_fenced_service_cached_until_retry(monkeypatch):

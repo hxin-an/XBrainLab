@@ -540,7 +540,7 @@ def test_deferred_view_ack_releases_retained_training_terminal_event(
 
 @pytest.mark.parametrize("stale", [False, True], ids=["unacknowledged", "stale"])
 def test_saliency_delivery_requires_a_current_acknowledged_view(
-    service: ApplicationService, stale
+    service: ApplicationService, stale, make_service
 ):
     views = []
     changes = []
@@ -553,7 +553,8 @@ def test_saliency_delivery_requires_a_current_acknowledged_view(
     service.visualization.subscribe(
         "saliency_changed", lambda *args: changes.append(args)
     )
-    notify = service.publication_lifecycle.notify_saliency_publication_changed
+    peer = make_service(service.study)
+    notify = peer.publication_lifecycle.notify_saliency_publication_changed
     if stale:
         with service._command_lock, service.study._defer_publication(mutating=True):
             service._view_coordinator.mark_stale("mutation in progress")
@@ -1182,3 +1183,36 @@ def test_training_history_query_returns_detached_json_rows(
     record.class_weighting.clear()
 
     assert result.diagnostics["rows"][0] == expected_row
+
+
+@pytest.mark.parametrize("desktop_first", [True, False])
+def test_training_terminal_waits_for_peer_renderer_once(
+    service, make_service, desktop_first
+):
+    peer = make_service(service.study)
+    desktop, headless = (service, peer) if desktop_first else (peer, service)
+    owner = object()
+    desktop.require_visible_view_publication_acknowledgement(owner)
+    events = []
+    service.training.subscribe("training_terminal_published", events.append)
+    _complete_training(headless)
+
+    headless.training.notify("training_stopped")
+    revision = desktop.get_view_publication().revision
+    assert events == []
+    make_service(service.study)  # A new reader joins during the pending delivery.
+    assert headless.acknowledge_view_publication_delivery(revision)
+    assert events == []
+    assert desktop.acknowledge_view_publication_delivery(revision, owner=owner)
+    assert [event.publication_revision for event in events] == [revision]
+
+    service.close()
+    peer.training.notify("training_stopped")
+    assert len(events) == 1
+    _complete_training(peer)
+    peer.training.notify("training_stopped")
+    if peer is desktop:
+        assert desktop.acknowledge_view_publication_delivery(
+            desktop.get_view_publication().revision, owner=owner
+        )
+    assert len(events) == 2

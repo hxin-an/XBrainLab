@@ -8,7 +8,11 @@ from weakref import ref
 
 import pytest
 
-from XBrainLab.backend.application import get_application_service
+from XBrainLab.backend.application import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+    ApplicationService,
+    get_application_service,
+)
 from XBrainLab.backend.application.commands import QueryStateCommand
 from XBrainLab.backend.application.runtime import application_service_initialized
 from XBrainLab.backend.study import Study
@@ -125,3 +129,43 @@ def test_closed_service_rejects_commands_and_public_reads() -> None:
         service.get_view_publication()
     with pytest.raises(RuntimeError, match="closed"):
         service.get_capabilities()
+
+
+@pytest.mark.parametrize("close_first", [True, False])
+def test_shared_observers_follow_surviving_service(monkeypatch, close_first):
+    study = Study()
+    first = ApplicationService(study)
+    second = ApplicationService(study)
+    training = study.training_state_service
+    saliency = study.training_manager._saliency_lifecycle_events
+    assert _observer_count(saliency, _SALIENCY_TERMINAL_EVENT) == 1
+    views = []
+    second.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, views.append)
+    builds = []
+    snapshots = type(first.state_snapshot)
+    original = snapshots.build
+
+    def build(snapshot, **kwargs):
+        builds.append(1)
+        return original(snapshot, **kwargs)
+
+    monkeypatch.setattr(snapshots, "build", build)
+    training.notify("training_updated")
+    assert len(builds) == 1
+    assert len(views) == 1
+    if close_first:
+        first.close()
+    first_ref = ref(first)
+    del first
+    gc.collect()
+    assert first_ref() is None
+    assert _observer_count(training, "training_stopped") == 1
+    assert _observer_count(saliency, _SALIENCY_TERMINAL_EVENT) == 1
+    training.notify("training_stopped")
+    assert len(builds) == 2
+    second_ref = ref(second)
+    del second
+    gc.collect()
+    assert second_ref() is None
+    assert _observer_count(training, "training_stopped") == 0
+    assert _observer_count(saliency, _SALIENCY_TERMINAL_EVENT) == 0

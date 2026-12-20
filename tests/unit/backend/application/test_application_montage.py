@@ -17,6 +17,7 @@ from tests.unit.backend.application.application_test_support import (
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
     ApplyMontageCommand,
     ClearDatasetsCommand,
@@ -354,6 +355,30 @@ def test_topography_requires_all_current_channels(source, count):
             assert result.ok
             assert effective.source == source
             assert effective.channel_names == _CHANNELS
+
+
+def test_peer_keeps_layout_and_receives_publication_after_origin_closes():
+    study = _three_channel_study()
+    with (
+        closing(ApplicationService(study)) as writer,
+        closing(ApplicationService(study)) as reader,
+    ):
+        delivered = []
+        reader.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
+        _publish_retained_geometry(writer, _TOPOGRAPHY)
+        assert writer.execute(_topographic_layout()).ok
+        manual = writer.get_view_publication()
+        assert delivered == [manual]
+        assert reader.get_state().electrode_layout.source == "manual"
+        writer.close()
+        assert reader.get_view_publication() == manual
+        assert reader.execute(ApplyMontageCommand(restore_bids=True)).ok
+        restored = reader.get_view_publication()
+        assert restored.state.electrode_layout.source == "bids"
+        assert restored.generation > manual.generation
+
+    with closing(ApplicationService(study)) as reopened:
+        assert reopened.get_view_publication().generation > restored.generation
 
 
 @pytest.mark.parametrize("shape", [(2, 10), (2, 1, 10), (2, 3, 10)])

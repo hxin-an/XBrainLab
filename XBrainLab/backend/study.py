@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import count
-from threading import Event, Lock, RLock
+from threading import Lock, RLock, Thread
 from typing import TYPE_CHECKING
+from weakref import ReferenceType
 
 from .application.saliency_state import VisualizationStateService
 from .data_manager import DataManager
@@ -18,7 +19,7 @@ from .utils.check import validate_type
 from .utils.logger import logger
 
 if TYPE_CHECKING:
-    from .application.service import ApplicationService
+    from .application.service import ApplicationService, _RecordingState
     from .dataset.dataset import Dataset
     from .dataset.epochs import Epochs
     from .dataset.recording import Raw
@@ -44,8 +45,7 @@ class Study:
         self._publication_deferred = False
         # Close and startup serialize here. Worker waits run outside both locks.
         self._training_startup_lock = Lock()
-        self._training_completion_idle = Event()
-        self._training_completion_idle.set()
+        self._application_writer_thread: Thread | None = None
         self.data_manager = DataManager()
         self.training_manager = TrainingManager()
         self.dataset_state_service = DatasetStateService(self)
@@ -57,6 +57,7 @@ class Study:
 
         self._application_service: ApplicationService | None = None
         self._application_service_lock = RLock()
+        self._application_recordings: ReferenceType[_RecordingState] | None = None
         # Confirmations can outlive a service. Never reuse a generation when
         # the same Study opens a replacement service.
         self._application_view_generations = count(1)

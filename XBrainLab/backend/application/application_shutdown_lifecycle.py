@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from threading import Lock
+from threading import Lock, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -46,12 +48,14 @@ class ApplicationShutdownLifecycleCoordinator:
         training_runtime: TrainingRuntimePort,
         dataset_split_preview: DatasetSplitPreviewPublisher,
         views: ApplicationViewCoordinator,
+        has_active_service: Callable[[], bool],
     ) -> None:
         self.admission_lock = Lock()
         self._study = study
         self._training_runtime = training_runtime
         self._dataset_split_preview = dataset_split_preview
         self._views = views
+        self._has_active_service = has_active_service
         self._state = ApplicationShutdownSnapshot(
             closing=False, closed=False, fenced=False, fence_generation=0
         )
@@ -82,18 +86,30 @@ class ApplicationShutdownLifecycleCoordinator:
         with self.admission_lock:
             if self._state.stopping:
                 return False
-            self._fence_locked(closing=True)
+            # A synchronous observer cannot wait for its own command to drain.
+            reentrant = self._study._application_writer_thread is current_thread()
+            self._fence_locked(closing=not reentrant)
+            if reentrant:
+                return False
         try:
-            self._study.training_state_service.cancel_terminal_notification_waits(
-                "Application service is closing."
-            )
+            # Surviving services still require this handoff before restart.
+            if not self._has_active_service():
+                self._study.training_state_service.cancel_terminal_notification_waits(
+                    "Application service is closing."
+                )
         except Exception:
             logger.debug(
                 "Could not cancel training terminal handoff waits during close",
                 exc_info=True,
             )
         close_deadline = monotonic() + _TRAINING_CLOSE_WAIT_SECONDS
-        with self._study._training_startup_lock:
+        with ExitStack() as locks:
+            locks.callback(self._abort_if_open)
+            startup = self._study._training_startup_lock
+            if not startup.acquire(timeout=max(0.0, close_deadline - monotonic())):
+                logger.warning("Training startup did not finish during close.")
+                return False
+            locks.callback(startup.release)
             try:
                 trainer_present = self._training_runtime.has_trainer()
                 stopped = self._training_runtime.stop_training(
@@ -102,7 +118,6 @@ class ApplicationShutdownLifecycleCoordinator:
                 worker_active = self._training_runtime.is_training()
             except Exception:
                 logger.exception("Could not stop active training during close")
-                self._abort_close()
                 return False
             if worker_active or (trainer_present and not stopped):
                 logger.warning(
@@ -110,44 +125,40 @@ class ApplicationShutdownLifecycleCoordinator:
                     "the cooperative stop request remains active.",
                     _TRAINING_CLOSE_WAIT_SECONDS,
                 )
-                self._abort_close()
-                return False
-            try:
-                completion_timeout = max(0.0, close_deadline - monotonic())
-                completion_quiescent = self._study._training_completion_idle.wait(
-                    completion_timeout
-                )
-                worker_resumed = self._training_runtime.is_training()
-            except Exception:
-                logger.exception(
-                    "Could not verify synchronous training quiescence during close"
-                )
-                self._abort_close()
-                return False
-            if not completion_quiescent:
-                logger.warning(
-                    "Synchronous training completion did not quiesce within %.1f "
-                    "seconds during close.",
-                    _TRAINING_CLOSE_WAIT_SECONDS,
-                )
-                self._abort_close()
-                return False
-            if worker_resumed:
-                logger.warning("Training resumed before close could commit.")
-                self._abort_close()
                 return False
             self._dataset_split_preview.cancel_all()
-            with self._study._application_command_lock, self.admission_lock:
+            writer = self._study._application_writer
+            if not writer.acquire(timeout=max(0.0, close_deadline - monotonic())):
+                logger.warning("Application command did not finish during close.")
+                return False
+            locks.callback(writer.release)
+            # Drain readers before cleanup, then allow callbacks to read.
+            command = self._study._application_command_lock
+            if not command.acquire(timeout=max(0.0, close_deadline - monotonic())):
+                logger.warning("Study remained busy during close.")
+                return False
+            try:
+                if self._training_runtime.is_training():
+                    logger.warning("Training resumed before close could commit.")
+                    return False
+            except Exception:
+                logger.exception("Could not verify training quiescence during close")
+                return False
+            finally:
+                command.release()
+            self._cancel_close_automation()
+            with self.admission_lock:
                 self._state = replace(self._state, closed=True, closing=False)
-                return True
+            return True
 
-    def _abort_close(self) -> None:
+    def _abort_if_open(self) -> None:
         """Allow an explicit retry without reopening the shutdown fence."""
         with self.admission_lock:
-            self._state = replace(self._state, closing=False)
+            if not self.is_closed:
+                self._state = replace(self._state, closing=False)
 
-    def cancel_close_automation(self) -> None:
-        """Stop owned saliency work after close commits."""
+    def _cancel_close_automation(self) -> None:
+        """Stop owned saliency work before exposing a replacement."""
         try:
             self._training_runtime.cancel_saliency_job()
         except Exception:

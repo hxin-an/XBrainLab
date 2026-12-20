@@ -6,7 +6,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
-from threading import Condition, Lock, Thread
+from threading import Condition, Thread
 
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
@@ -95,7 +95,8 @@ class TrainingPublicationLifecycleCoordinator:
         self._publish_training_analysis = publish_training_analysis
         self._publish_saliency_changed = publish_saliency_changed
 
-        self._condition = Condition(Lock())
+        # A renderer weakref may fire during an allocation inside this condition.
+        self._condition = Condition()
         self._training_pending: dict[
             _TrainingTerminalKey,
             TrainingLifecycleEvent,
@@ -147,6 +148,13 @@ class TrainingPublicationLifecycleCoordinator:
         self._drain_training_terminal_delivery()
         with self._condition:
             return not self._closed and key not in self._training_pending
+
+    def resume_training_delivery(self, _renderer: object = None) -> None:
+        """A renderer left. Retry without running observers on its close stack."""
+        with self._condition:
+            if self._training_pending:
+                self._reset_training_retry_budget_locked()
+                self._ensure_training_retry_owner_locked()
 
     def retry_training_terminal_delivery(self) -> bool:
         """Drain retained terminal publications with one bounded retry."""
@@ -216,13 +224,14 @@ class TrainingPublicationLifecycleCoordinator:
             or self._training_retry_exhausted
         ):
             return
-        owner = Thread(
-            target=self._run_training_retry_owner,
-            name="xbrainlab-training-publication-retry",
-            daemon=True,
-        )
+        # Claim before construction, which can trigger a renderer weakref.
         self._retry_running = True
         try:
+            owner = Thread(
+                target=self._run_training_retry_owner,
+                name="xbrainlab-training-publication-retry",
+                daemon=True,
+            )
             owner.start()
         except Exception:
             self._retry_running = False

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
-from weakref import finalize, ref
+from weakref import ReferenceType, finalize, ref
 
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
@@ -40,6 +41,14 @@ class _FinalizerWithAtexit(Protocol):
     atexit: bool
 
 
+def _active(
+    peers: Callable[[], tuple[ApplicationPublicationLifecycle, ...]],
+) -> ApplicationPublicationLifecycle | None:
+    return next(
+        (peer for peer in peers() if not peer._shutdown.snapshot().stopping), None
+    )
+
+
 class ApplicationPublicationLifecycle:
     """Own observer subscriptions and application publication delivery.
 
@@ -57,6 +66,8 @@ class ApplicationPublicationLifecycle:
         shutdown: ApplicationShutdownLifecycleCoordinator,
         views: ApplicationViewCoordinator,
         events: ApplicationViewEventPublisher,
+        peers: Callable[[], tuple[ApplicationPublicationLifecycle, ...]],
+        deliver_view: Callable[[], bool],
     ) -> None:
         self._study = study
         self._training_events = study.training_state_service
@@ -68,13 +79,69 @@ class ApplicationPublicationLifecycle:
         self._views = views
         self._events = events
 
-        self.coordinator = TrainingPublicationLifecycleCoordinator(
-            publish_training_terminal=self._publish_acknowledged_training_terminal,
-            plan_saliency_delivery=self.plan_saliency_terminal_delivery,
-            publish_training_analysis=self._training_events.publish_training_analysis,
-            publish_saliency_changed=self.notify_saliency_publication_changed,
+        self._peers = peers
+        self._deliver_view = deliver_view
+        self._observer_owner: (
+            Callable[[], ApplicationPublicationLifecycle | None] | None
         )
-        self._observer_finalizer: Callable[[], Any] | None = None
+        self._observer_finalizer: Callable[[], Any] | None
+        existing = peers()
+        if existing:
+            first = existing[0]
+            self.coordinator = first.coordinator
+            self._observer_owner = first._observer_owner
+            self._observer_finalizer = first._observer_finalizer
+        else:
+            self.coordinator = self._study_coordinator()
+            self._observer_owner = partial(_active, peers)
+            self._observer_finalizer = None
+
+    def _study_coordinator(self) -> TrainingPublicationLifecycleCoordinator:
+        """Share one retry ledger without retaining the first service."""
+        peers = self._peers
+        training = self._training_events
+        blocker: ReferenceType[ApplicationPublicationLifecycle] | None = None
+
+        def publish_terminal(event: TrainingLifecycleEvent) -> object:
+            nonlocal blocker
+            subscribers = peers()
+            blocker = None
+            revision = event.publication_revision
+            if not subscribers:
+                return False
+            if revision is not None:
+                for peer in subscribers:
+                    if not peer._events.has_delivered_revision(revision):
+                        # A renderer may have joined while another was pending.
+                        peer._deliver_view()
+                        if not peer._events.has_delivered_revision(revision):
+                            # Only the renderer blocking this drain can wake a
+                            # spent retry budget by disappearing without close.
+                            blocker = ref(
+                                peer, peer.coordinator.resume_training_delivery
+                            )
+                            return False
+            return training.publish_training_terminal(event)
+
+        def plan(
+            notification: SaliencyTerminalNotification,
+        ) -> SaliencyTerminalDeliveryPlan:
+            if peer := _active(peers):
+                return peer.plan_saliency_terminal_delivery(notification)
+            return SaliencyTerminalDeliveryPlan(Disposition.RETRY)
+
+        def publish_saliency(notification: SaliencyTerminalNotification) -> bool:
+            peer = _active(peers)
+            return peer is not None and peer.notify_saliency_publication_changed(
+                notification
+            )
+
+        return TrainingPublicationLifecycleCoordinator(
+            publish_training_terminal=publish_terminal,
+            plan_saliency_delivery=plan,
+            publish_training_analysis=training.publish_training_analysis,
+            publish_saliency_changed=publish_saliency,
+        )
 
     def start(self) -> None:
         """Subscribe only after the owning ApplicationService is fully composed."""
@@ -83,13 +150,17 @@ class ApplicationPublicationLifecycle:
 
     def _subscribe_lifecycle_observers(self) -> Callable[[], Any]:
         """Bind callbacks without letting controller observers retain this owner."""
-        lifecycle_ref = ref(self)
+        owner = self._observer_owner
+        if owner is None:
+            raise RuntimeError("Cannot subscribe a closed publication lifecycle")
+        owner_ref = ref(owner)
         cleanups: list[_ObserverCleanup] = []
 
         def weak_callback(method_name: str) -> Callable[..., object]:
             def callback(*args: Any, **kwargs: Any) -> object:
-                lifecycle = lifecycle_ref()
-                if lifecycle is None or lifecycle._shutdown.snapshot().stopping:
+                select = owner_ref()
+                lifecycle = select() if select is not None else None
+                if lifecycle is None:
                     return True
                 method = getattr(lifecycle, method_name)
                 return method(*args, **kwargs)
@@ -115,7 +186,7 @@ class ApplicationPublicationLifecycle:
             self._unsubscribe_lifecycle_observers(tuple(cleanups))
             raise
         observer_finalizer = finalize(
-            self,
+            owner,
             ApplicationPublicationLifecycle._unsubscribe_lifecycle_observers,
             tuple(cleanups),
         )
@@ -138,10 +209,15 @@ class ApplicationPublicationLifecycle:
 
     def close(self) -> None:
         """Idempotently release observers and retained delivery obligations."""
-        if self._observer_finalizer is not None:
-            self._observer_finalizer()
-            self._observer_finalizer = None
-        self.coordinator.close()
+        if self._observer_owner is None:
+            return
+        self._observer_owner = None
+        if self._peers():
+            self.coordinator.resume_training_delivery()
+        else:
+            if self._observer_finalizer is not None:
+                self._observer_finalizer()
+            self.coordinator.close()
 
     def publish_training_live_state(
         self,
@@ -178,7 +254,14 @@ class ApplicationPublicationLifecycle:
         finally:
             self._command_lock.release()
         if publication is not None:
-            self._events.publish(publication)
+            self._publish_views(publication)
+
+    def _publish_views(self, publication: ApplicationViewPublication) -> bool:
+        delivered = True
+        for peer in self._peers():
+            if not peer._events.publish(publication):
+                delivered = False
+        return delivered
 
     def publish_training_terminal_state(
         self,
@@ -198,7 +281,7 @@ class ApplicationPublicationLifecycle:
             return False
         if event is None:
             return not state.training.terminal_outcome.is_terminal
-        view_delivered = self._events.publish(publication)
+        view_delivered = self._publish_views(publication)
         # Retain the terminal event even when the renderer has not acknowledged.
         terminal_delivered = self.coordinator.publish_training_terminal(event)
         return view_delivered and terminal_delivered
@@ -227,16 +310,6 @@ class ApplicationPublicationLifecycle:
             publication_generation=publication.generation,
             publication_revision=publication.revision,
         )
-
-    def _publish_acknowledged_training_terminal(
-        self,
-        event: TrainingLifecycleEvent,
-    ) -> object:
-        """Notify terminal observers only after the matching view was rendered."""
-        revision = event.publication_revision
-        if revision is not None and not self._events.has_delivered_revision(revision):
-            return False
-        return self._training_events.publish_training_terminal(event)
 
     def publish_post_training_saliency_terminal_state(
         self,
@@ -384,7 +457,7 @@ class ApplicationPublicationLifecycle:
             return True
         if self._study._publication_deferred:
             return False
-        if not self._events.publish(self._views.committed()):
+        if not self._publish_views(self._views.committed()):
             return False
         if notification is not None:
             generation = notification.visualization_batch_generation

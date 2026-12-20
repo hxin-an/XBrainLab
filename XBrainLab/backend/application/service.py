@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
+from threading import current_thread
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, TypeGuard
+from weakref import ReferenceType, ref
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -247,11 +249,36 @@ def _preparation_stages(command: _PreparedCommand) -> tuple[str, str, str]:
     )
 
 
-_Handler = TypeVar("_Handler")
+@dataclass
+class _RecordingState:
+    """Inputs shared by services that rebuild the same Study publication."""
 
+    interpretation: DataInterpretationCommandService | None = None
+    split: DatasetGenerationCommandService | None = None
+    last_error: ErrorSnapshot | None = None
+    montage_only_revision: int | None = None
+    last_writer: ReferenceType[ApplicationService] | None = None
+    recommendation: TrainingRecommendationService = field(
+        default_factory=TrainingRecommendationService
+    )
+    members: tuple[ReferenceType[ApplicationService], ...] = ()
 
-class _RecordingHandler(cached_property[_Handler]):
-    """A lazy service whose receipts expire when recordings are replaced."""
+    def peers(self) -> tuple[ApplicationService, ...]:
+        """A stable snapshot without taking the runtime lock during delivery."""
+        return tuple(
+            peer
+            for member in self.members
+            if (peer := member()) is not None and not peer.is_closed
+        )
+
+    def commit_montage(
+        self, work: MontagePreparationWork, snapshot: MontagePreparationSnapshot
+    ) -> None:
+        """A background projection may outlive the service that started it."""
+        for peer in self.peers():
+            if not peer.shutdown_lifecycle.snapshot().stopping:
+                peer._commit_bids_montage_publication(work, snapshot)
+                return
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,13 +305,51 @@ class ApplicationService(Observable):
         self.visualization: VisualizationProductPort = (
             self.study.visualization_state_service
         )
-        self._last_error: ErrorSnapshot | None = None
         self.owned_work = OwnedWorkRegistry()
-        self._configure_commands()
-        self._configure_views()
-        self._configure_lifecycles()
-        # Subscription can synchronously publish. All callbacks must be ready.
-        self.publication_lifecycle.start()
+        with self.study._application_service_lock:
+            current = self.study._application_recordings
+            recordings = current() if current else None
+            peers = recordings.peers() if recordings else ()
+            peer = peers[0] if peers else None
+            self._recordings = peer._recordings if peer else _RecordingState()
+            if peer is None:
+                self.bids_montage_preparation = BidsMontagePreparationCoordinator(
+                    commit_publication=self._recordings.commit_montage,
+                )
+            else:
+                self.bids_montage_preparation = peer.bids_montage_preparation
+                # A direct Study change may predate attachment. Never sample a
+                # writer's staged data or wait on it with the runtime cache locked.
+                with self._try_study_lock() as acquired:
+                    if (
+                        acquired
+                        and not self.study._publication_deferred
+                        and not self.study._application_writer.locked()
+                    ):
+                        peer._view_coordinator.refresh_opportunistic()
+            self._configure_commands()
+            self._configure_views(peer)
+            self._configure_lifecycles()
+            # Subscription can synchronously publish. All callbacks must be ready.
+            self._recordings.members = tuple(ref(other) for other in (*peers, self))
+            try:
+                self.publication_lifecycle.start()
+            except BaseException:
+                self._recordings.members = tuple(ref(other) for other in peers)
+                raise
+            self.study._application_recordings = ref(self._recordings)
+
+    @property
+    def _peers(self) -> tuple[ApplicationService, ...]:
+        return self._recordings.peers()
+
+    @property
+    def _last_error(self) -> ErrorSnapshot | None:
+        return self._recordings.last_error
+
+    @_last_error.setter
+    def _last_error(self, value: ErrorSnapshot | None) -> None:
+        self._recordings.last_error = value
 
     def _configure_commands(self) -> None:
         self.pipeline_transaction = PipelineStateTransaction(
@@ -292,10 +357,6 @@ class ApplicationService(Observable):
             training_runtime=self.training_runtime,
         )
         self.data_table = DataTableCommandService(dataset=self.dataset)
-        self._montage_only_publication_revision: int | None = None
-        self.bids_montage_preparation = BidsMontagePreparationCoordinator(
-            commit_publication=self._commit_bids_montage_publication,
-        )
         self.preprocess_commands = PreprocessCommandService(
             preprocess=self.preprocess,
             dataset=self.dataset,
@@ -304,7 +365,7 @@ class ApplicationService(Observable):
                 self.study.epoch_data
             ),
         )
-        self.training_recommendation = TrainingRecommendationService()
+        self.training_recommendation = self._recordings.recommendation
         self.training_resource_preview = TrainingResourcePreviewCoordinator(
             estimate=lambda request,
             context: self.training_commands.get_resource_preview(request, context),
@@ -312,7 +373,7 @@ class ApplicationService(Observable):
             registry=self.owned_work,
         )
 
-    def _configure_views(self) -> None:
+    def _configure_views(self, peer: ApplicationService | None) -> None:
         montage = self.bids_montage_preparation
         self.state_snapshot = StateSnapshotService(
             study=self.study,
@@ -322,7 +383,7 @@ class ApplicationService(Observable):
             dataset_split_state=self._dataset_split_state,
             interpretation_snapshot=lambda: (
                 self.interpretation.snapshot()
-                if "interpretation" in vars(self)
+                if self._recordings.interpretation is not None
                 else InterpretationStateSnapshot()
             ),
             saliency_coverage_projector=SaliencyCoverageProjector(),
@@ -339,6 +400,7 @@ class ApplicationService(Observable):
             build_data_summary_rows=self.dataset.get_active_data_rows,
             capture_training_boundary=boundary,
             generations=self.study._application_view_generations,
+            peer=peer._view_coordinator if peer else None,
             training_snapshot_read=self.training_runtime.snapshot_read,
         )
         summary = self._view_coordinator.committed_summary
@@ -382,12 +444,20 @@ class ApplicationService(Observable):
                 UnobservedDeliveryPolicy.ACKNOWLEDGE_WITHOUT_RENDER
             ),
         )
+        peers = self._recordings.peers
         self.shutdown_lifecycle = ApplicationShutdownLifecycleCoordinator(
             study=self.study,
             training_runtime=self.training_runtime,
             dataset_split_preview=self.dataset_split_preview,
             views=self._view_coordinator,
+            has_active_service=lambda: any(
+                not peer.shutdown_lifecycle.snapshot().stopping for peer in peers()
+            ),
         )
+
+        def lifecycles() -> tuple[ApplicationPublicationLifecycle, ...]:
+            return tuple(peer.publication_lifecycle for peer in peers())
+
         self.publication_lifecycle = ApplicationPublicationLifecycle(
             study=self.study,
             training_runtime=self.training_runtime,
@@ -395,6 +465,8 @@ class ApplicationService(Observable):
             shutdown=self.shutdown_lifecycle,
             views=self._view_coordinator,
             events=self._view_event_publisher,
+            peers=lifecycles,
+            deliver_view=self._deliver_committed_view,
         )
         self.training_publications = self.publication_lifecycle.coordinator
         self.training_operation_monitor = TrainingOperationMonitor(
@@ -403,35 +475,39 @@ class ApplicationService(Observable):
             shutdown_snapshot=self.shutdown_lifecycle.snapshot,
         )
 
-    @_RecordingHandler
+    @property
     def interpretation(self) -> DataInterpretationCommandService:
         """Construct the real interpretation owner only when a workflow needs it."""
         from .data_interpretation_service import (  # noqa: PLC0415
             DataInterpretationCommandService,
         )
 
-        return DataInterpretationCommandService(
-            self.dataset,
-            data_filepath=StateSnapshotService.data_filepath,
-            pipeline_transaction=self.pipeline_transaction,
-        )
+        if self._recordings.interpretation is None:
+            self._recordings.interpretation = DataInterpretationCommandService(
+                self.dataset,
+                data_filepath=StateSnapshotService.data_filepath,
+                pipeline_transaction=self.pipeline_transaction,
+            )
+        return self._recordings.interpretation
 
-    @_RecordingHandler
+    @property
     def dataset_generation(self) -> DatasetGenerationCommandService:
         """Construct the split owner on first command, not on state reads."""
         from .dataset_generation_service import (  # noqa: PLC0415
             DatasetGenerationCommandService,
         )
 
-        return DatasetGenerationCommandService(
-            study=self.study,
-            training=self.training,
-            has_trainer=self.training_runtime.has_trainer,
-            pipeline_transaction=self.pipeline_transaction,
-            get_publication_generation=lambda: self._view_coordinator.generation,
-        )
+        if self._recordings.split is None:
+            self._recordings.split = DatasetGenerationCommandService(
+                study=self.study,
+                training=self.training,
+                has_trainer=self.training_runtime.has_trainer,
+                pipeline_transaction=self.pipeline_transaction,
+                get_publication_generation=self._view_coordinator._store.current_generation,
+            )
+        return self._recordings.split
 
-    @_RecordingHandler
+    @cached_property
     def training_commands(self) -> TrainingCommandService:
         """Construct the real training owner after its dependencies are composed."""
         from .training_service import TrainingCommandService  # noqa: PLC0415
@@ -445,12 +521,12 @@ class ApplicationService(Observable):
         )
 
     def _dataset_split_state(self, datasets: list[Any]) -> DatasetStateSnapshot:
-        service = vars(self).get("dataset_generation")
+        service = self._recordings.split
         if service is None:
             return DatasetStateSnapshot()
         return service.dataset_split_state(datasets)
 
-    @_RecordingHandler
+    @cached_property
     def analysis(self) -> AnalysisCommandService:
         """Create the real analysis owner only when an analysis route is used."""
         from .analysis_service import AnalysisCommandService  # noqa: PLC0415
@@ -473,8 +549,9 @@ class ApplicationService(Observable):
         if not self.shutdown_lifecycle.begin_close():
             return
         release_application_service(self)
-        self.shutdown_lifecycle.cancel_close_automation()
-        if not self.bids_montage_preparation.close(timeout=2.0):
+        with self.study._application_service_lock:
+            last = not self._peers
+        if last and not self.bids_montage_preparation.close(timeout=2.0):
             logger.warning(
                 "BIDS montage preparation did not quiesce within the close timeout."
             )
@@ -571,7 +648,7 @@ class ApplicationService(Observable):
                 self._view_coordinator.refresh_opportunistic()
         # Deliver recovery after releasing the lock, even for the same generation.
         publication = self._view_coordinator.committed()
-        self._view_event_publisher.publish(publication)
+        self._publish_committed_view()
         return publication
 
     def get_saliency_render(
@@ -660,7 +737,7 @@ class ApplicationService(Observable):
                 raise PreconditionError("The application is closing.")
             if (
                 self.study._publication_deferred
-                or self.owned_work.active_snapshots()
+                or any(peer.owned_work.active_snapshots() for peer in self._peers)
                 or not self.bids_montage_preparation.wait_for_idle(timeout=0)
                 or self.bids_montage_preparation.has_pending_promotion
                 or not self.training_operation_monitor.wait_until_idle(timeout=0)
@@ -752,6 +829,11 @@ class ApplicationService(Observable):
                 expected_publication_generation=expected_publication_generation,
                 confirmed=confirmed,
             )
+            # A peer may have edited the working session after the script ran.
+            # Reading, closing or collecting that peer cannot approve its edits.
+            writer = source._recordings.last_writer
+            if writer is not None and writer() is not source:
+                raise PreconditionError(self._SCRIPT_CHANGED)
             _, blocker, recipe = source._project_script(prepared_publication)
         # Read saved recipes off both locks. Recheck both studies before transfer.
         if recipe is not None:
@@ -779,25 +861,21 @@ class ApplicationService(Observable):
                         "Open a new study to run this settings-only script without "
                         "removing the current recordings."
                     )
-                with (
-                    source.owned_work.reserve_idle_study(),
-                    self.owned_work.reserve_idle_study(),
-                ):
+                with ExitStack() as idle:
+                    for peer in (*source._peers, *self._peers):
+                        idle.enter_context(peer.owned_work.reserve_idle_study())
                     self._commit_python_study(source)
             self._publish_committed_view()
 
-    def _detach_recording_handlers(self) -> dict[str, Any]:
-        """Discard only cached handlers that carry recording-specific receipts."""
-        cache = vars(self)
-        return {
-            name: cache.pop(name)
-            for name, field in vars(ApplicationService).items()
-            if isinstance(field, _RecordingHandler) and name in cache
-        }
+    def _discard_resource_receipts(self) -> None:
+        """Local training and saliency approvals expire on study transfer."""
+        for peer in self._peers:
+            vars(peer).pop("training_commands", None)
+            vars(peer).pop("analysis", None)
 
     def _transfer_recordings(self, source: ApplicationService) -> None:
         """Keep both pipelines recoverable until the incoming study is verified."""
-        review = vars(source).get("interpretation")
+        review = source._recordings.interpretation
         with (
             source.training_runtime.replace_study_training() as completed,
             self.training_runtime.replace_study_training(completed),
@@ -811,10 +889,10 @@ class ApplicationService(Observable):
             ) as incoming,
             ExitStack() as rollback,
         ):
-            old_handlers = self._detach_recording_handlers()
-            # On failure discard handlers materialized below before restoring old ones.
-            rollback.callback(vars(self).update, old_handlers)
-            rollback.callback(self._detach_recording_handlers)
+            state = self._recordings
+            rollback.callback(setattr, state, "interpretation", state.interpretation)
+            rollback.callback(setattr, state, "split", state.split)
+            state.interpretation = state.split = None
             if incoming is not None:
                 self.interpretation.state.publish_staged_session_state(incoming)
 
@@ -822,7 +900,7 @@ class ApplicationService(Observable):
             exchange(source.bids_montage_preparation)
             rollback.callback(exchange, source.bids_montage_preparation)
 
-            split = vars(source).get("dataset_generation")
+            split = source._recordings.split
             with self.pipeline_transaction.transfer_from(
                 source.pipeline_transaction,
                 adopt_split=partial(self.dataset_generation.adopt_study_split, split)
@@ -838,13 +916,16 @@ class ApplicationService(Observable):
                         "The completed Python study could not be verified."
                     )
             rollback.pop_all()
-        source._detach_recording_handlers()
+        source._recordings.interpretation = source._recordings.split = None
+        self._recordings.last_writer = ref(self)
+        self._discard_resource_receipts()
+        source._discard_resource_receipts()
 
     def _commit_python_study(self, source: ApplicationService) -> None:
         destination = self._view_coordinator
         origin = source._view_coordinator
         prior, incoming = destination.committed(), origin.committed()
-        # Another service can change a shared Study without advancing this view.
+        # Verify both live pipelines before transferring their contents.
         for views, publication in ((destination, prior), (origin, incoming)):
             _, matches = views.verify_unchanged(publication)
             if not matches:
@@ -854,10 +935,9 @@ class ApplicationService(Observable):
         with (
             self.study._defer_publication(mutating=True),
             source.study._defer_publication(mutating=True),
+            destination.mutation("Publishing the completed Python study."),
         ):
             try:
-                # Invalidate old actions even if the two summaries are identical.
-                destination.mark_stale("Publishing the completed Python study.")
                 self._transfer_recordings(source)
             except BaseException:
                 self._last_error = prior_error
@@ -875,7 +955,7 @@ class ApplicationService(Observable):
     ) -> tuple[str, str, ImportReplaySource | None]:
         """Project a locked study and retain only a recipe requiring external I/O."""
         loaded = self.study.loaded_data_list
-        interpretation = vars(self).get("interpretation")
+        interpretation = self._recordings.interpretation
         origin = (
             interpretation.state.import_replay_source()
             if loaded and interpretation is not None
@@ -1215,7 +1295,7 @@ class ApplicationService(Observable):
         published = queries.is_published(query)
         read = nullcontext(True) if published else self._try_study_lock()
         with read as ready:
-            if not ready:
+            if not ready or (not published and self.study._application_mutating):
                 return queries.rejected_read(
                     command, self._view_coordinator.committed_summary()
                 )
@@ -1407,7 +1487,19 @@ class ApplicationService(Observable):
             return self._unsupported_command_result(exc)
         access = command_access(command, name)
         # Keep the write until delivery finishes, including synchronous training.
-        with ExitStack() as completion:
+        with ExitStack() as completion, ExitStack() as startup:
+            if isinstance(command, TrainCommand):
+                if self.study._application_writer.locked():
+                    return self._busy_result(name)
+                # Only a previously fenced train may queue for a close verdict.
+                lock = self.study._training_startup_lock
+                closing = self.shutdown_lifecycle.snapshot().closing
+                timeout = _TRAINING_RESTART_SAFETY_WAIT_SECONDS if closing else 0
+                if not lock.acquire(timeout=timeout):
+                    return self._busy_result(name)
+                startup.callback(lock.release)
+                if self.is_closed:
+                    return self._closed_command_result(command)
             if access == "mutation" and not self._reserve_writer(completion):
                 return self._busy_result(name)
             with self._command_notifications(command) as generation:
@@ -1435,7 +1527,7 @@ class ApplicationService(Observable):
                         command,
                         name,
                         expected_publication_generation,
-                        completion,
+                        startup,
                         operation_id,
                     )
                 else:
@@ -1453,7 +1545,9 @@ class ApplicationService(Observable):
         writer = self.study._application_writer
         if not writer.acquire(blocking=False):
             return False
+        self.study._application_writer_thread = current_thread()
         lifetime.callback(writer.release)
+        lifetime.callback(setattr, self.study, "_application_writer_thread", None)
         return True
 
     def _enter_command_boundary(self, scope: ExitStack, access: CommandAccess) -> bool:
@@ -1693,6 +1787,12 @@ class ApplicationService(Observable):
 
     def _publish_committed_view(self) -> bool:
         """Deliver unseen committed truth and retry unacknowledged revisions."""
+        for peer in self._peers:
+            if peer is not self:
+                peer._deliver_committed_view()
+        return self._deliver_committed_view()
+
+    def _deliver_committed_view(self) -> bool:
         shutdown = self.shutdown_lifecycle.snapshot()
         if shutdown.stopping or self.study._publication_deferred:
             return False
@@ -1751,11 +1851,11 @@ class ApplicationService(Observable):
         command: TrainCommand,
         name: CommandName,
         expected_generation: int | None,
-        completion: ExitStack,
+        startup: ExitStack,
         operation_id: str | None,
     ) -> CommandResult:
         """Serialize startup but wait for worker completion outside both locks."""
-        with self.study._training_startup_lock:
+        with startup:
             if (
                 not self.training.is_training()
                 and not self.training.wait_until_restart_safe(
@@ -1771,10 +1871,6 @@ class ApplicationService(Observable):
                 and result.ok
                 and result.diagnostics.get("synchronous_completion_deferred") is True
             )
-            if deferred:
-                idle = self.study._training_completion_idle
-                idle.clear()
-                completion.callback(idle.set)
 
         if operation_id is not None and result.ok:
             run = result.state.training.terminal_outcome.run
@@ -2212,7 +2308,7 @@ class ApplicationService(Observable):
             and reviewed_revision is not None
             and publication.generation == expected_generation + 1
             and publication.revision == reviewed_revision + 1
-            and publication.revision == self._montage_only_publication_revision
+            and publication.revision == self._recordings.montage_only_revision
         )
 
     def _complete_deferred_training(self, started: CommandResult) -> CommandResult:
@@ -2367,7 +2463,7 @@ class ApplicationService(Observable):
         )
 
     def _invalidate_import_review(self, edit: TableEdit | None) -> bool:
-        review = vars(self).get("interpretation")
+        review = self._recordings.interpretation
         return bool(review and review.invalidate_for_legacy_raw_mutation(edit))
 
     def _run_admitted(
@@ -2380,32 +2476,37 @@ class ApplicationService(Observable):
         stale_reason: str = "Application state is changing while a command is running.",
     ) -> CommandResult:
         """Run policy and execution against the same admitted state and publication."""
-        try:
-            self._ensure_command_allowed(command, call)
-            if call.access == "query":
-                message, diagnostics = self._read_command(
-                    command, call, training_boundary, prepared
-                )
-                return CommandResult.success_result(
-                    call.name.value, message, call.before, ChangedState(), diagnostics
-                )
+        with ExitStack() as publication:
+            try:
+                self._ensure_command_allowed(command, call)
+                if call.access == "query":
+                    message, diagnostics = self._read_command(
+                        command, call, training_boundary, prepared
+                    )
+                    return CommandResult.success_result(
+                        call.name.value,
+                        message,
+                        call.before,
+                        ChangedState(),
+                        diagnostics,
+                    )
 
-            self._view_coordinator.mark_stale(stale_reason)
-            with self.study._defer_publication(mutating=True):
-                result = (
-                    prepared()
-                    if prepared is not None
-                    else self._dispatch_mutation(command, call)
-                )
-                message, diagnostics = unpack_handler_result(result)
-                diagnostics = self.bids_montage_preparation.after_command(
-                    loaded_recordings=self.dataset.get_loaded_data_list,
-                    name=call.name,
-                    diagnostics=diagnostics,
-                )
-            return self._finish_mutation(call, (message, diagnostics))
-        except Exception as exc:
-            return self._handler_failure_result(call, exc)
+                publication.enter_context(self._view_coordinator.mutation(stale_reason))
+                with self.study._defer_publication(mutating=True):
+                    result = (
+                        prepared()
+                        if prepared is not None
+                        else self._dispatch_mutation(command, call)
+                    )
+                    message, diagnostics = unpack_handler_result(result)
+                    diagnostics = self.bids_montage_preparation.after_command(
+                        loaded_recordings=self.dataset.get_loaded_data_list,
+                        name=call.name,
+                        diagnostics=diagnostics,
+                    )
+                return self._finish_mutation(call, (message, diagnostics))
+            except Exception as exc:
+                return self._handler_failure_result(call, exc)
 
     def _read_command(
         self,
@@ -2491,8 +2592,8 @@ class ApplicationService(Observable):
                     before.state, publication.state
                 )
             ):
-                self._montage_only_publication_revision = publication.revision
-        self._view_event_publisher.publish(publication)
+                self._recordings.montage_only_revision = publication.revision
+        self._publish_committed_view()
 
     @staticmethod
     def _is_control_flow_failure(name: CommandName, error: ApplicationError) -> bool:
@@ -2579,6 +2680,9 @@ class ApplicationService(Observable):
         if isinstance(after, CommandResult):
             return after
         changed = ChangedState.between(before, after)
+        # Reading or reporting an error cannot authorize another service's edits.
+        if replace(changed, error_changed=False).any_changed():
+            self._recordings.last_writer = ref(self)
         if isinstance(outcome, ApplicationError):
             if diagnostics.get("state_unknown"):
                 read_errors = list(after.read_errors)
@@ -2734,7 +2838,7 @@ class ApplicationService(Observable):
             self.dataset.clean_dataset()
             self.training_runtime.clear_configuration()
             self.training_recommendation.clear()
-            if review := vars(self).get("interpretation"):
+            if review := self._recordings.interpretation:
                 review.clear()
             if isinstance(command, NewSessionCommand):
                 return "New session started.", {"single_session_backend": True}

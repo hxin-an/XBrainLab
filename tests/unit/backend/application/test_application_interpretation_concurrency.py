@@ -221,7 +221,9 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     ]
 
 
-def test_import_owns_only_its_study_and_releases_after_commit(tmp_path: Path) -> None:
+def test_import_owns_only_its_study_and_releases_after_commit(
+    tmp_path: Path, monkeypatch
+) -> None:
     service, command, _ = _review_two_recordings(tmp_path)
     peer = ApplicationService(service.study)
     independent = ApplicationService()
@@ -250,8 +252,49 @@ def test_import_owns_only_its_study_and_releases_after_commit(tmp_path: Path) ->
 
     assert results[0].ok
     assert len(service.study.loaded_data_list) == 2
+    imported = service.get_view_publication()
+    assert peer.get_view_publication() == imported
+    stale_reset = peer.execute(
+        NewSessionCommand(confirmed=True),
+        expected_publication_generation=before.generation,
+    )
+    assert stale_reset.failed and stale_reset.diagnostics["stale_publication"]
+    assert peer.execute(QueryStateCommand()).state.raw.count == 2
+    assert (
+        peer.execute(QueryStateCommand(query="data_summary")).diagnostics["count"] == 2
+    )
+    reset = peer.dataset.clean_dataset
+    reads = []
+
+    def inspect_reset():
+        reset()
+        reads.append(
+            service.execute(
+                QueryStateCommand(query="data_lists"),
+                expected_publication_generation=imported.generation,
+            )
+        )
+        assert service.get_view_publication() == imported
+
+    monkeypatch.setattr(peer.dataset, "clean_dataset", inspect_reset)
     assert peer.execute(NewSessionCommand(confirmed=True)).ok
+    assert reads[0].failed and reads[0].diagnostics["application_busy"]
     assert not service.study.loaded_data_list
+    obsolete = service.execute(
+        QueryStateCommand(query="data_lists"),
+        expected_publication_generation=imported.generation,
+    )
+    assert obsolete.failed and obsolete.diagnostics["stale_publication"]
+    rows = service.execute(QueryStateCommand(query="data_lists"))
+    assert rows.ok and rows.diagnostics["raw_count"] == rows.state.raw.count == 0
+    assert (
+        service.execute(QueryStateCommand(query="data_summary")).diagnostics["count"]
+        == 0
+    )
+    assert not service.execute(
+        QueryStateCommand()
+    ).state.interpretation.has_applied_interpretation
+    assert not service.get_state().interpretation.has_applied_interpretation
 
 
 @pytest.mark.parametrize("blocked_phase", ["resource_preflight", "label_admission"])

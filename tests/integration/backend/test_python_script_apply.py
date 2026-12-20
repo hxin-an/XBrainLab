@@ -16,6 +16,7 @@ from XBrainLab.backend.application.commands import (
     NewSessionCommand,
     PreprocessCommand,
     PreviewInterpretationCommand,
+    QueryStateCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
     ScanSourceCommand,
@@ -244,9 +245,15 @@ def test_run_rejects_pending_review_or_busy_destination(studies):
 
 
 @pytest.mark.parametrize("scheduled_on", ["destination", "source"])
-def test_queued_work_stays_with_original_recordings(studies, scheduled_on):
+@pytest.mark.parametrize("peer", [False, True])
+def test_queued_work_stays_with_original_recordings(
+    studies, scheduled_on, peer, request
+):
     live, staged = studies
     target = live if scheduled_on == "destination" else staged
+    if peer:
+        target = application.ApplicationService(target.study)
+        request.addfinalizer(target.close)
     original = target.study.preprocessed_data_list[0].get_filepath()
     generation = live.get_view_publication().generation
     command = PreprocessCommand("resample", rate=60)
@@ -458,7 +465,8 @@ def test_configured_study_before_import_roundtrips_and_cannot_silently_clear_eeg
 
 
 @pytest.mark.parametrize("changed", ["source", "destination"])
-def test_script_transfer_rechecks_shared_study_before_replacement(changed):
+@pytest.mark.parametrize("closed", [False, True])
+def test_script_transfer_rechecks_shared_study_before_replacement(changed, closed):
     with scripts.analysis() as (_, live), scripts.analysis() as (_, staged):
         scripts.execute(
             staged,
@@ -471,9 +479,29 @@ def test_script_transfer_rechecks_shared_study_before_replacement(changed):
         other = application.ApplicationService(target.study)
         try:
             scripts.execute(other, ConfigureTrainingCommand(model_name="EEGNet"))
+            if closed:
+                other.close()
+                assert target.get_state().training.has_model
+                assert target.execute(
+                    ConfigureTrainingCommand(model_name="missing")
+                ).failed
             with pytest.raises(PreconditionError):
                 scripts.apply_script(live, staged, generation)
             assert target.get_state().training.has_model
             assert not live.get_state().training.has_training_option
         finally:
             other.close()
+
+
+def test_script_transfer_allows_a_peer_read_of_the_staged_session(studies):
+    live, staged = studies
+    peer = application.ApplicationService(staged.study)
+    try:
+        assert peer.execute(QueryStateCommand()).ok
+        expected = staged.study.loaded_data_list[0]
+        scripts.apply_script(
+            live, staged, live.get_view_publication().generation, confirmed=True
+        )
+        assert live.study.loaded_data_list[0] is expected
+    finally:
+        peer.close()
