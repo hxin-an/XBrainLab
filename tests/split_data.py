@@ -9,9 +9,14 @@ from XBrainLab.backend.splitting.options import TrainingType
 
 
 def split_epochs(
-    *, stride: int, samples: int = 512, class_names: tuple[str, str] = ("Left", "Right")
+    *,
+    stride: int,
+    samples: int = 512,
+    class_names: tuple[str, str] = ("Left", "Right"),
+    pairs: int = 6,
+    recording_id: str | None = None,
 ) -> Epochs:
-    labels = np.asarray([0, 1] * 6, dtype=int)
+    labels = np.asarray([0, 1] * pairs, dtype=int)
     epoch = Epochs([])
     epoch.data = np.zeros((len(labels), 2, samples), dtype=np.float32)
     epoch.event_id = {name: index for index, name in enumerate(class_names)}
@@ -27,7 +32,7 @@ def split_epochs(
     epoch.sfreq = 128.0
     epoch.epoch_window_provenance = tuple(
         EpochWindowProvenance(
-            source_recording_id=f"content-sha256:{index:064x}",
+            source_recording_id=recording_id or f"content-sha256:{index:064x}",
             event_sample=index * stride,
             window_start_sample=index * stride,
             window_end_sample_exclusive=index * stride + samples,

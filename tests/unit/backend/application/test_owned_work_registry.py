@@ -644,8 +644,9 @@ def scheduled_saliency(monkeypatch):
 
 def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
     monkeypatch,
+    tmp_path,
 ) -> None:
-    service, trainer, _holder, record, previous = _saliency_recompute_service()
+    service, trainer, _holder, record, previous = _saliency_recompute_service(tmp_path)
     _mark_training_completed(trainer)
     command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
     operation = service.begin_owned_operation(command)

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -27,13 +27,16 @@ from tests.unit.backend.application.application_test_support import (
     _saliency_recompute_service,
     _valid_training_option,
 )
-from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+from tests.unit.backend.application.prepared_command_checks import (
+    assert_unlocked,
+    cancel_promptly,
+    retry_after_cancel,
+)
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from tests.unit.backend.training.plan_fixtures import prediction_record, tiny_cpu_plan
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
-    ApplyMontageCommand,
     ClearTrainingHistoryCommand,
     CommandName,
     ConfigureTrainingCommand,
@@ -277,22 +280,14 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
             "Building detailed model summary"
         )
 
-        command_lock_available = service._command_lock.acquire(False)
-        if command_lock_available:
-            service._command_lock.release()
-        assert command_lock_available is True
-
+        assert_unlocked(service)
         started_at = time.monotonic()
         stop_result = service.execute(StopTrainingCommand())
         stop_elapsed = time.monotonic() - started_at
         assert stop_elapsed < 0.1
         assert stop_result.ok
 
-        started_at = time.monotonic()
-        assert service.cancel_owned_operation(operation.operation_id) is True
-        owned_cancel_elapsed = time.monotonic() - started_at
-        assert owned_cancel_elapsed < 0.1
-
+        cancel_promptly(service, operation)
         started_at = time.monotonic()
         service.request_shutdown_fence()
         fence_elapsed = time.monotonic() - started_at
@@ -309,14 +304,8 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
     )
 
     assert service.release_shutdown_fence()
-    retry_operation = service.begin_owned_operation(command)
-    retried = service.execute(command, operation_id=retry_operation.operation_id)
-
-    assert retried.ok
+    retried = retry_after_cancel(service, command)
     assert retried.diagnostics["model_summary"]["text"] == "Model summary"
-    assert service.get_owned_operation(retry_operation.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
     assert summary_calls == 2
 
 
@@ -345,10 +334,7 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
         release=release_constructor,
         name="model-summary-construction-lock-boundary",
     ) as results:
-        acquired = service._command_lock.acquire(False)
-        if acquired:
-            service._command_lock.release()
-        assert acquired is True
+        assert_unlocked(service)
 
     assert len(results) == 1
     assert results[0].ok
@@ -647,119 +633,93 @@ def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
     )
 
 
-def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
-    service, trainer, _holder, _record, _old_eval_record = _saliency_recompute_service()
-    _mark_training_completed(trainer)
-    compute_started = Event()
-    release_compute = Event()
+@contextmanager
+def _pause_saliency(service):
+    """Hold the real calculation until the caller checks admission or cancellation."""
+    started, release, finished = Event(), Event(), Event()
     compute = attribution.evaluate_with_saliency
 
-    def evaluate(*_args, **_kwargs):
-        compute_started.set()
-        assert release_compute.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return compute(*_args, **_kwargs)
+    def evaluate(*args, **kwargs):
+        started.set()
+        try:
+            assert release.wait(THREAD_WATCHDOG_SECONDS)
+            return compute(*args, **kwargs)
+        finally:
+            finished.set()
 
-    with patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate):
+    with patch.object(attribution, "evaluate_with_saliency", evaluate):
+        try:
+            yield started, release, finished
+        finally:
+            release.set()
+            assert service.wait_for_background_tasks(timeout=THREAD_WATCHDOG_SECONDS)
+            assert service.owned_work.wait_for_idle(timeout=THREAD_WATCHDOG_SECONDS)
+
+
+def test_explicit_saliency_compute_runs_outside_shared_command_lock(tmp_path):
+    service, trainer, *_ = _saliency_recompute_service(tmp_path)
+    _mark_training_completed(trainer)
+    with _pause_saliency(service) as (started, _, _):
         result = service.execute(_recommended_saliency_command())
-
-        assert result.ok is True
-        assert result.diagnostics["action"] == "schedule"
-        assert compute_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        assert service._command_lock.acquire(blocking=False)
-        service._command_lock.release()
-        release_compute.set()
-        assert service.wait_for_background_tasks(timeout=THREAD_WATCHDOG_SECONDS)
-
+        assert result.ok and result.diagnostics["action"] == "schedule"
+        assert started.wait(THREAD_WATCHDOG_SECONDS)
+        assert_unlocked(service)
     assert service.training_runtime.saliency_status().phase is (
         PostTrainingSaliencyPhase.SUCCEEDED
     )
 
 
 @pytest.mark.parametrize("bulk", [False, True])
-def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> None:
-    service, trainer, _holder, record, old_eval_record = _saliency_recompute_service()
+def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk, tmp_path):
+    service, trainer, _, record, old_eval_record = _saliency_recompute_service(tmp_path)
     _mark_training_completed(trainer)
-    compute_started = Event()
-    release_compute = Event()
-    compute_finished = Event()
-    cancel_returned = Event()
-    cancel_results = []
-    cancel_errors = []
     command = _recommended_saliency_command()
     operation = service.begin_owned_operation(command)
     queued = service.begin_owned_operation(command)
-    compute = attribution.evaluate_with_saliency
+    with ThreadPoolExecutor(max_workers=1) as worker, _pause_saliency(service) as pause:
+        started, release_compute, compute_finished = pause
+        result = service.execute(command, operation_id=operation.operation_id)
+        assert result.ok and result.diagnostics["operation_phase"] == "running"
+        assert started.wait(THREAD_WATCHDOG_SECONDS)
+        generation = service.training_runtime.saliency_status().generation
+        configuration = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
+        assert configuration.error_type is ErrorType.PRECONDITION
+        assert "Saliency" in configuration.message
+        assert service.execute(SaliencyCommand()).ok
+        service.training_runtime.cancel_saliency_job(expected_generation=generation - 1)
+        assert service.training_runtime.saliency_status().generation == generation
+        with pytest.raises(PreconditionError, match="Saliency"):
+            service.begin_owned_operation(command)
+        assert service.cancel_owned_operation(queued.operation_id)
+        assert (
+            service.execute(command, operation_id=queued.operation_id).error_type
+            is ErrorType.CANCELLED
+        )
+        assert not service.training_runtime.saliency_status().phase.terminal
 
-    def evaluate(*_args, **_kwargs):
-        compute_started.set()
-        try:
-            assert release_compute.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return compute(*_args, **_kwargs)
-        finally:
-            compute_finished.set()
-
-    def cancel():
-        try:
-            cancel_results.append(
-                operation.operation_id in service.cancel_all_owned_operations()
-                if bulk
-                else service.cancel_owned_operation(operation.operation_id)
+        if bulk:
+            cancelled_ids = worker.submit(service.cancel_all_owned_operations)
+            assert operation.operation_id in cancelled_ids.result(
+                THREAD_WATCHDOG_SECONDS
             )
-        except BaseException as exc:
-            cancel_errors.append(exc)
-        finally:
-            cancel_returned.set()
-
-    with patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate):
-        cancel_thread = Thread(target=cancel)
-        try:
-            result = service.execute(command, operation_id=operation.operation_id)
-            assert result.ok is True
-            assert result.diagnostics["operation_phase"] == "running"
-            assert compute_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            generation = service.training_runtime.saliency_status().generation
-            configuration = service.execute(
-                ConfigureTrainingCommand(model_name="EEGNet")
+        else:
+            single = worker.submit(
+                service.cancel_owned_operation, operation.operation_id
             )
-            assert configuration.error_type is ErrorType.PRECONDITION
-            assert "Saliency" in configuration.message
-            assert service.execute(SaliencyCommand()).ok
-            service.training_runtime.cancel_saliency_job(
-                expected_generation=generation - 1
-            )
-            assert service.training_runtime.saliency_status().generation == generation
-            with pytest.raises(PreconditionError, match="Saliency"):
-                service.begin_owned_operation(command)
-            assert service.cancel_owned_operation(queued.operation_id)
-            assert (
-                service.execute(command, operation_id=queued.operation_id).error_type
-                is ErrorType.CANCELLED
-            )
-            assert not service.training_runtime.saliency_status().phase.terminal
-            cancel_thread.start()
-            assert cancel_returned.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            assert cancel_errors == []
-            assert cancel_results == [True]
-            assert not release_compute.is_set()
-            assert not compute_finished.is_set()
-            snapshot = service.get_owned_operation(operation.operation_id)
-            assert snapshot.phase is OwnedWorkPhase.CANCELLING
-            assert snapshot.cancel_requested is True
-            cancelled = service.training_runtime.saliency_status()
-            for request in (command, ConfigureTrainingCommand(model_name="EEGNet")):
-                rejected = service.execute(request)
-                assert rejected.diagnostics["application_busy"]
-                assert service.training_runtime.saliency_status() == cancelled
-            summary = service.execute(SaliencyCommand())
-            assert summary.ok and not summary.diagnostics["configure_available"]
-            assert summary.diagnostics["configure_reasons"] == [rejected.message]
-        finally:
-            release_compute.set()
-            if cancel_thread.ident is not None:
-                cancel_thread.join(timeout=THREAD_WATCHDOG_SECONDS)
-            assert not cancel_thread.is_alive()
-            assert service.wait_for_background_tasks(timeout=THREAD_WATCHDOG_SECONDS)
-            assert service.owned_work.wait_for_idle(timeout=THREAD_WATCHDOG_SECONDS)
+            assert single.result(THREAD_WATCHDOG_SECONDS) is True
+        assert not release_compute.is_set()
+        assert not compute_finished.is_set()
+        snapshot = service.get_owned_operation(operation.operation_id)
+        assert snapshot.phase is OwnedWorkPhase.CANCELLING
+        assert snapshot.cancel_requested is True
+        cancelled = service.training_runtime.saliency_status()
+        for request in (command, ConfigureTrainingCommand(model_name="EEGNet")):
+            rejected = service.execute(request)
+            assert rejected.diagnostics["application_busy"]
+            assert service.training_runtime.saliency_status() == cancelled
+        summary = service.execute(SaliencyCommand())
+        assert summary.ok and not summary.diagnostics["configure_available"]
+        assert summary.diagnostics["configure_reasons"] == [rejected.message]
 
     assert service.get_owned_operation(operation.operation_id).phase is (
         OwnedWorkPhase.CANCELLED
@@ -804,20 +764,26 @@ def test_saliency_configuration_is_blocked_while_training_but_query_remains_usab
 
 @pytest.mark.parametrize("stage", ["no-target", "tracked", "untracked", "publish"])
 def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
-    monkeypatch, stage
+    monkeypatch, stage, tmp_path
 ):
-    service, trainer, holder, record, old_eval_record = _saliency_recompute_service()
+    service, trainer, holder, record, old_eval_record = _saliency_recompute_service(
+        tmp_path
+    )
     manager = service.study.training_manager
     old_manager_params = manager.saliency_params
     old_holder_params = holder.saliency_params
     epochs = holder.dataset.get_epoch_data()
-    labels = np.asarray(epochs.get_label_list())
+    test_mask = holder.dataset.test_mask
+    labels = epochs.get_label_list_by_mask(test_mask)
     # Keep split and predictions fixed so only the record identity goes stale.
     newer_eval_record = prediction_record(labels, np.eye(2)[labels], split="test")
     prepared_eval_record = EvalRecord(
         labels,
         np.eye(2)[labels],
-        {index: np.ones_like(epochs.get_data()[labels == index]) for index in (0, 1)},
+        {
+            index: np.ones_like(epochs.get_data()[test_mask][labels == index])
+            for index in (0, 1)
+        },
         {},
         {},
         {},
@@ -879,8 +845,10 @@ def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
 
 
 @pytest.mark.parametrize("oom", [False, True], ids=["kernel", "cuda-oom"])
-def test_saliency_failure_preserves_existing_evaluation_and_settings(oom):
-    service, trainer, holder, record, old_eval_record = _saliency_recompute_service()
+def test_saliency_failure_preserves_existing_evaluation_and_settings(oom, tmp_path):
+    service, trainer, holder, record, old_eval_record = _saliency_recompute_service(
+        tmp_path
+    )
     manager = service.study.training_manager
     old_manager_params = manager.saliency_params
     old_holder_params = holder.saliency_params
@@ -921,9 +889,11 @@ def test_saliency_failure_preserves_existing_evaluation_and_settings(oom):
 
 
 def test_oversized_saliency_is_rejected_before_evaluator(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    service, _trainer, holder, _record, _old_eval_record = _saliency_recompute_service()
+    service, _trainer, holder, _record, _old_eval_record = _saliency_recompute_service(
+        tmp_path
+    )
     epoch_count = 64
     shape_only_data = SimpleNamespace(
         shape=(epoch_count, 128, 4096),
@@ -979,57 +949,6 @@ def test_reconfiguring_saliency_marks_visualization_changed() -> None:
     assert second.ok is True
     assert second.changed_state.visualization_changed is True
     assert second.state.visualization.saliency_params["SmoothGrad"]["nt_samples"] == 7
-
-
-def test_reapplying_montage_with_new_positions_marks_visualization_changed() -> None:
-    class EpochWithMontage:
-        def __init__(self) -> None:
-            self.ch_names = ["C3", "Cz", "C4"]
-            self.channel_position = [(-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)]
-
-        def set_channels(
-            self,
-            channels: list[str],
-            positions: list[tuple[float, float, float]],
-        ) -> None:
-            self.ch_names = list(channels)
-            self.channel_position = list(positions)
-
-        def get_channel_names(self) -> list[str]:
-            return list(self.ch_names)
-
-        def set_channel_positions(self, positions) -> None:
-            self.channel_position = [positions.get(name) for name in self.ch_names]
-
-    service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = EpochWithMontage()
-    raw = _minimal_raw(Path("/tmp/sample.fif"), channel_names=("C3", "Cz", "C4"))
-    service.study.data_manager.loaded_data_list = [raw]
-    first = service.execute(
-        ApplyMontageCommand(
-            channels=["C3", "Cz", "C4"],
-            positions=[(-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)],
-            montage_name="custom-a",
-        ),
-    )
-
-    second = service.execute(
-        ApplyMontageCommand(
-            channels=["C3", "Cz", "C4"],
-            positions=[(-0.9, 0.0, 0.0), (0.0, 1.1, 0.0), (0.9, 0.0, 0.0)],
-            montage_name="custom-b",
-        ),
-    )
-
-    assert first.ok is True
-    assert second.ok is True
-    assert second.changed_state.visualization_changed is True
-    assert second.state.visualization.montage_channels == ["C3", "Cz", "C4"]
-    assert second.state.visualization.montage_positions == [
-        [-0.9, 0.0, 0.0],
-        [0.0, 1.1, 0.0],
-        [0.9, 0.0, 0.0],
-    ]
 
 
 def test_saliency_command_applies_exact_requested_params_to_authoritative_state():
@@ -1151,8 +1070,8 @@ def test_existing_finished_results_remain_evaluable_after_a_later_failure() -> N
     assert capability.available is True
 
 
-def test_reentrant_saliency_summary_uses_the_state_being_returned():
-    service, *_ = _saliency_recompute_service()
+def test_reentrant_saliency_summary_uses_the_state_being_returned(tmp_path):
+    service, *_ = _saliency_recompute_service(tmp_path)
     seen = []
     service.training.subscribe(
         "training_updated", lambda *_: seen.append(service.execute(SaliencyCommand()))
@@ -1168,8 +1087,10 @@ def test_reentrant_saliency_summary_uses_the_state_being_returned():
         )
 
 
-def test_reentrant_reader_on_same_study_does_not_publish_pending_history_clear():
-    writer, *_ = _saliency_recompute_service()
+def test_reentrant_reader_on_same_study_does_not_publish_pending_history_clear(
+    tmp_path,
+):
+    writer, *_ = _saliency_recompute_service(tmp_path)
     reader = ApplicationService(writer.study)
     before = reader.get_view_publication()
     seen = []

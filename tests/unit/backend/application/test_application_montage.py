@@ -5,12 +5,11 @@ from __future__ import annotations
 from contextlib import closing
 from pathlib import Path
 from threading import Event
-from typing import Any, cast
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
+from tests.split_data import materialized_dataset, split_epochs
 from tests.unit.backend.application.application_test_support import (
     _positive_epoch_data,
     _sample_recording,
@@ -113,8 +112,9 @@ def test_manual_montage_publishes_only_validated_coordinates() -> None:
 
 def test_clear_datasets_preserves_epoch_scoped_manual_montage() -> None:
     service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.study.data_manager.datasets = [MagicMock()]
+    epoch = split_epochs(stride=32, samples=16)
+    service.study.data_manager.epoch_data = epoch
+    service.study.data_manager.datasets = [materialized_dataset(epoch)]
     service.bids_montage_preparation.select_manual(
         ManualMontageOverride(
             name="manual",
@@ -242,22 +242,9 @@ def test_bids_montage_failure_retains_candidate_until_view_recovers(
 
 
 def test_apply_montage_rejects_partial_layout_without_changing_epoch_identity():
-    class EpochWithChannels:
-        def __init__(self) -> None:
-            self.channels = ["C3", "C4"]
-
-        def get_channel_names(self) -> list[str]:
-            return list(self.channels)
-
-        def set_channels(self, channels, _positions) -> None:
-            self.channels = list(channels)
-
-        def set_channel_positions(self, positions) -> None:
-            self.positions = dict(positions)
-
     study = Study()
-    epoch = EpochWithChannels()
-    study.data_manager.epoch_data = cast(Any, epoch)
+    epoch = _positive_epoch_data()
+    study.data_manager.epoch_data = epoch
     raw = _sample_recording()
     study.data_manager.loaded_data_list = [raw]
     service = ApplicationService(study)
@@ -270,12 +257,35 @@ def test_apply_montage_rejects_partial_layout_without_changing_epoch_identity():
     )
 
     assert result.failed is True
-    assert epoch.channels == ["C3", "C4"]
-    assert not hasattr(epoch, "positions")
+    assert study.epoch_data is epoch
+    assert epoch.get_channel_names() == ["C3", "C4"]
+    assert epoch.channel_position is None
 
 
 _CHANNELS = ("C3", "Cz", "C4")
 _TOPOGRAPHY = ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
+
+
+def test_reapplying_montage_with_new_positions_marks_visualization_changed():
+    study = _three_channel_study()
+    epoch = _positive_epoch_data()
+    epoch.ch_names = list(_CHANNELS)
+    epoch.data = np.zeros((6, 3, 16), dtype=np.float32)
+    epoch.channel_position = list(_TOPOGRAPHY)
+    study.data_manager.epoch_data = epoch
+    updated = [(-0.9, 0.0, 0.0), (0.0, 1.1, 0.0), (0.9, 0.0, 0.0)]
+    with closing(ApplicationService(study)) as service:
+        for name, positions in (("custom-a", list(_TOPOGRAPHY)), ("custom-b", updated)):
+            result = service.execute(
+                ApplyMontageCommand(
+                    channels=list(_CHANNELS), positions=positions, montage_name=name
+                )
+            )
+            assert result.ok
+    assert result.changed_state.visualization_changed
+    assert result.state.visualization.montage_channels == list(_CHANNELS)
+    assert result.state.visualization.montage_positions == list(map(list, updated))
+    np.testing.assert_allclose(epoch.channel_position, updated)
 
 
 def _topographic_layout(count=3):

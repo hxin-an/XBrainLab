@@ -6,13 +6,13 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import torch
 
 from tests.interpretation_choices import class_value_decisions
+from tests.split_data import split_epochs
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
@@ -26,14 +26,16 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import internal_events
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.record import TrainRecord
-from XBrainLab.backend.training.record.train import _off_class_weighting
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
@@ -147,43 +149,18 @@ def _publish_mock_training_identity(service: ApplicationService) -> None:
 
 
 def _positive_epoch_data() -> Epochs:
-    labels = np.array([0, 1, 0, 1, 0, 1], dtype=int)
-    event_names = ("Left hand", "Right hand")
-    epoch_data = Epochs([])
-    epoch_data.data = np.zeros((len(labels), 2, 16), dtype=np.float32)
-    epoch_data.event_id = {
-        name: identifier for identifier, name in enumerate(event_names)
-    }
-    epoch_data.label_map = {
-        identifier: name for name, identifier in epoch_data.event_id.items()
-    }
-    epoch_data.label = labels
-    epoch_data.subject = np.zeros(len(labels), dtype=int)
-    epoch_data.session = np.zeros(len(labels), dtype=int)
-    epoch_data.idx = np.arange(len(labels), dtype=int)
-    epoch_data.trial_group = np.arange(len(labels), dtype=int)
-    epoch_data.subject_map = {0: "S01"}
-    epoch_data.session_map = {0: "001"}
-    epoch_data.ch_names = ["C3", "C4"]
-    epoch_data.sfreq = 128.0
-    epoch_data.epoch_window_provenance = tuple(
-        EpochWindowProvenance(
-            source_recording_id=f"content-sha256:{'a' * 64}",
-            event_sample=index * 32,
-            window_start_sample=index * 32,
-            window_end_sample_exclusive=index * 32 + 16,
-            source_sfreq=128.0,
-            epoch_sfreq=128.0,
-            tmin_seconds=0.0,
-            tmax_seconds=15 / 128,
-            source_coordinates_verified=True,
-        )
-        for index in range(len(labels))
+    return split_epochs(
+        stride=32,
+        samples=16,
+        class_names=("Left hand", "Right hand"),
+        pairs=3,
+        recording_id=f"content-sha256:{'a' * 64}",
     )
-    return epoch_data
 
 
-def _saliency_recompute_service() -> tuple[
+def _saliency_recompute_service(
+    tmp_path: Path,
+) -> tuple[
     ApplicationService,
     Trainer,
     TrainingPlanHolder,
@@ -191,7 +168,7 @@ def _saliency_recompute_service() -> tuple[
     object,
 ]:
     service = ApplicationService(Study())
-    option = _valid_training_option(batch_size=1)
+    option = TrainingOption(**cpu_option_args(str(tmp_path), bs=1))
     model_holder = ModelHolder(
         lambda **_: torch.nn.Sequential(
             torch.nn.Flatten(), torch.nn.Linear(32, 2, bias=False)
@@ -200,41 +177,19 @@ def _saliency_recompute_service() -> tuple[
         model_id="EEGNet",
         display_name="EEGNet",
     )
-    epoch_data = _positive_epoch_data()
-    labels = np.asarray(epoch_data.get_label_list())
-    old_eval_record = prediction_record(labels, np.eye(2)[labels], split="test")
-    sample_count = len(labels)
-    dataset = SimpleNamespace(
-        get_name=lambda: "saliency-dataset",
-        get_epoch_data=lambda: epoch_data,
-        get_test_len=lambda: sample_count,
-        get_val_len=lambda: 0,
-        train_mask=np.ones(sample_count, dtype=bool),
-        val_mask=np.zeros(sample_count, dtype=bool),
-        test_mask=np.ones(sample_count, dtype=bool),
+    epochs = split_epochs(
+        stride=32, samples=16, class_names=("Left hand", "Right hand")
     )
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
+    dataset = Dataset(epochs, DataSplittingConfig(TrainingType.FULL, False, [], []))
+    dataset.set_name("saliency-dataset")
+    dataset.set_test(np.arange(12) >= 6)
+    dataset.set_remaining_to_train()
+    holder = TrainingPlanHolder(model_holder, dataset, option, {"Gradient": {}})
+    record = holder.train_record_list[0]
     record.epoch = option.epoch
-    record.option = option
+    labels = np.asarray(epochs.get_label_list())[dataset.test_mask]
+    old_eval_record = prediction_record(labels, np.eye(2)[labels], split="test")
     record.eval_record = old_eval_record
-    record.model = model_holder.get_model(epoch_data.get_model_args())
-    record.repeat = 0
-    record.seed = option.get_seed_for_repeat(record.repeat)
-    record.plan_id = "saliency-plan"
-    record.model_identity = model_holder.catalog_identity
-    record.class_weighting = _off_class_weighting()
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.model_holder = model_holder
-    holder.dataset = cast(Any, dataset)
-    holder.option = option
-    holder.plan_id = "saliency-plan"
-    holder.saliency_params = {"Gradient": {}}
-    holder.train_record_list = [record]
-    holder._state_tracker = None
-    holder._interrupt = Event()
-    holder.error = None
     holder.status = "Done"
     trainer = Trainer([holder])
     service.study.training_manager.apply_configuration(
