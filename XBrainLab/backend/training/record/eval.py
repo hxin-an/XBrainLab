@@ -470,15 +470,19 @@ class EvalRecord:
             for method, attribute in SALIENCY_METHOD_STORE_NAMES.items()
         }
 
+    def _detached_saliency_stores(self) -> dict[str, dict[object, np.ndarray]]:
+        """Take an immutable snapshot for fresh and reloaded results alike."""
+        return {
+            method: {key: _freeze_array(value) for key, value in store.items()}
+            for method, store in self._saliency_stores().items()
+        }
+
     def _seal_saliency_integrity(self) -> dict[str, object]:
         if self.saliency_context is None:
             raise SaliencyContextError(
                 "Saliency integrity cannot be sealed without identity context."
             )
-        detached_stores = {
-            method: {key: _freeze_array(value) for key, value in store.items()}
-            for method, store in self._saliency_stores().items()
-        }
+        detached_stores = self._detached_saliency_stores()
         manifest = build_saliency_artifact_manifest(
             detached_stores,
             context=self.saliency_context,
@@ -562,10 +566,7 @@ class EvalRecord:
         manifest: Mapping[str, object] | None = None,
     ) -> None:
         """Seal a fully verified result without exposing mutable array headers."""
-        stores = detached_stores or {
-            method: {key: _freeze_array(value) for key, value in store.items()}
-            for method, store in self._saliency_stores().items()
-        }
+        stores = detached_stores or self._detached_saliency_stores()
         # Merging compatible methods does not change predictions. Their buffers
         # already belong to this record and must not be frozen a second time.
         frozen_label = (

@@ -22,6 +22,7 @@ from XBrainLab.backend.utils.cuda_errors import (
 from XBrainLab.backend.utils.logger import logger
 
 from ..dataset.dataset import Dataset
+from ..evaluation.results import EVALUATION_SPLITS
 from ..exceptions import StaleSaliencyUpdateError
 from ..saliency.provenance import (
     SaliencyContextError,
@@ -458,27 +459,34 @@ class TrainingPlanHolder:
             may be ``None`` if the corresponding split has no samples.
 
         """
-        effective_seed = self._record_seed(train_record)
+        loaders = self._loaders_for_splits(train_record, EVALUATION_SPLITS)
+        return loaders["training"], loaders["validation"], loaders["test"]
+
+    def _loaders_for_splits(
+        self, train_record: TrainRecord, splits: Sequence[str]
+    ) -> dict[str, torch_data.DataLoader | None]:
+        """Only allocate indices and a seeded loader for requested splits."""
+        seed = self._record_seed(train_record)
         epochs = self.dataset.get_epoch_data()
         data, labels = epochs.get_data(), epochs.get_label_list()
         device = self.option.get_device()
-
-        def loader(mask: np.ndarray, *, shuffle: bool = False):
-            return to_holder(
+        masks = {
+            "training": self.dataset.train_mask,
+            "validation": self.dataset.val_mask,
+            "test": self.dataset.test_mask,
+        }
+        return {
+            split: to_holder(
                 data,
                 labels,
-                np.flatnonzero(mask),
+                np.flatnonzero(masks[split]),
                 device,
                 self.option.bs,
-                shuffle=shuffle,
-                seed=effective_seed,
+                shuffle=split == "training",
+                seed=seed,
             )
-
-        return (
-            loader(self.dataset.train_mask, shuffle=True),
-            loader(self.dataset.val_mask),
-            loader(self.dataset.test_mask),
-        )
+            for split in splits
+        }
 
     def get_eval_pair(
         self,

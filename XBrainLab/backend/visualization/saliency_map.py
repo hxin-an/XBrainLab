@@ -62,6 +62,16 @@ class SaliencyMapViz(Visualizer):
             wspace=0.38,
             hspace=0.45,
         )
+        ch_names = self.render_data.get_channel_names()
+        tick_limit = 12 if display_mode == "single" else 8
+        tick_indices = np.linspace(
+            0, len(ch_names) - 1, min(tick_limit, len(ch_names)), dtype=int
+        )
+        tick_labels = [ch_names[index] for index in tick_indices]
+        sfreq = self.render_data.sfreq
+        if sfreq <= 0:
+            raise ValueError("Sampling frequency must be positive for a saliency map.")
+        epoch_start = self.render_data.tmin
         image = None
         for plot_index, (label_key, label_name, saliency) in enumerate(
             plotted_by_label,
@@ -81,29 +91,12 @@ class SaliencyMapViz(Visualizer):
 
             ax.set_xlabel("Time (s)")
             ax.set_ylabel("Channel")
-            ch_names = self.render_data.get_channel_names()
-            if display_mode == "single" and len(ch_names) > 12:
-                tick_indices = np.unique(
-                    np.linspace(0, len(ch_names) - 1, 12, dtype=int),
-                )
-            elif display_mode == "all" and len(ch_names) > 8:
-                tick_indices = np.unique(
-                    np.linspace(0, len(ch_names) - 1, 8, dtype=int),
-                )
-            else:
-                tick_indices = np.arange(len(ch_names))
             ax.set_yticks(
                 ticks=tick_indices,
-                labels=[ch_names[index] for index in tick_indices],
+                labels=tick_labels,
                 fontsize=6,
             )
             sample_count = int(saliency.shape[-1])
-            sfreq = self.render_data.sfreq
-            if sfreq <= 0:
-                raise ValueError(
-                    "Sampling frequency must be positive for a saliency map."
-                )
-            epoch_start = self.render_data.tmin
             epoch_end = epoch_start + (sample_count - 1) / sfreq
             tick_count = min(4, sample_count)
             ax.set_xticks(

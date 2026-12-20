@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Any, cast
+from collections.abc import Callable, Iterable, Sequence
+from operator import itemgetter
+from typing import Any, TypeVar, cast
 
 import numpy as np
 from matplotlib import colormaps
@@ -17,17 +18,22 @@ ATTRIBUTION_COLORBAR_TICK_SIZE = 7
 ATTRIBUTION_COLORBAR_LABEL_SIZE = 8
 
 
+_DisplayClass = TypeVar("_DisplayClass")
+
+
 def select_display_classes(
-    values: list[tuple[object, str, np.ndarray]],
+    values: Sequence[_DisplayClass],
     display_mode: str,
     selected_label_key: object,
-) -> list[tuple[object, str, np.ndarray]]:
+    *,
+    key: Callable[[_DisplayClass], object] = itemgetter(0),
+) -> Sequence[_DisplayClass]:
     """Select classes for display while preserving the full collection for scaling."""
     if display_mode == "all":
         return values
     if display_mode != "single":
         raise ValueError("display_mode must be 'all' or 'single'")
-    selected = [item for item in values if item[0] == selected_label_key]
+    selected = [item for item in values if key(item) == selected_label_key]
     if not selected:
         raise ValueError("Selected saliency class is not available.")
     return selected

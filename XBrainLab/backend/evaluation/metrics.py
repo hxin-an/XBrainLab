@@ -40,39 +40,28 @@ def per_class_metrics(output: np.ndarray, label: np.ndarray) -> dict:
             "Found empty input array (e.g., `y_true` or `y_pred`) while a "
             "minimum of 1 sample is required."
         )
-    class_num = output.shape[1]
     confusion = calculate_confusion(output, label)
-
-    metrics: dict[int | str, dict[str, float | int]] = {}
-    precision_scores: list[float] = []
-    recall_scores: list[float] = []
-    f1_scores: list[float] = []
-    total_support = 0
-    for class_index in range(class_num):
-        true_positive = int(confusion[class_index, class_index])
-        predicted_count = int(confusion[:, class_index].sum())
-        support = int(confusion[class_index].sum())
-        precision = true_positive / predicted_count if predicted_count else 0.0
-        recall = true_positive / support if support else 0.0
-        f1_denominator = predicted_count + support
-        f1_score = 2.0 * true_positive / f1_denominator if f1_denominator else 0.0
-        metrics[class_index] = {
-            "precision": precision,
-            "recall": recall,
-            "f1-score": f1_score,
-            "support": support,
+    correct = confusion.diagonal()
+    predicted = confusion.sum(axis=0)
+    support = confusion.sum(axis=1)
+    # A missing class has zero correct predictions. Dividing by one in that
+    # case keeps its score at zero, including in the fixed-class macro mean.
+    precision = correct / np.maximum(predicted, 1)
+    recall = correct / np.maximum(support, 1)
+    f1 = 2.0 * correct / np.maximum(predicted + support, 1)
+    metrics: dict[int | str, dict[str, float | int]] = {
+        index: {
+            "precision": float(precision[index]),
+            "recall": float(recall[index]),
+            "f1-score": float(f1[index]),
+            "support": int(count),
         }
-        precision_scores.append(precision)
-        recall_scores.append(recall)
-        f1_scores.append(f1_score)
-        total_support += support
-
-    # Calculate macro average
-    metrics["macro_avg"] = {
-        "precision": float(np.mean(precision_scores)),
-        "recall": float(np.mean(recall_scores)),
-        "f1-score": float(np.mean(f1_scores)),
-        "support": total_support,
+        for index, count in enumerate(support)
     }
-
+    metrics["macro_avg"] = {
+        "precision": float(precision.mean()),
+        "recall": float(recall.mean()),
+        "f1-score": float(f1.mean()),
+        "support": int(support.sum()),
+    }
     return metrics

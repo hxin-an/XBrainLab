@@ -84,10 +84,10 @@ class SaliencyUpdatePlan:
         evaluation_split = source.split
         if evaluation_split is None:
             raise IncompleteSaliencyUpdateError("No usable evaluation split.")
-        _, validation, test = self.holder.get_loader(train_record)
-        expected = test if evaluation_split == "test" else validation
+        loaders = self.holder._loaders_for_splits(train_record, (evaluation_split,))
+        expected = loaders[evaluation_split]
         target, target_loader = self.holder.get_eval_pair(
-            train_record, validation, test if evaluation_split == "test" else None
+            train_record, loaders.get("validation"), loaders.get("test")
         )
         try:
             self.require_current(should_cancel)

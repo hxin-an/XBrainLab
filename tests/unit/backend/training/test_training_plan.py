@@ -1165,33 +1165,18 @@ def test_saliency_marks_a_fold_unavailable_when_every_evaluation_split_lacks_cla
 
 
 def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
-    record = base_holder.get_plans()[0]
-    _finish_validation(base_holder, record)
-    record.eval_record = prediction_record(
-        np.array([0]), np.array([[1.0, 0.0, 0.0, 0.0]])
+    (record,), (original,) = _mark_finished_records(base_holder, 1)
+    update = base_holder.prepare_saliency_update(
+        {"_methods": ["Gradient"]}, records=[record]
     )
-    prepared = EvalRecord(
-        np.arange(CLASS_NUM),
-        np.eye(CLASS_NUM),
-        {
-            class_index: np.ones((1, 1, CLASS_NUM), dtype=np.float32)
-            * (class_index + 1)
-            for class_index in range(CLASS_NUM)
-        },
-        {},
-        {},
-        {},
-        {},
+    prepared = update.eval_records[0][2]
+
+    assert record.eval_record is original
+    dataset = base_holder.dataset
+    np.testing.assert_array_equal(
+        prepared.label, dataset.get_epoch_data().get_label_list()[dataset.test_mask]
     )
-
-    with patch.object(attribution, "evaluate_with_saliency", return_value=prepared):
-        plan = base_holder.prepare_saliency_update_plan(
-            {"_methods": ["Gradient"]},
-            records=[record],
-        )
-        update = base_holder.compute_saliency_update(plan)
-
-    assert update.eval_records[0][2] is prepared
+    assert set(prepared.gradient) == set(range(CLASS_NUM))
     assert prepared.saliency_context is not None
     assert prepared.saliency_context_status == "verified"
     assert prepared.saliency_context.channel_names == ("C1",)
@@ -1245,9 +1230,6 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
         assert release_compute.wait(timeout=2.0)
 
     with (
-        patch.object(
-            base_holder, "get_eval_pair", wraps=base_holder.get_eval_pair
-        ) as get_eval_pair,
         _observe_saliency(block_evaluation) as prepared,
         _post_training_job(
             manager, trainer, records, release=release_compute
@@ -1257,8 +1239,14 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
         assert records[0].eval_record is old_eval_records[0]
         assert records[1].eval_record is old_eval_records[1]
 
-    assert [args.args[0] for args in get_eval_pair.call_args_list] == records
     assert [record.eval_record for record in records] == prepared
+    for record, result in zip(records, prepared, strict=True):
+        assert result.saliency_context is not None
+        assert result.saliency_context.producer_identity == (
+            base_holder.build_saliency_producer_identity(
+                record, evaluation_split="test"
+            )
+        )
     assert manager.saliency_params == params
 
 
@@ -1624,7 +1612,9 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
     assert record.is_finished() is False
 
     assert record.selected_evaluation_state() is None
-    with patch.object(base_holder, "get_loader", side_effect=AssertionError):
+    with patch.object(
+        base_holder.dataset, "get_epoch_data", side_effect=AssertionError
+    ):
         prepared = base_holder.prepare_saliency_update(
             {"SmoothGrad": {"nt_samples": 1}}
         )
