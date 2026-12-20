@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -25,7 +26,7 @@ from tests.unit.backend.resource_fixtures import (
     stub_system_ram,
     training_preview_context,
 )
-from XBrainLab.backend.application import resource_guard
+from XBrainLab.backend.application import resource_guard, training_resource_estimation
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedWorkKind,
@@ -469,19 +470,26 @@ def test_dataset_ram_thresholds_use_strict_greater_than_semantics(
 
 
 @pytest.mark.parametrize(
-    ("required_bytes", "expected_risk"),
+    ("required_bytes", "expected_risk", "preview_risk"),
     [
-        (750, resource_guard.RISK_SAFE),
-        (751, resource_guard.RISK_WARNING),
-        (900, resource_guard.RISK_WARNING),
-        (901, resource_guard.RISK_BLOCKING),
+        (749, "safe", "safe"),
+        (750, "safe", "warning"),
+        (751, "warning", "warning"),
+        (900, "warning", "blocking"),
+        (901, "blocking", "blocking"),
     ],
 )
-def test_training_vram_thresholds_use_strict_greater_than_semantics(
-    required_bytes: int,
-    expected_risk: str,
+def test_draft_reserves_headroom_at_exact_training_thresholds(
+    required_bytes,
+    expected_risk,
+    preview_risk,
     monkeypatch,
 ) -> None:
+    monkeypatch.setattr(
+        resource_guard,
+        "estimate_draft_working_set",
+        lambda *_: _training_estimate(required_bytes),
+    )
     _gpu_memory(monkeypatch, 1_000, 2_000, reason=None)
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=8, optim=object)
 
@@ -490,6 +498,10 @@ def test_training_vram_thresholds_use_strict_greater_than_semantics(
         option,
     )
 
+    preview = resource_guard.preview_training_resources(
+        _draft(8), training_preview_context()
+    )
+    assert preview.risk_level == preview_risk
     assert result.risk_level == expected_risk
     assert result.details["warning_ratio"] == resource_guard.VRAM_WARNING_RATIO
     assert result.details["blocking_ratio"] == resource_guard.VRAM_BLOCKING_RATIO
@@ -741,58 +753,41 @@ def test_many_tiny_csv_labels_share_one_sequential_parser_transient(
     assert estimate["label_carrier_persistent_bytes"] > 0
 
 
-def _warning_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    path = tmp_path / "warning.unknown"
+@pytest.mark.parametrize(
+    ("available", "risk"),
+    [
+        (10_000_000, resource_guard.ResourceRiskLevel.SAFE),
+        (2_000_000, resource_guard.ResourceRiskLevel.WARNING),
+        (None, resource_guard.ResourceRiskLevel.UNKNOWN),
+    ],
+)
+def test_import_confirmation_matches_reported_risk(
+    tmp_path, monkeypatch, available, risk
+):
+    path = tmp_path / "data.unknown"
     path.write_bytes(b"0" * 100)
-    stub_system_ram(monkeypatch, available=2_000_000, total=4_000_000)
-    return resource_guard.check_import_resource_preflight([str(path)])
-
-
-def test_dataset_ram_check_warns_without_blocking(tmp_path, monkeypatch) -> None:
-    preflight = _warning_preflight(tmp_path, monkeypatch)
-
-    assert preflight.ok is True
-    assert preflight.warnings
-    assert preflight.diagnostics["risk_level"] == resource_guard.RISK_WARNING
-
-
-def test_resource_preflight_exposes_typed_confirmation_contract(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    preflight = _warning_preflight(tmp_path, monkeypatch)
-
-    assert preflight.risk_level is resource_guard.ResourceRiskLevel.WARNING
-    assert preflight.requires_confirmation is True
-    assert preflight.blocking is False
-    assert preflight.to_diagnostics()["risk_level"] == "warning"
-    assert preflight.to_diagnostics()["requires_confirmation"] is True
-
-
-def test_resource_preflight_keeps_unknown_explicit(monkeypatch) -> None:
-    stub_system_ram(monkeypatch, available=None, total=None)
-
-    preflight = resource_guard.check_import_resource_preflight(["missing.edf"])
-
-    assert preflight.risk_level is resource_guard.ResourceRiskLevel.UNKNOWN
-    assert preflight.requires_confirmation is True
-    assert preflight.unknowns
-    assert preflight.to_diagnostics()["risk_level"] == "unknown"
-
-
-def test_safe_resource_preflight_proceeds_without_confirmation(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    path = tmp_path / "safe.unknown"
-    path.write_bytes(b"0" * 100)
-    stub_system_ram(monkeypatch, available=10_000_000, total=12_000_000)
+    stub_system_ram(monkeypatch, available=available, total=12_000_000)
 
     preflight = resource_guard.check_import_resource_preflight([str(path)])
+    needs_confirmation = risk is not resource_guard.ResourceRiskLevel.SAFE
 
-    assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert preflight.requires_confirmation is False
-    resource_guard.enforce_resource_preflight(preflight, confirmed=False)
+    assert preflight.ok
+    assert not preflight.blocking
+    assert preflight.risk_level is risk
+    assert preflight.diagnostics["risk_level"] == risk.value
+    assert bool(preflight.warnings) == (
+        risk is resource_guard.ResourceRiskLevel.WARNING
+    )
+    assert bool(preflight.unknowns) == (
+        risk is resource_guard.ResourceRiskLevel.UNKNOWN
+    )
+    assert preflight.requires_confirmation is needs_confirmation
+    assert preflight.to_diagnostics()["risk_level"] == risk.value
+    assert preflight.to_diagnostics()["requires_confirmation"] is needs_confirmation
+    if needs_confirmation:
+        with pytest.raises(resource_guard.ResourceConfirmationRequiredError):
+            resource_guard.enforce_resource_preflight(preflight, confirmed=False)
+    resource_guard.enforce_resource_preflight(preflight, confirmed=needs_confirmation)
 
 
 @pytest.fixture
@@ -1060,7 +1055,7 @@ def test_training_vram_check_uses_peak_batch_not_fold_sum(monkeypatch) -> None:
     assert result.details["dataset_count"] == 2
     assert result.details["peak_input_batch_bytes"] < 40_000
     assert result.details["runtime_workspace_bytes"] == (
-        resource_guard.TRAINING_RUNTIME_WORKSPACE_BYTES
+        training_resource_estimation.TRAINING_RUNTIME_WORKSPACE_BYTES
     )
     assert result.details["model_parameter_estimate_source"] == "instantiated"
 
@@ -1158,28 +1153,23 @@ def test_training_vram_formula_uses_one_peak_batch() -> None:
         model_holder=_model_holder(),
     )
 
-    expected_peak_batch = max(
-        estimate["peak_input_batch_bytes"],
-        estimate["peak_validation_batch_bytes"],
-    )
-    expected_before_margin = sum(
-        estimate[key]
-        for key in (
-            "model_parameter_bytes",
-            "gradient_bytes",
-            "optimizer_state_bytes",
-            "evaluation_model_bytes",
-            "peak_batch_bytes",
-            "activation_bytes",
-            "logits_bytes",
-            "runtime_workspace_bytes",
-        )
-    )
-
-    assert estimate["peak_batch_bytes"] == expected_peak_batch
-    assert estimate["estimated_gpu_before_margin_bytes"] == expected_before_margin
+    # 1,000 float32 weights, a five-sample batch and a single observed class.
+    expected = {
+        "model_parameter_bytes": 4_000,
+        "gradient_bytes": 4_000,
+        "optimizer_state_bytes": 6_000,
+        "evaluation_model_bytes": 4_000,
+        "peak_batch_bytes": 20_000,
+        "activation_bytes": 160_000,
+        "logits_bytes": 60,
+        "runtime_workspace_bytes": 64 * 1024**2,
+    }
+    assert {key: estimate[key] for key in expected} == expected
+    assert estimate["peak_input_batch_bytes"] == 20_000
+    assert estimate["peak_validation_batch_bytes"] == 16_000
+    assert estimate["estimated_gpu_before_margin_bytes"] == sum(expected.values())
     assert estimate["estimated_gpu_batch_working_set_bytes"] == int(
-        expected_before_margin * resource_guard.VRAM_SAFETY_MARGIN
+        sum(expected.values()) * 1.25
     )
     assert estimate["training_dtype"] == "float32"
     assert estimate["mixed_precision_applied"] is False
@@ -1224,42 +1214,54 @@ def test_training_vram_check_unknown_when_cuda_memory_unavailable(monkeypatch) -
 
 
 @pytest.mark.parametrize(
-    ("available", "index", "reason"),
+    ("failure", "index", "reason"),
     [
-        (False, 0, "cuda_not_available"),
-        (True, 3, "invalid_gpu_index"),
-        (True, 0, "gpu_memory_query_failed"),
+        ("import", 0, "torch_unavailable"),
+        ("is_available", 0, "cuda_availability_query_failed"),
+        ("offline", 0, "cuda_not_available"),
+        ("device_count", 0, "gpu_device_query_failed"),
+        (None, 3, "invalid_gpu_index"),
+        ("mem_get_info", 0, "gpu_memory_query_failed"),
+        (None, 0, None),
     ],
 )
 def test_gpu_status_reports_cause_and_queries_only_valid_devices(
-    monkeypatch, available, index, reason
+    monkeypatch, failure, index, reason
 ):
-    queries = []
-
-    def query(device):
-        queries.append(device)
-        raise RuntimeError("driver query failed")
-
     cuda = SimpleNamespace(
-        is_available=lambda: available,
-        device_count=lambda: 1,
-        mem_get_info=query,
-        memory_allocated=lambda _index: 0,
-        memory_reserved=lambda _index: 0,
+        is_available=Mock(return_value=failure != "offline"),
+        device_count=Mock(return_value=1),
+        mem_get_info=Mock(return_value=(40, 100)),
+        memory_allocated=lambda _index: 10,
+        memory_reserved=lambda _index: 20,
         get_device_name=lambda _index: "Test GPU",
     )
-    monkeypatch.setattr(
-        resource_guard, "_torch_module", lambda: SimpleNamespace(cuda=cuda)
-    )
+    torch_module = Mock(return_value=SimpleNamespace(cuda=cuda))
+    if failure == "import":
+        torch_module.side_effect = ImportError()
+    elif failure and failure != "offline":
+        getattr(cuda, failure).side_effect = RuntimeError()
+    monkeypatch.setattr(resource_guard, "_torch_module", torch_module)
+
     result = resource_guard.ResourceChecker.get_gpu_vram_status(index)
-    assert result["available_bytes"] is None
+
     assert result["reason"] == reason
-    assert queries == ([0] if reason == "gpu_memory_query_failed" else [])
+    assert result["gpu_index"] == index
+    assert result["available_bytes"] == (40 if reason is None else None)
+    if failure and failure != "offline":
+        assert result["query_error_type"] == (
+            "ImportError" if failure == "import" else "RuntimeError"
+        )
+    if reason in (None, "gpu_memory_query_failed"):
+        cuda.mem_get_info.assert_called_once_with(0)
+        assert result["gpu_name"] == "Test GPU"
+        assert result["allocated_bytes"] == 10
+        assert result["reserved_bytes"] == 20
+        assert result["used_bytes"] == (60 if reason is None else None)
+    else:
+        cuda.mem_get_info.assert_not_called()
     if reason == "invalid_gpu_index":
-        assert result["gpu_index"] == 3
         assert result["device_count"] == 1
-    if reason == "gpu_memory_query_failed":
-        assert result["query_error_type"] == "RuntimeError"
 
 
 def test_resource_guard_releases_the_lazy_cuda_runtime_cache(monkeypatch) -> None:
@@ -1277,6 +1279,20 @@ def test_resource_guard_releases_the_lazy_cuda_runtime_cache(monkeypatch) -> Non
     resource_guard.release_cuda_cache()
 
     assert calls == ["empty"]
+
+
+def _draft(
+    batch_size, *, model_name=None, model_params=None, device="cuda:0", optimizer="Adam"
+):
+    return resource_guard.TrainingResourcePreviewRequest(
+        request_generation=3,
+        publication_generation=17,
+        model_name=model_name,
+        model_params=model_params or {},
+        device=device,
+        batch_size=batch_size,
+        optimizer=optimizer,
+    )
 
 
 @pytest.mark.parametrize("batch_size", [4, 64])
@@ -1304,15 +1320,7 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
         SimpleNamespace(bs=batch_size, repeat_num=5, optim="Adam"),
         model_holder=holder,
     )
-    request = resource_guard.TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=2,
-        model_name=None,
-        model_params={},
-        device="cuda:0",
-        batch_size=batch_size,
-        optimizer="Adam",
-    )
+    request = _draft(batch_size)
     _gpu_memory(monkeypatch, 10**12, 2 * 10**12, reason=None)
     preview = resource_guard.preview_training_resources(
         request, context, model_holder=holder
@@ -1329,15 +1337,7 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
 def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(
     monkeypatch,
 ) -> None:
-    request = resource_guard.TrainingResourcePreviewRequest(
-        request_generation=3,
-        publication_generation=17,
-        model_name="EEGNet",
-        model_params={},
-        device="cuda:0",
-        batch_size=32,
-        optimizer="Adam",
-    )
+    request = _draft(32, model_name="EEGNet")
     context = training_preview_context()
     _stub_gpu_status(
         monkeypatch,
@@ -1367,15 +1367,7 @@ def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(
 
 def test_training_resource_preview_request_detaches_and_freezes_model_params() -> None:
     params = {"nested": {"filters": [8, 16]}}
-    request = resource_guard.TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=2,
-        model_name="EEGNet",
-        model_params=params,
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    request = _draft(16, model_name="EEGNet", model_params=params, device="cpu")
 
     params["nested"]["filters"].append(32)
 
@@ -1387,15 +1379,7 @@ def test_training_resource_preview_request_detaches_and_freezes_model_params() -
 def test_draft_training_preview_only_reduces_batch_to_known_vram_budget(
     monkeypatch,
 ) -> None:
-    request = resource_guard.TrainingResourcePreviewRequest(
-        request_generation=4,
-        publication_generation=18,
-        model_name=None,
-        model_params={},
-        device="cuda:0",
-        batch_size=64,
-        optimizer="AdamW",
-    )
+    request = _draft(64, optimizer="AdamW")
     context = resource_guard.TrainingResourcePreviewContext(
         input_shape=(128, 2_048),
         sample_count=256,

@@ -24,17 +24,11 @@ from .resource_guard import (
     RISK_SAFE,
     RISK_UNKNOWN,
     RISK_WARNING,
-    TRAINING_INPUT_DTYPE_BYTES,
-    TRAINING_RUNTIME_WORKSPACE_BYTES,
     VRAM_BLOCKING_RATIO,
-    VRAM_SAFETY_MARGIN,
     VRAM_WARNING_RATIO,
     ResourceChecker,
     ResourceCheckResult,
     ResourcePreflightResult,
-    model_activation_factor,
-    model_parameter_size,
-    read_optional_resource_input,
     training_gpu_index,
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
@@ -44,6 +38,14 @@ from .resource_receipt import (
     PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
+)
+from .training_resource_estimation import (
+    TRAINING_INPUT_DTYPE_BYTES,
+    TRAINING_RUNTIME_WORKSPACE_BYTES,
+    VRAM_SAFETY_MARGIN,
+    model_activation_factor,
+    model_parameter_size,
+    read_optional_resource_input,
 )
 
 SALIENCY_RUNTIME_WORKSPACE_BYTES = TRAINING_RUNTIME_WORKSPACE_BYTES

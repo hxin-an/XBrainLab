@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from threading import Event, Thread
+from threading import Event
 from time import monotonic
 
 import pytest
@@ -143,31 +143,40 @@ def test_close_cancels_active_and_pending_owned_preview_then_retry_succeeds() ->
     assert held.calls == [1, 3]
 
 
+@pytest.mark.parametrize("failure", ["construct", "start"])
 def test_worker_start_failure_terminalizes_owned_preview(
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
     registry = OwnedWorkRegistry()
     operation_ids: list[str] = []
 
-    class UnstartableThread(Thread):
-        def start(self) -> None:
+    class UnstartableThread:
+        def __init__(self, **_kwargs):
             operation_ids.extend(op.operation_id for op in registry.active_snapshots())
+            if failure == "construct":
+                raise RuntimeError("thread unavailable")
+
+        def start(self):
             raise RuntimeError("thread unavailable")
 
-    monkeypatch.setattr(preview_coordinator_module, "Thread", UnstartableThread)
     coordinator = TrainingResourcePreviewCoordinator(
         estimate=lambda request, _context: _result(request),
         generation_is_current=lambda _generation: True,
         registry=registry,
     )
-
-    with pytest.raises(RuntimeError, match="thread unavailable"):
-        coordinator.submit(_request(1), _context())
+    with monkeypatch.context() as patch:
+        patch.setattr(preview_coordinator_module, "Thread", UnstartableThread)
+        with pytest.raises(RuntimeError, match="thread unavailable"):
+            coordinator.submit(_request(1), _context())
 
     assert len(operation_ids) == 1
     assert registry.snapshot(operation_ids[0]).phase is OwnedWorkPhase.FAILED
     assert registry.active_snapshots() == ()
     _assert_idle(coordinator)
+    retry = coordinator.submit(_request(1), _context())
+    assert retry.result(timeout=2.0).request_generation == 1
+    assert coordinator.close(timeout=2.0)
 
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["pending", "running"])

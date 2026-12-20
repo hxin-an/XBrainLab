@@ -19,6 +19,7 @@ CALIBRATION_SOURCE_PATHS = (
     "scripts/validation/calibrate_resource_guard.py",
     "scripts/validation/resource_calibration_contract.py",
     "XBrainLab/backend/application/resource_guard.py",
+    "XBrainLab/backend/application/training_resource_estimation.py",
     "XBrainLab/backend/training/model_holder.py",
     "XBrainLab/backend/training/input_contract.py",
     "XBrainLab/backend/model_base/EEGNet.py",

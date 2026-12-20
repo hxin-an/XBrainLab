@@ -10,10 +10,7 @@ from typing import Any
 from XBrainLab.backend.utils.check import bounded_sample_indices
 
 from .commands import TrainCommand
-from .resource_guard import (
-    ResourcePreflightResult,
-    read_optional_resource_input,
-)
+from .resource_preflight import ResourcePreflightResult
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
@@ -21,6 +18,7 @@ from .resource_receipt import (
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
+from .training_resource_estimation import read_optional_resource_input
 from .training_runtime import TrainingRuntimeContext
 from .training_snapshot import (
     model_name,

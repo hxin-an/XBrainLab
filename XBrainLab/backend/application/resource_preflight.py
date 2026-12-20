@@ -8,15 +8,45 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 RAM_SAFETY_MARGIN = 1.25
 
-
 RESOURCE_PREFLIGHT_SCHEMA_VERSION = 1
 RESOURCE_CONFIRMATION_SCHEMA_VERSION = 1
 
-_KNOWN_RISK_LEVELS = frozenset({"safe", "warning", "blocking", "unknown"})
+RISK_SAFE = "safe"
+RISK_WARNING = "warning"
+RISK_BLOCKING = "blocking"
+RISK_UNKNOWN = "unknown"
+
+_CONFIRMATION_RISKS = {RISK_WARNING, RISK_UNKNOWN}
+
+
+class ResourceRiskLevel(str, Enum):
+    """Aggregate resource-preflight risk exposed across application clients."""
+
+    SAFE = RISK_SAFE
+    WARNING = RISK_WARNING
+    BLOCKING = RISK_BLOCKING
+    UNKNOWN = RISK_UNKNOWN
+
+
+_KNOWN_RISK_LEVELS = frozenset(risk.value for risk in ResourceRiskLevel)
+
+
+def _message_risk(
+    issues: tuple[str, ...], warnings: tuple[str, ...], unknowns: tuple[str, ...]
+) -> ResourceRiskLevel:
+    if issues:
+        return ResourceRiskLevel.BLOCKING
+    if warnings:
+        return ResourceRiskLevel.WARNING
+    if unknowns:
+        return ResourceRiskLevel.UNKNOWN
+    return ResourceRiskLevel.SAFE
+
 
 # Command clients still accept these flat aliases alongside the typed challenge.
 _CHALLENGE_ALIASES = {
@@ -176,15 +206,11 @@ class ResourceMemoryView:
 
     @property
     def has_data(self) -> bool:
-        return any(
-            (
-                self.required_memory_bytes is not None,
-                self.available_memory_bytes is not None,
-                self.total_memory_bytes is not None,
-                bool(self.message),
-                bool(self.gpu_name),
-                bool(self.reason),
-            )
+        return (
+            self.required_memory_bytes is not None
+            or self.available_memory_bytes is not None
+            or self.total_memory_bytes is not None
+            or bool(self.message or self.gpu_name or self.reason)
         )
 
     def to_diagnostics(self) -> dict[str, Any]:
@@ -275,14 +301,9 @@ class ResourcePreflightView:
         warnings = _text_tuple(payload.get("warnings"))
         unknowns = _text_tuple(payload.get("unknowns"))
         risk_level = _risk_level(payload.get("risk_level"), issues, warnings, unknowns)
-        requires_confirmation = (
-            _boolean(payload.get("requires_confirmation"))
-            if "requires_confirmation" in payload
-            else risk_level in {"warning", "unknown"}
+        requires_confirmation = _boolean(
+            payload.get("requires_confirmation", risk_level in _CONFIRMATION_RISKS)
         )
-        message = _text(payload.get("message"))
-        suggestions = _text_tuple(payload.get("suggestions"))
-        challenge = ResourceConfirmationChallenge.from_diagnostics(payload)
         dataset_ram = _memory_view(
             payload,
             risk_level=payload.get("dataset_ram_risk_level", risk_level),
@@ -293,7 +314,7 @@ class ResourcePreflightView:
             available_keys=("available_memory_bytes", "available_ram_bytes"),
         )
         raw_vram = payload.get("vram")
-        vram_payload = dict(raw_vram) if isinstance(raw_vram, Mapping) else {}
+        vram_payload = raw_vram if isinstance(raw_vram, Mapping) else {}
         vram = _memory_view(
             vram_payload or payload,
             risk_level=payload.get(
@@ -315,17 +336,17 @@ class ResourcePreflightView:
         return cls(
             risk_level=risk_level,
             requires_confirmation=requires_confirmation,
-            message=message,
+            message=_text(payload.get("message")),
             issues=issues,
             warnings=warnings,
             unknowns=unknowns,
-            suggestions=suggestions,
+            suggestions=_text_tuple(payload.get("suggestions")),
             dataset_ram=dataset_ram,
             vram=vram,
             model_name=_optional_text(payload.get("model_name")),
             batch_size=_optional_int(payload.get("training_batch_size")),
             reason=_optional_text(payload.get("reason")),
-            challenge=challenge,
+            challenge=ResourceConfirmationChallenge.from_diagnostics(payload),
             details=details,
             schema_version=schema_version,
         )
@@ -364,6 +385,128 @@ class ResourcePreflightView:
                 {alias: challenge[key] for alias, key in _CHALLENGE_ALIASES.items()}
             )
         return payload
+
+
+@dataclass(frozen=True)
+class ResourceCheckResult:
+    """Structured resource safety result for UI and command preflight."""
+
+    required_memory_bytes: int | None
+    available_memory_bytes: int | None
+    total_memory_bytes: int | None
+    used_memory_bytes: int | None
+    risk_level: str
+    message: str
+    suggestions: tuple[str, ...] = ()
+    details: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def blocking(self) -> bool:
+        return self.risk_level == RISK_BLOCKING
+
+    @property
+    def warning(self) -> bool:
+        return self.risk_level == RISK_WARNING
+
+    def to_diagnostics(self) -> dict[str, Any]:
+        """Return JSON-friendly diagnostics for command results."""
+        return {
+            **dict(self.details),
+            "required_memory_bytes": self.required_memory_bytes,
+            "available_memory_bytes": self.available_memory_bytes,
+            "total_memory_bytes": self.total_memory_bytes,
+            "used_memory_bytes": self.used_memory_bytes,
+            "risk_level": self.risk_level,
+            "message": self.message,
+            "suggestions": list(self.suggestions),
+        }
+
+
+@dataclass(frozen=True)
+class ResourcePreflightResult:
+    """Command preflight result.
+
+    ``issues`` are blocking. ``warnings`` are non-blocking but should be shown
+    by interactive UI callers before they start the expensive operation.
+    """
+
+    issues: tuple[str, ...]
+    diagnostics: dict[str, Any]
+    warnings: tuple[str, ...] = ()
+    unknowns: tuple[str, ...] = ()
+
+    @classmethod
+    def from_checks(
+        cls, diagnostics: dict[str, Any], *checks: ResourceCheckResult
+    ) -> ResourcePreflightResult:
+        """Collect component messages in their inspection order for each severity."""
+        return cls(
+            issues=tuple(check.message for check in checks if check.blocking),
+            warnings=tuple(check.message for check in checks if check.warning),
+            unknowns=tuple(
+                check.message for check in checks if check.risk_level == RISK_UNKNOWN
+            ),
+            diagnostics=diagnostics,
+        )
+
+    @property
+    def risk_level(self) -> ResourceRiskLevel:
+        """Return one deterministic aggregate risk for all checked resources."""
+        if self.issues or self.warnings or self.unknowns:
+            return _message_risk(self.issues, self.warnings, self.unknowns)
+        diagnostic_levels = {
+            str(self.diagnostics.get(key))
+            for key in ("risk_level", "dataset_ram_risk_level", "vram_risk_level")
+        }
+        for risk_level in (
+            ResourceRiskLevel.BLOCKING,
+            ResourceRiskLevel.WARNING,
+            ResourceRiskLevel.UNKNOWN,
+        ):
+            if risk_level.value in diagnostic_levels:
+                return risk_level
+        return ResourceRiskLevel.SAFE
+
+    @property
+    def ok(self) -> bool:
+        return not self.blocking
+
+    @property
+    def blocking(self) -> bool:
+        return self.risk_level is ResourceRiskLevel.BLOCKING
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.risk_level.value in _CONFIRMATION_RISKS
+
+    @property
+    def message(self) -> str:
+        messages = self.issues or (*self.warnings, *self.unknowns)
+        if messages:
+            return " ".join(messages)
+        return str(self.diagnostics.get("message") or "")
+
+    def to_diagnostics(
+        self,
+        *,
+        challenge: ResourceConfirmationChallenge | None = None,
+    ) -> dict[str, Any]:
+        """Serialize the aggregate result through the shared wire contract."""
+        risk = self.risk_level.value
+        view = ResourcePreflightView.create(
+            risk_level=risk,
+            requires_confirmation=risk in _CONFIRMATION_RISKS,
+            message=self.message,
+            issues=self.issues,
+            warnings=self.warnings,
+            unknowns=self.unknowns,
+            suggestions=tuple(
+                str(item) for item in self.diagnostics.get("suggestions", ()) or ()
+            ),
+            details=self.diagnostics,
+            challenge=challenge,
+        )
+        return view.to_diagnostics()
 
 
 def _preflight_payload(diagnostics: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -457,13 +600,7 @@ def _risk_level(
         raise ResourcePreflightContractError(
             f"Unsupported resource risk level: {normalized}."
         )
-    if issues:
-        return "blocking"
-    if warnings:
-        return "warning"
-    if unknowns:
-        return "unknown"
-    return "safe"
+    return _message_risk(issues, warnings, unknowns).value
 
 
 def _boolean(value: Any) -> bool:

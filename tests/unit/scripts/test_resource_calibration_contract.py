@@ -5,12 +5,14 @@ import pytest
 from scripts.validation import resource_calibration_contract as contract
 
 _GUARD = "XBrainLab/backend/application/resource_guard.py"
+_ESTIMATOR = "XBrainLab/backend/application/training_resource_estimation.py"
 
 
 @pytest.mark.parametrize(
     ("lines", "dirty_count", "protected", "relevant"),
     [
         ([" M settings.json", f" M {_GUARD}"], 1, ["settings.json"], [_GUARD]),
+        ([f"?? {_ESTIMATOR}"], 1, [], [_ESTIMATOR]),
         ([" M settings.json"], 0, ["settings.json"], []),
         (["M  settings.json"], 1, [], []),
         (None, None, [], []),

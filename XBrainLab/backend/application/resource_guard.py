@@ -6,13 +6,9 @@ import math
 import os
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
-from copy import deepcopy
-from dataclasses import dataclass, field, replace
-from enum import Enum
+from dataclasses import replace
 from importlib import import_module
-from itertools import islice
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
@@ -29,53 +25,67 @@ from XBrainLab.backend.utils.logger import logger
 from .errors import ApplicationError, PreconditionError
 from .owned_work import owned_work_checkpoint
 from .resource_preflight import (
+    RISK_BLOCKING,
+    RISK_SAFE,
+    RISK_UNKNOWN,
+    RISK_WARNING,
+    ResourceCheckResult,
     ResourceConfirmationChallenge,
-    ResourcePreflightView,
+    ResourcePreflightResult,
+    ResourceRiskLevel,
 )
 from .results import ErrorType
+from .training_resource_estimation import (
+    TrainingResourcePreviewContext,
+    TrainingResourcePreviewReceipt,
+    TrainingResourcePreviewRequest,
+    TrainingResourcePreviewResult,
+    TrainingResourceRefinement,
+    estimate_draft_working_set,
+    estimate_training_resources,
+    suggest_batch_size,
+)
 
-if TYPE_CHECKING:
-    from .state import EpochStateSnapshot
-
-RISK_SAFE = "safe"
-RISK_WARNING = "warning"
-RISK_BLOCKING = "blocking"
-RISK_UNKNOWN = "unknown"
+__all__ = [
+    "RAM_BLOCKING_RATIO",
+    "RAM_WARNING_RATIO",
+    "RISK_BLOCKING",
+    "RISK_SAFE",
+    "RISK_UNKNOWN",
+    "RISK_WARNING",
+    "VRAM_BLOCKING_RATIO",
+    "VRAM_WARNING_RATIO",
+    "ResourceCheckResult",
+    "ResourceChecker",
+    "ResourceConfirmationRequiredError",
+    "ResourcePreflightResult",
+    "ResourceRiskLevel",
+    "TrainingResourcePreviewContext",
+    "TrainingResourcePreviewReceipt",
+    "TrainingResourcePreviewRequest",
+    "TrainingResourcePreviewResult",
+    "TrainingResourceRefinement",
+    "available_ram_bytes",
+    "check_import_resource_preflight",
+    "check_model_load_resource_preflight",
+    "check_training_resource_preflight",
+    "enforce_model_load_resource_preflight",
+    "enforce_resource_preflight",
+    "estimate_training_resources",
+    "preview_training_resources",
+    "release_cuda_cache",
+    "training_gpu_index",
+]
 
 RAM_WARNING_RATIO = 0.60
 RAM_BLOCKING_RATIO = 0.80
 VRAM_WARNING_RATIO = 0.75
 VRAM_BLOCKING_RATIO = 0.90
 
-VRAM_SAFETY_MARGIN = 1.25
-TRAINING_RAM_WORKING_SET_MULTIPLIER = 2.0
-TRAINING_RAM_SAFETY_MARGIN = 1.25
-TRAINING_RETAINED_GRADIENT_COPIES = 1
-TRAINING_BEST_CHECKPOINT_COPIES = 3
-TRAINING_INPUT_DTYPE_BYTES = 4
-DEFAULT_ACTIVATION_FACTOR = 4.0
-TRAINING_RUNTIME_WORKSPACE_BYTES = 64 * 1024 * 1024
-MODEL_PARAMETER_FALLBACK_BYTES = 16 * 1024 * 1024
-CLASS_COUNT_SCAN_LIMIT = 4_096
 EPOCH_DTYPE_BYTES = 8
 EPOCH_COPY_BUFFER_FACTOR = 2.0
 EPOCH_PRELOAD_BUFFER_FACTOR = 1.0
 EPOCH_RAM_SAFETY_MARGIN = 1.25
-MODEL_ACTIVATION_FACTORS = {
-    "eegnet": 8.0,
-    "sccnet": 10.0,
-    "shallowconvnet": 6.0,
-    "shallowfbcspnet": 6.0,
-    "deep4net": 12.0,
-    "eegconformer": 18.0,
-    "atcnet": 14.0,
-    "eeginceptionerp": 10.0,
-    "eegnex": 10.0,
-    "eegitnet": 12.0,
-    "ctnet": 18.0,
-    "transformer": 18.0,
-}
-
 DATASET_RAM_SUGGESTIONS = (
     "select fewer subjects, sessions, or files",
     "reduce EEG epoch length if applicable",
@@ -102,399 +112,6 @@ EPOCH_RAM_SUGGESTIONS = (
     "resample to a lower sampling frequency",
     "close other applications",
 )
-
-
-class ResourceRiskLevel(str, Enum):
-    """Aggregate resource-preflight risk exposed across application clients."""
-
-    SAFE = RISK_SAFE
-    WARNING = RISK_WARNING
-    BLOCKING = RISK_BLOCKING
-    UNKNOWN = RISK_UNKNOWN
-
-
-@dataclass(frozen=True)
-class ResourceCheckResult:
-    """Structured resource safety result for UI and command preflight."""
-
-    required_memory_bytes: int | None
-    available_memory_bytes: int | None
-    total_memory_bytes: int | None
-    used_memory_bytes: int | None
-    risk_level: str
-    message: str
-    suggestions: tuple[str, ...] = ()
-    details: dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def blocking(self) -> bool:
-        return self.risk_level == RISK_BLOCKING
-
-    @property
-    def warning(self) -> bool:
-        return self.risk_level == RISK_WARNING
-
-    def to_diagnostics(self) -> dict[str, Any]:
-        """Return JSON-friendly diagnostics for command results."""
-        return {
-            **dict(self.details),
-            "required_memory_bytes": self.required_memory_bytes,
-            "available_memory_bytes": self.available_memory_bytes,
-            "total_memory_bytes": self.total_memory_bytes,
-            "used_memory_bytes": self.used_memory_bytes,
-            "risk_level": self.risk_level,
-            "message": self.message,
-            "suggestions": list(self.suggestions),
-        }
-
-
-def _valid_count(value: object, *, minimum: int = 1) -> bool:
-    # A boolean cannot identify a publication or specify a resource quantity.
-    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
-
-
-def _validate_generations(request_generation: int, publication_generation: int) -> None:
-    if not _valid_count(request_generation, minimum=0):
-        raise ValueError("request_generation must be a non-negative integer.")
-    if not _valid_count(publication_generation, minimum=0):
-        raise ValueError("publication_generation must be a non-negative integer.")
-
-
-@dataclass(frozen=True, slots=True)
-class TrainingResourceRefinement:
-    """Typed provenance for one estimator-adjusted draft field."""
-
-    field: str
-    requested_value: int
-    refined_value: int
-    source: str = "resource_adjusted"
-    reason_code: str = "available_vram"
-
-    def __post_init__(self) -> None:
-        if self.field != "batch_size":
-            raise ValueError("Only batch_size resource refinement is supported.")
-        for field_name in ("requested_value", "refined_value"):
-            value = getattr(self, field_name)
-            if not _valid_count(value):
-                raise ValueError(f"{field_name} must be a positive integer.")
-        if self.refined_value >= self.requested_value:
-            raise ValueError("A resource refinement must reduce the requested value.")
-        if self.source != "resource_adjusted":
-            raise ValueError("Resource refinement source is invalid.")
-        if not str(self.reason_code).strip():
-            raise ValueError("Resource refinement reason_code cannot be empty.")
-
-    @classmethod
-    def batch_size(
-        cls,
-        *,
-        requested: int,
-        refined: int,
-    ) -> TrainingResourceRefinement:
-        """Build the supported batch-size refinement contract."""
-        return cls(
-            field="batch_size",
-            requested_value=requested,
-            refined_value=refined,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class TrainingResourcePreviewReceipt:
-    """Opaque proof that one exact advisory preview was accepted by the host."""
-
-    token: str
-    request_generation: int
-    publication_generation: int
-    requested_batch_size: int
-    suggested_batch_size: int
-
-    def __post_init__(self) -> None:
-        if not str(self.token).strip():
-            raise ValueError("Training resource preview receipt token cannot be empty.")
-        for field_name in (
-            "request_generation",
-            "publication_generation",
-            "requested_batch_size",
-            "suggested_batch_size",
-        ):
-            value = getattr(self, field_name)
-            minimum = 0 if field_name.endswith("generation") else 1
-            if not _valid_count(value, minimum=minimum):
-                raise ValueError(f"{field_name} is invalid.")
-
-
-@dataclass(frozen=True, slots=True)
-class TrainingResourcePreviewRequest:
-    """Only user-editable draft settings for a non-authoritative estimate."""
-
-    request_generation: int
-    publication_generation: int
-    model_name: str | None
-    model_params: Mapping[str, Any]
-    device: str
-    batch_size: int
-    optimizer: str
-
-    def __post_init__(self) -> None:
-        _validate_generations(self.request_generation, self.publication_generation)
-        if not _valid_count(self.batch_size):
-            raise ValueError("batch_size must be a positive integer.")
-        device = str(self.device).strip().lower()
-        if device not in {"auto", "cpu", "cuda", "gpu"} and not device.startswith(
-            "cuda:"
-        ):
-            raise ValueError("device must identify CPU, auto, or a CUDA device.")
-        optimizer = str(self.optimizer).strip()
-        if not optimizer:
-            raise ValueError("optimizer cannot be empty.")
-        model_name = None if self.model_name is None else str(self.model_name).strip()
-        if self.model_name is not None and not model_name:
-            raise ValueError("model_name cannot be empty when provided.")
-        object.__setattr__(self, "device", device)
-        object.__setattr__(self, "optimizer", optimizer)
-        object.__setattr__(self, "model_name", model_name)
-        object.__setattr__(
-            self,
-            "model_params",
-            MappingProxyType(deepcopy(dict(self.model_params))),
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class TrainingResourcePreviewContext:
-    """Application-owned epoch facts used by the resource estimator."""
-
-    input_shape: tuple[int, int]
-    sample_count: int
-    class_count: int
-    sampling_frequency: float
-    # The request's publication generation identifies this detached MNE metadata.
-    # Its channel locations contain NumPy arrays without scalar equality.
-    channel_info: list[dict[str, Any]] | None = field(
-        default=None, repr=False, compare=False
-    )
-
-    @classmethod
-    def from_epochs(
-        cls, epoch: EpochStateSnapshot, *, channel_info: list[dict[str, Any]] | None
-    ) -> TrainingResourcePreviewContext:
-        if (
-            epoch.n_channels is None
-            or epoch.n_times is None
-            or epoch.epoch_count is None
-            or epoch.sfreq is None
-        ):
-            raise PreconditionError(
-                "Training resource preview requires prepared EEG epochs."
-            )
-        event_ids = epoch.event_ids if isinstance(epoch.event_ids, dict) else {}
-        return cls(
-            input_shape=(int(epoch.n_channels), int(epoch.n_times)),
-            sample_count=int(epoch.epoch_count),
-            class_count=max(len(event_ids), len(epoch.event_names), 1),
-            sampling_frequency=float(epoch.sfreq),
-            channel_info=channel_info,
-        )
-
-    def __post_init__(self) -> None:
-        if (
-            not isinstance(self.input_shape, tuple)
-            or len(self.input_shape) != 2
-            or any(not _valid_count(value) for value in self.input_shape)
-        ):
-            raise ValueError(
-                "input_shape must contain positive channel and sample counts."
-            )
-        for field_name in ("sample_count", "class_count"):
-            value = getattr(self, field_name)
-            if not _valid_count(value):
-                raise ValueError(f"{field_name} must be a positive integer.")
-        if (
-            isinstance(self.sampling_frequency, bool)
-            or not isinstance(self.sampling_frequency, (int, float))
-            or not math.isfinite(float(self.sampling_frequency))
-            or self.sampling_frequency <= 0
-        ):
-            raise ValueError("sampling_frequency must be positive and finite.")
-        object.__setattr__(self, "sampling_frequency", float(self.sampling_frequency))
-
-
-@dataclass(frozen=True, slots=True)
-class TrainingResourcePreviewResult:
-    """Typed advisory result for one exact draft request generation."""
-
-    request_generation: int
-    publication_generation: int
-    requested_batch_size: int
-    suggested_batch_size: int
-    estimated_vram_bytes: int
-    available_vram_bytes: int | None
-    risk_level: str
-    vram_known: bool
-    warning: str | None = None
-    refinement: TrainingResourceRefinement | None = None
-    receipt: TrainingResourcePreviewReceipt | None = None
-    model_parameter_estimate_reliable: bool = False
-    model_parameter_estimate_source: str = "unavailable"
-
-    def __post_init__(self) -> None:
-        _validate_generations(self.request_generation, self.publication_generation)
-        for field_name in (
-            "requested_batch_size",
-            "suggested_batch_size",
-            "estimated_vram_bytes",
-        ):
-            value = getattr(self, field_name)
-            minimum = 0 if field_name == "estimated_vram_bytes" else 1
-            if not _valid_count(value, minimum=minimum):
-                raise ValueError(f"{field_name} is invalid.")
-        if self.available_vram_bytes is not None and not _valid_count(
-            self.available_vram_bytes, minimum=0
-        ):
-            raise ValueError("available_vram_bytes is invalid.")
-        if self.suggested_batch_size > self.requested_batch_size:
-            raise ValueError("A draft resource preview cannot increase batch size.")
-        if self.risk_level not in {
-            RISK_SAFE,
-            RISK_WARNING,
-            RISK_BLOCKING,
-            RISK_UNKNOWN,
-        }:
-            raise ValueError("risk_level is invalid.")
-        if self.vram_known != (self.available_vram_bytes is not None):
-            raise ValueError("vram_known must match available_vram_bytes.")
-        if (
-            self.suggested_batch_size < self.requested_batch_size
-            and self.risk_level == RISK_SAFE
-        ):
-            raise ValueError("A safe preview cannot reduce batch size.")
-        if self.refinement is not None and (
-            self.refinement.requested_value != self.requested_batch_size
-            or self.refinement.refined_value != self.suggested_batch_size
-        ):
-            raise ValueError("Resource refinement must match the preview batch values.")
-        if self.receipt is not None and (
-            self.receipt.request_generation != self.request_generation
-            or self.receipt.publication_generation != self.publication_generation
-            or self.receipt.requested_batch_size != self.requested_batch_size
-            or self.receipt.suggested_batch_size != self.suggested_batch_size
-        ):
-            raise ValueError("Resource preview receipt must match the result.")
-        if not str(self.model_parameter_estimate_source).strip():
-            raise ValueError("model_parameter_estimate_source cannot be empty.")
-
-
-@dataclass(frozen=True, slots=True)
-class _ModelParameterMemoryEstimate:
-    """Model-memory estimate plus whether it came from a real model instance."""
-
-    bytes: int
-    source: str
-    reliable: bool
-    error_type: str | None = None
-
-
-@dataclass(frozen=True)
-class ResourcePreflightResult:
-    """Command preflight result.
-
-    ``issues`` are blocking. ``warnings`` are non-blocking but should be shown
-    by interactive UI callers before they start the expensive operation.
-    """
-
-    issues: tuple[str, ...]
-    diagnostics: dict[str, Any]
-    warnings: tuple[str, ...] = ()
-    unknowns: tuple[str, ...] = ()
-
-    @classmethod
-    def from_checks(
-        cls, diagnostics: dict[str, Any], *checks: ResourceCheckResult
-    ) -> ResourcePreflightResult:
-        """Collect component messages in their inspection order for each severity."""
-        return cls(
-            issues=tuple(check.message for check in checks if check.blocking),
-            warnings=tuple(check.message for check in checks if check.warning),
-            unknowns=tuple(
-                check.message for check in checks if check.risk_level == RISK_UNKNOWN
-            ),
-            diagnostics=diagnostics,
-        )
-
-    @property
-    def risk_level(self) -> ResourceRiskLevel:
-        """Return one deterministic aggregate risk for all checked resources."""
-        if self.issues:
-            return ResourceRiskLevel.BLOCKING
-        if self.warnings:
-            return ResourceRiskLevel.WARNING
-        if self.unknowns:
-            return ResourceRiskLevel.UNKNOWN
-
-        values = {
-            self.diagnostics.get(key)
-            for key in ("risk_level", "dataset_ram_risk_level", "vram_risk_level")
-        }
-        diagnostic_levels = {str(value) for value in values}
-        for risk_level in (
-            ResourceRiskLevel.BLOCKING,
-            ResourceRiskLevel.WARNING,
-            ResourceRiskLevel.UNKNOWN,
-        ):
-            if risk_level.value in diagnostic_levels:
-                return risk_level
-        return ResourceRiskLevel.SAFE
-
-    @property
-    def ok(self) -> bool:
-        return not self.blocking
-
-    @property
-    def blocking(self) -> bool:
-        return self.risk_level is ResourceRiskLevel.BLOCKING
-
-    @property
-    def requires_confirmation(self) -> bool:
-        return self.risk_level in {
-            ResourceRiskLevel.WARNING,
-            ResourceRiskLevel.UNKNOWN,
-        }
-
-    @property
-    def message(self) -> str:
-        messages = self.issues or (*self.warnings, *self.unknowns)
-        if messages:
-            return " ".join(messages)
-        return str(self.diagnostics.get("message") or "")
-
-    def to_view(
-        self,
-        *,
-        challenge: ResourceConfirmationChallenge | None = None,
-    ) -> ResourcePreflightView:
-        """Return the typed application-client view for this preflight."""
-        return ResourcePreflightView.create(
-            risk_level=self.risk_level.value,
-            requires_confirmation=self.requires_confirmation,
-            message=self.message,
-            issues=self.issues,
-            warnings=self.warnings,
-            unknowns=self.unknowns,
-            suggestions=tuple(
-                str(item) for item in self.diagnostics.get("suggestions", ()) or ()
-            ),
-            details=self.diagnostics,
-            challenge=challenge,
-        )
-
-    def to_diagnostics(
-        self,
-        *,
-        challenge: ResourceConfirmationChallenge | None = None,
-    ) -> dict[str, Any]:
-        """Return the sole versioned JSON-safe preflight wire contract."""
-        return self.to_view(challenge=challenge).to_diagnostics()
 
 
 class ResourceConfirmationRequiredError(ApplicationError):
@@ -768,119 +385,61 @@ class ResourceChecker:
     def get_gpu_vram_status(gpu_idx: int | None = None) -> dict[str, Any]:
         """Return CUDA memory status for a device, or unknown values."""
         try:
-            torch_module = _torch_module()
-        except Exception as exc:
-            return _gpu_status(
-                gpu_idx,
-                reason="torch_unavailable",
-                query_error_type=type(exc).__name__,
-            )
-        try:
-            cuda_available = bool(torch_module.cuda.is_available())
-        except Exception as exc:
-            return _gpu_status(
-                gpu_idx,
-                reason="cuda_availability_query_failed",
-                query_error_type=type(exc).__name__,
-            )
-        if not cuda_available:
-            return _gpu_status(
-                gpu_idx,
-                reason="cuda_not_available",
-            )
-        try:
-            device_index = 0 if gpu_idx is None else int(gpu_idx)
+            index = 0 if gpu_idx is None else int(gpu_idx)
         except (TypeError, ValueError):
-            return _gpu_status(
-                gpu_idx,
-                reason="invalid_gpu_index",
-            )
-        try:
-            device_count = int(torch_module.cuda.device_count())
-        except Exception as exc:
-            return _gpu_status(
-                device_index,
-                reason="gpu_device_query_failed",
-                query_error_type=type(exc).__name__,
-            )
-        if device_index < 0 or device_index >= device_count:
-            return _gpu_status(
-                device_index,
-                reason="invalid_gpu_index",
-                device_count=device_count,
-            )
-
-        try:
-            available, total = torch_module.cuda.mem_get_info(device_index)
-            available = int(available)
-            total = int(total)
-        except Exception as exc:
-            return _gpu_status(
-                device_index,
-                reason="gpu_memory_query_failed",
-                device_count=device_count,
-                query_error_type=type(exc).__name__,
-                torch_module=torch_module,
-            )
-        return _gpu_status(
-            device_index,
-            device_count=device_count,
-            torch_module=torch_module,
-            available=available,
-            total=total,
-        )
-
-    @staticmethod
-    def check_model_load_safe(
-        required_memory_bytes: int,
-        *,
-        device: str,
-    ) -> ResourceCheckResult:
-        """Check the selected device immediately before model materialization."""
-        selected_device = str(device or "cpu").strip().lower()
-        gpu = selected_device.startswith("cuda")
-        details: dict[str, Any] = {
-            "operation": "local_model_load",
-            "selected_device": selected_device,
-            "memory_kind": "vram" if gpu else "ram",
+            index = None
+        status: dict[str, Any] = {
+            "gpu_name": None,
+            "available_bytes": None,
+            "total_bytes": None,
+            "used_bytes": None,
+            "allocated_bytes": None,
+            "reserved_bytes": None,
+            "gpu_index": index,
+            "device_count": None,
+            "reason": None,
+            "query_error_type": None,
         }
-        gpu_idx = _gpu_index_from_device(selected_device) if gpu else None
-        if gpu:
-            memory = ResourceChecker.get_gpu_vram_status(gpu_idx)
-            details.update(memory)
-            details.setdefault("gpu_index", gpu_idx)
-        else:
-            memory = ResourceChecker.get_system_ram_status()
 
-        resource = "GPU memory" if gpu else "RAM"
-        result = _memory_check_result(
-            required_memory_bytes=required_memory_bytes,
-            memory=memory,
-            gpu=gpu,
-            requested_index=gpu_idx,
-            blocking_title=(
-                f"Local model cannot be loaded safely with available {resource}."
-            ),
-            warning_title=f"Local model loading is close to available {resource}.",
-            operation_risk=(
-                "Loading may fail with CUDA out of memory or make the "
-                "application unresponsive."
-                if gpu
-                else "Loading may exhaust system memory or make the application "
-                "unresponsive."
-            ),
-            suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
-            details=details,
-        )
-        if result.risk_level != RISK_UNKNOWN:
-            return result
-        return replace(
-            result,
-            message=(
-                f"{result.message} Local model loading remains blocked until "
-                f"{resource} can be queried again."
-            ),
-        )
+        reason = "torch_unavailable"
+        try:
+            torch = _torch_module()
+            reason = "cuda_availability_query_failed"
+            cuda = torch.cuda
+            if not cuda.is_available():
+                return {**status, "reason": "cuda_not_available"}
+            if index is None:
+                return {**status, "reason": "invalid_gpu_index"}
+            reason = "gpu_device_query_failed"
+            count = int(cuda.device_count())
+            status["device_count"] = count
+            if not 0 <= index < count:
+                return {**status, "reason": "invalid_gpu_index"}
+        except Exception as exc:
+            return {**status, "reason": reason, "query_error_type": type(exc).__name__}
+
+        # A failed free-memory query still permits device diagnostics.
+        try:
+            available, total = map(int, cuda.mem_get_info(index))
+            status.update(
+                available_bytes=available,
+                total_bytes=total,
+                used_bytes=max(total - available, 0),
+            )
+        except Exception as exc:
+            status.update(
+                reason="gpu_memory_query_failed", query_error_type=type(exc).__name__
+            )
+        try:
+            status["allocated_bytes"] = int(cuda.memory_allocated(index))
+            status["reserved_bytes"] = int(cuda.memory_reserved(index))
+        except Exception:
+            logger.debug(
+                "CUDA memory counters unavailable for device %s", index, exc_info=True
+            )
+        with suppress(Exception):
+            status["gpu_name"] = str(cuda.get_device_name(index))
+        return status
 
     @staticmethod
     def check_training_config_safe(
@@ -888,29 +447,22 @@ class ResourceChecker:
         training_option: Any,
     ) -> ResourceCheckResult:
         """Check a current training estimate against freshly queried VRAM."""
-        if training_option is None:
+        if _uses_cpu(training_option):
+            missing = training_option is None
             return ResourceCheckResult(
-                required_memory_bytes=None,
+                required_memory_bytes=None if missing else 0,
                 available_memory_bytes=None,
                 total_memory_bytes=None,
                 used_memory_bytes=None,
-                risk_level=RISK_UNKNOWN,
+                risk_level=RISK_UNKNOWN if missing else RISK_SAFE,
                 message=(
                     "Unable to estimate GPU memory before training settings are saved."
+                    if missing
+                    else "CPU training selected; GPU memory check is not required."
                 ),
-                suggestions=(),
-                details={"uses_cpu": True, "reason": "missing_training_option"},
-            )
-        if _uses_cpu(training_option):
-            return ResourceCheckResult(
-                required_memory_bytes=0,
-                available_memory_bytes=None,
-                total_memory_bytes=None,
-                used_memory_bytes=None,
-                risk_level=RISK_SAFE,
-                message="CPU training selected; GPU memory check is not required.",
-                suggestions=(),
-                details={"uses_cpu": True},
+                details={"uses_cpu": True, "reason": "missing_training_option"}
+                if missing
+                else {"uses_cpu": True},
             )
 
         estimate = {
@@ -997,15 +549,13 @@ def check_training_resource_preflight(
 def check_import_resource_preflight(paths: Iterable[str]) -> ResourcePreflightResult:
     """Return resource issues before loading EEG or label payloads into memory."""
     result = ResourceChecker.check_dataset_load_safe(paths)
-    diagnostics = result.to_diagnostics()
-    diagnostics.update(
-        {
-            "path_count": result.details.get("path_count", 0),
-            "file_bytes": result.details.get("file_bytes", 0),
-            "estimated_ram_working_set_bytes": result.required_memory_bytes,
-            "available_ram_bytes": result.available_memory_bytes,
-        }
-    )
+    diagnostics = {
+        **result.to_diagnostics(),
+        "path_count": result.details.get("path_count", 0),
+        "file_bytes": result.details.get("file_bytes", 0),
+        "estimated_ram_working_set_bytes": result.required_memory_bytes,
+        "available_ram_bytes": result.available_memory_bytes,
+    }
     return ResourcePreflightResult.from_checks(diagnostics, result)
 
 
@@ -1014,216 +564,51 @@ def check_model_load_resource_preflight(
     required_memory_bytes: int,
     device: str,
 ) -> ResourcePreflightResult:
-    """Return final selected-device admission before local model loading."""
-    result = ResourceChecker.check_model_load_safe(
-        required_memory_bytes,
-        device=device,
+    """Check the selected device immediately before model materialization."""
+    selected_device = str(device or "cpu").strip().lower()
+    gpu = selected_device.startswith("cuda")
+    details: dict[str, Any] = {
+        "operation": "local_model_load",
+        "selected_device": selected_device,
+        "memory_kind": "vram" if gpu else "ram",
+    }
+    gpu_idx = _gpu_index_from_device(selected_device) if gpu else None
+    if gpu:
+        memory = ResourceChecker.get_gpu_vram_status(gpu_idx)
+        details.update(memory)
+        details.setdefault("gpu_index", gpu_idx)
+    else:
+        memory = ResourceChecker.get_system_ram_status()
+
+    resource = "GPU memory" if gpu else "RAM"
+    result = _memory_check_result(
+        required_memory_bytes=required_memory_bytes,
+        memory=memory,
+        gpu=gpu,
+        requested_index=gpu_idx,
+        blocking_title=(
+            f"Local model cannot be loaded safely with available {resource}."
+        ),
+        warning_title=f"Local model loading is close to available {resource}.",
+        operation_risk=(
+            "Loading may fail with CUDA out of memory or make the "
+            "application unresponsive."
+            if gpu
+            else "Loading may exhaust system memory or make the application "
+            "unresponsive."
+        ),
+        suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
+        details=details,
     )
+    if result.risk_level == RISK_UNKNOWN:
+        result = replace(
+            result,
+            message=(
+                f"{result.message} Local model loading remains blocked until "
+                f"{resource} can be queried again."
+            ),
+        )
     return ResourcePreflightResult.from_checks(result.to_diagnostics(), result)
-
-
-def estimate_training_resources(
-    datasets: Iterable[Any],
-    option: Any,
-    *,
-    model_holder: Any | None = None,
-) -> dict[str, Any]:
-    """Estimate CPU and GPU working-set sizes for selected training datasets."""
-    owned_work_checkpoint("Reading training preview datasets")
-    dataset_list = list(datasets or [])
-    dataset_bytes = 0
-    peak_input_batch_bytes = 0
-    peak_validation_batch_bytes = 0
-    peak_batch_samples = 0
-    # Folds share epochs but have independent masks. Keep the owner alive
-    # during this estimate so distinct temporary epochs cannot reuse an id.
-    epoch_sizes: dict[int, tuple[Any, int, int]] = {}
-    batch_size = max(_positive_int(getattr(option, "bs", None), default=1), 1)
-    repeat_count = max(
-        _positive_int(getattr(option, "repeat_num", None), default=1),
-        1,
-    )
-    class_count = 1
-    model_args: dict[str, Any] | None = None
-
-    for dataset_index, dataset in enumerate(dataset_list):
-        owned_work_checkpoint(
-            "Reading training preview dataset "
-            f"{dataset_index + 1} of {len(dataset_list)}",
-            completed=dataset_index,
-            total=len(dataset_list),
-        )
-        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
-        if epoch_data is None:
-            continue
-        if model_holder is not None and model_args is None:
-            args = read_optional_resource_input(epoch_data, "get_model_args")
-            if isinstance(args, dict):
-                model_args = dict(args)
-        key = id(epoch_data)
-        if key not in epoch_sizes:
-            data = read_optional_resource_input(epoch_data, "get_data")
-            labels = read_optional_resource_input(epoch_data, "get_label_list")
-            dataset_bytes += _nbytes(data) + _nbytes(labels)
-            class_count = max(class_count, _epoch_class_count(epoch_data, labels))
-            epoch_sizes[key] = (
-                epoch_data,
-                max(_first_dim(data), 1),
-                _per_sample_tensor_bytes(data),
-            )
-        _, n_samples, per_sample_gpu_bytes = epoch_sizes[key]
-        train_count = _mask_count(getattr(dataset, "train_mask", None), n_samples)
-        val_count = max(
-            _mask_count(getattr(dataset, "val_mask", None), n_samples),
-            _mask_count(getattr(dataset, "test_mask", None), n_samples),
-        )
-        train_batch_samples = min(batch_size, max(train_count, 1))
-        validation_batch_samples = min(batch_size, max(val_count, 1))
-        peak_input_batch_bytes = max(
-            peak_input_batch_bytes,
-            per_sample_gpu_bytes * train_batch_samples,
-        )
-        peak_validation_batch_bytes = max(
-            peak_validation_batch_bytes,
-            per_sample_gpu_bytes * validation_batch_samples,
-        )
-        peak_batch_samples = max(
-            peak_batch_samples,
-            train_batch_samples,
-            validation_batch_samples,
-        )
-
-    gpu = _estimate_gpu_working_set(
-        model_holder=model_holder,
-        model_args=model_args or {},
-        optimizer=getattr(option, "optim", None),
-        peak_batch_bytes=max(peak_input_batch_bytes, peak_validation_batch_bytes),
-        peak_batch_samples=peak_batch_samples,
-        class_count=class_count,
-    )
-    model_parameter_bytes = gpu["model_parameter_bytes"]
-    fold_count = len(dataset_list)
-    training_record_count = fold_count * repeat_count
-    dataset_ram_working_set_bytes = int(
-        dataset_bytes * TRAINING_RAM_WORKING_SET_MULTIPLIER
-    )
-    retained_model_bytes = model_parameter_bytes * training_record_count
-    retained_gradient_bytes = (
-        model_parameter_bytes
-        * TRAINING_RETAINED_GRADIENT_COPIES
-        * training_record_count
-    )
-    retained_optimizer_state_bytes = (
-        gpu["optimizer_state_bytes"] * training_record_count
-    )
-    retained_checkpoint_bytes = (
-        model_parameter_bytes * TRAINING_BEST_CHECKPOINT_COPIES * training_record_count
-    )
-    retained_training_record_bytes = int(
-        retained_model_bytes
-        + retained_gradient_bytes
-        + retained_optimizer_state_bytes
-        + retained_checkpoint_bytes
-    )
-    estimated_ram_before_margin = int(
-        dataset_ram_working_set_bytes + retained_training_record_bytes
-    )
-    estimated_ram = int(estimated_ram_before_margin * TRAINING_RAM_SAFETY_MARGIN)
-    return {
-        "dataset_count": len(dataset_list),
-        "fold_count": fold_count,
-        "repeat_count": repeat_count,
-        "training_record_count": training_record_count,
-        "folds_repeats_concurrent": False,
-        "peak_execution_scope": "one_fold_one_repeat_one_batch",
-        "dataset_bytes": int(dataset_bytes),
-        "dataset_ram_working_set_bytes": dataset_ram_working_set_bytes,
-        "retained_model_bytes": int(retained_model_bytes),
-        "retained_gradient_bytes": int(retained_gradient_bytes),
-        "retained_optimizer_state_bytes": int(retained_optimizer_state_bytes),
-        "retained_checkpoint_bytes": int(retained_checkpoint_bytes),
-        "retained_training_record_bytes": retained_training_record_bytes,
-        "training_best_checkpoint_copies": TRAINING_BEST_CHECKPOINT_COPIES,
-        "training_retained_gradient_copies": TRAINING_RETAINED_GRADIENT_COPIES,
-        "estimated_ram_before_margin_bytes": estimated_ram_before_margin,
-        "estimated_ram_working_set_bytes": estimated_ram,
-        "training_ram_safety_margin": TRAINING_RAM_SAFETY_MARGIN,
-        "ram_formula": (
-            "(dataset_working_set + fold_repeat_records * "
-            "(model + gradient + optimizer_states + best_checkpoints)) * "
-            "safety_margin"
-        ),
-        "peak_input_batch_bytes": int(peak_input_batch_bytes),
-        "peak_validation_batch_bytes": int(peak_validation_batch_bytes),
-        "batch_size": int(batch_size),
-        **gpu,
-    }
-
-
-def _estimate_gpu_working_set(
-    *,
-    model_holder: Any | None,
-    model_args: dict[str, Any],
-    optimizer: Any,
-    peak_batch_bytes: int,
-    peak_batch_samples: int,
-    class_count: int,
-) -> dict[str, Any]:
-    """Apply the same VRAM formula to draft dimensions and materialized splits."""
-    owned_work_checkpoint("Estimating training preview model parameters")
-    model_estimate = _estimate_model_parameter_memory(model_holder, model_args)
-    owned_work_checkpoint("Training preview model parameters ready")
-    model_parameter_bytes = model_estimate.bytes
-    gradient_bytes = model_parameter_bytes
-    optimizer_state_multiplier = _optimizer_state_multiplier(optimizer)
-    optimizer_state_bytes = int(model_parameter_bytes * optimizer_state_multiplier)
-    # Final evaluation creates a second model while the archived training model
-    # and optimizer still exist. Folds and repeats themselves execute serially.
-    evaluation_model_bytes = model_parameter_bytes
-    activation_factor = model_activation_factor(model_holder)
-    activation_bytes = int(peak_batch_bytes * activation_factor)
-    logits_bytes = int(
-        peak_batch_samples * class_count * TRAINING_INPUT_DTYPE_BYTES * 3
-    )
-    estimated_gpu_before_margin = int(
-        model_parameter_bytes
-        + gradient_bytes
-        + optimizer_state_bytes
-        + evaluation_model_bytes
-        + peak_batch_bytes
-        + activation_bytes
-        + logits_bytes
-        + TRAINING_RUNTIME_WORKSPACE_BYTES
-    )
-    estimated_gpu = int(estimated_gpu_before_margin * VRAM_SAFETY_MARGIN)
-    return {
-        "peak_batch_bytes": int(peak_batch_bytes),
-        "peak_batch_samples": int(peak_batch_samples),
-        "model_parameter_bytes": int(model_parameter_bytes),
-        "model_parameter_estimate_source": model_estimate.source,
-        "model_parameter_estimate_reliable": model_estimate.reliable,
-        "model_parameter_estimate_error": model_estimate.error_type,
-        "gradient_bytes": int(gradient_bytes),
-        "optimizer_state_bytes": int(optimizer_state_bytes),
-        "optimizer_state_multiplier": float(optimizer_state_multiplier),
-        "evaluation_model_bytes": int(evaluation_model_bytes),
-        "activation_bytes": int(activation_bytes),
-        "activation_factor": float(activation_factor),
-        "logits_bytes": int(logits_bytes),
-        "runtime_workspace_bytes": TRAINING_RUNTIME_WORKSPACE_BYTES,
-        "class_count": int(class_count),
-        "training_dtype": "float32",
-        "training_dtype_bytes": TRAINING_INPUT_DTYPE_BYTES,
-        "mixed_precision_applied": False,
-        "estimated_gpu_before_margin_bytes": estimated_gpu_before_margin,
-        "estimated_gpu_batch_working_set_bytes": estimated_gpu,
-        "vram_safety_margin": VRAM_SAFETY_MARGIN,
-        "vram_formula": (
-            "(parameters + gradients + optimizer_states + evaluation_model + "
-            "peak_batch + activations + logits + runtime_workspace) * "
-            "safety_margin"
-        ),
-    }
 
 
 def preview_training_resources(
@@ -1256,29 +641,7 @@ def preview_training_resources(
             warning=None,
         )
 
-    owned_work_checkpoint("Preparing training resource estimate")
-    channels, samples = context.input_shape
-    batch_samples = min(request.batch_size, context.sample_count)
-    owned_work_checkpoint("Estimating training resource working set")
-    model_args: dict[str, Any] = {
-        "channels": channels,
-        "samples": samples,
-        "n_classes": context.class_count,
-        "sfreq": context.sampling_frequency,
-    }
-    if context.channel_info is not None:
-        model_args["chs_info"] = context.channel_info
-    estimate = _estimate_gpu_working_set(
-        model_holder=model_holder,
-        model_args=model_args,
-        optimizer=request.optimizer,
-        peak_batch_bytes=batch_samples
-        * channels
-        * samples
-        * TRAINING_INPUT_DTYPE_BYTES,
-        peak_batch_samples=batch_samples,
-        class_count=context.class_count,
-    )
+    estimate = estimate_draft_working_set(request, context, model_holder)
     owned_work_checkpoint("Training resource working set ready")
     estimated_vram = int(estimate["estimated_gpu_batch_working_set_bytes"])
     gpu_index = _gpu_index_from_device(request.device)
@@ -1300,7 +663,7 @@ def preview_training_resources(
         else:
             risk_level = RISK_SAFE
         if risk_level != RISK_SAFE:
-            suggested_batch = _suggest_batch_size(
+            suggested_batch = suggest_batch_size(
                 request.batch_size, estimate, warning_budget
             )
 
@@ -1333,33 +696,6 @@ def preview_training_resources(
             estimate.get("model_parameter_estimate_source") or "unavailable"
         ),
     )
-
-
-def _suggest_batch_size(
-    batch_size: int, estimate: Mapping[str, Any], warning_budget: int
-) -> int:
-    """Try smaller powers of two, keeping the model and optimizer cost fixed."""
-    peak_samples = max(int(estimate.get("peak_batch_samples") or 1), 1)
-    variable_before_margin = sum(
-        int(estimate.get(key) or 0)
-        for key in ("peak_batch_bytes", "activation_bytes", "logits_bytes")
-    )
-    before_margin = int(estimate.get("estimated_gpu_before_margin_bytes") or 0)
-    fixed_before_margin = max(before_margin - variable_before_margin, 0)
-    variable_per_sample = variable_before_margin / peak_samples
-    candidate = 1 << (batch_size.bit_length() - 1)
-    if candidate == batch_size:
-        candidate //= 2
-    candidate = max(candidate, 1)
-    while candidate > 1:
-        owned_work_checkpoint("Refining preview batch size")
-        candidate_estimate = math.ceil(
-            (fixed_before_margin + variable_per_sample * candidate) * VRAM_SAFETY_MARGIN
-        )
-        if candidate_estimate < warning_budget:
-            break
-        candidate //= 2
-    return candidate
 
 
 def available_ram_bytes() -> int | None:
@@ -1493,52 +829,6 @@ def _resource_message(
     return "\n".join(lines)
 
 
-def _gpu_status(
-    gpu_idx: Any,
-    *,
-    reason: str | None = None,
-    available: int | None = None,
-    total: int | None = None,
-    device_count: int | None = None,
-    query_error_type: str | None = None,
-    torch_module: Any | None = None,
-) -> dict[str, Any]:
-    """Keep device details even when the free-memory query failed."""
-    try:
-        device_index = 0 if gpu_idx is None else int(gpu_idx)
-    except (TypeError, ValueError):
-        device_index = None
-    gpu_name = None
-    allocated = None
-    reserved = None
-    if torch_module is not None and device_index is not None:
-        try:
-            allocated = int(torch_module.cuda.memory_allocated(device_index))
-            reserved = int(torch_module.cuda.memory_reserved(device_index))
-        except Exception:
-            logger.debug(
-                "CUDA allocated/reserved memory query failed for device %s",
-                device_index,
-                exc_info=True,
-            )
-        with suppress(Exception):
-            gpu_name = str(torch_module.cuda.get_device_name(device_index))
-    return {
-        "gpu_name": gpu_name,
-        "available_bytes": available,
-        "total_bytes": total,
-        "used_bytes": None
-        if total is None or available is None
-        else max(total - available, 0),
-        "allocated_bytes": allocated,
-        "reserved_bytes": reserved,
-        "gpu_index": device_index,
-        "device_count": device_count,
-        "reason": reason,
-        "query_error_type": query_error_type,
-    }
-
-
 def _gpu_memory_unavailable_message(reason: str, gpu_idx: int | None) -> str:
     if reason == "cuda_not_available":
         return "Unable to estimate GPU memory because CUDA is not available."
@@ -1580,164 +870,6 @@ def training_gpu_index(option: Any) -> int | None:
         return None if value is None else int(value)
     except (TypeError, ValueError):
         return None
-
-
-def read_optional_resource_input(obj: Any, method_name: str) -> Any:
-    """Read an optional resource estimate or fingerprint input when available."""
-    method = getattr(obj, method_name, None)
-    if not callable(method):
-        return None
-    try:
-        return method()
-    except Exception:
-        return None
-
-
-def _nbytes(value: Any) -> int:
-    try:
-        return max(int(getattr(value, "nbytes", 0)), 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _first_dim(value: Any) -> int:
-    shape = getattr(value, "shape", None)
-    if not shape:
-        return 0
-    try:
-        return max(int(shape[0]), 0)
-    except (TypeError, ValueError, IndexError):
-        return 0
-
-
-def _positive_int(value: Any, *, default: int) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return number if number > 0 else default
-
-
-def _per_sample_tensor_bytes(data: Any) -> int:
-    shape = getattr(data, "shape", None)
-    if shape and len(shape) > 1:
-        elements = 1
-        try:
-            for dim in shape[1:]:
-                elements *= max(int(dim), 1)
-            return int(elements * TRAINING_INPUT_DTYPE_BYTES)
-        except (TypeError, ValueError):
-            pass
-    n_samples = max(_first_dim(data), 1)
-    return int(_nbytes(data) / n_samples)
-
-
-def _mask_count(mask: Any, fallback: int) -> int:
-    if mask is None:
-        return fallback
-    try:
-        return max(int(sum(mask)), 0)
-    except TypeError:
-        try:
-            return max(int(mask.sum()), 0)
-        except Exception:
-            return fallback
-
-
-def _class_count(labels: Any) -> int:
-    shape = getattr(labels, "shape", None)
-    if shape and len(shape) > 1:
-        try:
-            return max(int(shape[-1]), 1)
-        except (TypeError, ValueError, IndexError):
-            pass
-    try:
-        unique = set(islice(iter(labels), CLASS_COUNT_SCAN_LIMIT))
-        return max(len(unique), 1)
-    except Exception:
-        logger.debug("Label class-count scan failed", exc_info=True)
-    return 1
-
-
-def _epoch_class_count(epoch_data: Any, labels: Any) -> int:
-    reported = read_optional_resource_input(epoch_data, "get_label_number")
-    try:
-        if int(reported) > 0:
-            return int(reported)
-    except (TypeError, ValueError):
-        pass
-    label_map = getattr(epoch_data, "label_map", None)
-    if label_map is not None:
-        try:
-            if len(label_map) > 0:
-                return len(label_map)
-        except (TypeError, ValueError):
-            pass
-    return _class_count(labels)
-
-
-def model_parameter_size(parameters: Iterable[Any]) -> int:
-    """Count parameter bytes for both training and saliency preflight."""
-    return sum(int(p.numel()) * int(p.element_size()) for p in parameters)
-
-
-def _estimate_model_parameter_memory(
-    model_holder: Any | None,
-    args: dict[str, Any],
-) -> _ModelParameterMemoryEstimate:
-    if model_holder is None:
-        return _ModelParameterMemoryEstimate(
-            bytes=MODEL_PARAMETER_FALLBACK_BYTES,
-            source="unavailable",
-            reliable=False,
-        )
-    try:
-        owned_work_checkpoint("Instantiating training preview model")
-        model = model_holder.get_model(args)
-        owned_work_checkpoint("Reading training preview model parameters")
-        total = model_parameter_size(model.parameters())
-        with suppress(Exception):
-            model.cpu()
-        del model
-        owned_work_checkpoint("Training preview model estimate ready")
-        return _ModelParameterMemoryEstimate(
-            bytes=max(total, 0),
-            source="instantiated",
-            reliable=True,
-        )
-    except Exception as exc:
-        return _ModelParameterMemoryEstimate(
-            bytes=MODEL_PARAMETER_FALLBACK_BYTES,
-            source="fallback",
-            reliable=False,
-            error_type=type(exc).__name__,
-        )
-
-
-def _optimizer_state_multiplier(optim: Any) -> float:
-    name = str(getattr(optim, "__name__", optim) or "").lower()
-    if "adam" in name:
-        return 2.0
-    if "sgd" in name:
-        return 1.0
-    return 1.5
-
-
-def model_activation_factor(model_holder: Any | None) -> float:
-    """Look up the activation multiplier by model identity or factory name."""
-    target_model = getattr(model_holder, "target_model", None)
-    name = " ".join(
-        str(value or "")
-        for value in (
-            getattr(model_holder, "model_id", None),
-            getattr(model_holder, "display_name", None),
-            getattr(target_model, "__name__", ""),
-        )
-    ).lower()
-    for key, factor in MODEL_ACTIVATION_FACTORS.items():
-        if key in name:
-            return factor
-    return DEFAULT_ACTIVATION_FACTOR
 
 
 def _format_bytes(value: int | float) -> str:
