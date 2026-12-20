@@ -46,29 +46,14 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.capture_human_like_product_walkthrough import (
-    REQUIRED_PHASES,
-    SCREENSHOT_NAMES,
-    _assert_assistant_dock_rendered,
-    _assert_main_navigation_rendered,
-    _assert_right_panels_rendered,
-    _assert_step_navigation_rendered,
-    _data_import_visual_evidence_failures,
-    _grab_widget_to_path,
     _required_command_payload,
-    _use_native_window_capture,
-    build_pass_fail_summary,
-    build_ui_quality_review,
-    build_workflow_contract_failures,
-    capture_named,
     claim_boundary,
     dataset_page_geometry,
     finalize_walkthrough_after_close,
-    forbidden_visible_text,
-    is_nearly_black,
     publish_artifact_run,
     settle_window_geometry_for_capture,
-    visible_widget_snapshot,
 )
+from scripts.validation.human_like_walkthrough import rendering, report
 from scripts.validation.human_like_walkthrough.capture import (
     isolated_assistant_settings,
 )
@@ -82,6 +67,8 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_PROCESSING_REQUEST,
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
+    REQUIRED_PHASES,
+    SCREENSHOT_NAMES,
 )
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
@@ -106,6 +93,28 @@ from scripts.validation.human_like_walkthrough.readiness import (
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
+)
+from scripts.validation.human_like_walkthrough.readiness import (
+    frame_readiness_payload,
+    is_nearly_black,
+    png_frame_is_nonblank,
+)
+from scripts.validation.human_like_walkthrough.rendering import (
+    _assert_assistant_dock_rendered,
+    _assert_main_navigation_rendered,
+    _assert_right_panels_rendered,
+    _assert_step_navigation_rendered,
+    _grab_widget_to_path,
+    _use_native_window_capture,
+    capture_named,
+    visible_widget_snapshot,
+)
+from scripts.validation.human_like_walkthrough.report import (
+    _data_import_visual_evidence_failures,
+    build_pass_fail_summary,
+    build_ui_quality_review,
+    build_workflow_contract_failures,
+    forbidden_visible_text,
 )
 from scripts.validation.human_like_walkthrough.resources import (
     _ru_maxrss_kb,
@@ -170,7 +179,7 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     monkeypatch, tmp_path_factory, capture_fails, nested
 ) -> None:
     # Leave room for the real repository/revision cache hierarchy on Windows.
-    tmp_path = tmp_path_factory.mktemp("as")
+    tmp_path = publication_io_path(tmp_path_factory.mktemp("as"))
     host_path = tmp_path / "host" / "settings.json"
     legacy_path = tmp_path / "legacy-settings.json"
     assert LLMConfig().save_to_file(str(host_path))
@@ -1026,7 +1035,7 @@ def test_capture_named_settles_layout_before_recording(
     qtbot.addWidget(widget)
     widget.resize(420, 760)
     widget.show()
-    capture = walkthrough_module.capture_widget
+    capture = rendering.capture_widget
     calls: list[str] = []
 
     def relayout():
@@ -1039,7 +1048,7 @@ def test_capture_named_settles_layout_before_recording(
         assert widget.text() == "Walkthrough screenshot"
         return capture(target, path)
 
-    monkeypatch.setattr(walkthrough_module, "capture_widget", record)
+    monkeypatch.setattr(rendering, "capture_widget", record)
     QTimer.singleShot(0, relayout)
     readiness = {}
     result = capture_named(
@@ -1150,7 +1159,7 @@ def test_live_review_rejects_invalid_frame_measurements(tmp_path, field, damage)
     image = Image.new("RGB", (100, 40))
     ImageDraw.Draw(image).rectangle((20, 10, 80, 30), fill="white")
     image.save(screenshot)
-    readiness = walkthrough_module.frame_readiness_payload(
+    readiness = frame_readiness_payload(
         changed_pixel_ratio=0.01, required_regions=["main navigation"]
     )
 
@@ -1251,7 +1260,7 @@ def capture_dock(qtbot, monkeypatch, tmp_path):
             assert widget in (window, dock)
             return composed if widget is window else direct
 
-        monkeypatch.setattr(walkthrough_module, "_grab_capture_surface", read_surface)
+        monkeypatch.setattr(rendering, "_grab_capture_surface", read_surface)
         assert direct.toImage().pixelColor(0, 0) == QColor(direct_color)
         output = tmp_path / "dock.png"
         _grab_widget_to_path(dock, output)
@@ -1474,9 +1483,7 @@ def _paint_root(qtbot, *, size: tuple[int, int] | None = None) -> QWidget:
 
 
 def _check_painted(root: QWidget, frame: Path, control: QWidget, name: str) -> None:
-    walkthrough_module._assert_text_controls_rendered(
-        root, frame, [control], surface_name=name
-    )
+    rendering._assert_text_controls_rendered(root, frame, [control], surface_name=name)
 
 
 @pytest.mark.parametrize(
@@ -1519,11 +1526,9 @@ def test_unwrapped_label_probe_uses_widget_logical_font_metrics(
     def reject_device_independent_layout(*_args, **_kwargs):
         raise AssertionError("unwrapped labels must use the widget's logical metrics")
 
-    monkeypatch.setattr(
-        walkthrough_module, "QTextLayout", reject_device_independent_layout
-    )
+    monkeypatch.setattr(rendering, "QTextLayout", reject_device_independent_layout)
 
-    probes = walkthrough_module._label_text_line_probes(
+    probes = rendering._label_text_line_probes(
         label,
         label.text(),
         surface_name="Aligned interpretation summary",
@@ -1704,7 +1709,7 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
     panel = ready_chat
     complete = _save_grab(panel, tmp_path / SCREENSHOT_NAMES["assistant_empty"])
     with patch.object(Image, "open", wraps=Image.open) as decoded:
-        regions = walkthrough_module._assert_capture_frame_rendered(panel, complete)
+        regions = rendering._assert_capture_frame_rendered(panel, complete)
     assert regions == ["Assistant composer", "Assistant activity", "Assistant feedback"]
     decoded.assert_called_once_with(complete)
 
@@ -1786,7 +1791,7 @@ def test_publishing_preserves_references_to_a_sibling_capture(tmp_path):
     staging = tmp_path / "run"
     destination = tmp_path / "current"
     sibling = str(tmp_path / "run-original" / "source.fif")
-    result = walkthrough_module._relocate_artifact_payload(
+    result = report.relocate_artifact_payload(
         {"directory": str(staging), "paths": [str(staging / "frame.png"), sibling]},
         staging,
         destination,
@@ -2185,22 +2190,41 @@ def test_saved_split_evidence_matches_the_epoch_state(recorded_workflow, field, 
     assert _workflow_rejects(phase, "split")
 
 
-def test_workflow_contract_requires_observed_training_completion() -> None:
-    phases = [
-        {
-            "phase": "training_readiness",
-            "workflow_state": {"training": {"finished_run_count": 1}},
-            "notes": {
-                "training": {"command": "configure_training", "ok": True},
-                "train": {"command": "train", "ok": True},
-                "training_wait": {"completed": False},
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert "training_readiness did not observe training completion" in failures
+@pytest.mark.parametrize(
+    "section,field,invalid,reason",
+    [
+        ("training_wait", "completed", False, "observe training completion"),
+        ("training_wait", "completed", "false", "observe training completion"),
+        ("training_wait", "finished_run_count", 2, "observe training completion"),
+        ("training_wait", "finished_run_count", True, "observe training completion"),
+        ("training", "finished_run_count", True, "finish a training run"),
+        ("training", "finished_run_count", -1, "finish a training run"),
+        ("training", "is_running", True, "finish a training run"),
+        ("dataset", "available", "false", "materialize training datasets"),
+        ("dataset", "split_materialized", 1, "publish the materialized split"),
+    ],
+)
+def test_workflow_contract_requires_observed_training_completion(
+    section, field, invalid, reason
+):
+    wait = {"completed": True, "finished_run_count": 1}
+    state = {
+        "dataset": {"available": True, "split_materialized": True},
+        "training": {"finished_run_count": 1, "is_running": False},
+    }
+    phase = {
+        "phase": "training_readiness",
+        "workflow_state": state,
+        "notes": {
+            "training": {"command": "configure_training", "ok": True},
+            "train": {"command": "train", "ok": True},
+            "training_wait": wait,
+        },
+    }
+    assert not _workflow_rejects(phase, "training_readiness")
+    observed = wait if section == "training_wait" else state[section]
+    observed[field] = invalid
+    assert _workflow_rejects(phase, reason)
 
 
 def test_cpu_isolation_applies_only_to_the_walkthrough_command(monkeypatch):
@@ -2254,7 +2278,7 @@ def test_frame_visibility_at_capture_and_artifact_readback(
 
     assert is_nearly_black(path) is (not nonblank)
     saved = walkthrough_module.inspect_screenshot_artifact(
-        path, measure_nonblank=walkthrough_module.png_frame_is_nonblank
+        path, measure_nonblank=png_frame_is_nonblank
     )
     assert saved["nonblank"] is nonblank
 
@@ -2291,7 +2315,7 @@ def test_published_pixel_review_uses_the_same_bytes_as_the_digest(
         "screenshots": {key: str(screenshot)},
         "ui_quality_review": {"screenshot_review": [row]},
     }
-    valid, reason = walkthrough_module._validate_published_screenshots(payload)
+    valid, reason = report._validate_published_screenshots(payload)
     assert not valid
     assert "pixel evidence" in reason
     assert not is_nearly_black(screenshot)
@@ -2308,7 +2332,7 @@ def test_region_content_gate_rejects_ninety_nine_percent_blank_two_line_frame(
     image.save(path)
 
     with pytest.raises(RuntimeError, match="foreground coverage"):
-        walkthrough_module._assert_region_foreground_content(
+        rendering._assert_region_foreground_content(
             path,
             (0, 0, 640, 480),
             surface_name="Assistant content",
@@ -2332,9 +2356,7 @@ def test_diagonal_glyphs_remain_distinct_at_foreground_threshold(
         else nullcontext()
     )
     with expectation:
-        walkthrough_module._assert_region_foreground_content(
-            path, bounds, surface_name="Glyphs"
-        )
+        rendering._assert_region_foreground_content(path, bounds, surface_name="Glyphs")
 
 
 @pytest.mark.parametrize("retired", [False, True])

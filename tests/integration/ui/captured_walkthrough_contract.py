@@ -8,19 +8,23 @@ import shutil
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from PIL import Image
 
+from scripts.validation.capture_artifacts import publication_io_path
 from scripts.validation.capture_human_like_product_walkthrough import (
     DEFAULT_OUTPUT_DIR,
-    _relocate_artifact_payload,
-    build_table_geometry_review,
-    build_workflow_contract_failures,
     publish_artifact_run,
-    validate_walkthrough_payload,
 )
 from scripts.validation.human_like_walkthrough import validation as reviews
+from scripts.validation.human_like_walkthrough.report import (
+    build_table_geometry_review,
+    build_workflow_contract_failures,
+    relocate_artifact_payload,
+    validate_walkthrough_payload,
+)
 
 
 @pytest.fixture(scope="module")
@@ -61,17 +65,25 @@ def test_capture_rejects_edited_observations_even_when_the_verdict_is_unchanged(
     assert not ok and "observations changed" in reason
 
 
+@pytest.fixture
+def publication_dir(tmp_path):
+    # The backup includes nested training outputs. Cleanup needs the same
+    # long-path support as publication on Windows.
+    with TemporaryDirectory(dir=publication_io_path(tmp_path)) as directory:
+        yield Path(directory)
+
+
 @pytest.mark.parametrize("edited", [False, True])
 def test_verified_capture_atomically_replaces_previous_directory(
-    captured_run, tmp_path, edited
+    captured_run, publication_dir, edited
 ):
-    staging = tmp_path / "staging"
-    latest = tmp_path / "latest"
-    shutil.copytree(DEFAULT_OUTPUT_DIR, latest)
+    staging = publication_dir / "staging"
+    latest = publication_dir / "latest"
+    for target in (latest, staging):
+        shutil.copytree(publication_io_path(DEFAULT_OUTPUT_DIR), target)
     (latest / "obsolete.png").write_bytes(b"previous run")
-    shutil.copytree(DEFAULT_OUTPUT_DIR, staging)
     recorded_directory = Path(next(iter(captured_run["screenshots"].values()))).parent
-    record = _relocate_artifact_payload(captured_run, recorded_directory, staging)
+    record = relocate_artifact_payload(captured_run, recorded_directory, staging)
     if edited:
         phase = next(
             row for row in record["phases"] if row["phase"] == "assistant_runtime_ready"
@@ -97,7 +109,7 @@ def test_verified_capture_atomically_replaces_previous_directory(
         return
     assert published == latest, record.get("failure_reason")
     assert not (latest / "obsolete.png").exists()
-    (previous,) = tmp_path.glob(".latest-backup-*/previous/obsolete.png")
+    (previous,) = publication_dir.glob(".latest-backup-*/previous/obsolete.png")
     assert previous.read_bytes() == b"previous run"
     saved = json.loads(
         (latest / "human-like-walkthrough.json").read_text(encoding="utf-8")
@@ -111,181 +123,120 @@ def test_verified_capture_atomically_replaces_previous_directory(
     assert not valid and "outside the published run" in reason
 
 
+def _mutations(review, *cases):
+    """Each altered observation runs against the specific reviewer that must reject it."""
+    for phase, field, invalid in cases:
+        yield pytest.param(review, phase, field, invalid, id=f"{phase}-{field}")
+
+
 @pytest.mark.parametrize(
     ("review", "phase", "field", "invalid"),
     [
-        (
+        *_mutations(
             reviews.build_assistant_signal_path_review,
-            "normal_message",
-            "assistant_signal_path.direct_chat_controller_injection",
-            True,
+            (
+                "normal_message",
+                "assistant_signal_path.direct_chat_controller_injection",
+                True,
+            ),
+            ("normal_message", "assistant_signal_path.qt_signal_path", False),
         ),
-        (
-            reviews.build_assistant_signal_path_review,
-            "normal_message",
-            "assistant_signal_path.qt_signal_path",
-            False,
-        ),
-        (
+        *_mutations(
             reviews.build_assistant_runtime_contract_review,
-            "runtime_loading",
-            "assistant_runtime.send_button_enabled",
-            True,
+            ("runtime_loading", "assistant_runtime.send_button_enabled", True),
+            ("runtime_failed", "assistant_runtime.panel_processing", True),
+            ("runtime_failed", "assistant_runtime.retry_action_visible", False),
+            ("runtime_idle", "assistant_runtime.setup_action_text", "Delete settings"),
+            (
+                "runtime_recovery_loading",
+                "assistant_runtime.composer_input_enabled",
+                True,
+            ),
+            ("runtime_ready", "assistant_runtime.composer_input_enabled", False),
         ),
-        (
-            reviews.build_assistant_runtime_contract_review,
-            "runtime_failed",
-            "assistant_runtime.panel_processing",
-            True,
-        ),
-        (
-            reviews.build_assistant_runtime_contract_review,
-            "runtime_failed",
-            "assistant_runtime.retry_action_visible",
-            False,
-        ),
-        (
-            reviews.build_assistant_runtime_contract_review,
-            "runtime_idle",
-            "assistant_runtime.setup_action_text",
-            "Delete settings",
-        ),
-        (
-            reviews.build_assistant_runtime_contract_review,
-            "runtime_recovery_loading",
-            "assistant_runtime.composer_input_enabled",
-            True,
-        ),
-        (
-            reviews.build_assistant_runtime_contract_review,
-            "runtime_ready",
-            "assistant_runtime.composer_input_enabled",
-            False,
-        ),
-        (
+        *_mutations(
             reviews.build_assistant_processing_contract_review,
-            "processing_state",
-            "assistant_processing.stop_button.enabled",
-            False,
+            ("processing_state", "assistant_processing.stop_button.enabled", False),
+            ("processing_state", "assistant_processing.composer_input_enabled", True),
+            ("processing_state", "assistant_processing.turn_activity.visible", False),
         ),
-        (
-            reviews.build_assistant_processing_contract_review,
-            "processing_state",
-            "assistant_processing.composer_input_enabled",
-            True,
-        ),
-        (
-            reviews.build_assistant_processing_contract_review,
-            "processing_state",
-            "assistant_processing.turn_activity.visible",
-            False,
-        ),
-        (
+        *_mutations(
             reviews.build_assistant_notice_contract_review,
-            "runtime_failed",
-            "assistant_notice.duplicate_with_transcript",
-            True,
+            ("runtime_failed", "assistant_notice.duplicate_with_transcript", True),
         ),
-        (
+        *_mutations(
             reviews.build_assistant_dock_contract_review,
-            "narrow_panel",
-            "assistant_dock.horizontal_scrollbar_max",
-            "measurement failed",
+            (
+                "narrow_panel",
+                "assistant_dock.horizontal_scrollbar_max",
+                "measurement failed",
+            ),
+            (
+                "empty_state",
+                "open_close",
+                [
+                    {"step": "open-1", "visible": True},
+                    {"step": "close-1", "visible": True},
+                    {"step": "open-2", "visible": True},
+                    {"step": "close-2", "visible": False},
+                ],
+            ),
+            ("empty_state", "assistant_dock.dock_width", 35),
+            ("narrow_panel", "assistant_dock.horizontal_scrollbar_max", 50),
         ),
-        (
-            reviews.build_assistant_dock_contract_review,
-            "empty_state",
-            "open_close",
-            [
-                {"step": "open-1", "visible": True},
-                {"step": "close-1", "visible": True},
-                {"step": "open-2", "visible": True},
-                {"step": "close-2", "visible": False},
-            ],
-        ),
-        (
-            reviews.build_assistant_dock_contract_review,
-            "empty_state",
-            "assistant_dock.dock_width",
-            35,
-        ),
-        (
-            reviews.build_assistant_dock_contract_review,
-            "narrow_panel",
-            "assistant_dock.horizontal_scrollbar_max",
-            50,
-        ),
-        (
+        *_mutations(
             reviews.build_assistant_full_window_contract_review,
-            "narrow_panel",
-            "assistant_main_window.geometry_passed",
-            False,
+            ("narrow_panel", "assistant_main_window.geometry_passed", False),
+            (
+                "narrow_panel",
+                "assistant_main_window.evaluation_plot_readability.readable_reachable",
+                False,
+            ),
         ),
-        (
-            reviews.build_assistant_full_window_contract_review,
-            "narrow_panel",
-            "assistant_main_window.evaluation_plot_readability.readable_reachable",
-            False,
-        ),
-        (
+        *_mutations(
             reviews.build_assistant_interaction_contract_review,
-            "confirmation_cancelled",
-            "assistant_interaction.confirmed_execution_count",
-            1,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "confirmation_cancelled",
-            "assistant_interaction.duplicate_terminal_message",
-            True,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "confirmation_cancelled",
-            "assistant_interaction.waiting_surface.stop_button.text",
-            "Working",
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "confirmation_confirmed",
-            "assistant_interaction.request_correlated",
-            False,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "confirmation_confirmed",
-            "assistant_interaction.scenario_start_message_count",
-            12,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "existing_ui_handoff",
-            "assistant_interaction.navigation_success",
-            False,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "existing_ui_handoff",
-            "assistant_interaction.typed_navigation_emitted",
-            False,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "existing_ui_handoff",
-            "assistant_interaction.terminal_count",
-            2,
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "existing_ui_handoff",
-            "assistant_interaction.main_window_handoff.active_panel",
-            "Training",
-        ),
-        (
-            reviews.build_assistant_interaction_contract_review,
-            "existing_ui_handoff",
-            "assistant_interaction.main_window_handoff.evaluation_plot_readability.readable_reachable",
-            False,
+            (
+                "confirmation_cancelled",
+                "assistant_interaction.confirmed_execution_count",
+                1,
+            ),
+            (
+                "confirmation_cancelled",
+                "assistant_interaction.duplicate_terminal_message",
+                True,
+            ),
+            (
+                "confirmation_cancelled",
+                "assistant_interaction.waiting_surface.stop_button.text",
+                "Working",
+            ),
+            (
+                "confirmation_confirmed",
+                "assistant_interaction.request_correlated",
+                False,
+            ),
+            (
+                "confirmation_confirmed",
+                "assistant_interaction.scenario_start_message_count",
+                12,
+            ),
+            ("existing_ui_handoff", "assistant_interaction.navigation_success", False),
+            (
+                "existing_ui_handoff",
+                "assistant_interaction.typed_navigation_emitted",
+                False,
+            ),
+            ("existing_ui_handoff", "assistant_interaction.terminal_count", 2),
+            (
+                "existing_ui_handoff",
+                "assistant_interaction.main_window_handoff.active_panel",
+                "Training",
+            ),
+            (
+                "existing_ui_handoff",
+                "assistant_interaction.main_window_handoff.evaluation_plot_readability.readable_reachable",
+                False,
+            ),
         ),
     ],
 )

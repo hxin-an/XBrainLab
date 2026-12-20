@@ -271,8 +271,9 @@ def frame_readiness_failure(frame: object, *, references: bool) -> str:
         )
     except (TypeError, ValueError, OverflowError):
         return "frame readiness reference region metrics are invalid"
-    if not same_json({key: frame.get(key) for key in expected}, expected):
-        return "frame readiness summary disagrees with the measurements"
+    for key, value in expected.items():
+        if not same_json(frame.get(key), value):
+            return f"frame readiness summary disagrees with the measurements for {key}"
     return ""
 
 

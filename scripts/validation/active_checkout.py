@@ -15,7 +15,7 @@ _REPO_MODULE_PREFIXES = ("XBrainLab", "scripts")
 def assert_active_checkout_import(repo_root: Path) -> None:
     """Bootstrap and require imports from the script's own checkout."""
     expected_root = repo_root.resolve()
-    _assert_loaded_repo_modules(expected_root)
+    assert_loaded_repo_modules(expected_root)
 
     sys.path[:] = [
         entry for entry in sys.path if Path(entry or ".").resolve() != expected_root
@@ -24,11 +24,11 @@ def assert_active_checkout_import(repo_root: Path) -> None:
 
     import_module("XBrainLab")
 
-    _assert_loaded_repo_modules(expected_root)
+    assert_loaded_repo_modules(expected_root)
 
 
-def _assert_loaded_repo_modules(expected_root: Path) -> None:
-    """Reject any loaded product or validation module from another checkout."""
+def assert_loaded_repo_modules(expected_root: Path) -> None:
+    """Check import provenance without changing search paths or loading the app."""
     for module_name, module in tuple(sys.modules.items()):
         if not _is_repo_module(module_name) or module is None:
             continue

@@ -32,6 +32,7 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_STANDARD_DOCK_WIDTH,
     ASSISTANT_SUCCESS_REQUEST,
+    NARROW_VIEWPORT,
 )
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
@@ -64,7 +65,7 @@ from XBrainLab.ui.chat.action_card import AssistantConfirmationCard
 from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
 
 # MainWindow.MINIMUM_SIZE is the narrowest supported product surface.
-NARROW_WINDOW_SIZE = QSize(760, 520)
+NARROW_WINDOW_SIZE = QSize(*NARROW_VIEWPORT)
 
 
 def command_summary(result: CommandResult) -> dict[str, Any]:

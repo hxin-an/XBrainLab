@@ -382,9 +382,14 @@ def _validator_for(contract: str, directory: Path) -> ArtifactValidator | None:
     if contract == "windows-dpi":
         return partial(_dpi_gate_failure, directory=directory)
     if contract == "human-like":
-        from scripts.validation.capture_human_like_product_walkthrough import (
+        from scripts.validation.active_checkout import assert_loaded_repo_modules
+
+        assert_loaded_repo_modules(ROOT)
+        from scripts.validation.human_like_walkthrough.report import (
             validate_walkthrough_payload,
         )
+
+        assert_loaded_repo_modules(ROOT)
 
         def human_like(payload: Mapping[str, Any]) -> str | None:
             valid, reason = validate_walkthrough_payload(

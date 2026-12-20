@@ -114,3 +114,71 @@ def build_artifact_contract() -> dict[str, Any]:
         ),
         "assistant_handoff_capture_target": "full_main_window",
     }
+
+
+GENERATOR = "scripts/validation/capture_human_like_product_walkthrough.py"
+SCREENSHOT_NAMES: dict[str, str] = {
+    "main_initial": "01-main-initial.png",
+    "dataset_page": "02-dataset-page.png",
+    "source_selection": "03-source-selection.png",
+    "wizard_preview": "04-interpretation-preview.png",
+    "wizard_metadata": "05-interpretation-metadata.png",
+    "wizard_confirm": "05-interpretation-match-labels.png",
+    "wizard_review": "05-interpretation-review-import.png",
+    "applied": "06-interpretation-applied.png",
+    "recipe_reloaded": "07-recipe-reloaded.png",
+    "recipe_reapplied": "07-recipe-reapplied.png",
+    "preprocess_loaded": "08a-preprocessing-loaded.png",
+    "preprocess": "08-preprocessing.png",
+    "preprocess_locked": "08b-preprocessing-locked.png",
+    "dataset_ready": "09-dataset-ready.png",
+    "training_readiness": "10-training-readiness.png",
+    "analysis_readiness": "11-analysis-readiness.png",
+    "visualization_readiness": "11b-visualization-readiness.png",
+    **ASSISTANT_SCREENSHOT_NAMES,
+    "reset_boundary": "18-reset-boundary.png",
+    "error_recovery": "19-error-recovery.png",
+}
+
+DATA_IMPORT_PHASE_SCREENSHOTS = {
+    "data_source_selection": "source_selection",
+    "data_interpretation_scan_result": "wizard_preview",
+    "data_interpretation_preview": "wizard_metadata",
+    "data_interpretation_confirm_metadata_labels": "wizard_confirm",
+    "data_interpretation_review_and_import": "wizard_review",
+}
+
+PHASE_SCREENSHOTS = {
+    "app_startup": "main_initial",
+    "main_window_initial_state": "dataset_page",
+    **DATA_IMPORT_PHASE_SCREENSHOTS,
+    "data_interpretation_apply": "applied",
+    "data_interpretation_reload_recipe": "recipe_reloaded",
+    "data_interpretation_reapply_recipe": "recipe_reapplied",
+    "preprocessing_loaded": "preprocess_loaded",
+    "preprocessing": "preprocess",
+    "preprocessing_locked": "preprocess_locked",
+    "epoch_creation": "dataset_ready",
+    "training_readiness": "training_readiness",
+    "evaluation_visualization_saliency_readiness": "analysis_readiness",
+    "visualization_readiness": "visualization_readiness",
+    **ASSISTANT_PHASE_SCREENSHOTS,
+    "reset_new_session_boundary": "reset_boundary",
+    "error_recovery": "error_recovery",
+}
+REQUIRED_PHASES = tuple(PHASE_SCREENSHOTS)
+
+
+ARTIFACT_CLAIMS = (
+    "Automated Qt evidence covers the declared product workflow phases and visible state contracts.",
+    "Every retained screenshot is content-hashed and bound to one source identity.",
+)
+ARTIFACT_LIMITATIONS = (
+    "This automated replay is not human Windows desktop acceptance.",
+    "It does not establish native Windows DPI, multi-monitor, long-session, local-model, or scientific-quality claims.",
+)
+
+SKIPPED_PROBE = {"executed": False, "status": "not_applicable"}
+
+
+NARROW_VIEWPORT = (760, 520)
