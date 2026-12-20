@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from XBrainLab.backend.application import saliency_render
+from XBrainLab.backend.application import saliency_render_work as work
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedOperationClaimError,
@@ -25,9 +26,6 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRunIdentity,
     _pool_cross_fold_saliency,
     normalized_saliency_render_publication,
-)
-from XBrainLab.backend.application.saliency_render_work import (
-    SaliencyRenderWorkController,
 )
 
 
@@ -63,15 +61,15 @@ def _publication(request: SaliencyRenderRequest) -> SaliencyRenderPublication:
 @pytest.mark.parametrize("cancel", ["never", "before_commit", "after_commit"])
 def test_native_commit_is_the_cancellation_boundary(cancel):
     registry = OwnedWorkRegistry()
-    controller = SaliencyRenderWorkController(
-        registry=registry,
-        publish=_publication,
-    )
     request = _request()
-    scheduled = controller.begin(request)
+    scheduled = work.begin(registry, request)
 
-    publication, normalized = controller.prepare_variants(
-        scheduled.operation_id, request, include_normalized=False
+    publication, normalized = work.prepare_variants(
+        registry,
+        _publication,
+        scheduled.operation_id,
+        request,
+        include_normalized=False,
     )
 
     running = registry.snapshot(scheduled.operation_id)
@@ -83,20 +81,24 @@ def test_native_commit_is_the_cancellation_boundary(cancel):
 
     if cancel == "before_commit":
         assert registry.cancel(scheduled.operation_id) is True
-        assert controller.enter_commit(scheduled.operation_id) is False
-        controller.finish(scheduled.operation_id, "completed")
+        assert work.enter_commit(registry, scheduled.operation_id) is False
+        work.finish(registry, scheduled.operation_id, "completed")
         assert (
             registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.CANCELLED
         )
         request = _request(generation=4)
-        scheduled = controller.begin(request)
-        controller.prepare_variants(
-            scheduled.operation_id, request, include_normalized=False
+        scheduled = work.begin(registry, request)
+        work.prepare_variants(
+            registry,
+            _publication,
+            scheduled.operation_id,
+            request,
+            include_normalized=False,
         )
-    assert controller.enter_commit(scheduled.operation_id) is True
+    assert work.enter_commit(registry, scheduled.operation_id) is True
     if cancel == "after_commit":
         assert registry.cancel(scheduled.operation_id) is False
-    controller.finish(scheduled.operation_id, "completed")
+    work.finish(registry, scheduled.operation_id, "completed")
     assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.COMPLETED
 
 
@@ -104,10 +106,6 @@ def test_saliency_render_cancel_during_normalization_terminalizes_and_retries(
     monkeypatch,
 ) -> None:
     registry = OwnedWorkRegistry()
-    controller = SaliencyRenderWorkController(
-        registry=registry,
-        publish=_publication,
-    )
     entered = threading.Event()
     release = threading.Event()
 
@@ -118,17 +116,19 @@ def test_saliency_render_cancel_during_normalization_terminalizes_and_retries(
         return publication
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.saliency_render_work."
+        work,
         "normalized_saliency_render_publication",
         blocked_normalize,
     )
     request = _request()
-    scheduled = controller.begin(request)
+    scheduled = work.begin(registry, request)
     failures: list[BaseException] = []
 
     def prepare() -> None:
         try:
-            controller.prepare_variants(
+            work.prepare_variants(
+                registry,
+                _publication,
                 scheduled.operation_id,
                 request,
                 include_normalized=True,
@@ -149,13 +149,15 @@ def test_saliency_render_cancel_during_normalization_terminalizes_and_retries(
     assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.CANCELLED
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.saliency_render_work."
+        work,
         "normalized_saliency_render_publication",
         normalized_saliency_render_publication,
     )
     retry_request = _request(generation=4)
-    retry = controller.begin(retry_request)
-    raw, normalized = controller.prepare_variants(
+    retry = work.begin(registry, retry_request)
+    raw, normalized = work.prepare_variants(
+        registry,
+        _publication,
         retry.operation_id,
         retry_request,
         include_normalized=True,
@@ -264,11 +266,12 @@ def test_single_fold_class_copy_observes_cancel_after_array_copy(monkeypatch) ->
 
 def test_saliency_work_cannot_prepare_a_different_subject_than_admitted():
     registry = OwnedWorkRegistry()
-    controller = SaliencyRenderWorkController(registry=registry, publish=_publication)
     admitted = replace(_request(), subject_id=10)
-    scheduled = controller.begin(admitted)
+    scheduled = work.begin(registry, admitted)
     with pytest.raises(OwnedOperationClaimError):
-        controller.prepare_variants(
+        work.prepare_variants(
+            registry,
+            _publication,
             scheduled.operation_id,
             replace(admitted, subject_id=20),
             include_normalized=False,

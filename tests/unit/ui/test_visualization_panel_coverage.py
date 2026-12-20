@@ -19,18 +19,21 @@ from tests.unit.ui.panel_support import forbid_calls
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     RecordingInteractor,
+    assert_empty_run_selection,
     current_view,
     displayed_message,
-    expect_view_calls,
+    expect_unavailable_views,
+    hold_command_queue,
     observe_render_view,
     panel_render_service,
     publish_panel_state,
     queued_render,
+    record_render_requests,
     render_panel,
     render_publication,
     render_service,
     scalp_data,
-    spy,
+    visualization_result,
     wait_for_plot,
 )
 from tests.unit.ui.visualization.render_view_spy import render_data as _render_data
@@ -45,13 +48,12 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.commands import SaliencyCommand
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
-from XBrainLab.backend.application.results import ChangedState, CommandResult
+from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
-    VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
@@ -129,20 +131,11 @@ def _visualization_result(
     cross_fold_choices: tuple[dict[str, object], ...] = (),
     evaluation_cross_fold_choices: tuple[dict[str, object], ...] = (),
 ) -> CommandResult:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        visualization=VisualizationStateSnapshot(
-            saliency_available=any(
-                method.available for run in run_coverages for method in run.methods
-            ),
-            saliency_coverage=list(run_coverages),
+    return visualization_result(
+        *run_coverages,
+        saliency_available=any(
+            method.available for run in run_coverages for method in run.methods
         ),
-    )
-    return CommandResult.success_result(
-        command_name="visualize",
-        message="Visualization ready.",
-        state=state,
-        changed_state=ChangedState(),
         diagnostics={
             "payload_type": "visualization_summary",
             "available": True,
@@ -248,13 +241,11 @@ def test_visualization_popup_has_no_white_bands_and_keeps_keyboard_selection(
 def _use_render_data(panel, publication, data):
     """Bind a detached render to the generation under test, even on a stale request."""
     service = render_service(panel)
-    spy(service.get_saliency_render).side_effect = (
-        lambda request: SaliencyRenderPublication(
-            request=request,
-            generation=publication.generation,
-            training_generation=1,
-            data=data,
-        )
+    service.saliency_render.publish = lambda request: SaliencyRenderPublication(
+        request=request,
+        generation=publication.generation,
+        training_generation=1,
+        data=data,
     )
 
 
@@ -355,12 +346,13 @@ def test_dirty_publication_releases_uncommitted_render(panel, map_submission):
     assert not panel._native_render_bindings
 
 
-def test_publication_runtime_composes_through_active_real_map_view(qtbot, monkeypatch):
+def test_publication_runtime_composes_through_active_real_map_view(
+    panel, qtbot, monkeypatch
+):
     from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
         SaliencyViewUnavailableError,
     )
 
-    panel = render_panel(qtbot)
     service = render_service(panel)
     result = _single_run_result()
     assert isinstance(result.state, ApplicationStateSnapshot)
@@ -382,9 +374,12 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot, monkey
 
     monkeypatch.setattr(service, "_execute_command", execute)
     samples = np.arange(12.0).reshape(2, 2, 3)
-    spy(service.get_saliency_render).side_effect = lambda request: replace(
-        render_publication(request),
-        data=replace(_render_data(), saliency_by_class={0: samples}),
+    requests = record_render_requests(
+        panel,
+        lambda request: replace(
+            render_publication(request),
+            data=replace(_render_data(), saliency_by_class={0: samples}),
+        ),
     )
 
     previous_canvas = panel.tab_map.canvas
@@ -406,9 +401,7 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot, monkey
     assert panel.tab_map.canvas is not None
     axes = panel.tab_map.fig.axes[0]
     np.testing.assert_array_equal(axes.images[0].get_array(), [[3, 4, 5], [6, 7, 8]])
-    fetch = spy(service.get_saliency_render)
-    fetch.assert_called_once()
-    request = fetch.call_args.args[0]
+    [request] = requests
     assert request.publication_generation == publication.generation
     assert request.run == panel.run_combo.currentData()
     assert panel.tabs.currentWidget() is panel.tab_map
@@ -462,6 +455,7 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
 
     window = lazy_window
     panel = render_panel(qtbot, parent=window)
+    requests = record_render_requests(panel)
     window.visualization_panel = panel
     # Prime the summary before blocking the global command pool. Only
     # saliency rendering must proceed independently of that pool.
@@ -474,7 +468,7 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
         qtbot.waitUntil(global_started.is_set, timeout=1000)
         panel.on_update()
         qtbot.waitUntil(render_started.is_set, timeout=1000)
-        spy(render_service(panel).get_saliency_render).assert_called_once()
+        assert len(requests) == 1
         assert pool.activeThreadCount() == 1
 
         with patch.object(
@@ -508,27 +502,32 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
 
 def test_tab_switch_invalidates_previous_saliency_view(panel):
     previous = panel.tab_map
-    with (
-        patch.object(panel, "on_update"),
-        patch.object(
-            previous,
-            "invalidate_render_publication",
-            wraps=previous.invalidate_render_publication,
-        ) as invalidate,
-    ):
+    generation = previous.active_render_generation
+    with patch.object(panel, "on_update"):
         panel.tabs.setCurrentIndex(1)
-    invalidate.assert_called_once_with()
+    assert previous.active_render_generation == generation + 1
+    assert previous.active_render_publication_generation is None
     assert panel._last_active_saliency_view is panel.tab_spectro
 
 
+def _view_generations(panel):
+    return tuple(
+        view.active_render_generation
+        for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d)
+    )
+
+
 def test_panel_shutdown_fences_all_saliency_views(panel):
-    with expect_view_calls(panel, "begin_render_shutdown"):
-        panel.begin_native_render_shutdown()
+    before = _view_generations(panel)
+    panel.begin_native_render_shutdown()
+    panel.begin_native_render_shutdown()
+    assert _view_generations(panel) == tuple(value + 1 for value in before)
     with patch.object(panel.tab_topo, "native_render_work_idle", return_value=False):
         assert panel.native_render_work_idle() is False
     assert panel.native_render_work_idle() is True
-    with expect_view_calls(panel, "cancel_render_shutdown"):
-        panel.cancel_native_render_shutdown()
+    panel.cancel_native_render_shutdown()
+    panel.begin_native_render_shutdown()
+    assert _view_generations(panel) == tuple(value + 2 for value in before)
 
 
 def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
@@ -536,11 +535,10 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
     operation_id = active.operation_id
     assert operation_id
 
-    with (
-        expect_view_calls(panel, "begin_render_shutdown"),
-        forbid_calls(panel.tab_map, "show_error", "update_plot"),
-    ):
+    before = _view_generations(panel)
+    with forbid_calls(panel.tab_map, "show_error", "update_plot"):
         panel.cleanup()
+        assert _view_generations(panel) == tuple(value + 1 for value in before)
         assert panel._native_render_shutdown_requested
         assert not panel.native_render_work_idle()
         publication = replace(
@@ -712,16 +710,17 @@ def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
 
 
 def test_panel_native_resource_finalizer_is_idempotent(panel):
-    with expect_view_calls(panel, "finalize_native_render_resources"):
-        assert panel.native_render_resources_finalized() is False
-        assert panel.finalize_native_render_resources() is True
-        assert panel.finalize_native_render_resources() is True
-        assert panel.native_render_resources_finalized() is True
+    assert not panel.native_render_resources_finalized()
+    assert panel.finalize_native_render_resources()
+    closed = _view_generations(panel)
+    assert panel.finalize_native_render_resources()
+    assert panel.native_render_resources_finalized()
+    assert _view_generations(panel) == closed
+    for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d):
+        assert view.native_render_resources_finalized()
 
 
-def test_real_panel_propagates_3d_native_close_failure_until_verified(qtbot):
-    panel = render_panel(qtbot)
-
+def test_real_panel_propagates_3d_native_close_failure_until_verified(panel):
     plotter = NativeInteractor(panel.tab_3d, failure="close")
     panel.begin_native_render_shutdown()
 
@@ -750,16 +749,16 @@ def test_cancelled_shutdown_resubmits_active_tab_with_current_publication(
     publication = _publish_eegnet_run(panel)
     assert publication.usable
 
-    with (
-        expect_view_calls(panel, "cancel_render_shutdown"),
-        patch.object(panel, "on_update") as on_update,
-    ):
-        panel.begin_native_render_shutdown()
+    panel.begin_native_render_shutdown()
+    with queued_render(panel):
         panel.cancel_native_render_shutdown()
-
+    job = panel._saliency_render_job
+    assert job.request.publication_generation == publication.generation
+    assert job.request.view == "channel_time"
     assert panel._application_view_publication is publication
     assert panel.tabs.currentWidget() is panel.tab_map
-    on_update.assert_called_once_with()
+    job.worker.signals.finished.emit()
+    assert panel.native_render_work_idle()
 
 
 @pytest.fixture
@@ -782,6 +781,7 @@ def held_render():
 
 
 def _cancel_and_resume_render(qtbot, panel, started, release, *, ready, expected_view):
+    requests = record_render_requests(panel)
     try:
         panel.on_update()
         qtbot.waitUntil(started.is_set, timeout=2000)
@@ -791,16 +791,15 @@ def _cancel_and_resume_render(qtbot, panel, started, release, *, ready, expected
     qtbot.waitUntil(panel.native_render_work_idle, timeout=3000)
     panel.cancel_native_render_shutdown()
     qtbot.waitUntil(lambda: ready() and panel.native_render_work_idle(), timeout=3000)
-    fetch = spy(render_service(panel).get_saliency_render)
-    assert fetch.call_args.args[0].view == expected_view
+    assert requests[-1].view == expected_view
 
 
 def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
+    panel,
     qtbot,
     held_render,
     monkeypatch,
 ):
-    panel = render_panel(qtbot)
     _publish_eegnet_run(panel)
     assert panel._query_port is not None
     record, first_started, release_first = held_render
@@ -888,9 +887,8 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 
 @pytest.mark.parametrize("switch", ["after", "during", "back", "burst", "shutdown"])
 def test_shared_saliency_selector_drives_real_3d_worker(
-    qtbot, monkeypatch, switch, local_saliency_meshes
+    panel, qtbot, monkeypatch, switch, local_saliency_meshes
 ):
-    panel = render_panel(qtbot)
     coverage = _covered_classes(("left", 1, "0"), ("right", 2, "1"))
     publication = publish_panel_state(
         panel,
@@ -991,12 +989,11 @@ def _render_requests(qtbot, panel, data):
 
     view = current_view(panel)
     view.frames.clear()
-    fetch = spy(render_service(panel).get_saliency_render)
-    fetch.side_effect = get_render
+    requests = record_render_requests(panel, get_render)
     panel.on_update()
     wait_for_plot(qtbot, panel, view)
     assert len(worker_threads) == 1 and worker_threads[0] != gui_thread
-    return view, [call.args[0] for call in fetch.call_args_list]
+    return view, requests
 
 
 def _uncomputed_fold_set(*earlier):
@@ -1043,19 +1040,13 @@ class TestRefreshCombos:
         panel.set_busy(True)
         panel._clear_plan_controls()
         panel.set_busy(False)
-        assert panel.plan_combo.count() == 0
-        assert not panel.plan_combo.isEnabled()
+        assert_empty_run_selection(panel)
 
     def test_empty_publication_has_no_selectable_fold(self, panel):
         publication = publish_panel_state(panel, _visualization_result())
 
         assert publication.usable is True
-        assert panel.plan_combo.count() == 0
-        assert panel.plan_combo.placeholderText() == "Select a fold"
-        assert panel.plan_combo.currentIndex() == -1
-        assert not panel.plan_combo.isEnabled()
-        assert panel.run_combo.count() == 0
-        assert not panel.subject_combo.isEnabled()
+        assert_empty_run_selection(panel)
 
     def test_populates_sorted_typed_plan_and_run_identities(self, panel):
         result = _visualization_result(
@@ -1192,7 +1183,7 @@ class TestRefreshCombos:
         empty = _visualization_result()
         empty.diagnostics["available"] = summary_available
         publish(empty)
-        assert panel.plan_combo.count() == 0
+        assert_empty_run_selection(panel)
         publish(result)
         assert panel.plan_combo.currentText() == "Fold Set 2"
         assert isinstance(panel.run_combo.currentData(), SaliencyCrossFoldIdentity)
@@ -1207,22 +1198,12 @@ class TestRefreshCombos:
         identity = panel.run_combo.currentData()
         assert isinstance(identity, SaliencyCrossFoldIdentity)
         assert panel.compute_saliency_btn.isEnabled()
-        commands: list[SaliencyCommand] = []
-
-        def execute_async(_panel, command, **_kwargs):
-            commands.append(command)
-            return True
-
-        monkeypatch.setattr(
-            "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
-            execute_async,
-        )
-
+        commands = hold_command_queue(monkeypatch)
         outcome = panel._compute_saliency_from_action_bar()
 
         assert outcome.status is InteractionStatus.ACCEPTED
-        assert len(commands) == 1
-        assert commands[0] == SaliencyCommand(
+        [runner] = commands
+        assert runner.command == SaliencyCommand(
             method="Gradient",
             params={
                 "profile": "recommended",
@@ -1243,7 +1224,6 @@ class TestRefreshCombos:
         publication, identity = _select_cross_fold(panel)
         render_started = threading.Event()
         release_render = threading.Event()
-        fetch = spy(render_service(panel).get_saliency_render)
 
         def get_render(request):
             render_started.set()
@@ -1256,7 +1236,7 @@ class TestRefreshCombos:
             )
 
         current_widget = current_view(panel)
-        fetch.side_effect = get_render
+        requests = record_render_requests(panel, get_render)
         try:
             if initial_normalize:
                 panel.normalize_check.setChecked(True)
@@ -1274,7 +1254,6 @@ class TestRefreshCombos:
             run=identity,
             method="Gradient",
         )
-        requests = [call.args[0] for call in fetch.call_args_list]
         assert requests == [expected_request] * (1 if initial_normalize else 2)
         rendered = current_widget.frames[-1].publication
         assert rendered.request.normalize is not initial_normalize
@@ -1286,30 +1265,23 @@ class TestRefreshCombos:
             _run_coverage(1, model_name="SCCNet", run_name="Initial 1"),
             _run_coverage(1, 1, model_name="SCCNet", run_name="Initial 2"),
         )
+        boundary = TrainingReadBoundary.no_trainer()
         assert isinstance(initial_result.state, ApplicationStateSnapshot)
-        store = ApplicationViewStore(
-            initial_result.state,
-            TrainingReadBoundary.no_trainer(),
-        )
-        first_publication = store.read()
-        publish_panel_state(
-            panel,
-            initial_result,
-            publication=first_publication,
-        )
-        selected_run = SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(plan_index=1),
-            run_index=1,
-        )
-        _select_run(panel, selected_run)
-        assert panel.plan_combo.currentText() == "Fold 2"
-        assert panel.run_combo.currentText() == "Run 2"
+        store = ApplicationViewStore(initial_result.state, boundary)
+        first = publish_panel_state(panel, initial_result, publication=store.read())
+        selected = SaliencyRunIdentity(SaliencyPlanIdentity(1), 1)
+        _select_run(panel, selected)
 
+        def assert_selection():
+            assert panel.plan_combo.currentData() == selected.plan
+            assert panel.plan_combo.currentText() == "Fold 2"
+            assert panel.run_combo.currentData() == selected
+            assert panel.run_combo.currentText() == "Run 2"
+
+        assert_selection()
         panel.mark_refresh_dirty()
-        publish_panel_state(panel, initial_result, publication=first_publication)
-        assert panel.run_combo.currentData() == selected_run
-        assert panel.plan_combo.currentText() == "Fold 2"
-        assert panel.run_combo.currentText() == "Run 2"
+        publish_panel_state(panel, initial_result, publication=first)
+        assert_selection()
 
         updated_result = _visualization_result(
             _run_coverage(1, 1, model_name="SCCNet v2", run_name="Updated 2"),
@@ -1317,23 +1289,10 @@ class TestRefreshCombos:
             _run_coverage(1, model_name="SCCNet v2", run_name="Updated 1"),
         )
         assert isinstance(updated_result.state, ApplicationStateSnapshot)
-        store.publish(
-            updated_result.state,
-            TrainingReadBoundary.no_trainer(),
-        )
-        second_publication = store.read()
-        assert second_publication.generation == first_publication.generation + 1
-
-        publish_panel_state(
-            panel,
-            updated_result,
-            publication=second_publication,
-        )
-
-        assert panel.plan_combo.currentData() == selected_run.plan
-        assert panel.plan_combo.currentText() == "Fold 2"
-        assert panel.run_combo.currentData() == selected_run
-        assert panel.run_combo.currentText() == "Run 2"
+        store.publish(updated_result.state, boundary)
+        second = publish_panel_state(panel, updated_result, publication=store.read())
+        assert second.generation == first.generation + 1
+        assert_selection()
 
     @pytest.mark.parametrize(
         ("verified", "stale", "reliable"),
@@ -1366,7 +1325,7 @@ class TestRefreshCombos:
         )
         assert rejected.usable is (verified and not stale)
         assert rejected.state.state_reliable is reliable
-        with expect_view_calls(panel, "invalidate_render_publication"):
+        with expect_unavailable_views(panel):
             assert panel._accept_application_publication(rejected) is False
         # Reject the old identity immediately, before a later selector refresh.
         assert panel.tabs.toolTip() == "True class · Mean over EEG epochs"
@@ -1376,11 +1335,7 @@ class TestRefreshCombos:
             panel.refresh_combos()
 
         assert panel._application_view_publication is None
-        assert panel.plan_combo.count() == 0
-        assert panel.plan_combo.placeholderText() == "Select a fold"
-        assert not panel.plan_combo.isEnabled()
-        assert panel.run_combo.count() == 0
-        assert not panel.subject_combo.isEnabled()
+        assert_empty_run_selection(panel)
 
 
 class TestOnPlanChanged:
@@ -1572,9 +1527,9 @@ class TestOnUpdate:
             sfreq=128.0,
             tmin=0.0,
         )
-        fetch = panel._query_port.get_saliency_render
-        fetch.side_effect = lambda request: replace(
-            render_publication(request), data=source_data
+        requests = record_render_requests(
+            panel,
+            lambda request: replace(render_publication(request), data=source_data),
         )
         current_widget = current_view(panel)
         panel.on_update()
@@ -1589,7 +1544,7 @@ class TestOnUpdate:
             run=panel.run_combo.currentData(),
             method="Gradient",
         )
-        assert [call.args[0] for call in fetch.call_args_list] == [expected_request] * 5
+        assert requests == [expected_request] * 5
         plots = current_widget.frames
         operation_ids = {frame.publication.operation_id for frame in plots}
         assert len(operation_ids) == 5
@@ -1618,6 +1573,7 @@ class TestOnUpdate:
     ):
         observe_render_view(panel.tab_map)
         publication = _publish_eegnet_run(panel)
+        requests = record_render_requests(panel)
         view = current_view(panel)
         panel.on_update()
         wait_for_plot(qtbot, panel, view)
@@ -1630,10 +1586,10 @@ class TestOnUpdate:
         view.frames.clear()
         panel.on_update()
         wait_for_plot(qtbot, panel, view)
-        assert [
-            call.args[0].publication_generation
-            for call in panel._query_port.get_saliency_render.call_args_list
-        ] == [publication.generation, following.generation]
+        assert [request.publication_generation for request in requests] == [
+            publication.generation,
+            following.generation,
+        ]
         assert view.frames[-1].publication.generation == following.generation
 
     @pytest.mark.parametrize("stale_field", ["generation", "operation"])

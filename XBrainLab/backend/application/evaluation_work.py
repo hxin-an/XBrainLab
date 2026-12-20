@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -15,11 +13,12 @@ from .owned_work import (
     owned_work_checkpoint,
     owned_work_commit_boundary,
 )
+from .serialization import fingerprint_value
 
-_EVALUATION_RENDER_COMMAND = "evaluation_render"
 
-
-def _request_command_identity(request: EvaluationRenderRequest) -> str:
+def _identity(request: EvaluationRenderRequest) -> str:
+    if not isinstance(request, EvaluationRenderRequest):
+        raise TypeError("request must be an EvaluationRenderRequest")
     selection = request.selection
     payload = {
         "generation": request.publication_generation,
@@ -30,77 +29,40 @@ def _request_command_identity(request: EvaluationRenderRequest) -> str:
         "split_epoch_revision": request.split_epoch_revision,
         "split": request.split,
     }
-    digest = hashlib.sha256(
-        json.dumps(
-            payload,
-            ensure_ascii=True,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-    ).hexdigest()
-    return f"{_EVALUATION_RENDER_COMMAND}:{digest}"
+    return f"evaluation_render:{fingerprint_value(payload)}"
 
 
-class EvaluationWorkController:
-    """Run Evaluation reads inside the application's single work registry."""
+def begin(
+    registry: OwnedWorkRegistry, request: EvaluationRenderRequest
+) -> OwnedOperationSnapshot:
+    """Reserve one request-bound operation before its worker is scheduled."""
+    return registry.begin(
+        OwnedWorkKind.EVALUATION,
+        cancellable=True,
+        stage="Queued evaluation render",
+        command_identity=_identity(request),
+    )
 
-    def __init__(
-        self,
-        *,
-        registry: OwnedWorkRegistry,
-        render: Callable[[EvaluationRenderRequest], EvaluationRenderPublication],
-    ) -> None:
-        if not isinstance(registry, OwnedWorkRegistry):
-            raise TypeError("registry must be an OwnedWorkRegistry")
-        if not callable(render):
-            raise TypeError("render must be callable")
-        self._registry = registry
-        self._render = render
 
-    def begin(self, request: EvaluationRenderRequest) -> OwnedOperationSnapshot:
-        """Reserve one request-bound operation before its worker is scheduled."""
-        if not isinstance(request, EvaluationRenderRequest):
-            raise TypeError("request must be an EvaluationRenderRequest")
-        return self._registry.begin(
-            OwnedWorkKind.EVALUATION,
-            cancellable=True,
-            stage="Queued evaluation render",
-            command_identity=_request_command_identity(request),
-        )
-
-    def run(
-        self,
-        operation_id: str,
-        request: EvaluationRenderRequest,
-    ) -> EvaluationRenderPublication:
-        """Claim, render, verify, and terminate one exact operation identity."""
-        if not isinstance(request, EvaluationRenderRequest):
-            raise TypeError("request must be an EvaluationRenderRequest")
-        normalized_operation_id = str(operation_id or "").strip()
-        if not normalized_operation_id:
-            raise ValueError("operation_id must be non-empty")
-        with self._registry.claim(
-            normalized_operation_id,
-            kind=OwnedWorkKind.EVALUATION,
-            command_identity=_request_command_identity(request),
-        ):
-            owned_work_checkpoint("Preparing evaluation render")
-            publication = self._render(request)
-            owned_work_checkpoint("Verifying evaluation render")
-            self._validate_publication(publication, request)
-            owned_work_commit_boundary("Finalizing evaluation render")
-            publication = replace(
-                publication,
-                operation_id=normalized_operation_id,
-            )
-            self._registry.complete(normalized_operation_id)
-        return publication
-
-    @staticmethod
-    def _validate_publication(
-        publication: object,
-        request: EvaluationRenderRequest,
-    ) -> None:
+def run(
+    registry: OwnedWorkRegistry,
+    publish: Callable[[EvaluationRenderRequest], EvaluationRenderPublication],
+    operation_id: str,
+    request: EvaluationRenderRequest,
+) -> EvaluationRenderPublication:
+    """Claim, render, verify, and terminate one exact operation identity."""
+    identity = _identity(request)
+    operation_id = str(operation_id or "").strip()
+    if not operation_id:
+        raise ValueError("operation_id must be non-empty")
+    with registry.claim(
+        operation_id,
+        kind=OwnedWorkKind.EVALUATION,
+        command_identity=identity,
+    ):
+        owned_work_checkpoint("Preparing evaluation render")
+        publication = publish(request)
+        owned_work_checkpoint("Verifying evaluation render")
         if (
             not isinstance(publication, EvaluationRenderPublication)
             or publication.request != request
@@ -112,6 +74,10 @@ class EvaluationWorkController:
             raise TypeError(
                 "Evaluation render returned an invalid publication identity"
             )
-
-
-__all__ = ["EvaluationWorkController"]
+        owned_work_commit_boundary("Finalizing evaluation render")
+        publication = replace(
+            publication,
+            operation_id=operation_id,
+        )
+        registry.complete(operation_id)
+    return publication

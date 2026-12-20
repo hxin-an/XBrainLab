@@ -19,7 +19,8 @@ from .utils.check import validate_type
 from .utils.logger import logger
 
 if TYPE_CHECKING:
-    from .application.service import ApplicationService, _RecordingState
+    from .application.service import ApplicationService
+    from .application.study_session import _StudySession
     from .dataset.dataset import Dataset
     from .dataset.epochs import Epochs
     from .dataset.recording import Raw
@@ -57,7 +58,7 @@ class Study:
 
         self._application_service: ApplicationService | None = None
         self._application_service_lock = RLock()
-        self._application_recordings: ReferenceType[_RecordingState] | None = None
+        self._application_session: ReferenceType[_StudySession] | None = None
         # Confirmations can outlive a service. Never reuse a generation when
         # the same Study opens a replacement service.
         self._application_view_generations = count(1)

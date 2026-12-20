@@ -11,7 +11,11 @@ import pytest
 from PyQt6.QtWidgets import QWidget
 
 from tests.unit.ui.publication_support import PublicationPort, check_render_retry
-from XBrainLab.backend.application import ApplicationError, get_application_service
+from XBrainLab.backend.application import (
+    ApplicationError,
+    evaluation_work,
+    get_application_service,
+)
 from XBrainLab.backend.application.commands import Command, EvaluateCommand
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
@@ -20,7 +24,6 @@ from XBrainLab.backend.application.evaluation_render import (
     EvaluationRenderRequest,
     EvaluationSummaryIdentity,
 )
-from XBrainLab.backend.application.evaluation_work import EvaluationWorkController
 from XBrainLab.backend.application.owned_work import OwnedWorkRegistry
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.state import (
@@ -120,10 +123,6 @@ class _EvaluationApplicationPort(PublicationPort):
             [EvaluationRenderRequest], EvaluationRenderPublication
         ] = self._reject_render
         self.owned_work = OwnedWorkRegistry()
-        self.evaluation_work = EvaluationWorkController(
-            registry=self.owned_work,
-            render=self.get_evaluation_render,
-        )
 
     def execute(
         self,
@@ -191,14 +190,16 @@ class _EvaluationApplicationPort(PublicationPort):
         raise AssertionError("An empty run catalog must not request chart data.")
 
     def begin_evaluation_render(self, request: EvaluationRenderRequest):
-        return self.evaluation_work.begin(request)
+        return evaluation_work.begin(self.owned_work, request)
 
     def run_evaluation_render(
         self,
         operation_id: str,
         request: EvaluationRenderRequest,
     ) -> EvaluationRenderPublication:
-        return self.evaluation_work.run(operation_id, request)
+        return evaluation_work.run(
+            self.owned_work, self.get_evaluation_render, operation_id, request
+        )
 
     def cancel_owned_operation(self, operation_id: str) -> bool:
         return self.owned_work.cancel(operation_id)

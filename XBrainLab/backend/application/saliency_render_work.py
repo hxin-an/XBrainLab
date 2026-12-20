@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -19,9 +17,12 @@ from .saliency_render import (
     SaliencyRenderRequest,
     normalized_saliency_render_publication,
 )
+from .serialization import fingerprint_value
 
 
-def _request_identity(request: SaliencyRenderRequest) -> str:
+def _identity(request: SaliencyRenderRequest) -> str:
+    if not isinstance(request, SaliencyRenderRequest):
+        raise TypeError("request must be a SaliencyRenderRequest")
     payload = {
         "generation": request.publication_generation,
         "run": request.run.to_dict(),
@@ -31,107 +32,86 @@ def _request_identity(request: SaliencyRenderRequest) -> str:
         "view": request.view,
         "subject_id": request.subject_id,
     }
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return f"saliency_render:{digest}"
+    return f"saliency_render:{fingerprint_value(payload)}"
 
 
-class SaliencyRenderWorkController:
-    """Keep one RENDER operation alive through the native canvas commit."""
+def begin(
+    registry: OwnedWorkRegistry, request: SaliencyRenderRequest
+) -> OwnedOperationSnapshot:
+    return registry.begin(
+        OwnedWorkKind.RENDER,
+        cancellable=True,
+        stage="Queued saliency render",
+        command_identity=_identity(request),
+    )
 
-    def __init__(
-        self,
-        *,
-        registry: OwnedWorkRegistry,
-        publish: Callable[[SaliencyRenderRequest], SaliencyRenderPublication],
-    ) -> None:
-        self._registry = registry
-        self._publish = publish
 
-    def begin(self, request: SaliencyRenderRequest) -> OwnedOperationSnapshot:
-        if not isinstance(request, SaliencyRenderRequest):
-            raise TypeError("request must be a SaliencyRenderRequest")
-        return self._registry.begin(
-            OwnedWorkKind.RENDER,
-            cancellable=True,
-            stage="Queued saliency render",
-            command_identity=_request_identity(request),
-        )
-
-    def prepare_variants(
-        self,
-        operation_id: str,
-        request: SaliencyRenderRequest,
-        *,
-        include_normalized: bool,
-    ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]:
-        """Prepare raw and optional normalized data inside one owned operation."""
-        normalized_id = str(operation_id or "").strip()
-        with self._registry.claim(
-            normalized_id,
-            kind=OwnedWorkKind.RENDER,
-            command_identity=_request_identity(request),
-        ):
-            raw_request = replace(request, normalize=False)
-            owned_work_checkpoint("Preparing saliency render data")
-            raw_publication = self._publish(raw_request)
-            self._validate_publication(raw_publication, raw_request)
-            raw_publication = replace(
-                raw_publication,
-                operation_id=normalized_id,
-            )
-            normalized_publication = None
-            if include_normalized:
-                owned_work_checkpoint("Normalizing saliency render data")
-                normalized_publication = normalized_saliency_render_publication(
-                    raw_publication
-                )
-                owned_work_checkpoint("Saliency normalization ready")
-            owned_work_checkpoint("Rendering saliency canvas")
-            return raw_publication, normalized_publication
-
-    def finish(self, operation_id: str, phase: str, *, message: str = "") -> None:
-        """Publish the native generation's exact terminal outcome."""
-        normalized = str(operation_id or "").strip()
-        snapshot = self._registry.snapshot(normalized)
-        if snapshot.phase.terminal:
-            return
-        if snapshot.cancel_requested:
-            self._registry.finish_cancelled(normalized)
-        elif phase == "completed":
-            self._registry.complete(normalized)
-        elif phase == "cancelled":
-            self._registry.finish_cancelled(normalized)
-        elif phase == "failed":
-            self._registry.fail(normalized, message=message or "Render failed")
-        else:
-            raise ValueError("render terminal phase is invalid")
-
-    def enter_commit(self, operation_id: str) -> bool:
-        """Atomically admit a native canvas commit or terminalize cancellation."""
-        normalized = str(operation_id or "").strip()
-        try:
-            self._registry.enter_commit(
-                normalized,
-                "Committing saliency canvas",
-            )
-        except OwnedOperationCancelledError:
-            self._registry.finish_cancelled(normalized)
-            return False
-        return True
-
-    @staticmethod
-    def _validate_publication(
-        publication: object,
-        request: SaliencyRenderRequest,
-    ) -> None:
+def prepare_variants(
+    registry: OwnedWorkRegistry,
+    publish: Callable[[SaliencyRenderRequest], SaliencyRenderPublication],
+    operation_id: str,
+    request: SaliencyRenderRequest,
+    *,
+    include_normalized: bool,
+) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]:
+    """Prepare raw and optional normalized data inside one owned operation."""
+    operation_id = str(operation_id or "").strip()
+    with registry.claim(
+        operation_id,
+        kind=OwnedWorkKind.RENDER,
+        command_identity=_identity(request),
+    ):
+        raw_request = replace(request, normalize=False)
+        owned_work_checkpoint("Preparing saliency render data")
+        raw_publication = publish(raw_request)
         if (
-            not isinstance(publication, SaliencyRenderPublication)
-            or publication.request != request
-            or publication.generation != request.publication_generation
+            not isinstance(raw_publication, SaliencyRenderPublication)
+            or raw_publication.request != raw_request
+            or raw_publication.generation != raw_request.publication_generation
         ):
             raise TypeError("Saliency render publication identity is invalid")
+        raw_publication = replace(
+            raw_publication,
+            operation_id=operation_id,
+        )
+        normalized_publication = None
+        if include_normalized:
+            owned_work_checkpoint("Normalizing saliency render data")
+            normalized_publication = normalized_saliency_render_publication(
+                raw_publication
+            )
+            owned_work_checkpoint("Saliency normalization ready")
+        owned_work_checkpoint("Rendering saliency canvas")
+        return raw_publication, normalized_publication
 
 
-__all__ = ["SaliencyRenderWorkController"]
+def finish(
+    registry: OwnedWorkRegistry, operation_id: str, phase: str, *, message: str = ""
+) -> None:
+    """Publish the native generation's exact terminal outcome."""
+    operation_id = str(operation_id or "").strip()
+    snapshot = registry.snapshot(operation_id)
+    if snapshot.phase.terminal:
+        return
+    if snapshot.cancel_requested or phase == "cancelled":
+        registry.finish_cancelled(operation_id)
+    elif phase == "completed":
+        registry.complete(operation_id)
+    elif phase == "failed":
+        registry.fail(operation_id, message=message or "Render failed")
+    else:
+        raise ValueError("render terminal phase is invalid")
+
+
+def enter_commit(registry: OwnedWorkRegistry, operation_id: str) -> bool:
+    """Atomically admit a native canvas commit or terminalize cancellation."""
+    operation_id = str(operation_id or "").strip()
+    try:
+        registry.enter_commit(
+            operation_id,
+            "Committing saliency canvas",
+        )
+    except OwnedOperationCancelledError:
+        registry.finish_cancelled(operation_id)
+        return False
+    return True

@@ -2,8 +2,8 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from typing import NamedTuple
-from unittest.mock import MagicMock, patch
+from typing import Any, NamedTuple
+from unittest.mock import patch
 
 import numpy as np
 from PyQt6.QtWidgets import QLabel, QWidget
@@ -18,14 +18,24 @@ from XBrainLab.backend.application import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
+from XBrainLab.backend.application.results import ChangedState
 from XBrainLab.backend.application.state import (
+    ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
+    RawStateSnapshot,
     SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
+    SaliencyRunCoverageSnapshot,
+    TrainingStateSnapshot,
+    VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
-from XBrainLab.backend.training.state import TrainingReadBoundary
+from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyStatus,
+    TrainingReadBoundary,
+)
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
+from XBrainLab.ui.async_command_runner import QtApplicationCommandRunner
 from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
@@ -57,6 +67,41 @@ def method_coverage(
     )
 
 
+def visualization_result(
+    *coverages: SaliencyRunCoverageSnapshot,
+    diagnostics: dict[str, Any] | None = None,
+    raw_files: tuple[str, ...] = (),
+    saliency_available: bool = True,
+    training_is_running: bool = False,
+    status: PostTrainingSaliencyStatus | None = None,
+    params: dict[str, Any] | None = None,
+) -> CommandResult:
+    state = replace(
+        ApplicationStateSnapshot.empty(),
+        training=TrainingStateSnapshot(is_running=training_is_running),
+        active_training=ActiveTrainingSnapshot(is_running=training_is_running),
+        raw=RawStateSnapshot(
+            loaded=bool(raw_files),
+            count=len(raw_files),
+            files=list(raw_files),
+        ),
+        visualization=VisualizationStateSnapshot(
+            saliency_available=saliency_available,
+            saliency_coverage=list(coverages),
+            post_training_saliency=status or PostTrainingSaliencyStatus.idle(),
+            saliency_params=params or {},
+            saliency_configured=bool(params),
+        ),
+    )
+    return CommandResult.success_result(
+        "visualize",
+        "Visualization ready",
+        state,
+        ChangedState(),
+        diagnostics=diagnostics or {},
+    )
+
+
 def publish_panel_state(
     panel,
     result: CommandResult,
@@ -77,6 +122,27 @@ def publish_panel_state(
     panel._application_summary_dirty = False
     panel._sync_result_choices()
     return publication
+
+
+def hold_command_queue(monkeypatch):
+    """Keep admission, busy target and callback wiring real. Pause at worker startup."""
+    commands = []
+
+    def hold(runner):
+        commands.append(runner)
+        return True
+
+    monkeypatch.setattr(QtApplicationCommandRunner, "start", hold)
+    return commands
+
+
+def assert_empty_run_selection(panel):
+    assert panel.plan_combo.count() == 0
+    assert panel.plan_combo.placeholderText() == "Select a fold"
+    assert panel.plan_combo.currentIndex() == -1
+    assert not panel.plan_combo.isEnabled()
+    assert panel.run_combo.count() == 0
+    assert not panel.subject_combo.isEnabled()
 
 
 def wait_for_plot(qtbot, panel, current_widget):
@@ -120,8 +186,7 @@ def render_publication(request):
 def panel_render_service(render=render_publication):
     """Use application ownership and inject detached data in place of a trained model."""
     service = ApplicationService()
-    service.get_saliency_render = MagicMock(side_effect=render)
-    service.saliency_render_work._publish = service.get_saliency_render
+    service.saliency_render.publish = render
     return service
 
 
@@ -145,9 +210,18 @@ def render_service(panel: VisualizationPanel) -> ApplicationService:
     return service
 
 
-def spy(method: object) -> MagicMock:
-    assert isinstance(method, MagicMock)
-    return method
+def record_render_requests(panel, render=None) -> list[SaliencyRenderRequest]:
+    """Observe the raw requests reaching the real service's publication boundary."""
+    publisher = render_service(panel).saliency_render
+    provide = render or publisher.publish
+    requests = []
+
+    def publish(request):
+        requests.append(request)
+        return provide(request)
+
+    publisher.publish = publish
+    return requests
 
 
 def current_view(panel):
@@ -157,16 +231,22 @@ def current_view(panel):
 
 
 @contextmanager
-def expect_view_calls(panel, method):
-    """Only observe lifecycle calls for the action under test, on all four views."""
+def expect_unavailable_views(panel):
+    """Clearing a publication must invalidate work and visibly replace stale content."""
+    method = "invalidate_render_publication"
+    views = (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d)
     with ExitStack() as stack:
         calls = [
             stack.enter_context(patch.object(view, method, wraps=getattr(view, method)))
-            for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d)
+            for view in views
         ]
         yield
-        for call in calls:
+        for view, call in zip(views, calls, strict=True):
             call.assert_called_once_with()
+            assert view.active_render_publication_generation is None
+            assert displayed_message(view) == (
+                "Saliency coverage is unavailable because application state could not be verified."
+            )
 
 
 def observe_render_view(view):

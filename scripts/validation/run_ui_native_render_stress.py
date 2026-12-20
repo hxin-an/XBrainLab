@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -74,6 +75,7 @@ from XBrainLab.backend.application import (
     VisualizeCommand,
     build_capability_policy,
     get_application_service,
+    saliency_render_work,
 )
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.owned_work import (
@@ -83,9 +85,6 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.saliency_render import SaliencyRenderRequest
-from XBrainLab.backend.application.saliency_render_work import (
-    SaliencyRenderWorkController,
-)
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     PreparedCommandBoundary,
@@ -221,13 +220,14 @@ class _StressSaliencyFixture:
         self.render_publications_served = 0
         self.render_operations_started = 0
         self._barrier: tuple[threading.Event, threading.Event] | None = None
-        self._work = SaliencyRenderWorkController(
-            registry=service.owned_work,
-            publish=self.get_saliency_render,
+        self.prepare_saliency_render_variants = partial(
+            saliency_render_work.prepare_variants,
+            service.owned_work,
+            self.get_saliency_render,
         )
-        self.prepare_saliency_render_variants = self._work.prepare_variants
-        self.finish_saliency_render = self._work.finish
-        self.enter_saliency_render_commit = self._work.enter_commit
+        self.finish_saliency_render = service.finish_saliency_render
+        self.enter_saliency_render_commit = service.enter_saliency_render_commit
+        self._begin_render = service.begin_saliency_render
         self._registry = service.owned_work
         self.begin_owned_operation = service.begin_owned_operation
         self.fail_owned_operation = service.fail_owned_operation
@@ -308,7 +308,7 @@ class _StressSaliencyFixture:
         request: SaliencyRenderRequest,
     ) -> OwnedOperationSnapshot:
         self.render_operations_started += 1
-        return self._work.begin(request)
+        return self._begin_render(request)
 
 
 def _pump_events(app: QApplication, milliseconds: int = 30) -> None:

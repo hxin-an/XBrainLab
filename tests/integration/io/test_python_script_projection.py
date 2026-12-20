@@ -59,7 +59,7 @@ def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path
     with scripts.analysis() as (session, service):
         study = session.study
         assert service.get_python_script_preview()[1]
-        assert service._recordings.interpretation is None
+        assert service._session.interpretation is None
         scripts.execute(
             service,
             ReviewInterpretationCommand(str(first), choices={"skip_labels": True}),

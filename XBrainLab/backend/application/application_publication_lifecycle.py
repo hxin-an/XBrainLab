@@ -67,6 +67,7 @@ class ApplicationPublicationLifecycle:
         views: ApplicationViewCoordinator,
         events: ApplicationViewEventPublisher,
         peers: Callable[[], tuple[ApplicationPublicationLifecycle, ...]],
+        existing: ApplicationPublicationLifecycle | None,
         deliver_view: Callable[[], bool],
     ) -> None:
         self._study = study
@@ -85,12 +86,10 @@ class ApplicationPublicationLifecycle:
             Callable[[], ApplicationPublicationLifecycle | None] | None
         )
         self._observer_finalizer: Callable[[], Any] | None
-        existing = peers()
-        if existing:
-            first = existing[0]
-            self.coordinator = first.coordinator
-            self._observer_owner = first._observer_owner
-            self._observer_finalizer = first._observer_finalizer
+        if existing is not None:
+            self.coordinator = existing.coordinator
+            self._observer_owner = existing._observer_owner
+            self._observer_finalizer = existing._observer_finalizer
         else:
             self.coordinator = self._study_coordinator()
             self._observer_owner = partial(_active, peers)

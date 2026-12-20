@@ -521,16 +521,12 @@ class ApplicationViewCoordinator:
             nullcontext
         ),
         generations: Iterator[int] | None = None,
-        peer: ApplicationViewCoordinator | None = None,
     ) -> None:
         self._build_state = build_state
         self._build_data_summary_rows = build_data_summary_rows
         self._capture_training_boundary = capture_training_boundary
         self._training_snapshot_read = training_snapshot_read
 
-        if peer is not None:
-            self._store = peer._store
-            return
         state, boundary, history, rows, stable = self._capture()
         self._store = ApplicationViewStore(
             state,
