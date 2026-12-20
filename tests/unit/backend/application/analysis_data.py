@@ -1,5 +1,6 @@
 """Small or broadcast EEG inputs for analysis and resource admission."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import create_autospec
@@ -8,6 +9,7 @@ import numpy as np
 
 from tests.split_data import materialized_dataset
 from XBrainLab.backend.application.capabilities import build_capability_policy
+from XBrainLab.backend.application.commands import SaliencyCommand
 from XBrainLab.backend.application.saliency_render import SaliencyRenderPublisher
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
@@ -16,7 +18,17 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.training_runtime import TrainingRuntimePort
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.dataset.epochs import Epochs
-from XBrainLab.backend.training.state import TrainingReadBoundary
+from XBrainLab.backend.training.manager import (
+    PostTrainingSaliencyTarget,
+    post_training_saliency_target,
+)
+from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    PostTrainingSaliencyScheduleDisposition,
+    PostTrainingSaliencyScheduleReason,
+    TrainingReadBoundary,
+    TrainingRunIdentity,
+)
 
 
 def render_publication(
@@ -132,3 +144,61 @@ def gradient_maps(*names: str, seed: int):
         sfreq=128.0,
         tmin=-0.2,
     )
+
+
+def expected_plan(*, include_unfinished=False):
+    """Exact detached Plan A contract for both handler and public command."""
+    runs = [
+        {
+            "identity": {"plan_index": 0, "run_index": 0},
+            "name": "Repeat-0",
+            "finished": True,
+            "evaluation_split": "test",
+            "evaluation_splits": ["test"],
+        }
+    ]
+    if include_unfinished:
+        runs.append(
+            {
+                "identity": {"plan_index": 0, "run_index": 1},
+                "name": "Repeat-0",
+                "finished": False,
+                "evaluation_split": "unknown",
+                "evaluation_splits": [],
+            }
+        )
+    return {
+        "identity": {"plan_index": 0},
+        "name": "Plan A",
+        "run_count": len(runs),
+        "finished_run_count": 1,
+        "evaluation_splits": ["test"],
+        "runs": runs,
+    }
+
+
+def recommended_saliency_command():
+    return SaliencyCommand(
+        method="Gradient",
+        params={"profile": "recommended", "methods": ["Gradient", "Gradient * Input"]},
+    )
+
+
+@contextmanager
+def stale_schedule(trainer_id):
+    target = PostTrainingSaliencyTarget(
+        run=TrainingRunIdentity(trainer_id=trainer_id, run_id=1),
+        finished_runs_after=1,
+    )
+    with post_training_saliency_target(target):
+        yield target
+
+
+def assert_stale_schedule(target, message, diagnostics):
+    schedule = target.schedule_outcome
+    assert schedule is not None
+    assert schedule.disposition is PostTrainingSaliencyScheduleDisposition.STALE
+    assert schedule.reason is PostTrainingSaliencyScheduleReason.TRAINER_UNAVAILABLE
+    assert schedule.status.phase is PostTrainingSaliencyPhase.CANCELLED
+    assert message == schedule.message == schedule.status.message
+    assert diagnostics["post_training_saliency_schedule"] == schedule.to_dict()

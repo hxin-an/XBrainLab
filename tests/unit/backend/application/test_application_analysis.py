@@ -6,7 +6,7 @@ import gc
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -69,24 +69,25 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.model_base.EEGNet import EEGNet
 from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.manager import (
-    PostTrainingSaliencyTarget,
-    post_training_saliency_target,
-)
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.record import (
     EvalRecord,
 )
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
-    PostTrainingSaliencyScheduleDisposition,
-    PostTrainingSaliencyScheduleReason,
     TrainingOutcomeState,
-    TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
+
+from .analysis_data import (
+    analysis_dataset,
+    assert_stale_schedule,
+    expected_plan,
+    recommended_saliency_command,
+    stale_schedule,
+)
 
 TRAINING_ACTIVE_SALIENCY_REASON = (
     "Wait for training to finish before configuring saliency."
@@ -112,6 +113,25 @@ def _configure_eegnet(service):
     )
 
 
+@pytest.fixture
+def service():
+    with closing(ApplicationService()) as app:
+        yield app
+
+
+@pytest.fixture
+def eegnet(service):
+    _configure_eegnet(service)
+    return service
+
+
+@pytest.fixture
+def recomputation(tmp_path):
+    scenario = _saliency_recompute_service(tmp_path)
+    with closing(scenario[0]):
+        yield scenario
+
+
 def _evaluated_plan(tmp_path, name):
     plan = tiny_cpu_plan(tmp_path, name)
     [run] = plan.get_plans()
@@ -124,9 +144,8 @@ def _evaluated_plan(tmp_path, name):
 
 
 def test_publication_reads_each_plan_once_for_evaluation_and_history(
-    tmp_path, monkeypatch
+    service, tmp_path, monkeypatch
 ):
-    service = ApplicationService(Study())
     plans = [_evaluated_plan(tmp_path, name) for name in ("A", "B")]
     run = plans[1].get_plans()[0]
     run.evaluation_records = {"test": run.eval_record}
@@ -157,8 +176,7 @@ def test_publication_reads_each_plan_once_for_evaluation_and_history(
         read.assert_called_once_with()
 
 
-def test_evaluate_command_returns_typed_service_backed_summary(tmp_path):
-    service = ApplicationService()
+def test_evaluate_command_returns_typed_service_backed_summary(service, tmp_path):
     service.study.training_manager.trainer = Trainer(
         [_evaluated_plan(tmp_path, "Plan A")]
     )
@@ -174,24 +192,7 @@ def test_evaluate_command_returns_typed_service_backed_summary(tmp_path):
     )
     assert result.diagnostics["available"] is True
     assert result.diagnostics["plan_count"] == 1
-    assert result.diagnostics["plans"] == [
-        {
-            "identity": {"plan_index": 0},
-            "name": "Plan A",
-            "run_count": 1,
-            "finished_run_count": 1,
-            "evaluation_splits": ["test"],
-            "runs": [
-                {
-                    "identity": {"plan_index": 0, "run_index": 0},
-                    "name": "Repeat-0",
-                    "finished": True,
-                    "evaluation_split": "test",
-                    "evaluation_splits": ["test"],
-                }
-            ],
-        }
-    ]
+    assert result.diagnostics["plans"] == [expected_plan()]
     assert "plan_objects" not in result.diagnostics
     assert result.diagnostics["training_read_verified"] is True
     assert isinstance(result.diagnostics["training_read_generation"], int)
@@ -208,9 +209,7 @@ def test_model_summary_preserves_cpu_model_and_releases_it(
     )
     model[0].eval()
     model_ref = weakref.ref(model)
-    dataset = SimpleNamespace(
-        get_epoch_data=lambda: SimpleNamespace(get_data=lambda: np.empty((8, 2, 16)))
-    )
+    dataset = analysis_dataset()
     rng = torch.get_rng_state()
     result = build_prepared_evaluation_model_summary(
         EvaluationModelSummaryPreparation(
@@ -403,15 +402,17 @@ def test_model_summary_requires_a_consistent_final_catalog(
     "query", ["evaluate", "model_summary", "visualize", "training_history"]
 )
 @pytest.mark.parametrize("during", ["policy", "read"])
-def test_query_rejects_training_generation_change(query, during, tmp_path, monkeypatch):
-    service = ApplicationService(Study())
+def test_query_rejects_training_generation_change(
+    service, query, during, tmp_path, monkeypatch
+):
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
+    if query in {"model_summary", "evaluate"}:
+        trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
     if query == "training_history":
         command = QueryStateCommand(query="training_history")
         owner, method = service.state_snapshot, "training_history"
     elif query == "model_summary":
-        trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
         command = EvaluateCommand(
             summary_identity=EvaluationSummaryIdentity(
                 plan=EvaluationPlanIdentity(plan_index=0)
@@ -419,7 +420,6 @@ def test_query_rejects_training_generation_change(query, during, tmp_path, monke
         )
         owner, method = service.analysis, "prepare_evaluate"
     elif query == "evaluate":
-        trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
         command = EvaluateCommand()
         owner, method = service.analysis, "handle_evaluate"
     else:
@@ -445,8 +445,9 @@ def test_query_rejects_training_generation_change(query, during, tmp_path, monke
     assert result.diagnostics["training_state_changed"] is True
 
 
-def test_reentrant_command_cannot_relabel_a_completed_catalog(tmp_path, monkeypatch):
-    service = ApplicationService()
+def test_reentrant_command_cannot_relabel_a_completed_catalog(
+    service, tmp_path, monkeypatch
+):
     service.study.training_manager.trainer = Trainer(
         [_evaluated_plan(tmp_path, "Original")]
     )
@@ -471,10 +472,10 @@ def test_reentrant_command_cannot_relabel_a_completed_catalog(tmp_path, monkeypa
 
 
 def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(
+    service,
     tmp_path,
 ) -> None:
     """A later mutation must not relabel an older Evaluation catalog."""
-    service = ApplicationService()
     service.study.training_manager.trainer = Trainer(
         [_evaluated_plan(tmp_path, "Old plan")]
     )
@@ -509,8 +510,7 @@ def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(
     assert before_generation <= catalog_generation < after_generation
 
 
-def test_visualize_and_saliency_commands_return_typed_query_payloads():
-    service = ApplicationService(Study())
+def test_visualize_and_saliency_commands_return_typed_query_payloads(service):
     service.study.data_manager.epoch_data = _positive_epoch_data()
     _configure_eegnet(service)
 
@@ -532,30 +532,52 @@ def test_visualize_and_saliency_commands_return_typed_query_payloads():
     assert saliency.diagnostics["saliency_configured"] is False
 
 
-def test_saliency_command_can_configure_params():
-    service = ApplicationService(Study())
-    _configure_eegnet(service)
-
-    result = service.execute(SaliencyCommand(params={"method": "Gradient"}))
-
+@pytest.mark.parametrize(
+    ("command", "method"),
+    [
+        (SaliencyCommand(params={"method": "Gradient"}), "Gradient"),
+        (
+            SaliencyCommand(
+                method="SmoothGrad",
+                params={"nt_samples": 2, "nt_samples_batch_size": 1, "stdevs": 1.0},
+            ),
+            "SmoothGrad",
+        ),
+    ],
+)
+def test_saliency_configuration_commits_exact_parameters(eegnet, command, method):
+    result = eegnet.execute(command)
     assert result.ok is True
     assert result.changed_state.visualization_changed is True
     assert result.diagnostics["action"] == "configure"
     assert result.diagnostics["saliency_configured"] is True
     assert result.diagnostics["saliency_available"] is False
+    assert result.diagnostics["requested_method"] == method
     params = result.diagnostics["params"]
-    assert params["_methods"] == ["Gradient"]
+    assert params == result.state.visualization.saliency_params
+    assert params["_methods"] == [method]
     assert {"SmoothGrad", "SmoothGrad_Squared", "VarGrad"}.issubset(params)
+    assert params["SmoothGrad_Squared"] == {
+        "nt_samples": 5,
+        "nt_samples_batch_size": None,
+        "stdevs": 1.0,
+    }
+    if method == "SmoothGrad":
+        assert params["SmoothGrad"] == {
+            "nt_samples": 2,
+            "nt_samples_batch_size": 1,
+            "stdevs": 1.0,
+        }
 
 
 @pytest.mark.parametrize("persistent", [False, True])
-def test_manual_saliency_configuration_retries_failed_view_delivery_once(persistent):
-    service = ApplicationService(Study())
-    _configure_eegnet(service)
+def test_manual_saliency_configuration_retries_failed_view_delivery_once(
+    eegnet, persistent
+):
     error = RuntimeError("visualization observer failure")
     observer = MagicMock(side_effect=[error, error if persistent else None])
-    service.visualization.subscribe("saliency_changed", observer)
-    result = service.execute(SaliencyCommand(params={"method": "Gradient"}))
+    eegnet.visualization.subscribe("saliency_changed", observer)
+    result = eegnet.execute(SaliencyCommand(params={"method": "Gradient"}))
     assert result.ok is True
     assert observer.call_count == 2
     if persistent:
@@ -567,69 +589,45 @@ def test_manual_saliency_configuration_retries_failed_view_delivery_once(persist
         )
 
 
-def test_second_saliency_edit_is_rejected_before_queued_notifications(monkeypatch):
-    service = ApplicationService()
-    _configure_eegnet(service)
+def test_second_saliency_edit_is_rejected_before_queued_notifications(
+    eegnet, monkeypatch
+):
     started, release = Event(), Event()
-    apply = service.study.training_manager.set_saliency_params
+    apply = eegnet.study.training_manager.set_saliency_params
 
     def paused(params):
         started.set()
         assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return apply(params)
 
-    monkeypatch.setattr(service.study.training_manager, "set_saliency_params", paused)
+    monkeypatch.setattr(eegnet.study.training_manager, "set_saliency_params", paused)
     command = SaliencyCommand(params={"method": "Gradient"})
     with _paused_command(
-        service,
+        eegnet,
         command,
-        service.begin_owned_operation(command),
+        eegnet.begin_owned_operation(command),
         started=started,
         release=release,
     ) as results:
-        conflict = service.execute(command)
+        conflict = eegnet.execute(command)
         assert conflict.error_type is ErrorType.PRECONDITION
         assert conflict.diagnostics["application_busy"]
-        assert service.execute(QueryStateCommand()).state == conflict.state
+        assert eegnet.execute(QueryStateCommand()).state == conflict.state
 
     assert results[0].ok
-    assert service.execute(command).ok
+    assert eegnet.execute(command).ok
 
 
-def _recommended_saliency_command():
-    return SaliencyCommand(
-        method="Gradient",
-        params={
-            "profile": "recommended",
-            "methods": ["Gradient", "Gradient * Input"],
-        },
-    )
-
-
-def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
-    service = ApplicationService(Study())
-    _configure_eegnet(service)
-    target = PostTrainingSaliencyTarget(
-        run=TrainingRunIdentity(trainer_id="retired-trainer", run_id=1),
-        finished_runs_after=1,
-    )
-
-    with post_training_saliency_target(target):
-        result = service.execute(_recommended_saliency_command())
-
-    schedule = target.schedule_outcome
-    assert schedule is not None
+def test_saliency_schedule_rejection_is_a_failed_command_result(eegnet):
+    with stale_schedule("retired-trainer") as target:
+        result = eegnet.execute(recommended_saliency_command())
     assert result.failed is True
     assert result.error_type is ErrorType.PRECONDITION
     assert result.recoverable is True
-    assert schedule.disposition is PostTrainingSaliencyScheduleDisposition.STALE
-    assert schedule.reason is PostTrainingSaliencyScheduleReason.TRAINER_UNAVAILABLE
-    assert schedule.status.phase is PostTrainingSaliencyPhase.CANCELLED
-    assert result.message == schedule.message == schedule.status.message
-    assert result.diagnostics["post_training_saliency_schedule"] == (schedule.to_dict())
+    assert_stale_schedule(target, result.message, result.diagnostics)
     assert (
-        service.study.training_manager.get_post_training_saliency_status()
-        == schedule.status
+        eegnet.study.training_manager.get_post_training_saliency_status()
+        == target.schedule_outcome.status
     )
 
 
@@ -656,11 +654,11 @@ def _pause_saliency(service):
             assert service.owned_work.wait_for_idle(timeout=THREAD_WATCHDOG_SECONDS)
 
 
-def test_explicit_saliency_compute_runs_outside_shared_command_lock(tmp_path):
-    service, trainer, *_ = _saliency_recompute_service(tmp_path)
+def test_explicit_saliency_compute_runs_outside_shared_command_lock(recomputation):
+    service, trainer, *_ = recomputation
     _mark_training_completed(trainer)
     with _pause_saliency(service) as (started, _, _):
-        result = service.execute(_recommended_saliency_command())
+        result = service.execute(recommended_saliency_command())
         assert result.ok and result.diagnostics["action"] == "schedule"
         assert started.wait(THREAD_WATCHDOG_SECONDS)
         assert_unlocked(service)
@@ -670,10 +668,12 @@ def test_explicit_saliency_compute_runs_outside_shared_command_lock(tmp_path):
 
 
 @pytest.mark.parametrize("bulk", [False, True])
-def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk, tmp_path):
-    service, trainer, _, record, old_eval_record = _saliency_recompute_service(tmp_path)
+def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(
+    bulk, recomputation
+):
+    service, trainer, _, record, old_eval_record = recomputation
     _mark_training_completed(trainer)
-    command = _recommended_saliency_command()
+    command = recommended_saliency_command()
     operation = service.begin_owned_operation(command)
     queued = service.begin_owned_operation(command)
     with ThreadPoolExecutor(max_workers=1) as worker, _pause_saliency(service) as pause:
@@ -728,9 +728,10 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk, tmp_
     assert service.execute(SaliencyCommand()).diagnostics["configure_available"]
 
 
-def test_saliency_configuration_is_blocked_while_training_but_query_remains_usable():
-    study = Study()
-    service = ApplicationService(study)
+def test_saliency_configuration_is_blocked_while_training_but_query_remains_usable(
+    service,
+):
+    study = service.study
     plan = _RecoveryBlockingPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     study.training_manager.trainer = trainer
@@ -764,11 +765,9 @@ def test_saliency_configuration_is_blocked_while_training_but_query_remains_usab
 
 @pytest.mark.parametrize("stage", ["no-target", "tracked", "untracked", "publish"])
 def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
-    monkeypatch, stage, tmp_path
+    monkeypatch, stage, recomputation
 ):
-    service, trainer, holder, record, old_eval_record = _saliency_recompute_service(
-        tmp_path
-    )
+    service, trainer, holder, record, old_eval_record = recomputation
     manager = service.study.training_manager
     old_manager_params = manager.saliency_params
     old_holder_params = holder.saliency_params
@@ -845,10 +844,10 @@ def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
 
 
 @pytest.mark.parametrize("oom", [False, True], ids=["kernel", "cuda-oom"])
-def test_saliency_failure_preserves_existing_evaluation_and_settings(oom, tmp_path):
-    service, trainer, holder, record, old_eval_record = _saliency_recompute_service(
-        tmp_path
-    )
+def test_saliency_failure_preserves_existing_evaluation_and_settings(
+    oom, recomputation
+):
+    service, trainer, holder, record, old_eval_record = recomputation
     manager = service.study.training_manager
     old_manager_params = manager.saliency_params
     old_holder_params = holder.saliency_params
@@ -889,28 +888,13 @@ def test_saliency_failure_preserves_existing_evaluation_and_settings(oom, tmp_pa
 
 
 def test_oversized_saliency_is_rejected_before_evaluator(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, recomputation
 ) -> None:
-    service, _trainer, holder, _record, _old_eval_record = _saliency_recompute_service(
-        tmp_path
-    )
-    epoch_count = 64
-    shape_only_data = SimpleNamespace(
-        shape=(epoch_count, 128, 4096),
-        nbytes=epoch_count * 128 * 4096 * 4,
-    )
-    shape_only_epoch = SimpleNamespace(get_data=lambda: shape_only_data)
-    holder.dataset = cast(
-        Any,
-        SimpleNamespace(
-            get_epoch_data=lambda: shape_only_epoch,
-            get_test_len=lambda: epoch_count,
-            get_val_len=lambda: 0,
-            train_mask=np.zeros(epoch_count, dtype=bool),
-            val_mask=np.zeros(epoch_count, dtype=bool),
-            test_mask=np.ones(epoch_count, dtype=bool),
-        ),
-    )
+    service, _trainer, holder, _record, _old_eval_record = recomputation
+    holder.dataset = analysis_dataset((64, 128, 4096))
+    # Resource admission must work from metadata before samples are available.
+    epoch = holder.dataset.get_epoch_data()
+    epoch.data = SimpleNamespace(shape=epoch.data.shape, nbytes=epoch.data.nbytes)
     stub_system_ram(monkeypatch, available=2 * 1024**3, total=4 * 1024**3)
 
     with patch.object(
@@ -934,53 +918,17 @@ def test_oversized_saliency_is_rejected_before_evaluator(
     evaluator.assert_not_called()
 
 
-def test_reconfiguring_saliency_marks_visualization_changed() -> None:
-    service = ApplicationService(Study())
-    _configure_eegnet(service)
-    first = service.execute(
-        SaliencyCommand(method="SmoothGrad", params={"nt_samples": 2}),
-    )
-
-    second = service.execute(
-        SaliencyCommand(method="SmoothGrad", params={"nt_samples": 7}),
-    )
-
-    assert first.ok is True
-    assert second.ok is True
-    assert second.changed_state.visualization_changed is True
-    assert second.state.visualization.saliency_params["SmoothGrad"]["nt_samples"] == 7
-
-
-def test_saliency_command_applies_exact_requested_params_to_authoritative_state():
-    service = ApplicationService(Study())
-    _configure_eegnet(service)
-
-    result = service.execute(
-        SaliencyCommand(
-            method="SmoothGrad",
-            params={
-                "nt_samples": 2,
-                "nt_samples_batch_size": 1,
-                "stdevs": 1.0,
-            },
-        ),
-    )
-
-    assert result.ok is True
-    assert result.diagnostics["requested_method"] == "SmoothGrad"
-    params = result.diagnostics["params"]
-    assert params == result.state.visualization.saliency_params
-    assert params["_methods"] == ["SmoothGrad"]
-    assert params["SmoothGrad"] == {
-        "nt_samples": 2,
-        "nt_samples_batch_size": 1,
-        "stdevs": 1.0,
-    }
-    assert params["SmoothGrad_Squared"] == {
-        "nt_samples": 5,
-        "nt_samples_batch_size": None,
-        "stdevs": 1.0,
-    }
+def test_reconfiguring_saliency_marks_visualization_changed(eegnet):
+    for samples in (2, 7):
+        result = eegnet.execute(
+            SaliencyCommand(method="SmoothGrad", params={"nt_samples": samples})
+        )
+        assert result.ok is True
+        assert result.changed_state.visualization_changed is True
+        assert (
+            result.state.visualization.saliency_params["SmoothGrad"]["nt_samples"]
+            == samples
+        )
 
 
 @pytest.mark.parametrize(
@@ -991,13 +939,11 @@ def test_saliency_command_applies_exact_requested_params_to_authoritative_state(
     ],
 )
 def test_saliency_command_returns_typed_validation_failure_for_unsupported_request(
+    eegnet,
     method: str,
     params: dict[str, object] | None,
 ) -> None:
-    service = ApplicationService(Study())
-    _configure_eegnet(service)
-
-    result = service.execute(SaliencyCommand(method=method, params=params))
+    result = eegnet.execute(SaliencyCommand(method=method, params=params))
 
     assert result.failed is True
     assert result.error_type == ErrorType.VALIDATION
@@ -1005,73 +951,59 @@ def test_saliency_command_returns_typed_validation_failure_for_unsupported_reque
     assert result.state.visualization.saliency_params == {}
 
 
-def test_evaluate_and_clear_history_block_when_trainer_has_no_plan_history():
-    service = ApplicationService(Study())
-    trainer = Trainer([])
-    service.study.training_manager.trainer = trainer
-
-    policy = service.get_capabilities()
-    evaluate = service.execute(EvaluateCommand())
-    clear_history = service.execute(ClearTrainingHistoryCommand(confirmed=True))
-
-    assert policy.get(CommandName.EVALUATE).available is False
-    assert policy.get(CommandName.CLEAR_TRAINING_HISTORY).available is False
-    assert evaluate.failed is True
-    assert evaluate.error_type == ErrorType.PRECONDITION
-    assert clear_history.failed is True
-    assert clear_history.error_type == ErrorType.PRECONDITION
-
-
-def test_evaluate_is_blocked_until_a_training_run_has_finished() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="dataset_ready",
-        evaluation=EvaluationStateSnapshot(
-            available=False,
-            total_plans=1,
-            total_runs=1,
-            finished_runs=0,
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        (CommandName.EVALUATE, EvaluateCommand()),
+        (
+            CommandName.CLEAR_TRAINING_HISTORY,
+            ClearTrainingHistoryCommand(confirmed=True),
         ),
-        active_training=ActiveTrainingSnapshot(has_trainer=True),
-    )
+    ],
+)
+def test_empty_training_history_blocks_command(service, name, command):
+    service.study.training_manager.trainer = Trainer([])
+    assert service.get_capabilities().get(name).available is False
+    result = service.execute(command)
+    assert result.failed is True
+    assert result.error_type == ErrorType.PRECONDITION
 
-    capability = build_capability_policy(state).get(CommandName.EVALUATE)
 
-    assert capability.available is False
-    assert capability.reasons == [
-        "Complete at least one training run before evaluating results."
-    ]
-
-
-def test_existing_finished_results_remain_evaluable_after_a_later_failure() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="trained",
-        evaluation=EvaluationStateSnapshot(
-            available=True,
-            total_plans=2,
-            total_runs=2,
-            finished_runs=1,
-            metrics_available=True,
-        ),
-        training=TrainingStateSnapshot(
+@pytest.mark.parametrize("earlier_success", [False, True])
+def test_evaluation_depends_on_finished_history(earlier_success):
+    count = 2 if earlier_success else 1
+    training = TrainingStateSnapshot()
+    if earlier_success:
+        training = TrainingStateSnapshot(
             has_trainer=True,
             finished_run_count=1,
             terminal_outcome=TrainingTerminalOutcome(
-                state=TrainingOutcomeState.FAILED,
-                detail="later run failed",
+                state=TrainingOutcomeState.FAILED, detail="later run failed"
             ),
+        )
+    state = replace(
+        ApplicationStateSnapshot.empty(),
+        pipeline_stage="trained" if earlier_success else "dataset_ready",
+        evaluation=EvaluationStateSnapshot(
+            available=earlier_success,
+            total_plans=count,
+            total_runs=count,
+            finished_runs=int(earlier_success),
+            metrics_available=earlier_success,
         ),
+        training=training,
         active_training=ActiveTrainingSnapshot(has_trainer=True),
     )
-
     capability = build_capability_policy(state).get(CommandName.EVALUATE)
+    assert capability.available is earlier_success
+    if not earlier_success:
+        assert capability.reasons == [
+            "Complete at least one training run before evaluating results."
+        ]
 
-    assert capability.available is True
 
-
-def test_reentrant_saliency_summary_uses_the_state_being_returned(tmp_path):
-    service, *_ = _saliency_recompute_service(tmp_path)
+def test_reentrant_saliency_summary_uses_the_state_being_returned(recomputation):
+    service, *_ = recomputation
     seen = []
     service.training.subscribe(
         "training_updated", lambda *_: seen.append(service.execute(SaliencyCommand()))
