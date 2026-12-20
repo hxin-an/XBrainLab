@@ -29,7 +29,6 @@ from tests.unit.backend.path_assertions import (
 )
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.load_data.candidate import (
-    build_interpretation_candidate,
     resolve_interpretation_resource_scope,
 )
 from XBrainLab.backend.load_data.metadata import (
@@ -40,80 +39,60 @@ from XBrainLab.backend.load_data.review import (
 )
 
 
-def test_candidate_rejects_label_carrier_changed_after_resource_admission(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    eeg_path = tmp_path / "signal.npy"
-    label_path = tmp_path / "labels.csv"
-    eeg_path.write_bytes(b"eeg")
-    label_path.write_text("label\nleft\n", encoding="utf-8")
-    paths = [str(eeg_path), str(label_path)]
+def _assert_stale_input(monkeypatch, scan, path, replacement, purpose, **choices):
+    paths = [*scan.eeg_files, *scan.label_carriers]
     reader = admitted_reader(paths, monkeypatch)
-    label_path.write_text("label\nchanged\n", encoding="utf-8")
-
+    path.write_bytes(replacement)
     with pytest.raises(PreconditionError) as raised:
-        build_interpretation_candidate(
-            candidate_id="candidate-admission-label",
-            scan=_recordings(
-                eeg_path, labels=[label_path], bids={"is_bids": False}, metadata=[]
-            ),
-            resource_reader=reader,
-        )
+        _candidate(scan, resource_reader=reader, choices=choices)
+    assert raised.value.diagnostics["purpose"] == purpose
 
-    assert raised.value.diagnostics["purpose"] == "label carrier preview"
+
+def test_candidate_rejects_label_carrier_changed_after_resource_admission(
+    tmp_path, monkeypatch
+):
+    eeg = tmp_path / "signal.npy"
+    labels = tmp_path / "labels.csv"
+    eeg.write_bytes(b"eeg")
+    labels.write_text("label\nleft\n", encoding="utf-8")
+    scan = _recordings(eeg, labels=[labels], bids={"is_bids": False}, metadata=[])
+    _assert_stale_input(
+        monkeypatch, scan, labels, b"label\nchanged\n", "label carrier preview"
+    )
 
 
 def test_bids_review_rejects_eeg_changed_after_resource_admission(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_eeg.fif"
-    events_path = tmp_path / "sub-01_task-mi_events.tsv"
-    eeg_path.write_bytes(b"not-yet-materialized")
-    events_path.write_text(
-        "onset\tduration\ttrial_type\n0\t1\tleft\n",
-        encoding="utf-8",
+    tmp_path, monkeypatch
+):
+    eeg = tmp_path / "sub-01_task-mi_eeg.fif"
+    events = tmp_path / "sub-01_task-mi_events.tsv"
+    eeg.write_bytes(b"not-yet-materialized")
+    events.write_text("onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8")
+    scan = _bids_runs([_mi_run(eeg, events)], source_path=str(tmp_path), metadata=[])
+    _assert_stale_input(
+        monkeypatch,
+        scan,
+        eeg,
+        b"changed-after-admission",
+        "BIDS run review",
+        label_carrier_choices={str(events): {"label_field": "trial_type"}},
     )
-    paths = [str(eeg_path), str(events_path)]
-    reader = admitted_reader(paths, monkeypatch)
-    eeg_path.write_bytes(b"changed-after-admission")
-
-    with pytest.raises(PreconditionError) as raised:
-        build_interpretation_candidate(
-            candidate_id="candidate-admission-bids",
-            scan=_bids_runs(
-                [_mi_run(eeg_path, events_path)], source_path=str(tmp_path), metadata=[]
-            ),
-            choices={
-                "label_carrier_choices": {
-                    str(events_path): {"label_field": "trial_type"}
-                }
-            },
-            resource_reader=reader,
-        )
-
-    assert raised.value.diagnostics["purpose"] == "BIDS run review"
 
 
 def test_internal_event_preview_rejects_eeg_changed_after_resource_admission(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    eeg_path = tmp_path / "embedded-events.gdf"
-    eeg_path.write_bytes(b"original-header")
-    reader = admitted_reader([str(eeg_path)], monkeypatch)
-    eeg_path.write_bytes(b"changed-header!")
-
-    with pytest.raises(PreconditionError) as raised:
-        build_interpretation_candidate(
-            candidate_id="candidate-admission-embedded",
-            scan=_recordings(eeg_path, bids={"is_bids": False}, metadata=[]),
-            choices={"label_carrier": "embedded_events"},
-            resource_reader=reader,
-        )
-
-    assert raised.value.diagnostics["purpose"] == "embedded EEG event preview"
+    tmp_path, monkeypatch
+):
+    eeg = tmp_path / "embedded-events.gdf"
+    eeg.write_bytes(b"original-header")
+    scan = _recordings(eeg, bids={"is_bids": False}, metadata=[])
+    _assert_stale_input(
+        monkeypatch,
+        scan,
+        eeg,
+        b"changed-header!",
+        "embedded EEG event preview",
+        label_carrier="embedded_events",
+    )
 
 
 def test_resource_scope_keeps_missing_selection_but_only_materializes_scanned_files():
@@ -136,9 +115,8 @@ def test_duplicate_basename_recipe_selection_is_ambiguous_and_blocks_import():
     scan = _recordings(*scanned, bids={"is_bids": False}, metadata=[])
     choices = {"recipe_id": "recipe-1", "selected_eeg_files": [saved]}
     scope = resolve_interpretation_resource_scope(scan, choices)
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-ambiguous",
-        scan=scan,
+    candidate = _candidate(
+        scan,
         choices=choices,
     )
     preview = build_interpretation_preview(
@@ -178,9 +156,8 @@ def test_duplicate_basename_required_label_carrier_requires_explicit_remap(
         bids={"is_bids": False},
     )
 
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-label-ambiguous",
-        scan=scan,
+    candidate = _candidate(
+        scan,
         choices={
             "recipe_id": "recipe-1",
             "required_label_carriers": [saved],
@@ -192,9 +169,8 @@ def test_duplicate_basename_required_label_carrier_requires_explicit_remap(
         for reason in candidate.blocked_reasons
     )
 
-    optional = build_interpretation_candidate(
-        candidate_id="candidate-optional",
-        scan=scan,
+    optional = _candidate(
+        scan,
         choices={
             "required_label_carriers": [str(second)],
             "excluded_label_carriers": [str(first)],
@@ -356,9 +332,8 @@ def test_candidate_rebinds_changed_brainvision_reference_to_admitted_scope(
     )
 
     with pytest.raises(PreconditionError) as raised:
-        build_interpretation_candidate(
-            candidate_id="candidate-brainvision-reference-change",
-            scan=_recordings(vhdr_path, bids={"is_bids": False}, metadata=[]),
+        _candidate(
+            _recordings(vhdr_path, bids={"is_bids": False}, metadata=[]),
             choices={"label_carrier": "embedded_events"},
             resource_reader=reader,
         )
@@ -385,16 +360,14 @@ def test_selected_recordings_keep_their_own_metadata_and_edits():
         label_carrier_sources={},
         bids={"is_bids": False},
     )
-    narrow = build_interpretation_candidate(
-        candidate_id="narrow",
-        scan=scan,
+    narrow = _candidate(
+        scan,
         choices={"selected_eeg_files": [paths[0], paths[2]]},
     )
     assert narrow.selected_eeg_files == [paths[0], paths[2]]
     assert [row.file for row in narrow.metadata] == [paths[0], paths[2]]
-    edited = build_interpretation_candidate(
-        candidate_id="all",
-        scan=scan,
+    edited = _candidate(
+        scan,
         choices={
             "metadata_overrides": {
                 paths[0]: {"subject": "edited"},
@@ -410,9 +383,8 @@ def test_selected_recordings_keep_their_own_metadata_and_edits():
 
 
 def test_candidate_only_requires_subject_metadata_confirmation():
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-optional-metadata",
-        scan=_recordings(
+    candidate = _candidate(
+        _recordings(
             "/data/signal.fif",
             metadata=[
                 FileMetadataResolution(

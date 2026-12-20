@@ -340,45 +340,31 @@ def _event_order_candidate(
     )
 
 
-def test_build_interpretation_candidate_reviews_external_event_order_placement(
-    tmp_path,
-    monkeypatch,
-):
-    candidate = _event_order_candidate(
-        tmp_path, monkeypatch, {"768": 4, "1023": 1}, anchor="768"
-    )
-    review = candidate.label_carrier_plan[0]["placement_review"]
-
+@pytest.mark.parametrize(
+    ("counts", "selection"),
+    [
+        ({"768": 4, "1023": 1}, {"anchor": "768"}),
+        (
+            {"768": 4, "769": 2, "770": 2, "1023": 1},
+            {"target_event_codes": ["769", "770"]},
+        ),
+    ],
+    ids=["anchor", "multiple-targets"],
+)
+def test_review_event_order_alignment(tmp_path, monkeypatch, counts, selection):
+    candidate = _event_order_candidate(tmp_path, monkeypatch, counts, **selection)
+    plan = candidate.label_carrier_plan[0]
+    review = plan["placement_review"]
     assert review["method"] == "eeg_event"
     assert review["status"] == "ready"
     assert review["label_rows"] == 4
     assert review["selected_eeg_events"] == 4
     assert review["matched"] == 4
     assert review["excluded_eeg_events"] == 1
-
-
-def test_build_interpretation_candidate_reviews_multiple_event_order_targets(
-    tmp_path,
-    monkeypatch,
-):
-    candidate = _event_order_candidate(
-        tmp_path,
-        monkeypatch,
-        {"768": 4, "769": 2, "770": 2, "1023": 1},
-        target_event_codes=["769", "770"],
-    )
-
-    plan = candidate.label_carrier_plan[0]
-    review = plan["placement_review"]
-
-    assert plan["selected_target_event_codes"] == ["769", "770"]
-    assert plan["selected_anchor"] == "769"
-    assert review["method"] == "eeg_event"
-    assert review["status"] == "ready"
-    assert review["target_events"] == ["769", "770"]
-    assert review["selected_eeg_events"] == 4
-    assert review["matched"] == 4
-    assert review["excluded_eeg_events"] == 1
+    if "target_event_codes" in selection:
+        assert plan["selected_target_event_codes"] == ["769", "770"]
+        assert plan["selected_anchor"] == "769"
+        assert review["target_events"] == ["769", "770"]
 
 
 def test_build_interpretation_candidate_explains_event_order_count_mismatch(
@@ -464,62 +450,52 @@ def test_build_interpretation_candidate_reviews_event_code_placement(
     assert review["missing_codes"] == []
     assert review["code_mappings"] == [
         {
-            "event_code": "11",
-            "label_values": ["left"],
+            "event_code": code,
+            "label_values": [label],
             "label_rows": 1,
-            "eeg_event_count": 2,
+            "eeg_event_count": count,
             "status": "ready",
             "conflict": False,
             "duplicate_rows": False,
             "review": "Ready.",
-        },
-        {
-            "event_code": "12",
-            "label_values": ["right"],
-            "label_rows": 1,
-            "eeg_event_count": 1,
-            "status": "ready",
-            "conflict": False,
-            "duplicate_rows": False,
-            "review": "Ready.",
-        },
+        }
+        for code, label, count in [("11", "left", 2), ("12", "right", 1)]
     ]
     assert review["summary"] == "All 2 label event codes match EEG events."
 
 
-def test_build_interpretation_candidate_flags_repeated_event_code_rows(
-    tmp_path,
+@pytest.mark.parametrize(
+    ("rows", "codes", "values", "message"),
+    [
+        (
+            "11\tleft\n12\tright\n11\tleft\n",
+            ["11", "11", "12"],
+            ["left"],
+            "Repeated rows; event-code placement expects one row per code.",
+        ),
+        (
+            "11\tleft\n11\tright\n",
+            ["11", "11"],
+            ["left", "right"],
+            "Same code maps to multiple label values.",
+        ),
+    ],
+    ids=["duplicate", "conflict"],
+)
+def test_event_code_review_distinguishes_duplicates_and_conflicts(
+    tmp_path, rows, codes, values, message
 ):
-    review = _review_event_code_table(
-        tmp_path,
-        rows="11\tleft\n12\tright\n11\tleft\n",
-        codes=["11", "11", "12"],
-    )
-
+    review = _review_event_code_table(tmp_path, rows=rows, codes=codes)
+    duplicate = len(values) == 1
     assert review["status"] == "needs_review"
-    assert review["duplicate_codes"] == ["11"]
-    assert review["code_mappings"][0]["duplicate_rows"] is True
-    assert review["code_mappings"][0]["review"] == (
-        "Repeated rows; event-code placement expects one row per code."
-    )
-
-
-def test_build_interpretation_candidate_flags_conflicting_event_code_labels(
-    tmp_path,
-):
-    review = _review_event_code_table(
-        tmp_path,
-        rows="11\tleft\n11\tright\n",
-        codes=["11", "11"],
-    )
-
-    assert review["status"] == "needs_review"
-    assert review["conflict_codes"] == ["11"]
-    assert review["duplicate_codes"] == []
-    assert review["code_mappings"][0]["label_values"] == ["left", "right"]
-    assert review["code_mappings"][0]["review"] == (
-        "Same code maps to multiple label values."
-    )
+    assert review["duplicate_codes"] == (["11"] if duplicate else [])
+    assert review["conflict_codes"] == ([] if duplicate else ["11"])
+    first = review["code_mappings"][0]
+    assert first["label_values"] == values
+    assert first["duplicate_rows"] is True
+    assert first["label_rows"] == 2
+    assert first["conflict"] is (not duplicate)
+    assert first["review"] == message
 
 
 def test_build_interpretation_candidate_defaults_marker_table_to_event_code_placement(
@@ -531,17 +507,11 @@ def test_build_interpretation_candidate_defaults_marker_table_to_event_code_plac
         "event_code,label\n31,target\n32,nontarget\n31,target\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "31": {"count": 2, "description": "target marker"},
-                "32": {"count": 1, "description": "nontarget marker"},
-            }
-        },
+    stub_internal_event_counts(
+        monkeypatch,
+        {"31": 2, "32": 1},
+        descriptions={"31": "target marker", "32": "nontarget marker"},
     )
-
     candidate = _candidate(
         _scan(
             source_kind="folder",

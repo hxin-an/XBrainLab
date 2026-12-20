@@ -24,29 +24,31 @@ def _sequence_recording(count: int):
     return raw
 
 
-def test_event_loader_raw_no_events_raises_error():
-    raw = _sequence_recording(0)
-    assert not raw.has_event()
-    loader = EventLoader(raw)
-    loader.label_list = [1, 2, 3]
-    with pytest.raises(
-        ValueError, match="Raw data has no events for sequence alignment"
-    ):
-        loader.create_event({1: "A", 2: "B", 3: "C"})
-
-
-@pytest.mark.parametrize("labels", [[1], [1, 2, 3]], ids=("too-few", "too-many"))
-def test_event_loader_raw_mismatch_raises(labels):
-    """Label rows must not be silently truncated against EEG events."""
-    raw = _sequence_recording(2)
+@pytest.mark.parametrize(
+    ("count", "labels", "selected", "message"),
+    [
+        (0, [1, 2, 3], None, "Raw data has no events for sequence alignment"),
+        (2, [1], None, "Label count does not match"),
+        (2, [1, 2, 3], None, "Label count does not match"),
+        (1, [], None, "Loaded labels are empty"),
+        (2, [1, 2], [999], "No EEG events matched the selected event filter"),
+    ],
+    ids=["no-events", "too-few", "too-many", "empty", "filtered-out"],
+)
+def test_sequence_rejection_preserves_input_events(count, labels, selected, message):
+    raw = _sequence_recording(count)
     loader = EventLoader(raw)
     loader.label_list = labels
-    with pytest.raises(ValueError, match="Label count does not match"):
-        loader.create_event({1: "A", 2: "B", 3: "C"})
-
-    events, event_id = raw.get_event_list()
-    np.testing.assert_array_equal(events, [[10, 0, 1], [20, 0, 1]])
-    assert event_id == {"A": 1}
+    if not count:
+        assert not raw.has_event()
+    with pytest.raises(ValueError, match=message):
+        loader.create_event({1: "A", 2: "B", 3: "C"}, selected_event_ids=selected)
+    if count:
+        events, ids = raw.get_event_list()
+        np.testing.assert_array_equal(events, [[10, 0, 1], [20, 0, 1]][:count])
+        assert ids == {"A": 1}
+    else:
+        assert not raw.has_event()
 
 
 @pytest.mark.parametrize("as_array", [False, True], ids=("list", "numpy"))
@@ -120,22 +122,6 @@ def test_failed_sequence_replacement_keeps_valid_timestamp_draft():
     assert ids == {"cue": 1}
 
 
-def test_event_loader_empty_labels_raises():
-    loader = EventLoader(_sequence_recording(1))
-    loader.label_list = []
-    with pytest.raises(ValueError, match="Loaded labels are empty"):
-        loader.create_event({1: "A"})
-
-
-def test_event_loader_filtered_events_empty_raises():
-    loader = EventLoader(_sequence_recording(2))
-    loader.label_list = [1, 2]
-    with pytest.raises(
-        ValueError, match="No EEG events matched the selected event filter"
-    ):
-        loader.create_event({1: "A", 2: "B"}, selected_event_ids=[999])
-
-
 @pytest.mark.parametrize(
     "labels, codes",
     [
@@ -155,22 +141,41 @@ def test_event_loader_string_labels(labels, codes):
     assert event_id == {"Left": codes[0], "Right": codes[1]}
 
 
-def test_event_loader_timestamp_labels_use_class_map_names():
-    """Timestamp labels should expose reviewed class names to Epoch setup."""
-    raw_mne = _generate_mne_raw(duration=5)
-    raw = Raw("test.fif", raw_mne)
-
-    loader = EventLoader(raw)
+@pytest.mark.parametrize("existing", [False, True], ids=["empty-fif", "annotated-gdf"])
+def test_timestamp_labels_use_reviewed_class_names_and_preserve_existing_rows(existing):
+    before = (
+        [
+            (0.05, 0.0, "old_class"),
+            (0.5, 0.1, "BAD_rejected_trial"),
+            (1.0, 0.0, "boundary"),
+            (1.5, 0.0, "system/recording_start"),
+            (2.0, 0.0, "New Segment/"),
+            (2.5, 0.2, "artifact"),
+            (3.0, 0.0, "Stimulus/S 32766"),
+        ]
+        if existing
+        else []
+    )
+    recording = _generate_mne_raw(duration=5)
+    if before:
+        recording.set_annotations(mne.Annotations(*zip(*before, strict=True)))
+    loader = EventLoader(Raw("test.gdf" if existing else "test.fif", recording))
+    duration = 0.2 if existing else 0.5
     loader.label_list = [
-        {"onset": 0.1, "duration": 0.5, "label": "left"},
-        {"onset": 1.1, "duration": 0.5, "label": "right"},
+        {"onset": 0.1, "duration": duration, "label": "left"},
+        {"onset": 1.1, "duration": duration, "label": "right"},
     ]
-
     events, event_id = loader.create_event({"left": "Left hand", "right": "Right hand"})
-
     assert events is not None
-    assert event_id is not None
-    assert sorted(event_id) == ["Left hand", "Right hand"]
+    assert events.tolist() == [[10, 0, 1], [110, 0, 2]]
+    assert event_id == {"Left hand": 1, "Right hand": 2}
+    loader.apply()
+    expected = sorted(
+        [*before, (0.1, duration, "Left hand"), (1.1, duration, "Right hand")]
+    )
+    assert annotation_rows(recording.annotations) == [
+        (onset, duration, name, ()) for onset, duration, name in expected
+    ]
 
 
 def test_timestamp_labels_accept_mne_microsecond_quantization():
@@ -200,92 +205,45 @@ def test_timestamp_labels_accept_mne_microsecond_quantization():
     )
 
 
-def test_timestamp_labels_preserve_existing_annotations_without_event_pollution():
-    """External label events stay authoritative without erasing EEG context."""
-    raw_mne = _generate_mne_raw(duration=5)
-    raw_mne.set_annotations(
-        mne.Annotations(
-            onset=[0.05, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
-            duration=[0.0, 0.1, 0.0, 0.0, 0.0, 0.2, 0.0],
-            description=[
-                "old_class",
-                "BAD_rejected_trial",
-                "boundary",
-                "system/recording_start",
-                "New Segment/",
-                "artifact",
-                "Stimulus/S 32766",
-            ],
+@pytest.mark.parametrize("existing", [False, True], ids=["offset", "equal-onset"])
+def test_duplicate_timestamp_rows_collapse_before_conflicting_edits(existing):
+    if existing:
+        recording = _generate_mne_raw(duration=5)
+        recording.set_annotations(
+            mne.Annotations(
+                [1.0] * 3, [0.0, 0.0, 0.2], ["boundary", "boundary", "artifact"]
+            )
         )
-    )
-    raw = Raw("test.gdf", raw_mne)
+        label, name = "right", "Right hand"
+        expected = [
+            (1.0, 0.0, name, ()),
+            (1.0, 0.0, "boundary", ()),
+            (1.0, 0.2, "artifact", ()),
+        ]
+    else:
+        recording = _generate_mne_raw(duration=3, first_samp=500)
+        label, name = "left", "Left hand"
+        expected = [(6.0, 0.0, name, ())]
+    raw = Raw("test.fif", recording)
     loader = EventLoader(raw)
     loader.label_list = [
-        {"onset": 0.1, "duration": 0.2, "label": "left"},
-        {"onset": 1.1, "duration": 0.2, "label": "right"},
+        {"onset": 1.0, "duration": 0.0, "label": label} for _ in range(2)
     ]
-
-    events, event_id = loader.create_event({"left": "Left hand", "right": "Right hand"})
+    events, event_id = loader.create_event({label: name})
     loader.apply()
-
     assert events is not None
-    assert len(events) == 2
-    assert event_id == {"Left hand": 1, "Right hand": 2}
-    assert list(raw_mne.annotations.description) == [
-        "old_class",
-        "Left hand",
-        "BAD_rejected_trial",
-        "boundary",
-        "Right hand",
-        "system/recording_start",
-        "New Segment/",
-        "artifact",
-        "Stimulus/S 32766",
+    assert events.tolist() == [[100 if existing else 600, 0, 1]]
+    assert event_id == {name: 1}
+    assert annotation_rows(recording.annotations) == expected
+
+    conflicting = EventLoader(raw)
+    conflicting.label_list = [
+        {"onset": 2.0, "duration": 0.0, "label": "left"},
+        {"onset": 2.0, "duration": 0.0, "label": "right"},
     ]
-    np.testing.assert_allclose(
-        raw_mne.annotations.onset,
-        [0.05, 0.1, 0.5, 1.0, 1.1, 1.5, 2.0, 2.5, 3.0],
-    )
-    np.testing.assert_allclose(
-        raw_mne.annotations.duration,
-        [0.0, 0.2, 0.1, 0.0, 0.2, 0.0, 0.0, 0.2, 0.0],
-    )
-
-
-def _apply_duplicate_class_rows(raw: Raw, label: str, class_name: str):
-    loader = EventLoader(raw)
-    loader.label_list = [
-        {"onset": 1.0, "duration": 0.0, "label": label},
-        {"onset": 1.0, "duration": 0.0, "label": label},
-    ]
-    events, event_id = loader.create_event({label: class_name})
-    loader.apply()
-    return events, event_id
-
-
-def test_timestamp_annotation_merge_deduplicates_and_orders_exact_rows():
-    """Exact duplicates collapse and equal-onset rows have canonical order."""
-    raw_mne = _generate_mne_raw(duration=5)
-    raw_mne.set_annotations(
-        mne.Annotations(
-            onset=[1.0, 1.0, 1.0],
-            duration=[0.0, 0.0, 0.2],
-            description=["boundary", "boundary", "artifact"],
-        )
-    )
-    raw = Raw("test.fif", raw_mne)
-    events, event_id = _apply_duplicate_class_rows(raw, "right", "Right hand")
-
-    assert events is not None
-    assert len(events) == 1
-    assert event_id == {"Right hand": 1}
-    assert list(raw_mne.annotations.description) == [
-        "Right hand",
-        "boundary",
-        "artifact",
-    ]
-    np.testing.assert_allclose(raw_mne.annotations.onset, [1.0, 1.0, 1.0])
-    np.testing.assert_allclose(raw_mne.annotations.duration, [0.0, 0.0, 0.2])
+    with pytest.raises(ValueError, match="Ambiguous class placement"):
+        conflicting.create_event({"left": "Left hand", "right": "Right hand"})
+    assert annotation_rows(recording.annotations) == expected
 
 
 def test_timestamp_apply_keeps_annotation_changes_made_after_create_event():
@@ -417,25 +375,6 @@ def test_timestamp_out_of_range_rows_are_rejected_without_partial_clipping(row):
     assert annotation_rows(raw_mne.annotations) == before
     assert raw.raw_events is None
     assert raw.raw_event_id is None
-
-
-def test_timestamp_exact_duplicates_dedupe_but_conflicting_class_placement_blocks():
-    raw_mne = _generate_mne_raw(duration=3, first_samp=500)
-    raw = Raw("dedupe.fif", raw_mne)
-    events, event_id = _apply_duplicate_class_rows(raw, "left", "Left hand")
-
-    assert events is not None
-    assert events[:, 0].tolist() == [600]
-    assert event_id == {"Left hand": 1}
-    assert list(raw_mne.annotations.description) == ["Left hand"]
-
-    conflicting = EventLoader(raw)
-    conflicting.label_list = [
-        {"onset": 2.0, "duration": 0.0, "label": "left"},
-        {"onset": 2.0, "duration": 0.0, "label": "right"},
-    ]
-    with pytest.raises(ValueError, match="Ambiguous class placement"):
-        conflicting.create_event({"left": "Left hand", "right": "Right hand"})
 
 
 def test_event_loader_epochs_fallback_ok():

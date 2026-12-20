@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.load_data.interpretation_fixtures import (
     bids_interval_choices,
     eeg_signal,
@@ -42,15 +41,31 @@ from XBrainLab.backend.load_data.candidate import (
 from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 
 
-def _preview_intervals(
-    service: ApplicationService, events: Path, *, eeg: Path | None = None
-):
-    choices: dict[str, object] = {
-        "label_carrier_choices": {str(events): bids_interval_choices(events)}
-    }
+@pytest.fixture
+def service():
+    with closing(ApplicationService()) as app:
+        yield app
+
+
+def _preview_intervals(service, root, events, *, eeg=None, placement="interval"):
+    assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
+    return _preview_scanned(service, events, eeg=eeg, placement=placement)
+
+
+def _preview_scanned(service, events, *, eeg, placement="interval"):
+    carrier = {**bids_interval_choices(events), "placement_method": placement}
+    choices = {"label_carrier_choices": {str(events): carrier}}
     if eeg is not None:
         choices["selected_eeg_files"] = [str(eeg)]
-    return service.execute(PreviewInterpretationCommand(choices=choices))
+    preview = service.execute(PreviewInterpretationCommand(choices=choices))
+    assert preview.ok is True, preview.message
+    return preview.diagnostics["preview"]
+
+
+def _validate(service):
+    validation = service.execute(ValidateInterpretationCommand())
+    assert validation.ok is True, validation.message
+    return validation
 
 
 @pytest.mark.parametrize("use_streaming_fallback", [False, True])
@@ -159,6 +174,7 @@ def test_bids_label_field_recommendation_ignores_unselected_run_carriers(
 
 
 def test_bids_preview_blocks_before_events_tsv_materialization(
+    service,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -167,7 +183,6 @@ def test_bids_preview_blocks_before_events_tsv_materialization(
         root,
         event_rows=[("0", "1", "left", "1")],
     )
-    service = ApplicationService()
     stub_system_ram(monkeypatch, available=64, total=128)
 
     def _must_not_read_events(_path: Path):
@@ -193,106 +208,54 @@ def test_bids_preview_blocks_before_events_tsv_materialization(
     )
 
 
-def _blocked_bids_intervals(root: Path, rows: list[tuple[str, str, str, str]]):
-    eeg_path, events_path = write_bids_run(root, event_rows=rows)
-    with closing(ApplicationService()) as service:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = _preview_intervals(service, events_path, eeg=eeg_path)
-        validation = service.execute(ValidateInterpretationCommand())
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert preview.ok is True
-        assert validation.ok is True
-        decision = validation.diagnostics["validation_decision"]
-        assert decision["decision"] == "blocked"
-        assert applied.ok is False
-        assert applied.state.raw.count == 0
-        return (
-            preview.diagnostics["preview"]["bids"]["event_validation"]["runs"][0],
-            decision,
-            applied.message,
-        )
-
-
 @pytest.mark.parametrize(
-    ("invalid_row", "issue_code"),
+    ("onset", "duration", "issue_code"),
     [
-        (("-0.01", "0", "outside", "2"), "onset_before_stored_recording"),
-        (("10", "0", "outside", "2"), "onset_at_or_after_recording_end"),
-        (("9.9", "0.2", "outside", "2"), "interval_exceeds_recording_end"),
-        (("n/a", "0", "outside", "2"), "onset_unknown"),
+        ("-0.01", "0", "onset_before_stored_recording"),
+        ("10", "0", "onset_at_or_after_recording_end"),
+        ("9.9", "0.2", "interval_exceeds_recording_end"),
+        ("n/a", "0", "onset_unknown"),
     ],
 )
 def test_strict_bids_blocks_partial_timestamp_placement_before_apply(
-    tmp_path: Path,
-    invalid_row: tuple[str, str, str, str],
-    issue_code: str,
-) -> None:
-    run, _, _ = _blocked_bids_intervals(
-        tmp_path / "bids", [("1", "0", "left", "1"), invalid_row]
-    )
-    assert run["placement"]["status"] == "blocked"
+    service, tmp_path, onset, duration, issue_code
+):
+    rows = [("1", "0", "left", "1"), (onset, duration, "outside", "2")]
+    run, _, _ = _blocked_bids_intervals(service, tmp_path, rows)
     assert issue_code in {issue["code"] for issue in run["issues"]}
 
 
-def test_strict_bids_excludes_missing_selected_labels_without_blocking_import(
-    tmp_path: Path,
-) -> None:
+def _blocked_bids_intervals(service, tmp_path, rows):
     root = tmp_path / "bids"
-    eeg_path, events_path = write_bids_run(
-        root,
-        event_rows=[
-            ("1", "0", "stimulus", "standard"),
-            ("2", "0", "n/a", "ignore"),
-        ],
-    )
-    service = ApplicationService()
-    assert service.execute(
-        ScanSourceCommand(source_path=str(root), source_hint="bids")
-    ).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "time_field",
-                        "value_decisions": class_value_decisions(
-                            {"stimulus": "stimulus"}
-                        ),
-                    }
-                },
-            }
-        )
-    )
-    validation = service.execute(ValidateInterpretationCommand())
+    eeg, events = write_bids_run(root, event_rows=rows)
+    preview = _preview_intervals(service, root, events, eeg=eeg)
+    run = preview["bids"]["event_validation"]["runs"][0]
+    assert run["placement"]["status"] == "blocked"
+    decision = _validate(service).diagnostics["validation_decision"]
+    assert decision["decision"] == "blocked"
     applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok is False
+    assert applied.state.raw.count == 0
+    return run, decision, applied.message
 
-    assert preview.ok is True
-    run = preview.diagnostics["preview"]["bids"]["event_validation"]["runs"][0]
-    assert run["placement"]["status"] == "ready_with_exclusions"
-    assert run["placement"]["usable_event_count"] == 1
-    assert run["placement"]["excluded_event_count"] == 1
-    assert run["placement"]["excluded_row_count"] == 1
-    assert "excluded_rows" not in run["placement"]
-    decision = validation.diagnostics["validation_decision"]
-    assert decision["decision"] == "safe"
-    assert decision["blocked_reasons"] == []
-    assert applied.ok is True
-    assert applied.state.raw.count == 1
-    assert applied.diagnostics["label_apply"]["bids_placement"][0][
-        "excluded_reasons"
-    ] == {"selected_label_missing": 1}
+
+def test_strict_bids_zero_usable_rows_block_application_before_loading_raw(
+    service, tmp_path
+):
+    _, decision, message = _blocked_bids_intervals(
+        service, tmp_path, [("-0.01", "0", "negative-onset", "1")]
+    )
+    assert decision["action_items"][0]["severity"] == "blocked"
+    assert "sub-01_task-mi_run-1_eeg.fif" in decision["action_items"][0]["issue"]
+    assert "no usable selected-label BIDS events" in message
 
 
 def test_application_rejects_non_placeable_bids_rows_before_loading_raw(
-    tmp_path: Path,
-) -> None:
+    service, tmp_path
+):
     run, _, _ = _blocked_bids_intervals(
-        tmp_path / "bids",
+        service,
+        tmp_path,
         [
             ("-0.1", "0", "negative-onset", "1"),
             ("n/a", "0", "unknown-onset", "2"),
@@ -300,52 +263,62 @@ def test_application_rejects_non_placeable_bids_rows_before_loading_raw(
             ("2", "0", "point", "4"),
         ],
     )
-
     assert run["placement"]["usable_event_count"] == 2
     assert run["placement"]["unknown_duration_count"] == 1
 
 
+def test_strict_bids_excludes_missing_selected_labels_without_blocking_import(
+    service, tmp_path
+):
+    root = tmp_path / "bids"
+    eeg, events = write_bids_run(
+        root,
+        event_rows=[("1", "0", "stimulus", "standard"), ("2", "0", "n/a", "ignore")],
+    )
+    preview = _preview_intervals(service, root, events, eeg=eeg, placement="time_field")
+    placement = preview["bids"]["event_validation"]["runs"][0]["placement"]
+    assert placement["status"] == "ready_with_exclusions"
+    assert (
+        placement["usable_event_count"]
+        == placement["excluded_event_count"]
+        == placement["excluded_row_count"]
+        == 1
+    )
+    assert "excluded_rows" not in placement
+    decision = _validate(service).diagnostics["validation_decision"]
+    assert decision["decision"] == "safe"
+    assert decision["blocked_reasons"] == []
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok is True
+    assert applied.state.raw.count == 1
+    [placement] = applied.diagnostics["label_apply"]["bids_placement"]
+    assert placement["excluded_reasons"] == {"selected_label_missing": 1}
+
+
+@pytest.fixture
+def left_trial(tmp_path):
+    root = tmp_path / "bids"
+    eeg, events = write_bids_run(root, event_rows=[("1", "0", "left", "1")])
+    return root, eeg, events
+
+
 @pytest.mark.parametrize(
-    ("changed_rows", "changed_field"),
-    [
-        ([("2", "0", "left", "1")], "onset"),
-        ([("1", "1", "left", "1")], "duration"),
-        ([("1", "0", "foot", "1")], "label"),
-        ([("1", "0", "left", "2")], "event code"),
-    ],
+    ("field", "value"),
+    [("onset", "2"), ("duration", "1"), ("trial_type", "foot"), ("value", "2")],
 )
 def test_apply_fails_closed_when_reviewed_bids_event_content_changes(
-    tmp_path: Path,
-    changed_rows: list[tuple[str, str, str, str]],
-    changed_field: str,
-) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = write_bids_run(
-        root,
-        event_rows=[("1", "0", "left", "1")],
-    )
-    reviewed_size = events_path.stat().st_size
-    service = ApplicationService()
-
-    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    preview = _preview_intervals(service, events_path, eeg=eeg_path)
-    validation = service.execute(ValidateInterpretationCommand())
-
-    events_path.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        + "".join("\t".join(row) + "\n" for row in changed_rows),
-        encoding="utf-8",
-    )
-    assert events_path.stat().st_size == reviewed_size, (
-        f"{changed_field} mutation must preserve file size so the regression proves "
-        "content identity, not stat metadata, protects Apply"
-    )
-
+    service, left_trial, field, value
+):
+    root, eeg, events = left_trial
+    size = events.stat().st_size
+    _preview_intervals(service, root, events, eeg=eeg)
+    _validate(service)
+    header, row = events.read_text(encoding="utf-8").splitlines()
+    columns = row.split("\t")
+    columns[header.split("\t").index(field)] = value
+    events.write_text(header + "\n" + "\t".join(columns) + "\n", encoding="utf-8")
+    assert events.stat().st_size == size
     applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert scan.ok is True
-    assert preview.ok is True
-    assert validation.ok is True
     assert applied.failed is True
     assert applied.error_type.value == "precondition"
     assert "changed after preview" in applied.message.lower()
@@ -355,31 +328,22 @@ def test_apply_fails_closed_when_reviewed_bids_event_content_changes(
     )
     assert_filesystem_path_lists_equal(
         applied.diagnostics["changed_paths"],
-        [events_path],
+        [events],
     )
     assert applied.diagnostics["next_action"] == "preview_and_review_again"
     assert applied.state.raw.count == 0
 
 
 def test_validate_fails_closed_when_reviewed_bids_events_sidecar_changes(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = write_bids_run(
-        root,
-        event_rows=[("1", "0", "left", "1")],
-    )
-    sidecar_path = events_path.with_suffix(".json")
+    service, left_trial
+):
+    root, eeg, events = left_trial
+    sidecar_path = events.with_suffix(".json")
     sidecar_path.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Hand"}}}),
-        encoding="utf-8",
+        json.dumps({"trial_type": {"Levels": {"left": "Hand"}}}), encoding="utf-8"
     )
     reviewed_size = sidecar_path.stat().st_size
-    service = ApplicationService()
-
-    service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    preview = _preview_intervals(service, events_path, eeg=eeg_path)
-    identity = preview.diagnostics["preview"]["content_identity"]
+    identity = _preview_intervals(service, root, events, eeg=eeg)["content_identity"]
     assert {row["role"] for row in identity["files"]} == {
         "selected_eeg",
         "label_carrier",
@@ -407,17 +371,6 @@ def test_validate_fails_closed_when_reviewed_bids_events_sidecar_changes(
     assert validation.state.raw.count == 0
 
 
-def test_strict_bids_zero_usable_rows_block_application_before_loading_raw(
-    tmp_path: Path,
-) -> None:
-    _, decision, message = _blocked_bids_intervals(
-        tmp_path / "bids", [("-0.01", "0", "negative-onset", "1")]
-    )
-    assert decision["action_items"][0]["severity"] == "blocked"
-    assert "sub-01_task-mi_run-1_eeg.fif" in decision["action_items"][0]["issue"]
-    assert "no usable selected-label BIDS events" in message
-
-
 @pytest.mark.parametrize(
     "sfreq,n_times,onset,duration,expected_sample",
     [
@@ -431,6 +384,7 @@ def test_strict_bids_zero_usable_rows_block_application_before_loading_raw(
     ],
 )
 def test_interval_precision_edge_agrees_between_preview_and_apply(
+    service,
     tmp_path: Path,
     sfreq: float,
     n_times: int,
@@ -447,31 +401,28 @@ def test_interval_precision_edge_agrees_between_preview_and_apply(
         event_rows=[(onset, duration, "right_hand", "2")],
     )
     original = events.read_bytes()
-    with closing(ApplicationService()) as service:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = _preview_intervals(service, events)
-        assert preview.ok
-        validated = service.execute(ValidateInterpretationCommand())
-        assert validated.ok
-        assert bool(validated.state.interpretation.blocked_reasons) is not allowed
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok is allowed, applied.message
-        assert applied.state.raw.count == int(allowed)
-        if allowed:
-            loaded = service.study.loaded_data_list[0]
-            assert loaded.get_filepath() == str(eeg)
-            event_rows, event_id = loaded.get_event_list()
-            assert event_id == {"right_hand": 1}
-            assert event_rows.tolist() == [[expected_sample, 0, 1]]
-            assert loaded.get_mne().n_times == n_times
-        else:
-            assert "exceeds the stored EEG end" in " ".join(
-                applied.state.interpretation.blocked_reasons
-            )
-        assert events.read_bytes() == original
+    _preview_intervals(service, root, events)
+    validated = _validate(service)
+    assert bool(validated.state.interpretation.blocked_reasons) is not allowed
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok is allowed, applied.message
+    assert applied.state.raw.count == int(allowed)
+    if allowed:
+        loaded = service.study.loaded_data_list[0]
+        assert loaded.get_filepath() == str(eeg)
+        event_rows, event_id = loaded.get_event_list()
+        assert event_id == {"right_hand": 1}
+        assert event_rows.tolist() == [[expected_sample, 0, 1]]
+        assert loaded.get_mne().n_times == n_times
+    else:
+        assert "exceeds the stored EEG end" in " ".join(
+            applied.state.interpretation.blocked_reasons
+        )
+    assert events.read_bytes() == original
 
 
 def test_strict_bids_preview_uses_admitted_header_bounds_without_loading_raw(
+    service,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -483,21 +434,16 @@ def test_strict_bids_preview_uses_admitted_header_bounds_without_loading_raw(
             ("9.5", "0.5", "exact-end", "2"),
         ],
     )
-    service = ApplicationService()
-    scan_result = service.execute(
-        ScanSourceCommand(source_path=str(root), source_hint="bids")
-    )
+    scan_result = service.execute(ScanSourceCommand(str(root), source_hint="bids"))
     monkeypatch.setattr(
         data_interpretation_bids,
         "load_raw_data",
         lambda _path: pytest.fail("BIDS preview reloaded admitted EEG signal data"),
     )
 
-    preview_result = _preview_intervals(service, events_path, eeg=eeg_path)
-
     assert scan_result.ok is True
-    assert preview_result.ok is True
-    run = preview_result.diagnostics["preview"]["bids"]["event_validation"]["runs"][0]
+    preview = _preview_scanned(service, events_path, eeg=eeg_path)
+    run = preview["bids"]["event_validation"]["runs"][0]
     assert run["status"] == "safe"
     assert run["sample_count"] == 1000
     assert run["sampling_frequency_hz"] == 100.0

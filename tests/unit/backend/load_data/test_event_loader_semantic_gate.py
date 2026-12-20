@@ -186,38 +186,10 @@ def test_distinct_reviewed_rows_normalized_to_same_annotation_are_not_deleted() 
     assert raw_mne.annotations.description.tolist().count("system/sync") == 2
 
 
-def test_apply_merges_annotations_added_after_create_event() -> None:
-    raw_mne = _raw(first_samp=200)
-    raw_mne.set_annotations(
-        mne.Annotations([0.25], [0.1], ["acquisition"], ch_names=[("Cz",)])
-    )
-    wrapped = Raw("concurrent.fif", raw_mne)
-    loader = EventLoader(wrapped)
-    loader.label_list = [
-        {"onset": 1.0, "duration": 0.2, "label": "left"},
-    ]
-    events, event_id = loader.create_event({"left": "Left"})
-
-    raw_mne.set_annotations(
-        mne.Annotations(
-            [0.25, 1.5],
-            [0.1, 0.0],
-            ["acquisition", "system/late-mutation"],
-            ch_names=[("Cz",), ()],
-        )
-    )
-    loader.apply()
-
-    assert events is not None
-    assert events.tolist() == [[300, 0, 1]]
-    assert event_id == {"Left": 1}
-    descriptions = raw_mne.annotations.description.tolist()
-    assert descriptions == ["acquisition", "Left", "system/late-mutation"]
-
-
-def test_timestamp_preparation_reuses_its_detached_acquisition_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("late_edit", [False, True])
+def test_preparation_uses_one_snapshot_but_apply_respects_later_edits(
+    monkeypatch, late_edit
+):
     raw_mne = _raw(first_samp=200)
     raw_mne.set_annotations(
         mne.Annotations([0.25], [0.1], ["acquisition"], ch_names=[("Cz",)])
@@ -239,14 +211,22 @@ def test_timestamp_preparation_reuses_its_detached_acquisition_snapshot(
     events, event_id = loader.create_event({"left": "Left"})
     assert annotation_rows(raw_mne.annotations) == acquisition
     assert acquisition_copies == 1
+    expected = [acquisition[0], (3.0, 0.2, "Left", ())]
+    if late_edit:
+        raw_mne.set_annotations(
+            mne.Annotations(
+                [0.25, 1.5],
+                [0.1, 0.0],
+                ["acquisition", "system/late-mutation"],
+                ch_names=[("Cz",), ()],
+            )
+        )
+        expected.append((3.5, 0.0, "system/late-mutation", ()))
     loader.apply()
     assert events is not None
     assert events.tolist() == [[300, 0, 1]]
     assert event_id == {"Left": 1}
-    assert annotation_rows(raw_mne.annotations) == [
-        acquisition[0],
-        (3.0, 0.2, "Left", ()),
-    ]
+    assert annotation_rows(raw_mne.annotations) == expected
 
 
 @pytest.mark.parametrize("meas_date", [False, True])

@@ -98,7 +98,21 @@ def test_strict_bids_keeps_full_issue_evidence_but_bounds_blocker_text(
     assert "20 more issues" in reason
 
 
-def _blocked_placement_review(root: Path, eeg_path: Path, events_path: Path):
+@pytest.mark.parametrize(
+    "mixed", [False, True], ids=["none-placeable", "partly-placeable"]
+)
+def test_legal_bids_special_values_still_block_unsafe_placement(tmp_path, mixed):
+    root = tmp_path / "bids"
+    rows = [
+        ("-0.01", "0", "negative-onset"),
+        ("n/a", "0", "unknown-onset"),
+    ]
+    if mixed:
+        rows.extend([("1", "n/a", "unknown-duration"), ("2", "0", "point")])
+    rows.extend([("10", "0", "at-recording-end"), ("9.9", "0.2", "past-recording-end")])
+    eeg_path, events_path = write_bids_run(
+        root, event_rows=[(*row, str(i)) for i, row in enumerate(rows, 1)]
+    )
     candidate = _candidate_for_bids(root)
     decision = validate_interpretation_candidate(candidate)
     evidence = candidate.bids["event_validation"]
@@ -115,51 +129,34 @@ def _blocked_placement_review(root: Path, eeg_path: Path, events_path: Path):
         and eeg_path.name in item["issue"]
         for item in decision.action_items
     )
-    return candidate, decision, run
-
-
-def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = write_bids_run(
-        root,
-        event_rows=[
-            ("-0.01", "0", "negative-onset", "1"),
-            ("n/a", "0", "unknown-onset", "2"),
-            ("1", "n/a", "unknown-duration", "3"),
-            ("2", "0", "point", "4"),
-            ("10", "0", "at-recording-end", "5"),
-            ("9.9", "0.2", "past-recording-end", "6"),
-        ],
-    )
-
-    candidate, _decision, run = _blocked_placement_review(root, eeg_path, events_path)
     assert run["bids_schema"] == {
         "status": "valid",
         "issues": [],
         "legal_special_values": {
             "negative_onset_count": 1,
             "unknown_onset_count": 1,
-            "unknown_duration_count": 1,
+            "unknown_duration_count": int(mixed),
         },
     }
-    assert {issue["code"] for issue in run["issues"]} == {
+    issues = {
         "interval_exceeds_recording_end",
         "onset_at_or_after_recording_end",
         "onset_before_stored_recording",
         "onset_unknown",
     }
-    assert run["placement"]["usable_event_count"] == 2
-    assert run["placement"]["unknown_duration_count"] == 1
-    assert run["placement"]["excluded_rows"] == []
-    assert run["placement"]["unknown_duration_rows"] == [
-        {
-            "row": 4,
-            "raw_duration": "n/a",
-            "placement_duration_seconds": 0.0,
-        }
-    ]
+    if not mixed:
+        issues.add("no_usable_selected_label_events")
+        assert any(
+            "event placement" in reason.lower() and eeg_path.name in reason
+            for reason in decision.blocked_reasons
+        )
+    assert {issue["code"] for issue in run["issues"]} == issues
+    placement = run["placement"]
+    assert placement["usable_event_count"] == (2 if mixed else 0)
+    assert placement["unknown_duration_count"] == int(mixed)
+    assert placement["excluded_rows"] == []
+    unknown = {"row": 4, "raw_duration": "n/a", "placement_duration_seconds": 0.0}
+    assert placement["unknown_duration_rows"] == ([unknown] if mixed else [])
     assert candidate.label_carrier_plan[0]["placement_review"]["status"] == "blocked"
 
     raw = Raw(str(eeg_path), eeg_signal(1000))
@@ -209,6 +206,7 @@ def test_strict_bids_rejects_ambiguous_event_columns(
         ("NaN", "0", "malformed_onset"),
         ("1", "not-a-number", "malformed_duration"),
         ("1", "N/A", "malformed_duration"),
+        ("1", "-0.1", "negative_duration"),
     ],
 )
 def test_strict_bids_blocks_malformed_required_numeric_values(
@@ -218,70 +216,28 @@ def test_strict_bids_blocks_malformed_required_numeric_values(
     issue_code: str,
 ) -> None:
     root = tmp_path / issue_code / onset.replace("/", "-")
-    write_bids_run(
-        root,
-        event_rows=[(onset, duration, "bad", "1"), ("1", "0", "usable", "2")],
+    rows = (
+        [(onset, duration, "negative-duration", "1")]
+        if issue_code == "negative_duration"
+        else [(onset, duration, "bad", "1"), ("1", "0", "usable", "2")]
     )
-
+    write_bids_run(root, event_rows=rows)
     candidate = _candidate_for_bids(root)
     run = candidate.bids["event_validation"]["runs"][0]
 
     assert validate_interpretation_candidate(candidate).decision == "blocked"
     assert run["bids_schema"]["status"] == "invalid"
     assert {issue["code"] for issue in run["bids_schema"]["issues"]} == {issue_code}
-    assert any("field value" in reason for reason in candidate.blocked_reasons)
-
-
-def test_strict_bids_blocks_known_negative_duration(tmp_path: Path) -> None:
-    root = tmp_path / "bids"
-    write_bids_run(
-        root,
-        event_rows=[("1", "-0.1", "negative-duration", "1")],
-    )
-
-    candidate = _candidate_for_bids(root)
-    run = candidate.bids["event_validation"]["runs"][0]
-
-    assert validate_interpretation_candidate(candidate).decision == "blocked"
-    assert run["bids_schema"]["status"] == "invalid"
-    assert run["bids_schema"]["issues"] == [
-        {
-            "code": "negative_duration",
-            "row": 2,
-            "message": "known duration is negative",
-        }
-    ]
-
-
-def test_strict_bids_blocks_when_no_selected_label_event_is_placeable(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = write_bids_run(
-        root,
-        event_rows=[
-            ("-0.01", "0", "negative-onset", "1"),
-            ("n/a", "0", "unknown-onset", "2"),
-            ("10", "0", "at-recording-end", "3"),
-            ("9.9", "0.2", "past-recording-end", "4"),
-        ],
-    )
-
-    _candidate, decision, run = _blocked_placement_review(root, eeg_path, events_path)
-    assert run["bids_schema"]["status"] == "valid"
-    assert run["bids_schema"]["issues"] == []
-    assert run["placement"]["usable_event_count"] == 0
-    assert {issue["code"] for issue in run["issues"]} == {
-        "interval_exceeds_recording_end",
-        "onset_at_or_after_recording_end",
-        "onset_before_stored_recording",
-        "onset_unknown",
-        "no_usable_selected_label_events",
-    }
-    assert any(
-        "event placement" in reason.lower() and eeg_path.name in reason
-        for reason in decision.blocked_reasons
-    )
+    if issue_code == "negative_duration":
+        assert run["bids_schema"]["issues"] == [
+            {
+                "code": "negative_duration",
+                "row": 2,
+                "message": "known duration is negative",
+            }
+        ]
+    else:
+        assert any("field value" in reason for reason in candidate.blocked_reasons)
 
 
 def test_recording_metadata_cleanup_cannot_mask_original_error(
@@ -416,20 +372,7 @@ def test_strict_bids_namespaces_same_event_code_by_selected_run(
     }
 
 
-@pytest.mark.parametrize("configure_targets", [False, True])
-@pytest.mark.parametrize("short_run", [None, "1", "2"])
-def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
-    tmp_path: Path, short_run: str | None, configure_targets: bool
-) -> None:
-    recordings = []
-    for run in ("1", "2"):
-        eeg, events = write_bids_run(
-            tmp_path / "bids",
-            run=run,
-            n_times=50 if run == short_run else 1000,
-            event_rows=[("1", "0", "left", "1")],
-        )
-        recordings.append(eeg)
+def _review_left_events(recordings, events, **options):
     plan = {
         "path": str(events),
         "selected_label_field": "trial_type",
@@ -444,10 +387,9 @@ def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
                 "class_name": "Left",
             }
         },
+        **options,
     }
-    if configure_targets:
-        plan["selected_target_files"] = [path.name for path in recordings]
-    reviewed = data_interpretation_bids.review_strict_bids_event_runs(
+    return data_interpretation_bids.review_strict_bids_event_runs(
         bids={
             "is_bids": True,
             "layout": [
@@ -457,6 +399,26 @@ def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
         selected_eeg_files=[str(eeg) for eeg in recordings],
         label_carrier_plan=[plan],
     )
+
+
+@pytest.mark.parametrize("configure_targets", [False, True])
+@pytest.mark.parametrize("short_run", [None, "1", "2"])
+def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
+    tmp_path: Path, short_run: str | None, configure_targets: bool
+) -> None:
+    recordings = []
+    for run in ("1", "2"):
+        eeg, events = write_bids_run(
+            tmp_path / "bids",
+            run=run,
+            n_times=50 if run == short_run else 1000,
+            event_rows=[("1", "0", "left", "1")],
+        )
+        recordings.append(eeg)
+    targets = {}
+    if configure_targets:
+        targets["selected_target_files"] = [path.name for path in recordings]
+    reviewed = _review_left_events(recordings, events, **targets)
 
     assert reviewed.evidence["pairing_issues"] == []
     [carrier] = reviewed.label_carrier_plan
@@ -560,32 +522,13 @@ def test_missing_first_sample_only_blocks_absolute_sample_review(
             "issue": None,
         },
     )
-    review = data_interpretation_bids.review_strict_bids_event_runs(
-        bids={
-            "is_bids": True,
-            "layout": [{"file": str(eeg), "events_file": str(events)}],
-        },
-        selected_eeg_files=[str(eeg)],
-        label_carrier_plan=[
-            {
-                "path": str(events),
-                "selected_label_field": "trial_type",
-                "selected_anchor": "onset",
-                "time_model": time_model,
-                "sample_index_base": "zero_based",
-                "sample_index_origin": origin,
-                "placement_method": "time_field",
-                "value_decisions": {
-                    "left": {
-                        "decision": "resolved",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Left",
-                        "role": "stimulus",
-                    }
-                },
-            }
-        ],
+    review = _review_left_events(
+        [eeg],
+        events,
+        selected_anchor="onset",
+        time_model=time_model,
+        sample_index_base="zero_based",
+        sample_index_origin=origin,
     )
     assert bool(review.blocked_reasons) is blocked
     if blocked:
