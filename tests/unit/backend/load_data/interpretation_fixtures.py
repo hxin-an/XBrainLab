@@ -48,6 +48,41 @@ def eeg_with_triggers(n_times: int, pulses: dict[int, int]) -> mne.io.RawArray:
     return raw
 
 
+AUDITORY_TRIALS = {"stimulus": "Auditory stimulus", "response": "Behavioral response"}
+AUDITORY_VALUES = {
+    "standard": "Standard tone",
+    "oddball": "Oddball tone",
+    "response": "Button response",
+}
+AUDITORY_ROWS = [
+    ("stimulus", "standard"),
+    ("stimulus", "oddball"),
+    ("response", "response"),
+]
+MOVEMENT_ROWS = [("left_hand", "769"), ("right_hand", "770")]
+
+
+def trial_rows(pairs):
+    return [
+        (str(index), "0", trial, value) for index, (trial, value) in enumerate(pairs)
+    ]
+
+
+def write_levels(path, trials=AUDITORY_TRIALS, values=AUDITORY_VALUES):
+    sidecar = {"trial_type": {"Levels": trials}, "value": {"Levels": values}}
+    path.with_suffix(".json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+
+def write_trigger_description(path):
+    sidecar = {
+        "trial_type": {
+            "Levels": {"left_hand": "Left hand", "right_hand": "Right hand"}
+        },
+        "value": {"Description": "Hardware trigger code"},
+    }
+    path.with_suffix(".json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+
 def write_bids_run(
     root: Path,
     *,
@@ -73,6 +108,11 @@ def write_bids_run(
     eeg_path = eeg_dir / f"{stem}_eeg.fif"
     events_path = eeg_dir / f"{stem}_events.tsv"
     eeg_signal(n_times, sfreq=sfreq).save(eeg_path, overwrite=True, verbose="ERROR")
+    write_event_rows(events_path, event_rows)
+    return eeg_path.resolve(), events_path.resolve()
+
+
+def write_event_rows(events_path, event_rows):
     events_path.write_text(
         (
             "onset\tduration\ttrial_type\n"
@@ -82,7 +122,6 @@ def write_bids_run(
         + "".join("\t".join(row) + "\n" for row in event_rows),
         encoding="utf-8",
     )
-    return eeg_path.resolve(), events_path.resolve()
 
 
 def bids_interval_choices(path: Path) -> dict[str, object]:

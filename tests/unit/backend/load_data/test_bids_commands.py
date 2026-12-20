@@ -7,9 +7,14 @@ from pathlib import Path
 import pytest
 
 from tests.unit.backend.load_data.interpretation_fixtures import (
+    AUDITORY_ROWS,
+    MOVEMENT_ROWS,
     bids_interval_choices,
     eeg_signal,
+    trial_rows,
     write_bids_run,
+    write_levels,
+    write_trigger_description,
 )
 from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
 from tests.unit.backend.resource_fixtures import stub_system_ram
@@ -88,55 +93,13 @@ def test_bids_label_field_recommendation_ignores_unselected_run_carriers(
         )
     root = tmp_path / "bids"
     selected_eeg, selected_events = write_bids_run(
-        root,
-        event_rows=[
-            ("0", "0", "stimulus", "standard"),
-            ("1", "0", "stimulus", "oddball"),
-            ("2", "0", "response", "response"),
-        ],
+        root, event_rows=trial_rows(AUDITORY_ROWS)
     )
-    selected_events.with_suffix(".json").write_text(
-        json.dumps(
-            {
-                "trial_type": {
-                    "Levels": {
-                        "stimulus": "Auditory stimulus",
-                        "response": "Behavioral response",
-                    }
-                },
-                "value": {
-                    "Levels": {
-                        "standard": "Standard tone",
-                        "oddball": "Oddball tone",
-                        "response": "Button response",
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    write_levels(selected_events)
     unselected_eeg, unselected_events = write_bids_run(
-        root,
-        run="2",
-        event_rows=[
-            ("0", "0", "left_hand", "769"),
-            ("1", "0", "right_hand", "770"),
-        ],
+        root, run="2", event_rows=trial_rows(MOVEMENT_ROWS)
     )
-    unselected_events.with_suffix(".json").write_text(
-        json.dumps(
-            {
-                "trial_type": {
-                    "Levels": {
-                        "left_hand": "Left hand",
-                        "right_hand": "Right hand",
-                    }
-                },
-                "value": {"Description": "Hardware trigger code"},
-            }
-        ),
-        encoding="utf-8",
-    )
+    write_trigger_description(unselected_events)
 
     def recommendations(*recordings: Path):
         with closing(ApplicationService()) as service:

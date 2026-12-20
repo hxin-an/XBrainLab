@@ -3,6 +3,16 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    AUDITORY_ROWS,
+    AUDITORY_TRIALS,
+    AUDITORY_VALUES,
+    MOVEMENT_ROWS,
+    trial_rows,
+    write_event_rows,
+    write_levels,
+    write_trigger_description,
+)
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.load_data import bids_label_fields
@@ -15,35 +25,11 @@ from XBrainLab.backend.load_data.label_carriers import (
 )
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
-_AUDITORY_TRIALS = {"stimulus": "Auditory stimulus", "response": "Behavioral response"}
-_AUDITORY_VALUES = {
-    "standard": "Standard tone",
-    "oddball": "Oddball tone",
-    "response": "Button response",
-}
-_P300_ROWS = [
-    ("stimulus", "standard"),
-    ("stimulus", "oddball"),
-    ("response", "response"),
-]
 
-
-def _described_events(path, rows, *, trials=_AUDITORY_TRIALS, values=_AUDITORY_VALUES):
-    path.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        + "".join(
-            f"{index}\t0\t{trial}\t{value}\n"
-            for index, (trial, value) in enumerate(rows)
-        ),
-        encoding="utf-8",
-    )
-    _write_levels(path, trials, values)
+def _described_events(path, rows, *, trials=AUDITORY_TRIALS, values=AUDITORY_VALUES):
+    write_event_rows(path, trial_rows(rows))
+    write_levels(path, trials, values)
     return path
-
-
-def _write_levels(path, trials, values):
-    sidecar = {"trial_type": {"Levels": trials}, "value": {"Levels": values}}
-    path.with_suffix(".json").write_text(json.dumps(sidecar), encoding="utf-8")
 
 
 def _recommended_plan(paths, choices=None):
@@ -78,7 +64,7 @@ def test_bids_multi_run_recommendation_prefers_described_value_refinement(tmp_pa
     plan = _recommended_plan(
         [
             _described_events(
-                _p300_path(tmp_path, run), [*_P300_ROWS, ("stimulus", "standard")]
+                _p300_path(tmp_path, run), [*AUDITORY_ROWS, ("stimulus", "standard")]
             )
             for run in (1, 2)
         ]
@@ -106,7 +92,7 @@ def test_bids_multi_run_recommendation_prefers_described_value_refinement(tmp_pa
     [
         pytest.param(
             [("stimulus", ""), ("response", "")],
-            _AUDITORY_TRIALS,
+            AUDITORY_TRIALS,
             {"1": "Target", "2": "Non-target"},
             id="empty-values",
         ),
@@ -172,22 +158,8 @@ def test_bids_multi_run_recommendation_keeps_meaningful_trial_type(tmp_path):
     events_files = []
     for run in (1, 2):
         events = tmp_path / f"sub-01_task-mi_run-{run}_events.tsv"
-        events.write_text(
-            "onset\tduration\ttrial_type\tvalue\n"
-            "0\t0\tleft_hand\t769\n"
-            "1\t0\tright_hand\t770\n"
-            "2\t0\tleft_hand\t769\n"
-            "3\t0\tright_hand\t770\n",
-            encoding="utf-8",
-        )
-        events.with_suffix(".json").write_text(
-            "{"
-            '"trial_type":{"Levels":{"left_hand":"Left hand",'
-            '"right_hand":"Right hand"}},'
-            '"value":{"Description":"Hardware trigger code"}'
-            "}",
-            encoding="utf-8",
-        )
+        write_event_rows(events, trial_rows(MOVEMENT_ROWS * 2))
+        write_trigger_description(events)
         events_files.append(str(events))
 
     plan = _recommended_plan(events_files)
@@ -209,7 +181,7 @@ def test_bids_explicit_label_field_precedes_multi_run_recommendation(tmp_path):
     events_files = [
         _described_events(
             _p300_path(tmp_path, run),
-            _P300_ROWS,
+            AUDITORY_ROWS,
             trials={"stimulus": "Stimulus", "response": "Response"},
             values={
                 "standard": "Standard",
@@ -231,38 +203,25 @@ def test_bids_explicit_label_field_precedes_multi_run_recommendation(tmp_path):
     assert recommendation["reason_code"] == "explicit_selection"
 
 
-def test_bids_partial_explicit_label_field_does_not_leak_to_other_runs(tmp_path):
-    events_files = [
-        _described_events(_p300_path(tmp_path, run), _P300_ROWS) for run in (1, 2)
-    ]
-    plan = _recommended_plan(
-        events_files, {events_files[0].name: {"label_field": "trial_type"}}
-    )
-
-    assert [row["selected_label_field"] for row in plan] == ["trial_type", "value"]
-    assert plan[0]["label_field_recommendation"]["source"] == "explicit_selection"
-    assert plan[1]["label_field_recommendation"]["source"] == (
-        "bids_multi_run_evidence"
-    )
-
-
-def test_bids_explicit_heterogeneous_run_is_excluded_from_automatic_evidence(
-    tmp_path,
+@pytest.mark.parametrize("heterogeneous", [False, True])
+def test_bids_partial_explicit_label_field_does_not_leak_to_other_runs(
+    tmp_path, heterogeneous
 ):
-    explicit_events = _oddball_events(
-        tmp_path / "sub-01_task-oddball_run-1_events.tsv", 2
+    explicit = (
+        _oddball_events(tmp_path / "sub-01_task-oddball_run-1_events.tsv", 2)
+        if heterogeneous
+        else _described_events(_p300_path(tmp_path, 1), AUDITORY_ROWS)
     )
-    automatic_events = _described_events(_p300_path(tmp_path, 2), _P300_ROWS)
+    automatic = _described_events(_p300_path(tmp_path, 2), AUDITORY_ROWS)
     plan = _recommended_plan(
-        [explicit_events, automatic_events],
-        {explicit_events.name: {"label_field": "trial_type"}},
+        [explicit, automatic], {explicit.name: {"label_field": "trial_type"}}
     )
-
     assert [row["selected_label_field"] for row in plan] == ["trial_type", "value"]
     assert plan[0]["label_field_recommendation"]["source"] == "explicit_selection"
-    automatic_recommendation = plan[1]["label_field_recommendation"]
-    assert automatic_recommendation["field"] == "value"
-    assert automatic_recommendation["facts"]["selected_run_count"] == 1
+    recommendation = plan[1]["label_field_recommendation"]
+    assert recommendation["field"] == "value"
+    assert recommendation["source"] == "bids_multi_run_evidence"
+    assert recommendation["facts"]["selected_run_count"] == 1
 
 
 def test_bids_recommendation_keeps_target_nontarget_trial_type_over_stimulus_ids(
@@ -297,7 +256,7 @@ def test_bids_recommendation_requires_review_when_row_sample_is_truncated(tmp_pa
             "onset\tduration\ttrial_type\tvalue\n" + "\n".join(body) + "\n",
             encoding="utf-8",
         )
-        _write_levels(events, _AUDITORY_TRIALS, _AUDITORY_VALUES)
+        write_levels(events)
         plan = _recommended_plan([events])
         plans.append(plan[0])
 
@@ -426,7 +385,7 @@ def test_bids_recommendation_publication_is_linear_and_run_samples_are_bounded(
         [
             _described_events(
                 _p300_path(tmp_path, f"{run:02d}"),
-                _P300_ROWS[:2],
+                AUDITORY_ROWS[:2],
                 trials={"stimulus": "Auditory stimulus"},
                 values={"standard": "Standard tone", "oddball": "Oddball tone"},
             )
