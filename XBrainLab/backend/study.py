@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from itertools import count
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
 from typing import TYPE_CHECKING
 
 from .application.saliency_state import VisualizationStateService
@@ -38,7 +40,12 @@ class Study:
         # A write spans unlocked preparation and publication, even across services.
         self._application_writer = Lock()
         self._application_command_lock = RLock()
-        self._synchronous_training_lifecycle_lock = Lock()
+        self._application_mutating = False
+        self._publication_deferred = False
+        # Close and startup serialize here. Worker waits run outside both locks.
+        self._training_startup_lock = Lock()
+        self._training_completion_idle = Event()
+        self._training_completion_idle.set()
         self.data_manager = DataManager()
         self.training_manager = TrainingManager()
         self.dataset_state_service = DatasetStateService(self)
@@ -55,6 +62,17 @@ class Study:
         self._application_view_generations = count(1)
 
         logger.info("Study initialized (with DataManager + TrainingManager)")
+
+    @contextmanager
+    def _defer_publication(self, *, mutating: bool = False) -> Iterator[None]:
+        """Under the command lock, nested reads inherit the outer write fence."""
+        previous = self._application_mutating, self._publication_deferred
+        self._application_mutating |= mutating
+        self._publication_deferred = True
+        try:
+            yield
+        finally:
+            self._application_mutating, self._publication_deferred = previous
 
     @property
     def loaded_data_list(self) -> list[Raw]:

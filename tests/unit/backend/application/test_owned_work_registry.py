@@ -195,6 +195,17 @@ def test_import_rejects_cancellation_when_replacement_starts(
     operation = service.begin_owned_operation(command)
     assert operation.kind is OwnedWorkKind.IMPORT_APPLY
     assert operation.cancellable is True
+    from XBrainLab.backend.application import results
+
+    copy_fields = results.copy_json_diagnostic_fields
+    import_copies = []
+
+    def count_imports(fields):
+        if "applied_interpretation" in fields:
+            import_copies.append(fields)
+        return copy_fields(fields)
+
+    monkeypatch.setattr(results, "copy_json_diagnostic_fields", count_imports)
     publish_recordings = service.dataset.commit_prepared_import
     cancellations = []
 
@@ -209,6 +220,12 @@ def test_import_rejects_cancellation_when_replacement_starts(
 
     assert cancellations == [False]
     assert result.ok
+    assert result.diagnostics["operation_phase"] == "completed"
+    assert len(import_copies) == 1
+    assert (
+        result.diagnostics["applied_interpretation"]
+        is not import_copies[0]["applied_interpretation"]
+    )
     assert (
         service.get_owned_operation(operation.operation_id).phase
         is OwnedWorkPhase.COMPLETED

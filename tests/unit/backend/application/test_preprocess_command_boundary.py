@@ -124,10 +124,11 @@ def test_filter_at_or_above_lowest_source_nyquist_preserves_pipeline(
     service = ApplicationService(study)
     before = service.get_view_publication()
     original_data = study.preprocessed_data_list
-    prepare = MagicMock(wraps=service.preprocess.prepare)
-    service.preprocess.prepare = prepare
-    commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
-    service.preprocess.commit_prepared = commit_prepared
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid filter reached preparation or commit")
+
+    service.preprocess.prepare = service.preprocess.commit_prepared = forbidden
 
     command = (
         PreprocessCommand(operation=operation, notch_freq=frequency)
@@ -152,8 +153,6 @@ def test_filter_at_or_above_lowest_source_nyquist_preserves_pipeline(
     assert result.diagnostics["sampling_rate"] == 100.0
     assert result.diagnostics["nyquist"] == 50.0
     assert result.diagnostics["state_preserved"] is True
-    assert prepare.call_count == 0
-    assert commit_prepared.call_count == 0
     assert study.preprocessed_data_list is original_data
     assert all(not source.get_preprocess_history() for source in sources)
     service.close()
@@ -912,9 +911,10 @@ def test_preprocess_stale_training_boundary_preserves_newer_training_truth(
     study.training_manager.trainer = previous_trainer
     service = ApplicationService(study)
     pipeline_before = service.pipeline_transaction.capture()
-    restore_training = MagicMock(
-        side_effect=AssertionError("stale boundary must not restore old training"),
-    )
+
+    def restore_training(*args, **kwargs):
+        pytest.fail("stale boundary attempted to restore old training")
+
     monkeypatch.setattr(
         study.training_manager,
         "restore_startup_rollback_snapshot",
@@ -940,7 +940,6 @@ def test_preprocess_stale_training_boundary_preserves_newer_training_truth(
     assert service.pipeline_transaction.capture() == pipeline_before
     assert study.training_manager.trainer is replacement_trainer
     assert result.state.training.has_trainer is True
-    restore_training.assert_not_called()
 
 
 def test_preprocess_base_exception_survives_best_effort_rollback_failure(

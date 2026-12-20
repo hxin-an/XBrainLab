@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from weakref import finalize, ref
 
 from XBrainLab.backend.training.state import (
@@ -13,12 +13,9 @@ from XBrainLab.backend.training.state import (
 )
 from XBrainLab.backend.utils.logger import logger
 
+from .application_shutdown_lifecycle import ApplicationShutdownLifecycleCoordinator
 from .post_training_saliency import (
     SaliencyTerminalNotification,
-)
-from .publication_event_ports import (
-    TrainingLifecycleEventPort,
-    VisualizationPublicationEventPort,
 )
 from .state import ApplicationStateSnapshot
 from .state_service import StateSnapshotService
@@ -32,6 +29,9 @@ from .training_publication_lifecycle import (
 from .training_runtime import TrainingRuntimePort
 from .view_event_publisher import ApplicationViewEventPublisher
 from .view_publication import ApplicationViewCoordinator, ApplicationViewPublication
+
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
 
 _ObserverCleanup = Callable[[], None]
 
@@ -51,27 +51,20 @@ class ApplicationPublicationLifecycle:
     def __init__(
         self,
         *,
-        training_events: TrainingLifecycleEventPort,
+        study: Study,
         training_runtime: TrainingRuntimePort,
-        visualization: VisualizationPublicationEventPort,
         state_snapshot: StateSnapshotService,
-        command_lock: Any,
-        command_admission_lock: Any,
-        is_closed: Callable[[], bool],
-        is_mutation_in_progress: Callable[[], bool],
-        is_shutdown_fenced: Callable[[], bool],
+        shutdown: ApplicationShutdownLifecycleCoordinator,
         views: ApplicationViewCoordinator,
         events: ApplicationViewEventPublisher,
     ) -> None:
-        self._training_events = training_events
+        self._study = study
+        self._training_events = study.training_state_service
         self._training_runtime = training_runtime
-        self._visualization = visualization
+        self._visualization = study.visualization_state_service
         self._state_snapshot = state_snapshot
-        self._command_lock = command_lock
-        self._command_admission_lock = command_admission_lock
-        self._is_closed = is_closed
-        self._is_mutation_in_progress = is_mutation_in_progress
-        self._is_shutdown_fenced = is_shutdown_fenced
+        self._command_lock = study._application_command_lock
+        self._shutdown = shutdown
         self._views = views
         self._events = events
 
@@ -96,7 +89,7 @@ class ApplicationPublicationLifecycle:
         def weak_callback(method_name: str) -> Callable[..., object]:
             def callback(*args: Any, **kwargs: Any) -> object:
                 lifecycle = lifecycle_ref()
-                if lifecycle is None or lifecycle._is_closed():
+                if lifecycle is None or lifecycle._shutdown.snapshot().stopping:
                     return True
                 method = getattr(lifecycle, method_name)
                 return method(*args, **kwargs)
@@ -148,7 +141,7 @@ class ApplicationPublicationLifecycle:
         if self._observer_finalizer is not None:
             self._observer_finalizer()
             self._observer_finalizer = None
-        self.coordinator.discard_pending()
+        self.coordinator.close()
 
     def publish_training_live_state(
         self,
@@ -156,14 +149,14 @@ class ApplicationPublicationLifecycle:
         **_kwargs: Any,
     ) -> None:
         """Publish one stable live-training view without delaying the monitor."""
-        if self._is_mutation_in_progress():
+        if self._study._publication_deferred:
             return
         acquired = self._command_lock.acquire(blocking=False)
         if not acquired:
             return
         publication: ApplicationViewPublication | None = None
         try:
-            if self._is_mutation_in_progress():
+            if self._study._publication_deferred:
                 return
             boundary = self._state_snapshot.capture_training_read_boundary()
             if not boundary.stable:
@@ -195,6 +188,8 @@ class ApplicationPublicationLifecycle:
         """Commit terminal training truth from the backend monitor thread."""
         try:
             with self._command_lock:
+                if self._study._application_mutating:
+                    return False
                 state = self._views.refresh_strict()
                 publication = self._views.committed()
                 event = self._terminal_event(publication, state)
@@ -281,7 +276,7 @@ class ApplicationPublicationLifecycle:
         blocking: bool = True,
     ) -> bool:
         """Reserve and stage retryable terminal delivery outside observers."""
-        if self._is_shutdown_fenced() and not allow_shutdown_fenced:
+        if self._shutdown.is_shutdown_fenced and not allow_shutdown_fenced:
             return False
         status = self.pending_saliency_terminal()
         if status is None:
@@ -290,7 +285,9 @@ class ApplicationPublicationLifecycle:
             return False
         admission_acquired = False
         try:
-            admission_acquired = self._command_admission_lock.acquire(blocking=blocking)
+            admission_acquired = self._shutdown.admission_lock.acquire(
+                blocking=blocking
+            )
             if not admission_acquired:
                 return False
             plan = self._prepare_saliency_terminal(status, allow_shutdown_fenced)
@@ -308,7 +305,7 @@ class ApplicationPublicationLifecycle:
             return False
         finally:
             if admission_acquired:
-                self._command_admission_lock.release()
+                self._shutdown.admission_lock.release()
             self._command_lock.release()
 
         if plan.disposition is Disposition.DISCARD:
@@ -322,9 +319,11 @@ class ApplicationPublicationLifecycle:
         self, status: PostTrainingSaliencyStatus, allow_shutdown_fenced: bool
     ) -> SaliencyTerminalDeliveryPlan:
         """Check the pending identity under both locks before staging delivery."""
-        if self._is_closed():
+        if self._shutdown.snapshot().stopping:
             return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
-        if self._is_shutdown_fenced() and not allow_shutdown_fenced:
+        if self._study._application_mutating or (
+            self._shutdown.is_shutdown_fenced and not allow_shutdown_fenced
+        ):
             return SaliencyTerminalDeliveryPlan(Disposition.RETRY)
         if self._training_runtime.saliency_status() != status:
             return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
@@ -348,7 +347,7 @@ class ApplicationPublicationLifecycle:
         notification: SaliencyTerminalNotification,
     ) -> SaliencyTerminalDeliveryPlan:
         """Resolve current backend truth without owning delivery progress."""
-        if self._is_closed():
+        if self._shutdown.snapshot().stopping:
             return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
         current = self._training_runtime.saliency_status()
         publication = self._views.committed_summary()
@@ -381,9 +380,9 @@ class ApplicationPublicationLifecycle:
         notification: SaliencyTerminalNotification | None = None,
     ) -> bool:
         """Deliver a visualization refresh after publication locks are released."""
-        if self._is_closed():
+        if self._shutdown.snapshot().stopping:
             return True
-        if self._is_mutation_in_progress():
+        if self._study._publication_deferred:
             return False
         if not self._events.publish(self._views.committed()):
             return False

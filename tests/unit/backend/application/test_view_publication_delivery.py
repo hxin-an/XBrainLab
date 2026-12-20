@@ -39,15 +39,7 @@ def test_view_store_revisions_include_stale_and_recovery_transitions() -> None:
 
 @pytest.fixture
 def publications():
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    changed = store.read()
-    return initial, changed
+    return _successive_publications()[:2]
 
 
 def test_view_event_publisher_suppresses_delivered_revision_duplicates(
@@ -309,3 +301,55 @@ def test_owned_reentrant_publication_drains_after_synchronous_acknowledgement() 
     assert publisher.has_delivered_revision(second.revision) is True
     assert publisher.publish(second) is True
     assert delivered_revisions == [first.revision, second.revision]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        True,
+        ObserverDeliveryStatus.DEFERRED,
+        False,
+        RuntimeError("failed"),
+        ObserverDeliveryStatus.DELIVERED,
+    ],
+)
+def test_concurrent_publication_returns_before_observer_finishes(response) -> None:
+    initial, first, second = _successive_publications()
+    deliveries = []
+    results = []
+
+    def deliver(publication):
+        deliveries.append(publication.revision)
+        if publication == first:
+            worker = Thread(target=lambda: results.append(publisher.publish(second)))
+            worker.start()
+            worker.join(timeout=1)
+            assert not worker.is_alive()
+            assert results == [False]
+            assert deliveries == [first.revision]
+            assert not publisher.has_delivered_revision(second.revision)
+            if isinstance(response, RuntimeError):
+                raise response
+            return response
+        assert not publisher.has_delivered_revision(second.revision)
+        return True
+
+    publisher = ApplicationViewEventPublisher(
+        initial_revision=initial.revision, deliver=deliver
+    )
+    if response is ObserverDeliveryStatus.DELIVERED:
+        owner = object()
+        publisher.require_acknowledging_subscriber(owner)
+        assert not publisher.publish(first)
+        assert publisher.acknowledge(first.revision, owner=owner)
+        assert not publisher.acknowledge(second.revision, owner=object())
+        assert not publisher.has_delivered_revision(second.revision)
+        assert not publisher.publish(second)
+        assert publisher.acknowledge(second.revision, owner=owner)
+    elif isinstance(response, RuntimeError):
+        with pytest.raises(RuntimeError, match="failed"):
+            publisher.publish(first)
+    else:
+        assert publisher.publish(first) is (response is not False)
+    assert deliveries == [first.revision, second.revision]
+    assert publisher.has_delivered_revision(second.revision)

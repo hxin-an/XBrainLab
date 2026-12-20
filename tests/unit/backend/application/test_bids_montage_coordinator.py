@@ -346,154 +346,61 @@ def test_loaded_recording_conversion_rejects_partial_inventory() -> None:
         coordinator.close()
 
 
-def test_new_request_and_manual_selection_reject_stale_background_results() -> None:
-    first_started = Event()
-    release = Event()
-    published: list[MontagePreparationSnapshot] = []
-    parsed_paths: list[str] = []
+@pytest.mark.parametrize("action", ["manual", "reset-manual", "latest", "reset"])
+def test_queued_montage_respects_newer_choices_before_parser_entry(action):
+    first_started, release = Event(), Event()
+    parsed, published, released = [], [], []
+    paths = [str(Path(f"/tmp/sub-0{i}_eeg.fif").resolve()) for i in (1, 2, 3)]
 
     def prepare(recordings, *, generation, **_kwargs):
-        parsed_paths.append(recordings[0].recording_path)
+        parsed.append(recordings[0].recording_path)
         if generation == 1:
             first_started.set()
-        release.wait(timeout=2.0)
+            released.append(release.wait(timeout=2.0))
         return _ready(recordings, generation=generation)
 
     coordinator = BidsMontagePreparationCoordinator(
-        prepare=prepare,
-        admit=_empty_receipt,
-        on_publication=published.append,
+        prepare=prepare, admit=_empty_receipt, on_publication=published.append
     )
     try:
-        coordinator.start((_request("/tmp/sub-01_eeg.fif"),))
+        coordinator.start((_request(paths[0]),))
         assert first_started.wait(timeout=2.0)
-        coordinator.start((_request("/tmp/sub-02_eeg.fif"),))
-        coordinator.select_manual(
-            ManualMontageOverride(
-                name="standard_1020",
-                channel_names=("Cz",),
-                positions_m=((0.0, 0.0, 0.09),),
-                coordinate_frame="head",
-            )
+        coordinator.start((_request(paths[1]),))
+        if action in {"reset", "reset-manual"}:
+            coordinator.reset()
+        if action in {"latest", "reset-manual"}:
+            coordinator.start((_request(paths[2]),))
+        manual = {"manual": "standard_1020", "reset-manual": "manual-latest"}.get(
+            action
         )
+        if manual:
+            coordinator.select_manual(
+                ManualMontageOverride(
+                    name=manual,
+                    channel_names=("Cz",),
+                    positions_m=((0.0, 0.0, 0.09),),
+                    coordinate_frame="head",
+                )
+            )
         release.set()
-
         assert coordinator.wait_for_idle(timeout=2.0)
-        assert published == []
-        assert parsed_paths == [str(Path("/tmp/sub-01_eeg.fif").resolve())]
-        effective = coordinator.effective_montage()
-        assert effective is not None
-        assert effective.source == "manual"
-        assert effective.name == "standard_1020"
-    finally:
-        coordinator.close()
-
-
-def test_latest_import_reset_and_manual_race_keeps_manual_precedence() -> None:
-    first_started = Event()
-    release_first = Event()
-    parsed_paths: list[str] = []
-
-    def prepare(recordings, *, generation, **_kwargs):
-        parsed_paths.append(recordings[0].recording_path)
-        if len(parsed_paths) == 1:
-            first_started.set()
-            assert release_first.wait(timeout=2.0)
-        return _ready(recordings, generation=generation)
-
-    coordinator = BidsMontagePreparationCoordinator(
-        prepare=prepare,
-        admit=_empty_receipt,
-    )
-    try:
-        coordinator.start((_request("/tmp/sub-01_eeg.fif"),))
-        assert first_started.wait(timeout=2.0)
-        coordinator.start((_request("/tmp/sub-02_eeg.fif"),))
-        coordinator.reset()
-        coordinator.start((_request("/tmp/sub-03_eeg.fif"),))
-        coordinator.select_manual(
-            ManualMontageOverride(
-                name="manual-latest",
-                channel_names=("Cz",),
-                positions_m=((0.0, 0.0, 0.09),),
-                coordinate_frame="head",
-            )
-        )
-        release_first.set()
-
-        assert coordinator.wait_for_idle(timeout=2.0)
-        assert parsed_paths == [str(Path("/tmp/sub-01_eeg.fif").resolve())]
-        effective = coordinator.effective_montage()
-        assert effective is not None
-        assert effective.source == "manual"
-        assert effective.name == "manual-latest"
-    finally:
-        release_first.set()
-        coordinator.close()
-
-
-@pytest.fixture
-def blocked_montage_generation():
-    released: list[bool] = []
-    first_started = Event()
-    release_first = Event()
-    parsed_paths: list[str] = []
-
-    def prepare(recordings, *, generation, **_kwargs):
-        parsed_paths.append(recordings[0].recording_path)
-        if generation == 1:
-            first_started.set()
-            released.append(release_first.wait(timeout=2.0))
-        return _ready(recordings, generation=generation)
-
-    coordinator = BidsMontagePreparationCoordinator(
-        prepare=prepare,
-        admit=_empty_receipt,
-    )
-    try:
-        yield coordinator, first_started, release_first, parsed_paths
         assert released == [True]
+        if action == "latest":
+            assert parsed == [paths[0], paths[2]]
+            assert coordinator.snapshot().requested_recording_paths == (paths[2],)
+            return
+        assert parsed == [paths[0]]
+        assert published == []
+        if manual:
+            effective = coordinator.effective_montage()
+            assert effective is not None
+            assert effective.source == "manual"
+            assert effective.name == manual
+        else:
+            assert coordinator.snapshot().state == "not_applicable"
     finally:
-        release_first.set()
+        release.set()
         coordinator.close()
-
-
-def test_repeated_start_coalesces_obsolete_queued_generation(
-    blocked_montage_generation,
-) -> None:
-    coordinator, first_started, release_first, parsed_paths = blocked_montage_generation
-    coordinator.start((_request("/tmp/sub-01_eeg.fif"),))
-    assert first_started.wait(timeout=2.0)
-    coordinator.start((_request("/tmp/sub-02_eeg.fif"),))
-    coordinator.start((_request("/tmp/sub-03_eeg.fif"),))
-    release_first.set()
-
-    assert coordinator.wait_for_idle(timeout=2.0)
-    assert parsed_paths == [
-        str(Path("/tmp/sub-01_eeg.fif").resolve()),
-        str(Path("/tmp/sub-03_eeg.fif").resolve()),
-    ]
-    assert coordinator.snapshot().requested_recording_paths == (
-        str(Path("/tmp/sub-03_eeg.fif").resolve()),
-    )
-
-
-def test_reset_discards_queued_generation_before_parser_entry(
-    blocked_montage_generation,
-) -> None:
-    coordinator, first_started, release_first, parsed_paths = blocked_montage_generation
-    first_path = "/tmp/sub-01_eeg.fif"
-    second_path = "/tmp/sub-02_eeg.fif"
-    coordinator.start((_request(first_path),))
-    assert first_started.wait(timeout=2.0)
-    coordinator.start((_request(second_path),))
-
-    coordinator.reset()
-    release_first.set()
-
-    assert coordinator.wait_for_idle(timeout=2.0)
-    assert parsed_paths == [str(Path(first_path).resolve())]
-    assert coordinator.snapshot().state == "not_applicable"
 
 
 def test_unexpected_parser_failure_becomes_nonblocking_failed_snapshot() -> None:

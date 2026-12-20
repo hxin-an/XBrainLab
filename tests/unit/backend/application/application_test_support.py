@@ -8,7 +8,6 @@ from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import numpy as np
 import torch
@@ -90,10 +89,11 @@ def _review_rest_recording(service: ApplicationService, eeg: Path, subject="subj
 def _use_test_raw_factory(
     service: ApplicationService,
     loaded: Raw | dict[str, Raw] | None = None,
-) -> MagicMock:
-    """Install the real detached-import seam without mocking Study mutation."""
+) -> list[str]:
+    reads: list[str] = []
 
     def load(path: str) -> Raw:
+        reads.append(path)
         if isinstance(loaded, dict):
             selected = loaded.get(str(path)) or loaded.get(Path(path).name)
             if selected is not None:
@@ -102,9 +102,8 @@ def _use_test_raw_factory(
             return loaded
         return _minimal_raw(Path(path))
 
-    load_mock = MagicMock(side_effect=load)
-    service.dataset._read_recording = load_mock
-    return load_mock
+    service.dataset._read_recording = load
+    return reads
 
 
 def _recording_service(loaded: Raw | dict[str, Raw] | None = None):
@@ -194,7 +193,9 @@ def _saliency_recompute_service() -> tuple[
     service = ApplicationService(Study())
     option = _valid_training_option(batch_size=1)
     model_holder = ModelHolder(
-        lambda **_: torch.nn.Linear(1, 1, bias=False),
+        lambda **_: torch.nn.Sequential(
+            torch.nn.Flatten(), torch.nn.Linear(32, 2, bias=False)
+        ),
         {},
         model_id="EEGNet",
         display_name="EEGNet",

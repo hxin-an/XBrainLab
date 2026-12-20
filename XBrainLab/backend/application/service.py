@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
-from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar
 
@@ -33,6 +32,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
 )
 from XBrainLab.scripting.projection import check_script_recipe, project_python_script
 
+from . import synchronous_training_lifecycle as synchronous
 from .application_publication_lifecycle import ApplicationPublicationLifecycle
 from .application_shutdown_lifecycle import (
     ApplicationShutdownLifecycleCoordinator,
@@ -138,6 +138,7 @@ from .results import (
     CommandResult,
     ErrorType,
     HandlerResult,
+    copy_json_diagnostic_fields,
     rejected_precondition,
     unpack_handler_result,
 )
@@ -157,9 +158,6 @@ from .state import (
     only_montage_preparation_status_changed,
 )
 from .state_service import StateSnapshotService
-from .synchronous_training_lifecycle import (
-    SynchronousTrainingLifecycleCoordinator,
-)
 from .training_operation_monitor import TrainingOperationMonitor
 from .training_recommendation import (
     TrainingRecommendation,
@@ -281,14 +279,7 @@ class ApplicationService(Observable):
             self.study.visualization_state_service
         )
         self._last_error: ErrorSnapshot | None = None
-        self._command_admission_lock = Lock()
         self.owned_work = OwnedWorkRegistry()
-        self._synchronous_training_lifecycle_lock = (
-            self.study._synchronous_training_lifecycle_lock
-        )
-        self._mutation_in_progress = False
-        self._publication_delivery_fence_depth = 0
-
         self._configure_commands()
         self._configure_views()
         self._configure_lifecycles()
@@ -391,52 +382,25 @@ class ApplicationService(Observable):
                 UnobservedDeliveryPolicy.ACKNOWLEDGE_WITHOUT_RENDER
             ),
         )
-        self.publication_lifecycle = ApplicationPublicationLifecycle(
-            training_events=self.study.training_state_service,
+        self.shutdown_lifecycle = ApplicationShutdownLifecycleCoordinator(
+            study=self.study,
             training_runtime=self.training_runtime,
-            visualization=self.visualization,
+            dataset_split_preview=self.dataset_split_preview,
+            views=self._view_coordinator,
+        )
+        self.publication_lifecycle = ApplicationPublicationLifecycle(
+            study=self.study,
+            training_runtime=self.training_runtime,
             state_snapshot=self.state_snapshot,
-            command_lock=self._command_lock,
-            command_admission_lock=self._command_admission_lock,
-            is_closed=(
-                lambda: self.shutdown_lifecycle.is_closing
-                or self.shutdown_lifecycle.is_closed
-            ),
-            is_mutation_in_progress=self._publication_delivery_is_fenced,
-            is_shutdown_fenced=(lambda: self.shutdown_lifecycle.is_shutdown_fenced),
+            shutdown=self.shutdown_lifecycle,
             views=self._view_coordinator,
             events=self._view_event_publisher,
         )
         self.training_publications = self.publication_lifecycle.coordinator
-        self.shutdown_lifecycle = ApplicationShutdownLifecycleCoordinator(
-            command_admission_lock=self._command_admission_lock,
-            command_lock=self._command_lock,
-            synchronous_training_lifecycle_lock=(
-                self._synchronous_training_lifecycle_lock
-            ),
-            training=self.training,
-            training_runtime=self.training_runtime,
-            dataset_split_preview=self.dataset_split_preview,
-            publication_lifecycle=self.publication_lifecycle,
-            views=self._view_coordinator,
-            wait_for_synchronous_training_quiescence=(
-                lambda limit: self.synchronous_training_lifecycle.wait_until_quiescent(
-                    timeout=limit
-                )
-            ),
-        )
         self.training_operation_monitor = TrainingOperationMonitor(
             training_runtime=self.training_runtime,
             registry=self.owned_work,
             shutdown_snapshot=self.shutdown_lifecycle.snapshot,
-        )
-        self.synchronous_training_lifecycle = SynchronousTrainingLifecycleCoordinator(
-            training_runtime=self.training_runtime,
-            terminal_notifications=self.training,
-            retry_terminal_delivery=self.training_publications.retry_training_terminal_delivery,
-            command_lock=self._command_lock,
-            complete_training=self._complete_synchronous_training,
-            completion_is_closed=lambda: self.shutdown_lifecycle.is_closed,
         )
 
     @_RecordingHandler
@@ -498,7 +462,7 @@ class ApplicationService(Observable):
 
     def close(self) -> None:
         """Idempotently detach lifecycle observers and release runtime ownership."""
-        from .runtime import begin_application_service_close  # noqa: PLC0415
+        from .runtime import release_application_service  # noqa: PLC0415
 
         self.training_resource_preview.begin_close()
         if not self.training_resource_preview.close(timeout=2.0):
@@ -506,12 +470,9 @@ class ApplicationService(Observable):
                 "Training resource preview did not quiesce within the close timeout."
             )
             return
-        if not begin_application_service_close(
-            self.study,
-            self,
-            self.shutdown_lifecycle.begin_close,
-        ):
+        if not self.shutdown_lifecycle.begin_close():
             return
+        release_application_service(self)
         self.shutdown_lifecycle.cancel_close_automation()
         if not self.bids_montage_preparation.close(timeout=2.0):
             logger.warning(
@@ -560,7 +521,7 @@ class ApplicationService(Observable):
         with self.training_publications.capture_saliency_notifications():
             with self._command_lock:
                 self._ensure_open()
-                publish = not self._mutation_in_progress
+                publish = not self.study._application_mutating
                 state = self._view_coordinator.refresh_strict(publish=publish)
             if publish:
                 self.publication_lifecycle.reconcile_pending_saliency_terminal()
@@ -597,7 +558,7 @@ class ApplicationService(Observable):
                 return publication
             self._ensure_open()
             publication = self._view_coordinator.committed()
-            if self._mutation_in_progress:
+            if self.study._application_mutating:
                 return publication
             montage = self.bids_montage_preparation
             if montage.has_pending_promotion:
@@ -695,10 +656,10 @@ class ApplicationService(Observable):
             if not acquired:
                 raise PreconditionError(_BUSY_MESSAGE)
             admission = self.shutdown_lifecycle.snapshot()
-            if admission.closed or admission.closing or admission.fenced:
+            if admission.fenced:
                 raise PreconditionError("The application is closing.")
             if (
-                self._publication_delivery_is_fenced()
+                self.study._publication_deferred
                 or self.owned_work.active_snapshots()
                 or not self.bids_montage_preparation.wait_for_idle(timeout=0)
                 or self.bids_montage_preparation.has_pending_promotion
@@ -890,7 +851,10 @@ class ApplicationService(Observable):
                 views.mark_stale(self._SCRIPT_CHANGED)
                 raise PreconditionError(self._SCRIPT_CHANGED)
         prior_error = self._last_error
-        with self._mutation():
+        with (
+            self.study._defer_publication(mutating=True),
+            source.study._defer_publication(mutating=True),
+        ):
             try:
                 # Invalidate old actions even if the two summaries are identical.
                 destination.mark_stale("Publishing the completed Python study.")
@@ -966,7 +930,7 @@ class ApplicationService(Observable):
         with self._try_study_lock() as acquired:
             if acquired:
                 self._ensure_open()
-                if not self._mutation_in_progress:
+                if not self.study._application_mutating:
                     yield
                     return
             diagnostics = {unavailable: True, "retryable": True} if unavailable else {}
@@ -1001,7 +965,7 @@ class ApplicationService(Observable):
             try:
                 self._ensure_open()
                 return self.preprocess_commands.epoch_dialog_context(
-                    views.committed_summary(), changing=self._mutation_in_progress
+                    views.committed_summary(), changing=self.study._application_mutating
                 )
             except PreconditionError as exc:
                 publication = views.committed_summary()
@@ -1025,7 +989,7 @@ class ApplicationService(Observable):
                 return None
             try:
                 self._ensure_open()
-                if self._mutation_in_progress:
+                if self.study._application_mutating:
                     return None
                 return build_model_signal_context_snapshot(self.training)
             except (AttributeError, TypeError, ValueError):
@@ -1088,17 +1052,13 @@ class ApplicationService(Observable):
         """Submit a draft estimate and return its backend-owned completion ticket."""
         if not isinstance(request, TrainingResourcePreviewRequest):
             raise TypeError("request must be a TrainingResourcePreviewRequest")
-        with self._command_lock, self._command_admission_lock:
-            if (
-                self.shutdown_lifecycle.is_closing
-                or self.shutdown_lifecycle.is_closed
-                or self.shutdown_lifecycle.is_shutdown_fenced
-            ):
+        with self._command_lock, self.shutdown_lifecycle.admission_lock:
+            if self.shutdown_lifecycle.is_shutdown_fenced:
                 raise PreconditionError(
                     "Training resource preview is unavailable while XBrainLab "
                     "is closing."
                 )
-            if self._mutation_in_progress:
+            if self.study._application_mutating:
                 raise PreconditionError("Training context is changing. Wait and retry.")
             publication = self._training_publication(
                 request.publication_generation,
@@ -1131,11 +1091,9 @@ class ApplicationService(Observable):
             admission = self.shutdown_lifecycle.snapshot()
             publication = self._view_coordinator.committed_summary()
             return bool(
-                not admission.closing
-                and not admission.closed
-                and not admission.fenced
+                not admission.fenced
                 and publication.generation == generation
-                and (publication.usable or self._mutation_in_progress)
+                and (publication.usable or self.study._application_mutating)
             )
 
     def get_dataset_split_context(
@@ -1239,7 +1197,7 @@ class ApplicationService(Observable):
         ):
             return False
         shutdown = self.shutdown_lifecycle.snapshot()
-        if not (shutdown.fenced or shutdown.closing or shutdown.closed) and not (
+        if not shutdown.fenced and not (
             runtime.wait_for_saliency_delivery(timeout=remaining())
             and publications.wait_for_saliency_delivery(timeout=remaining())
         ):
@@ -1416,9 +1374,13 @@ class ApplicationService(Observable):
             snapshot = self.owned_work.complete(operation_id)
             if snapshot.phase is OwnedWorkPhase.CANCELLED:
                 return self._owned_rejection(command, snapshot)
-        return replace(
-            result, diagnostics={**details, **owned_operation_diagnostics(snapshot)}
-        )
+        # The result is detached and still private to execute(). Validate only
+        # the receipt before handing off the potentially large import evidence.
+        receipt = owned_operation_diagnostics(snapshot)
+        for key in receipt:
+            details.pop(key, None)
+        details.update(copy_json_diagnostic_fields(receipt))
+        return result
 
     def _execute_command(
         self,
@@ -1501,7 +1463,7 @@ class ApplicationService(Observable):
                 return False
         else:
             scope.enter_context(self._command_lock)
-        scope.enter_context(self._defer_publication_delivery())
+        scope.enter_context(self.study._defer_publication())
         return True
 
     def _background_blocker(
@@ -1732,29 +1694,12 @@ class ApplicationService(Observable):
     def _publish_committed_view(self) -> bool:
         """Deliver unseen committed truth and retry unacknowledged revisions."""
         shutdown = self.shutdown_lifecycle.snapshot()
-        if (
-            shutdown.closing
-            or shutdown.closed
-            or self._publication_delivery_is_fenced()
-        ):
+        if shutdown.stopping or self.study._publication_deferred:
             return False
         publisher = self._view_event_publisher
         return publisher.has_delivered_revision(
             self._view_coordinator.revision
         ) or publisher.publish(self._view_coordinator.committed())
-
-    def _publication_delivery_is_fenced(self) -> bool:
-        """Whether observers must wait for the active command to verify its view."""
-        return self._mutation_in_progress or self._publication_delivery_fence_depth > 0
-
-    @contextmanager
-    def _defer_publication_delivery(self) -> Iterator[None]:
-        """Hold observer delivery until this command scope exits (scopes may nest)."""
-        self._publication_delivery_fence_depth += 1
-        try:
-            yield
-        finally:
-            self._publication_delivery_fence_depth -= 1
 
     def acknowledge_view_publication_delivery(
         self,
@@ -1810,8 +1755,7 @@ class ApplicationService(Observable):
         operation_id: str | None,
     ) -> CommandResult:
         """Serialize startup but wait for worker completion outside both locks."""
-        training = self.synchronous_training_lifecycle
-        with self._synchronous_training_lifecycle_lock:
+        with self.study._training_startup_lock:
             if (
                 not self.training.is_training()
                 and not self.training.wait_until_restart_safe(
@@ -1828,7 +1772,9 @@ class ApplicationService(Observable):
                 and result.diagnostics.get("synchronous_completion_deferred") is True
             )
             if deferred:
-                completion.callback(training.admit_deferred_completion())
+                idle = self.study._training_completion_idle
+                idle.clear()
+                completion.callback(idle.set)
 
         if operation_id is not None and result.ok:
             run = result.state.training.terminal_outcome.run
@@ -1840,11 +1786,11 @@ class ApplicationService(Observable):
                     ),
                 )
         if deferred:
-            result = training.complete_deferred(result)
+            result = self._complete_deferred_training(result)
         self._retry_training_delivery()
         if command.interactive or not result.ok:
             return result
-        return training.verify_delivery(
+        return synchronous.verify_delivery(
             result,
             lambda generation: self.wait_for_background_tasks(
                 timeout=_SYNCHRONOUS_BACKGROUND_WAIT_SECONDS,
@@ -2269,6 +2215,22 @@ class ApplicationService(Observable):
             and publication.revision == self._montage_only_publication_revision
         )
 
+    def _complete_deferred_training(self, started: CommandResult) -> CommandResult:
+        """Wait unlocked, then verify the terminal result under the Study lock."""
+        if self.is_closed:
+            return synchronous.closed_completion_result(started)
+        outcome = synchronous.wait_for_completion(
+            started,
+            self.training_runtime,
+            self.training,
+            self.training_publications.retry_training_terminal_delivery,
+        )
+        with self._command_lock:
+            if self.is_closed:
+                return synchronous.closed_completion_result(started)
+            completed = self._complete_synchronous_training(outcome, started.state)
+        return synchronous.merge_result_envelopes(started, completed)
+
     def _complete_synchronous_training(
         self, outcome: str | Exception, before: ApplicationStateSnapshot
     ) -> CommandResult:
@@ -2382,13 +2344,13 @@ class ApplicationService(Observable):
 
     def request_shutdown_fence(self) -> None:
         """Atomically reject new mutations without waiting for command execution."""
-        self.shutdown_lifecycle.request_fence()
+        self.shutdown_lifecycle.request_fence(self.publication_lifecycle)
         self.training_resource_preview.begin_close()
         self.cancel_all_owned_operations()
 
     def release_shutdown_fence(self) -> bool:
         """Reopen admission and reconcile state hidden by the shutdown fence."""
-        released = self.shutdown_lifecycle.release_fence()
+        released = self.shutdown_lifecycle.release_fence(self.publication_lifecycle)
         if released:
             self.training_resource_preview.cancel_close()
         return released
@@ -2429,7 +2391,7 @@ class ApplicationService(Observable):
                 )
 
             self._view_coordinator.mark_stale(stale_reason)
-            with self._mutation():
+            with self.study._defer_publication(mutating=True):
                 result = (
                     prepared()
                     if prepared is not None
@@ -2444,16 +2406,6 @@ class ApplicationService(Observable):
             return self._finish_mutation(call, (message, diagnostics))
         except Exception as exc:
             return self._handler_failure_result(call, exc)
-
-    @contextmanager
-    def _mutation(self) -> Iterator[None]:
-        """Fence observers until the write ends, including reentrant callbacks."""
-        previous = self._mutation_in_progress
-        self._mutation_in_progress = True
-        try:
-            yield
-        finally:
-            self._mutation_in_progress = previous
 
     def _read_command(
         self,

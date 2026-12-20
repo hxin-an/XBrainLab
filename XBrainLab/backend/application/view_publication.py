@@ -290,6 +290,8 @@ class ApplicationViewStore:
 
     The coordinator transfers rows already detached under the training read lock.
     It retains no references to them. State and boundary remain borrowed inputs.
+    Writers replace the entire publication. Readers pin a single revision by
+    reference and can detach it without blocking newer commits.
     """
 
     def __init__(
@@ -301,7 +303,7 @@ class ApplicationViewStore:
         owned_training_history: tuple[dict[str, Any], ...] | None = None,
         owned_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
-        self._lock = Lock()
+        self._write_lock = Lock()
         self._generations = count(1) if generations is None else generations
         safe_state = deepcopy(initial_state)
         diagnostic_error = (
@@ -324,28 +326,24 @@ class ApplicationViewStore:
 
     @property
     def generation(self) -> int:
-        with self._lock:
-            return self._publication.generation
+        return self._publication.generation
 
     @property
     def revision(self) -> int:
-        with self._lock:
-            return self._publication.revision
+        return self._publication.revision
 
     def read_state(self) -> ApplicationStateSnapshot:
         """Detach only the state needed for a control or cancellation result."""
-        with self._lock:
-            return deepcopy(self._publication.state)
+        return deepcopy(self._publication.state)
 
     def read(self, *, include_rows: bool = True) -> ApplicationViewPublication:
         """Detach the requested fields from a single committed revision."""
-        with self._lock:
-            publication = self._publication
-            if not include_rows:
-                publication = replace(
-                    publication, training_history=None, data_summary_rows=None
-                )
-            return deepcopy(publication)
+        publication = self._publication
+        if not include_rows:
+            publication = replace(
+                publication, training_history=None, data_summary_rows=None
+            )
+        return deepcopy(publication)
 
     def publish(
         self,
@@ -359,7 +357,7 @@ class ApplicationViewStore:
         safe_state = deepcopy(state)
         if not safe_state.state_reliable:
             raise ValueError("Only verified application state may be published")
-        with self._lock:
+        with self._write_lock:
             current = self._publication
             unchanged = _matches_publication(
                 current,
@@ -383,12 +381,12 @@ class ApplicationViewStore:
                 stale=False,
                 refresh_error=None,
             )
-            return deepcopy(self._publication.state)
+        return deepcopy(safe_state)
 
     def mark_stale(self, error: Exception | str) -> None:
         """Publish a conservative state so stale data cannot look actionable."""
         message = str(error) or "application state could not be refreshed"
-        with self._lock:
+        with self._write_lock:
             current = self._publication
             fail_closed_state = current.state.unavailable(
                 PUBLIC_VIEW_UNAVAILABLE_MESSAGE
@@ -423,14 +421,14 @@ class ApplicationViewStore:
         expected = deepcopy(publication)
         if not expected.usable or not expected.state.state_reliable:
             raise ValueError("Only a verified application publication may be restored")
-        with self._lock:
+        with self._write_lock:
             current = self._publication
             if current.generation != expected.generation:
                 raise RuntimeError(
                     "Application publication changed during control-flow recovery"
                 )
             if current == expected:
-                return deepcopy(current.state)
+                return expected.state
             if current.usable:
                 raise RuntimeError(
                     "A different verified application publication is already current"
@@ -443,7 +441,7 @@ class ApplicationViewStore:
                 stale=False,
                 refresh_error=None,
             )
-            return deepcopy(self._publication.state)
+        return deepcopy(expected.state)
 
 
 def _unreliable_state_message(state: ApplicationStateSnapshot) -> str:
@@ -517,7 +515,7 @@ class ApplicationViewCoordinator:
         """Read verified state, marking failures stale before propagating them."""
         try:
             state, boundary, history, rows = self._verified_capture(
-                attempts=_STABLE_CAPTURE_ATTEMPTS
+                attempts=_STABLE_CAPTURE_ATTEMPTS, mark_stale=publish
             )
             if publish and state.state_reliable:
                 return self._store.publish(
@@ -528,7 +526,8 @@ class ApplicationViewCoordinator:
                 )
             return deepcopy(state)
         except Exception as exc:
-            self._store.mark_stale(exc)
+            if publish:
+                self._store.mark_stale(exc)
             raise
 
     def refresh_opportunistic(self) -> None:
@@ -560,6 +559,7 @@ class ApplicationViewCoordinator:
         self,
         *,
         attempts: int = 1,
+        mark_stale: bool = True,
     ) -> tuple[
         ApplicationStateSnapshot,
         TrainingReadBoundary,
@@ -575,7 +575,7 @@ class ApplicationViewCoordinator:
             state = state.with_unreliable_training(
                 "training state changed during snapshot"
             )
-        if not state.state_reliable:
+        if mark_stale and not state.state_reliable:
             self._store.mark_stale(_unreliable_state_message(state))
         return state, boundary, history, rows
 

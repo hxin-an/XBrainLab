@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import inspect
 from threading import Event, Thread
-from time import monotonic
 
 import pytest
 
@@ -311,9 +310,10 @@ def test_training_terminal_delivery_is_monotonic_across_publications() -> None:
     assert state.delivered_count == 2
 
 
-def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
+@pytest.mark.parametrize(("run", "accepted"), [(2, True), (1, True), (1, False)])
+def test_training_terminal_callback_runs_outside_the_ledger_lock(run, accepted):
     first = _training_event(token=6, run=1, publication=30)
-    second = _training_event(token=7, run=2, publication=31)
+    second = _training_event(token=7, run=run, publication=31)
     delivered: list[TrainingLifecycleEvent] = []
     nested_results: list[bool] = []
     coordinator: TrainingPublicationLifecycleCoordinator
@@ -322,6 +322,7 @@ def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
         delivered.append(event)
         if event == first:
             nested_results.append(coordinator.publish_training_terminal(second))
+            return accepted
         return True
 
     coordinator = _coordinator(publish_training_terminal=publish)
@@ -337,7 +338,8 @@ def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
     assert not worker.is_alive()
     assert result == [True]
     assert nested_results == [False]
-    assert delivered == [first, second]
+    assert delivered == ([first] if run == 1 and accepted else [first, second])
+    assert coordinator.training_delivery_state().pending_count == 0
 
 
 def test_newer_training_publication_preserves_older_pending_delivery() -> None:
@@ -421,20 +423,18 @@ def test_persistent_failure_exhausts_autonomous_retry_without_hanging() -> None:
 
     assert coordinator.publish_training_terminal(event) is False
 
-    deadline = monotonic() + 2.0
-    while coordinator.training_delivery_state().retry_owner_active:
-        assert monotonic() < deadline
-        Event().wait(0.01)
-
+    assert not coordinator.wait_for_training_delivery(timeout=2.0)
     state = coordinator.training_delivery_state()
+    assert not state.retry_owner_active
     assert state.pending_count == 1
     assert state.retry_exhausted is True
-    assert len(attempts) < 20
+    assert attempts == [event] * 8
     assert coordinator.wait_for_training_delivery(timeout=0.1) is False
     coordinator.close()
 
 
-def test_saliency_partial_acknowledgement_retries_only_missing_event() -> None:
+@pytest.mark.parametrize("remember", [True, False])
+def test_saliency_partial_acknowledgement_retries_only_missing_event(remember) -> None:
     analysis_events: list[TrainingLifecycleEvent] = []
     visualization_attempts: list[SaliencyTerminalNotification] = []
     visualization_acknowledged = False
@@ -455,7 +455,8 @@ def test_saliency_partial_acknowledgement_retries_only_missing_event() -> None:
         status=status,
         analysis_event=event,
     )
-    coordinator.remember_saliency_terminal(status)
+    if remember:
+        coordinator.remember_saliency_terminal(status)
 
     assert coordinator.deliver_saliency_terminal(notification) is False
     visualization_acknowledged = True
@@ -494,10 +495,13 @@ def test_saliency_newer_generation_supersedes_old_and_close_discards_it() -> Non
     coordinator.remember_saliency_terminal(old)
     coordinator.remember_saliency_terminal(new)
     coordinator.remember_saliency_terminal(old)
+    assert coordinator.pending_saliency_terminal() == new
+    coordinator.discard_saliency_terminal(old)
 
     assert coordinator.pending_saliency_terminal() == new
 
-    coordinator.discard_pending()
+    coordinator.close()
 
+    assert not coordinator.remember_saliency_terminal(new)
     assert coordinator.pending_saliency_terminal() is None
     assert coordinator.saliency_delivery_state().pending_generations == ()

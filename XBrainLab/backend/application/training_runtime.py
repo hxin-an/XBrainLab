@@ -246,10 +246,10 @@ class StudyTrainingRuntime:
         )
 
     def has_trainer(self) -> bool:
-        return bool(self._manager.has_trainer())
+        return self._manager.has_trainer()
 
     def is_training(self) -> bool:
-        return bool(self._manager.is_training())
+        return self._manager.is_training()
 
     def training_plan_holders(self) -> tuple[Any, ...]:
         return tuple(self._manager.get_training_plan_holders_snapshot())
@@ -273,13 +273,8 @@ class StudyTrainingRuntime:
         expected_run: TrainingRunIdentity | None = None,
     ) -> bool | None:
         """Stop the active trainer, returning False when no trainer exists."""
-        if expected_run is not None:
-            return self._manager.stop_training_if_present(
-                wait_timeout=wait_timeout,
-                expected_run=expected_run,
-            )
-        return bool(
-            self._manager.stop_training_if_present(wait_timeout=wait_timeout),
+        return self._manager.stop_training_if_present(
+            wait_timeout=wait_timeout, expected_run=expected_run
         )
 
     def wait_for_training_completion(
@@ -290,12 +285,10 @@ class StudyTrainingRuntime:
         timeout: float | None = None,
     ) -> bool:
         """Wait for one admitted run without retaining mutable trainer access."""
-        return bool(
-            self._manager.wait_for_training_completion(
-                timeout=timeout,
-                expected_trainer_identity=expected_trainer_identity,
-                expected_run=expected_run,
-            )
+        return self._manager.wait_for_training_completion(
+            timeout=timeout,
+            expected_trainer_identity=expected_trainer_identity,
+            expected_run=expected_run,
         )
 
     def terminal_outcome(self) -> TrainingTerminalOutcome:
@@ -446,15 +439,13 @@ class StudyTrainingRuntime:
         return self._manager.defer_post_training_saliency_terminal_notifications(stage)
 
     def wait_for_saliency_job(self, *, timeout: float | None = None) -> bool:
-        return bool(self._manager.wait_for_saliency_job(timeout=timeout))
+        return self._manager.wait_for_saliency_job(timeout=timeout)
 
     def cancel_saliency_job(self, *, expected_generation: int | None = None) -> None:
         self._manager.cancel_saliency_job(expected_generation=expected_generation)
 
     def wait_for_saliency_delivery(self, *, timeout: float | None = None) -> bool:
-        return bool(
-            self._manager.wait_for_saliency_terminal_delivery(timeout=timeout),
-        )
+        return self._manager.wait_for_saliency_terminal_delivery(timeout=timeout)
 
     def retry_saliency_delivery(self) -> None:
         self._manager.retry_post_training_saliency_terminal_delivery()

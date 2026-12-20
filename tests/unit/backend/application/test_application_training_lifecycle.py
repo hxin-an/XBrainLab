@@ -29,6 +29,7 @@ from XBrainLab.backend.application import (
     get_application_service,
 )
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
+from XBrainLab.backend.application.synchronous_training_lifecycle import verify_delivery
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
@@ -620,8 +621,10 @@ def test_close_retries_without_releasing_runtime_when_preview_is_not_quiescent(
     assert service.is_closed is True
 
 
+@pytest.mark.parametrize("other_service", [False, True])
 def test_close_waits_for_synchronous_completion_publication_to_quiesce(
     monkeypatch,
+    other_service,
 ) -> None:
     service = _configured_training_service()
     plan = _SlowCancellationPlan()
@@ -665,8 +668,9 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
         target=lambda: results.append(_train_synchronously(service)),
         name="late-synchronous-completion",
     )
+    closing = ApplicationService(service.study) if other_service else service
     close_thread = Thread(
-        target=lambda: (service.close(), close_done.set()),
+        target=lambda: (closing.close(), close_done.set()),
         name="close-during-synchronous-completion",
     )
 
@@ -682,7 +686,9 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
 
     assert closed_while_completion_was_blocked is False
     assert close_done.is_set()
-    assert service.is_closed is True
+    assert closing.is_closed is True
+    if other_service:
+        service.close()
     assert not train_thread.is_alive()
     assert not close_thread.is_alive()
     assert len(results) == 1
@@ -726,11 +732,7 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
     service = _configured_training_service()
     trainer = _ready_trainer(service)
     lifecycle_lock = _FifoLifecycleLock()
-    service._synchronous_training_lifecycle_lock = cast(Any, lifecycle_lock)
-    service.shutdown_lifecycle._synchronous_training_lifecycle_lock = cast(
-        Any,
-        lifecycle_lock,
-    )
+    service.study._training_startup_lock = cast(Any, lifecycle_lock)
     close_done = Event()
     train_results: list[CommandResult] = []
     queued_train = Thread(
@@ -774,15 +776,14 @@ def test_application_service_keeps_training_admitted_until_delivery(
 ):
     service = _configured_training_service()
     _ready_trainer(service)
-    lifecycle = service.synchronous_training_lifecycle
     stages = []
-    complete = lifecycle.complete_deferred
+    complete = service._complete_deferred_training
     publish = service._publish_committed_view
     generations = []
 
     def checkpoint(stage):
-        assert not lifecycle.wait_until_quiescent(timeout=0)
-        assert not service._synchronous_training_lifecycle_lock.locked()
+        assert not service.study._training_completion_idle.is_set()
+        assert not service.study._training_startup_lock.locked()
         stages.append(stage)
         if stage == interrupt:
             raise InterruptedError(stage)
@@ -803,7 +804,7 @@ def test_application_service_keeps_training_admitted_until_delivery(
             checkpoint("publication")
         return publish()
 
-    monkeypatch.setattr(lifecycle, "complete_deferred", complete_and_check)
+    monkeypatch.setattr(service, "_complete_deferred_training", complete_and_check)
     monkeypatch.setattr(service, "wait_for_background_tasks", wait)
     monkeypatch.setattr(service, "_publish_committed_view", publish_and_check)
     if interrupt == "delivery_failed":
@@ -815,7 +816,7 @@ def test_application_service_keeps_training_admitted_until_delivery(
     else:
         assert _train_synchronously(service).ok
         assert stages == ["completion", "handoff", "publication"]
-    assert lifecycle.wait_until_quiescent(timeout=0)
+    assert service.study._training_completion_idle.is_set()
     service.close()
     assert service.is_closed
 
@@ -848,7 +849,7 @@ def test_synchronous_train_requires_exact_terminal_delivery(
         waits.append(identity)
         return delivered
 
-    result = service.synchronous_training_lifecycle.verify_delivery(expected, wait)
+    result = verify_delivery(expected, wait)
 
     assert waits == ([61] if generation == 61 else [])
     if delivered:

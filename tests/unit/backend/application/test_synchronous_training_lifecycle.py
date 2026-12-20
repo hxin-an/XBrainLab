@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
 
@@ -11,7 +11,7 @@ import pytest
 from tests.unit.backend.application.application_test_support import (
     _SlowCancellationPlan,
 )
-from XBrainLab.backend.application.commands import CommandName
+from XBrainLab.backend.application.commands import CommandName, TrainCommand
 from XBrainLab.backend.application.results import (
     ChangedState,
     CommandResult,
@@ -20,8 +20,7 @@ from XBrainLab.backend.application.results import (
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import ApplicationStateSnapshot, ErrorSnapshot
 from XBrainLab.backend.application.synchronous_training_lifecycle import (
-    SynchronousTrainingLifecycleCoordinator,
-    TrainingCompletionRuntimePort,
+    merge_result_envelopes,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
@@ -33,62 +32,40 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.backend.training.trainer import Trainer
 
 
-class _TrackingLock:
-    def __init__(self) -> None:
-        self.held = False
+@pytest.fixture
+def waits(monkeypatch, service):
+    """Observe the live command lock and control only the worker handoff."""
+    from types import SimpleNamespace
 
-    def __enter__(self) -> _TrackingLock:
-        assert self.held is False
-        self.held = True
-        return self
+    lock = service.study._application_command_lock
+    observed = SimpleNamespace(
+        completed=True, published=True, workers=[], generations=[], retries=[]
+    )
 
-    def __exit__(self, *_args: object) -> None:
-        assert self.held is True
-        self.held = False
+    def worker(*, expected_trainer_identity, expected_run, timeout):
+        assert not lock._is_owned()
+        assert timeout > 0
+        observed.workers.append((expected_trainer_identity, expected_run))
+        return observed.completed
 
+    def terminal(generation, *, timeout):
+        assert not lock._is_owned()
+        assert timeout > 0
+        observed.generations.append(generation)
+        return observed.published
 
-class _TrainingRuntime:
-    def __init__(self, *, worker_complete: bool, lock: _TrackingLock) -> None:
-        self.worker_complete = worker_complete
-        self.lock = lock
-        self.calls = 0
-        self.expected_identities: list[str] = []
-        self.timeouts: list[float | None] = []
+    def retry():
+        observed.retries.append(lock._is_owned())
+        return False
 
-    def wait_for_training_completion(
-        self,
-        *,
-        expected_trainer_identity: str,
-        expected_run: TrainingRunIdentity | None = None,
-        timeout: float | None = None,
-    ) -> bool:
-        assert timeout is not None and timeout > 0
-        assert self.lock.held is False
-        self.calls += 1
-        assert expected_run == TrainingRunIdentity("trainer-A", 1)
-        self.expected_identities.append(expected_trainer_identity)
-        self.timeouts.append(timeout)
-        return self.worker_complete
-
-
-class _TerminalNotifications:
-    def __init__(self, *, published: bool, lock: _TrackingLock) -> None:
-        self.published = published
-        self.lock = lock
-        self.generations: list[int | None] = []
-        self.timeouts: list[float | None] = []
-
-    def wait_for_terminal_notification(
-        self,
-        generation: int | None = None,
-        *,
-        timeout: float | None = None,
-    ) -> bool:
-        assert timeout is not None and timeout > 0
-        assert self.lock.held is False
-        self.generations.append(generation)
-        self.timeouts.append(timeout)
-        return self.published
+    monkeypatch.setattr(
+        service.training_runtime, "wait_for_training_completion", worker
+    )
+    monkeypatch.setattr(service.training, "wait_for_terminal_notification", terminal)
+    monkeypatch.setattr(
+        service.training_publications, "retry_training_terminal_delivery", retry
+    )
+    return observed
 
 
 @pytest.fixture
@@ -121,30 +98,6 @@ def _started_result(
     )
 
 
-def _coordinator(
-    *,
-    runtime: TrainingCompletionRuntimePort,
-    notifications: _TerminalNotifications,
-    lock: _TrackingLock,
-    service: ApplicationService,
-    retry_terminal_delivery: Callable[[], bool] = lambda: False,
-) -> SynchronousTrainingLifecycleCoordinator:
-    def finish(
-        outcome: str | Exception, before: ApplicationStateSnapshot
-    ) -> CommandResult:
-        assert lock.held
-        return service._complete_synchronous_training(outcome, before)
-
-    return SynchronousTrainingLifecycleCoordinator(
-        training_runtime=runtime,
-        terminal_notifications=notifications,
-        retry_terminal_delivery=retry_terminal_delivery,
-        command_lock=lock,
-        complete_training=finish,
-        completion_is_closed=lambda: service.is_closed,
-    )
-
-
 @pytest.fixture
 def completed_run(service) -> TrainingRunIdentity:
     plan = _SlowCancellationPlan()
@@ -170,11 +123,8 @@ def test_same_trainer_restart_cannot_complete_an_older_command(service, complete
 
 @pytest.mark.parametrize("reliable", [True, False])
 def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
-    monkeypatch, service, reliable
+    monkeypatch, service, reliable, waits
 ) -> None:
-    lock = _TrackingLock()
-    runtime = _TrainingRuntime(worker_complete=True, lock=lock)
-    notifications = _TerminalNotifications(published=True, lock=lock)
     after = replace(
         ApplicationStateSnapshot.empty(),
         training=replace(
@@ -190,33 +140,24 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
     call_order: list[str] = []
 
     def terminal_outcome() -> TrainingTerminalOutcome:
-        assert lock.held is True
+        assert service.study._application_command_lock._is_owned()
         call_order.append("verify_terminal_outcome")
         return TrainingTerminalOutcome(
             TrainingOutcomeState.COMPLETED, TrainingRunIdentity("trainer-A", 1)
         )
 
     def get_state() -> ApplicationStateSnapshot:
-        assert lock.held is True
+        assert service.study._application_command_lock._is_owned()
         assert service._last_error is None
         call_order.append("verify_state")
         return after
 
     monkeypatch.setattr(service.training_runtime, "terminal_outcome", terminal_outcome)
     monkeypatch.setattr(service, "get_state", get_state)
-    coordinator = _coordinator(
-        runtime=runtime,
-        notifications=notifications,
-        lock=lock,
-        service=service,
-    )
+    result = service._complete_deferred_training(_started_result())
 
-    result = coordinator.complete_deferred(_started_result())
-
-    assert runtime.calls == 1
-    assert runtime.expected_identities == ["trainer-A"]
-    assert len(runtime.timeouts) == 1
-    assert notifications.generations == [17]
+    assert waits.workers == [("trainer-A", TrainingRunIdentity("trainer-A", 1))]
+    assert waits.generations == [17]
     assert call_order == ["verify_terminal_outcome", "verify_state"]
     assert result.diagnostics["terminal_outcome"] == "completed"
     assert result.diagnostics["training_handoff_generation"] == 17
@@ -254,10 +195,10 @@ def test_late_completion_after_close_cannot_mutate_application_state() -> None:
     before_error = service._last_error
     before_publication = service._view_coordinator.committed()
     callbacks: list[ApplicationViewPublication] = []
-    service.subscribe("application_view_publication_changed", callbacks.append)
+    service.subscribe("view_publication_changed", callbacks.append)
     service.close()
 
-    result = service.synchronous_training_lifecycle.complete_deferred(_started_result())
+    result = service._complete_deferred_training(_started_result())
 
     assert service.is_closed is True
     assert service._last_error is before_error
@@ -278,25 +219,15 @@ def test_late_completion_after_close_cannot_mutate_application_state() -> None:
 )
 def test_completion_resolution_failures_use_normal_handler_failure_mapping(
     service: ApplicationService,
+    waits,
     worker_complete: bool,
     handoff_generation: object,
     terminal_published: bool,
     message: str,
 ) -> None:
-    lock = _TrackingLock()
-    runtime = _TrainingRuntime(worker_complete=worker_complete, lock=lock)
-    notifications = _TerminalNotifications(
-        published=terminal_published,
-        lock=lock,
-    )
-    coordinator = _coordinator(
-        runtime=runtime,
-        notifications=notifications,
-        lock=lock,
-        service=service,
-    )
-
-    result = coordinator.complete_deferred(
+    waits.completed = worker_complete
+    waits.published = terminal_published
+    result = service._complete_deferred_training(
         _started_result(handoff_generation=handoff_generation)
     )
 
@@ -309,42 +240,44 @@ def test_completion_resolution_failures_use_normal_handler_failure_mapping(
     assert result.changed_state.error_changed
     assert result.diagnostics["training_failed"]
     assert "synchronous_completion_deferred" not in result.diagnostics
-    assert notifications.generations == (
+    assert waits.generations == (
         [17] if worker_complete and handoff_generation == 17 else []
     )
-    assert runtime.calls == (0 if handoff_generation is None else 1)
+    assert waits.workers == (
+        []
+        if handoff_generation is None
+        else [("trainer-A", TrainingRunIdentity("trainer-A", 1))]
+    )
 
 
 @pytest.mark.parametrize("delivered", [True, False])
 def test_terminal_notification_has_one_bounded_retry(
-    service, completed_run, delivered
+    service, completed_run, delivered, monkeypatch
 ) -> None:
-    lock = _TrackingLock()
-    notifications = _TerminalNotifications(published=False, lock=lock)
-    retries: list[bool] = []
+    generations = []
+    retries = []
 
-    def retry() -> bool:
-        retries.append(lock.held)
-        notifications.published = delivered
+    def terminal(generation, *, timeout):
+        assert not service.study._application_command_lock._is_owned()
+        assert timeout > 0
+        generations.append(generation)
+        return bool(retries) and delivered
+
+    def retry():
+        retries.append(service.study._application_command_lock._is_owned())
         return True
 
-    coordinator = _coordinator(
-        runtime=service.training_runtime,
-        notifications=notifications,
-        lock=lock,
-        service=service,
-        retry_terminal_delivery=retry,
+    monkeypatch.setattr(service.training, "wait_for_terminal_notification", terminal)
+    monkeypatch.setattr(
+        service.training_publications, "retry_training_terminal_delivery", retry
     )
-    result = coordinator.complete_deferred(_started_result(run=completed_run))
+    result = service._complete_deferred_training(_started_result(run=completed_run))
 
     assert result.ok is delivered
     if not delivered:
         assert result.message == "Training terminal status could not be verified."
     assert retries == [False]
-    assert notifications.generations == [17, 17]
-    assert all(
-        timeout is not None and timeout > 0 for timeout in notifications.timeouts
-    )
+    assert generations == [17, 17]
 
 
 def test_start_phase_identity_cannot_be_overwritten_by_completion_diagnostics() -> None:
@@ -358,7 +291,7 @@ def test_start_phase_identity_cannot_be_overwritten_by_completion_diagnostics() 
         },
     )
 
-    merged = SynchronousTrainingLifecycleCoordinator._merge_result_envelopes(
+    merged = merge_result_envelopes(
         started,
         completed,
     )
@@ -368,17 +301,26 @@ def test_start_phase_identity_cannot_be_overwritten_by_completion_diagnostics() 
     assert merged.diagnostics["terminal_outcome"] == "completed"
 
 
-def test_application_services_share_one_study_training_admission_lock() -> None:
+def test_application_services_share_one_study_training_admission_lock(
+    monkeypatch,
+) -> None:
     study = Study()
     first = ApplicationService(study)
     second = ApplicationService(study)
+    admissions = []
+
+    def pending(*, timeout):
+        admissions.append(study._training_startup_lock.locked())
+        return False
+
+    monkeypatch.setattr(
+        study.training_state_service, "wait_until_restart_safe", pending
+    )
     try:
-        assert first._synchronous_training_lifecycle_lock is (
-            second._synchronous_training_lifecycle_lock
-        )
-        assert first._synchronous_training_lifecycle_lock is (
-            study._synchronous_training_lifecycle_lock
-        )
+        for service in (first, second):
+            assert service.execute(TrainCommand(confirmed=True)).failed
+            assert not study._training_startup_lock.locked()
+        assert admissions == [True, True]
     finally:
         first.close()
         second.close()

@@ -322,7 +322,7 @@ def _assert_incomplete_pairing(source_dir, preview):
     assert apply_result.failed is True
     assert apply_result.error_type == ErrorType.PRECONDITION
     assert "Label carrier pairing is incomplete" in apply_result.message
-    load.assert_not_called()
+    assert load == []
     assert apply_result.state.interpretation.has_applied_interpretation is False
     return apply_result.message
 
@@ -418,7 +418,7 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
     assert sentinel_raw.runtime_details["source_content_identity"] == (
         source_identity_before
     )
-    assert load_raw.call_count == 3
+    assert len(load_raw) == 3
 
 
 def test_apply_interpretation_blocks_sequence_label_apply_count_mismatch(

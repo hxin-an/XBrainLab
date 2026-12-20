@@ -652,12 +652,12 @@ def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
     _mark_training_completed(trainer)
     compute_started = Event()
     release_compute = Event()
-    replacement = MagicMock()
+    compute = attribution.evaluate_with_saliency
 
     def evaluate(*_args, **_kwargs):
         compute_started.set()
         assert release_compute.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return replacement
+        return compute(*_args, **_kwargs)
 
     with patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate):
         result = service.execute(_recommended_saliency_command())
@@ -688,12 +688,13 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
     command = _recommended_saliency_command()
     operation = service.begin_owned_operation(command)
     queued = service.begin_owned_operation(command)
+    compute = attribution.evaluate_with_saliency
 
     def evaluate(*_args, **_kwargs):
         compute_started.set()
         try:
             assert release_compute.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return MagicMock()
+            return compute(*_args, **_kwargs)
         finally:
             compute_finished.set()
 
@@ -1165,3 +1166,30 @@ def test_reentrant_saliency_summary_uses_the_state_being_returned():
             == result.state.evaluation.finished_runs
             == 0
         )
+
+
+def test_reentrant_reader_on_same_study_does_not_publish_pending_history_clear():
+    writer, *_ = _saliency_recompute_service()
+    reader = ApplicationService(writer.study)
+    before = reader.get_view_publication()
+    seen = []
+
+    def inspect(*_):
+        live = reader.get_state()
+        published = reader.publication_lifecycle.publish_training_terminal_state()
+        seen.append((live, reader.get_view_publication(), published))
+
+    writer.training.subscribe("training_updated", inspect)
+    try:
+        assert before.state.evaluation.finished_runs == 1
+        assert writer.execute(ClearTrainingHistoryCommand(confirmed=True)).ok
+        assert seen
+        for live, view, published in seen:
+            assert live.evaluation.finished_runs == 0
+            assert view == before
+            assert not published
+        assert reader.get_state().evaluation.finished_runs == 0
+        assert reader.get_view_publication().generation > before.generation
+    finally:
+        reader.close()
+        writer.close()

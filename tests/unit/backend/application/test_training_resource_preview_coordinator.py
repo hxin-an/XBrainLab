@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Event, Thread
 from time import monotonic
 
@@ -287,6 +287,30 @@ def test_close_fences_new_work_and_joins_owned_non_daemon_worker(active_preview)
     retried = coordinator.submit(_request(2), _context())
     assert retried.result(timeout=2.0).request_generation == 2
     assert coordinator.close(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"request_generation": 2},
+        {"publication_generation": 8},
+        {"requested_batch_size": 32, "suggested_batch_size": 32},
+    ],
+)
+def test_preview_cannot_issue_a_receipt_for_a_different_draft(change):
+    registry = OwnedWorkRegistry()
+    coordinator = TrainingResourcePreviewCoordinator(
+        estimate=lambda request, _: replace(_result(request), **change),
+        generation_is_current=lambda generation: generation == 7,
+        registry=registry,
+    )
+    try:
+        ticket = coordinator.submit(_request(1), _context())
+        with pytest.raises(PreconditionError, match="Training context changed"):
+            ticket.result(timeout=2)
+        assert registry.snapshot(ticket.operation_id).phase is OwnedWorkPhase.FAILED
+    finally:
+        assert coordinator.close()
 
 
 def test_worker_exits_after_queue_becomes_idle() -> None:

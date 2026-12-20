@@ -195,11 +195,15 @@ def _configure_training(service: ApplicationService) -> None:
 
 
 def _allow_start(service):
-    def start(**_kwargs):
+    starts = []
+
+    def start(**kwargs):
+        starts.append(kwargs)
         _publish_mock_training_identity(service)
         return 1
 
-    service.training.start_training = MagicMock(side_effect=start)
+    service.training.start_training = start
+    return starts
 
 
 def _next_split(service, dataset):
@@ -243,9 +247,11 @@ def test_split_confirmation_saves_typed_summary_without_materializing_masks(
     service, _epoch = service_factory()
     generation = service.get_view_publication().generation
     specification = _specification()
-    service.study.get_datasets_generator = MagicMock(
-        side_effect=AssertionError("split confirmation must not create a generator")
-    )
+
+    def unexpected_generator(*args, **kwargs):
+        pytest.fail("split confirmation created a generator")
+
+    service.study.get_datasets_generator = unexpected_generator
 
     result = _save_split(service, specification, generation)
 
@@ -259,7 +265,6 @@ def test_split_confirmation_saves_typed_summary_without_materializing_masks(
     assert result.state.dataset.split_lifecycle.value == "saved"
     assert result.state.dataset.active_split_summary == {}
     assert result.state.dataset.last_split_attempt == {}
-    service.study.get_datasets_generator.assert_not_called()
 
 
 def test_default_split_command_and_explicit_empty_payload_keep_distinct_contracts(
@@ -1221,7 +1226,11 @@ def test_training_resource_block_preserves_active_dataset_and_trainer(
     )
     candidate = materialized_dataset(epoch)
     generator = _next_split(service, candidate)
-    service.training.start_training = MagicMock()
+
+    def forbidden_start(*args, **kwargs):
+        pytest.fail("blocked split started training")
+
+    service.training.start_training = forbidden_start
     monkeypatch.setattr(
         "XBrainLab.backend.application.training_service.check_training_resource_preflight",
         lambda datasets, *_args: ResourcePreflightResult(
@@ -1243,7 +1252,6 @@ def test_training_resource_block_preserves_active_dataset_and_trainer(
     assert service.study.training_manager.trainer is old_trainer
     assert generator.generate.call_count == 1
     assert service.dataset_generation.discard_prepared_split() is False
-    service.training.start_training.assert_not_called()
 
 
 def _allow_training_with_dataset_ids(monkeypatch):
@@ -1525,7 +1533,7 @@ def test_split_warning_preserves_active_identity_until_confirmed(
     old_dataset, old_trainer, history = _install_existing_training_state(service, epoch)
     candidate = materialized_dataset(epoch)
     generator = _next_split(service, candidate)
-    _allow_start(service)
+    starts = _allow_start(service)
     commit = MagicMock(wraps=service.pipeline_transaction.commit_dataset_replacement)
     service.pipeline_transaction.commit_dataset_replacement = commit
     monkeypatch.setattr(
@@ -1554,7 +1562,7 @@ def test_split_warning_preserves_active_identity_until_confirmed(
     assert service.study.training_manager.trainer is old_trainer
     assert old_trainer.training_plan_holders is history_before
     assert old_trainer.training_plan_holders == [history]
-    service.training.start_training.assert_not_called()
+    assert not starts
     commit.assert_not_called()
     retry = TrainCommand(
         confirmed=True,
@@ -1576,7 +1584,7 @@ def test_split_warning_preserves_active_identity_until_confirmed(
         assert confirmed.state.dataset.split_lifecycle.value == "verified"
         assert confirmed.state.dataset.active_split_summary["audit"]["ok"] is True
         assert confirmed.state.dataset.last_split_attempt == {}
-        service.training.start_training.assert_called_once()
+        assert len(starts) == 1
         return
     cancelled = service.execute(
         DiscardTrainingPreparationCommand(resource_preflight_token=token)
@@ -1600,7 +1608,7 @@ def test_split_warning_preserves_active_identity_until_confirmed(
     assert state_after_cancel.dataset.active_split_summary == active_summary_before
     assert state_after_cancel.dataset.split_materialized is False
     assert generator.generate.call_count == 2
-    service.training.start_training.assert_not_called()
+    assert not starts
 
 
 def test_preview_receipt_serialization_keeps_every_row() -> None:

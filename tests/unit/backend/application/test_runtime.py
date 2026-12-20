@@ -1,7 +1,6 @@
 """Tests for shared ApplicationService runtime access."""
 
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from threading import Barrier, Event
 
 import pytest
@@ -131,31 +130,39 @@ def test_get_application_service_is_atomic_per_study(monkeypatch):
     assert services[0] is services[1]
 
 
-def test_close_and_concurrent_lookup_publish_one_open_replacement(monkeypatch) -> None:
+@pytest.mark.parametrize("before_eviction", [True, False])
+def test_close_and_concurrent_lookup_publish_one_open_replacement(
+    monkeypatch, before_eviction
+) -> None:
     study = Study()
     closing = get_application_service(study)
     cleanup_started = Event()
     release_cleanup = Event()
-    original_close = closing.publication_lifecycle.close
 
-    def blocked_close() -> None:
+    def pause():
         cleanup_started.set()
         assert release_cleanup.wait(timeout=2.0)
-        original_close()
 
-    monkeypatch.setattr(closing.publication_lifecycle, "close", blocked_close)
+    if before_eviction:
+        begin = closing.shutdown_lifecycle.begin_close
 
-    with (
-        ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="service-close",
-        ) as close_executor,
-        ThreadPoolExecutor(
-            max_workers=2,
-            thread_name_prefix="service-lookup",
-        ) as lookup_executor,
-    ):
-        close_future = close_executor.submit(closing.close)
+        def blocked_begin():
+            assert begin()
+            pause()
+            return True
+
+        monkeypatch.setattr(closing.shutdown_lifecycle, "begin_close", blocked_begin)
+    else:
+        cleanup = closing.publication_lifecycle.close
+
+        def blocked_close():
+            pause()
+            cleanup()
+
+        monkeypatch.setattr(closing.publication_lifecycle, "close", blocked_close)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        close_future = executor.submit(closing.close)
         assert cleanup_started.wait(timeout=2.0)
         assert application_service_initialized(study) is False
         lookup_barrier = Barrier(2)
@@ -164,7 +171,7 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(monkeypatch) -
             lookup_barrier.wait(timeout=2.0)
             return get_application_service(study)
 
-        lookup_futures = [lookup_executor.submit(lookup) for _index in range(2)]
+        lookup_futures = [executor.submit(lookup) for _index in range(2)]
         replacements = [future.result(timeout=2.0) for future in lookup_futures]
         release_cleanup.set()
         close_future.result(timeout=2.0)
@@ -179,50 +186,45 @@ def test_close_and_concurrent_lookup_publish_one_open_replacement(monkeypatch) -
     replacement.close()
 
 
-def test_closing_one_study_does_not_block_service_creation_for_another(
+def test_lookup_during_close_can_read_fence_and_create_an_independent_service(
     monkeypatch,
-) -> None:
-    closing_study = Study()
+):
+    study = Study()
     independent_study = Study()
-    closing = get_application_service(closing_study)
-    close_started = Event()
-    release_close = Event()
-    original_begin_close = closing.shutdown_lifecycle.begin_close
+    closing = get_application_service(study)
+    cancelled = Event()
+    cancel = closing.dataset_split_preview.cancel_all
 
-    def blocked_begin_close() -> bool:
-        close_started.set()
-        assert release_close.wait(timeout=2.0)
-        return original_begin_close()
+    def cancel_preview():
+        cancel()
+        cancelled.set()
 
-    monkeypatch.setattr(closing.shutdown_lifecycle, "begin_close", blocked_begin_close)
-
-    with (
-        ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="blocked-study-close",
-        ) as close_executor,
-        ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="independent-study-create",
-        ) as create_executor,
-    ):
-        close_future = close_executor.submit(closing.close)
-        assert close_started.wait(timeout=2.0)
-        create_future = create_executor.submit(
-            get_application_service,
-            independent_study,
-        )
-        try:
-            independent = create_future.result(timeout=0.25)
-        except FutureTimeoutError:
-            pytest.fail(
-                "Closing one Study held the runtime lock needed to create another "
-                "Study's ApplicationService."
-            )
-        finally:
-            release_close.set()
-            close_future.result(timeout=2.0)
-
+    monkeypatch.setattr(closing.dataset_split_preview, "cancel_all", cancel_preview)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with study._application_command_lock:
+            close = executor.submit(closing.close)
+            assert cancelled.wait(timeout=2)
+            assert closing.shutdown_lifecycle.is_shutdown_fenced
+            assert not close.done()
+            lookup = executor.submit(get_initialized_application_service, study)
+            assert lookup.result(timeout=1) is closing
+            create = executor.submit(get_application_service, independent_study)
+            independent = create.result(timeout=0.25)
+        close.result(timeout=2)
+    assert get_initialized_application_service(study) is None
     assert independent.study is independent_study
     assert independent_study._application_service is independent
     independent.close()
+
+
+def test_failed_training_stop_keeps_fenced_service_cached_until_retry(monkeypatch):
+    study = Study()
+    service = get_application_service(study)
+    with monkeypatch.context() as patch:
+        patch.setattr(service.training_runtime, "is_training", lambda: True)
+        service.close()
+    assert service.shutdown_lifecycle.is_shutdown_fenced
+    assert get_application_service(study) is service
+    service.close()
+    assert service.is_closed
+    assert study._application_service is None

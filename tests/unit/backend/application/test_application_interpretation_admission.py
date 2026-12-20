@@ -147,7 +147,7 @@ def test_prepared_apply_imports_only_the_reviewed_selected_file(
     )
 
     assert applied.ok
-    load.assert_called_once_with(str(selected))
+    assert load == [str(selected)]
     assert [raw.get_filepath() for raw in service.study.loaded_data_list] == [
         str(selected)
     ]
@@ -170,13 +170,15 @@ def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
     study.set_loaded_data_list([old_raw], force_update=True)
     service = ApplicationService(study)
 
+    reads = []
+
     def load(path: str) -> Raw:
+        reads.append(path)
         if path == str(second):
             raise RuntimeError("second recording cannot load")
         return _minimal_raw(Path(path))
 
-    load_mock = MagicMock(side_effect=load)
-    service.dataset._read_recording = load_mock
+    service.dataset._read_recording = load
     candidate_id = _review_replacement(service, first, second)
 
     failed = service.execute(
@@ -188,10 +190,7 @@ def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
     assert failed.diagnostics["state_preserved"] is True
     assert failed.state.interpretation.has_applied_interpretation is False
     assert study.data_manager.loaded_data_list == [old_raw]
-    assert load_mock.call_args_list == [
-        ((str(first),),),
-        ((str(second),),),
-    ]
+    assert reads == [str(first), str(second)]
 
 
 @pytest.mark.parametrize(
@@ -221,20 +220,21 @@ def test_prepared_apply_rejects_reviewed_resource_change(
     if mutation_phase == "before_apply":
         _mutate_file_same_size(mutation_target)
     else:
+        read = service.dataset._read_recording
 
         def read_then_mutate(path: str) -> Raw:
-            raw = _minimal_raw(Path(path))
+            raw = read(path)
             _mutate_file_same_size(mutation_target)
             return raw
 
-        load.side_effect = read_then_mutate
+        service.dataset._read_recording = read_then_mutate
 
     rejected = _expect_apply_precondition(service, candidate_id)
     assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
     # The two-phase path may load into a detached holder before the final
     # identity check.  The safety contract is that no changed input reaches
     # the live Study, not that the isolated loader is never entered.
-    load.assert_called_once_with(str(selected))
+    assert load == [str(selected)]
     assert study.data_manager.loaded_data_list == [old_raw]
     assert rejected.state.interpretation.has_applied_interpretation is False
 
@@ -301,7 +301,7 @@ def _apply_warning(service, candidate_id, load):
     warning = service.execute(command)
     assert warning.failed
     assert warning.error_type is ErrorType.CONFIRMATION_REQUIRED
-    load.assert_not_called()
+    assert load == []
     token = warning.diagnostics["resource_preflight"]["confirmation_token"]
     assert token
     return replace(
@@ -328,10 +328,10 @@ def test_prepared_apply_warning_receipt_rechecks_before_materializing(
             pending.diagnostics["resource_preflight"]["confirmation_token"]
             == command.resource_preflight_token
         )
-        load.assert_not_called()
+        assert load == []
         continued = service.execute(command)
         assert continued.ok
-        load.assert_called_once_with(str(eeg))
+        assert load == [str(eeg)]
         assert continued.diagnostics["resource_preflight"][
             "confirmation_receipt_reused"
         ]
@@ -343,7 +343,7 @@ def test_prepared_apply_warning_receipt_rechecks_before_materializing(
             eeg.write_bytes(b"reviewed EEG content changed after warning")
         rejected = service.execute(command)
         assert rejected.failed
-        load.assert_not_called()
+        assert load == []
         if retry == "blocked":
             assert rejected.error_type is ErrorType.PRECONDITION
         else:
@@ -384,7 +384,7 @@ def test_prepared_apply_warning_receipt_is_bound_to_exact_candidate_scope(
         rejected.diagnostics["resource_preflight"]["confirmation_token"]
         != command.resource_preflight_token
     )
-    load.assert_not_called()
+    assert load == []
 
 
 def _onset_choices(events):
@@ -418,7 +418,7 @@ def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
     _expect_apply_precondition(service, candidate_id)
     check.assert_called_once()
     assert list(check.call_args.args[0]) == [str(eeg_path), str(label_path)]
-    load.assert_not_called()
+    assert load == []
 
 
 def test_prepared_apply_uses_the_target_candidates_confirmation_requirement(
@@ -482,7 +482,7 @@ def test_prepared_apply_uses_the_target_candidates_confirmation_requirement(
 
     assert rejected.failed
     assert rejected.error_type is ErrorType.CONFIRMATION_REQUIRED
-    load.assert_not_called()
+    assert load == []
 
 
 def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_review(
@@ -526,7 +526,7 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
     assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
     rejected = _expect_apply_precondition(service, candidate_id)
     assert "selected EEG event has no label" in rejected.message
-    load.assert_not_called()
+    assert load == []
 
 
 def test_prepared_apply_blocking_preflight_never_materializes_data(
@@ -543,7 +543,7 @@ def test_prepared_apply_blocking_preflight_never_materializes_data(
     )
     _force_apply_preflight(monkeypatch, "blocking")
     rejected = _expect_apply_precondition(service, candidate_id)
-    load.assert_not_called()
+    assert load == []
     assert service.study.data_manager.loaded_data_list == []
 
 

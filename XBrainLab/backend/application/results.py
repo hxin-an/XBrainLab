@@ -155,7 +155,7 @@ class CommandResult:
         object.__setattr__(
             self,
             "diagnostics",
-            _copy_json_diagnostic_fields(self.diagnostics),
+            copy_json_diagnostic_fields(self.diagnostics),
         )
 
     @property
@@ -277,7 +277,7 @@ def _copy_result_state(value: Any, *, serialize: bool = False) -> Any:
     return cloned if cloned is not _UNSAFE_VALUE else {}
 
 
-def _copy_json_diagnostic_fields(values: Any) -> dict[str, Any]:
+def copy_json_diagnostic_fields(values: Any) -> dict[str, Any]:
     if type(values) is not dict:
         return {}
     diagnostics: dict[str, Any] = {}

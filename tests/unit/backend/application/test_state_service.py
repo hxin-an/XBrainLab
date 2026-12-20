@@ -545,9 +545,9 @@ def test_state_snapshot_applies_manual_geometry_capability_policy(
 
 
 def test_state_and_explicit_recommendation_do_not_read_dataset_payload() -> None:
-    get_epoch_data = MagicMock(
-        side_effect=AssertionError("recommendation read dataset epoch payload")
-    )
+    def get_epoch_data():
+        pytest.fail("recommendation read dataset epoch payload")
+
     state_builder = _snapshot_service()
     state_builder.study.data_manager.datasets = [
         SimpleNamespace(name="detached-summary-only", get_epoch_data=get_epoch_data)
@@ -590,8 +590,6 @@ def test_state_and_explicit_recommendation_do_not_read_dataset_payload() -> None
         assert third == second
         assert fourth == second
         build_recommendation.assert_called_once()
-
-    get_epoch_data.assert_not_called()
 
 
 def test_pending_training_submission_publishes_coherent_recommendation_once() -> None:

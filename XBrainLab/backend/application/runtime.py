@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from XBrainLab.backend.study import Study
@@ -37,20 +36,9 @@ def get_application_service(study: Study | None = None) -> ApplicationService:
         return service
 
 
-def begin_application_service_close(
-    study: Study,
-    service: ApplicationService,
-    begin_close: Callable[[], bool],
-) -> bool:
-    """Atomically mark one service closing and release only its cache ownership.
-
-    The runtime lock is always acquired before the service admission lock used by
-    ``begin_close``. Runtime lookup never acquires that service lock independently,
-    which keeps this ordering deadlock-free.
-    """
+def release_application_service(service: ApplicationService) -> None:
+    """Drop the closed instance unless a concurrent lookup already replaced it."""
+    study = service.study
     with study._application_service_lock:
-        if not begin_close():
-            return False
         if study._application_service is service:
             study._application_service = None
-        return True

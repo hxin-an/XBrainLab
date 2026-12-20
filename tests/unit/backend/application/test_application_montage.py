@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
@@ -272,51 +273,24 @@ def test_apply_montage_rejects_partial_layout_without_changing_epoch_identity():
     assert not hasattr(epoch, "positions")
 
 
-def test_apply_montage_rejects_partial_current_channel_mapping_atomically() -> None:
-    study = _three_channel_study()
-    service = ApplicationService(study)
-    service.bids_montage_preparation.select_manual(
-        ManualMontageOverride(
-            name="existing",
-            channel_names=("C3",),
-            positions_m=((0.0, 0.0, 1.0),),
-            coordinate_frame="head",
-        )
+_CHANNELS = ("C3", "Cz", "C4")
+_TOPOGRAPHY = ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
+
+
+def _topographic_layout(count=3):
+    return ApplyMontageCommand(
+        channels=list(_CHANNELS[:count]),
+        electrode_names=list(_CHANNELS[:count]),
+        positions=list(_TOPOGRAPHY[:count]),
     )
 
-    result = service.execute(
-        ApplyMontageCommand(
-            channels=["C3", "Cz"],
-            electrode_names=["C3", "Cz"],
-            positions=[(-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
-        )
+
+def _publish_retained_geometry(service, positions):
+    request = BidsMontageRecordingRequest(
+        recording_path="/tmp/sub-01_task-rest_eeg.fif",
+        channel_names=_CHANNELS[: len(positions)],
+        channel_types=("eeg",) * len(positions),
     )
-
-    assert result.failed is True
-    effective = service.bids_montage_preparation.effective_montage()
-    assert effective is not None
-    assert effective.name == "existing"
-
-
-def test_apply_montage_accepts_complete_topographic_current_channel_mapping() -> None:
-    study = _three_channel_study()
-    service = ApplicationService(study)
-
-    result = service.execute(
-        ApplyMontageCommand(
-            channels=["C3", "Cz", "C4"],
-            electrode_names=["C3", "Cz", "C4"],
-            positions=[(-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)],
-        )
-    )
-
-    assert result.ok is True
-    effective = service.bids_montage_preparation.effective_montage()
-    assert effective is not None
-    assert effective.channel_names == ("C3", "Cz", "C4")
-
-
-def _publish_retained_geometry(service, request, positions):
     work = service.bids_montage_preparation._lifecycle.begin((request,))
     admitted_request = work.recordings[0]
     retained = MontagePreparationSnapshot(
@@ -347,61 +321,39 @@ def _publish_retained_geometry(service, request, positions):
     assert service.bids_montage_preparation._lifecycle.publish(work, retained).accepted
 
 
-def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
-    study = _three_channel_study()
-    service = ApplicationService(study)
-    request = BidsMontageRecordingRequest(
-        recording_path="/tmp/sub-01_task-rest_eeg.fif",
-        channel_names=("C3", "Cz"),
-        channel_types=("eeg", "eeg"),
-    )
-    _publish_retained_geometry(service, request, ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
-    assert service.execute(
-        ApplyMontageCommand(
-            channels=["C3", "Cz", "C4"],
-            electrode_names=["C3", "Cz", "C4"],
-            positions=[
-                (-1.0, 0.0, 0.0),
-                (0.0, 1.0, 0.0),
-                (1.0, 0.0, 0.0),
-            ],
-        )
-    ).ok
-    before_snapshot = service.bids_montage_preparation.snapshot()
-    before_effective = service.bids_montage_preparation.effective_montage()
-
-    result = service.execute(ApplyMontageCommand(restore_bids=True))
-
-    assert result.failed is True
-    assert service.bids_montage_preparation.snapshot() == before_snapshot
-    assert service.bids_montage_preparation.effective_montage() == before_effective
-
-
-def test_restore_bids_accepts_complete_retained_topographic_geometry() -> None:
-    study = _three_channel_study()
-    service = ApplicationService(study)
-    request = BidsMontageRecordingRequest(
-        recording_path="/tmp/sub-01_task-rest_eeg.fif",
-        channel_names=("C3", "Cz", "C4"),
-        channel_types=("eeg", "eeg", "eeg"),
-    )
-    positions = ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
-    _publish_retained_geometry(service, request, positions)
-    assert service.execute(
-        ApplyMontageCommand(
-            channels=list(request.channel_names),
-            electrode_names=list(request.channel_names),
-            positions=list(positions),
-        )
-    ).ok
-
-    result = service.execute(ApplyMontageCommand(restore_bids=True))
-
-    assert result.ok is True
-    effective = service.bids_montage_preparation.effective_montage()
-    assert effective is not None
-    assert effective.source == "bids"
-    assert effective.channel_names == request.channel_names
+@pytest.mark.parametrize("source", ["manual", "bids"])
+@pytest.mark.parametrize("count", [2, 3], ids=["partial", "complete"])
+def test_topography_requires_all_current_channels(source, count):
+    with closing(ApplicationService(_three_channel_study())) as service:
+        montage = service.bids_montage_preparation
+        if source == "bids":
+            _publish_retained_geometry(service, _TOPOGRAPHY[:count])
+            assert service.execute(_topographic_layout()).ok
+            command = ApplyMontageCommand(restore_bids=True)
+        else:
+            command = _topographic_layout(count)
+            if count == 2:
+                montage.select_manual(
+                    ManualMontageOverride(
+                        name="existing",
+                        channel_names=("C3",),
+                        positions_m=((0.0, 0.0, 1.0),),
+                        coordinate_frame="head",
+                    )
+                )
+        previous = montage.snapshot(), montage.effective_montage()
+        result = service.execute(command)
+        effective = montage.effective_montage()
+        assert effective is not None
+        if count == 2:
+            assert result.failed
+            assert (montage.snapshot(), effective) == previous
+            if source == "manual":
+                assert effective.name == "existing"
+        else:
+            assert result.ok
+            assert effective.source == source
+            assert effective.channel_names == _CHANNELS
 
 
 @pytest.mark.parametrize("shape", [(2, 10), (2, 1, 10), (2, 3, 10)])
@@ -516,93 +468,37 @@ def _three_channel_service() -> ApplicationService:
     return ApplicationService(study)
 
 
-def _service_with_retained_bids_layout() -> ApplicationService:
-    service = _three_channel_service()
-    request = BidsMontageRecordingRequest(
-        recording_path="/tmp/sub-01_task-rest_eeg.fif",
-        channel_names=("C3", "Cz", "C4"),
-        channel_types=("eeg", "eeg", "eeg"),
-    )
-    _publish_retained_geometry(
-        service, request, ((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0))
-    )
-    manual = service.execute(
-        ApplyMontageCommand(
-            channels=["C3", "Cz", "C4"],
-            positions=[(-0.1, 0.0, 0.0), (0.0, -0.1, 0.0), (0.1, 0.0, 0.0)],
-            montage_name="manual",
-        )
-    )
-    assert manual.ok
-    return service
-
-
-def test_restore_bids_rejects_mixed_manual_payload_without_replacing_manual() -> None:
-    service = _service_with_retained_bids_layout()
-    try:
-        result = service.execute(
-            ApplyMontageCommand(
-                channels=["C3"],
-                positions=[(0.0, 0.0, 0.1)],
-                restore_bids=True,
-            )
-        )
-
-        assert result.failed is True
-        assert service.bids_montage_preparation.effective_montage().source == "manual"  # type: ignore[union-attr]
-    finally:
-        service.close()
-
-
-def test_restore_bids_without_snapshot_preserves_manual_layout() -> None:
-    service = _three_channel_service()
-    try:
+@pytest.mark.parametrize("case", ["mixed", "missing", "trainer", "restore"])
+def test_restore_bids_preserves_manual_layout_until_valid(case):
+    positions = ((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0))
+    with closing(_three_channel_service()) as service:
+        manual = list(positions)
+        if case != "missing":
+            _publish_retained_geometry(service, positions)
+            manual[1] = (0.0, -0.1, 0.0)
         assert service.execute(
             ApplyMontageCommand(
-                channels=["C3", "Cz", "C4"],
-                positions=[(-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0)],
-                montage_name="manual",
+                channels=list(_CHANNELS), positions=manual, montage_name="manual"
             )
         ).ok
-
-        result = service.execute(ApplyMontageCommand(restore_bids=True))
-
-        assert result.failed is True
-        assert service.bids_montage_preparation.effective_montage().source == "manual"  # type: ignore[union-attr]
-    finally:
-        service.close()
-
-
-def test_restore_bids_is_blocked_by_trainer_without_replacing_manual() -> None:
-    service = _service_with_retained_bids_layout()
-    service.study.training_manager.trainer = Trainer([])
-    try:
-        result = service.execute(ApplyMontageCommand(restore_bids=True))
-
-        assert result.failed is True
-        assert service.bids_montage_preparation.effective_montage().source == "manual"  # type: ignore[union-attr]
-    finally:
-        service.close()
-
-
-def test_restore_bids_publishes_retained_geometry_and_projects_it_to_epoch() -> None:
-    service = _service_with_retained_bids_layout()
-    try:
-        result = service.execute(ApplyMontageCommand(restore_bids=True))
-
-        assert result.ok is True
-        assert result.state.electrode_layout.source == "bids"
+        if case == "trainer":
+            service.study.training_manager.trainer = Trainer([])
+        command = (
+            ApplyMontageCommand(
+                channels=["C3"], positions=[(0.0, 0.0, 0.1)], restore_bids=True
+            )
+            if case == "mixed"
+            else ApplyMontageCommand(restore_bids=True)
+        )
+        result = service.execute(command)
         effective = service.bids_montage_preparation.effective_montage()
         assert effective is not None
-        assert effective.positions_m == (
-            (-0.1, 0.0, 0.0),
-            (0.0, 0.1, 0.0),
-            (0.1, 0.0, 0.0),
-        )
-        assert service.study.epoch_data.channel_position == [
-            (-0.1, 0.0, 0.0),
-            (0.0, 0.1, 0.0),
-            (0.1, 0.0, 0.0),
-        ]
-    finally:
-        service.close()
+        if case == "restore":
+            assert result.ok
+            assert result.state.electrode_layout.source == "bids"
+            assert effective.positions_m == positions
+            assert service.study.epoch_data.channel_position == list(positions)
+        else:
+            assert result.failed
+            assert effective.source == "manual"
+            assert effective.positions_m == tuple(manual)

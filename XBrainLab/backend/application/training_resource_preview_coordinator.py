@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from secrets import token_urlsafe
-from threading import Condition, Event, RLock, Thread, current_thread
+from threading import Condition, Event, Thread, current_thread
 from time import monotonic
 from typing import Any
 
+from .commands import ConfigureTrainingCommand
 from .errors import PreconditionError
 from .owned_work import (
     OwnedOperationCancelledError,
@@ -37,21 +38,16 @@ _COMMAND_IDENTITY = "training_resource_preview"
 
 @dataclass(slots=True)
 class _PreviewJob:
-    sequence: int
     request: TrainingResourcePreviewRequest
     context: TrainingResourcePreviewContext
+    operation_id: str
     completed: Event = field(default_factory=Event)
-    result: TrainingResourcePreviewResult | None = None
-    error: BaseException | None = None
+    outcome: TrainingResourcePreviewResult | BaseException | None = None
     cancellation_message: str | None = None
-    operation_id: str = ""
 
-    def matches(
-        self,
-        request: TrainingResourcePreviewRequest,
-        context: TrainingResourcePreviewContext,
-    ) -> bool:
-        return self.request == request and self.context == context
+    def finish(self, outcome: TrainingResourcePreviewResult | BaseException) -> None:
+        self.outcome = outcome
+        self.completed.set()
 
 
 class TrainingResourcePreviewTicket:
@@ -65,9 +61,9 @@ class TrainingResourcePreviewTicket:
         wait_timeout = None if timeout is None else max(0.0, float(timeout))
         if not self._job.completed.wait(timeout=wait_timeout):
             raise TimeoutError("Training resource preview did not finish in time.")
-        if self._job.error is not None:
-            raise self._job.error
-        result = self._job.result
+        result = self._job.outcome
+        if isinstance(result, BaseException):
+            raise result
         if not isinstance(result, TrainingResourcePreviewResult):
             raise RuntimeError("Training resource preview completed without a result.")
         return result
@@ -101,16 +97,13 @@ class TrainingResourcePreviewCoordinator:
         self._estimate = estimate
         self._generation_is_current = generation_is_current
         self._registry = registry
-        self._lock = RLock()
-        self._idle = Condition(self._lock)
+        self._idle = Condition()
         self._pending: _PreviewJob | None = None
         self._active: _PreviewJob | None = None
         self._worker: Thread | None = None
         self._closing = False
-        self._sequence = 0
         self._last_completed: (
-            tuple[int, TrainingResourcePreviewRequest, TrainingResourcePreviewResult]
-            | None
+            tuple[TrainingResourcePreviewRequest, TrainingResourcePreviewResult] | None
         ) = None
 
     def submit(
@@ -127,21 +120,19 @@ class TrainingResourcePreviewCoordinator:
             if self._closing:
                 raise PreconditionError(_CLOSING_MESSAGE)
             for job in (self._active, self._pending):
-                if job is not None and job.matches(request, context):
+                if (
+                    job is not None
+                    and job.request == request
+                    and job.context == context
+                ):
                     return TrainingResourcePreviewTicket(job)
-            self._sequence += 1
             operation = self._registry.begin(
                 OwnedWorkKind.TRAINING_RESOURCE_PREVIEW,
                 cancellable=True,
                 stage="Queued training resource preview",
                 command_identity=_COMMAND_IDENTITY,
             )
-            job = _PreviewJob(
-                self._sequence,
-                request,
-                context,
-                operation_id=operation.operation_id,
-            )
+            job = _PreviewJob(request, context, operation.operation_id)
             obsolete = self._pending
             self._pending = job
             if obsolete is not None:
@@ -155,10 +146,7 @@ class TrainingResourcePreviewCoordinator:
                     job.operation_id,
                     message="Training resource preview worker could not start.",
                 )
-                self._fail_job(
-                    job,
-                    RuntimeError("Training resource preview worker could not start."),
-                )
+                # No ticket escaped when starting the worker failed.
                 self._idle.notify_all()
                 raise
             self._idle.notify_all()
@@ -233,43 +221,35 @@ class TrainingResourcePreviewCoordinator:
 
     def refinements_for_configuration(
         self,
-        command: Any,
+        command: ConfigureTrainingCommand,
     ) -> tuple[TrainingResourceRefinement, ...]:
         """Consume the latest matching refinement when a draft is saved."""
-        with self._idle:
-            completed = self._last_completed
-        if completed is None:
-            return ()
-        _sequence, request, result = completed
         from .training_submission import (  # noqa: PLC0415
             training_submission_resource_preview_receipt,
         )
 
         submitted_receipt = training_submission_resource_preview_receipt(command)
-        if result.receipt is None or submitted_receipt != result.receipt:
-            return ()
         with self._idle:
-            if self._last_completed == completed:
-                self._last_completed = None
+            if self._last_completed is None or submitted_receipt is None:
+                return ()
+            request, result = self._last_completed
+            if submitted_receipt != result.receipt:
+                return ()
+            self._last_completed = None
+
+        # Generation validation can acquire the Study lock.
         refinement = result.refinement
-        if refinement is None or not self._is_generation_current(request):
-            return ()
-        if getattr(command, "batch_size", None) != refinement.refined_value:
-            return ()
-        if _normalized(getattr(command, "device", None)) != request.device:
-            return ()
-        if _normalized(getattr(command, "optimizer", None)) != _normalized(
-            request.optimizer
+        if (
+            refinement is None
+            or not self._is_generation_current(request)
+            or command.batch_size != refinement.refined_value
+            or _normalized(command.device) != request.device
+            or _normalized(command.optimizer) != _normalized(request.optimizer)
         ):
             return ()
-        command_model = getattr(command, "model_name", None)
-        if request.model_name is not None and _normalized(command_model) != _normalized(
-            request.model_name
-        ):
-            return ()
-        command_params = dict(getattr(command, "model_params", {}) or {})
-        if request.model_name is not None and command_params != dict(
-            request.model_params
+        if request.model_name is not None and (
+            _normalized(command.model_name) != _normalized(request.model_name)
+            or (command.model_params or {}) != request.model_params
         ):
             return ()
         return (refinement,)
@@ -314,22 +294,16 @@ class TrainingResourcePreviewCoordinator:
                 result = self._estimate_current_job(job)
                 owned_work_checkpoint("Verifying training resource preview")
                 with self._idle:
-                    newer_pending = (
-                        self._pending is not None
-                        and self._pending.sequence > job.sequence
-                    )
                     if self._closing:
                         self._request_job_cancellation(job, _CLOSING_MESSAGE)
                     owned_work_checkpoint("Admitting training resource preview")
                     owned_work_commit_boundary("Publishing training resource preview")
-                    if not newer_pending:
-                        self._last_completed = (job.sequence, job.request, result)
-                    job.error = None
-                    job.result = result
-                    if self._active is job:
-                        self._active = None
                     self._registry.complete(job.operation_id)
-                    job.completed.set()
+                    # The single worker owns the active slot. Any queued draft is newer.
+                    if self._pending is None:
+                        self._last_completed = job.request, result
+                    self._active = None
+                    job.finish(result)
                     self._idle.notify_all()
         except BaseException as exc:
             error = (
@@ -338,9 +312,8 @@ class TrainingResourcePreviewCoordinator:
                 else exc
             )
             with self._idle:
-                self._fail_job(job, error)
-                if self._active is job:
-                    self._active = None
+                self._active = None
+                job.finish(error)
                 self._idle.notify_all()
 
     def _estimate_current_job(
@@ -352,7 +325,13 @@ class TrainingResourcePreviewCoordinator:
         owned_work_checkpoint("Resource estimate ready")
         if not isinstance(result, TrainingResourcePreviewResult):
             raise TypeError("Training resource preview returned an invalid contract.")
-        if not self._is_generation_current(job.request):
+        request = job.request
+        if (
+            result.request_generation != request.request_generation
+            or result.publication_generation != request.publication_generation
+            or result.requested_batch_size != request.batch_size
+            or not self._is_generation_current(request)
+        ):
             raise PreconditionError(_STALE_CONTEXT_MESSAGE)
         return replace(
             result,
@@ -385,13 +364,7 @@ class TrainingResourcePreviewCoordinator:
         snapshot = self._registry.snapshot(job.operation_id)
         if not snapshot.phase.terminal:
             self._registry.finish_cancelled(job.operation_id)
-        self._fail_job(job, PreconditionError(message))
-
-    @staticmethod
-    def _fail_job(job: _PreviewJob, error: BaseException) -> None:
-        job.error = error
-        job.result = None
-        job.completed.set()
+        job.finish(PreconditionError(message))
 
 
 def _normalized(value: Any) -> str:

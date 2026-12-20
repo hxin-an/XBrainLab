@@ -192,10 +192,7 @@ def test_query_state_reads_the_committed_publication_without_mutation_lock(
 def test_state_query_flags_do_not_mix_publication_generations(
     service: ApplicationService, monkeypatch
 ) -> None:
-    before = service.get_view_publication().state
-    updated = replace(before, pipeline_stage="data_loaded")
-    build = MagicMock(side_effect=[before, updated])
-    monkeypatch.setattr(service.state_snapshot, "build", build)
+    monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
 
     result = service.execute(
         QueryStateCommand(
@@ -206,7 +203,10 @@ def test_state_query_flags_do_not_mix_publication_generations(
 
     assert result.ok is True
     assert result.state.pipeline_stage == result.diagnostics["state"]["pipeline_stage"]
-    build.assert_not_called()
+
+
+def _forbidden_build(*args, **kwargs):
+    pytest.fail("read unexpectedly rebuilt committed state")
 
 
 def test_published_state_query_returns_actionable_readiness_summary(
@@ -238,18 +238,16 @@ def test_data_summary_query_uses_committed_publication_while_command_lock_is_bus
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
     service.get_state()
-    live_read = MagicMock(
-        side_effect=AssertionError(
-            "published summary must not read mutable EEG objects"
-        )
-    )
+
+    def live_read(*args, **kwargs):
+        pytest.fail("published summary read mutable EEG objects")
+
     monkeypatch.setattr(service.dataset, "get_loaded_data_list", live_read)
     result = _query_while_locked(service, "data_summary")
     assert result.ok is True
     assert result.message == "Dataset summary ready."
     assert result.diagnostics["count"] == 1
     assert result.diagnostics["files"] == [raw.get_filename()]
-    live_read.assert_not_called()
 
 
 def test_published_data_summary_prefers_preprocessed_then_falls_back_to_loaded_rows(
@@ -449,14 +447,11 @@ def test_view_publication_read_never_rebuilds_backend_state(
     monkeypatch,
 ) -> None:
     before = service.get_view_publication()
-    updated_state = replace(before.state, pipeline_stage="training")
-    build = MagicMock(return_value=(updated_state, ()))
-    monkeypatch.setattr(service.state_snapshot, "build", build)
+    monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
 
     after = service.get_view_publication()
 
     assert after == before
-    build.assert_not_called()
 
 
 def test_training_stopped_event_publishes_a_fresh_backend_generation(
@@ -560,7 +555,7 @@ def test_saliency_delivery_requires_a_current_acknowledged_view(
     )
     notify = service.publication_lifecycle.notify_saliency_publication_changed
     if stale:
-        with service._mutation():
+        with service._command_lock, service.study._defer_publication(mutating=True):
             service._view_coordinator.mark_stale("mutation in progress")
             assert notify() is False
         assert views == []
@@ -675,14 +670,12 @@ def test_training_updated_does_not_wait_for_the_command_lock(
     service: ApplicationService, monkeypatch
 ) -> None:
     before = service.get_view_publication()
-    build = MagicMock()
-    monkeypatch.setattr(service.state_snapshot, "build", build)
+    monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
     with ThreadPoolExecutor(max_workers=1) as worker, service._command_lock:
         worker.submit(service.training.notify, "training_updated").result(
             timeout=THREAD_WATCHDOG_SECONDS
         )
         assert service._view_coordinator.committed() == before
-        build.assert_not_called()
 
 
 def test_training_updated_recovers_after_a_transient_unstable_snapshot(
@@ -767,6 +760,35 @@ def test_training_history_query_rejects_when_training_token_outgrows_publication
     assert result.state == published.state
     assert result.changed_state == ChangedState()
     assert service.get_view_publication() == published
+
+
+def test_copying_history_does_not_block_a_new_publication():
+    copying, resume = Event(), Event()
+
+    class SlowRow(dict):
+        def __deepcopy__(self, memo):
+            copying.set()
+            assert resume.wait(timeout=3)
+            return dict(self)
+
+    before = ApplicationStateSnapshot.empty()
+    after = replace(before, pipeline_stage="data_loaded")
+    boundary = TrainingReadBoundary.no_trainer()
+    store = ApplicationViewStore(
+        before, boundary, owned_training_history=(SlowRow(epoch=1),)
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        read = pool.submit(store.read)
+        try:
+            assert copying.wait(timeout=1)
+            write = pool.submit(store.publish, after, boundary)
+            assert write.result(timeout=1) == after
+            assert store.read_state() == after
+        finally:
+            resume.set()
+        old = read.result(timeout=1)
+        assert old.state == before
+        assert old.training_history == ({"epoch": 1},)
 
 
 def test_view_publication_health_and_policy_are_atomic_under_concurrent_reads() -> None:
@@ -1027,10 +1049,8 @@ def test_transient_real_training_mutation_keeps_last_verified_view_until_publish
 
         assert not trainer.get_state_snapshot_token().stable
         with monkeypatch.context() as patch:
-            build = MagicMock(wraps=service.state_snapshot.build)
-            patch.setattr(service.state_snapshot, "build", build)
+            patch.setattr(service.state_snapshot, "build", _forbidden_build)
             service.training.notify("training_updated")
-            build.assert_not_called()
         during = service.get_view_publication()
     finally:
         release_mutation.set()

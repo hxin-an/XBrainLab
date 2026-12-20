@@ -2,27 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from threading import Lock
 from time import monotonic
-from typing import Any, Protocol
+from typing import TYPE_CHECKING
 
 from XBrainLab.backend.training.state import PostTrainingSaliencyStatus
 from XBrainLab.backend.utils.logger import logger
 
-from .application_publication_lifecycle import ApplicationPublicationLifecycle
 from .training_runtime import TrainingRuntimePort
 from .view_publication import ApplicationViewCoordinator
 
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
+
+    from .application_publication_lifecycle import ApplicationPublicationLifecycle
+    from .dataset_split_preview import DatasetSplitPreviewPublisher
+
 _TRAINING_CLOSE_WAIT_SECONDS = 2.0
-
-
-class _TrainingTerminalWaitCancellationPort(Protocol):
-    def cancel_terminal_notification_waits(self, reason: str) -> None: ...
-
-
-class _DatasetPreviewCancellationPort(Protocol):
-    def cancel_all(self) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +31,10 @@ class ApplicationShutdownSnapshot:
     fenced: bool
     fence_generation: int
 
+    @property
+    def stopping(self) -> bool:
+        return self.closing or self.closed
+
 
 class ApplicationShutdownLifecycleCoordinator:
     """Own close/fence state and reconcile retained terminal publications."""
@@ -41,72 +42,49 @@ class ApplicationShutdownLifecycleCoordinator:
     def __init__(
         self,
         *,
-        command_admission_lock: Any,
-        command_lock: Any,
-        synchronous_training_lifecycle_lock: Any,
-        training: _TrainingTerminalWaitCancellationPort,
+        study: Study,
         training_runtime: TrainingRuntimePort,
-        dataset_split_preview: _DatasetPreviewCancellationPort,
-        publication_lifecycle: ApplicationPublicationLifecycle,
+        dataset_split_preview: DatasetSplitPreviewPublisher,
         views: ApplicationViewCoordinator,
-        wait_for_synchronous_training_quiescence: Callable[[float], bool],
     ) -> None:
-        self._command_admission_lock = command_admission_lock
-        self._command_lock = command_lock
-        self._synchronous_training_lifecycle_lock = synchronous_training_lifecycle_lock
-        self._training = training
+        self.admission_lock = Lock()
+        self._study = study
         self._training_runtime = training_runtime
         self._dataset_split_preview = dataset_split_preview
-        self._publication_lifecycle = publication_lifecycle
         self._views = views
-        self._wait_for_synchronous_training_quiescence = (
-            wait_for_synchronous_training_quiescence
+        self._state = ApplicationShutdownSnapshot(
+            closing=False, closed=False, fenced=False, fence_generation=0
         )
-        self._closing = False
-        self._closed = False
-        self._shutdown_fenced = False
-        self._shutdown_fence_generation = 0
-
-    @property
-    def is_closing(self) -> bool:
-        """Return whether permanent close has started but not committed."""
-        return self._closing
 
     @property
     def is_closed(self) -> bool:
-        """Return whether this service instance permanently released ownership."""
-        return self._closed
+        return self._state.closed
 
     @property
     def is_shutdown_fenced(self) -> bool:
-        """Return whether mutating command admission is temporarily fenced."""
-        return self._shutdown_fenced
-
-    @property
-    def fence_generation(self) -> int:
-        """Return the identity of the current or most recent shutdown fence."""
-        return self._shutdown_fence_generation
+        return self._state.fenced
 
     def snapshot(self) -> ApplicationShutdownSnapshot:
-        """Read all admission flags under their owning lock."""
-        with self._command_admission_lock:
-            return ApplicationShutdownSnapshot(
-                closing=self._closing,
-                closed=self._closed,
-                fenced=self._shutdown_fenced,
-                fence_generation=self._shutdown_fence_generation,
-            )
+        """Reads never wait behind a writer reconciling the Study."""
+        return self._state
+
+    def _fence_locked(self, *, closing: bool = False) -> None:
+        current = self._state
+        self._state = replace(
+            current,
+            closing=closing or current.closing,
+            fenced=True,
+            fence_generation=current.fence_generation + 1,
+        )
 
     def begin_close(self) -> bool:
         """Commit permanent close only after owned training work is quiescent."""
-        with self._command_admission_lock:
-            if self._closed or self._closing:
+        with self.admission_lock:
+            if self._state.stopping:
                 return False
-            self._closing = True
-            self._shutdown_fenced = True
-            self._shutdown_fence_generation += 1
+            self._fence_locked(closing=True)
         try:
-            self._training.cancel_terminal_notification_waits(
+            self._study.training_state_service.cancel_terminal_notification_waits(
                 "Application service is closing."
             )
         except Exception:
@@ -115,7 +93,7 @@ class ApplicationShutdownLifecycleCoordinator:
                 exc_info=True,
             )
         close_deadline = monotonic() + _TRAINING_CLOSE_WAIT_SECONDS
-        with self._synchronous_training_lifecycle_lock:
+        with self._study._training_startup_lock:
             try:
                 trainer_present = self._training_runtime.has_trainer()
                 stopped = self._training_runtime.stop_training(
@@ -136,7 +114,7 @@ class ApplicationShutdownLifecycleCoordinator:
                 return False
             try:
                 completion_timeout = max(0.0, close_deadline - monotonic())
-                completion_quiescent = self._wait_for_synchronous_training_quiescence(
+                completion_quiescent = self._study._training_completion_idle.wait(
                     completion_timeout
                 )
                 worker_resumed = self._training_runtime.is_training()
@@ -159,18 +137,14 @@ class ApplicationShutdownLifecycleCoordinator:
                 self._abort_close()
                 return False
             self._dataset_split_preview.cancel_all()
-            with self._command_lock, self._command_admission_lock:
-                if self._closed:
-                    return False
-                self._closed = True
-                self._closing = False
+            with self._study._application_command_lock, self.admission_lock:
+                self._state = replace(self._state, closed=True, closing=False)
                 return True
 
     def _abort_close(self) -> None:
         """Allow an explicit retry without reopening the shutdown fence."""
-        with self._command_admission_lock:
-            if not self._closed:
-                self._closing = False
+        with self.admission_lock:
+            self._state = replace(self._state, closing=False)
 
     def cancel_close_automation(self) -> None:
         """Stop owned saliency work after close commits."""
@@ -189,34 +163,34 @@ class ApplicationShutdownLifecycleCoordinator:
                 exc_info=True,
             )
 
-    def request_fence(self) -> None:
+    def request_fence(self, lifecycle: ApplicationPublicationLifecycle) -> None:
         """Reject new mutations and stop background work without waiting."""
-        publications = self._publication_lifecycle.coordinator
+        publications = lifecycle.coordinator
         with (
             publications.capture_saliency_notifications(),
             self._training_runtime.defer_saliency_terminal(),
         ):
-            with self._command_admission_lock:
-                self._shutdown_fenced = True
-                self._shutdown_fence_generation += 1
+            with self.admission_lock:
+                self._fence_locked()
             self._dataset_split_preview.cancel_all()
             try:
                 self._training_runtime.cancel_saliency_job()
             except Exception:
                 logger.exception("Could not cancel background saliency during shutdown")
 
-    def release_fence(self) -> bool:
+    def release_fence(self, lifecycle: ApplicationPublicationLifecycle) -> bool:
         """Reopen admission only after hidden terminal state is publicly committed."""
         publication_changed = False
         terminal_status: PostTrainingSaliencyStatus | None = None
-        release_generation = -1
         try:
-            with self._command_lock, self._command_admission_lock:
-                if self._closed or self._closing:
+            with self._study._application_command_lock, self.admission_lock:
+                if self._state.stopping:
                     return False
-                if not self._shutdown_fenced:
+                if not self._state.fenced:
                     return True
-                release_generation = self._shutdown_fence_generation
+                if self._study._application_mutating:
+                    return False
+                release_generation = self._state.fence_generation
                 before_visualization = self._views.committed_state().visualization
                 refreshed_state = self._views.refresh_strict()
                 after = self._views.committed_summary()
@@ -242,25 +216,19 @@ class ApplicationShutdownLifecycleCoordinator:
             logger.exception(
                 "Could not reconcile application state after shutdown was cancelled"
             )
-            terminal_status = self._terminal_saliency_release_obligation()
+            terminal_status = self._terminal_saliency_release_obligation(lifecycle)
             if terminal_status is not None:
-                self._publication_lifecycle.remember_pending_saliency_terminal(
-                    terminal_status
-                )
+                lifecycle.remember_pending_saliency_terminal(terminal_status)
             return False
 
         terminal_status = (
-            self._terminal_saliency_release_obligation() or terminal_status
+            self._terminal_saliency_release_obligation(lifecycle) or terminal_status
         )
         try:
-            with (
-                self._publication_lifecycle.coordinator.capture_saliency_notifications()
-            ):
+            with lifecycle.coordinator.capture_saliency_notifications():
                 if terminal_status is not None:
-                    self._publication_lifecycle.remember_pending_saliency_terminal(
-                        terminal_status
-                    )
-                self._publication_lifecycle.reconcile_pending_saliency_terminal(
+                    lifecycle.remember_pending_saliency_terminal(terminal_status)
+                lifecycle.reconcile_pending_saliency_terminal(
                     allow_shutdown_fenced=True,
                 )
         except Exception:
@@ -268,25 +236,26 @@ class ApplicationShutdownLifecycleCoordinator:
                 "Could not queue terminal saliency while releasing shutdown fence"
             )
             return False
-        if self._publication_lifecycle.pending_saliency_terminal() is not None:
+        if lifecycle.pending_saliency_terminal() is not None:
             return False
         if (
             publication_changed
             and terminal_status is None
-            and not self._publication_lifecycle.notify_saliency_publication_changed()
+            and not lifecycle.notify_saliency_publication_changed()
         ):
             return False
         publication = self._views.committed_summary()
         if (
             not publication.usable
             or publication.refresh_error is not None
-            or not self._runtime_saliency_terminal_delivery_committed()
+            or not self._runtime_saliency_terminal_delivery_committed(lifecycle)
         ):
             return False
         return self._complete_fence_release(release_generation)
 
     def _terminal_saliency_release_obligation(
         self,
+        lifecycle: ApplicationPublicationLifecycle,
     ) -> PostTrainingSaliencyStatus | None:
         status = self._training_runtime.saliency_status()
         if not status.phase.terminal:
@@ -295,13 +264,13 @@ class ApplicationShutdownLifecycleCoordinator:
         publication_status = visualization_state.post_training_saliency
         if publication_status.generation > status.generation:
             return None
-        if self._publication_lifecycle.coordinator.has_delivered_saliency_generation(
-            status.generation
-        ):
+        if lifecycle.coordinator.has_delivered_saliency_generation(status.generation):
             return None
         return status
 
-    def _runtime_saliency_terminal_delivery_committed(self) -> bool:
+    def _runtime_saliency_terminal_delivery_committed(
+        self, lifecycle: ApplicationPublicationLifecycle
+    ) -> bool:
         delivery = self._training_runtime.saliency_delivery_state()
         if (
             delivery.pending_generations
@@ -317,19 +286,17 @@ class ApplicationShutdownLifecycleCoordinator:
             return True
         if delivery.delivered_generation < status.generation:
             return False
-        return (
-            self._publication_lifecycle.coordinator.has_delivered_saliency_generation(
-                status.generation
-            )
+        return lifecycle.coordinator.has_delivered_saliency_generation(
+            status.generation
         )
 
     def _complete_fence_release(self, expected_generation: int) -> bool:
-        with self._command_admission_lock:
-            if self._closed or self._closing:
+        with self.admission_lock:
+            if self._state.stopping:
                 return False
-            if not self._shutdown_fenced:
+            if not self._state.fenced:
                 return True
-            if self._shutdown_fence_generation != expected_generation:
+            if self._state.fence_generation != expected_generation:
                 return False
-            self._shutdown_fenced = False
+            self._state = replace(self._state, fenced=False)
             return True

@@ -74,7 +74,7 @@ def test_data_interpretation_unresolved_sequence_target_cannot_be_confirmed(tmp_
     assert confirmed_apply.failed is True
     assert confirmed_apply.error_type == ErrorType.PRECONDITION
     assert "explicit target EEG event" in confirmed_apply.message
-    load.assert_not_called()
+    assert load == []
     assert confirmed_apply.state.interpretation.has_applied_interpretation is False
 
 
@@ -164,7 +164,7 @@ def test_safe_data_interpretation_cannot_be_applied_twice(tmp_path):
     assert "Interpretation has already been applied." in apply_capability.reasons
     assert second_apply.failed is True
     assert second_apply.error_type == ErrorType.PRECONDITION
-    assert load_raw.call_count == 1
+    assert len(load_raw) == 1
 
 
 def test_safe_recipe_reload_replaces_the_applied_candidate_in_same_service(tmp_path):
@@ -212,7 +212,7 @@ def test_safe_recipe_reload_replaces_the_applied_candidate_in_same_service(tmp_p
     assert replacement_apply.state.interpretation.has_pending_candidate is False
     assert duplicate_apply.failed
     assert duplicate_apply.error_type is ErrorType.PRECONDITION
-    assert load_raw.call_count == 2
+    assert len(load_raw) == 2
 
 
 def test_data_interpretation_preview_exposes_internal_event_evidence(
@@ -448,7 +448,7 @@ def test_data_interpretation_blocks_sources_without_eeg_files(tmp_path):
     assert apply_result.failed is True
     assert apply_result.error_type == ErrorType.PRECONDITION
     assert "blocked" in apply_result.message.lower()
-    load_raw.assert_not_called()
+    assert load_raw == []
 
 
 def test_data_interpretation_recipe_save_and_reload_rescans_without_apply(tmp_path):
@@ -476,7 +476,7 @@ def test_data_interpretation_recipe_save_and_reload_rescans_without_apply(tmp_pa
     assert reload_result.diagnostics["scan_result"]["eeg_files"] == [str(eeg_path)]
     assert reload_result.state.interpretation.has_recipe is True
     assert reload_result.state.interpretation.has_applied_interpretation is False
-    fresh_load.assert_not_called()
+    assert fresh_load == []
 
 
 def test_apply_interpretation_blocks_after_preprocessing_operations(tmp_path):
@@ -502,4 +502,4 @@ def test_apply_interpretation_blocks_after_preprocessing_operations(tmp_path):
     )
     assert result.failed is True
     assert result.error_type == ErrorType.PRECONDITION
-    load.assert_not_called()
+    assert load == []

@@ -308,6 +308,29 @@ def test_strict_failure_self_heals_on_the_next_safe_publication_read(
     assert delivered == [recovered]
 
 
+def test_failed_reentrant_live_reads_leave_committed_view_unchanged(monkeypatch):
+    study = Study()
+    writer = ApplicationService(study)
+    reader = ApplicationService(study)
+    initial = reader.get_view_publication()
+
+    def fail(**kwargs):
+        raise RuntimeError("incomplete live state")
+
+    with writer._command_lock, study._defer_publication(mutating=True):
+        monkeypatch.setattr(reader.state_snapshot, "build", fail)
+        with pytest.raises(RuntimeError, match="incomplete live state"):
+            reader.get_state()
+        assert reader.get_view_publication() == initial
+
+        unreliable = initial.state.with_unreliable_training("incomplete live state")
+        monkeypatch.setattr(
+            reader.state_snapshot, "build", lambda **kw: (unreliable, ())
+        )
+        assert not reader.get_state().state_reliable
+        assert reader.get_view_publication() == initial
+
+
 def test_safe_read_does_not_recover_publication_during_a_mutation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -318,13 +341,8 @@ def test_safe_read_does_not_recover_publication_during_a_mutation(
     monkeypatch.setattr(service.state_snapshot, "build", build_state)
     service._view_coordinator.mark_stale("mutation in progress")
 
-    with service._command_lock:
-        service._mutation_in_progress = True
-        try:
-            during_mutation = service.get_view_publication()
-        finally:
-            service._mutation_in_progress = False
-
+    with service._command_lock, service.study._defer_publication(mutating=True):
+        during_mutation = service.get_view_publication()
     assert during_mutation.usable is False
     assert during_mutation.generation == initial.generation
     build_state.assert_not_called()
@@ -341,8 +359,7 @@ def test_stale_publication_read_does_not_wait_for_the_command_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = ApplicationService(Study())
-    build_state = MagicMock(return_value=(ApplicationStateSnapshot.empty(), ()))
-    monkeypatch.setattr(service.state_snapshot, "build", build_state)
+    monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
     service._view_coordinator.mark_stale("mutation owns the command lock")
     lock_acquired = Event()
     release_lock = Event()
@@ -385,7 +402,6 @@ def test_stale_publication_read_does_not_wait_for_the_command_lock(
     assert reader.is_alive() is False
     publication = publications[0]
     assert publication.usable is False
-    build_state.assert_not_called()
 
 
 def _cancelled_saliency() -> PostTrainingSaliencyStatus:
@@ -500,9 +516,7 @@ def test_published_state_query_reads_only_the_committed_fail_closed_view(
 ) -> None:
     service = ApplicationService(Study())
     initial = service._view_coordinator.committed()
-    recovered_state = replace(initial.state, pipeline_stage="data_loaded")
-    build_state = MagicMock(return_value=(recovered_state, ()))
-    monkeypatch.setattr(service.state_snapshot, "build", build_state)
+    monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
     service._view_coordinator.mark_stale("transient query read failure")
 
     result = service.execute(QueryStateCommand(query=query))
@@ -522,7 +536,10 @@ def test_published_state_query_reads_only_the_committed_fail_closed_view(
     else:
         assert result.diagnostics["query"] == "data_summary"
         assert "state" not in result.diagnostics
-    build_state.assert_not_called()
+
+
+def _forbidden_build(*args, **kwargs):
+    pytest.fail("publication read rebuilt stale state")
 
 
 def test_publication_generation_changes_when_only_training_identity_changes() -> None:
