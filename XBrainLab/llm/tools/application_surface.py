@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, Protocol
 
 from XBrainLab.backend.application import (
@@ -202,25 +202,12 @@ class ToolAvailability:
         return "; ".join(self.reasons)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "tool_name": self.tool_name,
-            "enabled": self.enabled,
-            "reasons": list(self.reasons),
-            "command_name": self.command_name,
-            "confirmation_required": self.confirmation_required,
-            "destructive": self.destructive,
-            "long_running": self.long_running,
-            "read_only": self.read_only,
-            "can_auto_execute": self.can_auto_execute,
-            "requires_confirmation": self.requires_confirmation,
-            "decision_boundary": self.decision_boundary,
-            "continue_allowed_after_success": self.continue_allowed_after_success,
-            "retry_limit": self.retry_limit,
-            "stop_after_success": self.stop_after_success,
-            "blocks_downstream_until_confirmed": (
-                self.blocks_downstream_until_confirmed
-            ),
+        # Keep host values opaque and omit any fields added by subclasses.
+        payload = {
+            item.name: getattr(self, item.name) for item in fields(ToolAvailability)
         }
+        payload["reasons"] = list(self.reasons)
+        return payload
 
 
 @dataclass(frozen=True)

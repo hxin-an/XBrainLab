@@ -94,6 +94,14 @@ def test_only_one_pending_interaction_kind_can_own_the_session() -> None:
     with pytest.raises(RuntimeError, match="confirmation is already pending"):
         session.begin_workflow_handoff(handoff)
 
+    assert session.clear_workflow_handoff() is None
+    assert session.confirmation is not None
+    assert session.confirmation.request is request
+    assert (
+        session.resolve_workflow_handoff(None).decision
+        is WorkflowUiHandoffTransitionStatus.INVALID
+    )
+    assert session.has_pending
     session.clear()
     session.begin_workflow_handoff(handoff)
 
@@ -156,70 +164,38 @@ def test_invalid_confirmation_preserves_pending_pair(untyped):
     assert session.confirmation.request is request
 
 
-def test_matching_workflow_handoff_is_consumed_exactly_once() -> None:
+@pytest.mark.parametrize("pending_count", [0, 1, 2])
+def test_workflow_handoff_delivers_only_one_terminal(pending_count):
     session = PendingInteractionCoordinator()
     request = WorkflowUiHandoffRequest.for_decision(
         "create_epoch",
-        tool_name="create_epochs",
-        decision_fields=("epoch_window",),
-    )
-    resolution = WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.COMPLETED,
+        tool_name="create_epochs" if not pending_count else "",
+        decision_fields=() if pending_count else ("epoch_window",),
     )
     session.begin_workflow_handoff(request)
-
-    consumed = session.resolve_workflow_handoff(resolution)
-    duplicate = session.resolve_workflow_handoff(resolution)
-
-    assert consumed.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
-    assert consumed.request is request
-    assert consumed.outcome is not None
-    assert consumed.outcome.status.value == "completed_in_ui"
-    assert consumed.outcome.command_name == "create_epochs"
-    assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
-    assert duplicate.request is None
-    assert duplicate.outcome is None
-    assert session.workflow_handoff is None
-
-
-@pytest.mark.parametrize("repeat", [False, True])
-def test_workflow_handoff_stays_pending_until_terminal(repeat):
-    session = PendingInteractionCoordinator()
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    session.begin_workflow_handoff(request)
-
-    pending = session.resolve_workflow_handoff(
-        WorkflowUiHandoffResolution.for_request(
-            request,
-            status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
-        )
+    pending = WorkflowUiHandoffResolution.for_request(
+        request, status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
     )
-
-    assert pending.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
-    assert pending.request is request
-    assert pending.outcome is not None
-    assert pending.outcome.status.value == "deferred_to_ui"
-    assert session.workflow_handoff is request
-    if repeat:
-        duplicate = session.resolve_workflow_handoff(
-            WorkflowUiHandoffResolution.for_request(
-                request, status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-            )
-        )
-        assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
+    for index in range(pending_count):
+        result = session.resolve_workflow_handoff(pending)
         assert session.workflow_handoff is request
-    terminal = session.resolve_workflow_handoff(
-        WorkflowUiHandoffResolution.for_request(
-            request,
-            status=WorkflowUiHandoffResolutionStatus.COMPLETED,
-        )
+        if index:
+            assert result.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
+        else:
+            assert result.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
+            assert result.request is request
+            assert result.outcome.status.value == "deferred_to_ui"
+    resolution = WorkflowUiHandoffResolution.for_request(
+        request, status=WorkflowUiHandoffResolutionStatus.COMPLETED
     )
-
+    terminal = session.resolve_workflow_handoff(resolution)
     assert terminal.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert terminal.request is request
-    assert terminal.outcome is not None
     assert terminal.outcome.status.value == "completed_in_ui"
+    assert terminal.outcome.command_name == (request.tool_name or "create_epoch")
+    duplicate = session.resolve_workflow_handoff(resolution)
+    assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
+    assert duplicate.request is duplicate.outcome is None
     assert session.workflow_handoff is None
 
 

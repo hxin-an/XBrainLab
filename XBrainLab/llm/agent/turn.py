@@ -45,6 +45,11 @@ class AssistantTurnDeliveryPhase(str, Enum):
     ERROR = "error"
 
 
+def _validate_generation_id(value: int, kind: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"Assistant generation {kind} IDs must be positive.")
+
+
 @dataclass(frozen=True, slots=True)
 class AssistantGenerationDispatchAcknowledgement:
     """Worker evidence that one queued request was accepted or started."""
@@ -53,12 +58,7 @@ class AssistantGenerationDispatchAcknowledgement:
     phase: AssistantGenerationDispatchPhase
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.generation_id, bool)
-            or not isinstance(self.generation_id, int)
-            or self.generation_id <= 0
-        ):
-            raise ValueError("Assistant generation dispatch IDs must be positive.")
+        _validate_generation_id(self.generation_id, "dispatch")
         if not isinstance(self.phase, AssistantGenerationDispatchPhase):
             raise TypeError("Assistant generation dispatch phase must be typed.")
 
@@ -72,12 +72,7 @@ class AssistantGenerationEvent:
     text: str = ""
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.generation_id, bool)
-            or not isinstance(self.generation_id, int)
-            or self.generation_id <= 0
-        ):
-            raise ValueError("Assistant generation event IDs must be positive.")
+        _validate_generation_id(self.generation_id, "event")
         if (
             self.phase
             in {
@@ -150,12 +145,7 @@ class AssistantGenerationStopRequest:
     generation_id: int
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.generation_id, bool)
-            or not isinstance(self.generation_id, int)
-            or self.generation_id <= 0
-        ):
-            raise ValueError("Assistant generation stop IDs must be positive.")
+        _validate_generation_id(self.generation_id, "stop")
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,12 +156,7 @@ class AssistantGenerationStopAcknowledgement:
     stopped: bool
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.generation_id, bool)
-            or not isinstance(self.generation_id, int)
-            or self.generation_id <= 0
-        ):
-            raise ValueError("Assistant generation stop IDs must be positive.")
+        _validate_generation_id(self.generation_id, "stop")
         if not isinstance(self.stopped, bool):
             raise TypeError("Assistant generation stop status must be a boolean.")
 

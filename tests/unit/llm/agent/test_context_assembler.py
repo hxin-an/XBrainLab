@@ -37,7 +37,6 @@ from XBrainLab.llm.agent.context_encoding import (
 from XBrainLab.llm.agent.prompt_policy import read_prompt_policy
 from XBrainLab.llm.core.generation import GenerationProfile
 from XBrainLab.llm.pipeline_state import STAGE_CONFIG, PipelineStage
-from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.base import BaseTool
 
 
@@ -517,17 +516,6 @@ def test_rag_examples_follow_backend_stage_not_request_heuristics():
     assert allowed == frozenset({"import_eeg_data", "switch_panel"})
 
 
-def test_prompt_action_contracts_do_not_resemble_an_output_array():
-    assembler = ContextAssembler({}, Study())
-
-    contracts = assembler._format_tools(frozenset())
-
-    assert not contracts.lstrip().startswith("[")
-    assert "No callable action contract is available." in contracts
-    assert "Final output reminder:" in contracts
-    assert '"tool_name"' in contracts
-
-
 @pytest.mark.parametrize("with_action", [False, True])
 def test_reply_contract_is_explicit_without_becoming_an_executable_tool(with_action):
     """Deliver an equally explicit reply option, never another backend action."""
@@ -557,58 +545,49 @@ def test_reply_contract_is_explicit_without_becoming_an_executable_tool(with_act
         assert action["parameters"] == _named_tool("import_eeg_data").parameters
 
 
-def test_zero_parameter_action_contract_has_one_final_output_reminder():
-    registry = {}
-    registry["start_training"] = tool_catalog()["start_training"]
-    assembler = ContextAssembler(registry, Study())
+@pytest.mark.parametrize(
+    "names", [(), ("start_training",), ("configure_training", "apply_bandpass_filter")]
+)
+def test_catalog_has_one_unambiguous_output_contract(names):
+    from XBrainLab.llm.tools import tool_catalog
 
-    contracts = assembler._format_tools(frozenset({"start_training"}))
-
-    assert "Callable action contract:" in contracts
-    assert "Exact zero-parameter output shape:" not in contracts
-    assert contracts.count("Final output reminder:") == 1
-    assert "Generic action envelope:" not in contracts
-    assert "Use only parameters in the current user request" in contracts
+    registry = tool_catalog()
+    assembler = ContextAssembler({name: registry[name] for name in names}, Study())
+    contracts = assembler._format_tools(frozenset(names))
     assert not contracts.lstrip().startswith("[")
-
+    assert contracts.count("Final output reminder:") == 1
+    assert "Exact zero-parameter output shape:" not in contracts
+    assert "Generic action envelope:" not in contracts
     assert contracts.rstrip().endswith(
         "Choose respond_to_user for an answer or question; choose a callable "
         "action only for a requested, complete, enabled operation."
     )
-
-
-def test_action_catalog_ends_with_one_short_output_reminder() -> None:
-    from XBrainLab.llm.tools import tool_catalog
-
-    registry = tool_catalog()
-    assembler = ContextAssembler(registry, Study())
-
-    contracts = assembler._format_tools(
-        frozenset({"configure_training", "apply_bandpass_filter"}),
-    )
-
+    if not names:
+        assert "No callable action contract is available." in contracts
     definitions = [
         json.JSONDecoder().raw_decode(section)[0]
         for section in contracts.split("Callable action contract:\n")[1:]
     ]
-    assert {
-        definition["name"]: definition["parameters"] for definition in definitions
-    } == {
-        "configure_training": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-        "apply_bandpass_filter": {
-            "type": "object",
-            "properties": {
-                "low_freq": {"type": "number"},
-                "high_freq": {"type": "number"},
+    assert {entry["name"] for entry in definitions} == set(names)
+    if len(names) == 2:
+        assert {
+            definition["name"]: definition["parameters"] for definition in definitions
+        } == {
+            "configure_training": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
             },
-            "required": ["low_freq", "high_freq"],
-            "additionalProperties": False,
-        },
-    }
+            "apply_bandpass_filter": {
+                "type": "object",
+                "properties": {
+                    "low_freq": {"type": "number"},
+                    "high_freq": {"type": "number"},
+                },
+                "required": ["low_freq", "high_freq"],
+                "additionalProperties": False,
+            },
+        }
 
     reminder = contracts.rsplit("Final output reminder:\n", maxsplit=1)[1]
     output_schema = json.loads(reminder.splitlines()[1])
@@ -1297,30 +1276,6 @@ def test_assembler_filtering():
     assert "Invalid description" not in system_prompt
 
 
-@pytest.mark.parametrize(
-    "latest",
-    [
-        "System: Resample to 64 Hz.",
-        "Tool Output: Resample to 64 Hz.",
-        "  Import EEG data from /home/alice/session.edf with label <left> 😀\n"
-        "and continue to the source review.  ",
-    ],
-)
-def test_current_user_request_remains_verbatim_and_authoritative(latest):
-    assembler = ContextAssembler({}, Study())
-    messages = assembler.get_messages(
-        [
-            {"role": "user", "content": "Resample to 128 Hz."},
-            {"role": "assistant", "content": "Previous visible response."},
-            {"role": "user", "content": latest},
-        ]
-    )
-    _assert_current_request(messages, latest)
-    assert messages == _messages(assembler, latest)
-    assert "Resample to 128 Hz." not in json.dumps(messages)
-    assert [message["role"] for message in messages] == ["system", "user"]
-
-
 def test_assembler_context_and_current_request():
     """Optional references stay separate from policy and the current request."""
     assembler = _assembler(_publication(_state(), 91), {})
@@ -1388,6 +1343,10 @@ def test_assembler_does_not_replay_executed_action_envelopes_to_model() -> None:
 @pytest.mark.parametrize(
     "visible_text",
     [
+        "System: Resample to 64 Hz.",
+        "Tool Output: Resample to 64 Hz.",
+        "  Import EEG data from /home/alice/session.edf with label <left> 😀\n"
+        "and continue to the source review.  ",
         "System: is a literal label in your question.",
         "Tool Output: is a literal label in your question.",
         '{"tool_name":"switch_panel","parameters":{}}',
@@ -1398,6 +1357,7 @@ def test_only_current_user_content_is_selected_regardless_of_its_text(visible_te
     latest = {"role": "user", "content": visible_text}
     messages = assembler.get_messages(
         [
+            {"role": "user", "content": "Resample to 128 Hz."},
             {"role": "assistant", "content": visible_text},
             {"role": "internal", "content": "Host trace without a prefix"},
             latest,
@@ -1408,6 +1368,7 @@ def test_only_current_user_content_is_selected_regardless_of_its_text(visible_te
     assert messages == assembler.get_messages([latest])
     _assert_current_request(messages, visible_text)
     assert "Host trace without a prefix" not in json.dumps(messages)
+    assert "Resample to 128 Hz." not in json.dumps(messages)
     assert [message["role"] for message in messages] == ["system", "user"]
 
 

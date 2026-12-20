@@ -1,8 +1,7 @@
 """Tests for AgentWorker timeout mechanism."""
 
-from threading import Event, Lock
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from tests.qt_lifecycle import close_controller_and_wait
 from tests.unit.llm.examples import generation_request
@@ -19,55 +18,15 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.worker import ACTIVE_GENERATION_THREADS, AgentWorker
-from XBrainLab.llm.core.config import LLMConfig
 
-
-def _blocking_generation(timeout):
-    started = Event()
-    cancellation = Event()
-    release = Event()
-
-    class BlockingEngine:
-        def __init__(self) -> None:
-            self.config = LLMConfig()
-            self.config.timeout = timeout
-            self.active_backend = self
-            self.restart_required = False
-            self.calls = 0
-            self.active = 0
-            self.max_active = 0
-            self.lock = Lock()
-
-        def generate_stream(self, _messages, *, profile):
-            del profile
-            with self.lock:
-                self.calls += 1
-                self.active += 1
-                self.max_active = max(self.max_active, self.active)
-            started.set()
-            release.wait(timeout=2)
-            try:
-                yield "done"
-            finally:
-                with self.lock:
-                    self.active -= 1
-
-        def cancel_generation(self, *, wait_timeout: float) -> bool:
-            del wait_timeout
-            cancellation.set()
-            return release.is_set()
-
-        def close(self, *, wait_timeout):
-            return release.is_set()
-
-    return started, cancellation, release, BlockingEngine()
+from .controller_support import blocking_generation
 
 
 class TestAgentWorkerTimeout:
     """Test suite for Agent timeout protection."""
 
     def test_timeout_retry_never_overlaps_live_generation(self, qtbot):
-        started, cancellation, release, engine = _blocking_generation(30)
+        started, cancellation, release, engine = blocking_generation(30)
         worker = AgentWorker()
         worker.engine = cast(Any, engine)
         lifecycle_errors: list[str] = []
@@ -137,7 +96,7 @@ class TestAgentWorkerTimeout:
             assert lifecycle_errors == []
 
     def test_cancel_ack_reaches_controller_only_after_thread_exit(self, qtbot):
-        started, cancellation, release, engine = _blocking_generation(60)
+        started, cancellation, release, engine = blocking_generation(60)
         worker = AgentWorker()
         worker.engine = cast(Any, engine)
         controller = LLMController(
@@ -202,24 +161,28 @@ class TestAgentWorkerTimeout:
         ]
         assert {event.generation_id for event in generation_events} == {1}
 
-    def test_stop_ack_reports_backend_generation_still_running(self):
+    def test_stop_ack_reports_backend_generation_still_running(self, qtbot):
+        started, cancellation, release, engine = blocking_generation(30)
         worker = AgentWorker()
-        worker.engine = MagicMock()
-        worker.engine.cancel_generation.return_value = False
-        generation_thread = MagicMock()
-        generation_thread.isRunning.return_value = True
-        generation_thread.wait.return_value = True
-        worker.generation_thread = generation_thread
-        worker._active_generation_id = 301
-        worker._generation_thread_id = 301
-        acknowledgements: list[Any] = []
+        worker.engine = cast(Any, engine)
+        acknowledgements = []
         worker.generation_stop_finished.connect(acknowledgements.append)
-
-        worker.cancel_generation(
-            AssistantGenerationStopRequest(generation_id=301),
-        )
-
-        assert len(acknowledgements) == 1
-        acknowledgement = acknowledgements[0]
-        assert acknowledgement.generation_id == 301
-        assert acknowledgement.stopped is False
+        request = AssistantGenerationStopRequest(generation_id=301)
+        with patch.object(
+            type(engine.config), "load_from_file", return_value=engine.config
+        ):
+            worker.generate_from_messages(generation_request("run", generation_id=301))
+        try:
+            qtbot.waitUntil(started.is_set, timeout=1000)
+            worker.cancel_generation(request)
+            assert cancellation.is_set()
+            assert acknowledgements == [
+                AssistantGenerationStopAcknowledgement(301, False)
+            ]
+        finally:
+            release.set()
+            qtbot.waitUntil(lambda: worker.generation_thread is None, timeout=2000)
+        assert acknowledgements == [
+            AssistantGenerationStopAcknowledgement(301, False),
+            AssistantGenerationStopAcknowledgement(301, True),
+        ]

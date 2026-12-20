@@ -335,17 +335,6 @@ def test_download_preflight_allows_already_cached_model_without_increment(
 
 
 @pytest.mark.usefixtures("small_weight_limit")
-def test_windows_style_snapshot_does_not_require_blobs_or_symlinks(
-    tmp_path: Path,
-) -> None:
-    cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
-
-    assert not (model_root / "blobs").exists()
-    assert model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID) is True
-
-
-@pytest.mark.usefixtures("small_weight_limit")
 def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
     tmp_path: Path,
 ) -> None:
@@ -354,6 +343,8 @@ def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
     cache_dir = tmp_path / "models"
     model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
 
+    assert not (model_root / "blobs").exists()
+    assert model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID)
     cached_config = try_to_load_from_cache(
         PRIMARY_MODEL_ID,
         "config.json",
@@ -579,38 +570,31 @@ def _assert_total_limit_rejected(empty_plan, result, *, current_bytes):
     assert "would raise" in result.message
 
 
-def test_large_partial_cache_cannot_bypass_total_limit(tmp_path: Path) -> None:
-    repo_id = PRIMARY_MODEL_ID
-    cache_dir = tmp_path / "models"
-    empty_plan = plan_model_download(repo_id, str(cache_dir))
-    quota_gb = (empty_plan.estimated_download_bytes + 200) / 1e9
-    partial = cache_dir / repo_id.replace("/", "_")
-    partial.mkdir(parents=True)
-    (partial / "config.json").write_text("{}", encoding="utf-8")
-    (partial / "model.safetensors.incomplete").write_bytes(b"x" * 300)
-
-    result = plan_model_download(repo_id, str(cache_dir), max_total_cache_gb=quota_gb)
-
-    _assert_total_limit_rejected(empty_plan, result, current_bytes=302)
-
-
-def test_download_preflight_blocks_total_cache_over_limit(tmp_path: Path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_unfinished_and_disallowed_caches_count_towards_total(tmp_path, partial):
     cache_dir = tmp_path / "models"
     empty_plan = plan_model_download(PRIMARY_MODEL_ID, str(cache_dir))
     quota_gb = (empty_plan.estimated_download_bytes + 200) / 1e9
-    blocked_cache = cache_dir / "models--Qwen--Qwen2.5-7B-Instruct"
-    blocked_cache.mkdir(parents=True)
-    blocked_cache.joinpath("weights.safetensors").write_bytes(b"x" * 300)
-
-    result = plan_model_download(
-        PRIMARY_MODEL_ID,
-        str(cache_dir),
-        max_total_cache_gb=quota_gb,
+    folder = cache_dir / (
+        PRIMARY_MODEL_ID.replace("/", "_")
+        if partial
+        else "models--Qwen--Qwen2.5-7B-Instruct"
     )
-
-    _assert_total_limit_rejected(empty_plan, result, current_bytes=300)
-    assert str(blocked_cache) in result.cleanup_candidates
-    assert disallowed_cache_candidates(str(cache_dir)) == [str(blocked_cache)]
+    folder.mkdir(parents=True)
+    if partial:
+        (folder / "config.json").write_text("{}", encoding="utf-8")
+        (folder / "model.safetensors.incomplete").write_bytes(b"x" * 300)
+    else:
+        (folder / "weights.safetensors").write_bytes(b"x" * 300)
+    result = plan_model_download(
+        PRIMARY_MODEL_ID, str(cache_dir), max_total_cache_gb=quota_gb
+    )
+    _assert_total_limit_rejected(
+        empty_plan, result, current_bytes=302 if partial else 300
+    )
+    if not partial:
+        assert str(folder) in result.cleanup_candidates
+        assert disallowed_cache_candidates(str(cache_dir)) == [str(folder)]
 
 
 def test_cache_scan_error_fails_closed_instead_of_assuming_zero(

@@ -571,60 +571,6 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
     assert "Recovered assistant response." in visible_errors[1]
 
 
-def test_manager_controller_turn_setup_exception_releases_and_retries(
-    manager_lifecycle_harness,
-    qtbot,
-    monkeypatch,
-) -> None:
-    manager, lifecycle, controller = manager_lifecycle_harness
-    original_setup = controller._handle_admitted_user_input
-    attempts = 0
-    controller_terminals: list[AssistantTurnTerminal] = []
-    runtime_terminals: list[AssistantTurnTerminal] = []
-
-    def _fail_first_setup(text: str) -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise RuntimeError("fault injection: controller turn setup failed")
-        original_setup(text)
-
-    monkeypatch.setattr(
-        controller,
-        "_handle_admitted_user_input",
-        _fail_first_setup,
-    )
-    controller.turn_finished.connect(controller_terminals.append)
-    lifecycle.turn_finished.connect(runtime_terminals.append)
-
-    manager.handle_user_input(
-        "Explain the difference between alpha and beta EEG rhythms."
-    )
-    first_correlation = manager._assistant_turn_state.lease
-    assert first_correlation is not None
-    qtbot.waitUntil(lambda: len(runtime_terminals) == 1, timeout=2_000)
-    qtbot.wait(25)
-
-    assert controller_terminals == runtime_terminals
-    assert runtime_terminals[0].correlation == first_correlation
-    assert runtime_terminals[0].outcome == "delivery_error"
-    _assert_released(manager, lifecycle)
-    assert controller.is_processing is False
-    assert controller._turn_orchestrator.correlation is None
-    assert controller._turn_orchestrator.active_generation_id is None
-
-    manager.handle_user_input("Explain event-related potentials in one sentence.")
-    second_correlation = manager._assistant_turn_state.lease
-    assert second_correlation is not None
-    assert second_correlation != first_correlation
-    qtbot.waitUntil(lambda: len(runtime_terminals) == 2, timeout=2_000)
-
-    assert attempts == 2
-    assert runtime_terminals[1].correlation == second_correlation
-    assert runtime_terminals[1].outcome == "completed"
-    _assert_released(manager, lifecycle)
-
-
 def test_slow_generation_diagnostic_observer_cannot_delay_worker_dispatch(
     manager_lifecycle_harness,
     qtbot,
@@ -768,23 +714,33 @@ def test_prompt_assembly_failure_emits_one_terminal_and_releases_runtime_lease(
     ]
 
 
-@pytest.mark.parametrize("manager_lifecycle_harness", [_RagWithContext], indirect=True)
-def test_post_rag_context_failure_releases_full_topology_leases_and_next_turn(
-    manager_lifecycle_harness, qtbot, monkeypatch
+@pytest.mark.parametrize(
+    ("manager_lifecycle_harness", "fault", "outcome"),
+    [
+        (EmptyRagLifecycle, "turn_setup", "delivery_error"),
+        (_RagWithContext, "post_rag", "generation_request_failed"),
+    ],
+    indirect=["manager_lifecycle_harness"],
+)
+def test_manager_setup_failure_releases_full_topology_leases_and_next_turn(
+    manager_lifecycle_harness, qtbot, monkeypatch, fault, outcome
 ) -> None:
     manager, lifecycle, controller = manager_lifecycle_harness
-    original_add_context = controller.assembler.add_context
-    context_injection_count = 0
+    target, method = (
+        (controller.assembler, "add_context")
+        if fault == "post_rag"
+        else (controller, "_handle_admitted_user_input")
+    )
+    original = getattr(target, method)
+    attempts = []
 
-    def _fail_once(features: str) -> None:
-        nonlocal context_injection_count
-        context_injection_count += 1
-        assert features == _RAG_CONTEXT
-        if context_injection_count == 1:
-            raise RuntimeError("fault injection: RAG context injection failed")
-        original_add_context(features)
+    def _fail_once(value: str) -> None:
+        attempts.append(value)
+        if len(attempts) == 1:
+            raise RuntimeError(f"fault injection: {fault} failed")
+        original(value)
 
-    monkeypatch.setattr(controller.assembler, "add_context", _fail_once)
+    monkeypatch.setattr(target, method, _fail_once)
     controller_terminals: list[AssistantTurnTerminal] = []
     runtime_terminals: list[AssistantTurnTerminal] = []
     generation_events: list[AssistantGenerationEvent] = []
@@ -805,7 +761,7 @@ def test_post_rag_context_failure_releases_full_topology_leases_and_next_turn(
     assert controller_terminals == runtime_terminals
     assert len(runtime_terminals) == 1
     assert runtime_terminals[0].correlation == first_correlation
-    assert runtime_terminals[0].outcome == "generation_request_failed"
+    assert runtime_terminals[0].outcome == outcome
     _assert_released(manager, lifecycle)
     _assert_controller_idle(controller)
     assert generation_events == []
@@ -818,7 +774,9 @@ def test_post_rag_context_failure_releases_full_topology_leases_and_next_turn(
 
     qtbot.waitUntil(lambda: len(runtime_terminals) == 2, timeout=2_000)
 
-    assert context_injection_count == 2
+    assert len(attempts) == 2
+    if fault == "post_rag":
+        assert attempts == [_RAG_CONTEXT, _RAG_CONTEXT]
     assert runtime_terminals[1].correlation == second_correlation
     assert runtime_terminals[1].outcome == "completed"
     _assert_released(manager, lifecycle)

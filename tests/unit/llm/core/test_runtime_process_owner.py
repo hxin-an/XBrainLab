@@ -434,34 +434,25 @@ def _owner_exiting_zero(event_connection) -> LocalRuntimeProcessOwner:
     return owner
 
 
-def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> None:
-    class _LateEventConnection:
-        def poll(self, timeout: float) -> bool:
-            time.sleep(timeout)
-            return False
+@pytest.mark.parametrize("error", [False, True])
+def test_zero_exit_accepts_late_pipe_but_never_masks_explicit_close_error(error):
+    class EventConnection:
+        def poll(self, timeout):
+            if not error:
+                time.sleep(timeout)
+            return error
 
-        def close(self) -> None:
-            return None
-
-    owner = _owner_exiting_zero(_LateEventConnection())
-    assert owner.close(wait_timeout=0.01) is True
-    assert owner.restart_required is False
-
-
-def test_explicit_close_error_is_not_masked_by_zero_process_exit() -> None:
-    class _CloseErrorConnection:
-        def poll(self, timeout: float) -> bool:
-            del timeout
-            return True
-
-        def recv(self) -> _RuntimeEvent:
+        def recv(self):
+            assert error
             return _RuntimeEvent("close_error")
 
-        def close(self) -> None:
-            return None
+        def close(self):
+            pass
 
-    owner = _owner_exiting_zero(_CloseErrorConnection())
-    assert owner.close(wait_timeout=0.01) is False
+    owner = _owner_exiting_zero(EventConnection())
+    assert owner.close(wait_timeout=0.01) is (not error)
+    if not error:
+        assert owner.restart_required is False
 
 
 def test_recoverable_load_failure_crosses_process_boundary_without_traceback() -> None:

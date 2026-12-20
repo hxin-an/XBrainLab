@@ -4,14 +4,13 @@ import json
 import logging
 import os
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 import XBrainLab.llm.core.config as config_module
-from tests.model_cache import isolated_settings_paths
+from tests.model_cache import create_hf_cache, isolated_settings_paths
 from XBrainLab.llm.core.config import LLMConfig
-from XBrainLab.llm.core.model_catalog import model_snapshot_path
 
 
 def _settings_payload(model_name: str) -> dict[str, object]:
@@ -31,27 +30,15 @@ def _settings_payload(model_name: str) -> dict[str, object]:
     }
 
 
-def _write_complete_model_cache(
-    cache_dir: Path, model_id: str, monkeypatch: pytest.MonkeyPatch
-) -> Path:
-    # Readiness uses real artifacts; model-size policy has separate catalog tests.
-    weight = b"x" * 1024
-    monkeypatch.setattr(
-        "XBrainLab.llm.core.model_catalog.MIN_MODEL_WEIGHT_BYTES", len(weight)
-    )
-    snapshot = model_snapshot_path(str(cache_dir), model_id)
-    assert snapshot is not None
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(weight)
-    return snapshot
-
-
 class TestDefaults:
-    def test_default_model_name(self):
+    def test_local_defaults(self):
         cfg = LLMConfig()
         assert cfg.model_name == "ibm-granite/granite-4.0-micro"
+        assert cfg.device in ("cpu", "cuda")
+        assert cfg.inference_mode == cfg.active_mode == "local"
+        assert not hasattr(cfg, "gemini_enabled")
+        assert 0.0 <= cfg.temperature <= 2.0
+        assert cfg.max_new_tokens > 0
 
     def test_supported_lower_memory_selection_survives_settings_reload(self, tmp_path):
         filepath = tmp_path / "settings.json"
@@ -66,30 +53,6 @@ class TestDefaults:
         assert loaded is not None
         assert loaded.model_name == lower_memory
         assert loaded.configured_model_unavailable_message() is None
-
-    def test_default_device_is_string(self):
-        cfg = LLMConfig()
-        assert cfg.device in ("cpu", "cuda")
-
-    def test_default_inference_mode(self):
-        cfg = LLMConfig()
-        assert cfg.inference_mode == "local"
-
-    def test_default_has_no_remote_enabled_flag(self):
-        cfg = LLMConfig()
-        assert not hasattr(cfg, "gemini_enabled")
-
-    def test_default_active_mode(self):
-        cfg = LLMConfig()
-        assert cfg.active_mode == "local"
-
-    def test_default_temperature(self):
-        cfg = LLMConfig()
-        assert 0.0 <= cfg.temperature <= 2.0
-
-    def test_default_max_new_tokens(self):
-        cfg = LLMConfig()
-        assert cfg.max_new_tokens > 0
 
     def test_default_model_cache_is_per_user_in_frozen_package_context(
         self,
@@ -117,131 +80,63 @@ class TestDefaults:
         assert cfg.cache_dir == str(xdg_data_home / "xbrainlab" / "models")
         assert not Path(cfg.cache_dir).is_relative_to(frozen_config.parent)
 
-    def test_model_cache_environment_override_has_priority(self, tmp_path):
-        override = tmp_path / "model-cache"
-
-        with patch.dict(
-            os.environ,
-            {"XBRAINLAB_MODEL_CACHE_DIR": str(override)},
-            clear=False,
-        ):
-            cfg = LLMConfig(device="cpu")
-
-        assert cfg.cache_dir == str(override)
-
-    def test_explicit_model_cache_path_is_preserved_over_environment(self, tmp_path):
-        explicit = tmp_path / "explicit-model-cache"
-        environment = tmp_path / "environment-model-cache"
-
-        with patch.dict(
-            os.environ,
-            {"XBRAINLAB_MODEL_CACHE_DIR": str(environment)},
-            clear=False,
-        ):
-            cfg = LLMConfig(cache_dir=str(explicit), device="cpu")
-
-        assert cfg.cache_dir == str(explicit)
+    def test_cache_directory_precedence(self, tmp_path, monkeypatch):
+        environment = str(tmp_path / "model-cache")
+        explicit = str(tmp_path / "explicit-model-cache")
+        monkeypatch.setenv("XBRAINLAB_MODEL_CACHE_DIR", environment)
+        assert LLMConfig(device="cpu").cache_dir == environment
+        assert LLMConfig(device="cpu", cache_dir=explicit).cache_dir == explicit
 
 
 class TestSaveAndLoad:
-    def test_default_user_settings_repairs_retired_model_and_persists_default(
-        self,
-        tmp_path,
+    @pytest.mark.parametrize("case", ["supported", "repair", "write_failure"])
+    def test_default_settings_preserve_supported_choice_and_repair_retired_model(
+        self, tmp_path, monkeypatch, capture_product_logs, case
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        user_path.parent.mkdir(parents=True)
-        user_path.write_text(
-            json.dumps(_settings_payload("microsoft/Phi-4-mini-instruct")),
-            encoding="utf-8",
+        model = (
+            "ibm-granite/granite-3.3-2b-instruct"
+            if case == "supported"
+            else "microsoft/Phi-4-mini-instruct"
         )
-
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(config_module, "_cuda_available", return_value=False),
-        ):
-            loaded = LLMConfig.load_from_file()
-
-        assert loaded is not None
-        assert loaded.model_name == LLMConfig.default_local_model_id()
-        assert loaded.local_model_enabled is True
-        assert loaded.local_runtime_notice_acknowledged is True
-        assert loaded.temperature == 0.4
-        assert loaded.top_p == 0.8
-        assert loaded.max_new_tokens == 256
-        persisted = json.loads(user_path.read_text(encoding="utf-8"))
-        assert persisted["local"]["model_name"] == loaded.model_name
-        assert persisted["local"]["enabled"] is True
-        assert persisted["local"]["runtime_notice_acknowledged"] is True
-        assert persisted["generation"] == {
-            "temperature": 0.4,
-            "top_p": 0.8,
-            "max_new_tokens": 256,
-        }
-
-    def test_default_user_settings_preserve_supported_lower_memory_selection(
-        self,
-        tmp_path,
-    ):
-        lower_memory = "ibm-granite/granite-3.3-2b-instruct"
-        user_path = tmp_path / "user" / "settings.json"
-        user_path.parent.mkdir(parents=True)
-        user_path.write_text(
-            json.dumps(_settings_payload(lower_memory)),
-            encoding="utf-8",
-        )
+        user_path, _ = isolated_settings_paths(tmp_path, monkeypatch)
+        user_path.parent.mkdir()
+        payload = _settings_payload(model)
+        user_path.write_text(json.dumps(payload), encoding="utf-8")
         original = user_path.read_bytes()
-
-        with (
-            patch.object(
+        monkeypatch.setattr(config_module, "_cuda_available", lambda: False)
+        if case == "write_failure":
+            monkeypatch.setattr(
+                LLMConfig, "save_to_file", lambda *args, **kwargs: False
+            )
+        elif case == "supported":
+            monkeypatch.setattr(
                 LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(config_module, "_cuda_available", return_value=False),
-            patch.object(LLMConfig, "save_to_file") as save,
-        ):
+                "save_to_file",
+                lambda *args, **kwargs: pytest.fail("unexpected rewrite"),
+            )
+        with capture_product_logs(logging.ERROR) as captured:
             loaded = LLMConfig.load_from_file()
-
         assert loaded is not None
-        assert loaded.model_name == lower_memory
-        assert user_path.read_bytes() == original
-        save.assert_not_called()
-
-    def test_default_user_settings_repair_failure_uses_default_in_memory(
-        self,
-        tmp_path,
-        capture_product_logs,
-    ):
-        retired_model = "microsoft/Phi-4-mini-instruct"
-        user_path = tmp_path / "user" / "settings.json"
-        user_path.parent.mkdir(parents=True)
-        user_path.write_text(
-            json.dumps(_settings_payload(retired_model)),
-            encoding="utf-8",
+        assert loaded.model_name == (
+            model if case == "supported" else LLMConfig.default_local_model_id()
         )
-        original = user_path.read_bytes()
-
-        with (
-            capture_product_logs(logging.ERROR) as captured,
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(config_module, "_cuda_available", return_value=False),
-            patch.object(LLMConfig, "save_to_file", return_value=False),
-        ):
-            loaded = LLMConfig.load_from_file()
-
-        assert loaded is not None
-        assert loaded.model_name == LLMConfig.default_local_model_id()
-        assert user_path.read_bytes() == original
-        assert retired_model not in captured.text
-        assert "using the product default for this session" in captured.text
+        assert loaded.local_model_enabled and loaded.local_runtime_notice_acknowledged
+        assert (loaded.temperature, loaded.top_p, loaded.max_new_tokens) == (
+            0.4,
+            0.8,
+            256,
+        )
+        if case == "repair":
+            persisted = json.loads(user_path.read_text(encoding="utf-8"))
+            assert persisted["local"]["model_name"] == loaded.model_name
+            assert persisted["local"]["enabled"] is True
+            assert persisted["local"]["runtime_notice_acknowledged"] is True
+            assert persisted["generation"] == payload["generation"]
+        else:
+            assert user_path.read_bytes() == original
+        if case == "write_failure":
+            assert model not in captured.text
+            assert "using the product default for this session" in captured.text
 
     def test_retired_phi_config_is_preserved_and_reported_without_rewrite(
         self,
@@ -510,35 +405,33 @@ class TestLocalRuntimeReadiness:
             "bitsandbytes",
         ]
 
-    def test_local_backend_status_message_ready(self, tmp_path, monkeypatch):
-        cfg = LLMConfig()
-        cache_dir = tmp_path / "models"
-        _write_complete_model_cache(cache_dir, cfg.model_name, monkeypatch)
-        cfg.cache_dir = str(cache_dir)
-        cfg.device = "cpu"
+    @pytest.mark.parametrize("state", ["ready", "absent", "fallback"])
+    def test_local_readiness(
+        self, tmp_path_factory, monkeypatch, state, materialization
+    ):
+        cache = tmp_path_factory.mktemp("cfg")
+        fallback = state == "fallback"
+        cfg = LLMConfig(
+            device="cuda" if fallback else "cpu",
+            load_in_4bit=fallback,
+            cache_dir=str(cache),
+        )
+        if state != "absent":
+            create_hf_cache(cache, cfg.model_name, monkeypatch)
+        materialization.probe.side_effect = RuntimeError("no kernel image")
         with patch(
-            "XBrainLab.llm.core.config.importlib.util.find_spec",
-            return_value=object(),
+            "XBrainLab.llm.core.config.importlib.util.find_spec", return_value=object()
         ):
             status = cfg.inspect_local_backend()
-            assert status.ready is True
+        assert status.ready is (state != "absent")
+        if state == "absent":
+            assert "Model cache not found" in status.message
+            assert cfg.model_name in status.message
+        elif fallback:
+            assert "fall back to CPU" in status.message
+            assert "disable 4-bit loading" in status.message
+        else:
             assert status.message == "Local runtime ready."
-
-    def test_local_backend_status_message_missing_model_cache(self, tmp_path):
-        cfg = LLMConfig()
-        cfg.cache_dir = str(tmp_path / "models")
-        cfg.device = "cpu"
-
-        with patch(
-            "XBrainLab.llm.core.config.importlib.util.find_spec",
-            return_value=object(),
-        ):
-            status = cfg.inspect_local_backend()
-            assert status.ready is False
-            message = status.message
-
-        assert "Model cache not found" in message
-        assert cfg.model_name in message
 
     def test_local_backend_status_message_missing_packages(
         self, missing_packages_config
@@ -547,34 +440,6 @@ class TestLocalRuntimeReadiness:
 
         assert "accelerate, bitsandbytes" in message
         assert "enable local startup" in message
-
-    def test_local_backend_status_message_warns_about_cpu_fallback(
-        self, tmp_path, monkeypatch
-    ):
-        cfg = LLMConfig()
-        cache_dir = tmp_path / "models"
-        _write_complete_model_cache(cache_dir, cfg.model_name, monkeypatch)
-        cfg.cache_dir = str(cache_dir)
-        cfg.device = "cuda"
-        cfg.load_in_4bit = True
-
-        mock_torch = MagicMock()
-        mock_torch.cuda.is_available.return_value = True
-        mock_torch.zeros.side_effect = RuntimeError("no kernel image")
-
-        with (
-            patch(
-                "XBrainLab.llm.core.config.importlib.util.find_spec",
-                return_value=object(),
-            ),
-            patch.dict("sys.modules", {"torch": mock_torch}),
-        ):
-            status = cfg.inspect_local_backend()
-            assert status.ready is True
-            message = status.message
-
-        assert "fall back to CPU" in message
-        assert "disable 4-bit loading" in message
 
 
 def test_local_candidate_validates_without_mutating_config():

@@ -7,14 +7,14 @@ import logging
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, call, create_autospec, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from tests.assistant_runtime import ready_local_runtime
 from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from tests.split_data import configured_trial_split
-from tests.unit.llm.examples import with_loaded_recording
+from tests.unit.llm.examples import turn_request, with_loaded_recording
 from XBrainLab.backend.application import (
     CommandName,
     get_application_service,
@@ -128,8 +128,10 @@ def _use_execution_study(ctrl: Any, study: object) -> None:
 def _script_execution(ctrl, *outcomes):
     """Reject unexpected attempts and check the real coordinator signature."""
     coordinator = ctrl._tool_execution_coordinator
+    from unittest.mock import create_autospec
+
     coordinator.execute = create_autospec(coordinator.execute, side_effect=outcomes)
-    return coordinator.execute
+    return coordinator.execute.call_args_list
 
 
 def _tool_outcome(
@@ -1338,9 +1340,9 @@ class TestProcessToolCalls:
         _publish_tool(ctrl, command, context.generation)
         ctrl._process_tool_call((command, params), _response(command, params))
 
-        execute.assert_called_once_with(
-            command, params, context=context, expected_publication_generation=None
-        )
+        assert execute == [
+            call(command, params, context=context, expected_publication_generation=None)
+        ]
         assert reads == [command]
         assert not ctrl.observed.sig_generate
         assert not ctrl.observed.workflow_ui_handoff_requested
@@ -1560,14 +1562,10 @@ class TestExecuteDebugTool:
             {"message": "Choose one preprocessing action first."},
             turn_id=8,
         )
-        with patch.object(
-            ctrl.assembler,
-            "build_system_prompt",
-            wraps=ctrl.assembler.build_system_prompt,
-        ) as build:
-            acknowledgement = ctrl.execute_debug_tool(request)
+        prior = ctrl.assembler.latest_tool_publication
+        acknowledgement = ctrl.execute_debug_tool(request)
         assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
-        build.assert_called_once_with()
+        assert ctrl.assembler.latest_tool_publication is not prior
         assert ctrl.assembler.latest_tool_publication.permits("switch_panel")
         _assert_no_execution(ctrl)
         assert not ctrl.observed.confirmation_requested
@@ -1610,12 +1608,12 @@ class TestExecuteDebugTool:
         ctrl.panel_navigation_requested.connect(
             lambda request: events.append(("navigation", request.target))
         )
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            side_effect=lambda *_args, **_kwargs: (
-                events.append(("execute", tool_name)) or _tool_outcome("done")
-            )
-        )
 
+        def execute(command, *args, **kwargs):
+            events.append(("execute", command))
+            return _tool_outcome("done")
+
+        ctrl._tool_execution_coordinator.execute = execute
         ctrl._execute_tool_attempt(decision)
 
         assert events == [
@@ -2011,17 +2009,19 @@ class TestOnUserConfirmed:
             outcome = _tool_outcome("Training started.", tool_name="start_training")
         execute = _script_execution(ctrl, outcome)
         _answer_confirmation(ctrl)
-        execute.assert_called_once_with(
-            "start_training",
-            {
-                **params,
-                "confirmed": True,
-                "resource_preflight_confirmed": True,
-                "resource_preflight_token": "training-receipt-1",
-            },
-            context=context,
-            expected_publication_generation=context.generation,
-        )
+        assert execute == [
+            call(
+                "start_training",
+                {
+                    **params,
+                    "confirmed": True,
+                    "resource_preflight_confirmed": True,
+                    "resource_preflight_token": "training-receipt-1",
+                },
+                context=context,
+                expected_publication_generation=context.generation,
+            )
+        ]
         if not changed:
             _assert_terminal(ctrl, "completed")
             return
@@ -2092,7 +2092,7 @@ class TestOnUserConfirmed:
         _answer_confirmation(ctrl)
 
         assert ctrl.pending_interactions.confirmation is None
-        assert execute.call_args_list == [
+        assert execute == [
             call(
                 "start_training",
                 {"confirmed": True},
@@ -2176,12 +2176,14 @@ class TestOnUserConfirmed:
         execute = _script_execution(ctrl, response)
         request = _answer_confirmation(ctrl)
         assert ctrl.pending_interactions.confirmation is None
-        execute.assert_called_once_with(
-            command,
-            {"confirmed": True},
-            context=context,
-            expected_publication_generation=generation,
-        )
+        assert execute == [
+            call(
+                command,
+                {"confirmed": True},
+                context=context,
+                expected_publication_generation=generation,
+            )
+        ]
         _assert_terminal(ctrl, "completed" if response.success else "failed")
 
         _answer_confirmation(ctrl, request)
@@ -2192,7 +2194,7 @@ class TestOnUserConfirmed:
                 request_id=request.request_id,
             )
         ]
-        execute.assert_called_once()
+        assert len(execute) == 1
         assert reads == [command]
         assert len(ctrl.observed.turn_finished) == 1
         assert len(ctrl.observed.processing_finished) == 1
@@ -2236,23 +2238,13 @@ class TestOnUserConfirmed:
         ctrl.pending_interactions.begin_workflow_handoff(request)
         ctrl.is_processing = True
 
-        _resolve_ui_handoff(
-            ctrl,
-            WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
-            request=request,
-        )
-
+        _resolve_ui_handoff(ctrl, WorkflowUiHandoffResolutionStatus.COMMAND_PENDING)
+        assert ctrl.is_processing
+        ctrl.reset_conversation()
         assert ctrl.pending_interactions.workflow_handoff is request
-        assert ctrl.is_processing is True
-        # The bounded session remains authoritative even if a stale UI
-        # projection incorrectly clears the legacy processing flag.
+        # Even a stale processing projection cannot bypass the pending interaction.
         ctrl.is_processing = False
-        ctrl.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=41, turn_id=41),
-                text="hello",
-            )
-        )
+        ctrl.handle_user_turn(turn_request("hello", generation=41, turn_id=41))
         assert not any(item["content"] == "hello" for item in ctrl.history)
         rejected = ctrl.observed.turn_finished[-1]
         assert rejected.turn_id == 41
@@ -2267,10 +2259,7 @@ class TestOnUserConfirmed:
         assert ctrl.pending_interactions.workflow_handoff is None
         assert ctrl.is_processing is False
         admitted = ctrl.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=42, turn_id=42),
-                text="hello",
-            )
+            turn_request("hello", generation=42, turn_id=42)
         )
         assert any(item["content"] == "hello" for item in ctrl.history)
         assert admitted.phase is AssistantTurnDeliveryPhase.ACCEPTED
@@ -2307,8 +2296,19 @@ class TestOnUserConfirmed:
         self, ctrl, status, history, terminal, summary, update
     ):
         ctrl.pending_interactions.begin_workflow_handoff(_epoch_handoff())
-        resolution = _resolve_ui_handoff(ctrl, status)
+        observed = []
 
+        def record(label):
+            observed.append((label, ctrl.pending_interactions.workflow_handoff))
+
+        ctrl.interaction_resolved.connect(lambda outcome: record("resolution"))
+        ctrl.activity_changed.connect(
+            lambda activity: record("idle")
+            if activity.phase is AssistantTurnActivityPhase.IDLE
+            else None
+        )
+        resolution = _resolve_ui_handoff(ctrl, status)
+        assert observed == [("resolution", None), ("idle", None)]
         assert ctrl.pending_interactions.workflow_handoff is None
         assert any(history in m["content"] for m in ctrl.history)
         if summary:
@@ -2318,31 +2318,6 @@ class TestOnUserConfirmed:
         ctrl.on_workflow_ui_handoff_resolved(resolution)
         _assert_terminal(ctrl, terminal)
         assert ctrl.pending_interactions.workflow_handoff is None
-
-    def test_ui_handoff_clears_pending_before_resolution_and_idle(self, ctrl):
-        request = _epoch_handoff()
-        ctrl.pending_interactions.begin_workflow_handoff(request)
-        observed: list[str] = []
-
-        def record_resolution(_outcome):
-            assert ctrl.pending_interactions.workflow_handoff is None
-            observed.append("resolution")
-
-        def record_activity(activity):
-            if activity.phase is AssistantTurnActivityPhase.IDLE:
-                assert ctrl.pending_interactions.workflow_handoff is None
-                observed.append("idle")
-
-        ctrl.interaction_resolved.connect(record_resolution)
-        ctrl.activity_changed.connect(record_activity)
-
-        _resolve_ui_handoff(
-            ctrl,
-            WorkflowUiHandoffResolutionStatus.COMPLETED,
-            request=request,
-        )
-
-        assert observed == ["resolution", "idle"]
 
     def test_ui_handoff_failure_cannot_consume_training_resource_receipt(self, ctrl):
         pending = _pending_training_resource_confirmation(ctrl)
@@ -2357,14 +2332,6 @@ class TestOnUserConfirmed:
         assert ctrl.pending_interactions.confirmation.decision is pending
         assert not ctrl.observed.turn_finished
         assert not ctrl.observed.processing_finished
-
-    def test_reset_conversation_cannot_clear_pending_workflow_handoff(self, ctrl):
-        request = _epoch_handoff()
-        ctrl.pending_interactions.begin_workflow_handoff(request)
-
-        ctrl.reset_conversation()
-
-        assert ctrl.pending_interactions.workflow_handoff is request
 
     def test_stop_cancels_pending_workflow_handoff_without_backend_execution(
         self,
@@ -2575,14 +2542,12 @@ class TestOnUserConfirmed:
             _assert_stale_confirmation(ctrl, request, current.generation)
             return
 
-        with patch.object(
-            ctrl._tool_execution_coordinator,
-            "execute",
-            return_value=_tool_outcome("Training stopped.", tool_name="stop_training"),
-        ) as execute:
-            _answer_confirmation(ctrl, request)
-        execute.assert_called_once()
-        assert execute.call_args.kwargs["context"] is original
+        attempts = _script_execution(
+            ctrl, _tool_outcome("Training stopped.", tool_name="stop_training")
+        )
+        _answer_confirmation(ctrl, request)
+        (attempt,) = attempts
+        assert attempt.kwargs["context"] is original
         _assert_terminal(ctrl, "completed")
 
     def test_reset_conversation_clears_pending(self, ctrl):
@@ -2777,7 +2742,8 @@ class TestProcessToolCallsConfirmation:
         _answer_confirmation(ctrl)
 
         assert reads == ["reset_preprocessing", "reset_preprocessing"]
-        execution_kwargs = execute.call_args.kwargs
+        (attempt,) = execute
+        execution_kwargs = attempt.kwargs
         assert execution_kwargs["context"] is current_context
         assert execution_kwargs["context"] is not prompt_context
         assert execution_kwargs["expected_publication_generation"] == 41
@@ -2872,12 +2838,14 @@ class TestProcessToolCallsConfirmation:
         )
 
         assert ctrl.pending_interactions.confirmation is None
-        execute.assert_called_once_with(
-            "apply_bandpass_filter",
-            {"low_freq": 4, "high_freq": 38},
-            context=context,
-            expected_publication_generation=None,
-        )
+        assert execute == [
+            call(
+                "apply_bandpass_filter",
+                {"low_freq": 4, "high_freq": 38},
+                context=context,
+                expected_publication_generation=None,
+            )
+        ]
         assert reads == ["apply_bandpass_filter"]
         _assert_terminal(ctrl, "completed")
 
@@ -2892,7 +2860,8 @@ class TestPipelineGate:
         service = get_application_service(study)
         empty = service.get_view_publication().state
         loaded = with_loaded_recording(empty)
-        service.state_snapshot.build = MagicMock(return_value=(loaded, ()))
+        publications = iter([(loaded, ())])
+        service.state_snapshot.build = lambda **kwargs: next(publications)
         service.get_state()
         published = service.get_view_publication()
         _use_execution_study(ctrl, study)
@@ -2905,7 +2874,8 @@ class TestPipelineGate:
             "apply_bandpass_filter"
         )
 
-        assert service.state_snapshot.build.call_count == 1
+        assert published.state == loaded
+        assert not list(publications)
         assert published.generation == 2
         assert loaded_context.state["active_dataset"]["has_raw_data"] is True
         assert loaded_context.availability.enabled is True

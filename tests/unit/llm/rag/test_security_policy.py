@@ -3,10 +3,10 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from qdrant_client import QdrantClient, models
 
 import XBrainLab.llm.rag.config as rag_config_module
 from XBrainLab.llm.rag.config import RAGConfig
@@ -128,44 +128,42 @@ def test_missing_embedding_cache_disables_rag_without_loading_or_raising(
 def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
     malicious_text: str,
     expected_drop: bool,
-    monkeypatch,
 ) -> None:
-    point = SimpleNamespace(
-        id="candidate",
-        score=0.9,
-        payload={
-            "page_content": malicious_text,
-            "metadata": {
-                "id": "gold-17",
-                "category": "dataset",
-                "source_text": malicious_text,
-                "proposal": {
-                    "tool_name": "import_eeg_data",
-                    "parameters": {},
-                },
-            },
-        },
-    )
-    retriever = RAGRetriever(dense_only=True)
     queries = []
 
-    def query_points(*, query, **_options):
-        queries.append(query)
-        return SimpleNamespace(points=[point])
+    class QueryEmbedding(DeterministicEmbeddings):
+        def embed_query(self, text):
+            queries.append(text)
+            return [0.1]
 
-    def embed_query(text):
-        assert text == "show dataset information"
-        return [0.1]
-
-    monkeypatch.setattr(
-        retriever, "embeddings", SimpleNamespace(embed_query=embed_query)
-    )
-    monkeypatch.setattr(retriever, "client", SimpleNamespace(query_points=query_points))
-    result = retriever.get_similar_examples(
-        "show dataset information",
-        allowed_tool_names=frozenset({"import_eeg_data"}),
-    )
-    assert queries == [[0.1]]
+    retriever = RAGRetriever(dense_only=True)
+    retriever.embeddings = QueryEmbedding()
+    client = retriever.client = QdrantClient(":memory:")
+    try:
+        client.create_collection(
+            RAGConfig.COLLECTION_NAME,
+            vectors_config=models.VectorParams(size=1, distance=models.Distance.COSINE),
+        )
+        metadata = {
+            "id": "gold-17",
+            "category": "dataset",
+            "source_text": malicious_text,
+            "decision_name": "import_eeg_data",
+            "proposal": {"tool_name": "import_eeg_data", "parameters": {}},
+        }
+        point = models.PointStruct(
+            id=17,
+            vector=[0.1],
+            payload={"page_content": malicious_text, "metadata": metadata},
+        )
+        client.upsert(RAGConfig.COLLECTION_NAME, points=[point])
+        result = retriever.get_similar_examples(
+            "show dataset information",
+            allowed_tool_names=frozenset({"import_eeg_data"}),
+        )
+    finally:
+        retriever.close()
+    assert queries == ["show dataset information"]
     if expected_drop:
         assert result == ""
         return

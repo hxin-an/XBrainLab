@@ -33,3 +33,43 @@ def safe_cpu_model_load_ram(monkeypatch):
             }
         ),
     )
+
+
+@pytest.fixture
+def materialization(monkeypatch, safe_cpu_model_load_ram):
+    """Exercise model loading without allocating GPU memory or reading weights."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+    import transformers
+
+    model = Mock(spec=["to"])
+    tokenizer = object()
+    loads = []
+
+    def load(kind, result):
+        def from_pretrained(model_id, **options):
+            loads.append((kind, model_id, options))
+            return result
+
+        return from_pretrained
+
+    probe = Mock(return_value=object())
+    quantization = Mock()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "zeros", probe)
+    monkeypatch.setattr(transformers, "BitsAndBytesConfig", quantization)
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", load("tokenizer", tokenizer)
+    )
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM, "from_pretrained", load("model", model)
+    )
+    return SimpleNamespace(
+        loads=loads,
+        model=model,
+        tokenizer=tokenizer,
+        probe=probe,
+        quantization=quantization,
+    )

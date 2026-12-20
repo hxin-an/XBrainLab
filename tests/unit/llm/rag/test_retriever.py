@@ -3,7 +3,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from qdrant_client import QdrantClient
@@ -20,8 +20,17 @@ from .support import DeterministicEmbeddings, write_embedding_snapshot
 def mock_retriever():
     """Query-only tests supply deterministic hits without a model or disk index."""
     retriever = RAGRetriever()
-    retriever.client = MagicMock()
-    retriever.embeddings = MagicMock()
+
+    class QueryClient(_ObservedClient):
+        points = ()
+        queries = 0
+
+        def query_points(self, **kwargs):
+            self.queries += 1
+            return SimpleNamespace(points=self.points)
+
+    retriever.client = QueryClient(":memory:")
+    retriever.embeddings = DeterministicEmbeddings()
     retriever.bm25_index = BM25Index()
     retriever.is_initialized = True
     yield retriever
@@ -48,7 +57,7 @@ def _point(point_id, score, content, metadata):
 
 
 def test_get_similar_examples_success(mock_retriever):
-    mock_retriever.client.query_points.return_value.points = [
+    mock_retriever.client.points = [
         _point(
             "example",
             0.95,
@@ -79,7 +88,7 @@ def test_get_similar_examples_success(mock_retriever):
 
 
 def test_get_similar_examples_empty(mock_retriever):
-    mock_retriever.client.query_points.return_value.points = []
+    mock_retriever.client.points = []
     assert mock_retriever.get_similar_examples("query") == ""
 
 
@@ -94,8 +103,9 @@ class _ObservedClient(QdrantClient):
 
 
 @pytest.fixture
-def offline_index(tmp_path, monkeypatch):
+def offline_index(tmp_path_factory, monkeypatch):
     """Use a real pinned snapshot layout, local Qdrant and deterministic vectors."""
+    tmp_path = tmp_path_factory.mktemp("rag")
     monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(tmp_path / "rag"))
     write_embedding_snapshot(tmp_path / "rag" / "models")
     assert RAGConfig.embedding_cache_ready()
@@ -192,9 +202,7 @@ def _low_score(content):
 
 
 def test_raw_semantic_score_below_threshold_is_not_injected(mock_retriever):
-    mock_retriever.client.query_points.return_value.points = [
-        _low_score("start training")
-    ]
+    mock_retriever.client.points = [_low_score("start training")]
     result = mock_retriever.get_similar_examples(
         "inspect this unrelated recording",
         allowed_tool_names=frozenset({"start_training"}),
@@ -205,18 +213,13 @@ def test_raw_semantic_score_below_threshold_is_not_injected(mock_retriever):
 
 @pytest.mark.parametrize("dense_present", [False, True])
 def test_sparse_can_recall_without_dense_admission(mock_retriever, dense_present):
-    mock_retriever.client.query_points.return_value.points = (
+    mock_retriever.client.points = (
         [_low_score("start training with EEGNet")] if dense_present else []
     )
-    mock_retriever.bm25_index = MagicMock()
-    mock_retriever.bm25_index.query.return_value = [
-        (
-            8.0,
-            "bm25-match",
-            "start training with EEGNet",
-            _metadata("bm25-match", text="start training with EEGNet"),
-        )
-    ]
+    text = "start training with EEGNet"
+    mock_retriever.bm25_index.add_document(
+        "bm25-match", text, _metadata("bm25-match", text=text)
+    )
 
     result = mock_retriever.get_similar_examples(
         "start training with EEGNet",
@@ -230,8 +233,7 @@ def test_rrf_promotes_shared_identity_and_uses_only_admitted_branch_ranks(
     mock_retriever,
 ):
     retriever = mock_retriever
-    retriever.embeddings.embed_query.return_value = [0.1, 0.2, 0.3]
-    retriever.client.query_points.return_value.points = [
+    retriever.client.points = [
         _point(
             "semantic-first",
             0.9,
@@ -278,7 +280,7 @@ def test_rrf_promotes_shared_identity_and_uses_only_admitted_branch_ranks(
 
 
 def test_retriever_filters_examples_to_request_scoped_tools(mock_retriever):
-    mock_retriever.client.query_points.return_value.points = [
+    mock_retriever.client.points = [
         _point("browse", 0.95, "List the files", _metadata("browse", "list_files")),
         _point("scan", 0.8, "Scan the source", _metadata("scan", "import_eeg_data")),
     ]
@@ -292,7 +294,7 @@ def test_retriever_filters_examples_to_request_scoped_tools(mock_retriever):
 
 
 def test_rrf_deduplicates_by_example_id_and_breaks_ties_stably(mock_retriever):
-    mock_retriever.client.query_points.return_value.points = [
+    mock_retriever.client.points = [
         _point(point_id, 0.9, f"Example {example_id}", _metadata(example_id))
         for point_id, example_id in [(99, "z"), (21, "a"), (22, "a")]
     ]
@@ -302,16 +304,19 @@ def test_rrf_deduplicates_by_example_id_and_breaks_ties_stably(mock_retriever):
 
 @pytest.mark.parametrize("missing", [False, True])
 def test_sparse_failure_never_falls_back_to_available_dense_result(
-    mock_retriever, missing
+    mock_retriever, missing, monkeypatch
 ):
-    mock_retriever.client.query_points.return_value.points = [
+    mock_retriever.client.points = [
         _point(1, 0.9, "Start training.", _metadata("dense"))
     ]
     if missing:
         mock_retriever.bm25_index = None
     else:
-        mock_retriever.bm25_index = MagicMock()
-        mock_retriever.bm25_index.query.side_effect = RuntimeError("sparse failed")
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("sparse failed")
+
+        monkeypatch.setattr(mock_retriever.bm25_index, "query", fail)
     with pytest.raises(RuntimeError, match=r"BM25|sparse"):
         mock_retriever.get_similar_examples("training")
     assert mock_retriever._active_operations == 0
@@ -319,10 +324,16 @@ def test_sparse_failure_never_falls_back_to_available_dense_result(
 
 def test_explicit_dense_only_does_not_query_sparse(mock_retriever):
     mock_retriever.dense_only = True
-    mock_retriever.bm25_index = MagicMock()
-    mock_retriever.client.query_points.return_value.points = []
-    assert mock_retriever.get_similar_examples("training") == ""
-    mock_retriever.bm25_index.query.assert_not_called()
+    mock_retriever.bm25_index.add_document(
+        "match", "start training with EEGNet", _metadata("match")
+    )
+    assert mock_retriever.bm25_index.query("start training with EEGNet")
+    with patch.object(
+        mock_retriever.bm25_index,
+        "query",
+        side_effect=AssertionError("unexpected sparse query"),
+    ):
+        assert mock_retriever.get_similar_examples("start training with EEGNet") == ""
 
 
 def test_initialize_failure_remains_unavailable_and_closes_created_client(
@@ -352,14 +363,18 @@ def test_initialize_failure_remains_unavailable_and_closes_created_client(
 def test_retrieval_failure_propagates_and_releases_lifecycle_lease(mock_retriever):
     retriever = mock_retriever
     client = retriever.client
-    retriever.embeddings.embed_query.side_effect = RuntimeError("embedding failed")
+
+    def fail(query):
+        raise RuntimeError("embedding failed")
+
+    retriever.embeddings.embed_query = fail
     with pytest.raises(RuntimeError, match="embedding failed"):
         retriever.get_similar_examples("inspect the dataset")
 
     assert retriever._active_operations == 0
-    client.query_points.assert_not_called()
+    assert client.queries == 0
     retriever.close()
-    client.close.assert_called_once_with()
+    assert client.close_count == 1
 
 
 def test_close_fences_in_flight_initialize_and_prevents_resource_republish(
@@ -452,7 +467,7 @@ def test_close_fences_work_and_only_last_reader_releases_client(mock_retriever):
         return [0.1, 0.2]
 
     client = mock_retriever.client
-    mock_retriever.embeddings.embed_query.side_effect = embed
+    mock_retriever.embeddings.embed_query = embed
 
     def retrieve(query):
         results.append(mock_retriever.get_similar_examples(query))
@@ -472,7 +487,7 @@ def test_close_fences_work_and_only_last_reader_releases_client(mock_retriever):
         first.join(timeout=2)
         assert not first.is_alive()
         mock_retriever.close()
-        client.close.assert_not_called()
+        assert client.close_count == 0
     finally:
         for release in releases:
             release.set()
@@ -480,18 +495,14 @@ def test_close_fences_work_and_only_last_reader_releases_client(mock_retriever):
         last.join(timeout=2)
     assert not last.is_alive()
     assert results == ["", ""]
-    client.query_points.assert_not_called()
-    client.close.assert_called_once_with()
+    assert client.queries == 0
+    assert client.close_count == 1
 
 
-def test_close_rejects_new_retrieval_without_querying_detached_resources():
-    client = MagicMock()
-    retriever = RAGRetriever()
-    retriever.client = client
-    retriever.embeddings = MagicMock()
-    retriever.is_initialized = True
-
-    retriever.close()
-
-    assert retriever.get_similar_examples("query") == ""
-    client.query_points.assert_not_called()
+def test_close_rejects_new_retrieval_without_querying_detached_resources(
+    mock_retriever,
+):
+    client = mock_retriever.client
+    mock_retriever.close()
+    assert mock_retriever.get_similar_examples("query") == ""
+    assert client.queries == 0 and client.close_count == 1

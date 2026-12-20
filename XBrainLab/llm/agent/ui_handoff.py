@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from uuid import uuid4
 
@@ -107,6 +107,16 @@ def _normalize_handoff(
     contract: str,
 ) -> None:
     """Keep the correlation fields identical on both sides of the handoff."""
+    _require_typed_enum(
+        handoff.command, CommandName, contract=contract, field_name="command"
+    )
+    if isinstance(handoff, WorkflowUiHandoffResolution):
+        _require_typed_enum(
+            handoff.status,
+            WorkflowUiHandoffResolutionStatus,
+            contract=contract,
+            field_name="status",
+        )
     prefix = f"Workflow UI handoff {contract}"
     if type(handoff.request_id) is not str:
         raise TypeError(f"{prefix} request id must be a string.")
@@ -329,12 +339,6 @@ class WorkflowUiHandoffRequest:
             contract="request",
             field_name="kind",
         )
-        _require_typed_enum(
-            self.command,
-            CommandName,
-            contract="request",
-            field_name="command",
-        )
         _normalize_handoff(self, contract="request")
 
     @property
@@ -423,18 +427,6 @@ class WorkflowUiHandoffResolution:
     message: str = ""
 
     def __post_init__(self) -> None:
-        _require_typed_enum(
-            self.command,
-            CommandName,
-            contract="resolution",
-            field_name="command",
-        )
-        _require_typed_enum(
-            self.status,
-            WorkflowUiHandoffResolutionStatus,
-            contract="resolution",
-            field_name="status",
-        )
         _normalize_handoff(self, contract="resolution")
 
     @property
@@ -476,12 +468,9 @@ class WorkflowUiHandoffResolution:
 
     def delivery_failed(self, message: str) -> WorkflowUiHandoffResolution:
         """Return a correlated failure when terminal transport rejects delivery."""
-        return WorkflowUiHandoffResolution(
-            request_id=self.request_id,
-            command=self.command,
+        return replace(
+            self,
             status=WorkflowUiHandoffResolutionStatus.FAILED,
-            tool_name=self.tool_name,
-            decision_fields=self.decision_fields,
             message=" ".join(str(message or "").split()),
         )
 
