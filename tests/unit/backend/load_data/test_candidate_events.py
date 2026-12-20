@@ -7,10 +7,10 @@ import pytest
 from tests.unit.backend.load_data.candidate_fixtures import (
     _candidate,
     _recordings,
-    _scan,
 )
 from tests.unit.backend.load_data.interpretation_fixtures import (
     eeg_signal,
+    write_brainvision_fixture,
 )
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.application.epoch_handoff import build_epoch_handoff
@@ -27,14 +27,6 @@ from XBrainLab.backend.load_data.review import (
 from XBrainLab.backend.load_data.scan import ScanResult
 
 
-def _gdf_scan(label_path: Path) -> ScanResult:
-    return _scan(
-        eeg_files=["/data/A01T.gdf"],
-        label_carriers=[str(label_path)],
-        bids={"is_bids": False, "events_files": []},
-    )
-
-
 def test_build_interpretation_candidate_uses_inside_eeg_labels_instead_of_carrier(
     tmp_path,
     monkeypatch,
@@ -46,12 +38,7 @@ def test_build_interpretation_candidate_uses_inside_eeg_labels_instead_of_carrie
     )
 
     candidate = _candidate(
-        _scan(
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[str(events)],
-            label_carrier_sources={str(events): "auto"},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        _recordings("/data/A01T.gdf", labels=[events]),
         choices={
             "label_carrier": "embedded_events",
             "label_carrier_choices": {
@@ -98,12 +85,7 @@ def test_explicit_empty_internal_label_selection_does_not_restore_suggestions(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-empty-labels",
-        scan=_scan(
-            eeg_files=["/data/tutorial.set"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_recordings("/data/tutorial.set"),
         choices={
             "label_carrier": "embedded_events",
             "internal_event_selection": {
@@ -269,14 +251,7 @@ def test_build_interpretation_candidate_uses_per_file_internal_event_evidence(
         observed.add(Path(path).name)
         counts = {"768": 72, "769": 36, "770": 36, "1023": 2, "32766": 1}
         if Path(path).name != "A03T.gdf":
-            counts = {
-                "768": 108,
-                "769": 36,
-                "770": 36,
-                "772": 36,
-                "1023": 2,
-                "32766": 1,
-            }
+            counts.update({"768": 108, "772": 36})
         return {
             "events": {
                 code: {"count": count, "description": code}
@@ -335,7 +310,7 @@ def _event_order_candidate(
     stub_internal_event_counts(monkeypatch, counts, descriptions=descriptions)
     choice = {"label_field": "classlabel", "placement_method": "eeg_event", **selection}
     return _candidate(
-        _gdf_scan(label_path),
+        _recordings("/data/A01T.gdf", labels=[label_path]),
         choices={"label_carrier_choices": {str(label_path): choice}},
     )
 
@@ -416,11 +391,7 @@ def _review_event_code_table(tmp_path, *, rows, codes):
     labels.write_text("event_code\tcondition\n" + rows, encoding="utf-8")
     eeg = _annotated_fif(tmp_path, codes)
     candidate = _candidate(
-        _scan(
-            eeg_files=[str(eeg)],
-            label_carriers=[str(labels)],
-            bids={"is_bids": False, "events_files": []},
-        ),
+        _recordings(eeg, labels=[labels]),
         choices={
             "label_carrier_choices": {
                 str(labels): {
@@ -513,12 +484,10 @@ def test_build_interpretation_candidate_defaults_marker_table_to_event_code_plac
         descriptions={"31": "target marker", "32": "nontarget marker"},
     )
     candidate = _candidate(
-        _scan(
-            source_kind="folder",
-            eeg_files=["/data/sub-01.gdf"],
-            label_carriers=[str(labels)],
+        _recordings(
+            "/data/sub-01.gdf",
+            labels=[labels],
             label_carrier_sources={str(labels): "user_added"},
-            bids={"is_bids": False, "events_files": []},
         ),
     )
 
@@ -600,20 +569,22 @@ def test_build_interpretation_candidate_keeps_response_and_comment_events_out_of
 
 
 def test_brainvision_internal_event_spacing_survives_review_and_usable_class_count(
-    monkeypatch,
+    tmp_path,
 ):
-    marker_counts = {
-        "Stimulus/S  1": 240,
-        "Stimulus/S  2": 60,
-    }
-    stub_internal_event_counts(monkeypatch, marker_counts)
+    header, _, marker = write_brainvision_fixture(tmp_path)
+    eeg = header.rename(tmp_path / "sub-01_task-ERP_eeg.vhdr")
+    with marker.open("a", encoding="utf-8") as handle:
+        for sample in range(1, 301):
+            code = 2 if sample % 5 == 0 else 1
+            handle.write(f"Mk{sample}=Stimulus,S  {code},{sample},1,0\n")
+    marker_counts = {"Stimulus/S  1": 240, "Stimulus/S  2": 60}
     class_map = {
         "Stimulus/S  1": "NonTarget",
         "Stimulus/S  2": "Target",
     }
 
     candidate = _candidate(
-        _recordings("/data/sub-01_task-ERP_eeg.vhdr", source_kind="file"),
+        ScanResult("scan", str(eeg), source_kind="file", eeg_files=[str(eeg)]),
         choices={
             "label_carrier": "embedded_events",
             "class_map": class_map,
@@ -634,22 +605,17 @@ def test_brainvision_internal_event_spacing_survives_review_and_usable_class_cou
     assert observed_counts == marker_counts
     assert candidate.internal_event_selection["label_event_counts"] == marker_counts
 
-    applied = AppliedInterpretation(
+    decision = validate_interpretation_candidate(candidate)
+    assert not decision.blocked_reasons
+    applied = AppliedInterpretation.from_candidate(
         interpretation_id="interpretation-1",
-        candidate_id=candidate.candidate_id,
-        source_path=candidate.source_path,
-        source_kind=candidate.source_kind,
-        loaded_files=list(candidate.selected_eeg_files),
-        event_roles=dict(candidate.event_roles),
-        class_map=dict(candidate.class_map),
-        internal_event_selection=dict(candidate.internal_event_selection),
-        run_event_mappings={
-            key: dict(mapping) for key, mapping in candidate.run_event_mappings.items()
-        },
+        candidate=candidate,
+        decision=decision,
+        loaded_files=candidate.selected_eeg_files,
     )
-
     handoff = build_epoch_handoff(None, applied)
 
+    assert "bids" not in handoff
     assert handoff["default_epoch_events"] == list(marker_counts)
     assert handoff["event_label_aliases"] == class_map
     assert handoff["usable_class_labels"] == ["NonTarget", "Target"]

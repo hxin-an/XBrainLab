@@ -3,14 +3,9 @@ from typing import Any
 
 import pytest
 
-from tests.unit.backend.load_data.interpretation_fixtures import (
-    metadata_field as _field,
-)
+from tests.unit.backend.load_data.candidate_fixtures import _mi_metadata
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
-)
-from XBrainLab.backend.load_data.metadata import (
-    FileMetadataResolution,
 )
 from XBrainLab.backend.load_data.recipe import ImportRecipe
 from XBrainLab.backend.load_data.review import (
@@ -33,15 +28,7 @@ def _candidate(**overrides) -> InterpretationCandidate:
         "label_sources": [],
         "label_carriers": ["/data/events.tsv"],
         "label_carrier_plan": [{"name": "events.tsv"}],
-        "metadata": [
-            FileMetadataResolution(
-                file="/data/sub-01.fif",
-                subject=_field("subject", "01"),
-                session=_field("session", "01"),
-                task=_field("task", "mi"),
-                run=_field("run", "1"),
-            )
-        ],
+        "metadata": [_mi_metadata("/data/sub-01.fif", "01")],
         "format_capabilities": [{"format": "MNE FIF"}],
         "warnings": ["Review labels."],
         "confirmation_items": ["Confirm label carrier."],
@@ -104,6 +91,20 @@ def test_build_interpretation_preview_serializes_review_payload():
         "target_step": "Match Labels",
         "severity": "warning",
     } in preview.action_items
+
+
+def test_combined_preview_keeps_its_own_copy_of_review_actions():
+    candidate = _candidate()
+    preview = build_interpretation_preview(preview_id="preview-1", candidate=candidate)
+    decision = validate_interpretation_candidate(
+        candidate, recheck_content_identity=False
+    )
+    combined = build_interpretation_preview(
+        preview_id="preview-1", candidate=candidate, decision=decision
+    )
+    assert combined == preview
+    combined.action_items[0]["issue"] = "edited in preview"
+    assert decision.action_items == preview.action_items
 
 
 def test_build_interpretation_preview_describes_selected_file_scope():

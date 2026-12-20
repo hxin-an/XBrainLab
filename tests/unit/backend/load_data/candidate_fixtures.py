@@ -1,6 +1,4 @@
-"""Shared fixtures for candidate."""
-
-from pathlib import Path
+"""Construct scan inputs with paired recording, metadata and carrier paths."""
 
 from tests.unit.backend.load_data.interpretation_fixtures import (
     metadata_field as _field,
@@ -15,15 +13,6 @@ from XBrainLab.backend.load_data.metadata import (
 from XBrainLab.backend.load_data.scan import ScanResult
 
 
-def _class_value_decision(class_name: str) -> dict[str, object]:
-    return {
-        "role": "stimulus",
-        "keep_event": True,
-        "use_as_class": True,
-        "class_name": class_name,
-    }
-
-
 def _mi_metadata(file: str, subject: str | None = None) -> FileMetadataResolution:
     return FileMetadataResolution(
         file=file,
@@ -34,17 +23,21 @@ def _mi_metadata(file: str, subject: str | None = None) -> FileMetadataResolutio
     )
 
 
-def _scan(**overrides) -> ScanResult:
+def _scan(
+    *, label_carriers=("/data/sub-01_task-mi_events.tsv",), **overrides
+) -> ScanResult:
+    """Derive consistent default carrier origins and BIDS events from the same paths."""
+    paths = list(map(str, label_carriers))
     data = {
         "scan_id": "scan-1",
         "source_path": "/data",
         "source_kind": "bids",
         "eeg_files": ["/data/sub-01_task-mi_raw.fif"],
-        "label_carriers": ["/data/sub-01_task-mi_events.tsv"],
+        "label_carriers": paths,
         "label_sources": [],
-        "label_carrier_sources": {"/data/sub-01_task-mi_events.tsv": "auto"},
+        "label_carrier_sources": dict.fromkeys(paths, "auto"),
         "metadata": [_mi_metadata("/data/sub-01_task-mi_raw.fif")],
-        "bids": {"is_bids": True, "events_files": ["/data/sub-01_task-mi_events.tsv"]},
+        "bids": {"is_bids": True, "events_files": paths.copy()},
         "format_capabilities": [{"format": "MNE FIF", "status": "supported"}],
         "warnings": ["Review external labels."],
         "blocked_reasons": [],
@@ -60,12 +53,10 @@ def _candidate(scan: ScanResult, **options) -> InterpretationCandidate:
 
 
 def _recordings(*files, labels=(), source_kind="folder", **overrides):
-    paths = list(map(str, labels))
     return _scan(
         source_kind=source_kind,
         eeg_files=list(map(str, files)),
-        label_carriers=paths,
-        label_carrier_sources=dict.fromkeys(paths, "auto"),
+        label_carriers=labels,
         bids=overrides.pop("bids", {"is_bids": False, "events_files": []}),
         **overrides,
     )
@@ -91,15 +82,6 @@ def _bids_runs(layout, *, selected_scope=None, **overrides):
     return _scan(
         eeg_files=[row["file"] for row in layout],
         label_carriers=events.copy(),
-        label_carrier_sources=dict.fromkeys(events, "auto"),
         bids=bids,
-        **overrides,
-    )
-
-
-def _events_scan(events: Path, **overrides) -> ScanResult:
-    return _scan(
-        label_carriers=[str(events)],
-        bids={"is_bids": True, "events_files": [str(events)]},
         **overrides,
     )

@@ -25,6 +25,13 @@ from XBrainLab.backend.load_data.recipe import (
 from XBrainLab.backend.load_data.scan import ScanResult
 
 
+def _roundtrip(target, recipe):
+    recipe.write_json(str(target))
+    assert target.stat().st_size <= IMPORT_RECIPE_MAX_BYTES
+    assert target.read_bytes().endswith(b"\n")
+    return load_import_recipe(str(target))
+
+
 @pytest.mark.parametrize("names", [{" 12 ": "A"}, {"12": "A", " 12 ": "B"}])
 def test_replayed_class_keys_are_not_silently_merged(monkeypatch, names):
     stub_internal_event_counts(monkeypatch, {"12": 4})
@@ -150,10 +157,7 @@ def test_build_import_recipe_preserves_applied_trace_and_writes_json(
         warnings=["Review labels."],
     )
     target = tmp_path / "recipe.json"
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
-
-    assert target.read_bytes().endswith(b"\n")
+    loaded = _roundtrip(target, recipe)
     _assert_labels_skipped(loaded)
     assert loaded.recipe_trace == ["scan", "apply", "recipe:recipe-1"]
     assert loaded.warnings == ["Review labels."]
@@ -193,19 +197,12 @@ def test_recipe_preserves_reviewed_label_content_identity(tmp_path):
         loaded_files=["/data/sample.fif"],
         label_sources=["/data"],
         label_carriers=["/data/events.tsv"],
-        bids={},
         label_carrier_plan=[{"path": "/data/events.tsv"}],
-        metadata=[],
-        format_capabilities=[],
-        skip_labels=False,
         label_carrier="external_files",
-        excluded_label_carriers=[],
         validation_decision="needs_confirmation",
         confirmations=["Confirm labels."],
         event_roles={"trial_type": "class label"},
         class_map={"left": "Left"},
-        internal_event_selection={},
-        run_event_mappings={},
         label_imports=[{"status": "applied"}],
         recipe_trace=["content:scope-digest", "applied:interp-identity"],
     )
@@ -217,8 +214,7 @@ def test_recipe_preserves_reviewed_label_content_identity(tmp_path):
         content_identity=content_identity,
     )
     target = tmp_path / "identity-recipe.json"
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
+    loaded = _roundtrip(target, recipe)
 
     assert loaded.content_identity == content_identity
     assert loaded.recipe_trace == [
@@ -303,10 +299,7 @@ def test_recipe_bounds_derived_placement_evidence_but_replays_literal_values(
     )
     target = tmp_path / "large-preview.json"
 
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
-
-    assert target.stat().st_size <= IMPORT_RECIPE_MAX_BYTES
+    loaded = _roundtrip(target, recipe)
     [plan] = loaded.label_carrier_plan
     review = plan["placement_reviews"]["event_code"]
     assert review["code_mapping_count"] == mapping_count
@@ -364,10 +357,7 @@ def test_recipe_dense_timing_stats_roundtrip_preserves_choices(tmp_path, stats_k
     original_choices = choices_from_import_recipe(recipe)
     target = tmp_path / "dense-timing.json"
 
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
-
-    assert target.stat().st_size <= IMPORT_RECIPE_MAX_BYTES
+    loaded = _roundtrip(target, recipe)
     assert choices_from_import_recipe(loaded) == original_choices
     assert loaded.content_identity == recipe.content_identity
     assert loaded.label_carrier_plan[0][stats_key] == {
@@ -551,9 +541,7 @@ def test_recipe_roundtrip_retains_sample_coordinate_contract(tmp_path, base, ori
         ],
     )
     target = tmp_path / "recipe.json"
-    recipe.write_json(str(target))
-
-    choices = choices_from_import_recipe(load_import_recipe(str(target)))
+    choices = choices_from_import_recipe(_roundtrip(target, recipe))
 
     carrier = choices["label_carrier_choices"]["/data/events.tsv"]
     assert carrier["sample_index_base"] == base

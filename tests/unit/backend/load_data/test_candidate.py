@@ -4,11 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.load_data.candidate_fixtures import (
     _bids_runs,
     _candidate,
-    _class_value_decision,
-    _events_scan,
     _mi_run,
     _recordings,
     _scan,
@@ -16,9 +15,7 @@ from tests.unit.backend.load_data.candidate_fixtures import (
 from tests.unit.backend.load_data.interpretation_fixtures import (
     write_bids_levels,
 )
-from XBrainLab.backend.load_data import (
-    internal_events as data_interpretation_internal_events,
-)
+from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
     build_interpretation_candidate,
@@ -35,7 +32,7 @@ def test_build_interpretation_candidate_applies_user_choices_and_recipe_trace(
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
     candidate = _candidate(
-        _events_scan(events, label_carrier_sources={str(events): "auto"}),
+        _scan(label_carriers=[events]),
         choices={
             "metadata_overrides": {
                 "sub-01_task-mi_raw.fif": {"subject": "S01"},
@@ -44,9 +41,7 @@ def test_build_interpretation_candidate_applies_user_choices_and_recipe_trace(
             "label_carrier_choices": {
                 str(events): {
                     "label_field": "trial_type",
-                    "value_decisions": {
-                        "left": _class_value_decision("0"),
-                    },
+                    "value_decisions": class_value_decisions({"left": "0"}),
                 },
             },
         },
@@ -213,7 +208,7 @@ def test_build_interpretation_candidate_blocks_unresolved_bids_label_values(tmp_
     )
 
     candidate = _candidate(
-        _events_scan(events),
+        _scan(label_carriers=[events]),
     )
 
     assert candidate.label_carrier_plan[0]["selected_label_field"] == "trial_type"
@@ -236,10 +231,6 @@ def test_build_interpretation_candidate_excludes_removed_label_carrier(tmp_path)
     candidate = _candidate(
         _scan(
             label_carriers=[str(removed), str(kept)],
-            label_carrier_sources={
-                str(removed): "auto",
-                str(kept): "auto",
-            },
             bids={"is_bids": False, "events_files": []},
         ),
         choices={"excluded_label_carriers": [str(removed)]},
@@ -261,7 +252,6 @@ def test_excluded_label_carrier_full_path_does_not_remove_duplicate_basename(
     second.write_text("label\nright\n", encoding="utf-8")
     scan = _scan(
         label_carriers=[str(first), str(second)],
-        label_carrier_sources={str(first): "auto", str(second): "auto"},
         bids={"is_bids": False, "events_files": []},
     )
 
@@ -284,7 +274,7 @@ def test_build_interpretation_candidate_uses_bids_levels_as_suggestions_only(tmp
     events = write_bids_levels(tmp_path)
 
     candidate = _candidate(
-        _events_scan(events),
+        _scan(label_carriers=[events]),
     )
 
     assert candidate.class_map == {}
@@ -305,7 +295,7 @@ def test_build_interpretation_candidate_surfaces_bids_events_review_items(tmp_pa
     )
 
     candidate = _candidate(
-        _events_scan(events),
+        _scan(label_carriers=[events]),
     )
 
     plan = candidate.label_carrier_plan[0]
@@ -371,16 +361,10 @@ def test_external_mat_decisions_do_not_require_internal_event_roles(
 
     label_path = tmp_path / "A01T.mat"
     savemat(label_path, {"classlabel": [1, 2, 1, 2]})
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 4, "description": "trial start"},
-                "769": {"count": 2, "description": "left"},
-                "770": {"count": 2, "description": "right"},
-            }
-        },
+    stub_internal_event_counts(
+        monkeypatch,
+        {"768": 4, "769": 2, "770": 2},
+        descriptions={"768": "trial start", "769": "left", "770": "right"},
     )
     scan = _recordings("/data/A01T.gdf", labels=[label_path], metadata=[])
 
@@ -389,10 +373,9 @@ def test_external_mat_decisions_do_not_require_internal_event_roles(
             "label_field": "classlabel",
             "anchor": "768",
             "placement_method": "eeg_event",
-            "value_decisions": {
-                "1": _class_value_decision("left hand"),
-                "2": _class_value_decision(second_class),
-            },
+            "value_decisions": class_value_decisions(
+                {"1": "left hand", "2": second_class}
+            ),
         }
         return build_interpretation_candidate(
             candidate_id=candidate_id,
@@ -439,7 +422,7 @@ def _interval_candidate(tmp_path, second_onset, candidate_id):
 
     return build_interpretation_candidate(
         candidate_id=candidate_id,
-        scan=_events_scan(events),
+        scan=_scan(label_carriers=[events]),
         choices={
             "label_carrier_choices": {
                 str(events): {
@@ -489,8 +472,6 @@ def test_build_interpretation_candidate_blocks_empty_selection():
         _scan(
             eeg_files=[],
             label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": True, "events_files": []},
         ),
         choices={"selected_eeg_files": []},
     )
@@ -504,8 +485,6 @@ def test_build_interpretation_candidate_blocks_selected_files_missing_from_scan(
         _scan(
             eeg_files=["/data/sub-01_task-mi_raw.fif"],
             label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": True, "events_files": []},
         ),
         choices={
             "recipe_id": "recipe-1",
@@ -522,34 +501,31 @@ def test_build_interpretation_candidate_blocks_selected_files_missing_from_scan(
     )
 
 
-def test_build_interpretation_candidate_preserves_user_added_label_sources(tmp_path):
+@pytest.mark.parametrize("explicit_auto", [False, True])
+def test_build_interpretation_candidate_preserves_user_added_label_sources(
+    tmp_path, explicit_auto
+):
     auto_events = tmp_path / "sub-01_task-mi_events.tsv"
     external_dir = tmp_path / "external"
     external_dir.mkdir()
     external_labels = external_dir / "sub-01_task-mi_labels.tsv"
     auto_events.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
     external_labels.write_text("onset\tlabel\n0\tleft\n", encoding="utf-8")
+    sources = {str(external_labels): str(external_dir)}
+    if explicit_auto:
+        sources[str(auto_events)] = "auto"
     candidate = _candidate(
         _scan(
-            label_carriers=[
-                str(auto_events),
-                str(external_labels),
-            ],
+            label_carriers=[str(auto_events), str(external_labels)],
             label_sources=[str(external_dir)],
-            label_carrier_sources={
-                str(auto_events): "auto",
-                str(external_labels): str(external_dir),
-            },
-            bids={
-                "is_bids": True,
-                "events_files": [str(auto_events), str(external_labels)],
-            },
+            label_carrier_sources=sources,
         ),
     )
 
     plans = {item["path"]: item for item in candidate.label_carrier_plan}
 
     assert candidate.label_sources == [str(external_dir)]
-    assert plans[str(auto_events)]["source_kind"] == ("auto_discovered")
+    assert plans[str(auto_events)]["source_kind"] == "auto_discovered"
+    assert plans[str(auto_events)]["source_location"] == ""
     assert plans[str(external_labels)]["source_kind"] == "user_added"
     assert plans[str(external_labels)]["source_location"] == str(external_dir)

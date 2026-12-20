@@ -5,11 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.load_data.candidate_fixtures import (
     _bids_runs,
     _candidate,
-    _class_value_decision,
-    _events_scan,
     _mi_metadata,
     _mi_run,
     _recordings,
@@ -483,7 +482,7 @@ def test_build_interpretation_candidate_blocks_required_label_carriers_missing_f
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
     candidate = _candidate(
-        _events_scan(events, label_carrier_sources={str(events): "auto"}),
+        _scan(label_carriers=[events]),
         choices={
             "recipe_id": "recipe-1",
             "required_label_carriers": [
@@ -551,7 +550,7 @@ def test_build_interpretation_candidate_remaps_saved_label_carrier_choices(
         encoding="utf-8",
     )
     candidate = _candidate(
-        _events_scan(renamed, label_carrier_sources={str(renamed): "auto"}),
+        _scan(label_carriers=[renamed]),
         choices={
             "recipe_id": "recipe-1",
             "required_label_carriers": [str(original)],
@@ -565,10 +564,9 @@ def test_build_interpretation_candidate_remaps_saved_label_carrier_choices(
                     "time_model": "seconds",
                     "granularity": "trial",
                     "role": "class cue labels",
-                    "value_decisions": {
-                        "left": _class_value_decision("left"),
-                        "right": _class_value_decision("right"),
-                    },
+                    "value_decisions": class_value_decisions(
+                        {"left": "left", "right": "right"}
+                    ),
                 }
             },
         },
