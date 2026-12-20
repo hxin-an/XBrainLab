@@ -8,6 +8,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    _cancelled_saliency,
+    while_command_locked,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ErrorType,
@@ -51,47 +55,26 @@ def test_shutdown_fence_blocks_mutations_until_cancelled() -> None:
     assert resumed.ok is True
 
 
-def test_shutdown_fence_does_not_wait_for_saliency_terminal_reconciliation() -> None:
-    service = ApplicationService(Study())
-    command_lock_held = Event()
-    release_command_lock = Event()
-    shutdown_returned = Event()
-    pending_terminal = MagicMock()
-    service.publication_lifecycle.pending_saliency_terminal = MagicMock(
-        return_value=pending_terminal
-    )
-    service.training_runtime.cancel_saliency_job = MagicMock(
-        side_effect=(
-            lambda: service.publication_lifecycle.reconcile_pending_saliency_terminal()
-        ),
-    )
+def test_shutdown_fence_does_not_wait_for_saliency_terminal_reconciliation(
+    monkeypatch,
+) -> None:
+    service = ApplicationService()
+    lifecycle = service.publication_lifecycle
+    pending = _cancelled_saliency()
+    lifecycle.remember_pending_saliency_terminal(pending)
+    reconciled = []
 
-    def hold_command_lock() -> None:
-        with service._command_lock:
-            command_lock_held.set()
-            assert release_command_lock.wait(timeout=2.0)
-
-    lock_owner = Thread(target=hold_command_lock)
-    lock_owner.start()
-    assert command_lock_held.wait(timeout=1.0)
-
-    def request_shutdown() -> None:
-        service.request_shutdown_fence()
-        shutdown_returned.set()
-
-    shutdown_thread = Thread(target=request_shutdown)
-    shutdown_thread.start()
+    def cancel_job():
+        reconciled.append(lifecycle.reconcile_pending_saliency_terminal())
 
     try:
-        assert shutdown_returned.wait(timeout=0.25)
+        with monkeypatch.context() as patch:
+            patch.setattr(service.training_runtime, "cancel_saliency_job", cancel_job)
+            while_command_locked(service, service.request_shutdown_fence, timeout=0.25)
+        assert reconciled == [False]
+        assert lifecycle.pending_saliency_terminal() == pending
     finally:
-        release_command_lock.set()
-        lock_owner.join(timeout=1.0)
-        shutdown_thread.join(timeout=1.0)
-
-    assert not lock_owner.is_alive()
-    assert not shutdown_thread.is_alive()
-    service.training_runtime.cancel_saliency_job.assert_called_once_with()
+        service.close()
 
 
 def test_close_releases_saliency_delivery_when_runtime_cancel_fails() -> None:

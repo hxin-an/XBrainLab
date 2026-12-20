@@ -11,6 +11,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.summary_data import raw_summary_row
+from tests.unit.backend.application.application_test_support import (
+    _cancelled_saliency,
+    while_command_locked,
+)
 from XBrainLab.backend.application.commands import CommandName, QueryStateCommand
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
@@ -22,9 +26,7 @@ from XBrainLab.backend.application.view_publication import (
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
-    PostTrainingSaliencyStatus,
     TrainingReadBoundary,
-    TrainingRunIdentity,
     TrainingStateToken,
 )
 from XBrainLab.backend.training.trainer import Trainer
@@ -361,58 +363,11 @@ def test_stale_publication_read_does_not_wait_for_the_command_lock(
     service = ApplicationService(Study())
     monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
     service._view_coordinator.mark_stale("mutation owns the command lock")
-    lock_acquired = Event()
-    release_lock = Event()
-    holder_timed_out = Event()
-    query_completed = Event()
-    publications = []
-
-    def hold_command_lock() -> None:
-        with service._command_lock:
-            lock_acquired.set()
-            if not release_lock.wait(timeout=THREAD_WATCHDOG_SECONDS):
-                holder_timed_out.set()
-
-    def read_publication() -> None:
-        publications.append(service.get_view_publication())
-        query_completed.set()
-
-    holder = Thread(target=hold_command_lock)
-    holder.start()
-    assert lock_acquired.wait(timeout=THREAD_WATCHDOG_SECONDS)
-
-    reader = Thread(target=read_publication)
-    started_at = time.perf_counter()
-    reader.start()
-    completed_while_locked = query_completed.wait(timeout=0.2)
-    elapsed = time.perf_counter() - started_at
-    holder_owned_lock = (
-        holder.is_alive()
-        and not holder_timed_out.is_set()
-        and not release_lock.is_set()
-    )
-
-    release_lock.set()
-    holder.join(timeout=THREAD_WATCHDOG_SECONDS)
-    reader.join(timeout=THREAD_WATCHDOG_SECONDS)
-    assert completed_while_locked is True
-    assert elapsed < 0.2
-    assert holder_owned_lock is True
-    assert holder.is_alive() is False
-    assert reader.is_alive() is False
-    publication = publications[0]
-    assert publication.usable is False
-
-
-def _cancelled_saliency() -> PostTrainingSaliencyStatus:
-    return PostTrainingSaliencyStatus(
-        phase=PostTrainingSaliencyPhase.CANCELLED,
-        generation=1,
-        run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
-        training_generation=None,
-        methods=("Gradient",),
-        message="Automatic saliency was cancelled.",
-    )
+    try:
+        publication = while_command_locked(service, service.get_view_publication)
+        assert publication.usable is False
+    finally:
+        service.close()
 
 
 def test_rejected_query_preserves_pending_saliency_until_a_valid_read() -> None:
@@ -440,43 +395,16 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
     if stale:
         service._view_coordinator.mark_stale("pending saliency delivery")
     publication = service._view_coordinator.committed()
-    results = []
-    service.training_publications.remember_saliency_terminal(_cancelled_saliency())
-    lock_acquired = Event()
-    release_lock = Event()
-    query_finished = Event()
-
-    def hold_command_lock() -> None:
-        with service._command_lock:
-            lock_acquired.set()
-            release_lock.wait(timeout=THREAD_WATCHDOG_SECONDS)
-
-    def read_state() -> None:
-        results.append(
-            service.execute(
-                QueryStateCommand(query="state"),
-                expected_publication_generation=None
-                if stale
-                else publication.generation,
-            )
-        )
-        query_finished.set()
-
-    holder = Thread(target=hold_command_lock)
-    query = Thread(target=read_state)
-    holder.start()
-    assert lock_acquired.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    query.start()
-
-    completed_without_unlock = query_finished.wait(timeout=0.2)
-    release_lock.set()
-    holder.join(timeout=THREAD_WATCHDOG_SECONDS)
-    query.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert completed_without_unlock is True
-    assert holder.is_alive() is False
-    assert query.is_alive() is False
-    (result,) = results
+    pending = _cancelled_saliency()
+    service.training_publications.remember_saliency_terminal(pending)
+    result = while_command_locked(
+        service,
+        lambda: service.execute(
+            QueryStateCommand(query="state"),
+            expected_publication_generation=None if stale else publication.generation,
+        ),
+    )
+    assert service.training_publications.pending_saliency_terminal() == pending
     assert result.failed is stale
     assert result.state == publication.state
     assert result.diagnostics["publication_revision"] == publication.revision

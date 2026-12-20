@@ -16,6 +16,7 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
+    while_command_locked,
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
@@ -178,11 +179,9 @@ def test_application_services_share_one_study_mutation_boundary(
 
 
 def _query_while_locked(service: ApplicationService, query: str) -> CommandResult:
-    # Hold the lock in this thread until the other thread returns. Release it
-    # before executor shutdown even on timeout so a regression cannot deadlock.
-    with ThreadPoolExecutor(max_workers=1) as worker, service._command_lock:
-        future = worker.submit(service.execute, QueryStateCommand(query=query))
-        return future.result(timeout=0.2)
+    return while_command_locked(
+        service, lambda: service.execute(QueryStateCommand(query=query))
+    )
 
 
 def test_query_state_reads_the_committed_publication_without_mutation_lock(
@@ -421,19 +420,7 @@ def test_auto_catalog_only_scan_missing_path_fails_without_partial_interpretatio
 def test_view_publication_consumers_cannot_mutate_committed_state_or_policy(
     service: ApplicationService,
 ) -> None:
-    lock_acquired = Event()
-    release_lock = Event()
-
-    def hold_mutation_lock() -> None:
-        with service._command_lock:
-            lock_acquired.set()
-            release_lock.wait(timeout=2.0)
-
-    holder = Thread(target=hold_mutation_lock)
-    holder.start()
-    try:
-        assert lock_acquired.wait(timeout=1.0)
-
+    def tamper_with_consumer_copy():
         exposed = service.get_view_publication()
         exposed.state.raw.files.append("tampered.gdf")
         train = exposed.capabilities.get(CommandName.TRAIN)
@@ -441,11 +428,9 @@ def test_view_publication_consumers_cannot_mutate_committed_state_or_policy(
             train,
             enabled=True,
         )
-        committed = service.get_view_publication()
-    finally:
-        release_lock.set()
-        holder.join(timeout=1.0)
-    assert not holder.is_alive()
+        return service.get_view_publication()
+
+    committed = while_command_locked(service, tamper_with_consumer_copy, timeout=2)
     assert "tampered.gdf" not in committed.state.raw.files
     assert committed.capabilities.get(CommandName.TRAIN).enabled is False
 

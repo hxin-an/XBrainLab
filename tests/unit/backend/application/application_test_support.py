@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
-from typing import Any
+from time import monotonic
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
@@ -37,6 +40,8 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.record import TrainRecord
 from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -45,6 +50,30 @@ from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 THREAD_WATCHDOG_SECONDS = 5.0
+_T = TypeVar("_T")
+
+
+def while_command_locked(
+    service: ApplicationService, call: Callable[[], _T], *, timeout: float = 0.2
+) -> _T:
+    """Run on another thread. Release the lock before joining even on timeout."""
+    with ThreadPoolExecutor(max_workers=1) as pool, service._command_lock:
+        pool.submit(monotonic).result(timeout=THREAD_WATCHDOG_SECONDS)
+        started = monotonic()
+        result = pool.submit(call).result(timeout=timeout)
+        assert monotonic() - started < timeout
+        return result
+
+
+def _cancelled_saliency() -> PostTrainingSaliencyStatus:
+    return PostTrainingSaliencyStatus(
+        phase=PostTrainingSaliencyPhase.CANCELLED,
+        generation=1,
+        run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
+        training_generation=None,
+        methods=("Gradient",),
+        message="Automatic saliency was cancelled.",
+    )
 
 
 @contextmanager

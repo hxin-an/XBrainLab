@@ -17,6 +17,7 @@ from tests.unit.backend.application.application_test_support import (
     _SlowCancellationPlan,
     _use_trainer_for_plan_generation,
     _validated_candidate,
+    while_command_locked,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
@@ -600,30 +601,15 @@ def test_application_rejects_invalid_operation_before_handler(
 
 def test_stop_training_control_does_not_wait_for_command_lock() -> None:
     service = ApplicationService(Study())
-    lock_held = Event()
-    release_lock = Event()
-
-    def hold_command_lock() -> None:
-        with service._command_lock:
-            lock_held.set()
-            assert release_lock.wait(timeout=2.0)
-
-    holder = Thread(target=hold_command_lock)
-    holder.start()
-    assert lock_held.wait(timeout=1.0)
-    try:
-        started_at = monotonic()
-        result = service.execute(StopTrainingCommand(wait_timeout=0.0))
-        elapsed = monotonic() - started_at
-    finally:
-        release_lock.set()
-        holder.join(timeout=2.0)
-
-    assert not holder.is_alive()
+    result = while_command_locked(
+        service,
+        lambda: service.execute(StopTrainingCommand(wait_timeout=0.0)),
+        timeout=0.1,
+    )
     assert result.ok
     assert result.diagnostics["stopped"] is False
     assert result.diagnostics["control_path"] == "lock_independent"
-    assert elapsed < 0.1
+    service.close()
 
 
 def test_shutdown_fence_cancels_active_owned_work() -> None:
