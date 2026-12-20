@@ -1141,6 +1141,8 @@ def test_only_current_run_captures_supply_frame_readiness(
         ("max_changed_pixel_ratio", 0.13),
         ("required_regions", [None]),
         ("reference_validated", True),
+        ("reference_comparison_count", False),
+        ("consecutive_complete_frames", 2.0),
     ],
 )
 def test_live_review_rejects_invalid_frame_measurements(tmp_path, field, damage):

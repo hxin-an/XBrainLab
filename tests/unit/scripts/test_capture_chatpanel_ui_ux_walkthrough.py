@@ -325,6 +325,20 @@ def _check_first_paint_faults(contract, reject):
 
 def _check_screen_faults(report, reject):
     screen = report["screens"][0]
+    reject(
+        report["screens"][2],
+        "code_block_scrolls_inside_message",
+        message_horizontal_scroll_maxima=[True],
+    )
+    reject(screen, "expected_send_state_present", send_text="Stop")
+    reject(screen, "expected_input_state_present", input_enabled=1)
+    reject(screen, "expected_actions_present", visible_actions=["Unexpected"])
+    reject(screen, "expected_message_kinds_present", message_kinds=[])
+    reject(screen, "expected_send_enabled_present", send_enabled=0)
+    reject(screen["activity"], "expected_activity_visibility_present", visible=True)
+    reject(
+        screen["confirmation"], "expected_confirmation_visibility_present", visible=True
+    )
     reject(screen, "capture DPR", capture_device_pixel_ratio=float("nan"))
     reject(screen, "rendered pixel size", render_pixel_ratio=True)
     reject(report, "capture DPR", observed_screen_device_pixel_ratio=float("nan"))

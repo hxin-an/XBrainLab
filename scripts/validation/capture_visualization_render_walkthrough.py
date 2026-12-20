@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import (
     artist_bounds,
     capture_parser,
@@ -700,23 +701,9 @@ def _interactive_3d_render_evidence(widget: Any, window: Any) -> dict[str, Any]:
         and int(render_size[1]) > 0
         and last_render_seconds > 0.0
     )
-    error_text = _visible_label_text(widget, "Error:")
-    visible = bool(plotter.isVisible())
-    if error_text:
-        reason = error_text
-    elif not geometry.get("ok"):
-        reason = str(geometry.get("reason") or "plotter geometry is invalid")
-    elif not render_window_rendered:
-        reason = "VTK render window has not completed a visible render"
-    elif actor_count <= 0:
-        reason = "VTK renderer has no visible actors"
-    else:
-        reason = ""
-    return {
-        "ok": visible and not reason,
-        "reason": reason,
+    evidence = {
         "plotter_created": True,
-        "plotter_visible": visible,
+        "plotter_visible": bool(plotter.isVisible()),
         "plotter_geometry": geometry,
         "render_window_rendered": render_window_rendered,
         "render_window_size": {
@@ -725,8 +712,36 @@ def _interactive_3d_render_evidence(widget: Any, window: Any) -> dict[str, Any]:
         },
         "actor_count": actor_count,
         "last_render_seconds": last_render_seconds,
-        "error_text": error_text,
+        "error_text": _visible_label_text(widget, "Error:"),
     }
+    reason = _vtk_failure(evidence)
+    return {"ok": not reason, "reason": reason, **evidence}
+
+
+def _vtk_failure(evidence: dict[str, Any]) -> str:
+    """The live terminal probe and saved report must prove the same render."""
+    if error := evidence.get("error_text"):
+        return str(error)
+    if (
+        evidence.get("plotter_created") is not True
+        or evidence.get("plotter_visible") is not True
+    ):
+        return "PyVista plotter was not visible"
+    geometry = _section(evidence, "plotter_geometry")
+    if geometry.get("ok") is not True:
+        return str(geometry.get("reason") or "plotter geometry is invalid")
+    size = _section(evidence, "render_window_size")
+    if evidence.get("render_window_rendered") is not True or any(
+        type(size.get(dim)) is not int or size[dim] <= 0 for dim in ("width", "height")
+    ):
+        return "VTK render window has not completed a visible render"
+    actors = evidence.get("actor_count")
+    if type(actors) is not int or actors <= 0:
+        return "VTK renderer has no visible actors"
+    elapsed = evidence.get("last_render_seconds")
+    if type(elapsed) not in (int, float) or not 0 < elapsed < math.inf:
+        return "did not record VTK render timing evidence"
+    return ""
 
 
 def _safe_call(target: Any, method_name: str, *, default: Any) -> Any:
@@ -1117,40 +1132,62 @@ def _visible_label_text(widget: Any, expected_text: str) -> str:
     return label.text() if label is not None else ""
 
 
+_CONTROL_NAMES = {
+    "plan": "plan_combo",
+    "run": "run_combo",
+    "method": "method_combo",
+    "absolute": "abs_check",
+    "normalize": "normalize_check",
+}
+_SELECTOR_LABELS = {"plan": "Fold:", "run": "Run:", "method": "Method:"}
+
+
 def _control_layout_evidence(panel: Any) -> dict[str, Any]:
-    widgets = {
-        "plan": getattr(panel, "plan_combo", None),
-        "run": getattr(panel, "run_combo", None),
-        "method": getattr(panel, "method_combo", None),
-        "absolute": getattr(panel, "abs_check", None),
-        "normalize": getattr(panel, "normalize_check", None),
-    }
     controls = {
-        name: _global_widget_rect(widget) for name, widget in widgets.items() if widget
+        name: widget
+        for name, attribute in _CONTROL_NAMES.items()
+        if (widget := getattr(panel, attribute, None)) is not None
+    }
+    rects = {
+        name: _rect_record(_global_widget_rect(widget))
+        for name, widget in controls.items()
+    }
+    label_rects = {
+        label.text().strip(): _rect_record(_global_widget_rect(label))
+        for label in panel.findChildren(QLabel)
+        if label.text().strip() in _SELECTOR_LABELS.values() and label.isVisible()
+    }
+    hidden = [name for name, widget in controls.items() if not widget.isVisible()]
+    return _control_layout(rects, label_rects, hidden)
+
+
+def _control_layout(
+    rects: dict[str, dict[str, int]],
+    label_rects: dict[str, dict[str, int]],
+    hidden: list[str],
+) -> dict[str, Any]:
+    """Derive the overlap and label measurements from the recorded bounds."""
+    controls = {
+        name: QRect(box["x"], box["y"], box["width"], box["height"])
+        for name, box in rects.items()
     }
     hidden = [
         name
-        for name, widget in widgets.items()
-        if not widget
-        or not widget.isVisible()
-        or widget.width() <= 0
-        or widget.height() <= 0
+        for name in _CONTROL_NAMES
+        if name in hidden or name not in controls or controls[name].isEmpty()
     ]
+    hidden.extend(
+        f"{name}_label"
+        for name, text in _SELECTOR_LABELS.items()
+        if text not in label_rects
+    )
     overlaps = [
         f"{a}/{b}"
         for a, b in combinations(controls, 2)
         if controls[a].intersects(controls[b])
     ]
-    rects = {name: _rect_record(rect) for name, rect in controls.items()}
-    labels = {"plan": "Fold:", "run": "Run:", "method": "Method:"}
-    label_rects = {
-        label.text().strip(): _rect_record(_global_widget_rect(label))
-        for label in panel.findChildren(QLabel)
-        if label.text().strip() in labels.values() and label.isVisible()
-    }
-    pair_gaps, distant_pairs = _control_label_pair_gaps(rects, label_rects, labels)
-    hidden.extend(
-        f"{name}_label" for name, text in labels.items() if text not in label_rects
+    pair_gaps, distant_pairs = _control_label_pair_gaps(
+        rects, label_rects, _SELECTOR_LABELS
     )
     return {
         "ok": not hidden and not overlaps and not distant_pairs,
@@ -1347,6 +1384,21 @@ def _workflow_failure(payload: dict[str, Any]) -> str:
         detail = next(filter(None, details), "unknown layout issue")
         return f"Visualization controls are not cleanly laid out: {detail}."
 
+    try:
+        controls = control_layout["rects"]
+        labels = control_layout["label_rects"]
+        for box in (*controls.values(), *labels.values()):
+            if (
+                any(type(box[key]) is not int for key in ("x", "y", "width", "height"))
+                or box["width"] <= 0
+                or box["height"] <= 0
+            ):
+                return "Visualization controls have invalid bounds."
+        observed = _control_layout(controls, labels, [])
+    except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+        return "Visualization controls have invalid bounds."
+    if not observed["ok"] or not same_json(control_layout, observed):
+        return "Visualization controls do not match the recorded bounds."
     return _final_state_failure(payload.get("final_state"))
 
 
@@ -1473,20 +1525,12 @@ def _interactive_evidence_failure(
         return f"{tab} did not reach a terminal render state."
     if render.get("outcome") != "rendered":
         return f"{tab} did not settle as an interactive render."
-    if not render.get("plotter_created") or not render.get("plotter_visible"):
-        return f"{tab} PyVista plotter was not visible."
-    if not (render.get("plotter_geometry") or {}).get("ok"):
-        return f"{tab} plotter geometry was hidden, clipped, or too small."
-    evidence = render.get("render_evidence") or {}
-    if not evidence.get("ok"):
+    evidence = _section(render, "render_evidence")
+    if evidence.get("ok") is not True:
         detail = evidence.get("reason") or "render evidence is incomplete"
         return f"{tab} {detail}."
-    if not evidence.get("render_window_rendered"):
-        return f"{tab} VTK render window did not complete a render."
-    if int(evidence.get("actor_count") or 0) < 1:
-        return f"{tab} VTK renderer did not contain visible actors."
-    if float(evidence.get("last_render_seconds") or 0.0) <= 0.0:
-        return f"{tab} did not record VTK render timing evidence."
+    if detail := _vtk_failure(evidence):
+        return f"{tab} {detail}."
     orientation_failure = _orientation_bindings_failure(
         render.get("orientation_bindings")
     )
@@ -1539,6 +1583,10 @@ def _validate_3d_evidence(payload: dict[str, Any]) -> tuple[bool, str]:
         geometry_key="message_geometry" if blocked else "plotter_geometry",
         previous_window_size=payload["renders"][-1].get("window_size"),
     )
+    if not blocked and digest is not None:
+        for key in ("plotter_created", "plotter_visible", "plotter_geometry"):
+            if not same_json(render.get(key), render["render_evidence"][key]):
+                return False, f"{THREE_D_TAB} {key} disagrees with the render."
     return digest is not None, reason
 
 
@@ -1603,7 +1651,7 @@ def _verified_screenshot_digest(
         return None, f"{label} region geometry is invalid."
     if not observed["ok"]:
         return None, f"{label}: {observed['reason']}."
-    if observed != recorded_region:
+    if not same_json(observed, recorded_region):
         return None, f"{label} recorded region measurements do not match the PNG."
     return actual, ""
 

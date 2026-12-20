@@ -128,18 +128,18 @@ from scripts.validation.human_like_walkthrough.evidence import (
     icon_only_control_contrast_evidence,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
-    MAX_CHANGED_PIXEL_RATIO,
-    capture_stable_pair,
-    frame_readiness_payload,
-    is_nearly_black,
-    open_frame,
-    png_frame_is_nonblank,
-)
-from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_matches_reference as _assert_region_matches_reference,
+)
+from scripts.validation.human_like_walkthrough.readiness import (
+    capture_stable_pair,
+    frame_readiness_failure,
+    frame_readiness_payload,
+    is_nearly_black,
+    open_frame,
+    png_frame_is_nonblank,
 )
 from scripts.validation.human_like_walkthrough.resources import (
     build_resource_smoke_summary,
@@ -2834,51 +2834,9 @@ def _first_frame_readiness_failure(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "frame readiness is missing"
     for row in rows:
-        failure = _frame_readiness_failure(
-            row["screenshot"], row.get("frame_readiness")
-        )
+        failure = frame_readiness_failure(row.get("frame_readiness"), references=False)
         if failure:
-            return failure
-    return ""
-
-
-def _frame_readiness_failure(
-    screenshot_key: str,
-    evidence: Any,
-) -> str:
-    if not isinstance(evidence, dict):
-        return f"frame readiness is missing: {screenshot_key}"
-    if (
-        evidence.get("consecutive_complete_frames") != 2
-        or evidence.get("stable") is not True
-    ):
-        return f"frame readiness did not pass: {screenshot_key}"
-    required_regions = evidence.get("required_regions")
-    if (
-        not isinstance(required_regions, list)
-        or not required_regions
-        or any(
-            not isinstance(region, str) or not region.strip()
-            for region in required_regions
-        )
-    ):
-        return f"frame readiness has no required regions: {screenshot_key}"
-    changed_ratio = evidence.get("max_changed_pixel_ratio")
-    if type(changed_ratio) is not int and type(changed_ratio) is not float:
-        return f"frame readiness has an invalid pixel ratio: {screenshot_key}"
-    if not 0.0 <= changed_ratio <= MAX_CHANGED_PIXEL_RATIO:
-        return f"frame readiness pixel ratio is out of bounds: {screenshot_key}"
-
-    # Walkthrough captures compare consecutive live frames. Reference-image
-    # comparisons belong to the separate app-polish capture.
-    if (
-        evidence.get("reference_regions") != []
-        or evidence.get("reference_validated") is not False
-        or evidence.get("reference_comparison_count") != 0
-        or evidence.get("minimum_reference_edge_recall") != 0.0
-        or evidence.get("maximum_reference_changed_pixel_ratio") != 0.0
-    ):
-        return f"frame claims an unobserved reference comparison: {screenshot_key}"
+            return f"{failure}: {row['screenshot']}"
     return ""
 
 
@@ -2997,10 +2955,12 @@ def _observed_review_failure(payload: dict[str, Any]) -> str:
     phases = payload["phases"]
     observed_review = _review_ui_observations(phases, rows, frame_failure)
     tables = observed_review["table_geometry_review"]
-    if not tables["passed"] or review.get("table_geometry_review") != tables:
+    if not tables["passed"] or not same_json(
+        review.get("table_geometry_review"), tables
+    ):
         return "table geometry review disagrees with the observed tables"
     for key, value in observed_review.items():
-        if review.get(key) != value:
+        if not same_json(review.get(key), value):
             return f"ui quality review {key} disagrees with the observed evidence"
     hashes = payload["artifact_run"]["screenshot_sha256"]
     summary = build_pass_fail_summary(
@@ -3015,7 +2975,7 @@ def _observed_review_failure(payload: dict[str, Any]) -> str:
     )
     if summary["failed_checks"]:
         return "; ".join(summary["failed_checks"])
-    if payload["pass_fail_summary"] != summary:
+    if not same_json(payload["pass_fail_summary"], summary):
         return "walkthrough summary disagrees with the observed evidence"
     return "" if assistant_ok else assistant_reason
 
@@ -3064,7 +3024,7 @@ def _validate_artifact_run_manifest(
     file_metadata: Mapping[str, dict[str, Any]],
 ) -> tuple[bool, str]:
     run = manifest_mapping(payload.get("artifact_run"))
-    if run.get("schema_version") != 2 or run.get("generator") != GENERATOR:
+    if not same_json(run.get("schema_version"), 2) or run.get("generator") != GENERATOR:
         return False, "artifact run generator/schema binding is missing"
     if payload.get("phase_sha256") != _phase_digest(payload):
         return False, "walkthrough phase observations changed after capture"
@@ -3098,7 +3058,7 @@ def _validate_artifact_run_manifest(
     if set(metadata) != set(file_metadata):
         return False, "artifact run screenshot metadata manifest is incomplete"
     for key, observed in file_metadata.items():
-        if metadata[key] != observed:
+        if not same_json(metadata[key], observed):
             return False, f"artifact run screenshot metadata/hash mismatch: {key}"
     return True, ""
 

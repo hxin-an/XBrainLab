@@ -831,6 +831,28 @@ def test_training_history_disabled_start_must_differ_from_active(polish_evidence
     assert not ok and "disabled Start is not visually distinct" in reason
 
 
+@pytest.mark.parametrize(
+    "fault", ["boolean_ratio", "non_string_region", "duplicate_region", "boolean_limit"]
+)
+def test_recheck_frame_measurements_even_when_marked_stable(polish_evidence, fault):
+    payload, _, validate = polish_evidence
+    frame = payload["surface_contracts"][APP_POLISH_SURFACES[0]]["frame_readiness"]
+    assert frame["stable"] is True
+    if fault == "boolean_ratio":
+        frame["max_changed_pixel_ratio"] = False
+    elif fault == "boolean_limit":
+        frame["reference_regions"][0]["maximum_allowed_changed_pixel_ratio"] = True
+    elif fault == "non_string_region":
+        frame["required_regions"].append(None)
+    else:
+        frame["required_regions"] = [frame["required_regions"][0]] * 2
+    ok, reason = validate()
+    expected = (
+        "reference region metrics" if fault == "boolean_limit" else "frame readiness"
+    )
+    assert not ok and expected in reason
+
+
 def test_extreme_pixel_counts_reject_evidence_without_aborting(polish_evidence):
     payload, _, validate = polish_evidence
     frame = payload["surface_contracts"][APP_POLISH_SURFACES[0]]["frame_readiness"]

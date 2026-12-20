@@ -57,6 +57,7 @@ from PyQt6.QtWidgets import (
 )
 
 import XBrainLab
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_widget_scope,
@@ -689,7 +690,7 @@ SCENARIOS = (
 )
 
 
-_REQUIRED_KINDS = {spec.filename: spec.required_kinds for spec in SCENARIOS}
+_SCENARIOS_BY_FILE = {spec.filename: spec for spec in SCENARIOS}
 
 
 def runtime_import_provenance() -> dict[str, Any]:
@@ -933,26 +934,9 @@ def _screen_evidence(
         "outside_buttons": outside_buttons,
         "panel_relative_geometry": _panel_relative_geometry(panel),
     }
-    evidence["checks"] = _scenario_checks(panel, spec, evidence, prose_scrolls)
-    return evidence
-
-
-def _scenario_checks(
-    panel: ChatPanel, spec: ScenarioSpec, evidence: dict[str, Any], prose_scrolls: bool
-) -> dict[str, bool]:
-    activity = evidence["activity"]
-    confirmation = evidence["confirmation"]
-    return {
+    # These Qt observations are only available while the panel is on screen.
+    evidence["checks"] = {
         "prose_has_no_horizontal_scroll": not prose_scrolls,
-        "code_block_scrolls_inside_message": (
-            spec.name != "narrow_message_content_boundaries"
-            or any(value > 0 for value in evidence["message_horizontal_scroll_maxima"])
-        ),
-        "expected_message_kinds_present": evidence["message_kinds"]
-        == list(spec.required_kinds),
-        "expected_actions_present": evidence["visible_actions"]
-        == list(spec.expected_action_labels),
-        "expected_send_state_present": evidence["send_text"] == spec.expected_send_text,
         "send_accessible_name_present": panel.send_btn.accessibleName()
         in {
             "Send request",
@@ -966,6 +950,35 @@ def _scenario_checks(
             is not Qt.ToolButtonStyle.ToolButtonIconOnly
             or not panel.send_btn.icon().isNull()
         ),
+        **_surface_checks(
+            "runtime",
+            panel.runtime_state_widget.isVisibleTo(panel),
+            panel.runtime_state_title.text(),
+            spec.expected_runtime_title,
+        ),
+        "legacy_muted_status_hidden": panel.workflow_run_status_label.isHidden(),
+        **_scenario_checks(spec, evidence),
+    }
+    return evidence
+
+
+def _scenario_checks(spec: ScenarioSpec, evidence: dict[str, Any]) -> dict[str, bool]:
+    """Recheck saved controls against the scenario selected by filename."""
+    activity = evidence["activity"]
+    confirmation = evidence["confirmation"]
+    return {
+        "code_block_scrolls_inside_message": (
+            spec.name != "narrow_message_content_boundaries"
+            or any(
+                type(value) is int and value > 0
+                for value in evidence["message_horizontal_scroll_maxima"]
+            )
+        ),
+        "expected_message_kinds_present": evidence["message_kinds"]
+        == list(spec.required_kinds),
+        "expected_actions_present": evidence["visible_actions"]
+        == list(spec.expected_action_labels),
+        "expected_send_state_present": evidence["send_text"] == spec.expected_send_text,
         "expected_send_enabled_present": (
             evidence["send_enabled"] is spec.expected_send_enabled
         ),
@@ -979,12 +992,6 @@ def _scenario_checks(
         "expected_composer_height_present": (
             not spec.minimum_composer_height
             or evidence["composer_height"] >= spec.minimum_composer_height
-        ),
-        **_surface_checks(
-            "runtime",
-            panel.runtime_state_widget.isVisibleTo(panel),
-            panel.runtime_state_title.text(),
-            spec.expected_runtime_title,
         ),
         **_surface_checks(
             "activity",
@@ -1008,9 +1015,8 @@ def _scenario_checks(
         ),
         "expected_confirmation_actions_present": (
             not spec.expected_confirmation_actions
-            or confirmation["actions"] == spec.expected_confirmation_actions
+            or same_json(confirmation["actions"], spec.expected_confirmation_actions)
         ),
-        "legacy_muted_status_hidden": panel.workflow_run_status_label.isHidden(),
     }
 
 
@@ -2101,7 +2107,15 @@ def _panel_observation_failures(
     """Check each screen and count only labels that match the semantic contract."""
     failures = screen_observation_failures(screen, name)
     labels = manifest_mapping(screen.get("state_labels"))
-    required = _REQUIRED_KINDS.get(str(screen.get("file")), ())
+    scenario = _SCENARIOS_BY_FILE.get(str(screen.get("file")))
+    required = scenario.required_kinds if scenario else ()
+    if scenario:
+        try:
+            observed = _scenario_checks(scenario, screen)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            failures.append(f"{name}: scenario observations are missing or invalid")
+        else:
+            failures.extend(f"{name}: {key}" for key, ok in observed.items() if not ok)
     for kind, expected in EXPECTED_STATE_LABELS.items():
         if labels.get(kind) == expected:
             observed_labels.add(expected)

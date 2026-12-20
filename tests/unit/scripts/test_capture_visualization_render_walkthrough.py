@@ -1416,6 +1416,46 @@ def test_rejects_invalid_control_layout(payload, damage, expected):
     assert expected in reason
 
 
+@pytest.mark.parametrize(
+    "fault", ["overlap", "gap", "type", "missing", "boolean_width", "float_position"]
+)
+def test_control_layout_must_match_observed_rectangles(payload, fault):
+    layout = payload["ui_state"]["control_layout"]
+    assert layout["ok"] is True
+    if fault == "overlap":
+        layout["rects"]["run"] = layout["rects"]["plan"]
+    elif fault == "gap":
+        layout["label_rects"]["Method:"]["x"] -= 400
+    elif fault == "type":
+        gap = layout["pair_gaps"]["plan"]
+        gap["row_delta"] = float(gap["row_delta"])
+    elif fault == "boolean_width":
+        layout["rects"]["absolute"]["width"] = True
+    elif fault == "float_position":
+        label = layout["label_rects"]["Fold:"]
+        label["x"] = float(label["x"])
+    else:
+        del layout["rects"]["normalize"]
+    assert "Visualization controls" in _rejection(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("render_window_size", {"width": 0, "height": 0}),
+        ("plotter_visible", False),
+        ("actor_count", True),
+        ("last_render_seconds", float("nan")),
+    ],
+)
+def test_interactive_frame_rechecks_recorded_vtk_measurements(
+    payload, render_group, field, value
+):
+    [frame] = render_group("interactive_renders")
+    frame["render_evidence"][field] = value
+    assert "3D Plot" in _rejection(payload)
+
+
 def test_control_label_pair_gaps_flags_split_grid_distance():
     rects = {
         "plan": {"x": 720, "y": 110, "width": 220, "height": 28},
