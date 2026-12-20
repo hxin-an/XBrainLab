@@ -43,10 +43,10 @@ class QueryStateCommandService:
         self.state_builder = state_builder
 
     @staticmethod
-    def published_query(command: QueryStateCommand) -> QueryStateCommand | None:
+    def published_query(command: QueryStateCommand) -> str | None:
         """Select the queries served entirely by one immutable publication."""
         query = str(command.query or "state").lower()
-        return QueryStateCommand(query=query) if query in _PUBLISHED_QUERIES else None
+        return query if query in _PUBLISHED_QUERIES else None
 
     def verify_read(
         self, command: QueryStateCommand, publication: ApplicationViewPublication
@@ -92,39 +92,42 @@ class QueryStateCommandService:
         )
 
     def published_result(
-        self, command: QueryStateCommand, publication: ApplicationViewPublication
+        self, query: str, publication: ApplicationViewPublication
     ) -> CommandResult:
         """Project an admitted revision without reading mutable study data."""
         state = publication.state
         # The public serializer spends a shared node budget in insertion order.
         # Keep the state and capabilities ahead of publication metadata.
-        if command.query not in _PUBLISHED_QUERIES:
-            raise ValueError(f"Unknown published query: {command.query}")
-        is_state = command.query == "state"
-        diagnostics: dict[str, Any] = (
-            {
-                "state": state.to_dict(),
-                "capabilities": publication.effective_capabilities.to_dict(),
-            }
-            if is_state
-            else {"query": command.query}
-        )
-        diagnostics.update(
-            publication_generation=publication.generation,
-            publication_revision=publication.revision,
-        )
-        if is_state:
-            diagnostics["state_reliable"] = state.state_reliable
-        diagnostics.update(
-            view_verified=publication.verified, view_stale=publication.stale
-        )
-        if is_state and publication.refresh_error is not None:
-            diagnostics["view_refresh_error"] = publication.refresh_error
-
+        if query not in _PUBLISHED_QUERIES:
+            raise ValueError(f"Unknown published query: {query}")
         message = publication.public_unavailable_reason
+        diagnostics: dict[str, Any]
+        if query == "data_summary" and message is None:
+            diagnostics = self.state_builder.data_summary_from_published_state(state)
+        else:
+            diagnostics = (
+                {
+                    "state": state.to_dict(),
+                    "capabilities": publication.effective_capabilities.to_dict(),
+                }
+                if query == "state"
+                else {"query": query}
+            )
+            diagnostics.update(
+                publication_generation=publication.generation,
+                publication_revision=publication.revision,
+            )
+            if query == "state":
+                diagnostics["state_reliable"] = state.state_reliable
+            diagnostics.update(
+                view_verified=publication.verified, view_stale=publication.stale
+            )
+            if query == "state" and publication.refresh_error is not None:
+                diagnostics["view_refresh_error"] = publication.refresh_error
+
         if message is not None:
             return CommandResult.failure_result(
-                command_name=command.name.value,
+                command_name=CommandName.QUERY_STATE.value,
                 message=message,
                 state=state,
                 changed_state=ChangedState(state_unknown=True),
@@ -134,14 +137,13 @@ class QueryStateCommandService:
                 diagnostics=diagnostics,
             )
 
-        if not is_state:
-            message = "Dataset summary ready."
-            diagnostics = self.state_builder.data_summary_from_published_state(state)
-        else:
-            message = pipeline_stage_readiness_summary(state)
         return CommandResult.success_result(
-            command_name=command.name.value,
-            message=message,
+            command_name=CommandName.QUERY_STATE.value,
+            message=(
+                pipeline_stage_readiness_summary(state)
+                if query == "state"
+                else "Dataset summary ready."
+            ),
             state=state,
             changed_state=ChangedState(),
             diagnostics=diagnostics,

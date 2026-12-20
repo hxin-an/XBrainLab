@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -132,43 +131,43 @@ def test_nested_command_cannot_publish_an_unfinished_outer_change(
     assert delivered == [final]
 
 
-def test_application_service_serializes_commands_across_calling_threads(
+def test_application_services_share_one_study_mutation_boundary(
     make_service, monkeypatch
 ):
     study = Study()
-    service = make_service(study)
-    second_service = make_service(study)
-    original_execute_allowed = service._execute_allowed
-    counter_lock = Lock()
-    active_calls = 0
-    max_active_calls = 0
+    writer = make_service(study)
+    reader = make_service(study)
+    reset = writer.lifecycle.handle_new_session
+    entered, release = Event(), Event()
 
-    def tracked_execute_allowed(command, name):
-        nonlocal active_calls, max_active_calls
-        with counter_lock:
-            active_calls += 1
-            max_active_calls = max(max_active_calls, active_calls)
+    def pause_mutation(command):
+        entered.set()
+        assert release.wait(5)
+        return reset(command)
+
+    monkeypatch.setattr(writer.lifecycle, "handle_new_session", pause_mutation)
+    attempting = Event()
+
+    def second_mutation() -> CommandResult:
+        attempting.set()
+        return reader.execute(NewSessionCommand(confirmed=True))
+
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        pending = worker.submit(writer.execute, NewSessionCommand(confirmed=True))
         try:
-            time.sleep(0.03)
-            return original_execute_allowed(command, name)
+            assert entered.wait(5)
+            live = reader.execute(QueryStateCommand(query="data_lists"))
+            assert live.error_type is ErrorType.PRECONDITION
+            assert live.diagnostics["application_busy"] is True
+            queued = worker.submit(second_mutation)
+            assert attempting.wait(5)
+            with pytest.raises(TimeoutError):
+                queued.result(timeout=0.1)
         finally:
-            with counter_lock:
-                active_calls -= 1
-
-    monkeypatch.setattr(service, "_execute_allowed", tracked_execute_allowed)
-    monkeypatch.setattr(second_service, "_execute_allowed", tracked_execute_allowed)
-    commands = [NewSessionCommand(confirmed=True) for _ in range(2)]
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(
-            executor.map(
-                lambda item: item[0].execute(item[1]),
-                zip((service, second_service), commands, strict=True),
-            )
-        )
-
-    assert all(result.ok for result in results)
-    assert max_active_calls == 1
+            release.set()
+        assert pending.result(timeout=5).ok
+        assert queued.result(timeout=5).ok
+    assert reader.execute(QueryStateCommand(query="data_lists")).ok
 
 
 def _query_while_locked(service: ApplicationService, query: str) -> CommandResult:

@@ -626,38 +626,18 @@ def test_new_session_requires_confirmation_and_clears_single_backend_session():
     assert unconfirmed.failed is True
     assert unconfirmed.error_type == ErrorType.CONFIRMATION_REQUIRED
 
+    initial = service.get_view_publication()
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
     confirmed = service.execute(NewSessionCommand(confirmed=True))
 
     assert confirmed.ok is True
     assert confirmed.command_name == "new_session"
     assert confirmed.state.raw.loaded is False
-
-
-def test_mutation_publishes_only_committed_application_view(monkeypatch):
-    service = ApplicationService(Study())
-    initial = service.get_view_publication()
-    publications = []
-    original_execute_allowed = service._execute_allowed
-
-    def execute_without_early_publication(command, name):
-        assert publications == []
-        return original_execute_allowed(command, name)
-
-    monkeypatch.setattr(service, "_execute_allowed", execute_without_early_publication)
-    service.subscribe(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        publications.append,
-    )
-
-    result = service.execute(NewSessionCommand(confirmed=True))
-
-    assert result.ok is True
-    assert len(publications) == 1
-    publication = publications[0]
-    assert publication.usable is True
-    assert publication.generation > initial.generation
-    assert publication.state == result.state
-    assert publication == service.get_view_publication()
+    final = service.get_view_publication()
+    assert delivered == [final]
+    assert final.usable and final.generation > initial.generation
+    assert final.state == confirmed.state
 
 
 def test_destructive_capabilities_expose_confirmation_boundary_metadata():
