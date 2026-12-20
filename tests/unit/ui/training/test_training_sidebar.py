@@ -303,6 +303,7 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(
             super().__init__()
             self.main_window = None
             self._query_port = runtime
+            self._publication_port = self._action_port = None
 
     panel = PreviewHost()
     qtbot.addWidget(panel)
@@ -340,17 +341,48 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(
 
         assert coordinator.background_work_snapshot()["remaining_workers"] == 0
         assert delivered == []
-
-        sidebar._cancel_training_resource_preview_shutdown()
-        retried: list[TrainingResourcePreviewResult] = []
-        assert sidebar._dispatch_training_resource_preview(
-            drafts[1],
-            retried.append,
-        )
-        qtbot.waitUntil(lambda: len(retried) == 1, timeout=1000)
-        assert retried[0].request_generation == 2
     finally:
         release_worker.set()
+
+
+def test_desktop_fences_preview_once_and_reopens_after_cancel(
+    make_main_window, preview_runtime, qtbot, monkeypatch
+):
+    from XBrainLab.ui.main_window import MainWindow
+
+    service, drafts = preview_runtime
+    with (
+        patch.object(MainWindow, "_schedule_initial_panel_load"),
+        patch.object(MainWindow, "_schedule_startup_prewarm"),
+    ):
+        window = make_main_window(service.study)
+    panel = window._materialize_panel(2)
+    assert panel is window.training_panel
+    monkeypatch.setattr(
+        service.training_commands,
+        "get_resource_preview",
+        lambda request, _context: _resource_preview_result(request),
+    )
+    preview = service.training_resource_preview
+    before = service.shutdown_lifecycle.snapshot()
+    with (
+        patch.object(preview, "begin_close", wraps=preview.begin_close) as begin,
+        patch.object(preview, "cancel_close", wraps=preview.cancel_close) as cancel,
+    ):
+        window._begin_close_attempt()
+        assert window._ensure_shutdown_fence_for_close()
+        fenced = service.shutdown_lifecycle.snapshot()
+        assert fenced.fenced and fenced.fence_generation == before.fence_generation + 1
+        assert panel.sidebar._training_resource_preview_shutdown_requested
+        window._cancel_close_attempt()
+        assert not service.shutdown_lifecycle.snapshot().fenced
+        assert not panel.sidebar._training_resource_preview_shutdown_requested
+    begin.assert_called_once_with()
+    cancel.assert_called_once_with()
+    retried: list[TrainingResourcePreviewResult] = []
+    assert panel.sidebar._dispatch_training_resource_preview(drafts[1], retried.append)
+    qtbot.waitUntil(lambda: len(retried) == 1, timeout=1000)
+    assert retried[0].request_generation == 2
 
 
 def test_configure_training_command_preserves_catalog_model_id() -> None:

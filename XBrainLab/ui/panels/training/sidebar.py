@@ -146,12 +146,8 @@ class TrainingSidebar(PanelSidebar):
         self._shutdown_training_resource_previews()
         super().closeEvent(event)
 
-    def _panel_port(self, name: str):
-        panel_state = getattr(self.panel, "__dict__", {})
-        return panel_state.get(name) if isinstance(panel_state, dict) else None
-
     def _application_publication(self) -> ApplicationViewPublication | None:
-        publication_port = self._panel_port("_publication_port")
+        publication_port = self.panel._publication_port
         if publication_port is None:
             return None
         return get_application_view_publication(
@@ -160,7 +156,7 @@ class TrainingSidebar(PanelSidebar):
         )
 
     def _command_review_context(self, command_name: CommandName | str):
-        publication_port = self._panel_port("_publication_port")
+        publication_port = self.panel._publication_port
         if publication_port is None:
             return None
         return get_command_review_context(
@@ -170,7 +166,7 @@ class TrainingSidebar(PanelSidebar):
         )
 
     def _execute_action(self, command, **kwargs):
-        action_port = self._panel_port("_action_port")
+        action_port = self.panel._action_port
         if action_port is None:
             return None
         return execute_application_command(
@@ -181,7 +177,7 @@ class TrainingSidebar(PanelSidebar):
         )
 
     def _execute_action_async(self, command, **kwargs) -> bool:
-        action_port = self._panel_port("_action_port")
+        action_port = self.panel._action_port
         if action_port is None:
             return False
         return execute_application_command_async(
@@ -426,7 +422,7 @@ class TrainingSidebar(PanelSidebar):
         suggestions: dict[str, str] | None,
     ) -> DataSplittingDialog | None:
         """Use the same generation for the reviewed state, context and preview."""
-        query = self._panel_port("_query_port")
+        query = self.panel._query_port
         if query is None:
             return None
         request = DatasetSplitContextRequest(publication.generation)
@@ -568,7 +564,7 @@ class TrainingSidebar(PanelSidebar):
         self,
         suggested_model: str | None,
     ) -> Any | InteractionOutcome:
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         dialog_kwargs: dict[str, Any] = {
             "initial_model_name": suggested_model
             if isinstance(suggested_model, str)
@@ -687,11 +683,8 @@ class TrainingSidebar(PanelSidebar):
         prospective_device: str | None = None,
     ) -> TrainingRecommendation | None:
         """Query the backend starting point only at the dialog-open boundary."""
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         if query_port is None:
-            return None
-        getter = getattr(query_port, "get_training_recommendation", None)
-        if not callable(getter):
             return None
         try:
             query_args: dict[str, Any] = {
@@ -704,7 +697,7 @@ class TrainingSidebar(PanelSidebar):
                 )
             if prospective_device is not None:
                 query_args["prospective_device"] = prospective_device
-            recommendation = getter(**query_args)
+            recommendation = query_port.get_training_recommendation(**query_args)
         except ApplicationError as exc:
             logger.info("Training recommendation unavailable: %s", exc)
             return None
@@ -778,17 +771,13 @@ class TrainingSidebar(PanelSidebar):
         callback: Callable[[TrainingResourcePreviewResult], object],
     ) -> bool:
         """Coalesce draft previews while one backend query is in flight."""
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         if query_port is None or self._training_resource_preview_shutdown_requested:
             return False
 
         token = self._invalidate_training_preview()
-        submit = getattr(query_port, "begin_training_resource_preview", None)
-        if not callable(submit):
-            logger.info("Training resource preview query is unavailable.")
-            return False
         try:
-            ticket = submit(request)
+            ticket = query_port.begin_training_resource_preview(request)
         except Exception as exc:
             logger.info("Training resource preview could not start: %s", exc)
             return False
@@ -829,33 +818,22 @@ class TrainingSidebar(PanelSidebar):
         except RuntimeError:
             logger.info("Training resource preview receiver is no longer available.")
 
-    def _shutdown_training_resource_previews(self, *_args: Any) -> None:
-        """Fence backend previews and invalidate callback delivery during close."""
-        if self._training_resource_preview_shutdown_requested:
-            return
+    def pause_training_resource_previews(self) -> None:
+        """Stop delivery before the desktop fences all backend work."""
         self._training_resource_preview_shutdown_requested = True
         self._invalidate_training_preview()
-        query_port = self._panel_port("_query_port")
-        begin_shutdown = getattr(
-            query_port,
-            "begin_training_resource_preview_shutdown",
-            None,
-        )
-        if callable(begin_shutdown):
-            begin_shutdown()
 
-    def _cancel_training_resource_preview_shutdown(self) -> None:
-        """Reopen backend preview admission after a cancelled close attempt."""
-        if not self._training_resource_preview_shutdown_requested:
+    def resume_training_resource_previews(self) -> None:
+        """The desktop released the application fence and can accept new drafts."""
+        self._training_resource_preview_shutdown_requested = False
+
+    def _shutdown_training_resource_previews(self) -> None:
+        """A standalone panel has no desktop fence to cancel queued work."""
+        if self._training_resource_preview_shutdown_requested:
             return
-        query_port = self._panel_port("_query_port")
-        cancel_shutdown = getattr(
-            query_port,
-            "cancel_training_resource_preview_shutdown",
-            None,
-        )
-        if callable(cancel_shutdown) and cancel_shutdown():
-            self._training_resource_preview_shutdown_requested = False
+        self.pause_training_resource_previews()
+        if self.panel._query_port is not None:
+            self.panel._query_port.begin_training_resource_preview_shutdown()
 
     def _configuration_blocker(
         self, result, title: str, *, submission_error: str | None = None
@@ -912,7 +890,7 @@ class TrainingSidebar(PanelSidebar):
         *,
         expected_publication_generation: int | None = None,
     ) -> dict | InteractionOutcome:
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         if query_port is None:
             result = None
         else:

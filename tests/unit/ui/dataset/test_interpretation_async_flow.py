@@ -344,7 +344,9 @@ def test_repreview_cancelled_worker_queues_exact_match_labels_reopen(
 
 def test_apply_uses_the_generation_reviewed_by_the_user(handler, qtbot, monkeypatch):
     commands = _command_replies(
-        monkeypatch, _success_result("apply_interpretation", applied_interpretation={})
+        monkeypatch,
+        handler,
+        _success_result("apply_interpretation", applied_interpretation={}),
     )
 
     assert _apply_review(handler, 17).status is InteractionStatus.ACCEPTED
@@ -420,7 +422,7 @@ def test_apply_owned_cancel_reopens_review_without_presenting_a_failure(
 ) -> None:
     _window, handler, status = visible_import
     reopened = []
-    _command_replies(monkeypatch, _cancelled_result())
+    _command_replies(monkeypatch, handler, _cancelled_result())
 
     def retry(**_kwargs):
         reopened.append(status.currentMessage())
@@ -442,6 +444,7 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
     source = "/bids/MNE-BIDS-example"
     commands = _command_replies(
         monkeypatch,
+        handler,
         _successful_review_result(),
         _cancelled_result(),
         publication=_review_publication(generation=17, candidate_id="candidate-1"),
@@ -596,7 +599,9 @@ def test_abandoned_import_never_dispatches_after_a_modal(
     )
 
     commands = _command_replies(
-        monkeypatch, publication=_review_publication(interpretation_id="applied")
+        monkeypatch,
+        handler,
+        publication=_review_publication(interpretation_id="applied"),
     )
 
     def stop():
@@ -682,6 +687,7 @@ def test_apply_interpretation_real_study_keeps_qt_event_loop_responsive(
     hold, resume_after_heartbeat = paused_worker
     commands = _command_replies(
         monkeypatch,
+        handler,
         _success_result("apply_interpretation", applied_interpretation={}),
         pause_last=hold,
     )

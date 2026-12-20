@@ -164,6 +164,26 @@ def test_history_button_tracks_its_own_decision_and_publication_loss(
         assert not panel.sidebar.btn_start.isEnabled()
 
 
+def test_inline_controls_supersede_an_unrendered_history_update(training_panel):
+    panel, ports, _ = training_panel
+    initial = replace(ports.publication, training_history=())
+    ports.publication = initial
+    panel.update_panel()
+    assert not panel.sidebar.btn_start.isEnabled()
+    train = CommandName.TRAIN.value
+    ready = replace(
+        initial,
+        revision=3,
+        capabilities=CapabilityPolicy({train: CommandCapability(train, True)}),
+    )
+    ports.publish(replace(ready, revision=2, training_history=(_history_row(),)))
+    assert not panel.sidebar.btn_start.isEnabled()
+    ports.publish(ready)
+    assert panel._last_application_revision == 3
+    assert panel.sidebar.btn_start.isEnabled()
+    assert panel.history_table.rowCount() == 0
+
+
 def test_training_panel_acknowledges_unrelated_publication_without_redraw(
     qtbot, training_panel
 ):

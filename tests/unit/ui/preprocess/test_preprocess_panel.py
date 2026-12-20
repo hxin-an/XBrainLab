@@ -92,12 +92,8 @@ def _study_panel(qtbot, study):
 
 @pytest.fixture
 def service_panel(qtbot):
-    with (
-        closing(get_application_service(Study())) as service,
-        closing(PreprocessPanel(publication_port=service)) as panel,
-    ):
-        qtbot.addWidget(panel)
-        yield panel, service
+    with _study_panel(qtbot, Study()) as hosted:
+        yield hosted
 
 
 def test_preprocess_render_uses_same_generation_as_sidebar(service_panel):

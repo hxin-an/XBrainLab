@@ -208,7 +208,9 @@ class TestDatasetActionHandler:
     def test_import_data_real_study_does_not_sync_review_when_worker_unavailable(
         self, chooser, handler, modal_alerts
     ):
-        handler.panel.study = Study()
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
         with (
             patch.object(
                 application_capabilities,
@@ -235,7 +237,9 @@ class TestDatasetActionHandler:
         handler,
         modal_alerts,
     ):
-        handler.panel.study = Study()
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
 
         with patch.object(
             handler._data_interpretation,
@@ -263,7 +267,9 @@ class TestDatasetActionHandler:
         modal_alerts,
     ):
         if real_study:
-            handler.panel.study = Study()
+            handler.panel.application_runtime = (
+                application_capabilities.ApplicationUiRuntime(Study())
+            )
 
         with patch.object(
             application_capabilities, "get_command_capability", return_value=None
@@ -292,7 +298,9 @@ class TestDatasetActionHandler:
         }
 
     def test_remove_files_uses_backend_capability_before_confirm(self, handler):
-        handler.panel.study = Study()
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
 
         with (
             patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
@@ -315,7 +323,9 @@ class TestDatasetActionHandler:
         assert "Load raw data before removing files." in mock_mb.call_args.args[2]
 
     def test_batch_set_uses_backend_capability_before_prompt(self, handler):
-        handler.panel.study = Study()
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
 
         with (
             patch("XBrainLab.ui.panels.dataset.actions.QInputDialog") as mock_input,

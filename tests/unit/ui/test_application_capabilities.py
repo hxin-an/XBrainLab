@@ -6,7 +6,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 from weakref import ref
 
 import pytest
@@ -48,17 +48,13 @@ from XBrainLab.ui import (
 )
 from XBrainLab.ui.application_capabilities import (
     ApplicationUiRuntime,
-    application_background_tasks_idle,
     cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
     get_command_capability,
     get_command_review_context,
     get_epoch_dialog_context,
-    get_interpretation_review,
     get_training_model_signal_context,
-    release_application_shutdown_fence,
-    request_application_shutdown_fence,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.interaction_outcome import (
@@ -92,6 +88,7 @@ class _StudyWidget(QWidget):
     def __init__(self, study):
         super().__init__()
         self.main_window = SimpleNamespace(study=study, _closing_in_progress=False)
+        self.application_runtime = ApplicationUiRuntime.for_study(study)
         self.busy_states: list[bool] = []
 
     def set_busy(self, busy: bool):
@@ -128,26 +125,23 @@ def _capture_queued_workers(monkeypatch):
     return workers
 
 
-def test_saved_preview_callback_resolves_current_desktop_service():
-    renderer = SimpleNamespace(service=None)
-
-    class Host:
-        def _ensure_application_publication_renderer(self):
-            return renderer
-
-    host = Host()
-    runtime = ApplicationUiRuntime(Study(), ref(host))
+def test_saved_preview_callback_resolves_current_desktop_service(lazy_window):
+    runtime = lazy_window.application_runtime
     cancel = runtime.cancel_dataset_split_preview
-    calls = []
-    for name in ("first", "replacement"):
-        renderer.service = SimpleNamespace(
-            cancel_dataset_split_preview=lambda request, source=name: calls.append(
-                (source, request)
-            )
-            or True
-        )
-        assert cancel("preview") is True
-    assert calls == [("first", "preview"), ("replacement", "preview")]
+    first = get_application_service(runtime.study)
+    with patch.object(
+        first, "cancel_dataset_split_preview", return_value=True
+    ) as original:
+        assert cancel("first")
+        first.close()
+        replacement = get_application_service(runtime.study)
+        assert replacement is not first
+        with patch.object(
+            replacement, "cancel_dataset_split_preview", return_value=True
+        ) as current:
+            assert cancel("second")
+    original.assert_called_once_with("first")
+    current.assert_called_once_with("second")
 
 
 def test_ui_capability_helper_returns_application_policy(qtbot):
@@ -161,16 +155,6 @@ def test_ui_capability_helper_returns_application_policy(qtbot):
     assert ui_capability is not None
     assert ui_capability.enabled == backend_capability.enabled
     assert ui_capability.reasons == backend_capability.reasons
-
-
-def test_application_runtime_does_not_follow_dynamic_mock_parent_chain():
-    context = MagicMock()
-    context.study = Study()
-
-    runtime = application_capabilities.application_ui_runtime(context)
-
-    assert runtime is not None
-    context.parent.assert_not_called()
 
 
 @pytest.mark.parametrize("previously_open", (False, True))
@@ -203,7 +187,7 @@ def test_unsubscribe_removes_callback_from_live_service_after_desktop_destructio
     callback = received.append
     event = APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT
     try:
-        runtime.subscribe(event, callback)
+        service.subscribe(event, callback)
         service.notify(event, "before")
         del host
         runtime.unsubscribe(event, callback)
@@ -304,37 +288,12 @@ def test_missing_published_decision_never_uses_a_later_generation(qtbot, read, r
     command.assert_not_called()
 
 
-def test_interpretation_review_helper_reads_application_runtime(qtbot, runtime) -> None:
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    expected = {
-        "candidate": {"candidate_id": "candidate-1"},
-        "validation_decision": {"decision": "needs_confirmation"},
-    }
-
-    with patch.object(
-        get_application_service(runtime.study),
-        "get_interpretation_review",
-        return_value=expected,
-    ):
-        assert get_interpretation_review(widget, runtime=runtime) == expected
-
-
-def test_background_task_idle_helper_uses_runtime_lifecycle_boundary(qtbot, runtime):
-    widget = QWidget()
-    qtbot.addWidget(widget)
+def test_background_task_idle_uses_runtime_lifecycle_boundary(runtime):
     service = get_application_service(runtime.study)
     operation = service.begin_owned_operation(QueryStateCommand())
-    with patch.object(
-        service, "wait_for_background_tasks", wraps=service.wait_for_background_tasks
-    ) as wait:
-        assert (
-            application_background_tasks_idle(widget, runtime=runtime, timeout=0.0)
-            is False
-        )
-    wait.assert_called_once_with(timeout=0.0)
+    assert not runtime.wait_for_background_tasks(timeout=0.0)
     service.fail_owned_operation(operation.operation_id, message="Worker did not run")
-    assert application_background_tasks_idle(widget, runtime=runtime, timeout=0.0)
+    assert runtime.wait_for_background_tasks(timeout=0.0)
 
 
 def test_ui_capability_helper_fails_closed_for_stale_publication(qtbot, runtime):
@@ -823,43 +782,28 @@ def test_async_training_uses_python_owned_worker_and_keeps_gui_responsive(
 
 
 def test_execute_application_command_async_forwards_expected_publication_generation(
-    qtbot,
-    monkeypatch,
+    qtbot, monkeypatch, runtime, execute
 ):
     widget = QWidget()
     qtbot.addWidget(widget)
     command = QueryStateCommand()
-    result = _query_result()
-    received_generations: list[int | None] = []
-    started_workers = _capture_queued_workers(monkeypatch)
+    execute.return_value = _query_result()
+    workers = _capture_queued_workers(monkeypatch)
 
-    submitted = command
-
-    class _Runtime:
-        def execute(
-            self,
-            command: Command,
-            *,
-            expected_publication_generation: int | None = None,
-            **options,
-        ) -> CommandResult:
-            assert command is submitted
-            assert not options
-            received_generations.append(expected_publication_generation)
-            return result
-
-    started = execute_application_command_async(
+    assert execute_application_command_async(
         widget,
         command,
         expected_publication_generation=41,
         on_result=lambda _result: None,
-        runtime=_Runtime(),
+        runtime=runtime,
     )
 
-    assert started is True
-    assert received_generations == []
-    started_workers[0].run()
-    assert received_generations == [41]
+    execute.assert_not_called()
+    [operation] = get_application_service(runtime.study).owned_work.active_snapshots()
+    workers[0].run()
+    execute.assert_called_once_with(
+        command, expected_publication_generation=41, operation_id=operation.operation_id
+    )
 
 
 def _schedule_handoff_query(widget, runtime, request_id, terminal):
@@ -1226,42 +1170,17 @@ def test_execute_application_command_async_returns_false_for_non_product_study(
     assert started_workers == []
 
 
-def test_shutdown_fence_request_uses_immediate_service_admission(qtbot, runtime):
-    widget = _study_widget(qtbot, Study())
-    service = get_application_service(runtime.study)
-    before = service.shutdown_lifecycle.snapshot()
-    assert not before.fenced
-    assert request_application_shutdown_fence(widget, runtime=runtime)
-    fenced = service.shutdown_lifecycle.snapshot()
-    assert fenced.fenced and fenced.fence_generation == before.fence_generation + 1
-    assert release_application_shutdown_fence(widget, runtime=runtime)
-    assert not service.shutdown_lifecycle.snapshot().fenced
-
-
-def test_shutdown_fence_release_propagates_runtime_retry_state(qtbot, runtime):
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    with patch.object(
-        get_application_service(runtime.study),
-        "release_shutdown_fence",
-        return_value=False,
-    ) as release:
-        assert release_application_shutdown_fence(widget, runtime=runtime) is False
-    release.assert_called_once_with()
-
-
-def test_parent_context_uses_application_service(qtbot):
-    class Parent(QWidget):
-        study = Study()
-
-    parent = Parent()
-    qtbot.addWidget(parent)
-    widget = QWidget(parent)
-
-    ui_capability = get_command_capability(widget, CommandName.TRAIN)
-
-    assert ui_capability is not None
-    assert ui_capability.enabled is False
+def test_widget_binding_does_not_follow_qt_reparenting(qtbot):
+    parent = _study_widget(qtbot, Study())
+    other = Study()
+    widget = _study_widget(qtbot, other)
+    widget.setParent(parent)
+    unbound = QWidget(parent)
+    assert get_command_capability(unbound, CommandName.TRAIN) is None
+    assert get_command_capability(widget, CommandName.TRAIN) is not None
+    assert parent.application_runtime is not None
+    assert get_initialized_application_service(parent.application_runtime.study) is None
+    assert get_initialized_application_service(other) is not None
 
 
 @pytest.mark.parametrize("attribute", ["controller", "preprocess_controller"])

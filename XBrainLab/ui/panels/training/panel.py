@@ -17,7 +17,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     ActiveDatasetSnapshot,
     ActiveTrainingSnapshot,
-    CommandCapability,
     CommandName,
 )
 from XBrainLab.backend.application.view_publication import (
@@ -33,12 +32,10 @@ from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     TRAINING_PROGRESS_UPDATED_EVENT,
     ApplicationCommandPort,
+    ApplicationPublicationSubscriptionPort,
     ApplicationViewPublicationPort,
     TrainingQueryPort,
-    TrainingTransientProgressPort,
-    application_ui_runtime,
     published_capability,
-    training_transient_ui_port,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.status import show_status_message
@@ -71,8 +68,6 @@ class _TrainingPublicationSignature:
     training_terminal_outcome: TrainingTerminalOutcome
     training_missing_requirements: tuple[str, ...]
     training_history_signature: tuple[tuple[object, ...], ...] | None
-    train_capability: CommandCapability | None
-    clear_capability: CommandCapability | None
 
 
 class TrainingPanel(BasePanel):
@@ -103,7 +98,7 @@ class TrainingPanel(BasePanel):
         query_port: TrainingQueryPort | None = None,
         publication_port: ApplicationViewPublicationPort | None = None,
         action_port: ApplicationCommandPort | None = None,
-        transient_port: TrainingTransientProgressPort | None = None,
+        transient_port: ApplicationPublicationSubscriptionPort | None = None,
     ):
         """Initialize the training panel.
 
@@ -111,24 +106,18 @@ class TrainingPanel(BasePanel):
             parent: Parent widget (typically the main window).
 
         """
-        runtime = application_ui_runtime(parent)
-        # 2. Base Init
-        super().__init__(parent=parent)
-        if any(
-            port is not None
+        super().__init__(parent=parent, publication_port=publication_port)
+        if all(
+            port is None
             for port in (query_port, publication_port, action_port, transient_port)
         ):
-            self._query_port = query_port
-            self._publication_port = publication_port
-            self._action_port = action_port
-            self._transient_port = transient_port
-        else:
-            self._query_port = runtime
-            self._publication_port = runtime
-            self._action_port = runtime
-            self._transient_port = (
-                training_transient_ui_port(self) if runtime is not None else None
-            )
+            query_port = action_port = publication_port = self.application_runtime
+            if self.application_runtime is not None:
+                transient_port = self.application_runtime.training_progress
+        self._publication_port = publication_port
+        self._query_port = query_port
+        self._action_port = action_port
+        self._transient_port = transient_port
         self._last_training_publication_signature: (
             _TrainingPublicationSignature | None
         ) = None
@@ -160,11 +149,25 @@ class TrainingPanel(BasePanel):
     def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
+        previous = self._application_view_publication
         self._application_view_publication = publication
-        return (
+        if (
             self._training_publication_signature(publication)
-            == self._last_training_publication_signature
-        )
+            != self._last_training_publication_signature
+        ):
+            return False
+        # Saliency can block a new run without changing the history or plots.
+        if (
+            previous is None
+            or previous.revision != self._last_application_revision
+            or any(
+                published_capability(previous, command)
+                != published_capability(publication, command)
+                for command in (CommandName.TRAIN, CommandName.CLEAR_TRAINING_HISTORY)
+            )
+        ):
+            self.sidebar.check_ready_to_train(publication=publication)
+        return True
 
     def _commit_application_publication(
         self,
@@ -199,10 +202,6 @@ class TrainingPanel(BasePanel):
             training_missing_requirements=tuple(training.missing_requirements),
             training_history_signature=TrainingPanel._training_history_signature(
                 publication.training_history
-            ),
-            train_capability=published_capability(publication, CommandName.TRAIN),
-            clear_capability=published_capability(
-                publication, CommandName.CLEAR_TRAINING_HISTORY
             ),
         )
 
@@ -798,33 +797,7 @@ class TrainingPanel(BasePanel):
         self.cleanup()
         super().closeEvent(event)
 
-    def begin_training_resource_preview_shutdown(self) -> None:
-        """Fence advisory preview work without blocking the GUI thread."""
-        sidebar = getattr(self, "sidebar", None)
-        shutdown = getattr(sidebar, "_shutdown_training_resource_previews", None)
-        if callable(shutdown):
-            shutdown()
-
-    def cancel_training_resource_preview_shutdown(self) -> None:
-        """Reopen advisory previews after a cancelled desktop close attempt."""
-        sidebar = getattr(self, "sidebar", None)
-        cancel_shutdown = getattr(
-            sidebar,
-            "_cancel_training_resource_preview_shutdown",
-            None,
-        )
-        if callable(cancel_shutdown):
-            cancel_shutdown()
-
-    def training_resource_preview_background_work_snapshot(
-        self,
-    ) -> dict[str, int | bool]:
-        """Return exact backend preview ownership for desktop close accounting."""
-        if self._query_port is None:
-            return {"idle": True, "remaining_workers": 0, "alive_workers": 0}
-        return self._query_port.training_resource_preview_background_work_snapshot()
-
     def cleanup(self) -> None:
         """Cancel queued publication work and release observer bridges."""
-        self.begin_training_resource_preview_shutdown()
+        self.sidebar._shutdown_training_resource_previews()
         super().cleanup()

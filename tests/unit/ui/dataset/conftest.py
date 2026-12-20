@@ -11,7 +11,6 @@ import mne
 import numpy as np
 import pytest
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application import (
     ReviewInterpretationCommand,
@@ -103,7 +102,7 @@ def visible_import(import_window):
 @pytest.fixture
 def loading_import(import_window):
     """The loading dialog owns progress when there is no sidebar presenter."""
-    panel = QWidget(import_window)
+    panel = _ImportPanel(import_window.study)
     import_window.setCentralWidget(panel)
     import_window.show()
     status = import_window.statusBar()

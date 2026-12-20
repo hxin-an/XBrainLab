@@ -440,7 +440,10 @@ def test_update_sidebar_missing_publication_fails_closed(
 ):
     widget = dataset_panel.sidebar
     unavailable = (
-        patch.object(widget, "_uses_startup_bootstrap_state", return_value=True)
+        patch(
+            "XBrainLab.ui.panels.dataset.sidebar.is_application_runtime_deferred",
+            return_value=True,
+        )
         if deferred_startup
         else patch(
             "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",

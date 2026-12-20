@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import call
 
@@ -16,6 +15,7 @@ from XBrainLab.backend.application import (
     ChangedState,
     CommandResult,
     ErrorType,
+    get_application_service,
 )
 from XBrainLab.backend.application.capabilities import (
     build_capability_policy,
@@ -56,34 +56,36 @@ class _ImportPanel(QWidget):
     def __init__(self, study: Study):
         super().__init__()
         self.study = study
+        self.application_runtime = application_capabilities.ApplicationUiRuntime(study)
         self.busy_states: list[bool] = []
 
     def set_busy(self, busy: bool):
         self.busy_states.append(busy)
 
 
-def _use_runtime(monkeypatch, runtime):
-    monkeypatch.setattr(
-        application_capabilities, "application_ui_runtime", lambda _widget: runtime
-    )
-
-
-def _command_replies(monkeypatch, *results, publication=None, pause_last=None):
-    """Record exactly what reaches the worker, including generation and retries."""
+def _command_replies(monkeypatch, handler, *results, publication=None, pause_last=None):
+    """Keep real registration and terminal delivery around controlled replies."""
     commands = []
+    service = get_application_service(handler.panel.application_runtime.study)
 
-    def execute(command, **kwargs):
-        commands.append(call(command, **kwargs))
+    def execute(command, *, expected_publication_generation, operation_id, **_kwargs):
+        assert operation_id
+        commands.append(
+            call(command)
+            if expected_publication_generation is None
+            else call(
+                command, expected_publication_generation=expected_publication_generation
+            )
+        )
         result = results[len(commands) - 1]
         assert command.name.value == result.command_name
         if pause_last and len(commands) == len(results):
             pause_last()
         return result
 
-    _use_runtime(
-        monkeypatch,
-        SimpleNamespace(execute=execute, get_view_publication=lambda: publication),
-    )
+    monkeypatch.setattr(service, "_execute_command", execute)
+    if publication is not None:
+        monkeypatch.setattr(service, "get_view_publication", lambda: publication)
     return commands
 
 
@@ -268,6 +270,7 @@ class _ImportWindow(QMainWindow):
     def __init__(self, study: Study):
         super().__init__()
         self.study = study
+        self.application_runtime = application_capabilities.ApplicationUiRuntime(study)
         self.resize(1180, 760)
 
 

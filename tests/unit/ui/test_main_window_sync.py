@@ -42,6 +42,7 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.application_publication_renderer import (
     DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS,
     ApplicationPublicationRenderLedger,
@@ -524,7 +525,9 @@ def test_close_shutdown_requests_nonblocking_training_stop(main_window, stopped)
             "XBrainLab.ui.main_window.execute_application_command_async",
             return_value=True,
         ) as dispatch,
-        patch("XBrainLab.ui.main_window.application_background_tasks_idle") as idle,
+        patch(
+            "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks"
+        ) as idle,
         patch("XBrainLab.ui.main_window.QTimer.singleShot") as timer,
     ):
         main_window._closing_in_progress = True
@@ -660,7 +663,7 @@ def test_close_requires_explicit_terminal_panel_evidence(
     )
     monkeypatch.setattr(main_window, "_visualization_native_render_idle", lambda: True)
     monkeypatch.setattr(
-        "XBrainLab.ui.main_window.application_background_tasks_idle",
+        "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks",
         lambda *a, **kw: True,
     )
     assert not main_window.background_work_snapshot()["idle"]
@@ -691,9 +694,14 @@ def test_background_snapshot_reports_each_panels_workers(
     def snapshot():
         return {"idle": False, "remaining_workers": 2, "alive_workers": 1}
 
-    monkeypatch.setattr(main_window, panel_name, SimpleNamespace(**{read: snapshot}))
+    if panel_name == "training_panel":
+        monkeypatch.setattr(get_application_service(main_window.study), read, snapshot)
+    else:
+        monkeypatch.setattr(
+            main_window, panel_name, SimpleNamespace(**{read: snapshot})
+        )
     monkeypatch.setattr(
-        "XBrainLab.ui.main_window.application_background_tasks_idle",
+        "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks",
         lambda *_args, **_kwargs: application_idle,
     )
     observed = main_window.background_work_snapshot()
@@ -789,7 +797,6 @@ def test_close_verifies_and_releases_owners_in_order(
         "_application_publication_renderer",
         SimpleNamespace(cleanup=step("renderer")),
     )
-    from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 
     close_runtime = ApplicationUiRuntime.close
 
@@ -969,10 +976,10 @@ def test_close_retries_when_native_resource_finalizer_is_not_terminal(main_windo
 def test_cancelled_close_restores_each_view_after_quiescence(main_window):
     events = []
     main_window.training_panel = SimpleNamespace(
-        begin_training_resource_preview_shutdown=lambda: events.append("stop preview"),
-        cancel_training_resource_preview_shutdown=lambda: events.append(
-            "resume preview"
-        ),
+        sidebar=SimpleNamespace(
+            pause_training_resource_previews=lambda: events.append("stop preview"),
+            resume_training_resource_previews=lambda: events.append("resume preview"),
+        )
     )
     main_window.evaluation_panel = SimpleNamespace(
         begin_evaluation_render_shutdown=lambda: events.append("stop evaluation"),
@@ -1037,7 +1044,7 @@ def test_force_close_does_not_pause_publications_before_application_work_is_idle
 
     with (
         patch(
-            "XBrainLab.ui.main_window.application_background_tasks_idle",
+            "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks",
             return_value=False,
         ),
         patch.object(main_window, "_begin_desktop_render_shutdown") as begin_shutdown,
@@ -1155,10 +1162,8 @@ class _PublicationPanel(QWidget):
 def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     main_window,
 ):
-    from XBrainLab.ui.application_capabilities import application_ui_runtime
-
     study = Study()
-    runtime = application_ui_runtime(SimpleNamespace(study=study))
+    runtime = ApplicationUiRuntime(study)
     assert runtime is not None
     service = get_application_service(study)
     publication = service.get_view_publication()
@@ -1306,7 +1311,6 @@ def test_training_close_ready_is_not_reused_outside_active_close_attempt(main_wi
 def test_failed_close_check_restores_window_interaction(
     main_window, close_assistant, assistant_dock
 ):
-    main_window._shutdown_fence_active = True
     dock = assistant_dock
 
     get_application_service(main_window.study)
@@ -1315,10 +1319,6 @@ def test_failed_close_check_restores_window_interaction(
             "XBrainLab.ui.main_window.execute_application_command_async",
             return_value=True,
         ) as dispatch,
-        patch(
-            "XBrainLab.ui.main_window.release_application_shutdown_fence",
-            return_value=True,
-        ),
     ):
         event = QCloseEvent()
         main_window.closeEvent(event)
@@ -1350,8 +1350,9 @@ def test_shutdown_fence_release_retries_before_restoring_interaction(
     main_window._set_close_interaction_enabled(False)
     main_window._shutdown_release_attempts = SHUTDOWN_FENCE_RELEASE_MAX_ATTEMPTS - 1
     with (
-        patch(
-            "XBrainLab.ui.main_window.release_application_shutdown_fence",
+        patch.object(
+            get_application_service(main_window.study),
+            "release_shutdown_fence",
             side_effect=[False, released],
         ) as release,
         patch("XBrainLab.ui.main_window.ask_confirmation", return_value=True),
@@ -1614,8 +1615,8 @@ def test_materialized_panel_receives_its_declared_ports(
     index, attribute, port_names, main_window
 ):
     window = main_window
-    runtime = object()
-    transient = object()
+    runtime = window.application_runtime
+    assert runtime is not None
     received = []
 
     class PanelProbe(QWidget):
@@ -1623,27 +1624,13 @@ def test_materialized_panel_receives_its_declared_ports(
             super().__init__(parent)
             received.append((parent, ports))
 
-    with (
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime", return_value=runtime
-        ) as resolve,
-        patch(
-            "XBrainLab.ui.main_window.training_transient_ui_port",
-            return_value=transient,
-        ) as progress,
-    ):
-        panel = window._materialize_panel(index, panel_class=PanelProbe)
-
+    panel = window._materialize_panel(index, panel_class=PanelProbe)
     expected = dict.fromkeys(port_names, runtime)
     if "transient_port" in expected:
-        expected["transient_port"] = transient
-        progress.assert_called_once_with(window)
-    else:
-        progress.assert_not_called()
+        expected["transient_port"] = runtime.training_progress
     assert received == [(window, expected)]
     assert panel is getattr(window, attribute)
     assert window.stack.widget(index) is panel
-    resolve.assert_called_once_with(window)
 
     # A mounted widget without an update_panel hook is still ready to open.
     ready: list[QWidget] = []

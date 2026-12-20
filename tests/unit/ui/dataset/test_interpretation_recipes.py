@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import mne
@@ -57,7 +56,6 @@ from .interpretation_support import (
     _save_reviewed_recipe,
     _success_result,
     _use_preview_dialog,
-    _use_runtime,
 )
 
 
@@ -118,7 +116,7 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
             current = updated
         return recipe, ""
 
-    def execute(command, *, expected_publication_generation):
+    def execute(command, *, expected_publication_generation, **_kwargs):
         nonlocal current
         if isinstance(command, ApplyInterpretationCommand):
             assert expected_publication_generation == 5
@@ -148,8 +146,9 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
 
     chooser = MagicMock(side_effect=choose)
     monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", chooser)
-    runtime = SimpleNamespace(execute=execute, get_view_publication=lambda: current)
-    _use_runtime(monkeypatch, runtime)
+    service = handler.panel.application_runtime.existing_service()
+    monkeypatch.setattr(service, "_execute_command", execute)
+    monkeypatch.setattr(service, "get_view_publication", lambda: current)
     with _record_handoff(
         "bids-recipe-save-retry", "apply_interpretation", enabled=handoff
     ) as terminal:
@@ -185,6 +184,7 @@ def test_save_recipe_keeps_gui_responsive_until_worker_finishes(
     recipe = "/tmp/import_recipe.json"
     commands = _command_replies(
         monkeypatch,
+        handler,
         _success_result("save_interpretation_recipe"),
         publication=_review_publication(generation=13, interpretation_id="applied"),
         pause_last=hold_worker,
@@ -245,6 +245,7 @@ def test_reload_recipe_resumes_once_after_worker_finishes(
         )
     commands = _command_replies(
         monkeypatch,
+        handler,
         *replies,
         publication=_review_publication(generation=21, candidate_id="candidate-1"),
         pause_last=hold,
@@ -391,7 +392,11 @@ def test_same_named_recordings_keep_independent_subjects_through_review_and_reci
             return self.result()
 
     with _reloaded_recipe(qtbot, monkeypatch, recipe, Review) as (host, runtime):
-        qtbot.waitUntil(lambda: len(host.study.loaded_data_list) == 2, timeout=7000)
+        qtbot.waitUntil(
+            lambda: len(host.study.loaded_data_list) == 2
+            and application_command_registry().active_count(host.dataset_panel) == 0,
+            timeout=7000,
+        )
         assert sorted(observed[0]) == ["first", "second"]
         assert {raw.get_subject_name() for raw in host.study.loaded_data_list} == {
             "first",

@@ -51,15 +51,8 @@ from XBrainLab.backend.application.view_publication import ApplicationViewPublic
 from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
-    application_background_tasks_idle,
-    application_runtime_initialized,
-    application_ui_runtime,
-    close_application_runtime,
+    ApplicationUiRuntime,
     execute_application_command_async,
-    has_real_application_context,
-    release_application_shutdown_fence,
-    request_application_shutdown_fence,
-    training_transient_ui_port,
 )
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
@@ -351,6 +344,7 @@ class MainWindow(QMainWindow):
         """
         super().__init__()
         self.study = study
+        self.application_runtime = ApplicationUiRuntime.for_study(study, self)
         cast(Any, self._close_retry_requested.connect)(
             self._arm_close_retry,
             Qt.ConnectionType.QueuedConnection,
@@ -717,7 +711,7 @@ class MainWindow(QMainWindow):
         refresh_after_navigation(self, index)
         # Let Qt coalesce navigation, panel and chart invalidations in one paint.
         self.stack.update()
-        if has_real_application_context(self):
+        if self.application_runtime is not None:
             self._restore_application_publication_status()
         elif self.agent_manager is None:
             self._show_window_status(workflow_stage_hint("empty"))
@@ -1077,12 +1071,16 @@ class MainWindow(QMainWindow):
             panel_class = _load_panel_class(spec.module, spec.class_name)
         if not callable(panel_class):
             raise TypeError(f"{spec.class_name} did not resolve to a panel class")
-        runtime = application_ui_runtime(self)
+        runtime = self.application_runtime
         if spec.attr in {"dataset_panel", "preprocess_panel"}:
             panel = panel_class(parent=self, publication_port=runtime)
         elif spec.attr in {"training_panel", "evaluation_panel", "visualization_panel"}:
             extra = (
-                {"transient_port": training_transient_ui_port(self)}
+                {
+                    "transient_port": runtime.training_progress
+                    if runtime is not None
+                    else None
+                }
                 if spec.attr == "training_panel"
                 else {}
             )
@@ -1098,7 +1096,7 @@ class MainWindow(QMainWindow):
         if isinstance(panel, QWidget):
             return panel
         if isinstance(panel, QObject) and not sip.isdeleted(panel):
-            panel.setParent(None)
+            cast(QObject, panel).setParent(None)
             sip.delete(panel)
         raise TypeError(f"{spec.class_name} did not create a QWidget")
 
@@ -1461,7 +1459,7 @@ class MainWindow(QMainWindow):
         if (
             self._closing_in_progress
             or sip.isdeleted(self)
-            or not has_real_application_context(self)
+            or self.application_runtime is None
         ):
             return None
         from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
@@ -1497,10 +1495,8 @@ class MainWindow(QMainWindow):
         """Reconnect the Dataset view to a replacement application runtime."""
         panel = getattr(self, "dataset_panel", None)
         rebind = getattr(panel, "rebind_application_publication_port", None)
-        if callable(rebind):
-            runtime = application_ui_runtime(panel)
-            if runtime is not None:
-                rebind(runtime)
+        if callable(rebind) and self.application_runtime is not None:
+            rebind(self.application_runtime)
 
     def _defer_application_runtime_subscription(
         self,
@@ -1618,7 +1614,7 @@ class MainWindow(QMainWindow):
             self._finalize_visualization_native_render_resources()
             and self._finalize_preprocess_native_plots_for_shutdown()
             and self._finalize_application_publication_renderer_for_shutdown()
-            and close_application_runtime(self)
+            and (self.application_runtime is None or self.application_runtime.close())
         ):
             event.ignore()
             self._schedule_close_retry()
@@ -1663,8 +1659,8 @@ class MainWindow(QMainWindow):
         self._assistant_shutdown_slow_logged = False
         self._set_close_interaction_enabled(False)
         _notify_shutdown(
-            getattr(self, "training_panel", None),
-            "begin_training_resource_preview_shutdown",
+            getattr(self.training_panel, "sidebar", None),
+            "pause_training_resource_previews",
         )
         _notify_shutdown(
             getattr(self, "evaluation_panel", None), "begin_evaluation_render_shutdown"
@@ -1782,14 +1778,16 @@ class MainWindow(QMainWindow):
                 None,
             )
         )
+        runtime = self.application_runtime
+        service = runtime.existing_service() if runtime is not None else None
         training_preview_workers, preview_idle = self._panel_workers(
-            getattr(
-                getattr(self, "training_panel", None),
-                "training_resource_preview_background_work_snapshot",
-                None,
-            )
+            service.training_resource_preview_background_work_snapshot
+            if service is not None
+            else None
         )
-        application_idle = application_background_tasks_idle(self, timeout=0.0)
+        application_idle = runtime is None or runtime.wait_for_background_tasks(
+            timeout=0.0
+        )
         remaining_subprocesses = self._assistant_owned_subprocess_count()
         remaining_workers = (
             startup_workers
@@ -1989,12 +1987,13 @@ class MainWindow(QMainWindow):
 
     def _cancel_close_attempt(self) -> None:
         """Release the backend fence before restoring user interaction."""
-        if not self._shutdown_fence_active or not has_real_application_context(self):
+        if not self._shutdown_fence_active or self.application_runtime is None:
             self._shutdown_fence_active = False
             self._restore_close_interaction()
             return
         try:
-            released = release_application_shutdown_fence(self)
+            service = self.application_runtime.existing_service()
+            released = service is not None and service.release_shutdown_fence()
         except Exception as exc:
             logger.error("Could not release shutdown fence: %s", exc)
             self._schedule_shutdown_release_retry()
@@ -2083,8 +2082,8 @@ class MainWindow(QMainWindow):
             getattr(self, "evaluation_panel", None), "cancel_evaluation_render_shutdown"
         )
         _notify_shutdown(
-            getattr(self, "training_panel", None),
-            "cancel_training_resource_preview_shutdown",
+            getattr(self.training_panel, "sidebar", None),
+            "resume_training_resource_previews",
         )
         _notify_shutdown(self._preprocess_preview(), "resume_after_cancelled_shutdown")
         _notify_shutdown(
@@ -2107,18 +2106,18 @@ class MainWindow(QMainWindow):
         """Install the backend command fence before stopping owned workers."""
         if self._shutdown_fence_active:
             return True
-        if not application_runtime_initialized(self):
+        runtime = self.application_runtime
+        service = runtime.existing_service() if runtime is not None else None
+        if service is None:
             return True
         try:
-            installed = request_application_shutdown_fence(self)
+            service.request_shutdown_fence()
         except Exception as exc:
             logger.warning("Could not enable shutdown fence: %s", exc)
             self._restore_close_interaction()
             return False
-        self._shutdown_fence_active = bool(installed)
-        if not installed:
-            self._restore_close_interaction()
-        return bool(installed)
+        self._shutdown_fence_active = True
+        return True
 
     def _schedule_close_retry(
         self,
@@ -2156,7 +2155,10 @@ class MainWindow(QMainWindow):
             self._training_close_ready = False
         if self._training_close_check_in_flight:
             return False
-        if not application_runtime_initialized(self):
+        if (
+            self.application_runtime is None
+            or self.application_runtime.existing_service() is None
+        ):
             return True
 
         self._training_close_check_in_flight = True

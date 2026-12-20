@@ -20,7 +20,10 @@ from tests.summary_data import detached_summary_row
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
-from XBrainLab.ui.application_capabilities import application_ui_runtime
+from XBrainLab.ui.application_capabilities import (
+    ApplicationUiRuntime,
+    application_ui_runtime,
+)
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.components.info_panel_service import InfoPanelService, summary_values
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
@@ -40,6 +43,7 @@ class _SummaryWindow(QMainWindow):
     def __init__(self, study: Study | None):
         super().__init__()
         self.study = study
+        self.application_runtime = ApplicationUiRuntime.for_study(study)
         self.info_service = InfoPanelService()
 
 
@@ -751,7 +755,7 @@ def test_dataset_panel_clears_state_when_product_publication_is_missing(dataset_
 
     with (
         patch.object(panel.sidebar, "update_sidebar"),
-        patch.object(panel, "_read_application_publication", return_value=None),
+        patch.object(panel, "_read_panel_publication", return_value=None),
         patch.object(panel, "_query_loaded_data_list_for_render") as query_rows,
     ):
         panel.update_panel()

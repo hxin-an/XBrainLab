@@ -39,6 +39,7 @@ from XBrainLab.backend.application import (
     CommandResult,
     ConfigureTrainingCommand,
     CreateEpochCommand,
+    ErrorType,
     EvaluateCommand,
     PreprocessCommand,
     PreprocessOperation,
@@ -745,7 +746,7 @@ def _import_three_subjects(qtbot, window, service):
             f"Wizard timed out at phase {wizard.phase}: {type(modal).__name__}"
         )
         wizard.stop()
-        if isinstance(modal, QDialog):
+        if modal is not None and isinstance(modal, QDialog):
             modal.reject()
 
     wizard_watchdog.timeout.connect(expire_wizard)
@@ -843,7 +844,7 @@ def _training_dialogs(qtbot, window):
             assert not isinstance(dialog, ModalAlertDialog), (
                 f"{dialog.windowTitle()}: {dialog.message_label.text()}"
             )
-            assert not isinstance(dialog, QMessageBox), (
+            assert dialog is None or not isinstance(dialog, QMessageBox), (
                 f"{dialog.windowTitle()}: {dialog.text()}"
             )
             if not pending:
@@ -865,7 +866,7 @@ def _training_dialogs(qtbot, window):
         except Exception as exc:
             failures.append(f"{type(exc).__name__}: {exc}")
             timer.stop()
-            if isinstance(dialog, QDialog):
+            if dialog is not None and isinstance(dialog, QDialog):
                 dialog.reject()
 
     def click(button) -> None:
@@ -1419,6 +1420,7 @@ def test_model_summary_revalidates_exact_target_after_detached_inspection(
 
         def inspect_then_replace(preparation):
             summary = inspect_model(preparation)
+            assert not isinstance(summary, Exception), summary
             assert summary.status == "ready"
             inspections.append(summary)
             # Inject one same-trainer target substitution at the unlocked
@@ -1491,8 +1493,8 @@ def test_active_saliency_protects_formal_pipeline_and_current_training_inputs(
         assert started.wait(timeout=5.0)
         assert service.training_runtime.wait_for_saliency_delivery(timeout=5.0)
         assert service.execute(QueryStateCommand()).ok
-        # These commands configure future runs; retained finished records keep
-        # their original model/options/split while the active job reads them.
+        # Future settings and the split stay unchanged until this job releases them.
+        before = service.get_view_publication().state
         configuration_commands = (
             ConfigureTrainingCommand(model_name="EEGNet", model_params={"f1": 4}),
             ConfigureTrainingCommand(
@@ -1501,8 +1503,13 @@ def test_active_saliency_protects_formal_pipeline_and_current_training_inputs(
             SaveDatasetSplitCommand(test_ratio=0.3, val_ratio=0.2),
         )
         for command in configuration_commands:
-            configured = service.execute(command)
-            assert configured.ok, configured.message
+            rejected = service.execute(command)
+            assert rejected.failed and rejected.recoverable
+            assert rejected.error_type is ErrorType.PRECONDITION
+            assert "saliency" in rejected.message.lower()
+        after = service.get_view_publication().state
+        assert after.training == before.training
+        assert after.dataset == before.dataset
         rejected = service.execute(ResetPreprocessCommand(confirmed=True))
         assert not rejected.ok
         assert (
@@ -1535,6 +1542,12 @@ def test_active_saliency_protects_formal_pipeline_and_current_training_inputs(
         }
         assert methods["Gradient"] is True
         assert methods["Gradient * Input"] is True
+        for command in configuration_commands:
+            configured = service.execute(command)
+            assert configured.ok, configured.message
+        assert holder.model_holder is original_model
+        assert holder.option is original_option
+        np.testing.assert_array_equal(holder.dataset.test_mask, original_mask)
     finally:
         if release is not None:
             release.set()
@@ -1916,6 +1929,8 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
             Qt.MouseButton.LeftButton,
         )
         qtbot.waitUntil(saliency_started.is_set, timeout=10_000)
+        qtbot.waitUntil(lambda: not training.sidebar.btn_start.isEnabled())
+        assert not training.sidebar.btn_clear.isEnabled()
     finally:
         release_saliency.set()
 

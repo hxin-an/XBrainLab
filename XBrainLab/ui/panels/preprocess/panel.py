@@ -11,7 +11,6 @@ from XBrainLab.backend.application.view_publication import (
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     ApplicationViewPublicationPort,
-    resolve_application_port,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.panels.preprocess.data_query import (
@@ -37,8 +36,12 @@ class PreprocessPanel(BasePanel):
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
     ):
-        super().__init__(parent=parent)
-        self._publication_port = resolve_application_port(self, publication_port)
+        super().__init__(parent=parent, publication_port=publication_port)
+        self._publication_port = (
+            publication_port
+            if publication_port is not None
+            else self.application_runtime
+        )
 
         self.preview_widget = PreviewWidget(self)
         self.history_widget = HistoryWidget(self)
@@ -62,15 +65,12 @@ class PreprocessPanel(BasePanel):
 
     def import_is_finishing(self) -> bool:
         """Return whether Data Import still owns review or apply work."""
-        port = self._publication_port
-        if port is None:
-            return False
-        active_operation = getattr(port, "get_active_owned_operation", None)
-        if not callable(active_operation):
+        runtime = self.application_runtime
+        if runtime is None:
             return False
         try:
             return any(
-                active_operation(kind) is not None
+                runtime.get_active_owned_operation(kind) is not None
                 for kind in (OwnedWorkKind.IMPORT_REVIEW, OwnedWorkKind.IMPORT_APPLY)
             )
         except Exception:

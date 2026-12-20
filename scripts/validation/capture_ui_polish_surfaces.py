@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 from unittest.mock import patch
 
@@ -106,8 +105,7 @@ from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivityPhase,
 )
 from XBrainLab.ui.application_capabilities import (
-    application_ui_runtime,
-    training_transient_ui_port,
+    ApplicationUiRuntime,
 )
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.chat.panel import ChatPanel
@@ -547,17 +545,13 @@ def _fit_training_history_capture(panel: TrainingPanel) -> None:
 
 
 def _training_history_panel(count: int, *, running: bool) -> TrainingPanel:
-    context = SimpleNamespace(study=Study())
-    runtime = application_ui_runtime(context)
-    transient_port = training_transient_ui_port(context)
-    if runtime is None or transient_port is None:
-        raise RuntimeError("Training polish capture requires explicit Study ports.")
+    runtime = ApplicationUiRuntime(Study())
     panel = TrainingPanel(
         parent=None,
         query_port=runtime,
         publication_port=runtime,
         action_port=runtime,
-        transient_port=transient_port,
+        transient_port=runtime.training_progress,
     )
     panel.destroyed.connect(lambda *_args: runtime.close())
     dataset_row = {

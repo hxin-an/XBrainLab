@@ -65,7 +65,10 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
 )
 from XBrainLab.backend.utils.observer import Observable
-from XBrainLab.ui.application_capabilities import ApplicationViewPublicationPort
+from XBrainLab.ui.application_capabilities import (
+    ApplicationUiRuntime,
+    ApplicationViewPublicationPort,
+)
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ModalAlertDialog
 from XBrainLab.ui.interaction_outcome import (
@@ -121,7 +124,7 @@ def _plain_panel(qtbot):
 
 
 def _service_panel(qtbot, *, parent=None):
-    runtime = panel_module.application_ui_runtime(parent)
+    runtime = ApplicationUiRuntime.for_study(getattr(parent, "study", None))
     if runtime is None:
         return render_panel(qtbot, parent=parent)
     # Hosted tests read through the Study, but deliver publications explicitly.

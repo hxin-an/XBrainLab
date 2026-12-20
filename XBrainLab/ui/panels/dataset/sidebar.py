@@ -406,17 +406,13 @@ class DatasetSidebar(PanelSidebar):
                 hint if capability.enabled else blocked_reason(capability, blocked)
             )
 
-    def _uses_startup_bootstrap_state(self) -> bool:
-        """Avoid constructing the full command spine for first-paint decoration."""
-        return is_application_runtime_deferred(self)
-
     def update_sidebar(self):
         """Project one application publication onto all actions."""
         busy = self.panel.action_handler._data_interpretation.is_busy
         publication = get_application_view_publication(self)
         if publication is None and not has_real_application_context(self):
             return
-        deferred = self._uses_startup_bootstrap_state()
+        deferred = is_application_runtime_deferred(self)
         self._update_import_actions(None if deferred else publication, busy=busy)
         if not deferred:
             if publication is None:

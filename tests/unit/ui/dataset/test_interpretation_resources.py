@@ -13,7 +13,6 @@ from XBrainLab.backend.application import (
     ReviewInterpretationCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.study import Study
 from XBrainLab.ui import application_capabilities
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components import modal_presentation
@@ -97,6 +96,7 @@ def test_review_retries_only_with_an_applicable_challenge(
     )
     commands = _command_replies(
         monkeypatch,
+        handler,
         response,
         _successful_review_result(),
         publication=_review_publication(candidate_id="candidate-1"),
@@ -145,6 +145,7 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
     state = _review_state(22)
     commands = _command_replies(
         monkeypatch,
+        handler,
         _resource_confirmation_result(
             expected_receipt, command_name="preview_interpretation"
         ),
@@ -211,6 +212,7 @@ def test_apply_warning_transfers_only_confirmed_receipt_and_settles_once(
     expected_receipt = "handoff-receipt"
     commands = _command_replies(
         monkeypatch,
+        handler,
         _resource_confirmation_result(expected_receipt),
         _success_result("apply_interpretation", applied_interpretation={}),
     )
@@ -231,7 +233,11 @@ def test_apply_warning_transfers_only_confirmed_receipt_and_settles_once(
     assert questions == [
         ("Dataset Resource Check", "Continue" if confirm else "Cancel")
     ]
-    assert messages == [expected_status]
+    progress = [
+        "Preparing selected EEG data · Working…",
+        "Importing reviewed EEG data · Working…",
+    ]
+    assert messages == progress * (2 if confirm else 1) + [expected_status]
     initial = ApplyInterpretationCommand(candidate_id="candidate-1", confirmed=True)
     expected = [call(initial, expected_publication_generation=0)]
     if confirm:
@@ -247,7 +253,7 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
     monkeypatch,
 ):
     commands = _command_replies(
-        monkeypatch, _resource_confirmation_result("start-failure-receipt")
+        monkeypatch, handler, _resource_confirmation_result("start-failure-receipt")
     )
     questions = _answer_resource_question(monkeypatch)
     real_execute_async = application_capabilities.execute_application_command_async
@@ -277,16 +283,19 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
 
 
 def test_apply_resource_callback_is_dropped_after_owner_deletion(
-    qtbot, monkeypatch, paused_worker
+    qtbot, monkeypatch, paused_worker, review_service
 ):
     # The test deletes this owner before the worker returns.
-    panel = _ImportPanel(Study())
+    panel = _ImportPanel(review_service.study)
     handler = DatasetActionHandler(panel)
     hold, resume_after_heartbeat = paused_worker
     question = MagicMock()
 
     commands = _command_replies(
-        monkeypatch, _resource_confirmation_result("receipt-deleted"), pause_last=hold
+        monkeypatch,
+        handler,
+        _resource_confirmation_result("receipt-deleted"),
+        pause_last=hold,
     )
     monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
     assert _apply_review(handler).status is InteractionStatus.ACCEPTED
@@ -315,7 +324,7 @@ def test_apply_resource_rejection_is_presented_without_resubmit(
         if wrong_command
         else _resource_blocking_result()
     )
-    commands = _command_replies(monkeypatch, result)
+    commands = _command_replies(monkeypatch, handler, result)
     assert _apply_review(handler).status is InteractionStatus.ACCEPTED
     qtbot.waitUntil(lambda: bool(modal_alerts) or bool(questions))
     _assert_only_initial_apply(commands)

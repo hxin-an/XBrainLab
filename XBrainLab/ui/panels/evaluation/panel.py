@@ -48,7 +48,6 @@ from XBrainLab.ui.application_capabilities import (
     ApplicationCommandPort,
     ApplicationPublicationSubscriptionPort,
     EvaluationQueryPort,
-    application_ui_runtime,
     begin_render_operation,
     cancel_application_operation,
     execute_application_command,
@@ -194,13 +193,18 @@ class EvaluationPanel(BasePanel):
         self._evaluation_render_cleaned_up = False
         self._info_in_chart_tabs = False
 
-        super().__init__(parent=parent)
-        runtime = application_ui_runtime(self)
-        self._query_port = query_port if query_port is not None else runtime
+        super().__init__(parent=parent, publication_port=publication_port)
         self._publication_port = (
-            publication_port if publication_port is not None else runtime
+            publication_port
+            if publication_port is not None
+            else self.application_runtime
         )
-        self._action_port = action_port if action_port is not None else runtime
+        self._query_port = (
+            query_port if query_port is not None else self.application_runtime
+        )
+        self._action_port = (
+            action_port if action_port is not None else self.application_runtime
+        )
         self._subscribe_to_publications(self._publication_port)
         self.init_ui()
 

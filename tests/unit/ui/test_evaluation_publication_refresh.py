@@ -11,7 +11,7 @@ import pytest
 from PyQt6.QtWidgets import QWidget
 
 from tests.unit.ui.publication_support import PublicationPort, check_render_retry
-from XBrainLab.backend.application import ApplicationError
+from XBrainLab.backend.application import ApplicationError, get_application_service
 from XBrainLab.backend.application.commands import Command, EvaluateCommand
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
@@ -131,7 +131,7 @@ class _EvaluationApplicationPort(PublicationPort):
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
-        assert reviewed_preprocess_boundary is None and operation_id is None
+        assert reviewed_preprocess_boundary is None
         assert expected_publication_generation == self.publication.generation
         if (
             isinstance(command, EvaluateCommand)
@@ -214,12 +214,15 @@ def _panel(
     *,
     parent: QWidget | None = None,
 ) -> EvaluationPanel:
+    service = get_application_service()
+    service._execute_command = port.execute
     panel = EvaluationPanel(
         parent=parent,
         query_port=port,
         publication_port=port,
-        action_port=port,
+        action_port=service,
     )
+    panel.destroyed.connect(lambda *_: service.close())
     qtbot.addWidget(panel)
     return panel
 

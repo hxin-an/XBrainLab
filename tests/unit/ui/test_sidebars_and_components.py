@@ -10,12 +10,12 @@ from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import QApplication, QBoxLayout, QDialog, QGroupBox, QMainWindow
+from PyQt6.QtWidgets import QApplication, QBoxLayout, QDialog, QGroupBox
 
 from tests.integration.ui.modal_helpers import answer_dialogs
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.ui.data_split_test_support import split_config_payload
-from tests.unit.ui.panel_support import training_sidebar
+from tests.unit.ui.panel_support import StudyWindow, training_sidebar
 from tests.unit.ui.publication_support import PublicationPort
 from XBrainLab.backend.application import (
     ChangedState,
@@ -37,7 +37,6 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.capabilities import CapabilityPolicy
 from XBrainLab.backend.application.commands import PreprocessOperation
 from XBrainLab.backend.application.epoch_context import EpochDialogContext
-from XBrainLab.backend.application.runtime import get_initialized_application_service
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.trainer import Trainer
@@ -107,19 +106,13 @@ def _command_failure(command: CommandName, message: str):
 
 @contextmanager
 def _standalone_sidebar(qtbot, panel_type):
-    """Start without a Study for missing-service checks and late attachment."""
-    window = QMainWindow()
+    window = StudyWindow(Study())
     qtbot.addWidget(window)
     try:
         with closing(panel_type(parent=window)) as panel:
-            panel.main_window = window
             yield panel.sidebar
     finally:
-        study = getattr(window, "study", None)
-        if study is not None:
-            service = get_initialized_application_service(study)
-            if service is not None:
-                service.close()
+        window.close_service()
 
 
 def _running_trainer():
@@ -138,8 +131,7 @@ def loaded_publication(sidebar):
 
     from XBrainLab.backend.dataset.recording import Raw
 
-    study = Study()
-    sidebar.panel.main_window.study = study
+    study = sidebar.panel.main_window.study
     info = mne.create_info(["Cz", "Fz", "Pz"], sfreq=128, ch_types="eeg")
     recording = Raw(
         "sub-01_task-mi_raw.fif",
@@ -205,7 +197,6 @@ class TestPreprocessSidebar:
             )
 
     def test_update_sidebar_reads_one_atomic_capability_publication(self, sidebar):
-        sidebar.panel.main_window.study = Study()
         service = get_application_service(sidebar.panel.main_window.study)
         with patch.object(
             service, "get_view_publication", wraps=service.get_view_publication
@@ -346,7 +337,6 @@ class TestPreprocessSidebar:
         self, sidebar
     ):
         context = replace(_usable_epoch_dialog_context(), publication_generation=19)
-        sidebar.panel.main_window.study = Study()
         service = get_application_service(sidebar.panel.main_window.study)
         with (
             patch.object(
@@ -491,11 +481,11 @@ class TestPreprocessSidebar:
 
     @pytest.fixture
     def reset_study(self, sidebar):
-        study = Study()
+        study = sidebar.panel.main_window.study
         raw = _minimal_raw(Path("sub-01_task-mi_raw.fif"))
         study.data_manager.loaded_data_list = [raw]
         study.data_manager.preprocessed_data_list = [raw]
-        sidebar.panel.main_window.study = study
+        get_application_service(study).get_state()
         return study
 
     def test_reset_preprocess_binds_generation_and_stale_result_requires_review(
@@ -546,6 +536,7 @@ class TestPreprocessSidebar:
         from tests.split_data import split_epochs
 
         reset_study.data_manager.epoch_data = split_epochs(stride=64)
+        get_application_service(reset_study).get_state()
         with (
             patch.object(
                 preprocess,
@@ -572,7 +563,6 @@ class TestPreprocessSidebar:
         sidebar,
         modal_alerts,
     ):
-        sidebar.panel.main_window.study = Study()
         sidebar.reset_preprocess()
         assert modal_alerts == [
             (
@@ -1524,8 +1514,8 @@ class TestDatasetSidebar:
     def test_channel_selection_blocks_before_dialog(
         self, sidebar, missing_port, message, modal_alerts
     ):
-        if not missing_port:
-            sidebar.panel.main_window.study = Study()
+        if missing_port:
+            sidebar.application_runtime = None
         with (
             patch(
                 "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.ChannelSelectionDialog"

@@ -64,9 +64,6 @@ from XBrainLab.backend.training.state import (
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-from XBrainLab.ui.application_capabilities import (
-    release_application_shutdown_fence,
-)
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.main_window import MainWindow
 
@@ -1249,7 +1246,7 @@ def test_newer_terminal_generation_supersedes_failed_old_public_delivery() -> No
     assert service.publication_lifecycle.pending_saliency_terminal() is None
 
 
-def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
+def test_shutdown_release_retries_saliency_handoff_before_reopening(
     monkeypatch,
 ) -> None:
     service, manager, terminal_status = _failed_terminal_before_notification()
@@ -1276,10 +1273,8 @@ def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
         return original_enqueue(batch)
 
     monkeypatch.setattr(boundary, "_enqueue_deliveries", fail_first_handoff)
-    service.study._application_service = service
-    ui_context = SimpleNamespace(study=service.study)
 
-    assert release_application_shutdown_fence(ui_context) is False
+    assert service.release_shutdown_fence() is False
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
     assert service.publication_lifecycle.pending_saliency_terminal() == terminal_status
     assert application_events == []
@@ -1288,7 +1283,7 @@ def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
     assert blocked.failed is True
     assert blocked.diagnostics["shutdown_fenced"] is True
 
-    assert release_application_shutdown_fence(ui_context) is False
+    assert service.release_shutdown_fence() is False
     publication = service.get_view_publication()
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
     assert service.publication_lifecycle.pending_saliency_terminal() is None
@@ -1300,7 +1295,7 @@ def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
 
     manager._notify_post_training_saliency_terminal(terminal_status)
 
-    assert release_application_shutdown_fence(ui_context) is True
+    assert service.release_shutdown_fence() is True
     assert service.shutdown_lifecycle.is_shutdown_fenced is False
     assert handoff_attempts == 2
     assert len(application_events) == 1
@@ -1646,7 +1641,7 @@ def test_explicit_saliency_cancellation_republishes_current_application_view(
     assert service.get_view_publication() == publication
 
 
-def test_reset_cancellation_retires_worker_generation_without_stale_republish(
+def test_reset_requires_explicit_saliency_cancellation_and_retires_generation(
     monkeypatch,
 ) -> None:
     service, pending, cancellation_seen = _cancellable_baseline(
@@ -1655,13 +1650,33 @@ def test_reset_cancellation_retires_worker_generation_without_stale_republish(
     pending_status_generation = (
         pending.state.visualization.post_training_saliency.generation
     )
-    reset = service.execute(ResetSessionCommand(confirmed=True))
+    manager = service.study.training_manager
+    trainer = manager.trainer
+    command = ResetSessionCommand(confirmed=True)
+    try:
+        running = service.get_state()
+        assert running.visualization.post_training_saliency.phase is (
+            PostTrainingSaliencyPhase.RUNNING
+        )
+        rejected = service.execute(command)
+        assert rejected.failed
+        assert rejected.diagnostics["application_busy"] is True
+        assert rejected.diagnostics["code"] == "training_pipeline_saliency_active"
+        assert manager.trainer is trainer
+        assert not cancellation_seen.is_set()
+        assert service.get_view_publication().state == running
+    finally:
+        manager.cancel_saliency_job()
 
-    assert reset.ok is True, reset.message
     assert cancellation_seen.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    assert service.study.training_manager.wait_for_saliency_job(
-        timeout=_THREAD_WATCHDOG_SECONDS
+    assert manager.wait_for_saliency_job(timeout=_THREAD_WATCHDOG_SECONDS)
+    cancelled = service.get_view_publication()
+    assert cancelled.state.visualization.post_training_saliency.phase is (
+        PostTrainingSaliencyPhase.CANCELLED
     )
+    assert not _method_coverage(cancelled, "Gradient").complete
+    reset = service.execute(command)
+    assert reset.ok, reset.message
     publication = service.get_view_publication()
     query = service.execute(QueryStateCommand())
     status = publication.state.visualization.post_training_saliency
@@ -1704,10 +1719,11 @@ def test_reset_does_not_deadlock_with_terminal_publication_callback(
         )
         reset = service.execute(ResetSessionCommand(confirmed=True))
 
-    assert reset.ok is True, reset.message
+    assert reset.failed and reset.diagnostics["application_busy"]
     assert service.study.training_manager.wait_for_saliency_job(
         timeout=_THREAD_WATCHDOG_SECONDS
     )
+    assert service.execute(ResetSessionCommand(confirmed=True)).ok
     publication = service.get_view_publication()
     status = publication.state.visualization.post_training_saliency
     assert status.phase is PostTrainingSaliencyPhase.IDLE
@@ -1874,7 +1890,7 @@ def _release_fence_during_retry(
     assert released is True
 
 
-@pytest.mark.parametrize("trigger", ["cancel", "reset", "shutdown"])
+@pytest.mark.parametrize("trigger", ["cancel", "shutdown"])
 def test_saliency_terminal_observers_run_after_their_owner_releases_locks(
     monkeypatch,
     trigger: str,
@@ -1896,7 +1912,7 @@ def test_saliency_terminal_observers_run_after_their_owner_releases_locks(
         return object()
 
     monkeypatch.setattr(holder, "compute_saliency_update", cancellable_compute)
-    pending = _schedule_baseline(service, trainer)
+    _schedule_baseline(service, trainer)
     assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
 
     observed: list[tuple[str, PostTrainingSaliencyPhase, tuple[bool, bool, bool]]] = []
@@ -1948,9 +1964,6 @@ def test_saliency_terminal_observers_run_after_their_owner_releases_locks(
 
     if trigger == "cancel":
         manager.cancel_saliency_job()
-    elif trigger == "reset":
-        result = service.execute(ResetSessionCommand(confirmed=True))
-        assert result.ok is True, result.message
     else:
         service.request_shutdown_fence()
 
@@ -1969,13 +1982,7 @@ def test_saliency_terminal_observers_run_after_their_owner_releases_locks(
         )
     final_publication = service.get_view_publication()
     final_status = final_publication.state.visualization.post_training_saliency
-    if trigger == "reset":
-        assert final_status.phase is PostTrainingSaliencyPhase.IDLE
-        assert final_status.generation > (
-            pending.state.visualization.post_training_saliency.generation
-        )
-    else:
-        assert final_status.phase is PostTrainingSaliencyPhase.CANCELLED
+    assert final_status.phase is PostTrainingSaliencyPhase.CANCELLED
 
     manager_observations = [item for item in observed if item[0] == "manager_terminal"]
     assert manager_observations

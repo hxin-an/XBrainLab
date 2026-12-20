@@ -9,12 +9,14 @@ from XBrainLab.backend.application.runtime import (
     get_initialized_application_service,
 )
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 
 
 class StudyWindow(QMainWindow):
     def __init__(self, study: Study):
         super().__init__()
         self.study = study
+        self.application_runtime = ApplicationUiRuntime(study)
 
     def close_service(self):
         service = get_initialized_application_service(self.study)

@@ -14,6 +14,7 @@ from XBrainLab.backend.application.view_publication import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
     is_valid_application_view_publication,
@@ -33,9 +34,20 @@ if TYPE_CHECKING:
 class BasePanel(QWidget):
     """Panels initialize their UI and bridges after their own setup."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        publication_port: ApplicationPublicationSubscriptionPort | None = None,
+    ):
         super().__init__(parent)
-        self.main_window = parent if getattr(parent, "study", None) else None
+        study = getattr(parent, "study", None)
+        self.main_window = parent if study is not None else None
+        self.application_runtime = (
+            publication_port
+            if isinstance(publication_port, ApplicationUiRuntime)
+            else ApplicationUiRuntime.for_study(study)
+        )
         self._bridges: list[QtObserverBridge] = []
         self._reset_publication_renderer()
 
@@ -114,8 +126,6 @@ class BasePanel(QWidget):
     def _read_panel_publication(
         self,
         port: ApplicationViewPublicationPort | None,
-        *,
-        fallback: Callable[[], ApplicationViewPublication | None] | None = None,
     ) -> ApplicationViewPublication | None:
         """Prefer pending work and preserve the latest committed revision."""
         pending = self._application_render_ledger.pending_publication
@@ -123,7 +133,7 @@ class BasePanel(QWidget):
             self._application_view_publication = pending
             return pending
         if port is None:
-            return fallback() if fallback is not None else None
+            return None
         try:
             publication = port.get_view_publication()
         except Exception:

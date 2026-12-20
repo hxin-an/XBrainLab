@@ -24,9 +24,6 @@ from XBrainLab.backend.application import (
     ReloadInterpretationRecipeCommand,
     TrainCommand,
 )
-from XBrainLab.backend.application.view_publication import (
-    InterpretationReviewIdentity,
-)
 from XBrainLab.backend.study import Study
 from XBrainLab.ui import application_capabilities
 from XBrainLab.ui.application_capabilities import CommandReviewContext
@@ -127,7 +124,11 @@ def handler(study_window):
 
 @pytest.fixture
 def preprocess(study_window):
-    panel = SimpleNamespace(main_window=study_window, import_is_finishing=lambda: False)
+    panel = SimpleNamespace(
+        main_window=study_window,
+        application_runtime=study_window.application_runtime,
+        import_is_finishing=lambda: False,
+    )
     return PreprocessSidebar(panel, parent=study_window)
 
 
@@ -218,21 +219,12 @@ def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
 def test_data_import_review_payload_failure_is_private_and_stays_failed(
     handler, monkeypatch, private_alert
 ):
-    class BrokenReview(dict):
-        def __getitem__(self, _key):
-            raise ValueError(_SENTINEL)
+    def broken_review(*_args):
+        raise ValueError(_SENTINEL)
 
     monkeypatch.setattr(
-        handler._data_interpretation,
-        "_read_interpretation_review",
-        lambda _identity: (
-            BrokenReview(),
-            InterpretationReviewIdentity(
-                publication_generation=1,
-                scan_id="scan-1",
-                candidate_id="candidate-1",
-            ),
-        ),
+        "XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator.read_review",
+        broken_review,
     )
 
     with private_alert(handler.panel, "Import review unavailable", _REVIEW_MESSAGE):

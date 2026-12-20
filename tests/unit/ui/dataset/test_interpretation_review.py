@@ -5,7 +5,6 @@ from __future__ import annotations
 import gc
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call
 from weakref import ref
@@ -46,7 +45,6 @@ from .interpretation_support import (
     _submit_preview_dialog,
     _success_result,
     _use_preview_dialog,
-    _use_runtime,
 )
 
 
@@ -122,13 +120,9 @@ def published_review(handler, monkeypatch):
         reads.append(expected_identity)
         return deepcopy(review)
 
-    _use_runtime(
-        monkeypatch,
-        SimpleNamespace(
-            get_view_publication=read_publication,
-            get_interpretation_review=read_review,
-        ),
-    )
+    service = handler.panel.application_runtime.existing_service()
+    monkeypatch.setattr(service, "get_view_publication", read_publication)
+    monkeypatch.setattr(service, "get_interpretation_review", read_review)
     resume = MagicMock(return_value=InteractionOutcome.completed("Applied."))
     monkeypatch.setattr(
         handler._data_interpretation, "_continue_data_interpretation_import", resume
@@ -180,7 +174,7 @@ def test_review_current_import_rejects_superseded_review(
 ):
     identity, review, publications, reads, resume = published_review
     if failure == "unavailable":
-        _use_runtime(monkeypatch, None)
+        monkeypatch.setattr(handler.panel, "application_runtime", None)
     elif failure in {"before", "during"}:
         publications[0 if failure == "before" else 1] = _review_publication(
             generation=10, candidate_id="candidate-new"
@@ -438,6 +432,7 @@ def test_changed_choices_reopen_fresh_review_without_applying(
 
     commands = _command_replies(
         monkeypatch,
+        handler,
         _success_result(
             "preview_interpretation",
             preview=refreshed.preview,
@@ -526,6 +521,7 @@ def test_retry_after_failed_validation_uses_the_preview_generation(
     preview = _success_result("preview_interpretation", candidate=state.candidate)
     commands = _command_replies(
         monkeypatch,
+        handler,
         preview,
         _recoverable_failure("validate_interpretation", ErrorType.VALIDATION, "Retry"),
         preview,

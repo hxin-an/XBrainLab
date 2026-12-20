@@ -581,33 +581,20 @@ def test_training_history_settle_reveals_execution_actions_in_short_viewport(
 
 def test_training_history_capture_releases_its_study_runtime_on_destroy(
     qtbot,
-    monkeypatch,
 ) -> None:
-    import scripts.validation.capture_ui_polish_surfaces as polish_capture
-
-    real_runtime = polish_capture.application_ui_runtime
-    closed: list[bool] = []
-
-    class _RuntimePort:
-        def __init__(self, runtime) -> None:
-            self._runtime = runtime
-
-        def __getattr__(self, name):
-            return getattr(self._runtime, name)
-
-        def close(self) -> bool:
-            closed.append(True)
-            return self._runtime.close()
-
-    monkeypatch.setattr(
-        polish_capture,
-        "application_ui_runtime",
-        lambda context: _RuntimePort(real_runtime(context)),
+    from XBrainLab.backend.application.runtime import (
+        get_initialized_application_service,
     )
-    panel = _training_history_few_rows()
+    from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 
+    panel = _training_history_few_rows()
+    assert isinstance(panel._query_port, ApplicationUiRuntime)
+    study = panel._query_port.study
+    assert get_initialized_application_service(study) is not None
     panel.deleteLater()
-    qtbot.waitUntil(lambda: closed == [True], timeout=1_000)
+    qtbot.waitUntil(
+        lambda: get_initialized_application_service(study) is None, timeout=1_000
+    )
 
 
 def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) -> None:

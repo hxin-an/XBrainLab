@@ -15,6 +15,7 @@ from XBrainLab.backend.application import (
     SaliencyCommand,
     SaliencyCrossFoldIdentity,
     VisualizeCommand,
+    get_application_service,
 )
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.results import ChangedState, CommandResult
@@ -103,7 +104,7 @@ class _VisualizationApplicationPort(PublicationPort):
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
-        assert reviewed_preprocess_boundary is None and operation_id is None
+        assert reviewed_preprocess_boundary is None
         assert expected_publication_generation is None or isinstance(
             expected_publication_generation,
             int,
@@ -162,6 +163,7 @@ class _VisualizationApplicationPort(PublicationPort):
     def _unexpected_render(self, *args: object, **kwargs: object) -> Never:
         raise AssertionError("An empty run catalog must not request render data.")
 
+    fail_owned_operation = cancel_owned_operation = _unexpected_render
     begin_saliency_render = _unexpected_render
     prepare_saliency_render_variants = _unexpected_render
     finish_saliency_render = _unexpected_render
@@ -174,9 +176,12 @@ def _panel(
     *,
     parent: QWidget | None = None,
 ) -> VisualizationPanel:
+    service = get_application_service()
+    service._execute_command = port.execute
     panel = VisualizationPanel(
-        parent=parent, query_port=port, publication_port=port, action_port=port
+        parent=parent, query_port=port, publication_port=port, action_port=service
     )
+    panel.destroyed.connect(lambda *_: service.close())
     qtbot.addWidget(panel)
     return panel
 
