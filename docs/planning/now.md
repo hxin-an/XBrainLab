@@ -7,32 +7,42 @@ EEG 語意保留。完整規則見[目標架構](../target/architecture.md)。
 九個工作階段依序為操作規格、准入與背景工作、狀態發布、UI 綁定、匯入至切分、
 訓練至視覺化、Assistant 與 Script、測試和工具、整合。下表沿用專案的跨模組覆核分類。
 
-主審與施工分離的試行從 b39fefd3 開始。只重審表內第 2、6 至 10 項所列的變更與相鄰
-入口。其餘階段沿用 c1c11aa9 的覆核，未重新評定。減少同次讀取與訂閱的同時，保留
-檔案複製後的完整性檢查、獨立面板訂閱與取消後的資源保護。舊的訓練歷史字典轉換函式
-及兩個中間類別已從內部模組移除，正式查詢的輸出欄位維持不變。
+## 本機整合驗證
+
+本次全範圍重審從 81d597bb 開始。主審查實際差異及反例，施工者修改程式及測試，
+非作者覆核。下表記錄實作判斷與有區辨力的測試入口。驗收仍需同一版本的整合證據。
+保留現有 UI、命令、查詢、確認、結果格式、EEG 語意、原始資料及使用者設定。
+僅在本機整合，不推送或合併。
+
+- 使用單一准入判斷、已提交的發布與既有狀態擁有者。保留跨工作取消與資源重驗。
+  同名命令改變身分時拒絕處理。切分使用確認過的預覽規格，保留舊 Recipe 的逐檔對應。
+- 保留 Epoch 既有輔助入口、原生截圖與矩陣的判讀條件。測試優先走真實介面，
+  同時保留針對清理失敗、訊號交錯、外部程序及檔案競態的故障注入。
+- 固定單輪題庫的 source 欄是歷史出處。三題引自 81d597bb 的
+  `scripts/validation/stable_assistant_engineering_cases.json`，舊多輪題沒有納入評分。
+- 完成前核對靜態檢查、完整測試、公開跨來源訓練、D 槽精靈、E 槽清單和本機模型。
+  Windows Git 無法辨識 WSL 的 worktree 指標時，使用相同提交的隔離副本。
+  如有失敗，定位後重驗，程式改動需更新覆核版本。正式發布與 CI 另依[驗證契約](../validation/README.md)。
 
 ## 清理結案核對
 
-目前為 **已核對**。表內未決數限定本機重構範圍的實作審查。試行已驗證 Windows 原生
-視窗、公開 EEG 四組案例及相關整合測試。完整手測前仍需同版的 D、E 槽資料與實際
-Assistant 模型驗證。正式發布、遠端 CI、跨平台和合併另依[驗證契約](../validation/README.md)。
+目前為 **已核對**。未決數只涵蓋表列實作覆核。本表不宣稱所有平台與模型驗證已通過。
 
-覆核版本 ca43bd7aebb7da41c4e36860aa7986c282bdceda
+覆核版本 51141bd1b7ebe20852917d19af7de6fc2994bc84
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 開發指引 | 0 | .agents/skills/code-reviewer/SKILL.md:38 保留責任及測試品質規則，修正行數超限 | tests/unit/scripts/test_audit_agent_guidance.py:97 實際專案指引通過公開檢查 | root | 通過 nine_tools |
-| 1 | 模組介面 | 0 | docs/target/architecture.md:47 主要修改權屬於 Study | tests/unit/backend/application/test_application_interpretation_concurrency.py:224 同研究拒絕衝突，不同研究可修改 | root | 通過 nine_domains |
-| 2 | 腳本與 CI | 0 | scripts/validation/moabb_ui_evidence/contract.py:191 同次網站發布共用來源實測，保留兩份清單 | tests/unit/scripts/test_user_site_evidence_publication.py:902 每次發布均重新量測且不重複讀同一來源 | evidence_builder | 通過 boundary_review |
-| 3 | Study 與應用服務 | 0 | XBrainLab/backend/application/service.py:1479 非阻塞取得修改權，準備與發布完成後才釋放 | tests/integration/backend/test_python_script_apply.py:263 通知期間可讀取，不能重入替換雙方研究 | root | 通過 nine_tools |
-| 4 | 匯入與標籤 | 0 | XBrainLab/backend/load_data/parsed_cache.py:223 穩定讀取並解析後才綁定路徑 | tests/unit/backend/load_data/test_parsed_cache.py:585 讀取中變動的側檔不留在快取 | nine_domains | 通過 desktop |
-| 5 | 前處理至切分 | 0 | XBrainLab/backend/splitting/audit.py:53 各切分共用分區資料，保留來源時間 | tests/unit/backend/dataset/test_split_audit.py:119 重排後仍能找出重疊的 epoch | nine_domains | 通過 desktop |
-| 6 | 訓練與結果 | 0 | XBrainLab/backend/application/state_service.py:728 同次發布只列舉一次計畫與執行記錄 | tests/unit/backend/application/test_application_analysis.py:123 兩計畫的分數、索引與獨立副本均正確 | history_builder | 通過 boundary_review |
-| 7 | 評估與顯著圖 | 0 | XBrainLab/ui/panels/visualization/panel.py:2899 失效時清空選取與結果說明 | tests/unit/ui/test_visualization_panel_coverage.py:1359 刷新下拉選單前即清除舊結果名稱 | desktop_builder | 通過 boundary_review |
-| 8 | Assistant 與 Python | 0 | XBrainLab/ui/components/assistant_runtime_lifecycle.py:1051 真實命令經共用測試傳輸層驗證輪次保留 | tests/unit/ui/components/test_assistant_runtime_lifecycle_service.py:828 取消與錯誤均等對應終態後才接受下一輪 | evidence_builder | 通過 boundary_review |
-| 9 | UI 生命週期 | 0 | XBrainLab/ui/main_window.py:924 桌面統一派送，重試期間載入的面板也須完成 | tests/unit/ui/test_main_window.py:136 新開面板未繪製前不得確認 | desktop_builder | 通過 boundary_review |
-| 10 | 整合 | 0 | XBrainLab/backend/application/training_runtime.py:425 取消後仍保護使用中的資料 | tests/integration/ui/test_main_window_training_refresh_runtime.py:1650 清理期間拒絕重算，釋放後從面板重試成功 | desktop_builder | 通過 boundary_review |
+| 0 | 開發指引 | 0 | .agents/skills/code-reviewer/SKILL.md:38 覆核大物件、舊分支及重複責任，保留失敗注入的判別力 | tests/unit/scripts/test_audit_agent_guidance.py:57 核對版本與實際受審範圍 | root | 通過 boundary_check |
+| 1 | 模組介面 | 0 | docs/target/architecture.md:47 同 Study 的主要修改由準備至提交或取消共用一個寫入權 | tests/unit/backend/application/test_application_interpretation_concurrency.py:224 同研究拒絕衝突，其他研究可獨立操作 | core_work | 通過 import_work |
+| 2 | 腳本與 CI | 0 | scripts/dev/pytest_completion_attestation.py:116 共用計數且核對各 outcome，兩入口仍採明確輸出路徑優先 | tests/unit/scripts/test_run_tests.py:568 即使退出成功也拒絕不完整的結果 | tool_depth | 通過 boundary_check |
+| 3 | 應用服務 | 0 | XBrainLab/backend/application/command_gate.py:45 綁定准入名稱與實際命令型別，發布失敗仍可復原 | tests/unit/backend/application/test_confirmation_gate.py:252 名稱變動不能重設研究或刪除資料 | core_work | 通過 import_work |
+| 4 | 匯入與標籤 | 0 | XBrainLab/ui/panels/dataset/import_surface.py:127 真實表格處理忙碌與取消，掃描及 Montage 只使用已准入來源 | tests/unit/ui/dataset/test_interpretation_loading.py:316 取消慢速預覽後不得套用過時資料 | import_work | 通過 tools_work |
+| 5 | 前處理至切分 | 0 | XBrainLab/ui/dialogs/dataset/data_splitting_preview_dialog.py:1237 由控制項形成切分規格，沿用預覽確認的版本 | tests/unit/ui/dataset/test_data_splitting.py:284 控制項改動立即使舊驗證失效 | import_work | 通過 core_work |
+| 6 | 訓練與結果 | 0 | XBrainLab/backend/application/saliency_resource.py:216 預算與模型讀取同一批 epoch，保留各裝置的風險判斷 | tests/unit/backend/application/test_saliency_resource.py:99 模型和批次估算必須使用同一份資料 | core_work | 通過 boundary_check |
+| 7 | 評估與顯著圖 | 0 | XBrainLab/ui/panels/visualization/panel.py:782 核對 Fold 和 Run，保留單一與跨 Fold 結果身分 | tests/unit/ui/test_visualization_panel_coverage.py:1450 注入選單更新暫態後不能沿用舊 Run | core_work | 通過 boundary_check |
+| 8 | Assistant 與 Python | 0 | XBrainLab/scripting/projection.py:441 由同次訓練記錄產生重播與顯著圖設定，工具契約不變 | tests/integration/io/test_python_script_projection.py:174 使用 Validation 算顯著圖時仍由 Test 評分 | tools_work | 通過 boundary_check |
+| 9 | UI 生命週期 | 0 | XBrainLab/ui/main_window.py:1191 側欄初始化失敗後保留尚未結束的工作，完成才釋放 | tests/unit/ui/test_main_window_sync.py:2061 注入關閉失敗並檢查重試上限和終止通知 | tools_work | 通過 boundary_check |
+| 10 | 整合 | 0 | XBrainLab/backend/application/training_runtime.py:425 保留取消到實際釋放之間的工作保護 | tests/integration/ui/test_main_window_training_refresh_runtime.py:1650 重算中斷仍保留完成方法，釋放後可重試 | core_work | 通過 boundary_check |
 
 ## 驗收範圍
 
