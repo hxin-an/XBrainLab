@@ -1561,7 +1561,7 @@ class VisualizationPanel(BasePanel):
                 current_widget=self._current_saliency_view(),
             )
             return False
-        self._staged_saliency = _ReviewedSaliency(reviewed_generation, deepcopy(params))
+        self._staged_saliency = _ReviewedSaliency(current_generation, deepcopy(params))
         self._saliency_settings_review_required = False
         self._saliency_compute_attempted.clear()
         self._show_saliency_action_bar(self._saliency_compute_method_name())
