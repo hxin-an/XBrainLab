@@ -36,7 +36,7 @@ class TrainingOperationMonitor:
         self._registry = registry
         self._shutdown_snapshot = shutdown_snapshot
         self._lock = Lock()
-        self._threads: dict[str, Thread] = {}
+        self._threads: set[Thread] = set()
 
     def start_saliency(
         self,
@@ -58,8 +58,7 @@ class TrainingOperationMonitor:
         )
         return self._start(
             operation_id,
-            target=self._monitor_saliency,
-            args=(operation_id, generation),
+            target=lambda: self._monitor_saliency(operation_id, generation),
             name=f"xbrainlab-owned-saliency-{operation_id[:8]}",
         )
 
@@ -77,8 +76,7 @@ class TrainingOperationMonitor:
         )
         return self._start(
             operation_id,
-            target=self._monitor_training,
-            args=(operation_id, run),
+            target=lambda: self._monitor_training(operation_id, run),
             name=f"xbrainlab-owned-training-{operation_id[:8]}",
         )
 
@@ -88,35 +86,31 @@ class TrainingOperationMonitor:
         caller = current_thread()
         while True:
             with self._lock:
-                monitors = tuple(self._threads.items())
-            if not monitors:
+                if caller in self._threads:
+                    return False
+                monitor = next(iter(self._threads), None)
+            if monitor is None:
                 return True
-            for operation_id, monitor in monitors:
-                if monitor is caller:
-                    return False
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                monitor.join(timeout=remaining)
-                if monitor.is_alive():
-                    return False
-                with self._lock:
-                    if self._threads.get(operation_id) is monitor:
-                        self._threads.pop(operation_id, None)
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            monitor.join(timeout=remaining)
+            if monitor.is_alive():
+                return False
+            with self._lock:
+                self._threads.discard(monitor)
 
     def _start(
         self,
         operation_id: str,
         *,
-        target: Callable[..., None],
-        args: tuple[object, ...],
+        target: Callable[[], None],
         name: str,
     ) -> OwnedOperationSnapshot:
-        thread = Thread(target=target, args=args, name=name, daemon=True)
         try:
+            thread = Thread(target=target, name=name, daemon=True)
             with self._lock:
+                self._threads = {item for item in self._threads if item.is_alive()}
                 thread.start()
-                self._threads[operation_id] = thread
+                self._threads.add(thread)
         except BaseException as exc:
             return self._registry.fail(
                 operation_id,
@@ -137,15 +131,15 @@ class TrainingOperationMonitor:
                 status = self._training_runtime.saliency_status()
                 if status.generation != generation:
                     return OwnedWorkPhase.FAILED, stale
+                if self._registry.snapshot(operation_id).cancel_requested:
+                    stage = "Cancelling saliency"
+                elif status.phase is PostTrainingSaliencyPhase.RUNNING:
+                    stage = "Computing saliency"
+                else:
+                    stage = "Preparing saliency"
                 self._registry.update(
                     operation_id,
-                    stage=(
-                        "Cancelling saliency"
-                        if self._registry.snapshot(operation_id).cancel_requested
-                        else "Computing saliency"
-                        if status.phase is PostTrainingSaliencyPhase.RUNNING
-                        else "Preparing saliency"
-                    ),
+                    stage=stage,
                     message=f"Saliency generation {generation}",
                 )
             self._wait_for_saliency_delivery()
@@ -167,7 +161,7 @@ class TrainingOperationMonitor:
         """Stop waiting when shutdown fences further observer callbacks."""
         while True:
             shutdown = self._shutdown_snapshot()
-            if shutdown.fenced or shutdown.closing or shutdown.closed:
+            if shutdown.fenced or shutdown.stopping:
                 return
             if self._training_runtime.wait_for_saliency_delivery(timeout=0.25):
                 return

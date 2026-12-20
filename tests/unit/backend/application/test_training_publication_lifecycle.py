@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread
 
 import pytest
@@ -414,6 +415,32 @@ def test_later_token_for_delivered_run_is_acknowledged_without_redelivery() -> N
     coordinator.close()
 
 
+def test_wait_includes_the_gap_between_queuing_and_delivering(monkeypatch):
+    queued, release = Event(), Event()
+    coordinator = _coordinator(publish_training_terminal=lambda _: True)
+    drain = coordinator._drain
+
+    def pause(**kwargs):
+        queued.set()
+        assert release.wait(2)
+        return drain(**kwargs)
+
+    monkeypatch.setattr(coordinator, "_drain", pause)
+    event = _training_event(token=10, run=10, publication=50)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        publish = pool.submit(coordinator.publish_training_terminal, event)
+        try:
+            assert queued.wait(2)
+            assert coordinator.training_delivery_state().pending_count == 1
+            waiting = pool.submit(coordinator.wait_for_training_delivery, 2)
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.1)
+        finally:
+            release.set()
+        assert publish.result(timeout=2)
+        assert waiting.result(timeout=2)
+
+
 def test_persistent_failure_exhausts_autonomous_retry_without_hanging() -> None:
     attempts: list[TrainingLifecycleEvent] = []
     coordinator = _coordinator(
@@ -431,6 +458,34 @@ def test_persistent_failure_exhausts_autonomous_retry_without_hanging() -> None:
     assert attempts == [event] * 8
     assert coordinator.wait_for_training_delivery(timeout=0.1) is False
     coordinator.close()
+
+
+def test_unavailable_retry_worker_preserves_unacknowledged_run(monkeypatch):
+    event = _training_event(token=11, run=11, publication=51)
+    attempts = []
+
+    def unavailable(**_kwargs):
+        raise RuntimeError("retry thread unavailable")
+
+    def publish(item):
+        attempts.append(item)
+        return len(attempts) == 3
+
+    coordinator = _coordinator(publish_training_terminal=publish)
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            "XBrainLab.backend.application.training_publication_lifecycle.Thread",
+            unavailable,
+        )
+        assert not coordinator.publish_training_terminal(event)
+    assert not coordinator.wait_for_training_delivery(timeout=0)
+    state = coordinator.training_delivery_state()
+    assert state.retry_exhausted and not state.retry_owner_active
+    assert state.pending_count == 1
+    assert coordinator.retry_training_terminal_delivery()
+    assert attempts == [event] * 3
+    assert coordinator.wait_for_training_delivery(timeout=0)
+    assert not coordinator.training_delivery_state().retry_exhausted
 
 
 @pytest.mark.parametrize("remember", [True, False])

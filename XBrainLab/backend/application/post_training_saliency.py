@@ -41,12 +41,6 @@ class SaliencyTerminalNotification:
             raise TypeError("saliency visualization batch generation is invalid")
 
 
-@dataclass(slots=True)
-class _SaliencyNotificationReservation:
-    notification: SaliencyTerminalNotification
-    staged: bool = False
-
-
 class PostCommandSaliencyNotificationBoundary:
     """Commit typed saliency delivery atomically at the outer command exit."""
 
@@ -56,7 +50,7 @@ class PostCommandSaliencyNotificationBoundary:
     ) -> None:
         self._delivery = SaliencyDelivery(deliver, delivered=-1)
         self._committed_generation = -1
-        self._reservations: dict[int, _SaliencyNotificationReservation] = {}
+        self._reservations: dict[int, SaliencyTerminalNotification] = {}
         self._pending: ContextVar[list[SaliencyTerminalNotification] | None] = (
             ContextVar(
                 f"xbrainlab_saliency_notifications_{id(self)}",
@@ -78,118 +72,53 @@ class PostCommandSaliencyNotificationBoundary:
             yield
         finally:
             self._pending.reset(token)
-            try:
-                self._enqueue_deliveries(pending)
-            except BaseException:
-                self._rollback_staged_deliveries(pending)
-                raise
+            self._commit(pending)
 
-    def reserve(self, notification: SaliencyTerminalNotification) -> bool:
-        """Acquire temporary ownership without committing delivery."""
-        if not isinstance(notification, SaliencyTerminalNotification):
-            raise TypeError("saliency terminal notification is invalid")
-        generation = notification.status.generation
-        with self._delivery.lock:
-            if generation <= self._committed_generation:
-                return False
-            if self._reservations and generation <= max(self._reservations):
-                return False
-            self._reservations[generation] = _SaliencyNotificationReservation(
-                notification
-            )
-        return True
-
-    def release(self, notification: SaliencyTerminalNotification) -> bool:
-        """Roll back one exact uncommitted reservation so it can be retried."""
-        if not isinstance(notification, SaliencyTerminalNotification):
-            raise TypeError("saliency terminal notification is invalid")
-        generation = notification.status.generation
-        with self._delivery.lock:
-            reservation = self._reservations.get(generation)
-            if reservation is None or reservation.notification != notification:
-                return False
-            self._reservations.pop(generation)
-        return True
-
-    def publish_reserved(self, notification: SaliencyTerminalNotification) -> bool:
-        """Stage a reservation, committing only after a durable queue handoff."""
+    def stage(self, notification: SaliencyTerminalNotification) -> bool:
+        """Claim a generation until the outer command hands it to the queue."""
         if not isinstance(notification, SaliencyTerminalNotification):
             raise TypeError("saliency terminal notification is invalid")
         generation = notification.status.generation
         pending = self._pending.get()
-        if pending is not None:
-            with self._delivery.lock:
-                reservation = self._reservations.get(generation)
-                if reservation is None or reservation.notification != notification:
-                    raise RuntimeError(
-                        "saliency terminal notification was not reserved"
-                    )
-                if generation <= self._committed_generation:
-                    self._reservations.pop(generation)
-                    return False
-                if reservation.staged:
-                    raise RuntimeError(
-                        "saliency terminal notification is already staged"
-                    )
-                reservation.staged = True
-                try:
-                    pending.append(notification)
-                except BaseException:
-                    reservation.staged = False
-                    raise
-            return True
+        batch = [] if pending is None else pending
+        with self._delivery.lock:
+            if generation <= self._committed_generation or (
+                self._reservations and generation <= max(self._reservations)
+            ):
+                return False
+            batch.append(notification)
+            self._reservations[generation] = notification
+        if pending is None:
+            self._commit(batch)
+        return True
 
-        committed = self._enqueue_deliveries((notification,))
-        return generation in committed
+    def _commit(self, batch: list[SaliencyTerminalNotification]) -> None:
+        if not batch:
+            return
+        with self._delivery.lock:
+            try:
+                self._enqueue_deliveries(batch)
+            finally:
+                for item in batch:
+                    generation = item.status.generation
+                    if self._reservations.get(generation) is item:
+                        del self._reservations[generation]
+        self._delivery.resume()
 
     def _enqueue_deliveries(
-        self,
-        notifications: Iterable[SaliencyTerminalNotification],
-    ) -> frozenset[int]:
-        """Commit a complete queue handoff before advancing the ledger."""
-        batch = tuple(notifications)
-        if not batch:
-            return frozenset()
-
-        with self._delivery.lock:
-            accepted: dict[int, SaliencyTerminalNotification] = {}
-            committed_generation = self._committed_generation
-            for notification in batch:
-                generation = notification.status.generation
-                reservation = self._reservations.get(generation)
-                if reservation is None or reservation.notification != notification:
-                    raise RuntimeError(
-                        "saliency terminal notification was not reserved"
-                    )
-                if generation <= committed_generation:
-                    continue
-                accepted[generation] = notification
-                committed_generation = generation
-
-            accepted_generations = frozenset(accepted)
-            self._delivery.enqueue_locked(accepted)
-            for notification in batch:
-                self._reservations.pop(notification.status.generation)
-            self._committed_generation = committed_generation
-
-        self._delivery.resume()
-        return accepted_generations
-
-    def _rollback_staged_deliveries(
-        self,
-        notifications: Iterable[SaliencyTerminalNotification],
+        self, notifications: Iterable[SaliencyTerminalNotification]
     ) -> None:
-        """Release an uncommitted capture batch after queue handoff failure."""
-        with self._delivery.lock:
-            for notification in notifications:
-                generation = notification.status.generation
-                reservation = self._reservations.get(generation)
-                if (
-                    reservation is not None
-                    and reservation.notification == notification
-                    and reservation.staged
-                ):
-                    self._reservations.pop(generation)
+        """Commit under the queue lock, excluding generations overtaken elsewhere."""
+        accepted: dict[int, SaliencyTerminalNotification] = {}
+        for item in notifications:
+            generation = item.status.generation
+            if self._reservations.get(generation) is not item:
+                raise RuntimeError("saliency terminal notification was not reserved")
+            if generation > self._committed_generation:
+                accepted[generation] = item
+        self._delivery.enqueue_locked(accepted)
+        if accepted:
+            self._committed_generation = max(accepted)
 
     def retry_pending(self) -> None:
         self._delivery.resume()

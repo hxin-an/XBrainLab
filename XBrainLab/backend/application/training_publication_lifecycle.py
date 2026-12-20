@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -22,10 +23,7 @@ from .post_training_saliency import (
 )
 
 _TrainingTerminalKey = TrainingRunIdentity | int
-_TRAINING_TERMINAL_ATTEMPTS_PER_DRAIN = 2
-_TRAINING_TERMINAL_RETRY_INITIAL_SECONDS = 0.05
-_TRAINING_TERMINAL_RETRY_MAX_SECONDS = 0.4
-_TRAINING_TERMINAL_MAX_AUTONOMOUS_DRAINS = 3
+_RETRY_DELAYS = (0.05, 0.1, 0.2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,16 +95,14 @@ class TrainingPublicationLifecycleCoordinator:
 
         # A renderer weakref may fire during an allocation inside this condition.
         self._condition = Condition()
-        self._training_pending: dict[
-            _TrainingTerminalKey,
-            TrainingLifecycleEvent,
-        ] = {}
+        self._training_pending = OrderedDict[
+            _TrainingTerminalKey, TrainingLifecycleEvent
+        ]()
         self._training_delivered: set[_TrainingTerminalKey] = set()
         self._training_draining = False
         self._retry_running = False
         self._training_retry_count = 0
-        self._training_autonomous_retry_rounds = 0
-        self._training_retry_exhausted = False
+        self._retry_round = 0
         self._latest_training_publication_generation = 0
         self._closed = False
 
@@ -142,137 +138,123 @@ class TrainingPublicationLifecycleCoordinator:
                 and (generation or 0) >= (pending.publication_generation or 0)
             ):
                 self._training_pending[key] = event
-            self._reset_training_retry_budget_locked()
+            # Claim delivery in the same critical section as insertion. Waiters
+            # must never see a new event with neither a sender nor a retry.
+            self._retry_round = 0
             if self._training_draining:
                 return False
-        self._drain_training_terminal_delivery()
+            self._training_draining = True
+        self._drain()
         with self._condition:
-            return not self._closed and key not in self._training_pending
+            return not self._closed and key in self._training_delivered
 
     def resume_training_delivery(self, _renderer: object = None) -> None:
-        """A renderer left. Retry without running observers on its close stack."""
+        """Renderer close or collection must not call observers on its stack."""
         with self._condition:
             if self._training_pending:
-                self._reset_training_retry_budget_locked()
-                self._ensure_training_retry_owner_locked()
+                self._retry_round = 0
+                self._schedule_retry_locked()
 
     def retry_training_terminal_delivery(self) -> bool:
-        """Drain retained terminal publications with one bounded retry."""
+        """New work and explicit acknowledgements renew the delayed attempts."""
+        return self._retry(renew=True)
+
+    def _retry(self, *, renew: bool) -> bool:
         with self._condition:
             if self._closed:
                 return False
-            self._reset_training_retry_budget_locked()
-        return self._drain_training_terminal_delivery()
-
-    def _drain_training_terminal_delivery(self) -> bool:
-        """Attempt a bounded delivery pass without resetting retry policy."""
-        with self._condition:
-            if self._closed or self._training_draining:
+            if renew:
+                self._retry_round = 0
+            if self._training_draining:
                 return False
+            if not self._training_pending:
+                return True
             self._training_draining = True
+        return self._drain()
 
+    def _drain(self) -> bool:
         try:
-            for _ in range(_TRAINING_TERMINAL_ATTEMPTS_PER_DRAIN):
+            # Rotate failed runs so a missing acknowledgement cannot starve peers.
+            for _ in range(2):
                 with self._condition:
-                    if self._closed:
-                        return False
                     if not self._training_pending:
-                        return True
+                        break
                     key, event = next(iter(self._training_pending.items()))
-
-                delivered = False
                 try:
                     delivered = self._publish_training_terminal(event) is not False
                 except Exception:
                     logger.exception("Could not deliver terminal training publication")
+                    delivered = False
 
                 with self._condition:
-                    if delivered and not self._closed:
+                    if self._closed:
+                        return False
+                    if delivered:
                         self._training_delivered.add(key)
-                        self._training_pending.pop(key, None)
-                    elif not self._closed and key in self._training_pending:
+                        del self._training_pending[key]
+                    else:
                         self._training_retry_count += 1
-                        event = self._training_pending.pop(key)
-                        self._training_pending[key] = event
-                    self._condition.notify_all()
-
+                        self._training_pending.move_to_end(key)
             with self._condition:
                 return not self._closed and not self._training_pending
         finally:
             with self._condition:
                 self._training_draining = False
-                self._ensure_training_retry_owner_locked()
+                self._schedule_retry_locked()
                 self._condition.notify_all()
 
     def wait_for_training_delivery(self, timeout: float | None = None) -> bool:
-        """Wait for the bounded retry owner and any active drain to finish."""
+        """Observe the active pass and delayed attempts without restarting either."""
         with self._condition:
-            self._ensure_training_retry_owner_locked()
             idle = self._condition.wait_for(
                 lambda: not self._training_draining and not self._retry_running,
                 timeout=timeout,
             )
             return idle and not self._training_pending
 
-    def _ensure_training_retry_owner_locked(self) -> None:
-        """Start at most one delayed owner for retained training publications."""
+    def _schedule_retry_locked(self) -> None:
         if (
-            self._closed
-            or not self._training_pending
+            not self._training_pending
             or self._training_draining
             or self._retry_running
-            or self._training_retry_exhausted
+            or self._retry_round >= len(_RETRY_DELAYS)
         ):
             return
         # Claim before construction, which can trigger a renderer weakref.
         self._retry_running = True
         try:
-            owner = Thread(
-                target=self._run_training_retry_owner,
+            Thread(
+                target=self._retry_pending,
                 name="xbrainlab-training-publication-retry",
                 daemon=True,
-            )
-            owner.start()
+            ).start()
         except Exception:
             self._retry_running = False
-            self._training_retry_exhausted = True
+            self._retry_round = len(_RETRY_DELAYS)
             self._condition.notify_all()
             logger.exception(
                 "Could not start terminal training publication retry owner"
             )
 
-    def _run_training_retry_owner(self) -> None:
-        """Retry retained work with finite exponential backoff."""
+    def _retry_pending(self) -> None:
         try:
             while True:
                 with self._condition:
-                    if self._closed or not self._training_pending:
+                    if self._retry_round >= len(_RETRY_DELAYS):
                         return
-                    rounds = self._training_autonomous_retry_rounds
-                    if rounds >= _TRAINING_TERMINAL_MAX_AUTONOMOUS_DRAINS:
-                        self._training_retry_exhausted = True
-                        return
-                    delay = min(
-                        _TRAINING_TERMINAL_RETRY_INITIAL_SECONDS * (2**rounds),
-                        _TRAINING_TERMINAL_RETRY_MAX_SECONDS,
-                    )
                     if self._condition.wait_for(
-                        lambda: self._closed or not self._training_pending,
-                        timeout=delay,
+                        lambda: not self._training_pending,
+                        timeout=_RETRY_DELAYS[self._retry_round],
                     ):
                         return
-                    self._training_autonomous_retry_rounds += 1
-                self._drain_training_terminal_delivery()
+                    self._retry_round += 1
+                self._retry(renew=False)
         finally:
             with self._condition:
                 self._retry_running = False
-                # A writer may have replenished work as this owner exited.
-                self._ensure_training_retry_owner_locked()
+                # A new publication or renderer release can race worker exit.
+                self._schedule_retry_locked()
                 self._condition.notify_all()
-
-    def _reset_training_retry_budget_locked(self) -> None:
-        self._training_autonomous_retry_rounds = 0
-        self._training_retry_exhausted = False
 
     def training_delivery_state(self) -> TrainingTerminalDeliveryState:
         """Return an immutable ledger summary without exposing internal sets."""
@@ -286,7 +268,12 @@ class TrainingPublicationLifecycleCoordinator:
                     self._latest_training_publication_generation
                 ),
                 retry_owner_active=self._retry_running,
-                retry_exhausted=self._training_retry_exhausted,
+                retry_exhausted=self._closed
+                or (
+                    bool(self._training_pending)
+                    and not self._retry_running
+                    and self._retry_round >= len(_RETRY_DELAYS)
+                ),
                 closed=self._closed,
             )
 
@@ -363,20 +350,21 @@ class TrainingPublicationLifecycleCoordinator:
         self,
         notification: SaliencyTerminalNotification,
     ) -> bool:
-        """Reserve and queue one notification without losing retry ownership."""
-        if not self._saliency_boundary.reserve(notification):
-            if self.has_delivered_saliency_generation(notification.status.generation):
-                self.discard_saliency_terminal(notification.status)
-                return True
-            self._saliency_boundary.retry_pending()
-            return False
+        """A duplicate can wake a failed delivery without staging it again."""
         try:
-            self._saliency_boundary.publish_reserved(notification)
+            staged = self._saliency_boundary.stage(notification)
         except Exception:
-            self._saliency_boundary.release(notification)
             logger.exception("Could not queue terminal saliency notification")
             return False
-        return self.has_delivered_saliency_generation(notification.status.generation)
+        delivered = self.has_delivered_saliency_generation(
+            notification.status.generation
+        )
+        if not staged:
+            if delivered:
+                self.discard_saliency_terminal(notification.status)
+            else:
+                self._saliency_boundary.retry_pending()
+        return delivered
 
     def deliver_saliency_terminal(
         self,
@@ -433,7 +421,6 @@ class TrainingPublicationLifecycleCoordinator:
         with self._condition:
             self._closed = True
             self._training_pending.clear()
-            self._training_retry_exhausted = True
             self._retry_running = False
             self._condition.notify_all()
             self._pending_saliency_status = None
