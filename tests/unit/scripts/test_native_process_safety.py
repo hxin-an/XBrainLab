@@ -42,11 +42,9 @@ def test_non_posix_platform_reports_core_limit_as_unsupported(monkeypatch) -> No
 def test_posix_core_limit_requires_successful_setup_and_readback(
     monkeypatch, limit, failure
 ):
-    resource = SimpleNamespace(
-        RLIMIT_CORE=4,
-        setrlimit=Mock(side_effect=failure),
-        getrlimit=Mock(return_value=limit),
-    )
+    resource = Mock(spec_set=["RLIMIT_CORE", "setrlimit", "getrlimit"], RLIMIT_CORE=4)
+    resource.setrlimit.side_effect = failure
+    resource.getrlimit.return_value = limit
     monkeypatch.setattr(native_process_safety, "os", SimpleNamespace(name="posix"))
     monkeypatch.setitem(sys.modules, "resource", resource)
     policy = native_process_safety.disable_core_dumps()

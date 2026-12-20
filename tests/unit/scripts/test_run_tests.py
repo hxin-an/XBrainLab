@@ -19,7 +19,11 @@ from scripts.dev.pytest_completion_attestation import (
     build_attestation,
     write_attestation,
 )
-from tests.unit.scripts.handoff_checkout import linux_provenance
+from tests.unit.scripts.handoff_checkout import (
+    AGGREGATE_SOURCE,
+    MEMBER_ROOT,
+    write_linux_provenance,
+)
 
 PRODUCT_COVERAGE = f"--cov={Path(__file__).resolve().parents[3] / 'XBrainLab'}"
 
@@ -635,32 +639,6 @@ def test_handoff_aggregates_completed_groups_and_stops_on_failed_phase(
     assert status == aggregate["exit_code"] == int(failure is not None)
 
 
-def _write_remote_linux_provenance(
-    root: Path,
-    *,
-    member_tree: str = "c" * 40,
-) -> tuple[Path, Path]:
-    provenance_root = (
-        root / "p"
-    )  # Keep both real artifact names below Windows MAX_PATH.
-    for command in run_tests.LINUX_CI_COMMANDS:
-        artifact_dir = provenance_root / f"linux-source-provenance-{command}"
-        artifact_dir.mkdir(parents=True)
-        payload = linux_provenance(command, tree=member_tree)
-        (artifact_dir / f"ci-source-provenance-{command}.json").write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
-    # The aggregate job writes its own provenance outside the downloaded
-    # linux-*.json result set. Otherwise even valid evidence fails on filename.
-    expected_path = root / "aggregate" / "linux-test-source-provenance.json"
-    expected_path.parent.mkdir()
-    expected_path.write_text(
-        json.dumps(linux_provenance("linux-test", github_job="linux-test")),
-        encoding="utf-8",
-    )
-    return provenance_root, expected_path
-
-
 @pytest.mark.parametrize(
     ("tree", "windows", "expected"), [("c", False, 0), ("c", True, 1), ("d", False, 1)]
 )
@@ -672,17 +650,13 @@ def test_linux_ci_evidence_requires_matching_remote_source_and_collection(
 ) -> None:
     result_path = tmp_path / "all-regression.json"
     _write_linux_ci_evidence(tmp_path, windows=windows)
-    provenance_root, expected_path = _write_remote_linux_provenance(
-        tmp_path,
-        member_tree=tree * 40,
-    )
-
+    write_linux_provenance(tmp_path, run_tests.LINUX_CI_COMMANDS, tree=tree * 40)
     assert (
         run_tests.verify_linux_ci_evidence(
             tmp_path,
             result_path,
-            provenance_dir=provenance_root,
-            expected_provenance_path=expected_path,
+            provenance_dir=tmp_path / MEMBER_ROOT,
+            expected_provenance_path=tmp_path / AGGREGATE_SOURCE,
         )
         == expected
     )

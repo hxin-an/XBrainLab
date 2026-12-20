@@ -1,7 +1,9 @@
 """Real, isolated checkout for handoff runner and recorder tests."""
 
+import json
 import shutil
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 
@@ -67,3 +69,34 @@ def linux_provenance(
         "checked_out_head_sha": "a" * 40,
         "checked_out_tree_sha": tree,
     }
+
+
+def write_payload(path: Path, payload: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+# Keep both real artifact names below MAX_PATH and the aggregate outside
+# the downloaded jobs and the linux-*.json result set.
+MEMBER_ROOT = Path("p")
+AGGREGATE_SOURCE = Path("aggregate/linux-test-source-provenance.json")
+
+
+def linux_member(root: Path, job: str) -> Path:
+    return (
+        root
+        / MEMBER_ROOT
+        / f"linux-source-provenance-{job}"
+        / f"ci-source-provenance-{job}.json"
+    )
+
+
+def write_linux_provenance(
+    root: Path, jobs: Iterable[str], *, tree: str = "c" * 40
+) -> None:
+    for job in jobs:
+        write_payload(linux_member(root, job), linux_provenance(job, tree=tree))
+    write_payload(
+        root / AGGREGATE_SOURCE,
+        linux_provenance("linux-test", github_job="linux-test"),
+    )

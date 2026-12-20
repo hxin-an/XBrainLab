@@ -186,16 +186,14 @@ def verify_linux_source_provenance(
     expected_directories = {
         f"{LINUX_PROVENANCE_ARTIFACT_PREFIX}{job_key}" for job_key in expected_job_keys
     }
-    actual_directories = (
-        {path.name for path in root.iterdir() if path.is_dir()}
-        if root.is_dir()
-        else set()
-    )
-    root_files = (
-        {path.name for path in root.iterdir() if path.is_file()}
-        if root.is_dir()
-        else set()
-    )
+    actual_directories: set[str] = set()
+    root_files: set[str] = set()
+    if root.is_dir():
+        for path in root.iterdir():
+            if path.is_dir():
+                actual_directories.add(path.name)
+            elif path.is_file():
+                root_files.add(path.name)
     failures: list[str] = []
     if actual_directories != expected_directories or root_files:
         failures.append(

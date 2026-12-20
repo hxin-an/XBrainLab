@@ -7,9 +7,14 @@ import pytest
 
 from scripts.dev import ci_source_provenance
 from tests.unit.scripts.handoff_checkout import (
+    AGGREGATE_SOURCE,
+    MEMBER_ROOT,
     git_output,
+    linux_member,
     linux_provenance,
     make_handoff_checkout,
+    write_linux_provenance,
+    write_payload,
 )
 
 JOBS = ("linux-a", "linux-b")
@@ -84,36 +89,17 @@ def test_build_provenance_rejects_a_merge_ref_checkout(checkout, environment) ->
         )
 
 
-def _write_payload(path: Path, payload: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-
-def _member(root: Path, job: str) -> Path:
-    return (
-        root
-        / "source-provenance"
-        / f"linux-source-provenance-{job}"
-        / f"ci-source-provenance-{job}.json"
-    )
-
-
 @pytest.fixture
 def linux_set(tmp_path) -> Path:
-    for job in JOBS:
-        _write_payload(_member(tmp_path, job), linux_provenance(job))
-    _write_payload(
-        tmp_path / "linux-test.json",
-        linux_provenance("linux-test", github_job="linux-test"),
-    )
+    write_linux_provenance(tmp_path, JOBS)
     return tmp_path
 
 
 def _verify_linux(root: Path):
     return ci_source_provenance.verify_linux_source_provenance(
-        root / "source-provenance",
+        root / MEMBER_ROOT,
         expected_job_keys=JOBS,
-        expected_provenance_path=root / "linux-test.json",
+        expected_provenance_path=root / AGGREGATE_SOURCE,
         aggregate_path=root / "aggregate.json",
     )
 
@@ -127,11 +113,11 @@ def test_linux_provenance_requires_exact_checked_in_job_set(linux_set) -> None:
 
 
 def _verify_linux_retry(root, linux_b_payload):
-    _write_payload(
-        root / "linux-test.json",
+    write_payload(
+        root / AGGREGATE_SOURCE,
         linux_provenance("linux-test", github_job="linux-test", run_attempt="2"),
     )
-    _write_payload(_member(root, "linux-b"), linux_b_payload)
+    write_payload(linux_member(root, "linux-b"), linux_b_payload)
     return _verify_linux(root)
 
 
@@ -166,23 +152,32 @@ def test_linux_provenance_rejects_other_run_or_future_attempt(
 
 @pytest.mark.parametrize(
     "failure_kind",
-    ["missing", "unknown", "duplicate-content", "different-tree", "wrong-producer"],
+    [
+        "missing",
+        "root-file",
+        "unknown",
+        "duplicate-content",
+        "different-tree",
+        "wrong-producer",
+    ],
 )
 def test_linux_provenance_rejects_incomplete_or_inconsistent_sets(
     linux_set,
     failure_kind,
 ) -> None:
-    member = _member(linux_set, "linux-b")
+    member = linux_member(linux_set, "linux-b")
     if failure_kind == "missing":
         member.unlink()
+    elif failure_kind == "root-file":
+        (linux_set / MEMBER_ROOT / "extra.json").touch()
     elif failure_kind == "unknown":
-        _write_payload(_member(linux_set, "linux-c"), linux_provenance("linux-c"))
+        write_payload(linux_member(linux_set, "linux-c"), linux_provenance("linux-c"))
     elif failure_kind == "duplicate-content":
-        _write_payload(member.with_name("duplicate.json"), linux_provenance("linux-b"))
+        write_payload(member.with_name("duplicate.json"), linux_provenance("linux-b"))
     elif failure_kind == "different-tree":
-        _write_payload(member, linux_provenance("linux-b", tree=OTHER_TREE_SHA))
+        write_payload(member, linux_provenance("linux-b", tree=OTHER_TREE_SHA))
     elif failure_kind == "wrong-producer":
-        _write_payload(member, linux_provenance("linux-b", github_job="linux-test"))
+        write_payload(member, linux_provenance("linux-b", github_job="linux-test"))
 
     aggregate_path = linux_set / "aggregate.json"
     aggregate_path.write_text("stale", encoding="utf-8")
@@ -196,8 +191,8 @@ def test_linux_provenance_rejects_members_that_are_consistently_stale(
     linux_set,
 ) -> None:
     for job in JOBS:
-        _write_payload(
-            _member(linux_set, job), linux_provenance(job, tree=OTHER_TREE_SHA)
+        write_payload(
+            linux_member(linux_set, job), linux_provenance(job, tree=OTHER_TREE_SHA)
         )
     aggregate, failures = _verify_linux(linux_set)
     assert aggregate is None
