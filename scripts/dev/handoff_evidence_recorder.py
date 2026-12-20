@@ -97,7 +97,7 @@ def record_handoff_command(
             f"Gate {check_id!r} is outside release profile {inputs.release_profile!r}."
         )
     spec = registry.HANDOFF_GATE_SPECS[check_id]
-    checkout, output_root, evidence_root_policy = _evidence_checkout(root, inputs)
+    output_root, header = _evidence_checkout(root, inputs)
     # Parallel Windows lanes can observe an extended path prefix while this
     # directory is being created. Resolve it once it exists, before running a gate.
     logs_dir = output_root / "logs"
@@ -105,23 +105,15 @@ def record_handoff_command(
         logs_dir.mkdir(parents=True, exist_ok=True)
     _contained_output_path(output_root, "logs")
 
+    checkout = header["checkout"]
     source_before = _recording_source_identity(
         manifest_source_identity, root=root, checkout=checkout
     )
-    required_environment = _resolved_required_environment(
-        spec,
-        model_cache_dir=inputs.model_cache_dir,
-        rag_cache_dir=inputs.rag_cache_dir,
-    )
+    header["source_identity"] = source_before
+    required_environment = _resolved_required_environment(spec, inputs)
     policy, redactions = _gate_policy(output_root, spec, required_environment)
     dossier = _dossier_before_gate(
-        output_root,
-        checkout=checkout,
-        evidence_root_policy=evidence_root_policy,
-        source_identity=source_before,
-        check_id=check_id,
-        release_profile=inputs.release_profile,
-        deferred=defer_dossier_update,
+        output_root, header, check_id, deferred=defer_dossier_update
     )
     _prepare_registered_artifacts(output_root, spec=spec)
     execution_environment = os.environ.copy()
@@ -178,7 +170,7 @@ def record_handoff_command(
             **policy,
             "timed_out": timed_out,
             "return_code": return_code,
-            "source_stable": source_before == source_after,
+            "source_stable": same_json(source_before, source_after),
             "source_before": source_before,
             "source_after": source_after,
             "protected_dirty_paths": list(checkout["protected_dirty_paths"]),
@@ -215,29 +207,15 @@ def persist_handoff_records(
             "Deferred records must be unique and in registry order."
         )
     root = inputs.repo_root.expanduser().resolve(strict=True)
-    checkout, output_root, evidence_root_policy = _evidence_checkout(root, inputs)
-    source_identity = _recording_source_identity(
-        manifest_source_identity, root=root, checkout=checkout
+    output_root, header = _evidence_checkout(root, inputs)
+    header["source_identity"] = _recording_source_identity(
+        manifest_source_identity, root=root, checkout=header["checkout"]
     )
     for record in records:
-        _validate_check_record(
-            output_root=output_root,
-            checkout=checkout,
-            current_source=source_identity,
-            check_id=record["check_id"],
-            raw_record=record,
-            inputs=inputs,
-        )
-    # The batch is unique, validated and in registry order. Reopen the dossier
-    # once at the first superseded gate and publish the whole batch atomically.
-    dossier = _dossier_before_gate(
-        output_root,
-        checkout=checkout,
-        evidence_root_policy=evidence_root_policy,
-        source_identity=source_identity,
-        check_id=records[0]["check_id"],
-        release_profile=inputs.release_profile,
-    )
+        _validate_check_record(inputs, output_root, header, record["check_id"], record)
+
+    # Reopen only after every deferred record passes, then publish atomically.
+    dossier = _dossier_before_gate(output_root, header, records[0]["check_id"])
     _append_dossier_records(output_root, dossier, records)
 
 
@@ -249,28 +227,31 @@ def validate_handoff_dossier(
     try:
         required = registry.handoff_profile_check_ids(inputs.release_profile)
         root = inputs.repo_root.expanduser().resolve(strict=True)
-        checkout, output_root, evidence_root_policy = _evidence_checkout(root, inputs)
+        output_root, header = _evidence_checkout(root, inputs)
         dossier_path = _contained_output_path(output_root, DOSSIER_NAME)
         payload = json.loads(dossier_path.read_text(encoding="utf-8"))
     except (HandoffEvidenceError, OSError, ValueError) as error:
         return False, str(error)
 
-    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(payload, dict) or not same_json(
+        payload.get("schema_version"), SCHEMA_VERSION
+    ):
         return False, "Handoff dossier schema is unsupported."
     if payload.get("profile") != inputs.release_profile:
         return False, "Handoff dossier profile is invalid."
-    if payload.get("evidence_root_policy") != evidence_root_policy:
+    if payload.get("evidence_root_policy") != header["evidence_root_policy"]:
         return False, "Handoff dossier evidence-root policy is stale."
-    if payload.get("checkout") != checkout:
+    if payload.get("checkout") != header["checkout"]:
         return False, "Handoff dossier checkout is stale."
     current_source = collect_source_identity(root, refresh=True)
     try:
         _require_clean_source(current_source)
     except HandoffEvidenceError as error:
         return False, str(error)
-    if payload.get("source_identity") != current_source:
+    if not same_json(payload.get("source_identity"), current_source):
         return False, "Handoff dossier source identity is stale."
 
+    header["source_identity"] = current_source
     checks = payload.get("checks")
     if not isinstance(checks, dict):
         return False, "Handoff dossier contains no command checks."
@@ -287,12 +268,7 @@ def validate_handoff_dossier(
     try:
         for check_id in required:
             _validate_check_record(
-                output_root=output_root,
-                checkout=checkout,
-                current_source=current_source,
-                check_id=check_id,
-                raw_record=checks[check_id],
-                inputs=inputs,
+                inputs, output_root, header, check_id, checks[check_id]
             )
     except HandoffEvidenceError as error:
         return False, str(error)
@@ -300,36 +276,25 @@ def validate_handoff_dossier(
 
 
 def _validate_check_record(
-    *,
+    inputs: HandoffInputs,
     output_root: Path,
-    checkout: dict[str, Any],
-    current_source: dict[str, Any],
+    header: dict[str, Any],
     check_id: str,
     raw_record: object,
-    inputs: HandoffInputs,
 ) -> None:
     if not isinstance(raw_record, dict):
         raise _invalid_check(check_id, "record is malformed")
     spec = registry.HANDOFF_GATE_SPECS[check_id]
-    required = _resolved_required_environment(
-        spec, model_cache_dir=inputs.model_cache_dir, rag_cache_dir=inputs.rag_cache_dir
-    )
-    policy, redactions = _gate_policy(output_root, spec, required)
-    _check_policy(check_id, raw_record, policy)
+    required_environment = _resolved_required_environment(spec, inputs)
+    policy, redactions = _gate_policy(output_root, spec, required_environment)
+    _check_record_fields(check_id, raw_record, policy)
     if redactions and _contains_sensitive_path(json.dumps(raw_record), redactions):
         raise _invalid_check(check_id, "contains a sensitive cache path")
-    _check_source(spec, raw_record, checkout, current_source)
+    _check_source(spec, raw_record, header["checkout"], header["source_identity"])
     _check_logs(output_root, spec, raw_record, redactions)
     attestation = _check_artifacts(output_root, spec, raw_record, redactions)
     outcome = _gate_outcome(spec, raw_record, attestation)
-    for field, label in (
-        ("pytest_completion_attestation", "pytest attestation"),
-        ("pytest_outcomes", "pytest summary"),
-        ("passed", "passed summary"),
-        ("failure_reason", "failure summary"),
-    ):
-        if not same_json(raw_record.get(field), outcome[field]):
-            raise _invalid_check(check_id, f"{label} was edited")
+    _check_record_fields(check_id, raw_record, outcome)
     if not outcome["passed"]:
         raise HandoffEvidenceError(
             f"Handoff check did not pass: {check_id}. {outcome['failure_reason']}"
@@ -340,8 +305,8 @@ def _invalid_check(check_id: str, reason: str) -> HandoffEvidenceError:
     return HandoffEvidenceError(f"Handoff check {reason}: {check_id}.")
 
 
-def _check_policy(
-    check_id: str, record: dict[str, Any], policy: dict[str, Any]
+def _check_record_fields(
+    check_id: str, record: dict[str, Any], fields: dict[str, Any]
 ) -> None:
     labels = {
         "check_id": "id",
@@ -350,9 +315,13 @@ def _check_policy(
         "environment": "environment policy",
         "sanitized_environment_names": "sanitized environment",
         "pytest_attestation_enforced": "pytest policy",
+        "pytest_completion_attestation": "pytest attestation",
+        "pytest_outcomes": "pytest summary",
+        "passed": "passed summary",
+        "failure_reason": "failure summary",
     }
-    for field, expected in policy.items():
-        if not same_json(record.get(field), expected):
+    for field, expected in fields.items():
+        if field not in record or not same_json(record[field], expected):
             label = labels.get(field, field.replace("_", " "))
             raise _invalid_check(check_id, f"{label} was edited")
 
@@ -371,11 +340,11 @@ def _check_source(
         isinstance(before, dict)
         and isinstance(after, dict)
         and bool(before.get("source_digest"))
-        and before == after
+        and same_json(before, after)
     )
     if record.get("source_stable") is not stable:
         raise _invalid_check(check_id, "source_stable summary was edited")
-    if before != current_source or after != current_source:
+    if not same_json(before, current_source) or not same_json(after, current_source):
         raise _invalid_check(check_id, "source is stale")
 
 
@@ -394,8 +363,8 @@ def _check_logs(
             content = path.read_bytes()
         except OSError as error:
             raise _invalid_check(spec.check_id, f"{stream} log is missing") from error
-        if record.get(f"{stream}_log") != _file_record(
-            path, root=root, content=content
+        if not same_json(
+            record.get(f"{stream}_log"), _file_record(path, root=root, content=content)
         ):
             raise _invalid_check(spec.check_id, f"{stream} file identity is stale")
         log = content.decode("utf-8", errors="replace")
@@ -414,10 +383,10 @@ def _check_artifacts(
     )
     if failures:
         raise HandoffEvidenceError(f"{check_id} {failures[0]}")
-    if record.get("artifacts") != current["artifacts"]:
+    if not same_json(record.get("artifacts"), current["artifacts"]):
         raise _invalid_check(check_id, "registered artifact identity is stale")
     if "stdout_artifact" in current:
-        if record.get("stdout_artifact") != current["stdout_artifact"]:
+        if not same_json(record.get("stdout_artifact"), current["stdout_artifact"]):
             raise _invalid_check(check_id, "stdout artifact identity is stale")
     elif "stdout_artifact" in record:
         raise _invalid_check(check_id, "registered an unexpected stdout artifact")
@@ -426,7 +395,8 @@ def _check_artifacts(
 
 def _evidence_checkout(
     root: Path, inputs: HandoffInputs
-) -> tuple[dict[str, Any], Path, dict[str, str]]:
+) -> tuple[Path, dict[str, Any]]:
+    """Bind every dossier operation to the same live checkout and output policy."""
     checkout = read_checkout_identity(
         root,
         expected_branch=inputs.expected_branch,
@@ -438,7 +408,12 @@ def _evidence_checkout(
         commit_sha=str(checkout["commit_sha"]),
         allow_external=inputs.allow_external_evidence_root,
     )
-    return checkout, output_root, evidence_root_policy
+    return output_root, {
+        "schema_version": SCHEMA_VERSION,
+        "profile": inputs.release_profile,
+        "checkout": checkout,
+        "evidence_root_policy": evidence_root_policy,
+    }
 
 
 def read_checkout_identity(
@@ -622,20 +597,17 @@ def _git_path_is_ignored(root: Path, path: Path) -> bool:
 
 
 def _resolved_required_environment(
-    spec: GateSpec,
-    *,
-    model_cache_dir: Path | None,
-    rag_cache_dir: Path | None,
+    spec: GateSpec, inputs: HandoffInputs
 ) -> dict[str, str]:
     values = spec.environment.as_dict().values()
     replacements = {
         MODEL_CACHE_DIR_TOKEN: _optional_d_cache_path(
-            model_cache_dir,
+            inputs.model_cache_dir,
             flag="--model-cache-dir",
             required=MODEL_CACHE_DIR_TOKEN in values,
         ),
         RAG_CACHE_DIR_TOKEN: _optional_d_cache_path(
-            rag_cache_dir,
+            inputs.rag_cache_dir,
             flag="--rag-cache-dir",
             required=RAG_CACHE_DIR_TOKEN in values,
         ),
@@ -971,45 +943,34 @@ def _prepare_registered_artifacts(root: Path, *, spec: GateSpec) -> None:
 
 def _dossier_before_gate(
     output_root: Path,
-    *,
-    checkout: dict[str, Any],
-    evidence_root_policy: dict[str, str],
-    source_identity: dict[str, Any],
+    header: dict[str, Any],
     check_id: str,
-    release_profile: str,
+    *,
     deferred: bool = False,
 ) -> dict[str, Any]:
     dossier_path = _contained_output_path(output_root, DOSSIER_NAME)
+    payload = header.copy()
     if dossier_path.exists():
         try:
-            existing = json.loads(dossier_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+            payload = json.loads(dossier_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
             raise HandoffEvidenceError(
                 "Existing handoff dossier is unreadable."
             ) from error
         if (
-            not isinstance(existing, dict)
-            or existing.get("schema_version") != SCHEMA_VERSION
-            or existing.get("profile") != release_profile
-            or not isinstance(existing.get("checkout"), dict)
-            or not isinstance(existing.get("source_identity"), dict)
-            or existing["checkout"].get("commit_sha") != checkout.get("commit_sha")
-            or existing.get("evidence_root_policy") != evidence_root_policy
-            or existing.get("source_identity", {}).get("source_digest")
-            != source_identity.get("source_digest")
+            not isinstance(payload, dict)
+            or not same_json(payload.get("schema_version"), SCHEMA_VERSION)
+            or payload.get("profile") != header["profile"]
+            or payload.get("evidence_root_policy") != header["evidence_root_policy"]
+            or not isinstance(payload.get("checkout"), dict)
+            or payload["checkout"].get("commit_sha") != header["checkout"]["commit_sha"]
+            or not isinstance(payload.get("source_identity"), dict)
+            or payload["source_identity"].get("source_digest")
+            != header["source_identity"]["source_digest"]
         ):
             raise HandoffEvidenceError(
                 "Existing handoff dossier belongs to a different source identity."
             )
-        payload: dict[str, Any] = existing
-    else:
-        payload = {
-            "schema_version": SCHEMA_VERSION,
-            "profile": release_profile,
-            "checkout": checkout,
-            "evidence_root_policy": evidence_root_policy,
-            "source_identity": source_identity,
-        }
     checks = payload.setdefault("checks", {})
     if not isinstance(checks, dict):
         raise HandoffEvidenceError("Existing handoff dossier checks are malformed.")
@@ -1020,7 +981,7 @@ def _dossier_before_gate(
         raise HandoffEvidenceError(
             "Existing handoff dossier execution order is malformed."
         )
-    required = registry.HANDOFF_RELEASE_PROFILES[release_profile]
+    required = registry.HANDOFF_RELEASE_PROFILES[header["profile"]]
     final = required[-1]
     if final in checks and (check_id == final or deferred):
         raise HandoffEvidenceError(

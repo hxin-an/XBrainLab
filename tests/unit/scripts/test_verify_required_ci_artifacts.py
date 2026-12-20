@@ -19,7 +19,7 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.run_native_platform_product_smoke import isolated_paths
 from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
-from tests.unit.scripts.handoff_checkout import linux_provenance, make_handoff_checkout
+from tests.unit.scripts.handoff_checkout import linux_provenance
 
 
 @pytest.fixture
@@ -132,8 +132,8 @@ def _dpi_payload(identity):
 
 
 @pytest.fixture
-def dpi_checkout(tmp_path, monkeypatch, isolated_handoff_git_environment):
-    repo, _, _ = make_handoff_checkout(tmp_path)
+def dpi_checkout(handoff_checkout, monkeypatch):
+    repo, _, _ = handoff_checkout
     monkeypatch.setattr(dpi, "ROOT", repo)
     monkeypatch.setattr(capture_manifest, "ROOT", repo)
     return repo

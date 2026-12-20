@@ -1,6 +1,7 @@
 """Fixtures for exercising the command-line development tools."""
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,24 @@ def isolated_handoff_git_environment(monkeypatch):
     from tests.unit.scripts.handoff_checkout import isolate_git
 
     isolate_git(monkeypatch)
+
+
+@pytest.fixture(scope="session")
+def _clean_handoff_checkout(tmp_path_factory):
+    from tests.unit.scripts.handoff_checkout import isolate_git, make_handoff_checkout
+
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_git(patch)
+        return make_handoff_checkout(tmp_path_factory.mktemp("clean"))
+
+
+@pytest.fixture
+def handoff_checkout(
+    _clean_handoff_checkout, tmp_path, isolated_handoff_git_environment
+):
+    """Give each test an independent working tree, index and object database."""
+    seed, sha, branch = _clean_handoff_checkout
+    return shutil.copytree(seed, tmp_path / "repo"), sha, branch
 
 
 @pytest.fixture

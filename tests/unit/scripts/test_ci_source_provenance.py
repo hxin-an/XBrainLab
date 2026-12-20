@@ -12,7 +12,6 @@ from tests.unit.scripts.handoff_checkout import (
     git_output,
     linux_member,
     linux_provenance,
-    make_handoff_checkout,
     write_linux_provenance,
     write_payload,
 )
@@ -22,12 +21,6 @@ HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
 OTHER_TREE_SHA = "d" * 40
 MERGE_SHA = "e" * 40
-
-
-@pytest.fixture
-def checkout(tmp_path, isolated_handoff_git_environment):
-    repo, head, _branch = make_handoff_checkout(tmp_path)
-    return repo, head
 
 
 @pytest.fixture
@@ -54,9 +47,9 @@ def _event(environment: dict[str, str], head: str) -> None:
 
 
 def test_build_provenance_binds_pull_request_head_and_tree(
-    checkout, environment
+    handoff_checkout, environment
 ) -> None:
-    repo, head = checkout
+    repo, head, _ = handoff_checkout
     _event(environment, head)
     payload = ci_source_provenance.build_ci_source_provenance(
         job_key="linux-unit-backend", root=repo, environ=environment
@@ -69,8 +62,10 @@ def test_build_provenance_binds_pull_request_head_and_tree(
     )
 
 
-def test_build_provenance_binds_push_to_github_sha(checkout, environment) -> None:
-    repo, head = checkout
+def test_build_provenance_binds_push_to_github_sha(
+    handoff_checkout, environment
+) -> None:
+    repo, head, _ = handoff_checkout
     environment.update(GITHUB_EVENT_NAME="push", GITHUB_SHA=head)
     payload = ci_source_provenance.build_ci_source_provenance(
         job_key="public-dataset-gate", root=repo, environ=environment
@@ -79,11 +74,26 @@ def test_build_provenance_binds_push_to_github_sha(checkout, environment) -> Non
     assert payload["pull_request_head_sha"] == ""
 
 
-def test_build_provenance_rejects_a_merge_ref_checkout(checkout, environment) -> None:
-    repo, head = checkout
+def test_build_provenance_rejects_a_merge_ref_checkout(
+    handoff_checkout, environment
+) -> None:
+    repo, head, _ = handoff_checkout
     environment["GITHUB_SHA"] = head
     _event(environment, HEAD_SHA)
     with pytest.raises(ValueError, match="expected event head"):
+        ci_source_provenance.build_ci_source_provenance(
+            job_key="linux-unit-backend", root=repo, environ=environment
+        )
+
+
+def test_pull_request_requires_the_base_even_if_head_matches(
+    handoff_checkout, environment
+):
+    repo, head, _ = handoff_checkout
+    Path(environment["GITHUB_EVENT_PATH"]).write_text(
+        json.dumps({"pull_request": {"head": {"sha": head}}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="base is missing"):
         ci_source_provenance.build_ci_source_provenance(
             job_key="linux-unit-backend", root=repo, environ=environment
         )
@@ -205,6 +215,16 @@ def test_linux_provenance_rejects_members_that_are_consistently_stale(
     [
         ([], "is malformed"),
         (linux_provenance("linux-b"), "job key does not match"),
+        (
+            dict(
+                linux_provenance("linux-a"),
+                event_name="push",
+                pull_request_head_sha="",
+                pull_request_base_sha="",
+            ),
+            "event head is inconsistent",
+        ),
+        (dict(linux_provenance("linux-a"), github_sha=""), "GitHub SHA is missing"),
         (linux_provenance("linux-a", run_attempt="0"), "run attempt is invalid"),
         (
             linux_provenance("linux-a", tree="bad"),

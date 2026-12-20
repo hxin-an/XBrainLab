@@ -566,6 +566,7 @@ def _write_linux_ci_evidence(
     "damage",
     [
         "empty",
+        "malformed-utf8",
         "missing-file",
         "unexpected",
         "all-skipped",
@@ -580,7 +581,11 @@ def test_linux_group_rejects_incomplete_or_nonpassing_evidence_even_with_exit_ze
     tmp_path, damage, capsys
 ):
     result = tmp_path / "all.json"
-    _write_linux_ci_evidence(tmp_path, damage=damage)
+    if damage == "malformed-utf8":
+        _write_linux_ci_evidence(tmp_path)
+        (tmp_path / "linux-unit-scripts.json").write_bytes(b"\xff")
+    else:
+        _write_linux_ci_evidence(tmp_path, damage=damage)
     assert run_tests.verify_linux_ci_evidence(tmp_path, result) == 1
     assert "linux-unit-scripts" in capsys.readouterr().err
     assert json.loads(result.read_text(encoding="utf-8"))["exit_code"] == 1

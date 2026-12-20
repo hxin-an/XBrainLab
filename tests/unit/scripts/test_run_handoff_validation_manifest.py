@@ -10,7 +10,6 @@ import pytest
 from scripts.dev import handoff_gate_spec as registry
 from scripts.dev import run_handoff_validation_manifest as runner
 from scripts.dev.handoff_gate_spec import GateSpec
-from tests.unit.scripts.handoff_checkout import make_handoff_checkout
 
 pytestmark = pytest.mark.usefixtures("isolated_handoff_git_environment")
 
@@ -36,8 +35,8 @@ def _install_plan(monkeypatch, *specs):
 
 
 @pytest.fixture
-def checkout(tmp_path):
-    repo, sha, branch = make_handoff_checkout(tmp_path)
+def checkout(handoff_checkout):
+    repo, sha, branch = handoff_checkout
     evidence = repo / "build" / "handoff-evidence" / sha
     cache = Path(
         "D:/XBrainLabCache" if sys.platform == "win32" else "/mnt/d/XBrainLabCache"

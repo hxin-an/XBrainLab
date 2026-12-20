@@ -4,7 +4,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
 import sys
 import time
 from collections import Counter
@@ -119,6 +118,11 @@ class _Handoff:
     def verify(self, **options):
         return validate_handoff_dossier(inputs=self.context(**options))
 
+    def assert_rejected(self, detail, **options):
+        ok, reason = self.verify(**options)
+        assert ok is False
+        assert detail in reason
+
     @contextmanager
     def edit_dossier(self):
         payload = json.loads(self.dossier.read_bytes())
@@ -126,18 +130,9 @@ class _Handoff:
         self.dossier.write_text(json.dumps(payload), encoding="utf-8")
 
 
-@pytest.fixture(scope="module")
-def clean_checkout(tmp_path_factory):
-    with pytest.MonkeyPatch.context() as patch:
-        isolate_git(patch)
-        return make_handoff_checkout(tmp_path_factory.mktemp("clean"))
-
-
 @pytest.fixture
-def handoff(tmp_path, monkeypatch, clean_checkout) -> _Handoff:
-    seed, sha, branch = clean_checkout
-    repo = shutil.copytree(seed, tmp_path / "repo")
-    return _Handoff(repo, sha, branch, monkeypatch)
+def handoff(handoff_checkout, monkeypatch) -> _Handoff:
+    return _Handoff(*handoff_checkout, monkeypatch)
 
 
 def _wsl_cache_aliases(path: Path) -> tuple[str, ...]:
@@ -175,8 +170,7 @@ def test_recorded_command_is_bound_to_clean_sha_and_hashed_logs(
     assert record["command"] == ["git", "diff", "--check"]
     assert handoff.verify() == (True, "")
     (handoff.evidence / record["stdout_log"]["relative_path"]).write_text("tampered")
-    ok, reason = handoff.verify()
-    assert not ok and "file identity is stale" in reason
+    handoff.assert_rejected("file identity is stale")
 
 
 def test_parallel_gate_can_share_new_logs_directory(handoff, monkeypatch):
@@ -254,8 +248,7 @@ def test_dossier_rejects_an_injected_registered_gate_from_the_other_profile(
     assert handoff.verify(profile=profile)[0]
     with handoff.edit_dossier() as dossier:
         dossier["checks"][extra.check_id] = {"check_id": extra.check_id}
-    ok, reason = handoff.verify(profile=profile)
-    assert not ok and f"extras=['{extra.check_id}']" in reason
+    handoff.assert_rejected(f"extras=['{extra.check_id}']", profile=profile)
 
 
 def test_manifest_source_identity_uses_lightweight_per_gate_guard(
@@ -498,12 +491,11 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
             "XBRAINLAB_MODEL_CACHE_DIR": str(model_cache),
             "XBRAINLAB_RAG_CACHE_DIR": str(rag_cache),
         }
-    ok, reason = handoff.verify(
+    handoff.assert_rejected(
+        "environment policy was edited",
         model_cache_dir=model_cache,
         rag_cache_dir=rag_cache,
     )
-    assert ok is False
-    assert "environment policy was edited" in reason
 
 
 @pytest.mark.parametrize("invalid_utf8", [False, True])
@@ -548,10 +540,10 @@ def test_validator_inspects_the_same_registered_json_bytes_it_hashes(
         return data
 
     monkeypatch.setattr(Path, "read_bytes", replace_after_read)
-    ok, reason = handoff.verify(model_cache_dir=model_cache)
-
-    assert ok is False
-    assert ("unreadable" if invalid_utf8 else "sensitive cache path") in reason
+    handoff.assert_rejected(
+        "unreadable" if invalid_utf8 else "sensitive cache path",
+        model_cache_dir=model_cache,
+    )
 
 
 def test_recorded_command_fails_when_source_changes_during_gate(
@@ -846,6 +838,9 @@ def test_non_test_gate_output_cannot_supply_pytest_counts(handoff):
     assert record["pytest_completion_attestation"] is None
     assert record["pytest_outcomes"]["passed"] == 0
     assert handoff.verify() == (True, "")
+    with handoff.edit_dossier() as dossier:
+        del dossier["checks"][spec.check_id]["pytest_completion_attestation"]
+    handoff.assert_rejected("pytest attestation was edited")
 
 
 def test_pytest_outcome_policy_requires_attestation():
@@ -897,8 +892,7 @@ def test_pytest_requires_complete_terminal_evidence(
 def test_verifier_fails_closed_on_non_object_dossier(handoff):
     handoff.evidence.mkdir(parents=True)
     (handoff.evidence / recorder_module.DOSSIER_NAME).write_text("[]", encoding="utf-8")
-    ok, reason = handoff.verify()
-    assert not ok and "schema" in reason
+    handoff.assert_rejected("schema")
 
 
 @pytest.fixture(scope="module")
@@ -972,6 +966,8 @@ def artifact_gate(recorded_gate, monkeypatch):
         ("outcome_policy.require_pytest_attestation", 1, "outcome policy was edited"),
         ("passed", False, "passed summary was edited"),
         ("source_stable", False, "source_stable summary was edited"),
+        ("source_before.dirty", 0, "source_stable summary was edited"),
+        ("source_after.dirty", 0, "source_stable summary was edited"),
         ("pytest_outcomes.passed", 999, "pytest summary was edited"),
         ("pytest_outcomes.passed", True, "pytest summary was edited"),
         (
@@ -992,8 +988,32 @@ def test_verifier_rejects_edited_command_and_derived_summaries(
             target = target[name]
         assert key in target
         target[key] = change
-    ok, message = handoff.verify()
-    assert not ok and reason in message
+    handoff.assert_rejected(reason)
+
+
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [
+        ("schema_version", "schema is unsupported"),
+        ("source_identity", "source identity is stale"),
+        ("stdout_log", "stdout file identity is stale"),
+        ("artifacts", "registered artifact identity is stale"),
+    ],
+)
+def test_evidence_rejects_equivalent_numbers_of_the_wrong_type(
+    artifact_gate, field, reason
+):
+    handoff, check_id = artifact_gate
+    with handoff.edit_dossier() as dossier:
+        record = dossier["checks"][check_id]
+        if field == "schema_version":
+            dossier[field] = float(dossier[field])
+        elif field == "source_identity":
+            dossier[field]["dirty"] = 0
+        else:
+            file = record[field][0] if field == "artifacts" else record[field]
+            file["byte_size"] = float(file["byte_size"])
+    handoff.assert_rejected(reason)
 
 
 def test_failed_exit_cannot_be_edited_into_a_pass(
@@ -1005,10 +1025,7 @@ def test_failed_exit_cannot_be_edited_into_a_pass(
     with handoff.edit_dossier() as dossier:
         dossier["checks"][spec.check_id].update(passed=True, failure_reason="")
 
-    ok, reason = handoff.verify()
-
-    assert ok is False
-    assert "passed summary was edited" in reason
+    handoff.assert_rejected("passed summary was edited")
 
 
 def test_verifier_rejects_mutated_registered_artifact(artifact_gate) -> None:
@@ -1018,10 +1035,7 @@ def test_verifier_rejects_mutated_registered_artifact(artifact_gate) -> None:
         encoding="utf-8",
     )
 
-    ok, reason = handoff.verify()
-
-    assert ok is False
-    assert "registered artifact identity is stale" in reason
+    handoff.assert_rejected("registered artifact identity is stale")
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["missing", "stale"])
@@ -1099,7 +1113,4 @@ def test_verifier_recursively_hashes_registered_artifact_directories(
         encoding="utf-8",
     )
 
-    ok, reason = handoff.verify()
-
-    assert ok is False
-    assert "registered artifact identity is stale" in reason
+    handoff.assert_rejected("registered artifact identity is stale")

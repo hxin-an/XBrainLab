@@ -65,7 +65,7 @@ def validate_attestation(
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, "Pytest completion attestation was not produced."
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None, "Pytest completion attestation is unreadable."
     return validate_attestation_payload(
         raw,
