@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import count
@@ -269,6 +269,22 @@ class ApplicationViewPublication:
         )
 
 
+def _matches_publication(
+    view: ApplicationViewPublication,
+    state: ApplicationStateSnapshot,
+    boundary: TrainingReadBoundary,
+    history: tuple[dict[str, Any], ...] | None,
+    rows: tuple[dict[str, Any], ...] | None,
+) -> bool:
+    """Generation reuse and rollback require identical state and both tables."""
+    return (
+        view.state == state
+        and view.training_boundary == boundary
+        and view.training_history == history
+        and view.data_summary_rows == rows
+    )
+
+
 class ApplicationViewStore:
     """Own one atomic read model and isolate every reader.
 
@@ -345,11 +361,12 @@ class ApplicationViewStore:
             raise ValueError("Only verified application state may be published")
         with self._lock:
             current = self._publication
-            unchanged = (
-                current.state == safe_state
-                and current.training_boundary == training_boundary
-                and current.training_history == owned_training_history
-                and current.data_summary_rows == owned_data_summary_rows
+            unchanged = _matches_publication(
+                current,
+                safe_state,
+                training_boundary,
+                owned_training_history,
+                owned_data_summary_rows,
             )
             if unchanged and current.usable and current.refresh_error is None:
                 # Already detached from both the caller and the published copy.
@@ -496,33 +513,28 @@ class ApplicationViewCoordinator:
         """Read state and metadata atomically without copying either table."""
         return self._store.read(include_rows=False)
 
-    def _refresh(self, *, publish: bool) -> ApplicationStateSnapshot:
-        state, boundary, history, rows = self._build_with_stable_training_boundary()
-        if not state.state_reliable:
-            self._store.mark_stale(_unreliable_state_message(state))
-        elif publish:
-            return self._store.publish(
-                state,
-                boundary,
-                owned_training_history=history,
-                owned_data_summary_rows=rows,
-            )
-        return deepcopy(state)
-
     def refresh_strict(self, *, publish: bool = True) -> ApplicationStateSnapshot:
         """Read verified state, marking failures stale before propagating them."""
         try:
-            return self._refresh(publish=publish)
+            state, boundary, history, rows = self._verified_capture(
+                attempts=_STABLE_CAPTURE_ATTEMPTS
+            )
+            if publish and state.state_reliable:
+                return self._store.publish(
+                    state,
+                    boundary,
+                    owned_training_history=history,
+                    owned_data_summary_rows=rows,
+                )
+            return deepcopy(state)
         except Exception as exc:
             self._store.mark_stale(exc)
             raise
 
     def refresh_opportunistic(self) -> None:
         """Attempt recovery before the caller reads the latest committed view."""
-        try:
-            self._refresh(publish=True)
-        except Exception as exc:
-            self._store.mark_stale(exc)
+        with suppress(Exception):
+            self.refresh_strict()
 
     def _capture(
         self,
@@ -544,8 +556,10 @@ class ApplicationViewCoordinator:
             after = self._capture_training_boundary()
         return state, after, history, rows, before == after and after.stable
 
-    def _build_with_stable_training_boundary(
+    def _verified_capture(
         self,
+        *,
+        attempts: int = 1,
     ) -> tuple[
         ApplicationStateSnapshot,
         TrainingReadBoundary,
@@ -553,15 +567,16 @@ class ApplicationViewCoordinator:
         tuple[dict[str, Any], ...] | None,
     ]:
         """Only refresh may retry drift. Initialization and recovery observe once."""
-        state, boundary, history, rows, stable = self._capture()
-        for _ in range(1, _STABLE_CAPTURE_ATTEMPTS):
+        for _ in range(attempts):
+            state, boundary, history, rows, stable = self._capture()
             if stable:
                 break
-            state, boundary, history, rows, stable = self._capture()
-        if not stable:
+        else:
             state = state.with_unreliable_training(
                 "training state changed during snapshot"
             )
+        if not state.state_reliable:
+            self._store.mark_stale(_unreliable_state_message(state))
         return state, boundary, history, rows
 
     def mark_stale(self, reason: str) -> None:
@@ -585,24 +600,11 @@ class ApplicationViewCoordinator:
         if not expected.usable:
             return deepcopy(expected.state), False
         try:
-            state, after_boundary, training_history, data_summary_rows, stable = (
-                self._capture()
-            )
+            state, boundary, history, rows = self._verified_capture()
         except Exception as exc:
             self._store.mark_stale(exc)
             raise
-        if not stable:
-            state = state.with_unreliable_training(
-                "training state changed during snapshot"
-            )
-        if not state.state_reliable:
-            self._store.mark_stale(_unreliable_state_message(state))
-            return deepcopy(state), False
-        if (
-            state != expected.state
-            or after_boundary != expected.training_boundary
-            or training_history != expected.training_history
-            or data_summary_rows != expected.data_summary_rows
-        ):
-            return deepcopy(state), False
-        return deepcopy(state), True
+        matches = state.state_reliable and _matches_publication(
+            expected, state, boundary, history, rows
+        )
+        return deepcopy(state), matches

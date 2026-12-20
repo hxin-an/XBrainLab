@@ -249,6 +249,21 @@ def test_misnamed_reset_cannot_use_scan_permission():
     assert service.dataset.get_loaded_data_list() == [recording]
 
 
+def test_changed_command_name_cannot_replace_the_admitted_handler():
+    names = iter((CommandName.NEW_SESSION,))
+
+    class ChangingReset(ResetSessionCommand):
+        @property
+        def name(self):
+            return next(names, CommandName.RESET_SESSION)
+
+    with closing(ApplicationService()) as service:
+        recording = _load_recording(service)
+        result = service.execute(ChangingReset(confirmed=True))
+        assert result.failed and result.error_type is ErrorType.VALIDATION
+        assert service.dataset.get_loaded_data_list() == [recording]
+
+
 def test_confirmed_reset_rechecks_shared_study_after_refresh():
     service = ApplicationService()
     generation = service.get_view_publication().generation

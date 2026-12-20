@@ -532,6 +532,22 @@ def test_query_state_returns_typed_dataset_summary():
     assert result.diagnostics["metadata"][0]["subject"] == "S01"
 
 
+def test_query_runs_the_same_request_that_was_admitted():
+    class ChangingQuery(str):
+        def __str__(self):
+            return next(names)
+
+    names = iter(("data_lists", "data_lists", "training_history"))
+    service = ApplicationService()
+    try:
+        result = service.execute(QueryStateCommand(query=ChangingQuery("data_lists")))
+        assert result.ok
+        assert result.diagnostics["raw_rows"] == []
+        assert result.diagnostics["preprocessed_rows"] == []
+    finally:
+        service.close()
+
+
 def test_smart_filter_uses_the_selected_recording_and_requested_count():
     service = ApplicationService()
     first, target = _sample_recording(), _sample_recording("target.fif")

@@ -6,7 +6,7 @@ import os
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import replace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from XBrainLab.backend.dataset.state import DatasetStateReadPort
 from XBrainLab.backend.evaluation.results import result_name
@@ -54,7 +54,7 @@ from .training_recommendation import (
     TrainingRecommendationContext,
     TrainingRecommendationService,
 )
-from .training_runtime import TrainingStateReadPort
+from .training_runtime import TrainingConfigurationSnapshot, TrainingStateReadPort
 from .training_snapshot import (
     model_name as snapshot_model_name,
 )
@@ -64,6 +64,9 @@ from .training_snapshot import (
 )
 from .view_publication import training_change_diagnostics
 
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
+
 
 class StateSnapshotService:
     """Build serializable backend state snapshots from the active study."""
@@ -71,7 +74,7 @@ class StateSnapshotService:
     def __init__(
         self,
         *,
-        study: Any,
+        study: Study,
         dataset: DatasetStateReadPort,
         preprocess: PreprocessStateReadPort,
         training_runtime: TrainingStateReadPort,
@@ -121,14 +124,12 @@ class StateSnapshotService:
     ) -> tuple[ApplicationStateSnapshot, tuple[dict[str, Any], ...]]:
         """Return state and detached history from the same training records."""
         read_errors: list[str] = []
-        raw_data = list(getattr(self.study, "loaded_data_list", []) or [])
-        preprocessed = list(getattr(self.study, "preprocessed_data_list", []) or [])
-        epoch_data = getattr(self.study, "epoch_data", None)
-        datasets = list(getattr(self.study, "datasets", []) or [])
+        raw_data = self.dataset.get_loaded_data_list()
+        preprocessed = list(self.preprocess.get_preprocessed_data_list())
+        epoch_data = self.study.epoch_data
+        datasets = list(self.study.datasets)
         training_configuration = self.training_runtime.configuration_snapshot()
         has_trainer = self.training_runtime.has_trainer()
-        model_holder = training_configuration.model_holder
-        training_option = training_configuration.training_option
         interpretation = self._interpretation_snapshot()
 
         raw_diagnostics = (
@@ -200,37 +201,34 @@ class StateSnapshotService:
                 str(item) for item in event_info.get("unique_labels", []) or []
             ],
             locked=self._read_authoritative_bool(
-                getattr(self.study, "is_locked", lambda: False),
+                self.study.is_locked,
                 label="dataset.is_locked",
                 errors=read_errors,
                 default=True,
             ),
             diagnostics=raw_diagnostics,
         )
-        has_preprocess_context = bool(preprocessed) or epoch_data is not None
+        is_epoched = False
+        channels: list[str] = []
+        if preprocessed or epoch_data is not None:
+            is_epoched = self._read_authoritative_bool(
+                self.preprocess.is_epoched,
+                label="preprocess.is_epoched",
+                errors=read_errors,
+                default=False,
+            )
+            try:
+                names = self.preprocess.get_channel_names()
+            except Exception as exc:
+                read_errors.append(f"preprocess.channel_names: {exc}")
+            else:
+                channels = list(names) if names is not None else []
         preprocessed_state = PreprocessedStateSnapshot(
             available=bool(preprocessed),
             count=len(preprocessed),
             files=[self.data_filename(item) for item in preprocessed],
-            is_epoched=(
-                self._read_authoritative_bool(
-                    getattr(self.preprocess, "is_epoched", None),
-                    label="preprocess.is_epoched",
-                    errors=read_errors,
-                    default=False,
-                )
-                if has_preprocess_context
-                else False
-            ),
-            channel_names=(
-                self._read_authoritative_list(
-                    getattr(self.preprocess, "get_channel_names", None),
-                    label="preprocess.channel_names",
-                    errors=read_errors,
-                )
-                if has_preprocess_context
-                else []
-            ),
+            is_epoched=is_epoched,
+            channel_names=channels,
             operations=self._preprocess_history(preprocessed, read_errors),
             diagnostics=preprocess_diagnostics,
         )
@@ -241,50 +239,16 @@ class StateSnapshotService:
             count=len(datasets),
             names=[self._dataset_name(item, idx) for idx, item in enumerate(datasets)],
             locked=raw.locked,
-            generator_exists=getattr(self.study, "dataset_generator", None) is not None,
+            generator_exists=self.study.dataset_generator is not None,
         )
-        model_name = snapshot_model_name(model_holder)
-        model_params = model_params_snapshot(model_holder)
-        training_option_values = training_option_snapshot(training_option)
-        recommendation = self._training_recommendation(
-            epoch=epoch,
-            dataset=dataset,
-            model_name=model_name,
-            model_params=model_params,
-            training_option=training_option,
-            training_option_values=training_option_values,
-        )
-        missing: list[str] = []
-        if not (dataset.available or dataset.split_spec_saved):
-            missing.append("Data Splitting")
-        if model_holder is None:
-            missing.append("Model Selection")
-        if training_option is None:
-            missing.append("Training Settings")
-        training = TrainingStateSnapshot(
-            has_model=model_holder is not None,
-            model_name=model_name,
-            model_params=model_params,
-            has_training_option=training_option is not None,
-            training_option=training_option_values,
-            recommendation=recommendation,
+        training = self._training_snapshot(
+            training_configuration,
+            epoch,
+            dataset,
+            evaluation,
+            boundary,
+            read_errors,
             has_trainer=has_trainer,
-            is_running=self._read_authoritative_bool(
-                self.training_runtime.is_training,
-                label="training.is_running",
-                errors=read_errors,
-                default=True,
-            ),
-            plan_count=evaluation.total_plans,
-            run_count=evaluation.total_runs,
-            finished_run_count=evaluation.finished_runs,
-            read_generation=boundary.token.generation,
-            progress_message=self._read_optional_string(
-                self.training_runtime.progress_text,
-                label="training.progress",
-            ),
-            terminal_outcome=self.training_runtime.terminal_outcome(),
-            missing_requirements=missing,
         )
 
         visualization, electrode_layout = self._visualization_snapshot(
@@ -439,35 +403,71 @@ class StateSnapshotService:
         )
         return visualization, electrode_layout
 
-    def _training_recommendation(
+    def _training_snapshot(
         self,
-        *,
+        configuration: TrainingConfigurationSnapshot,
         epoch: EpochStateSnapshot,
         dataset: DatasetStateSnapshot,
-        model_name: str | None,
-        model_params: dict[str, Any],
-        training_option: Any | None,
-        training_option_values: dict[str, Any],
-    ) -> TrainingRecommendation | None:
-        """Project a matching cached starting point without recomputing it."""
-        service = self.training_recommendation
-        if service is None or not (
+        evaluation: EvaluationStateSnapshot,
+        boundary: TrainingReadBoundary,
+        read_errors: list[str],
+        *,
+        has_trainer: bool,
+    ) -> TrainingStateSnapshot:
+        """Use one configuration for cached advice and published training fields."""
+        model_holder = configuration.model_holder
+        training_option = configuration.training_option
+        model_name = snapshot_model_name(model_holder)
+        model_params = model_params_snapshot(model_holder)
+        training_option_values = training_option_snapshot(training_option)
+        recommendation = None
+        if self.training_recommendation is not None and (
             epoch.exists
             or dataset.available
             or model_name is not None
             or training_option is not None
         ):
-            return None
-        context = self._training_recommendation_context(
-            epoch=epoch,
-            dataset=dataset,
+            context = self._training_recommendation_context(
+                epoch=epoch,
+                dataset=dataset,
+                model_name=model_name,
+                model_params=model_params,
+                training_option_values=training_option_values,
+            )
+            recommendation = self.training_recommendation.for_state_snapshot(
+                context, current_option=training_option
+            )
+        missing: list[str] = []
+        if not (dataset.available or dataset.split_spec_saved):
+            missing.append("Data Splitting")
+        if model_holder is None:
+            missing.append("Model Selection")
+        if training_option is None:
+            missing.append("Training Settings")
+        return TrainingStateSnapshot(
+            has_model=model_holder is not None,
             model_name=model_name,
             model_params=model_params,
-            training_option_values=training_option_values,
-        )
-        return service.for_state_snapshot(
-            context,
-            current_option=training_option,
+            has_training_option=training_option is not None,
+            training_option=training_option_values,
+            recommendation=recommendation,
+            has_trainer=has_trainer,
+            is_running=self._read_authoritative_bool(
+                self.training_runtime.is_training,
+                label="training.is_running",
+                errors=read_errors,
+                default=True,
+            ),
+            plan_count=evaluation.total_plans,
+            run_count=evaluation.total_runs,
+            finished_run_count=evaluation.finished_runs,
+            read_generation=boundary.token.generation,
+            progress_message=self._read_optional_string(
+                self.training_runtime.progress_text,
+                label="training.progress",
+            ),
+            terminal_outcome=self.training_runtime.terminal_outcome(),
+            missing_requirements=missing,
         )
 
     def refresh_training_recommendation(
@@ -618,17 +618,13 @@ class StateSnapshotService:
         target_count = params.get("target_count")
         if target_index is None or target_count is None:
             raise PreconditionError("target_index and target_count are required.")
-        data_list = list(self.dataset.get_loaded_data_list() or [])
+        data_list = self.dataset.get_loaded_data_list()
         index = int(target_index)
         if index < 0 or index >= len(data_list):
             raise PreconditionError("target_index does not reference a loaded file.")
-        return [
-            int(item)
-            for item in self.dataset.get_smart_filter_suggestions(
-                data_list[index],
-                int(target_count),
-            )
-        ]
+        return self.dataset.get_smart_filter_suggestions(
+            data_list[index], int(target_count)
+        )
 
     def training_history(self) -> list[dict[str, Any]]:
         """Return detached training-history rows for UI or headless queries."""
@@ -868,8 +864,6 @@ class StateSnapshotService:
         read_errors: list[str],
     ) -> float | None:
         """Read model-compatibility sampling rate when the field is present."""
-        if epoch_data is None:
-            return None
         try:
             value = getattr(epoch_data, "sfreq", None)
         except Exception as exc:
@@ -885,8 +879,6 @@ class StateSnapshotService:
 
     @staticmethod
     def _epoch_channel_names(epoch_data: Any) -> list[str]:
-        if epoch_data is None:
-            return []
         getter = getattr(epoch_data, "get_channel_names", None)
         if callable(getter):
             try:
@@ -998,24 +990,6 @@ class StateSnapshotService:
             logger.debug("Optional state read %s failed: %s", label, exc)
             return {}
         return value if isinstance(value, dict) else {}
-
-    @staticmethod
-    def _read_authoritative_list(
-        call: Callable[[], Any] | None,
-        *,
-        label: str,
-        errors: list[str],
-    ) -> list[Any]:
-        """Read workflow truth and label failures so policy can fail closed."""
-        if not callable(call):
-            errors.append(f"{label}: reader unavailable")
-            return []
-        try:
-            value = call()
-        except Exception as exc:
-            errors.append(f"{label}: {exc}")
-            return []
-        return list(value) if value is not None else []
 
     @staticmethod
     def _read_authoritative_bool(

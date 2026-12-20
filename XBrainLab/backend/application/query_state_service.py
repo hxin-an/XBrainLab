@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
 from XBrainLab.backend.utils.public_diagnostics import safe_exception_type_name
 
-from .commands import Command, CommandName, QueryStateCommand
+from .commands import CommandName, QueryStateCommand
 from .errors import PreconditionError, map_exception
 from .pipeline_stage import pipeline_stage_readiness_summary
 from .results import (
@@ -43,20 +43,19 @@ class QueryStateCommandService:
         self.state_builder = state_builder
 
     @staticmethod
-    def published_query(command: QueryStateCommand) -> str | None:
+    def is_published(query: str) -> bool:
         """Select the queries served entirely by one immutable publication."""
-        query = str(command.query or "state").lower()
-        return query if query in _PUBLISHED_QUERIES else None
+        return query in _PUBLISHED_QUERIES
 
     def verify_read(
-        self, command: QueryStateCommand, publication: ApplicationViewPublication
+        self, query: str, publication: ApplicationViewPublication
     ) -> TrainingReadBoundary | None:
         if not publication.usable:
             raise PreconditionError(
                 publication.unavailable_reason
                 or "Application state could not be verified. Retry shortly."
             )
-        if str(command.query or "").lower() != "training_history":
+        if query != "training_history":
             return None
         self.state_builder.verified_training_read(publication.training_boundary)
         return publication.training_boundary
@@ -151,18 +150,11 @@ class QueryStateCommandService:
 
     def handle_query_state(
         self,
-        command: Command,
+        query: str,
+        command: QueryStateCommand,
         *,
         state: ApplicationStateSnapshot,
     ) -> HandlerResult:
-        if not isinstance(command, QueryStateCommand):
-            raise TypeError("Invalid command for query_state")
-
-        query = str(command.query or "state").lower()
-        if query in _PUBLISHED_QUERIES:
-            raise PreconditionError(
-                "Published queries must use ApplicationService publication routing.",
-            )
         if query == "data_lists":
             loaded_rows = self.dataset.get_loaded_data_rows()
             preprocessed_rows = self.dataset.get_preprocessed_data_rows()

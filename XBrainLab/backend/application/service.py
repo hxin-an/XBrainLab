@@ -52,9 +52,13 @@ from .command_gate import (
 from .commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
+    ClearDatasetsCommand,
+    ClearTrainingHistoryCommand,
     Command,
     CommandName,
+    ConfigureTrainingCommand,
     CreateEpochCommand,
+    DiscardTrainingPreparationCommand,
     EvaluateCommand,
     NewSessionCommand,
     PreprocessCommand,
@@ -64,6 +68,8 @@ from .commands import (
     ResetSessionCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
+    SaveDatasetSplitCommand,
+    SaveInterpretationRecipeCommand,
     StopTrainingCommand,
     TableEdit,
     TrainCommand,
@@ -1247,8 +1253,9 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Snapshot queries stay lock-free. Live reads must never queue behind work."""
         queries = self.query_state_commands
-        published_query = queries.published_query(command)
-        read = self._try_study_lock() if published_query is None else nullcontext(True)
+        query = str(command.query or "state").lower()
+        published = queries.is_published(query)
+        read = nullcontext(True) if published else self._try_study_lock()
         with read as ready:
             if not ready:
                 return queries.rejected_read(
@@ -1261,13 +1268,13 @@ class ApplicationService(Observable):
             admission = _Admission(
                 CommandName.QUERY_STATE, "query", publication.state, publication
             )
-            if published_query is not None:
+            if published:
                 try:
                     validated_command_name(command)
                 except Exception as exc:
                     return self._handler_failure_result(admission, exc)
             if (
-                published_query == "state"
+                query == "state"
                 and not publication.usable
                 and self.publication_lifecycle.pending_saliency_terminal() is not None
             ):
@@ -1280,15 +1287,18 @@ class ApplicationService(Observable):
             )
             if rejection is not None:
                 return rejection
-            if published_query is not None:
-                return queries.published_result(published_query, publication)
+            if published:
+                return queries.published_result(query, publication)
             try:
-                training_boundary = queries.verify_read(command, publication)
+                training_boundary = queries.verify_read(query, publication)
             except Exception as exc:
                 return queries.rejected_read(command, publication, exc)
             return self._run_admitted(
                 command,
                 admission,
+                partial(
+                    queries.handle_query_state, query, command, state=publication.state
+                ),
                 training_boundary=training_boundary,
             )
 
@@ -1442,6 +1452,7 @@ class ApplicationService(Observable):
                 if _uses_preparation(command):
                     result = self._execute_prepared_command(
                         command,
+                        name,
                         access,
                         expected_publication_generation,
                         reviewed_interpretation_revision,
@@ -1453,12 +1464,14 @@ class ApplicationService(Observable):
                 ):
                     result = self._execute_evaluation_summary_two_phase(
                         command,
+                        name,
                         command.summary_identity,
                         expected_publication_generation,
                     )
                 elif isinstance(command, TrainCommand):
                     result = self._execute_training(
                         command,
+                        name,
                         expected_publication_generation,
                         completion,
                         operation_id,
@@ -1481,18 +1494,15 @@ class ApplicationService(Observable):
         lifetime.callback(writer.release)
         return True
 
-    @contextmanager
-    def _command_boundary(self, access: CommandAccess) -> Iterator[bool]:
+    def _enter_command_boundary(self, scope: ExitStack, access: CommandAccess) -> bool:
         """Only a reserved writer may wait for an in-flight reader."""
-        with ExitStack() as scope:
-            if access == "query":
-                if not scope.enter_context(self._try_study_lock()):
-                    yield False
-                    return
-            else:
-                scope.enter_context(self._command_lock)
-            with self._defer_publication_delivery():
-                yield True
+        if access == "query":
+            if not scope.enter_context(self._try_study_lock()):
+                return False
+        else:
+            scope.enter_context(self._command_lock)
+        scope.enter_context(self._defer_publication_delivery())
+        return True
 
     def _background_blocker(
         self, name: CommandName, state: ApplicationStateSnapshot
@@ -1794,6 +1804,7 @@ class ApplicationService(Observable):
     def _execute_training(
         self,
         command: TrainCommand,
+        name: CommandName,
         expected_generation: int | None,
         completion: ExitStack,
         operation_id: str | None,
@@ -1809,7 +1820,7 @@ class ApplicationService(Observable):
             ):
                 return self._training_restart_pending_result()
             result = self._execute_serialized(
-                command, command.name, "mutation", expected_generation
+                command, name, "mutation", expected_generation
             )
             deferred = (
                 not command.interactive
@@ -1852,17 +1863,19 @@ class ApplicationService(Observable):
     def _execute_evaluation_summary_two_phase(
         self,
         command: EvaluateCommand,
+        name: CommandName,
         identity: EvaluationSummaryIdentity,
         expected_publication_generation: int | None,
     ) -> CommandResult:
         """Capture a summary target, inspect its model unlocked, then verify."""
-        name = CommandName.EVALUATE
-        with self._command_boundary("query") as ready:
-            if not ready:
-                return self._busy_result(name)
-            owned_work_checkpoint("Admitting Evaluation model summary")
-            admission = self._admit_locked(
-                command, name, "query", expected_publication_generation
+        with ExitStack() as scope:
+            admission = self._admit(
+                scope,
+                command,
+                name,
+                "query",
+                expected_publication_generation,
+                stage="Admitting Evaluation model summary",
             )
             if isinstance(admission, CommandResult):
                 return admission
@@ -1882,8 +1895,8 @@ class ApplicationService(Observable):
         owned_work_checkpoint("Evaluation model summary prepared")
 
         owned_work_checkpoint("Admitting Evaluation model summary publication")
-        with self._command_boundary("query") as ready:
-            if not ready:
+        with ExitStack() as scope:
+            if not self._enter_command_boundary(scope, "query"):
                 return self._busy_result(name)
             rejection = self._shutdown_rejection(command, mutation=True)
             if rejection is not None:
@@ -1972,18 +1985,23 @@ class ApplicationService(Observable):
             return self._view_coordinator.committed_summary()
         return self._view_coordinator.committed()
 
-    def _admit_locked(
+    def _admit(
         self,
+        scope: ExitStack,
         command: Command,
         name: CommandName,
         access: CommandAccess,
         expected_generation: int | None,
         *,
+        stage: str = "Product command admitted",
         preparing: bool = False,
         reviewed_revision: int | None = None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
     ) -> _Admission | CommandResult:
-        """Check the reviewed generation both before and after refreshing the Study."""
+        """Hold admission through the caller's locked phase only."""
+        if not self._enter_command_boundary(scope, access):
+            return self._busy_result(name)
+        owned_work_checkpoint(stage)
         rejection = self._shutdown_rejection(command, mutation=True)
         if rejection is not None:
             return rejection
@@ -2072,6 +2090,7 @@ class ApplicationService(Observable):
     def _execute_prepared_command(
         self,
         command: _PreparedCommand,
+        name: CommandName,
         access: CommandAccess,
         expected_generation: int | None,
         reviewed_revision: int | None,
@@ -2079,16 +2098,14 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Admit and publish under lock, preparing EEG data outside it."""
         admission, checking, committing = _preparation_stages(command)
-        name = command.name
-        with self._command_boundary(access) as ready:
-            if not ready:
-                return self._busy_result(name)
-            owned_work_checkpoint(admission)
-            admitted = self._admit_locked(
+        with ExitStack() as scope:
+            admitted = self._admit(
+                scope,
                 command,
                 name,
                 access,
                 expected_generation,
+                stage=admission,
                 preparing=True,
                 reviewed_revision=reviewed_revision,
                 reviewed_preprocess_boundary=reviewed_preprocess_boundary,
@@ -2101,8 +2118,8 @@ class ApplicationService(Observable):
 
         commit = self._prepare_commit(plan)
 
-        with self._command_boundary(access) as ready:
-            if not ready:
+        with ExitStack() as scope:
+            if not self._enter_command_boundary(scope, access):
                 return self._busy_result(name)
             if not isinstance(commit, Exception):
                 owned_work_checkpoint(checking)
@@ -2293,14 +2310,8 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Check the reviewed publication before refreshing mutable Study state."""
         # Release a scheduled saliency worker only after leaving the command lock.
-        with (
-            ExitStack() as worker,
-            self._command_boundary(access) as ready,
-        ):
-            if not ready:
-                return self._busy_result(name)
-            owned_work_checkpoint("Product command admitted")
-            admission = self._admit_locked(command, name, access, expected_generation)
+        with ExitStack() as worker, ExitStack() as scope:
+            admission = self._admit(scope, command, name, access, expected_generation)
             if isinstance(admission, CommandResult):
                 return admission
             if (
@@ -2410,10 +2421,8 @@ class ApplicationService(Observable):
         try:
             self._ensure_command_allowed(command, call)
             if call.access == "query":
-                message, diagnostics = (
-                    self._read_command(command, call, training_boundary)
-                    if prepared is None
-                    else unpack_handler_result(prepared())
+                message, diagnostics = self._read_command(
+                    command, call, training_boundary, prepared
                 )
                 return CommandResult.success_result(
                     call.name.value, message, call.before, ChangedState(), diagnostics
@@ -2451,6 +2460,7 @@ class ApplicationService(Observable):
         command: Command,
         call: _Admission,
         training_boundary: TrainingReadBoundary | None,
+        prepared: Callable[[], HandlerResult] | None,
     ) -> tuple[str, dict[str, Any]]:
         name = call.name
         before, publication = call.before, call.publication
@@ -2460,10 +2470,8 @@ class ApplicationService(Observable):
             training_boundary = publication.training_boundary
         if training_boundary is not None:
             self.state_snapshot.verified_training_read(training_boundary)
-        if isinstance(command, QueryStateCommand):
-            handler_result = self.query_state_commands.handle_query_state(
-                command, state=before
-            )
+        if prepared is not None:
+            handler_result = prepared()
         elif isinstance(command, VisualizeCommand):
             handler_result = self.analysis.handle_visualize(command, before)
         elif isinstance(command, SaliencyCommand):
@@ -2779,9 +2787,26 @@ class ApplicationService(Observable):
             if isinstance(command, NewSessionCommand):
                 return "New session started.", {"single_session_backend": True}
             return "Session reset."
-        handle = _DIRECT_HANDLERS.get(name)
-        if handle is not None:
-            return handle(self, command, before)
+        if isinstance(command, SaveInterpretationRecipeCommand):
+            return self.interpretation.handle_save_interpretation_recipe(command)
+        if isinstance(command, ReloadInterpretationRecipeCommand):
+            return self.interpretation.handle_reload_interpretation_recipe(command)
+        if isinstance(command, PreprocessCommand):
+            return self.preprocess_commands.handle_preprocess(command)
+        if isinstance(command, SaveDatasetSplitCommand):
+            return self.dataset_generation.handle_save_dataset_split(command)
+        if isinstance(command, ClearDatasetsCommand):
+            return self.dataset_generation.handle_clear_datasets(command)
+        if isinstance(command, ConfigureTrainingCommand):
+            return self.training_commands.handle_configure_training(command, before)
+        if isinstance(command, TrainCommand):
+            return self.training_commands.handle_train(command)
+        if isinstance(command, DiscardTrainingPreparationCommand):
+            return self.training_commands.handle_discard_training_preparation(command)
+        if isinstance(command, ClearTrainingHistoryCommand):
+            return self.training_commands.handle_clear_training_history(command, before)
+        if isinstance(command, SaliencyCommand):
+            return self.analysis.handle_saliency(command, before)
         raise ApplicationError(
             message=(
                 f"{name.value} is reserved in the command contract but is "
@@ -2799,7 +2824,9 @@ class ApplicationService(Observable):
             (QueryStateCommand, StopTrainingCommand),
         ):
             raise PreconditionError(_CLOSING_MESSAGE)
-        ensure_command_allowed(command, call.before, call.publication)
+        ensure_command_allowed(
+            command, call.before, call.publication, admitted_name=call.name
+        )
 
     def _unsupported_command_result(self, exc: Exception) -> CommandResult:
         """An unrecognized input has no authority to mutate or refresh the Study."""
@@ -2813,45 +2840,3 @@ class ApplicationService(Observable):
             self._view_coordinator.committed_state(),
             ChangedState(),
         )
-
-
-# Defer handler lookup until after admission, including imports and cache renewal.
-_DIRECT_HANDLERS: dict[
-    CommandName,
-    Callable[[ApplicationService, Command, ApplicationStateSnapshot], HandlerResult],
-] = {
-    CommandName.SAVE_INTERPRETATION_RECIPE: (
-        lambda app, cmd, _: app.interpretation.handle_save_interpretation_recipe(cmd)
-    ),
-    CommandName.RELOAD_INTERPRETATION_RECIPE: (
-        lambda app, cmd, _: app.interpretation.handle_reload_interpretation_recipe(cmd)
-    ),
-    CommandName.PREPROCESS: (
-        lambda app, cmd, _: app.preprocess_commands.handle_preprocess(cmd)
-    ),
-    CommandName.CONFIGURE_DATASET_SPLIT: (
-        lambda app, cmd, _: app.dataset_generation.handle_save_dataset_split(cmd)
-    ),
-    CommandName.CLEAR_DATASETS: (
-        lambda app, cmd, _: app.dataset_generation.handle_clear_datasets(cmd)
-    ),
-    CommandName.CONFIGURE_TRAINING: (
-        lambda app, cmd, before: app.training_commands.handle_configure_training(
-            cmd, before
-        )
-    ),
-    CommandName.TRAIN: (lambda app, cmd, _: app.training_commands.handle_train(cmd)),
-    CommandName.DISCARD_TRAINING_PREPARATION: (
-        lambda app, cmd, _: app.training_commands.handle_discard_training_preparation(
-            cmd
-        )
-    ),
-    CommandName.CLEAR_TRAINING_HISTORY: (
-        lambda app, cmd, before: app.training_commands.handle_clear_training_history(
-            cmd, before
-        )
-    ),
-    CommandName.SALIENCY: (
-        lambda app, cmd, before: app.analysis.handle_saliency(cmd, before)
-    ),
-}

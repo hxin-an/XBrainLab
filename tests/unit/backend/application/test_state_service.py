@@ -28,10 +28,6 @@ from XBrainLab.backend.application.commands import (
 from XBrainLab.backend.application.dataset_generation_service import (
     DatasetGenerationCommandService,
 )
-from XBrainLab.backend.application.query_state_service import (
-    HandlerResult,
-    QueryStateCommandService,
-)
 from XBrainLab.backend.application.saliency_coverage import (
     SaliencyCoverageProjector,
 )
@@ -149,14 +145,6 @@ class _DatasetController(DatasetStateService):
                 },
             ],
         }
-
-    @classmethod
-    def project_data_row(cls, data: Any) -> dict[str, Any]:
-        return {"filepath": data.get_filename()}
-
-    def get_smart_filter_suggestions(self, data: Any, target_count: int) -> list[int]:
-        # Exercise the query's multi-value contract even when the heuristic returns one.
-        return list(range(target_count))
 
 
 class _PreprocessController(PreprocessStateService):
@@ -282,11 +270,6 @@ def _views(service: StateSnapshotService) -> ApplicationViewCoordinator:
         build_state=service.build,
         capture_training_boundary=service.capture_training_read_boundary,
     )
-
-
-def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
-    assert isinstance(result, tuple)
-    return result
 
 
 @pytest.mark.parametrize("rate", [128, 256])
@@ -758,18 +741,13 @@ def test_missing_requirements_follow_the_published_dataset_and_settings() -> Non
     ]
 
 
-def test_state_snapshot_does_not_read_study_training_aliases() -> None:
-    class _BlockingStudyAliases:
-        def __init__(self, source: Study) -> None:
-            self._source = source
-
-        def __getattr__(self, name: str) -> Any:
-            if name in {"model_holder", "training_option", "saliency_params"}:
-                raise AssertionError(f"State snapshot read Study.{name}")
-            return getattr(self._source, name)
+def test_state_snapshot_does_not_read_study_training_aliases(monkeypatch) -> None:
+    def forbidden(study):
+        pytest.fail("State snapshot read a training alias on Study")
 
     service = _snapshot_service()
-    service.study = _BlockingStudyAliases(service.study)
+    for name in ("model_holder", "training_option", "saliency_params"):
+        monkeypatch.setattr(Study, name, property(forbidden), raising=False)
 
     state = _project(service)
 
@@ -803,9 +781,7 @@ def test_state_snapshot_publishes_backend_stage_contract(stage, expected_stage):
     if stage == "finished":
         study.training_manager.trainer.plans = [_Plan([_FinishedRun(object())])]
     elif stage == "running":
-        study.training_manager.trainer = service.training_state = _StableTrainer(
-            TrainingOutcomeState.RUNNING
-        )
+        study.training_manager.trainer = _StableTrainer(TrainingOutcomeState.RUNNING)
     else:
         study.training_manager.trainer = None
 
@@ -1571,31 +1547,20 @@ def test_published_data_summary_preserves_recording_and_event_details() -> None:
     }
 
 
-def test_query_state_service_returns_readonly_summaries() -> None:
-    state_builder = _snapshot_service()
-    assert isinstance(state_builder.dataset, DatasetStateService)
-    query = QueryStateCommandService(
-        dataset=state_builder.dataset,
-        state_builder=state_builder,
-    )
-
-    state = _project(state_builder)
-    suggestions_message, suggestions = _expect_payload(
-        query.handle_query_state(
-            QueryStateCommand(
-                query="smart_filter_suggestions",
-                params={"target_index": 0, "target_count": 2},
-            ),
-            state=state,
-        ),
-    )
-    assert suggestions_message == "Smart filter suggestions ready."
-    assert suggestions == {"suggestions": [0, 1]}
-
-    data_lists_message, data_lists = _expect_payload(
-        query.handle_query_state(QueryStateCommand(query="data_lists"), state=state),
-    )
-    assert data_lists_message == "Data list query ready."
+def test_data_lists_read_detached_recording_rows():
+    study = Study()
+    study.set_loaded_data_list([_recording()])
+    service = ApplicationService(study)
+    try:
+        result = service.execute(QueryStateCommand(query="data_lists"))
+        assert result.ok
+        assert result.message == "Data list query ready."
+        data_lists = result.diagnostics
+        data_lists["raw_rows"][0]["subject"] = "changed"
+        fresh = service.execute(QueryStateCommand(query="data_lists"))
+        assert fresh.diagnostics["raw_rows"][0]["subject"] == "S01"
+    finally:
+        service.close()
     assert set(data_lists) == {
         "raw_count",
         "preprocessed_count",
@@ -1608,13 +1573,16 @@ def test_query_state_service_returns_readonly_summaries() -> None:
     assert data_lists["preprocessed_count"] == 1
     assert data_lists["raw_files"] == ["subject01.fif"]
     assert data_lists["preprocessed_files"] == ["subject01.fif"]
-    assert data_lists["raw_rows"] == [{"filepath": "subject01.fif"}]
-    assert data_lists["preprocessed_rows"] == [{"filepath": "subject01.fif"}]
-    assert "loaded_data_list" not in data_lists
-    assert "preprocessed_data_list" not in data_lists
+    assert data_lists["raw_rows"][0]["filepath"] == "subject01.fif"
+    assert data_lists["preprocessed_rows"][0]["filepath"] == "subject01.fif"
+    assert data_lists["preprocessed_rows"][0]["subject"] == "S01"
 
-    trainer = state_builder.study.training_manager.trainer
-    trainer.outcome = TrainingOutcomeState.RUNNING
+
+def test_live_history_reads_active_repeat_once_per_plan():
+    study = Study()
+    trainer = _StableTrainer(TrainingOutcomeState.RUNNING)
+    study.training_manager.trainer = trainer
+    service = ApplicationService(study)
     active_repeat = iter((2, 3))
     trainer.plans = [
         SimpleNamespace(
@@ -1630,12 +1598,14 @@ def test_query_state_service_returns_readonly_summaries() -> None:
             ],
         )
     ]
-    history_message, history = _expect_payload(
-        query.handle_query_state(
-            QueryStateCommand(query="training_history"), state=state
-        ),
-    )
-    assert history_message == "Training history query ready."
+    try:
+        result = service.execute(QueryStateCommand(query="training_history"))
+        assert result.ok
+        assert result.message == "Training history query ready."
+        history = result.diagnostics
+        assert history["training_read_verified"]
+    finally:
+        service.close()
     assert history["row_count"] == 2
     assert not history["rows"][1]["is_current_run"]
     assert history["rows"][1]["identity"] == {"plan_index": 0, "run_index": 1}
@@ -1671,11 +1641,14 @@ def test_query_state_service_returns_readonly_summaries() -> None:
         "class_weighting": {},
     }
 
-    with pytest.raises(
-        ValueError,
-        match="Unknown query_state request: dataset_generation_context",
-    ):
-        query.handle_query_state(
-            QueryStateCommand(query="dataset_generation_context"),
-            state=state,
+
+def test_unknown_query_rejected_through_service():
+    service = ApplicationService()
+    try:
+        result = service.execute(QueryStateCommand(query="dataset_generation_context"))
+        assert result.failed
+        assert (
+            "Unknown query_state request: dataset_generation_context" in result.message
         )
+    finally:
+        service.close()

@@ -518,12 +518,6 @@ class OwnedWorkRegistry:
         return operation
 
 
-_CURRENT_OWNED_WORK: ContextVar[tuple[OwnedWorkRegistry, str] | None] = ContextVar(
-    "xbrainlab_current_owned_work",
-    default=None,
-)
-
-
 @dataclass(frozen=True, slots=True)
 class CapturedOwnedWork:
     """The only execution context explicitly admitted into a child worker."""
@@ -532,13 +526,15 @@ class CapturedOwnedWork:
     operation_id: str
 
 
+_CURRENT_OWNED_WORK: ContextVar[CapturedOwnedWork | None] = ContextVar(
+    "xbrainlab_current_owned_work",
+    default=None,
+)
+
+
 def capture_owned_work() -> CapturedOwnedWork | None:
     """Capture only owned-work identity, never the caller's other ContextVars."""
-    current = _CURRENT_OWNED_WORK.get()
-    if current is None:
-        return None
-    registry, operation_id = current
-    return CapturedOwnedWork(registry=registry, operation_id=operation_id)
+    return _CURRENT_OWNED_WORK.get()
 
 
 @contextmanager
@@ -546,18 +542,14 @@ def bind_captured_owned_work(
     captured: CapturedOwnedWork | None,
 ) -> Iterator[None]:
     """Bind one captured operation to a child worker and restore its prior state."""
-    if captured is None:
+    current = capture_owned_work()
+    if captured is None or captured == current:
         yield
         return
-    binding = (captured.registry, captured.operation_id)
-    current = _CURRENT_OWNED_WORK.get()
-    if current is not None and current != binding:
+    if current is not None:
         raise RuntimeError("A worker is already bound to a different owned operation.")
-    if current == binding:
-        yield
-        return
     captured.registry.snapshot(captured.operation_id)
-    token = _CURRENT_OWNED_WORK.set(binding)
+    token = _CURRENT_OWNED_WORK.set(captured)
     try:
         yield
     finally:
@@ -571,15 +563,11 @@ def owned_work_checkpoint(
     total: int | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Update and cooperatively cancel the operation bound to this thread."""
-    current = _CURRENT_OWNED_WORK.get()
+    current = capture_owned_work()
     if current is None:
         return None
-    registry, operation_id = current
-    return registry.checkpoint(
-        operation_id,
-        stage,
-        completed=completed,
-        total=total,
+    return current.registry.checkpoint(
+        current.operation_id, stage, completed=completed, total=total
     )
 
 
@@ -590,22 +578,18 @@ def owned_work_commit_boundary(
     total: int | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Admit an irreversible commit or reject a prior cancellation request."""
-    current = _CURRENT_OWNED_WORK.get()
+    current = capture_owned_work()
     if current is None:
         return None
-    registry, operation_id = current
-    return registry.enter_commit(
-        operation_id,
-        stage,
-        completed=completed,
-        total=total,
+    return current.registry.enter_commit(
+        current.operation_id, stage, completed=completed, total=total
     )
 
 
 def current_owned_operation_id() -> str | None:
     """Return the operation bound to this execution thread, if any."""
-    current = _CURRENT_OWNED_WORK.get()
-    return current[1] if current is not None else None
+    current = capture_owned_work()
+    return current.operation_id if current is not None else None
 
 
 def owned_operation_diagnostics(

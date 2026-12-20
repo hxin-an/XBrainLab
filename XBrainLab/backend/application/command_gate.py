@@ -42,14 +42,16 @@ def command_access(command: Command, name: CommandName) -> CommandAccess:
     return "mutation"
 
 
-def validated_command_name(command: Command) -> CommandName:
+def validated_command_name(
+    command: Command, *, admitted_name: CommandName | None = None
+) -> CommandName:
     """Require one matching command type even on lock-free reads and stops."""
     name = command_name(command)
     # A command cannot claim another operation's confirmation policy.
     names = [
         _COMMAND_NAMES[cls] for cls in type(command).__mro__ if cls in _COMMAND_NAMES
     ]
-    if names != [name]:
+    if names != [name] or (admitted_name is not None and admitted_name is not name):
         raise ApplicationError(
             "Command type does not match its name.",
             error_type=ErrorType.VALIDATION,
@@ -62,9 +64,11 @@ def ensure_command_allowed(
     command: Command,
     state: ApplicationStateSnapshot,
     publication: ApplicationViewPublication,
+    *,
+    admitted_name: CommandName,
 ) -> None:
     """Validate backend capability and confirmation policy before execution."""
-    name = validated_command_name(command)
+    name = validated_command_name(command, admitted_name=admitted_name)
     _validate_confirmation_fields(command, name.value)
     # During reentrant reads the Study can already be newer than its publication.
     policy = (

@@ -13,6 +13,19 @@ def obs():
 
 
 class TestBatchNotifications:
+    def test_rejected_delivery_keeps_later_subscribers_and_records_failure(self, obs):
+        received = []
+        obs.subscribe("evt", lambda value: False)
+        obs.subscribe("evt", received.append)
+        assert obs.notify("evt", 1) is False
+        with obs.batch_notifications():
+            generation = obs.notification_batch_generation
+            assert obs.notify("evt", 2)
+            assert obs.notify("evt", 3)
+        assert received == [1, 3]
+        assert obs.consume_batched_delivery("evt", generation) is False
+        assert obs.consume_batched_delivery("evt", generation) is None
+
     def test_defers_notifications(self, obs):
         calls = []
         obs.subscribe("evt", lambda: calls.append("fired"))
