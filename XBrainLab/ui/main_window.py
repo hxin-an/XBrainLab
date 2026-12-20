@@ -380,19 +380,12 @@ class MainWindow(QMainWindow):
         self._panel_materialization_pending: set[int] = set()
         self._panel_callbacks: dict[int, list[_PanelCallbacks]] = {}
         self._close_retry_pending = False
-        self._closing_in_progress = False
-        self._close_attempt_id: str | None = None
-        self._pre_close_background_snapshot: dict[str, Any] | None = None
-        self._shutdown_terminal_snapshot_emitted = False
+        self._reset_close_attempt(None)
         self._desktop_render_shutdown_started = False
         self._shutdown_fence_active = False
         self._training_close_check_in_flight = False
-        self._training_close_ready = False
-        self._shutdown_release_retry_pending = False
-        self._shutdown_release_attempts = 0
         self._shutdown_only_mode = False
         self._force_shutdown_requested = False
-        self._assistant_shutdown_attempts = 0
         self._assistant_shutdown_pending_logged = False
         self._assistant_shutdown_slow_logged = False
         self._assistant_shutdown_sources: dict[str, Any] = {}
@@ -1566,7 +1559,12 @@ class MainWindow(QMainWindow):
         self._begin_desktop_render_shutdown()
         if not (
             self._finalize_visualization_native_render_resources()
-            and self._finalize_preprocess_native_plots_for_shutdown()
+            and self._native_shutdown_check(
+                getattr(
+                    self._preprocess_preview(), "finalize_native_plot_shutdown", None
+                ),
+                "Could not finalize Preprocess native plot resources.",
+            )
             and self._finalize_application_publication_renderer_for_shutdown()
             and (self.application_runtime is None or self.application_runtime.close())
         ):
@@ -1595,20 +1593,24 @@ class MainWindow(QMainWindow):
             raise
         return True
 
+    def _reset_close_attempt(self, attempt_id: str | None) -> None:
+        """Bind shutdown evidence and retry counts to just one close attempt."""
+        self._closing_in_progress = attempt_id is not None
+        self._close_attempt_id = attempt_id
+        self._pre_close_background_snapshot: dict[str, Any] | None = None
+        self._shutdown_terminal_snapshot_emitted = False
+        self._training_close_ready = False
+        self._shutdown_release_retry_pending = False
+        self._shutdown_release_attempts = 0
+        self._assistant_shutdown_attempts = 0
+
     def _begin_close_attempt(self) -> None:
         """Freeze user actions while worker ownership is being released."""
         logger.info("Closing application...")
         if self._force_shutdown_requested:
             logger.critical("Forcing GUI shutdown after safe recovery failed.")
-        self._closing_in_progress = True
-        self._close_attempt_id = uuid4().hex
-        self._pre_close_background_snapshot = None
-        self._shutdown_terminal_snapshot_emitted = False
+        self._reset_close_attempt(uuid4().hex)
         self._startup_prewarm_retry_pending = False
-        self._training_close_ready = False
-        self._shutdown_release_retry_pending = False
-        self._shutdown_release_attempts = 0
-        self._assistant_shutdown_attempts = 0
         self._assistant_shutdown_pending_logged = False
         self._assistant_shutdown_slow_logged = False
         self._set_close_interaction_enabled(False)
@@ -1648,17 +1650,15 @@ class MainWindow(QMainWindow):
         self._application_publication_renderer = None
         return True
 
-    def _finalize_preprocess_native_plots_for_shutdown(self) -> bool:
-        """Close loaded PyQtGraph roots before Qt destroys their scene items."""
-        finalize = getattr(
-            self._preprocess_preview(), "finalize_native_plot_shutdown", None
-        )
-        if not callable(finalize):
+    @staticmethod
+    def _native_shutdown_check(callback: Any, failure: str) -> bool:
+        """An unloaded panel owns nothing. An exception keeps the close pending."""
+        if not callable(callback):
             return True
         try:
-            return bool(finalize())
+            return bool(callback())
         except Exception:
-            logger.exception("Could not finalize Preprocess native plot resources.")
+            logger.exception(failure)
             return False
 
     @staticmethod
@@ -1812,15 +1812,10 @@ class MainWindow(QMainWindow):
 
     def _visualization_native_render_idle(self) -> bool:
         """Return true when loaded saliency views released terminal ownership."""
-        panel = self.visualization_panel
-        is_idle = getattr(panel, "native_render_work_idle", None)
-        if not callable(is_idle):
-            return True
-        try:
-            return bool(is_idle())
-        except Exception:
-            logger.exception("Could not verify Visualization native render cleanup.")
-            return False
+        return self._native_shutdown_check(
+            getattr(self.visualization_panel, "native_render_work_idle", None),
+            "Could not verify Visualization native render cleanup.",
+        )
 
     def _finalize_visualization_native_render_resources(self) -> bool:
         """Finalize loaded saliency widgets after their workers are terminal."""
@@ -1833,11 +1828,9 @@ class MainWindow(QMainWindow):
                 "Visualization native resources cannot be finalized off the GUI thread."
             )
             return False
-        try:
-            return bool(finalize())
-        except Exception:
-            logger.exception("Could not finalize Visualization native resources.")
-            return False
+        return self._native_shutdown_check(
+            finalize, "Could not finalize Visualization native resources."
+        )
 
     def _close_assistant_for_shutdown(self) -> bool:
         """Return true only after assistant-owned Qt resources have stopped."""
@@ -2029,17 +2022,10 @@ class MainWindow(QMainWindow):
 
     def _restore_close_interaction(self) -> None:
         """Restore the desktop shell after a cancelled close attempt."""
-        self._closing_in_progress = False
-        self._close_attempt_id = None
-        self._pre_close_background_snapshot = None
-        self._shutdown_terminal_snapshot_emitted = False
+        self._reset_close_attempt(None)
         self._desktop_render_shutdown_started = False
-        self._training_close_ready = False
         self._training_close_check_in_flight = False
-        self._shutdown_release_retry_pending = False
-        self._shutdown_release_attempts = 0
         self._shutdown_only_mode = False
-        self._assistant_shutdown_attempts = 0
         _notify_shutdown(self.visualization_panel, "cancel_native_render_shutdown")
         _notify_shutdown(self.evaluation_panel, "cancel_evaluation_render_shutdown")
         _notify_shutdown(

@@ -801,7 +801,11 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
     _edit_subject(panel, subject_item)
 
     with (
-        patch.object(panel, "resolve_table_selection") as resolve_selection,
+        patch.object(
+            panel,
+            "resolve_table_selection",
+            lambda *a, **kw: pytest.fail("unexpected selection resolution"),
+        ),
         patch(
             "XBrainLab.ui.panels.dataset.panel.execute_application_command",
         ) as execute,
@@ -809,7 +813,6 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
     ):
         panel.on_item_changed(subject_item)
 
-    resolve_selection.assert_not_called()
     execute.assert_not_called()
     assert modal_alerts == [
         (

@@ -54,24 +54,22 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([eeg], [label], source=eeg),
-        preview={
-            "metadata_preview": [_metadata(Path(eeg).name, subject="A01", task="mi")],
-            "label_carrier_preview": [
-                {
-                    "path": label,
-                    "name": Path(label).name,
-                    "format": "CSV",
-                    "label_candidates": ["classlabel"],
-                    "event_code_candidates": ["event_id"],
-                }
-            ],
-        },
+        _source_scan([eeg], [label], source=eeg),
         validation_decision=_single_issue(
             "blocked", "Match Labels", "Label placement needs review."
         ),
         initial_step="Review and Import",
         choices={"label_carrier_choices": {label: carrier_choices}},
+        metadata_preview=[_metadata(Path(eeg).name, subject="A01", task="mi")],
+        label_carrier_preview=[
+            {
+                "path": label,
+                "name": Path(label).name,
+                "format": "CSV",
+                "label_candidates": ["classlabel"],
+                "event_code_candidates": ["event_id"],
+            }
+        ],
     )
     dialog.show()
     qtbot.wait(0)
@@ -88,11 +86,7 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
 
 
 def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(),
-        decision="safe",
-    )
+    dialog = _make_dialog(qtbot, _gdf_scan(), decision="safe")
     _open_labels(qtbot, dialog)
 
     visible_text = _visible_step_text(dialog, "Load Labels")
@@ -108,16 +102,14 @@ def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
 def test_load_labels_does_not_show_missing_external_source_for_internal_events(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(["/tmp/source/A01T.gdf"], []),
-        preview={
-            "event_roles": {"internal_events": "event role candidates"},
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    _event("769", 12),
-                ],
-            },
-        },
+        _source_scan(["/tmp/source/A01T.gdf"], []),
         decision="needs_confirmation",
+        event_roles={"internal_events": "event role candidates"},
+        internal_event_preview={
+            "candidate_label_events": [
+                _event("769", 12),
+            ],
+        },
     )
     _open_labels(qtbot, dialog)
 
@@ -165,40 +157,38 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
 ):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             ["/tmp/source/sub-01_task-mi_raw.fif"],
             ["/tmp/labels/sub-01_task-mi_events.tsv"],
         ),
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_raw.fif",
-                    subject="01",
-                    session=("", "needs_confirmation"),
-                    task="mi",
-                    run="1",
-                ),
-            ],
-            "label_carrier_preview": [
-                _onset_table(
-                    "/tmp/labels/sub-01_task-mi_events.tsv",
-                    "TSV",
-                    role="class cue labels",
-                    source_kind="user_added",
-                    source_location="/tmp/labels",
-                ),
-            ],
-            "action_items": [
-                {
-                    "target_step": "Review Metadata",
-                    "issue": "Confirm session metadata.",
-                    "impact": "Session labels affect split and traceability.",
-                    "next_action": "Review Metadata",
-                    "severity": "needs_confirmation",
-                }
-            ],
-        },
         decision="needs_confirmation",
+        metadata_preview=[
+            _metadata(
+                "sub-01_task-mi_raw.fif",
+                subject="01",
+                session=("", "needs_confirmation"),
+                task="mi",
+                run="1",
+            ),
+        ],
+        label_carrier_preview=[
+            _onset_table(
+                "/tmp/labels/sub-01_task-mi_events.tsv",
+                "TSV",
+                role="class cue labels",
+                source_kind="user_added",
+                source_location="/tmp/labels",
+            ),
+        ],
+        action_items=[
+            {
+                "target_step": "Review Metadata",
+                "issue": "Confirm session metadata.",
+                "impact": "Session labels affect split and traceability.",
+                "next_action": "Review Metadata",
+                "severity": "needs_confirmation",
+            }
+        ],
     )
     monkeypatch.setattr(
         QFileDialog,
@@ -273,17 +263,15 @@ def test_skip_labels_only_rechecks_new_label_edits(
     """Skipping labels cannot bypass unrelated or already-revalidated blockers."""
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/source",
             "source_kind": "bids",
             "bids": {"is_bids": True},
             "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
         },
-        preview={
-            "metadata_preview": [_metadata("sub-01_task-mi_eeg.vhdr", subject="01")]
-        },
         validation_decision=_single_issue("blocked", target, "Needs review."),
         choices={"skip_labels": True} if already_skipped else {},
+        metadata_preview=[_metadata("sub-01_task-mi_eeg.vhdr", subject="01")],
     )
     _show_step(dialog, "Load Labels")
     if already_skipped:
@@ -321,14 +309,12 @@ def _embedded_event_preview():
 def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "internal_event_preview": {
-                "pattern_status": "Shared event pattern detected",
-                **_embedded_event_preview(),
-            },
-        },
+        _gdf_scan(),
         decision="safe",
+        internal_event_preview={
+            "pattern_status": "Shared event pattern detected",
+            **_embedded_event_preview(),
+        },
     )
     _open_labels(qtbot, dialog)
 
@@ -351,17 +337,15 @@ def test_dialog_rehydrates_skip_exclusions_and_embedded_source_choices(qtbot):
     label_path = "/tmp/source/labels/A01T.mat"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(label_path),
-        preview={
-            "label_carrier_preview": [],
-            "internal_event_preview": _embedded_event_preview(),
-        },
+        _gdf_scan(label_path),
         decision="safe",
         choices={
             "skip_labels": True,
             "excluded_label_carriers": [label_path],
             "label_carrier": "embedded_events",
         },
+        label_carrier_preview=[],
+        internal_event_preview=_embedded_event_preview(),
     )
 
     assert dialog._label_sources.skip_labels is True
@@ -373,9 +357,9 @@ def test_dialog_rehydrates_skip_exclusions_and_embedded_source_choices(qtbot):
 def test_explicit_empty_label_carrier_preview_does_not_restore_scan_carriers(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan("/tmp/source/labels/A01T.mat"),
-        preview={"label_carrier_preview": []},
+        _gdf_scan("/tmp/source/labels/A01T.mat"),
         decision="safe",
+        label_carrier_preview=[],
     )
     assert not _pairing_label_names(dialog)
     assert dialog.match.label_source_mode_combo.currentData() == "internal_events"
@@ -425,15 +409,15 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
     source = "/tmp/labels/A01T.mat"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "eeg_files": ["/tmp/data/A01T.gdf"],
             "label_sources": [source],
             "label_carriers": [],
         },
-        preview={"label_carrier_preview": []},
         decision="safe",
         choices={"skip_labels": True},
         initial_step="Load Labels",
+        label_carrier_preview=[],
     )
     dialog.show()
     _choose_file(monkeypatch, source)
@@ -458,9 +442,9 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_single_run_bids_scan(events_path),
-        preview=_interval_preview(events_path),
+        _single_run_bids_scan(events_path),
         decision="needs_confirmation",
+        **_interval_preview(events_path),
     )
     _open_labels(qtbot, dialog)
 
@@ -494,21 +478,19 @@ def test_data_interpretation_preview_dialog_shows_label_carrier_matches(qtbot):
     generic_events = "/tmp/source/events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             [
                 "/tmp/source/sub-01_task-mi_run-1_raw.fif",
                 "/tmp/source/sub-01_task-mi_run-2_raw.fif",
             ],
             [events_1, events_2, generic_events],
         ),
-        preview={
-            "label_carrier_preview": [
-                _bids_events(events_1),
-                _bids_events(events_2),
-                _bids_events(generic_events),
-            ],
-        },
         decision="needs_confirmation",
+        label_carrier_preview=[
+            _bids_events(events_1),
+            _bids_events(events_2),
+            _bids_events(generic_events),
+        ],
     )
 
     assert {
@@ -526,28 +508,26 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
     target_name = "sub-01_task-mi_run-2_raw.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             ["/tmp/source/sub-01_task-mi_run-1_raw.fif", f"/tmp/source/{target_name}"],
             [generic_events],
         ),
-        preview={
-            "label_carrier_preview": [
-                _bids_events(generic_events),
-            ],
-            "action_items": [
-                {
-                    "target_step": "Match Labels",
-                    "issue": (
-                        "Label carrier pairing is incomplete: 0/2 selected EEG "
-                        "files are paired."
-                    ),
-                    "impact": "Every selected EEG file needs a label carrier.",
-                    "next_action": "Go to Label Alignment.",
-                    "severity": "blocked",
-                }
-            ],
-        },
         decision="needs_confirmation",
+        label_carrier_preview=[
+            _bids_events(generic_events),
+        ],
+        action_items=[
+            {
+                "target_step": "Match Labels",
+                "issue": (
+                    "Label carrier pairing is incomplete: 0/2 selected EEG "
+                    "files are paired."
+                ),
+                "impact": "Every selected EEG file needs a label carrier.",
+                "next_action": "Go to Label Alignment.",
+                "severity": "blocked",
+            }
+        ],
     )
 
     visible_selector = dialog.match.pairing.selectors[target_name]

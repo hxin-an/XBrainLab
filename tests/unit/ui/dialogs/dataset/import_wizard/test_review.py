@@ -48,23 +48,21 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "metadata_preview": [
-                _metadata("A01T.gdf", subject="A01", task="mi"),
-            ],
-            "label_carrier_preview": [
-                {
-                    "path": "/tmp/source/A01T_events.tsv",
-                    "name": "A01T_events.tsv",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                },
-            ],
-            "resource_preflight": resource_preflight,
-        },
+        _gdf_scan(),
         decision="safe",
+        selected_eeg_files=["/tmp/source/A01T.gdf"],
+        metadata_preview=[
+            _metadata("A01T.gdf", subject="A01", task="mi"),
+        ],
+        label_carrier_preview=[
+            {
+                "path": "/tmp/source/A01T_events.tsv",
+                "name": "A01T_events.tsv",
+                "selected_label_field": "trial_type",
+                "selected_anchor": "onset",
+            },
+        ],
+        resource_preflight=resource_preflight,
     )
 
     _show_step(dialog, "Review and Import")
@@ -78,8 +76,9 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
 def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview=_left_hand_preview(
+        _gdf_scan(),
+        decision="safe",
+        **_left_hand_preview(
             selected_eeg_files=["/tmp/source/A01T.gdf"],
             resource_preflight={
                 "risk_level": "safe",
@@ -88,7 +87,6 @@ def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot
                 "message": "Resource check: Safe",
             },
         ),
-        decision="safe",
     )
     _show_step(dialog, "Review and Import")
     assert "Safe" in _visible_step_text(dialog, "Review and Import")
@@ -129,25 +127,23 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
     )
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "A01T.gdf",
-                    subject=("", "blocked"),
-                    session=("", "optional"),
-                    task="mi",
-                    run="01",
-                )
-            ],
-            "class_map": {"769": "left hand"},
-            "event_roles": {"internal_events": "class cue"},
-            "action_items": [legacy_action],
-        },
+        _gdf_scan(),
         validation_decision={
             "decision": "blocked",
             "blocked_reasons": ["Subject metadata is missing."],
         },
+        metadata_preview=[
+            _metadata(
+                "A01T.gdf",
+                subject=("", "blocked"),
+                session=("", "optional"),
+                task="mi",
+                run="01",
+            )
+        ],
+        class_map={"769": "left hand"},
+        event_roles={"internal_events": "class cue"},
+        action_items=[legacy_action],
     )
 
     metadata_item = _metadata_row(dialog)
@@ -167,7 +163,7 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
 
 def test_review_refresh_replaces_stale_status_and_actions_without_duplicate_rows(qtbot):
     dialog = _make_dialog(
-        qtbot, scan_result=_gdf_scan(), validation_decision=_validation_decision("safe")
+        qtbot, _gdf_scan(), validation_decision=_validation_decision("safe")
     )
     dialog.resize(1040, 760)
     _show_step(dialog, "Review and Import", show=True)
@@ -227,11 +223,11 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot, stale_actio
         ]
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview=preview,
+        _gdf_scan(),
         validation_decision={"decision": "needs_confirmation"}
         if stale_action
         else _validation_decision("safe"),
+        **preview,
     )
     _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review Metadata", qtbot)
@@ -255,8 +251,9 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot, stale_actio
 def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview=_left_hand_preview(
+        _gdf_scan(),
+        validation_decision=_validation_decision("safe"),
+        **_left_hand_preview(
             subject=("", "needs_confirmation"),
             epoch_handoff={
                 "ready": False,
@@ -264,7 +261,6 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
                 "supervised_blockers": ["Epoch setup is incomplete."],
             },
         ),
-        validation_decision=_validation_decision("safe"),
     )
 
     assert not dialog.apply_button.isEnabled()
@@ -290,31 +286,29 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
 def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/bids",
             "source_kind": "bids",
             "bids": {"is_bids": True},
             "eeg_files": ["/tmp/bids/sub-01_eeg.edf"],
         },
-        preview={
-            "selected_eeg_files": ["/tmp/bids/sub-01_eeg.edf"],
-            "metadata_preview": [_unconfirmed_metadata("sub-01_eeg.edf", subject="01")],
-            "class_map": {"1": "class 1"},
-            "event_roles": {"internal_events": "event role candidates"},
-            "internal_event_preview": {
-                "names_reliable": True,
-                "candidate_label_events": [
-                    _event("1", 1, class_name="class 1"),
-                ],
-                "not_used_events": [],
-            },
-            "epoch_handoff": {
-                "ready": False,
-                "supervised_ready": False,
-                "supervised_blockers": ["Epoch setup is incomplete."],
-            },
-        },
         validation_decision=_validation_decision("safe"),
+        selected_eeg_files=["/tmp/bids/sub-01_eeg.edf"],
+        metadata_preview=[_unconfirmed_metadata("sub-01_eeg.edf", subject="01")],
+        class_map={"1": "class 1"},
+        event_roles={"internal_events": "event role candidates"},
+        internal_event_preview={
+            "names_reliable": True,
+            "candidate_label_events": [
+                _event("1", 1, class_name="class 1"),
+            ],
+            "not_used_events": [],
+        },
+        epoch_handoff={
+            "ready": False,
+            "supervised_ready": False,
+            "supervised_blockers": ["Epoch setup is incomplete."],
+        },
     )
 
     metadata = _assert_import_ready_without_epoch(dialog)
@@ -334,30 +328,7 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
     events = "/tmp/source/A01T_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(["/tmp/source/A01T.gdf"], [events]),
-        preview={
-            "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carrier_preview": [
-                {"path": events, "name": Path(events).name, "format": "BIDS events"}
-            ],
-            "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject="A01")],
-            "class_map": {"769": "left hand"},
-            "event_roles": {"internal_events": "event role candidates"},
-            "resource_preflight": {
-                "risk_level": "safe",
-                "required_memory_bytes": 128 * 1024 * 1024,
-                "available_memory_bytes": 8 * 1024 * 1024 * 1024,
-            },
-            "action_items": [
-                {
-                    "target_step": "Load Labels",
-                    "issue": "Labels skipped for now.",
-                    "impact": "Supervised workflows remain limited.",
-                    "next_action": "Load labels later if needed.",
-                    "severity": "limited",
-                }
-            ],
-        },
+        _bids_scan(["/tmp/source/A01T.gdf"], [events]),
         validation_decision=_single_issue(
             "safe",
             "Load Labels",
@@ -367,6 +338,27 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
             severity="limited",
         ),
         choices={"skip_labels": True},
+        selected_eeg_files=["/tmp/source/A01T.gdf"],
+        label_carrier_preview=[
+            {"path": events, "name": Path(events).name, "format": "BIDS events"}
+        ],
+        metadata_preview=[_unconfirmed_metadata("A01T.gdf", subject="A01")],
+        class_map={"769": "left hand"},
+        event_roles={"internal_events": "event role candidates"},
+        resource_preflight={
+            "risk_level": "safe",
+            "required_memory_bytes": 128 * 1024 * 1024,
+            "available_memory_bytes": 8 * 1024 * 1024 * 1024,
+        },
+        action_items=[
+            {
+                "target_step": "Load Labels",
+                "issue": "Labels skipped for now.",
+                "impact": "Supervised workflows remain limited.",
+                "next_action": "Load labels later if needed.",
+                "severity": "limited",
+            }
+        ],
     )
     _show_step(dialog, "Review and Import")
     assert "A01T.gdf" in dialog.review.review_grid.cells["EEG data"].summary.text()
@@ -406,7 +398,7 @@ def test_metadata_row_groups_file_scoped_warnings(qtbot, issue, impact):
     ]
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(files),
+        _source_scan(files),
         validation_decision=_validation_decision("safe", actions),
         initial_step="Review and Import",
     )
@@ -425,14 +417,9 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
     warning = "Review the label file encoding before supervised training."
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "eeg_files": ["/tmp/source/A01T.gdf"],
             "label_carriers": ["/tmp/source/A01T.csv"],
-        },
-        preview={
-            "label_carrier_preview": [
-                {"path": "/tmp/source/A01T.csv", "name": "A01T.csv", "format": "CSV"}
-            ],
         },
         validation_decision=_single_issue(
             "safe",
@@ -442,6 +429,9 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
             next_action="Review the encoding.",
             severity="warning",
         ),
+        label_carrier_preview=[
+            {"path": "/tmp/source/A01T.csv", "name": "A01T.csv", "format": "CSV"}
+        ],
     )
     _open_review(qtbot, dialog)
 
@@ -490,9 +480,10 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
     ]
     dialog = _make_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={"summary": "Found 1 EEG file(s).", "action_items": actions},
+        {"source_path": "/tmp/source"},
         validation_decision=_validation_decision("needs_confirmation", actions),
+        summary="Found 1 EEG file(s).",
+        action_items=actions,
     )
     _open_review(qtbot, dialog)
 
@@ -574,7 +565,7 @@ def test_review_preserves_actionable_event_or_label_issue(
 ):
     dialog = _make_dialog(
         qtbot,
-        scan_result={"eeg_files": ["/data/run-01.vhdr"]},
+        {"eeg_files": ["/data/run-01.vhdr"]},
         validation_decision=_single_issue(
             decision, "Match Labels", issue, impact=impact, next_action=next_action
         ),
@@ -606,9 +597,9 @@ def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
     ]
     dialog = _make_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={"action_items": actions},
+        {"source_path": "/tmp/source"},
         validation_decision=_validation_decision("blocked", actions),
+        action_items=actions,
     )
     dialog.resize(1040, 760)
     _show_step(dialog, "Review and Import", show=True)
@@ -654,32 +645,30 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
     unused_labels = "/data/labels.mat"
     dialog = _make_dialog(
         qtbot,
-        scan_result={"eeg_files": [eeg, unused_eeg], "label_carriers": [unused_labels]},
-        preview={
-            "file_count": 1,
-            "selected_eeg_files": [eeg],
-            "class_map": {"1": "left"},
-            "event_roles": {"1": "class label candidate"},
-            "format_capabilities": [
-                {
-                    "path": unused_eeg,
-                    "format": "Neuroscan CNT",
-                    "role": "eeg",
-                    "status": "needs_review",
-                    "message": "Review CNT channel metadata.",
-                },
-                {
-                    "path": unused_labels,
-                    "format": "MAT labels",
-                    "role": "external_labels",
-                    "status": "needs_review",
-                    "message": "Review MAT label variable selection.",
-                },
-            ],
-        },
+        {"eeg_files": [eeg, unused_eeg], "label_carriers": [unused_labels]},
         choices={"selected_eeg_files": [eeg], "label_carrier": "embedded_events"},
         validation_decision=_validation_decision("safe"),
         initial_step="Review and Import",
+        file_count=1,
+        selected_eeg_files=[eeg],
+        class_map={"1": "left"},
+        event_roles={"1": "class label candidate"},
+        format_capabilities=[
+            {
+                "path": unused_eeg,
+                "format": "Neuroscan CNT",
+                "role": "eeg",
+                "status": "needs_review",
+                "message": "Review CNT channel metadata.",
+            },
+            {
+                "path": unused_labels,
+                "format": "MAT labels",
+                "role": "external_labels",
+                "status": "needs_review",
+                "message": "Review MAT label variable selection.",
+            },
+        ],
     )
     dialog.show()
 
@@ -694,21 +683,19 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
 def test_data_interpretation_preview_dialog_blocks_apply(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/source",
             "source_kind": "folder",
             "eeg_files": [],
             "label_carriers": [],
         },
-        preview={
-            "summary": "No supported EEG files were found.",
-            "metadata_preview": [],
-            "blocked_reasons": ["No supported EEG data files were found."],
-        },
         validation_decision={
             "decision": "blocked",
             "blocked_reasons": ["No supported EEG data files were found."],
         },
+        summary="No supported EEG files were found.",
+        metadata_preview=[],
+        blocked_reasons=["No supported EEG data files were found."],
     )
 
     ok_button = dialog.apply_button

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtWidgets import QFrame, QGridLayout, QLabel, QSizePolicy, QVBoxLayout
+from PyQt6.QtWidgets import QFrame, QGridLayout, QSizePolicy, QVBoxLayout
 
 from XBrainLab.backend.load_data.choices import choice_strings
 from XBrainLab.backend.load_data.pairing import reviewed_target_paths
@@ -14,6 +14,7 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     event_rules_table,
     list_preview,
     panel_header,
+    wizard_label,
     wrapped_label,
 )
 
@@ -94,9 +95,7 @@ class SourceSummary:
         layout = QVBoxLayout(card)
         layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(2)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportMetricTitle")
-        layout.addWidget(title_label)
+        layout.addWidget(wizard_label("MetricTitle", title))
         fields = [(value, "DataImportMetricValue")]
         if detail:
             fields.append((detail, "DataImportMetricDetail"))

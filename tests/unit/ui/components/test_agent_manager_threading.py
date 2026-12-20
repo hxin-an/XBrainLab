@@ -16,6 +16,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSlot
 from PyQt6.QtWidgets import QApplication
 
+from tests.unit.llm.examples import turn_request
 from tests.unit.ui.chat.support import AssistantWindow, ControllerSignals, admit_turn
 from XBrainLab.backend.application import ChangedState, CommandName, CommandResult
 from XBrainLab.backend.study import Study
@@ -618,79 +619,46 @@ def test_real_controller_repeated_shutdown_releases_workers_on_owner_thread(qtbo
         assert command_thread.isRunning() is False
 
 
-def test_failed_shutdown_retains_thread_ownership_for_retry(qtbot):
-    controller = _RetryShutdownController()
-    dispatcher = controller.bind_dispatcher()
-    command_thread = dispatcher.command_thread
-
-    assert isinstance(command_thread, QThread)
-    assert dispatcher.close() is False
-    assert dispatcher.command_thread is command_thread
-    assert command_thread.isRunning() is True
-    assert dispatcher.state is AssistantCommandDispatcherState.CLOSING
-    assert dispatcher.accepts_commands is False
-
-    dispatcher.submit(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-            text="after-close-started",
-        )
-    )
-    qtbot.wait(20)
-    assert controller.input_thread is None
-
-    qtbot.waitUntil(lambda: controller.close_calls == 1, timeout=1_000)
-    assert dispatcher.state is AssistantCommandDispatcherState.CLOSING
-    assert dispatcher.close() is False
-    qtbot.waitUntil(
-        lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED,
-        timeout=2_000,
-    )
-    assert dispatcher.close() is True
-    assert command_thread.isRunning() is False
-    assert controller.worker_thread.isRunning() is False
-
-
-def test_terminal_controller_close_rejects_commands_while_thread_cleanup_retries(
-    qtbot,
-    monkeypatch,
+@pytest.mark.parametrize("retry", [True, False])
+def test_shutdown_rejects_input_and_retains_command_thread_until_release(
+    qtbot, monkeypatch, retry
 ):
-    controller = _TerminalCloseController()
+    controller = _RetryShutdownController() if retry else _TerminalCloseController()
     dispatcher = controller.bind_dispatcher()
-    command_thread = dispatcher.command_thread
-    assert isinstance(command_thread, QThread)
+    thread = dispatcher.command_thread
+    assert isinstance(thread, QThread)
 
-    def _forbid_gui_wait(_timeout):
-        raise AssertionError("dispatcher shutdown must not call QThread.wait")
+    def forbid_gui_wait(*args, **kwargs):
+        pytest.fail("dispatcher shutdown must not call QThread.wait")
 
-    monkeypatch.setattr(
-        command_thread,
-        "wait",
-        _forbid_gui_wait,
-    )
-
-    assert dispatcher.close() is False
-    assert dispatcher.command_thread is command_thread
-    assert dispatcher.accepts_commands is False
-
-    dispatcher.submit(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-            text="after-close",
-        )
-    )
-    qtbot.waitUntil(lambda: controller.terminal_closed, timeout=1_000)
+    if not retry:
+        monkeypatch.setattr(thread, "wait", forbid_gui_wait)
+    assert not dispatcher.close()
+    assert dispatcher.command_thread is thread
+    assert not dispatcher.accepts_commands
+    assert not dispatcher.submit(turn_request("after-close"))
+    if retry:
+        assert thread.isRunning()
+        assert dispatcher.state is AssistantCommandDispatcherState.CLOSING
+        qtbot.wait(20)
+        qtbot.waitUntil(lambda: controller.close_calls == 1, timeout=1000)
+        assert controller.input_thread is None
+        assert dispatcher.state is AssistantCommandDispatcherState.CLOSING
+        assert not dispatcher.close()
+    else:
+        qtbot.waitUntil(lambda: controller.terminal_closed, timeout=1000)
     qtbot.waitUntil(
-        lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED,
-        timeout=2_000,
+        lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED, timeout=2000
     )
-
-    assert controller.received_inputs == []
-    assert dispatcher.close() is True
+    assert dispatcher.close()
     assert dispatcher.command_thread is None
-    assert dispatcher.state is AssistantCommandDispatcherState.CLOSED
-    controller.worker_thread.quit()
-    assert controller.worker_thread.wait(1_000)
+    if retry:
+        assert not thread.isRunning()
+    else:
+        assert controller.received_inputs == []
+        controller.worker_thread.quit()
+        assert controller.worker_thread.wait(1000)
+    assert not controller.worker_thread.isRunning()
 
 
 def test_close_treats_an_already_deleted_command_thread_as_released(qtbot):

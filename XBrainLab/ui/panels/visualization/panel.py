@@ -262,7 +262,6 @@ class VisualizationPanel(BasePanel):
         self._saliency_render_cache: dict[
             SaliencyRenderRequest, SaliencyRenderPublication
         ] = {}
-        self._last_visualization_publication_signature: tuple[object, ...] | None = None
         self._application_summary_dirty = True
         self._active_application_summary_request: _SummaryRead | None = None
         self._saliency_compute_in_progress = False
@@ -295,10 +294,7 @@ class VisualizationPanel(BasePanel):
     def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
-        changed = (
-            self._visualization_publication_signature(publication)
-            != self._last_visualization_publication_signature
-        )
+        changed = self._projection_changed(publication)
         try:
             accepted = self._accept_application_publication(publication)
         except Exception:
@@ -2598,16 +2594,8 @@ class VisualizationPanel(BasePanel):
         if continuation is not None:
             continuation.start(lambda: outcome)
 
-    def _commit_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._last_visualization_publication_signature = (
-            self._visualization_publication_signature(publication)
-        )
-
     @staticmethod
-    def _visualization_publication_signature(
+    def _publication_signature(
         publication: ApplicationViewPublication,
     ) -> tuple[object, ...]:
         """Project one publication onto state Visualization actually renders."""

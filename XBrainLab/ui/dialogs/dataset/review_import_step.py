@@ -44,6 +44,7 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     panel_header,
     prepare_table_combo,
     remap_choices,
+    wizard_label,
 )
 
 from . import review_presenter as presenter
@@ -557,16 +558,10 @@ def _action_item_card(
     layout.setContentsMargins(10, 8, 10, 8)
     layout.setSpacing(5)
     title, details = presenter.action_text(target_step, issue, impact, next_action)
-    issue_label = QLabel(title)
-    issue_label.setObjectName("DataImportActionIssue")
-    issue_label.setWordWrap(True)
-    layout.addWidget(issue_label)
+    layout.addWidget(wizard_label("ActionIssue", title, wrap=True))
 
     for detail in details:
-        detail_label = QLabel(detail)
-        detail_label.setObjectName("DataImportActionMeta")
-        detail_label.setWordWrap(True)
-        layout.addWidget(detail_label)
+        layout.addWidget(wizard_label("ActionMeta", detail, wrap=True))
     if target_step != "Review and Import" and target_step in dict(WIZARD_STEPS):
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 2, 0, 0)

@@ -66,86 +66,53 @@ def test_application_errors_import_does_not_load_label_data_stack() -> None:
             "XBrainLab.backend.load_data",
             "XBrainLab.backend.load_data.label_import",
         )
-        loaded = sorted(
-            module
-            for module in sys.modules
-            if any(
-                module == root or module.startswith(root + ".")
-                for root in forbidden_roots
-            )
-        )
-        assert not loaded, loaded
+        assert_light(sys.modules,forbidden_roots)
         """,
     )
 
 
-def test_main_window_dataset_first_open_does_not_load_training_or_dialog_stack() -> (
-    None
-):
-    """MainWindow construction and first Dataset open must stay lightweight."""
+@pytest.mark.parametrize(
+    "automatic", [False, True], ids=["first-open", "default-startup"]
+)
+def test_dataset_startup_defers_training_and_dialog_imports(automatic):
     run_import_probe(
-        """
-        import sys
-
+        f"""
         from PyQt6.QtWidgets import QApplication
-
         from tests.import_probe import loaded_bad_modules
+        def check(stage):
+            imported=loaded_bad_modules()
+            assert not imported,(stage,imported)
 
-        assert not loaded_bad_modules(), ("after QApplication import", loaded_bad_modules())
-
+        check("QApplication import")
         from XBrainLab.backend.study import Study
-        assert not loaded_bad_modules(), ("after Study import", loaded_bad_modules())
+        check("Study import")
 
         from XBrainLab.ui.main_window import MainWindow
-        assert not loaded_bad_modules(), ("after MainWindow import", loaded_bad_modules())
+        check("MainWindow import")
 
         MainWindow._schedule_startup_prewarm = lambda self: None
-        MainWindow._schedule_initial_panel_load = lambda self: None
+        if not {automatic}:
+            MainWindow._schedule_initial_panel_load = lambda self: None
         app = QApplication.instance() or QApplication([])
-        assert not loaded_bad_modules(), ("after QApplication creation", loaded_bad_modules())
+        check("QApplication creation")
 
         study = Study()
-        assert not loaded_bad_modules(), ("after Study construction", loaded_bad_modules())
+        check("Study construction")
 
         window = MainWindow(study)
-        assert not loaded_bad_modules(), ("after MainWindow construction", loaded_bad_modules())
+        check("MainWindow construction")
 
+        if {automatic}:
+            assert window._loaded_panel_indices == {{0}}
         window.show()
         app.processEvents()
-        assert not loaded_bad_modules(), ("after MainWindow show", loaded_bad_modules())
+        if {automatic}:
+            assert window._loaded_panel_indices == {{0}}
+        check("MainWindow show")
 
         window.switch_page(0)
         app.processEvents()
-        assert not loaded_bad_modules(), ("after Dataset first open", loaded_bad_modules())
-        window.close()
-        app.processEvents()
-        """,
-    )
-
-
-def test_main_window_default_startup_prepares_dataset_without_heavy_stacks() -> None:
-    """Default startup should prepare Dataset before show without broad imports."""
-    run_import_probe(
-        """
-        import sys
-
-        from PyQt6.QtWidgets import QApplication
-
-        from tests.import_probe import loaded_bad_modules
-
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.main_window import MainWindow
-
-        MainWindow._schedule_startup_prewarm = lambda self: None
-        app = QApplication.instance() or QApplication([])
-        window = MainWindow(Study())
-        assert window._loaded_panel_indices == {0}
-        assert not loaded_bad_modules(), ("after MainWindow construction", loaded_bad_modules())
-
-        window.show()
-        app.processEvents()
-        assert window._loaded_panel_indices == {0}
-        assert not loaded_bad_modules(), ("after MainWindow show", loaded_bad_modules())
+        check("Dataset first open")
         window.close()
         app.processEvents()
         """,

@@ -164,58 +164,33 @@ def test_validation_card_is_visible_only_when_a_validation_rule_exists(
 
 
 @pytest.mark.parametrize(
-    ("split_unit", "value"),
+    ("validation", "split_unit", "value"),
     [
-        (SplitUnit.RATIO, "0.3"),
-        (SplitUnit.NUMBER, "3"),
+        (False, SplitUnit.RATIO, "0.3"),
+        (False, SplitUnit.NUMBER, "3"),
+        (True, SplitUnit.RATIO, "0.25"),
+        (True, SplitUnit.NUMBER, "2"),
     ],
 )
-def test_step_two_rehydrates_saved_test_unit_and_value(
-    qtbot,
-    split_unit,
-    value,
-) -> None:
+def test_step_two_rehydrates_saved_trial_rule(qtbot, validation, split_unit, value):
+    saved = _saved_trial_split(
+        ValSplitByType.TRIAL if validation else SplitByType.TRIAL, split_unit, value
+    )
+    testing = (
+        _saved_trial_split(SplitByType.TRIAL, SplitUnit.RATIO, "0.2")
+        if validation
+        else saved
+    )
     specification = DatasetSplitSpecification.from_payload(
         {
             "train_type": "Full Data",
             "is_cross_validation": False,
-            "val_splitters": [],
-            "test_splitters": [
-                _saved_trial_split(SplitByType.TRIAL, split_unit, value)
-            ],
+            "val_splitters": [saved] if validation else [],
+            "test_splitters": [testing],
         }
     )
-    window = _trial_window(qtbot, specification)
-
-    unit_combo, entry = window.test_widgets[0]
-    assert unit_combo.currentText() == split_unit.value
-    assert entry.text() == value
-
-
-@pytest.mark.parametrize(
-    ("split_unit", "value"),
-    [(SplitUnit.RATIO, "0.25"), (SplitUnit.NUMBER, "2")],
-)
-def test_step_two_rehydrates_saved_validation_unit_value_and_payload(
-    qtbot,
-    split_unit,
-    value,
-) -> None:
-    specification = DatasetSplitSpecification.from_payload(
-        {
-            "train_type": "Full Data",
-            "is_cross_validation": False,
-            "val_splitters": [
-                _saved_trial_split(ValSplitByType.TRIAL, split_unit, value)
-            ],
-            "test_splitters": [
-                _saved_trial_split(SplitByType.TRIAL, SplitUnit.RATIO, "0.2")
-            ],
-        }
-    )
-    window = _trial_window(qtbot, specification, validation=True)
-
-    unit_combo, entry = window.val_widgets[0]
+    window = _trial_window(qtbot, specification, validation=validation)
+    unit_combo, entry = (window.val_widgets if validation else window.test_widgets)[0]
     assert unit_combo.currentText() == split_unit.value
     assert entry.text() == value
     assert window.get_current_specification() == specification

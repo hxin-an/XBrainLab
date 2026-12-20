@@ -1,7 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtWidgets import QLabel, QPushButton
@@ -10,6 +10,7 @@ from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
     settle_montage_after_capture,
 )
+from tests.unit.ui.publication_support import detached_publication
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     ChangedState,
@@ -21,6 +22,7 @@ from XBrainLab.backend.application import (
     QueryStateCommand,
     get_application_service,
 )
+from XBrainLab.backend.application.results import rejected_precondition
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import ChannelSelectionDialog
 from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import PickMontageDialog
@@ -191,19 +193,27 @@ def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
 ):
     """A changed dataset rejects either reviewed layout submission for re-review."""
     reviewed_generation = 41
+    reviewed = detached_publication(generation=reviewed_generation)
     state = _bids_state({}, ["C3"])
     calls = []
     monkeypatch.setattr(
         "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-        lambda *_: SimpleNamespace(generation=reviewed_generation),
+        lambda *_: reviewed,
     )
 
     def execute(_widget, command, **kwargs):
         calls.append((command, kwargs))
         if isinstance(command, QueryStateCommand):
-            return SimpleNamespace(failed=False, diagnostics={"state": state})
-        return SimpleNamespace(
-            failed=True,
+            return CommandResult.success_result(
+                command.name.value,
+                "BIDS layout",
+                reviewed.state,
+                ChangedState(),
+                diagnostics={"state": state},
+            )
+        return rejected_precondition(
+            command_name=command.name.value,
+            state=reviewed.state,
             message="Nothing was applied. Review the latest dataset and try again.",
             diagnostics={"stale_publication": True},
         )
@@ -294,8 +304,8 @@ def test_bids_layout_publication_keeps_tooltip_and_notifies_once(sidebar, monkey
         channel_count=4,
     )
     _publish_layout(monkeypatch, layout)
-    status = MagicMock()
-    monkeypatch.setattr(sidebar, "_show_status", status)
+    status = []
+    monkeypatch.setattr(sidebar, "_show_status", status.append)
 
     sidebar.update_sidebar()
     sidebar.update_sidebar()
@@ -306,7 +316,7 @@ def test_bids_layout_publication_keeps_tooltip_and_notifies_once(sidebar, monkey
     assert sidebar.electrode_layout_btn.accessibleDescription() == (
         "BIDS layout ready · 4 of 4 EEG channels positioned"
     )
-    status.assert_called_once()
+    assert len(status) == 1
 
 
 def test_layout_status_projects_loading_and_manual_partial_states(sidebar, monkeypatch):
@@ -338,23 +348,12 @@ def test_layout_status_projects_loading_and_manual_partial_states(sidebar, monke
 def test_publication_refreshes_only_an_active_pending_electrode_summary(
     sidebar, qtbot, monkeypatch
 ):
-    positions = {"C3": (0.0, 0.0, 0.08), "C4": (0.04, 0.0, 0.08)}
-    with (
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-            return_value=["standard_1020"],
-        ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-            return_value={"ch_pos": positions},
-        ),
-    ):
-        dialog = PickMontageDialog(
-            None,
-            ["C3", "C4"],
-            is_bids_source=True,
-            current_layout={"source": None, "status": "pending"},
-        )
+    dialog = PickMontageDialog(
+        None,
+        ["C3", "C4"],
+        is_bids_source=True,
+        current_layout={"source": None, "status": "pending"},
+    )
     qtbot.addWidget(dialog)
     sidebar._active_electrode_layout_dialog = dialog
     layout = SimpleNamespace(
@@ -436,22 +435,20 @@ def test_update_sidebar_refuses_real_study_no_capability_lock_data_fallback(
 
 @pytest.mark.parametrize("deferred_startup", [True, False])
 def test_update_sidebar_missing_publication_fails_closed(
-    dataset_panel, deferred_startup
+    dataset_panel, deferred_startup, monkeypatch
 ):
     widget = dataset_panel.sidebar
-    unavailable = (
-        patch(
+    if deferred_startup:
+        monkeypatch.setattr(
             "XBrainLab.ui.panels.dataset.sidebar.is_application_runtime_deferred",
-            return_value=True,
+            lambda *_: True,
         )
-        if deferred_startup
-        else patch(
+    else:
+        monkeypatch.setattr(
             "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-            return_value=None,
+            lambda *_: None,
         )
-    )
-    with unavailable:
-        widget.update_sidebar()
+    widget.update_sidebar()
     expected = {
         widget.import_btn: "Data interpretation availability is unavailable right now.",
         widget.reload_recipe_btn: (
@@ -467,20 +464,14 @@ def test_update_sidebar_missing_publication_fails_closed(
 
 
 def test_open_channel_selection_refuses_real_study_preflight_fallback(
-    dataset_panel, modal_alerts
+    dataset_panel, modal_alerts, monkeypatch
 ):
     widget = dataset_panel.sidebar
-    with (
-        patch(
-            "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-            return_value=None,
-        ),
-    ):
-        widget.open_channel_selection()
+    for name in ("get_command_capability", "get_application_view_publication"):
+        monkeypatch.setattr(
+            f"XBrainLab.ui.panels.dataset.sidebar.{name}", lambda *_: None
+        )
+    widget.open_channel_selection()
 
     assert modal_alerts == [
         (
@@ -525,18 +516,19 @@ def _select_reviewed_channels(reviewed_channels, result):
         assert boundary.state == publication.state
         return result
 
+    messages = []
     with (
         patch.object(ChannelSelectionDialog, "exec", select_all),
         patch(
             "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
             side_effect=execute,
         ) as submit,
-        patch.object(widget, "_show_status") as show_status,
+        patch.object(widget, "_show_status", messages.append),
     ):
         widget.open_channel_selection()
 
     submit.assert_called_once()
-    return show_status
+    return messages
 
 
 def test_channel_selection_binds_reviewed_publication_without_false_warning(
@@ -556,7 +548,7 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
             ),
         )
     assert not modal_alerts
-    show_status.assert_called_once_with("Channel selection applied")
+    assert show_status == ["Channel selection applied"]
     update.assert_not_called()
 
 
@@ -621,7 +613,7 @@ def test_channel_selection_warns_about_changed_review(
             f"Nothing was applied. Review the latest {warning_subject.lower()} and try again.",
         )
     ]
-    show_status.assert_not_called()
+    assert not show_status
 
 
 def test_button_connections(qtbot):

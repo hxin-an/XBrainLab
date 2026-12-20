@@ -28,6 +28,7 @@ from XBrainLab.backend.event_semantics import (
 from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     grid_text,
     list_preview,
+    wizard_label,
     wrapped_label,
 )
 
@@ -194,12 +195,13 @@ class InternalEventStep:
         self, candidate_rows: list[_EventRow], not_used_rows: list[_EventRow]
     ) -> None:
         self.event_group.setTitle("")
-        group_title = QLabel("Labels inside EEG files")
-        group_title.setObjectName("DataImportInternalGroupTitle")
+        group_title = wizard_label("InternalGroupTitle", "Labels inside EEG files")
         self.event_layout.insertWidget(0, group_title)
-        summary = QLabel(self._internal_event_summary_text(bool(candidate_rows)))
-        summary.setObjectName("DataImportInternalSummaryLine")
-        summary.setWordWrap(True)
+        summary = wizard_label(
+            "InternalSummaryLine",
+            self._internal_event_summary_text(bool(candidate_rows)),
+            wrap=True,
+        )
         self.event_layout.insertWidget(1, summary)
 
         # The summary describes the source. Only selected rows supply class editors.
@@ -227,10 +229,7 @@ class InternalEventStep:
                 continue
             self._add_event_section_spacing(7 if training else 9)
             self._add_event_section_title(title)
-            help_label = QLabel(detail)
-            help_label.setObjectName("DataImportSourceDetail")
-            help_label.setWordWrap(True)
-            self.event_layout.addWidget(help_label)
+            self.event_layout.addWidget(wizard_label("SourceDetail", detail, wrap=True))
             self.event_layout.addWidget(
                 self._internal_event_table(rows, training=training)
             )
@@ -253,8 +252,7 @@ class InternalEventStep:
         self.event_layout.addWidget(spacer)
 
     def _add_event_section_title(self, text: str) -> None:
-        label = QLabel(text)
-        label.setObjectName("DataImportSourceTitle")
+        label = wizard_label("SourceTitle", text)
         self.event_layout.addWidget(label)
 
     def _internal_event_table(

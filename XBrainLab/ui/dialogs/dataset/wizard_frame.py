@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.dataset.wizard_state import WIZARD_STEPS
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import wizard_label, wizard_row
 from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
 from XBrainLab.ui.styles.theme import Theme
 
@@ -113,8 +114,7 @@ class ImportWizardFrame(BaseDialog):
         self._step_titles = [title for title, _ in WIZARD_STEPS]
         self.step_labels: list[QLabel] = []
         for index, title in enumerate(self._step_titles, start=1):
-            step_label = QLabel(f"{index}. {title}")
-            step_label.setObjectName("DataImportStepLabel")
+            step_label = wizard_label("StepLabel", f"{index}. {title}")
             step_label.setAlignment(
                 Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
             )
@@ -137,11 +137,7 @@ class ImportWizardFrame(BaseDialog):
         separator.setFrameShadow(QFrame.Shadow.Sunken)
         root_layout.addWidget(separator)
 
-        footer_frame = QFrame()
-        footer_frame.setObjectName("DataImportFooter")
-        footer_layout = QHBoxLayout(footer_frame)
-        footer_layout.setContentsMargins(0, 0, 0, 0)
-        footer_layout.setSpacing(8)
+        footer_frame, footer_layout = wizard_row("Footer", spacing=8)
         self.back_button = QPushButton("Back")
         self.back_button.setObjectName("DataImportSecondaryButton")
         self.back_button.setStyleSheet(self._secondary_button_style())

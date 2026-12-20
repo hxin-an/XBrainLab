@@ -4,6 +4,8 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from tests.unit.ui.visualization.render_view_spy import single_channel_publication
 from XBrainLab.backend.application.results import (
     ChangedState,
@@ -137,58 +139,40 @@ def _pending_saliency(qtbot):
     return panel, current_widget, attempt_key
 
 
-def test_compute_failed_result_uses_retryable_product_copy_without_backend_message(
-    qtbot,
-    caplog,
-    capture_product_logs,
-) -> None:
-    panel, current_widget, attempt_key = _pending_saliency(qtbot)
-    result = CommandResult.failure_result(
-        command_name="saliency",
-        message="RuntimeError: CUDA kernel tuple ('private', 0)",
-        state={},
-        changed_state=ChangedState(),
-        error_type=ErrorType.VISUALIZATION,
-        recoverable=True,
-    )
-
+@pytest.mark.parametrize("failure", ["command", "worker"])
+def test_compute_failure_shows_retryable_message_and_logs_details(
+    qtbot, caplog, capture_product_logs, failure
+):
+    panel, view, attempt = _pending_saliency(qtbot)
     with capture_product_logs(logging.ERROR):
-        outcome = panel._on_lazy_saliency_configured(
-            result,
-            attempt_key=attempt_key,
-            current_widget=current_widget,
-        )
-
+        if failure == "worker":
+            detail = "private async tuple"
+            panel._on_lazy_saliency_error(
+                (RuntimeError, RuntimeError(detail), f"Traceback: {detail}"),
+                attempt_key=attempt,
+                current_widget=view,
+            )
+        else:
+            detail = "RuntimeError: CUDA kernel tuple ('private', 0)"
+            result = CommandResult.failure_result(
+                "saliency",
+                detail,
+                {},
+                ChangedState(),
+                ErrorType.VISUALIZATION,
+                recoverable=True,
+            )
+            outcome = panel._on_lazy_saliency_configured(
+                result, attempt_key=attempt, current_widget=view
+            )
+            assert outcome.status is InteractionStatus.FAILED
+            assert outcome.message == panel.saliency_action_detail.text()
     expected = "Saliency could not be computed. Adjust the settings and try again."
-    assert outcome.status is InteractionStatus.FAILED
-    assert outcome.message == expected
-    assert current_widget.error_label.text() == f"Error: {expected}"
+    assert view.error_label.text() == f"Error: {expected}"
     assert panel.saliency_action_detail.text() == expected
-    assert "RuntimeError" not in current_widget.error_label.text()
-    assert "private" not in current_widget.error_label.text()
-    assert "RuntimeError: CUDA kernel tuple ('private', 0)" in caplog.text
-
-
-def test_compute_worker_error_tuple_is_sanitized_and_logged(
-    qtbot,
-    caplog,
-    capture_product_logs,
-) -> None:
-    panel, current_widget, attempt_key = _pending_saliency(qtbot)
-    error = RuntimeError("private async tuple")
-
-    with capture_product_logs(logging.ERROR):
-        panel._on_lazy_saliency_error(
-            (RuntimeError, error, "Traceback: private async tuple"),
-            attempt_key=attempt_key,
-            current_widget=current_widget,
-        )
-
-    expected = "Saliency could not be computed. Adjust the settings and try again."
-    assert current_widget.error_label.text() == f"Error: {expected}"
-    assert panel.saliency_action_detail.text() == expected
-    assert "private async tuple" not in current_widget.error_label.text()
-    assert "private async tuple" in caplog.text
+    assert "RuntimeError" not in view.error_label.text()
+    assert "private" not in view.error_label.text()
+    assert detail in caplog.text
 
 
 def test_saliency_product_code_has_no_raw_terminal_error_ui_sinks() -> None:

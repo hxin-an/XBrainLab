@@ -110,13 +110,14 @@ def test_preprocess_render_uses_same_generation_as_sidebar(service_panel):
 def test_preprocess_panel_renders_only_application_query_publication(
     panel, render_query
 ) -> None:
-    panel.plotter.plot_sample_data = MagicMock()
+    rendered = []
+    panel.plotter.plot_sample_data = rendered.append
     publication = _render_publication()
 
     render_query.return_value = publication
     panel.update_panel()
 
-    panel.plotter.plot_sample_data.assert_called_once_with(publication)
+    assert rendered == [publication]
     assert panel.preview_widget.chan_combo.count() == 2
 
 
@@ -326,13 +327,14 @@ def _choose_reference(qtbot, monkeypatch, sidebar, service, choice):
 def test_preprocess_panel_cancels_pending_plot_for_locked_publication(
     panel, render_query
 ) -> None:
-    panel.plotter.plot_sample_data = MagicMock()
+    rendered = []
+    panel.plotter.plot_sample_data = rendered.append
     publication = _locked_publication()
     panel.preview_widget.plot_timer.start(1000)
     render_query.return_value = publication
     panel.update_panel()
     assert not panel.preview_widget.plot_timer.isActive()
-    panel.plotter.plot_sample_data.assert_not_called()
+    assert not rendered
 
 
 def test_signal_preview_distinguishes_empty_raw_locked_and_unavailable(

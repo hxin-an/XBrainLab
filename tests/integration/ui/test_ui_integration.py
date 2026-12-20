@@ -24,12 +24,11 @@ EXPECTED_PANEL_ATTRS = [
 ]
 
 
-def _checked_states(window):
-    return [button.isChecked() for button in window.nav_btns]
-
-
-def _checked_state_for(index: int) -> list[bool]:
-    return [button_index == index for button_index in range(len(EXPECTED_NAV_TEXTS))]
+def _assert_selected(window, index):
+    assert window.stack.currentIndex() == index
+    assert [i for i, button in enumerate(window.nav_btns) if button.isChecked()] == [
+        index
+    ]
 
 
 def _switch_and_wait_for_panel(window: MainWindow, index: int, qtbot) -> Any:
@@ -40,28 +39,19 @@ def _switch_and_wait_for_panel(window: MainWindow, index: int, qtbot) -> Any:
 
 
 @pytest.fixture
-def study():
-    """Return a real empty Study for UI integration startup/navigation checks."""
-    return Study()
-
-
-def test_mainwindow_launches_with_product_shell_contract(qtbot, study):
-    """MainWindow launch should expose the product shell contract."""
-    window = MainWindow(study)
+def window(qtbot):
+    window = MainWindow(Study())
     qtbot.addWidget(window)
+    yield window
+    window.close()
 
+
+def test_mainwindow_launches_with_product_shell_contract(window):
     assert window.windowTitle() == "XBrainLab"
     assert window.stack.count() == 5
     assert [button.text() for button in window.nav_btns] == EXPECTED_NAV_TEXTS
-    assert [button.objectName() for button in window.nav_btns] == [
-        "NavButton",
-        "NavButton",
-        "NavButton",
-        "NavButton",
-        "NavButton",
-    ]
-    assert window.stack.currentIndex() == 0
-    assert _checked_states(window) == _checked_state_for(0)
+    assert [button.objectName() for button in window.nav_btns] == ["NavButton"] * 5
+    _assert_selected(window, 0)
     assert window.ai_btn.text() == "AI Assistant"
     assert window.ai_btn.objectName() == "ActionBtn"
     assert window.ai_btn.isCheckable()
@@ -70,17 +60,13 @@ def test_mainwindow_launches_with_product_shell_contract(qtbot, study):
 
     window.show()
     assert window.isVisible()
-    window.close()
 
 
-def test_navigation_buttons_keep_page_and_checked_state_in_sync(qtbot, study):
+def test_navigation_buttons_keep_page_and_checked_state_in_sync(qtbot, window):
     """Navigation should keep page index and checked state in sync."""
-    window = MainWindow(study)
-    qtbot.addWidget(window)
     window.show()
 
-    assert window.stack.currentIndex() == 0
-    assert _checked_states(window) == _checked_state_for(0)
+    _assert_selected(window, 0)
 
     for index in (1, 2, 3, 4, 0):
         qtbot.mouseClick(window.nav_btns[index], Qt.MouseButton.LeftButton)
@@ -89,18 +75,13 @@ def test_navigation_buttons_keep_page_and_checked_state_in_sync(qtbot, study):
             timeout=5_000,
         )
         panel = getattr(window, EXPECTED_PANEL_ATTRS[index])
-        assert window.stack.currentIndex() == index
-        assert _checked_states(window) == _checked_state_for(index)
+        _assert_selected(window, index)
         assert window.stack.currentWidget() is panel
         assert window.stack.widget(index) is panel
 
-    window.close()
 
-
-def test_evaluation_page_empty_state_uses_command_blocked_reason(qtbot, study):
+def test_evaluation_page_empty_state_uses_command_blocked_reason(qtbot, window):
     """Evaluation page should render backend blocked-state truth."""
-    window = MainWindow(study)
-    qtbot.addWidget(window)
     window.resize(1280, 800)
     window.show()
     qtbot.waitUntil(window.isVisible, timeout=2_000)
@@ -126,13 +107,9 @@ def test_evaluation_page_empty_state_uses_command_blocked_reason(qtbot, study):
     assert eval_panel.bottom_tabs.tabText(0) == "Metrics Summary"
     assert eval_panel.bottom_tabs.tabText(1) == "Model Summary"
 
-    window.close()
 
-
-def test_visualization_page_empty_state_uses_command_blocked_reason(qtbot, study):
+def test_visualization_page_empty_state_uses_command_blocked_reason(qtbot, window):
     """Visualization page should render backend blocked-state truth."""
-    window = MainWindow(study)
-    qtbot.addWidget(window)
 
     viz_panel = _switch_and_wait_for_panel(window, 4, qtbot)
     viz_panel.update_panel()
@@ -173,5 +150,3 @@ def test_visualization_page_empty_state_uses_command_blocked_reason(qtbot, study
     assert current_widget.error_label.isHidden() is False
     assert current_widget.error_label.text() == blocked_reason
     assert "Error:" not in current_widget.error_label.text()
-
-    window.close()

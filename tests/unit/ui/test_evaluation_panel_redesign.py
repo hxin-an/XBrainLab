@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.unit.ui.panel_support import forbid_calls
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
@@ -1337,10 +1338,8 @@ def test_invalid_evaluation_selection_clears_cached_split_render(qtbot, monkeypa
     panel.run_combo.setCurrentIndex(1)
 
     assert panel._evaluation_render is None
-    matrix = panel.matrix_widget
-    with patch.object(matrix, "update_plot", wraps=matrix.update_plot) as redraw:
+    with forbid_calls(panel.matrix_widget, "update_plot"):
         panel.chk_percentage.setChecked(True)
-    redraw.assert_not_called()
 
 
 def test_show_percentages_redraws_only_the_confusion_matrix(qtbot, monkeypatch):
@@ -1350,18 +1349,12 @@ def test_show_percentages_redraws_only_the_confusion_matrix(qtbot, monkeypatch):
     matrix = panel.matrix_widget
     with (
         patch.object(matrix, "update_plot", wraps=matrix.update_plot) as redraw,
-        patch.object(
-            panel.metrics_table, "update_data", wraps=panel.metrics_table.update_data
-        ) as metrics,
-        patch.object(
-            panel.bar_chart, "update_plot", wraps=panel.bar_chart.update_plot
-        ) as bars,
+        forbid_calls(panel.metrics_table, "update_data"),
+        forbid_calls(panel.bar_chart, "update_plot"),
     ):
         panel.chk_percentage.setChecked(True)
 
     redraw.assert_called_once()
-    metrics.assert_not_called()
-    bars.assert_not_called()
     assert _matrix_cells(matrix) == [
         "100.0%",
         "0.0%",

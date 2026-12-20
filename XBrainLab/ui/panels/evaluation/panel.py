@@ -4,7 +4,6 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
 
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt6.QtWidgets import (
@@ -55,9 +54,6 @@ from XBrainLab.ui.application_capabilities import (
     fail_application_operation,
     get_application_view_publication,
     resolve_application_port,
-)
-from XBrainLab.ui.application_publication_renderer import (
-    is_valid_application_view_publication,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
 from XBrainLab.ui.components.presentation import (
@@ -182,9 +178,6 @@ class EvaluationPanel(BasePanel):
         self._evaluation_summary: EvaluationChoices | None = None
         self._evaluation_error: str | None = None
         self._application_generation: int | None = None
-        self._last_evaluation_publication_signature: (
-            _EvaluationPublicationSignature | None
-        ) = None
         self._evaluation_render: EvaluationRenderPublication | None = None
         self._model_summary_identity: EvaluationSummaryIdentity | None = None
         self._model_summary_text = ""
@@ -209,8 +202,7 @@ class EvaluationPanel(BasePanel):
         self, publication: ApplicationViewPublication
     ) -> bool:
         self._application_view_publication = publication
-        signature = self._evaluation_publication_signature(publication)
-        if signature == self._last_evaluation_publication_signature:
+        if not self._projection_changed(publication):
             self._application_generation = publication.generation
             return True
         self.mark_refresh_dirty()
@@ -221,18 +213,12 @@ class EvaluationPanel(BasePanel):
         publication: ApplicationViewPublication,
     ) -> bool:
         self._application_view_publication = publication
-        # A newer publication can be queued re-entrantly while the previous
-        # render is still resolving its Evaluation query.  Re-check the
-        # render projection here, after the previous revision has committed,
-        # so equivalent PENDING -> RUNNING saliency publications do not
-        # rebuild the complete Evaluation surface twice.
-        if (
-            self._evaluation_publication_signature(publication)
-            == self._last_evaluation_publication_signature
-        ):
+        # Recheck after a reentrant publication. The previous query may have
+        # committed an equivalent projection while this one was queued.
+        if self._projection_changed(publication):
+            self.update_panel()
+        else:
             self._application_generation = publication.generation
-            return True
-        self.update_panel()
         return True
 
     def update_panel(self):
@@ -245,7 +231,7 @@ class EvaluationPanel(BasePanel):
     def _update_panel_content(self):
         """Update panel content when switched to."""
         previous_generation = self._application_generation
-        previous_signature = self._last_evaluation_publication_signature
+        previous_signature = self._last_rendered_signature
         previous_fold = self.model_combo.currentData()
         previous_run = self.run_combo.currentData()
         previous_split = self.split_combo.currentData()
@@ -276,7 +262,7 @@ class EvaluationPanel(BasePanel):
             changed
             and isinstance(previous_fold, FoldGroup)
             and isinstance(previous_run, EvaluationCrossFoldIdentity)
-            and previous_signature is not None
+            and isinstance(previous_signature, _EvaluationPublicationSignature)
             and previous_signature.trainer_identity is not None
             and publication is not None
             and previous_signature.trainer_identity
@@ -367,34 +353,12 @@ class EvaluationPanel(BasePanel):
     def _read_application_publication(
         self,
     ) -> ApplicationViewPublication | None:
-        query_port = self._query_port
-        if query_port is None:
+        if self._query_port is None:
             return None
-        try:
-            publication = get_application_view_publication(
-                self,
-                runtime=query_port,
-            )
-        except Exception:
-            logger.error(
-                "Evaluation application publication query failed.",
-                exc_info=True,
-            )
-            return None
-        if not is_valid_application_view_publication(publication):
-            return None
-        return cast(ApplicationViewPublication, publication)
-
-    def _commit_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._last_evaluation_publication_signature = (
-            self._evaluation_publication_signature(publication)
-        )
+        return get_application_view_publication(self, runtime=self._query_port)
 
     @staticmethod
-    def _evaluation_publication_signature(
+    def _publication_signature(
         publication: ApplicationViewPublication,
     ) -> _EvaluationPublicationSignature:
         """Project one publication onto state that Evaluation actually renders."""

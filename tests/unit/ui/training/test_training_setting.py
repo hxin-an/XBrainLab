@@ -64,9 +64,20 @@ def _preview_result(
     requested,
     suggested,
     warning=None,
-    receipt=None,
+    receipt_id=None,
     known=True,
 ):
+    assert request.publication_generation == publication
+    assert request.batch_size == requested
+    receipt = None
+    if receipt_id is not None:
+        receipt = TrainingResourcePreviewReceipt(
+            token=receipt_id,
+            request_generation=request.request_generation,
+            publication_generation=publication,
+            requested_batch_size=requested,
+            suggested_batch_size=suggested,
+        )
     return TrainingResourcePreviewResult(
         request_generation=request.request_generation,
         publication_generation=publication,
@@ -87,33 +98,31 @@ def _settings_dialog(qtbot, **options):
     return dialog
 
 
+def _pending_batch_preview(qtbot, **options):
+    dispatched = []
+    dialog = _settings_dialog(
+        qtbot,
+        initial_option={"batch_size": 32, **options},
+        resource_preview_request=_preview_request(27, batch_size=32),
+        resource_preview_dispatcher=lambda request, callback: dispatched.append(
+            (request, callback)
+        ),
+    )
+    return dialog, dispatched
+
+
 def _batch_preview_dialog(qtbot, publication):
     request = _preview_request(publication, batch_size=32)
     return _settings_dialog(
         qtbot,
-        recommendation=_recommendation(
-            "preview-context",
-            epochs=40,
-            batch_size=32,
-            learning_rate=0.001,
-        ),
+        recommendation=_recommendation("preview-context", epochs=40),
         resource_preview_request=request,
     )
 
 
 def _device_dialog(qtbot, **options):
-    initial = _recommendation(
-        "auto-device-context",
-        epochs=50,
-        batch_size=8,
-        learning_rate=0.001,
-    )
-    cpu = _recommendation(
-        "cpu-device-context",
-        epochs=50,
-        batch_size=32,
-        learning_rate=0.001,
-    )
+    initial = _recommendation("auto-device-context", batch_size=8)
+    cpu = _recommendation("cpu-device-context")
     devices = []
 
     def recommendation_provider(device):
@@ -263,17 +272,17 @@ class TestTrainingSetting:
             service.close()
 
     @pytest.mark.parametrize("gpu_count", [0, 1, 10])
-    def test_device_dropdown_discovers_choices_only_when_opened(self, qtbot, gpu_count):
+    def test_device_dropdown_discovers_choices_only_when_opened(
+        self, qtbot, gpu_count, monkeypatch
+    ):
         snapshot = {"device": "cpu"}
         dialog = _settings_dialog(qtbot, initial_option=snapshot)
         dialog.show()
         combo = dialog.device_combo
         dialog.content_scroll.ensureWidgetVisible(combo)
-        with (
-            patch("torch.cuda.device_count", return_value=gpu_count),
-            patch("torch.cuda.get_device_name", side_effect=lambda i: f"Test GPU {i}"),
-        ):
-            combo.showPopup()
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: gpu_count)
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: f"Test GPU {i}")
+        combo.showPopup()
         assert combo.count() == gpu_count + 2
         assert combo.currentData() == "cpu"
         assert [combo.itemData(i) for i in range(combo.count())] == [
@@ -354,7 +363,9 @@ class TestTrainingSetting:
         choose_directory.assert_called_once()
         assert dialog.isVisible()
 
-    def test_selection_fields_are_readonly_and_keep_full_path_tooltip(self, qtbot):
+    def test_selection_fields_are_readonly_and_keep_full_path_tooltip(
+        self, qtbot, monkeypatch
+    ):
         dialog = _settings_dialog(qtbot)
         dialog.show()
         for field in (dialog.opt_label, dialog.output_dir_label):
@@ -363,13 +374,13 @@ class TestTrainingSetting:
             assert field.toolTip() == field.text()
         original = dialog.output_dir
         long_path = "D:/" + "long-output-directory/" * 15
-        with patch("PyQt6.QtWidgets.QFileDialog.getExistingDirectory", return_value=""):
-            dialog.out_btn.click()
+        choices = iter(["", long_path])
+        monkeypatch.setattr(
+            "PyQt6.QtWidgets.QFileDialog.getExistingDirectory", lambda *_: next(choices)
+        )
+        dialog.out_btn.click()
         assert dialog.output_dir == original
-        with patch(
-            "PyQt6.QtWidgets.QFileDialog.getExistingDirectory", return_value=long_path
-        ):
-            dialog.out_btn.click()
+        dialog.out_btn.click()
         assert dialog.output_dir == long_path
         assert dialog.output_dir_label.text() == long_path
         assert dialog.output_dir_label.toolTip() == long_path
@@ -755,9 +766,7 @@ class TestTrainingSetting:
         }
         recommendation = _recommendation(
             "compact-context",
-            epochs=50,
             batch_size=64,
-            learning_rate=0.001,
             optimizer="AdamW",
             evaluation_strategy="Best validation performance",
         )
@@ -781,13 +790,7 @@ class TestTrainingSetting:
         self,
         qtbot,
     ):
-        recommendation = _recommendation(
-            "optimizer-context",
-            epochs=50,
-            batch_size=32,
-            learning_rate=0.001,
-            optimizer="AdamW",
-        )
+        recommendation = _recommendation("optimizer-context", optimizer="AdamW")
         snapshot = {
             "optimizer": "SGD",
             "optimizer_params": {"momentum": 0.9},
@@ -900,12 +903,7 @@ class TestTrainingSetting:
         assert dialog.initial_option == original_snapshot
 
     def test_tracks_only_actual_and_explicit_recommendation_edits(self, qtbot):
-        recommendation = _recommendation(
-            "edited-fields-context",
-            epochs=50,
-            batch_size=32,
-            learning_rate=0.001,
-        )
+        recommendation = _recommendation("edited-fields-context")
         dialog = _settings_dialog(
             qtbot,
             recommendation=recommendation,
@@ -929,12 +927,7 @@ class TestTrainingSetting:
         self,
         qtbot,
     ):
-        initial = _recommendation(
-            "compact-context",
-            epochs=50,
-            batch_size=64,
-            learning_rate=0.001,
-        )
+        initial = _recommendation("compact-context", batch_size=64)
         dialog = _settings_dialog(
             qtbot,
             recommendation=initial,
@@ -980,12 +973,7 @@ class TestTrainingSetting:
         )
 
     def test_recommendation_provenance_remains_without_first_layer_note(self, qtbot):
-        recommendation = _recommendation(
-            "note-context",
-            epochs=50,
-            batch_size=32,
-            learning_rate=0.001,
-        )
+        recommendation = _recommendation("note-context")
         dialog = _settings_dialog(
             qtbot,
             recommendation=recommendation,
@@ -1001,15 +989,7 @@ class TestTrainingSetting:
 
     @pytest.mark.parametrize("in_flight", [False, True])
     def test_resource_preview_ignores_closed_draft(self, qtbot, in_flight):
-        dispatched = []
-        dialog = _settings_dialog(
-            qtbot,
-            initial_option={"batch_size": 32},
-            resource_preview_request=_preview_request(27, batch_size=32),
-            resource_preview_dispatcher=lambda request, callback: dispatched.append(
-                (request, callback)
-            ),
-        )
+        dialog, dispatched = _pending_batch_preview(qtbot)
         dialog.show()
         if in_flight:
             qtbot.waitUntil(lambda: bool(dispatched))
@@ -1030,19 +1010,14 @@ class TestTrainingSetting:
 
         current = dialog.build_training_resource_preview_request()
         assert current is not None
-        receipt = TrainingResourcePreviewReceipt(
-            token="accepted-preview",  # noqa: S106 - opaque test receipt, not a secret
-            request_generation=current.request_generation,
-            publication_generation=22,
-            requested_batch_size=32,
-            suggested_batch_size=8,
+        result = _preview_result(
+            current,
+            publication=22,
+            requested=32,
+            suggested=8,
+            receipt_id="accepted-preview",
         )
-        applied = dialog.apply_training_resource_preview(
-            _preview_result(
-                current, publication=22, requested=32, suggested=8, receipt=receipt
-            )
-        )
-
+        applied = dialog.apply_training_resource_preview(result)
         assert applied is True
         assert dialog.bs_entry.text() == "8"
         assert dialog.resource_preview_note is not None
@@ -1056,7 +1031,8 @@ class TestTrainingSetting:
         assert TrainingRecommendationField.BATCH_SIZE not in (
             dialog.get_edited_recommendation_fields()
         )
-        assert dialog.get_applied_resource_preview_receipt() == receipt
+        assert result.receipt is not None
+        assert dialog.get_applied_resource_preview_receipt() == result.receipt
 
         dialog.bs_entry.textEdited.emit("8")
 
@@ -1068,18 +1044,8 @@ class TestTrainingSetting:
         qtbot,
         font_scale,
     ):
-        dispatched = []
-        request_template = _preview_request(27, batch_size=32)
         with _scaled_font(font_scale):
-            dialog = _settings_dialog(
-                qtbot,
-                initial_option={"device": "cuda:0", "batch_size": 32},
-                resource_preview_request=request_template,
-                resource_preview_dispatcher=(
-                    lambda request, callback: dispatched.append((request, callback))
-                ),
-            )
-
+            dialog, dispatched = _pending_batch_preview(qtbot, device="cuda:0")
             dialog.setMaximumHeight(480)
             dialog.resize(QSize(640, 480))
             dialog.show()
@@ -1095,19 +1061,12 @@ class TestTrainingSetting:
             assert scroll_bar.maximum() > 0
             scroll_bar.setValue(0)
             request, callback = dispatched[0]
-            receipt = TrainingResourcePreviewReceipt(
-                token="applied",  # noqa: S106 - opaque test receipt
-                request_generation=request.request_generation,
-                publication_generation=request.publication_generation,
-                requested_batch_size=32,
-                suggested_batch_size=8,
-            )
             result = _preview_result(
                 request,
-                publication=request.publication_generation,
+                publication=27,
                 requested=32,
                 suggested=8,
-                receipt=receipt,
+                receipt_id="applied",
                 warning="Batch size was adjusted to 8 for the available GPU memory.",
             )
             assert callback(result) is True
@@ -1124,7 +1083,8 @@ class TestTrainingSetting:
                 dialog.content_scroll, dialog.resource_preview_note
             )
             dialog.accept()
-            assert dialog.get_applied_resource_preview_receipt() == receipt
+            assert result.receipt is not None
+            assert dialog.get_applied_resource_preview_receipt() == result.receipt
 
     def test_resource_preview_never_overwrites_manual_batch_or_stale_generation(
         self,
@@ -1163,10 +1123,7 @@ class TestTrainingSetting:
             initial_option={"device": "cuda:0", "batch_size": 32, "optimizer": "Adam"},
             resource_preview_request=request,
             device_recommendation_provider=lambda _device: _recommendation(
-                "cpu-preview",
-                epochs=10,
-                batch_size=32,
-                learning_rate=0.001,
+                "cpu-preview", epochs=10
             ),
         )
 
@@ -1246,7 +1203,15 @@ class TestTrainingSetting:
             assert window.output_dir == "/mock/test"
             assert window.output_dir_label.text() == "/mock/test"
 
-    def test_load_settings(self, qtbot):
+    @pytest.fixture
+    def no_gpu_probe(self, monkeypatch):
+        def unexpected_probe(*args):
+            pytest.fail("display queried GPU inventory")
+
+        monkeypatch.setattr(torch.cuda, "device_count", unexpected_probe)
+        monkeypatch.setattr(torch.cuda, "get_device_name", unexpected_probe)
+
+    def test_load_settings(self, qtbot, no_gpu_probe):
         snapshot = {
             "epoch": 50,
             "batch_size": 64,
@@ -1259,49 +1224,28 @@ class TestTrainingSetting:
             "optimizer_params": {},
             "evaluation_option": "Last Epoch",
         }
-        with patch(
-            "torch.cuda.get_device_name",
-            side_effect=AssertionError("dialog display queried GPU name"),
-        ):
-            window = _settings_dialog(qtbot, initial_option=snapshot)
+        window = _settings_dialog(qtbot, initial_option=snapshot)
 
-            # Verify fields are populated
-            assert window.epoch_entry is not None
-            assert window.bs_entry is not None
-            assert window.lr_entry is not None
-            assert window.checkpoint_entry is not None
-            assert window.repeat_entry is not None
-            assert window.output_dir_label is not None
-            assert window.opt_label is not None
-            assert window.device_combo is not None
-            assert window.evaluation_combo is not None
-            assert window.epoch_entry.text() == "50"
-            assert window.bs_entry.text() == "64"
-            assert window.lr_entry.text() == "0.005"
-            assert window.checkpoint_entry.text() == "10"
-            assert window.repeat_entry.text() == "3"
-            assert window.output_dir == "/mock/loaded"
-            assert window.output_dir_label.text() == "/mock/loaded"
-            assert window.use_cpu is False
-            assert window.gpu_idx == 0
-            assert "Adam" in window.opt_label.text()
-            assert window.device_combo.currentText() == "GPU 0"
+        for control, field in [
+            (window.epoch_entry, "epoch"),
+            (window.bs_entry, "batch_size"),
+            (window.lr_entry, "learning_rate"),
+            (window.checkpoint_entry, "checkpoint_epoch"),
+            (window.repeat_entry, "repeat"),
+        ]:
+            assert control is not None and control.text() == str(snapshot[field])
+        assert window.output_dir == "/mock/loaded"
+        assert window.output_dir_label.text() == "/mock/loaded"
+        assert window.use_cpu is False
+        assert window.gpu_idx == 0
+        assert "Adam" in window.opt_label.text()
+        assert window.device_combo.currentText() == "GPU 0"
 
         assert window.evaluation_combo.currentText() == "Last epoch"
         assert window.evaluation_combo.currentData() is TrainingEvaluation.LAST_EPOCH
 
-    def test_constructor_uses_auto_without_any_gpu_api(self, qtbot):
-        with (
-            patch(
-                "torch.cuda.device_count",
-                side_effect=AssertionError("dialog constructor queried GPU count"),
-            ),
-            patch(
-                "torch.cuda.get_device_name",
-                side_effect=AssertionError("dialog constructor queried GPU name"),
-            ),
-        ):
-            window = _settings_dialog(qtbot)
+    def test_constructor_uses_auto_without_any_gpu_api(self, qtbot, no_gpu_probe):
+        window = _settings_dialog(qtbot)
 
         assert window.use_cpu is True
         assert window.gpu_idx is None
@@ -1338,36 +1282,6 @@ class TestSetOptimizer:
         assert values["weight_decay"].text() == "0.125"
         assert values["amsgrad"].text() == "True"
 
-    def test_every_visible_optimizer_accepts_its_native_defaults(self):
-        from XBrainLab.backend.training.utils import (
-            get_optimizer_params,
-            parse_optimizer_param,
-        )
-
-        def default_failure(name, optimizer):
-            try:
-                params = {
-                    parameter: parse_optimizer_param(
-                        optimizer,
-                        parameter,
-                        default_text,
-                    )
-                    for parameter, default_text in get_optimizer_params(optimizer)
-                    if default_text
-                }
-                instantiate_optimizer(optimizer, params)
-            except Exception as exc:  # pragma: no cover - assertion records details
-                return name, type(exc).__name__, str(exc)
-            return None
-
-        failures = [
-            failure
-            for name, optimizer in get_optimizer_classes().items()
-            if (failure := default_failure(name, optimizer)) is not None
-        ]
-
-        assert failures == []
-
     @pytest.mark.parametrize(
         ("optimizer_name", "expected_params"),
         [
@@ -1381,17 +1295,28 @@ class TestSetOptimizer:
         qtbot,
         optimizer_name,
         expected_params,
+        modal_alerts,
     ):
-        with patch(
-            "XBrainLab.ui.dialogs.training.optimizer_setting_dialog.show_warning"
-        ) as warning:
-            dialog = OptimizerSettingDialog(None)
-            qtbot.addWidget(dialog)
-            dialog.algo_combo.setCurrentText(optimizer_name)
-            dialog.accept()
+        from XBrainLab.backend.training.utils import (
+            get_optimizer_params,
+            parse_optimizer_param,
+        )
 
+        implementation = get_optimizer_classes()[optimizer_name]
+        defaults = {
+            field: parse_optimizer_param(implementation, field, text)
+            for field, text in get_optimizer_params(implementation)
+            if text
+        }
+        assert isinstance(
+            instantiate_optimizer(implementation, defaults), implementation
+        )
+        dialog = OptimizerSettingDialog(None)
+        qtbot.addWidget(dialog)
+        dialog.algo_combo.setCurrentText(optimizer_name)
+        dialog.accept()
         assert dialog.result() == dialog.DialogCode.Accepted
-        warning.assert_not_called()
+        assert not modal_alerts
         optimizer, params = dialog.get_result()
         assert optimizer is not None and params is not None
         assert optimizer is getattr(torch.optim, optimizer_name)
@@ -1399,19 +1324,16 @@ class TestSetOptimizer:
             assert params[name] == value
         assert isinstance(instantiate_optimizer(optimizer, params), optimizer)
 
-    def test_optimizer_validation_error_names_the_invalid_field(self, qtbot):
+    def test_optimizer_validation_error_names_the_invalid_field(
+        self, qtbot, modal_alerts
+    ):
         dialog = OptimizerSettingDialog(None)
         qtbot.addWidget(dialog)
         dialog.algo_combo.setCurrentText("Adam")
         _optimizer_values(dialog)["betas"].setText("not-a-tuple")
 
-        with patch(
-            "XBrainLab.ui.dialogs.training.optimizer_setting_dialog.show_warning"
-        ) as warning:
-            dialog.accept()
-
-        warning.assert_called_once()
-        parent, title, message = warning.call_args.args
+        dialog.accept()
+        [(parent, _, title, message)] = modal_alerts
         assert parent is dialog
         assert title == "Validation Error"
         assert "betas" in message

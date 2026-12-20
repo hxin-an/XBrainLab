@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
     QGridLayout,
-    QLabel,
     QRadioButton,
     QSizePolicy,
     QStackedWidget,
@@ -35,6 +34,7 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     combo_current_data,
     label_choice_display,
     rule_combo,
+    wizard_label,
 )
 
 from .pairing_view import PairingView
@@ -115,9 +115,7 @@ class LabelPlacementStep:
             values_grid.addWidget(carrier_use_control, 0, 1)
         else:
             self.rule_use_as_combo.hide()
-        self.label_values_status_label = QLabel()
-        self.label_values_status_label.setObjectName("DataImportRuleStatus")
-        self.label_values_status_label.setWordWrap(True)
+        self.label_values_status_label = wizard_label("RuleStatus", wrap=True)
         values_grid.addWidget(self.label_values_status_label, 1, 0, 1, 2)
         layout.addLayout(values_grid)
         self._refresh_label_values_status()
@@ -162,9 +160,9 @@ class LabelPlacementStep:
         self._build_placement_detail_pages()
         placement_layout.addWidget(self.placement_detail_stack)
 
-        self.placement_status_label = QLabel(self._placement_status_text())
-        self.placement_status_label.setObjectName("DataImportRuleStatus")
-        self.placement_status_label.setWordWrap(True)
+        self.placement_status_label = wizard_label(
+            "RuleStatus", self._placement_status_text(), wrap=True
+        )
         placement_layout.addWidget(self.placement_status_label)
         self.placement_status_label.setVisible(bool(self.placement_status_label.text()))
         layout.addWidget(self.placement_card)

@@ -68,20 +68,34 @@ def _show_wizard(qtbot, dialog, width=1040, height=760):
     qtbot.wait(0)
 
 
-def _make_dialog(qtbot, *, decision=None, **options):
+def _make_dialog(
+    qtbot,
+    scan,
+    *,
+    decision=None,
+    validation_decision=None,
+    choices=None,
+    initial_step=None,
+    **preview,
+):
+    """Build one real wizard from a source scan and its preview fields."""
     if decision is not None:
-        options["validation_decision"] = {"decision": decision}
-    dialog = DataInterpretationPreviewDialog(**options)
+        assert validation_decision is None
+        validation_decision = {"decision": decision}
+    dialog = DataInterpretationPreviewDialog(
+        scan_result=scan,
+        preview=preview,
+        validation_decision=validation_decision,
+        choices=choices,
+        initial_step=initial_step,
+    )
     qtbot.addWidget(dialog)
     return dialog
 
 
 def _pending_preview_dialog(qtbot, **preview):
     return _make_dialog(
-        qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview=preview,
-        decision="needs_confirmation",
+        qtbot, {"source_path": "/tmp/source"}, decision="needs_confirmation", **preview
     )
 
 
@@ -167,11 +181,11 @@ def _three_selected_recordings(qtbot, labels=None, *, carriers=None):
         preview["label_carrier_preview"] = carriers
     return _make_dialog(
         qtbot,
-        scan_result=_source_scan(scanned, labels, source_kind="folder"),
-        preview=preview,
+        _source_scan(scanned, labels, source_kind="folder"),
         validation_decision={"decision": "needs_confirmation"}
         if carriers
         else _validation_decision("safe"),
+        **preview,
     )
 
 
@@ -187,12 +201,10 @@ def _external_labels_dialog(
     """One EEG recording and a single external label file awaiting confirmation."""
     return _make_dialog(
         qtbot,
-        scan_result=_source_scan([recording], [carrier["path"]]),
-        preview={
-            "label_carrier_preview": [carrier],
-            **preview,
-        },
+        _source_scan([recording], [carrier["path"]]),
         decision="needs_confirmation",
+        label_carrier_preview=[carrier],
+        **preview,
     )
 
 
@@ -357,9 +369,7 @@ def _left_hand_preview(*, subject: _Field = "A01", **details):
 
 def _unlabelled_recording(qtbot):
     return _make_dialog(
-        qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        decision="safe",
+        qtbot, _source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]), decision="safe"
     )
 
 
@@ -400,10 +410,7 @@ def _nearby_labels(qtbot, count=1, *, summary=True, **fields):
     if summary:
         preview["summary"] = f"Found 1 EEG file(s) and {count} label/event carrier(s)."
     return _make_dialog(
-        qtbot,
-        scan_result=_source_scan(["/tmp/source/A01T.gdf"], paths),
-        preview=preview,
-        decision="safe",
+        qtbot, _source_scan(["/tmp/source/A01T.gdf"], paths), decision="safe", **preview
     )
 
 

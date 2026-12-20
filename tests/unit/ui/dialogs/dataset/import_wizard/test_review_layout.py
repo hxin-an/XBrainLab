@@ -27,24 +27,22 @@ from .controls import (
 def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf", "/tmp/source/A03T.gdf"]
         ),
-        preview={
-            "metadata_preview": [
-                _unconfirmed_metadata(f"A0{index}T.gdf", subject=f"A0{index}")
-                for index in range(1, 4)
-            ],
-            "action_items": [
-                {
-                    "target_step": "Review Metadata",
-                    "issue": "Review metadata",
-                    "impact": "Task metadata is missing.",
-                    "next_action": "Review the metadata table.",
-                },
-            ],
-        },
         decision="needs_confirmation",
+        metadata_preview=[
+            _unconfirmed_metadata(f"A0{index}T.gdf", subject=f"A0{index}")
+            for index in range(1, 4)
+        ],
+        action_items=[
+            {
+                "target_step": "Review Metadata",
+                "issue": "Review metadata",
+                "impact": "Task metadata is missing.",
+                "next_action": "Review the metadata table.",
+            },
+        ],
     )
     _open_review(qtbot, dialog)
 
@@ -75,10 +73,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
 
 def test_review_and_import_status_badges_share_geometry(qtbot):
     dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(),
-        preview=_left_hand_preview(),
-        decision="needs_confirmation",
+        qtbot, _gdf_scan(), decision="needs_confirmation", **_left_hand_preview()
     )
     dialog.resize(1040, 760)
     _show_step(dialog, "Review and Import", qtbot, show=True)
@@ -106,9 +101,9 @@ def test_source_and_metadata_fit_content_and_keep_footer_reachable(qtbot, count)
     files = [f"/tmp/sub-{i:02d}_eeg.fif" for i in range(count)]
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(files, source="/tmp"),
-        preview={"metadata_preview": [{"file": path} for path in files]},
+        _source_scan(files, source="/tmp"),
         decision="safe",
+        metadata_preview=[{"file": path} for path in files],
     )
     dialog.show()
     qtbot.wait(0)
@@ -145,14 +140,12 @@ def _single_gdf_review(qtbot, *, task):
     path = "/tmp/source/A01T.gdf"
     return _make_dialog(
         qtbot,
-        scan_result=_source_scan([path], source=path),
-        preview={
-            "metadata_preview": [
-                _metadata("A01T.gdf", subject="A01", session=None, task=task, run=None)
-            ],
-            "class_map": {"769": "left", "770": "right"},
-        },
+        _source_scan([path], source=path),
         decision="safe",
+        metadata_preview=[
+            _metadata("A01T.gdf", subject="A01", session=None, task=task, run=None)
+        ],
+        class_map={"769": "left", "770": "right"},
     )
 
 
@@ -181,17 +174,14 @@ def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
 def test_review_geometry_is_stable_when_reopened(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf", "/tmp/source/A03T.gdf"]
         ),
-        preview={
-            "summary": "Found 3 EEG files.",
-            "metadata_preview": [
-                _metadata(f"A0{index}T.gdf", subject=f"A0{index}")
-                for index in range(1, 4)
-            ],
-        },
         decision="safe",
+        summary="Found 3 EEG files.",
+        metadata_preview=[
+            _metadata(f"A0{index}T.gdf", subject=f"A0{index}") for index in range(1, 4)
+        ],
     )
     _open_review(qtbot, dialog)
 

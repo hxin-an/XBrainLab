@@ -6,8 +6,6 @@ from typing import Any
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
-    QFrame,
-    QLabel,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -28,6 +26,8 @@ from XBrainLab.ui.dialogs.dataset.wizard_tables import (
 from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     card,
     panel_header,
+    wizard_column,
+    wizard_label,
 )
 
 from .match_labels_step import MatchLabelsStep
@@ -147,17 +147,16 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
         self.smart_parse_btn.clicked.connect(self._run_smart_parse)
         configure_tree(self.file_tree)
         fit_compact_height(self.file_tree, min_height=86)
-        metadata_tool_holder = QFrame()
-        metadata_tool_holder.setObjectName("DataImportMetadataToolHolder")
-        metadata_tool_layout = QVBoxLayout(metadata_tool_holder)
-        metadata_tool_layout.setContentsMargins(0, 3, 0, 0)
-        metadata_tool_layout.setSpacing(0)
+        metadata_tool_holder, metadata_tool_layout = wizard_column(
+            "MetadataToolHolder", spacing=0, margins=(0, 3, 0, 0)
+        )
         metadata_tool_layout.addWidget(self.smart_parse_btn)
         metadata_table_card, metadata_table_layout = card(
             "Metadata", action=metadata_tool_holder
         )
-        metadata_summary = QLabel(self.file_tree.metadata_caption())
-        metadata_summary.setObjectName("DataImportSummaryValue")
+        metadata_summary = wizard_label(
+            "SummaryValue", self.file_tree.metadata_caption()
+        )
         metadata_summary.setWordWrap(False)
         metadata_summary.setSizePolicy(
             QSizePolicy.Policy.Expanding,

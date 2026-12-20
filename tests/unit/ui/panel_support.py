@@ -43,3 +43,20 @@ def training_sidebar(qtbot, study):
     ):
         window.setCentralWidget(panel)
         yield panel.sidebar
+
+
+@contextmanager
+def forbid_calls(owner, *methods):
+    """Fail after Qt returns control, even for swallowed exceptions in slots."""
+    from pytest import MonkeyPatch
+
+    unexpected = []
+    with MonkeyPatch.context() as scoped:
+        for method in methods:
+            scoped.setattr(
+                owner,
+                method,
+                lambda *a, _name=method, **kw: unexpected.append((_name, a, kw)),
+            )
+        yield
+    assert not unexpected

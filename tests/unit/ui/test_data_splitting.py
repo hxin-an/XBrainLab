@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from dataclasses import replace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QPoint, QRect, Qt
@@ -322,21 +322,23 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.btn_back.click()
         qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
 
-    def test_successful_preview_is_accepted_only_after_worker_finishes(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = True
+    def test_successful_preview_is_accepted_only_after_worker_finishes(
+        self, dlg, modal_alerts
+    ):
+        release = threading.Event()
+        dlg.preview_worker = threading.Thread(target=release.wait, args=(5,))
+        dlg.preview_worker.start()
         dlg.show()
         try:
-            with patch(
-                "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_warning"
-            ) as warning:
-                dlg.confirm()
-            warning.assert_called_once_with(
-                dlg, "Data splitting", "Generating dataset, please wait."
-            )
+            dlg.confirm()
+            [(parent, _, title, message)] = modal_alerts
+            assert parent is dlg
+            assert title == "Data splitting"
+            assert message == "Generating dataset, please wait."
             assert dlg.isVisible()
         finally:
-            dlg.preview_worker.is_alive.return_value = False
+            release.set()
+            _join_preview(dlg)
 
         dlg.confirm()
         assert dlg.result() == dlg.DialogCode.Accepted
@@ -344,35 +346,38 @@ class TestDataSplittingPreviewDialogSplitters:
         assert not dlg.timer.isActive()
         assert not dlg.preview_debounce_timer.isActive()
 
-    def test_confirm_without_successful_preview_is_blocked(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
+    def test_confirm_without_successful_preview_is_blocked(self, dlg, modal_alerts):
         dlg._set_preview_state(dlg._preview_generation_id, "idle")
         dlg.show()
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_error"
-        ) as message:
-            dlg.confirm()
+        dlg.confirm()
         assert dlg.isVisible()
         assert dlg.result() != dlg.DialogCode.Accepted
         assert dlg.get_result() is None
-        message.assert_called_once_with(
-            dlg,
-            "Data splitting failed",
-            "The split preview failed. Adjust the split settings and try again.",
+        [(parent, _, title, message)] = modal_alerts
+        assert parent is dlg
+        assert title == "Data splitting failed"
+        assert (
+            message
+            == "The split preview failed. Adjust the split settings and try again."
         )
 
     def test_unexpected_preview_exception_is_visible_and_confirm_does_not_retry(
         self,
         dlg,
+        modal_alerts,
     ):
-        provider = MagicMock(side_effect=RuntimeError("split backend failed"))
+        requests = []
+
+        def provider(request):
+            requests.append(request)
+            raise RuntimeError("split backend failed")
+
         dlg.preview_provider = provider
         dlg.preview_worker = None
 
         dlg.preview()
         _join_preview(dlg)
-        provider.assert_called_once()
+        assert len(requests) == 1
         dlg.update_table()
 
         assert dlg._preview_status == "failed"
@@ -380,12 +385,11 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.tree.topLevelItem(0).text(0) == "Preview failed"
         assert dlg.btn_confirm.isEnabled() is False
 
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_error"
-        ) as message:
-            dlg.confirm()
+        dlg.confirm()
 
-        assert "split backend failed" in message.call_args.args[2]
+        [alert] = modal_alerts
+        assert "split backend failed" in alert[3]
+        assert len(requests) == 1
 
     def test_preview_contains_hostile_exception_at_public_boundary(self, dlg):
         def hostile_provider(_request):
@@ -411,9 +415,11 @@ class TestDataSplittingPreviewDialogSplitters:
             if failure_phase == "construct":
                 raise RuntimeError("cannot create preview worker")
             worker = _REAL_THREAD_CLASS(*args, **kwargs)
-            worker.start = MagicMock(
-                side_effect=RuntimeError("cannot start preview worker")
-            )
+
+            def fail_start():
+                raise RuntimeError("cannot start preview worker")
+
+            worker.start = fail_start
             return worker
 
         with patch(
@@ -439,16 +445,10 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.get_preview_receipt() is not None
 
     def test_confirm_does_not_regenerate_domain_datasets(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
-        provider = MagicMock()
-        dlg.preview_provider = provider
-
+        dlg.preview_provider = lambda _: pytest.fail("confirmation regenerated preview")
         dlg.confirm()
-
         assert dlg.result() == dlg.DialogCode.Accepted
         assert dlg.get_result()["seed"] == 42
-        provider.assert_not_called()
 
     def test_expected_preview_precondition_is_visible_without_error_traceback(
         self,
@@ -456,11 +456,12 @@ class TestDataSplittingPreviewDialogSplitters:
     ):
         from XBrainLab.backend.application.errors import PreconditionError
 
-        dlg.preview_provider = MagicMock(
-            side_effect=PreconditionError(
+        def infeasible(_request):
+            raise PreconditionError(
                 "Dataset split preview is infeasible: one subject cannot be split by subject."
             )
-        )
+
+        dlg.preview_provider = infeasible
         dlg.preview_worker = None
 
         with (
@@ -477,15 +478,15 @@ class TestDataSplittingPreviewDialogSplitters:
     def test_close_stops_timer_after_worker_exits(self, dlg):
         from PyQt6.QtGui import QCloseEvent
 
-        dlg.timer = MagicMock()
-        dlg.preview_canceller = MagicMock()
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
+        dlg.timer.start(1000)
+        dlg.preview_canceller = lambda: pytest.fail("cancelled a finished worker")
+        assert not dlg.preview_worker.is_alive()
+        dlg.preview_worker.join = lambda *a, **kw: pytest.fail(
+            "joined a finished worker"
+        )
         event = QCloseEvent()
         dlg.closeEvent(event)
-        dlg.timer.stop.assert_called_once()
-        dlg.preview_canceller.assert_not_called()
-        dlg.preview_worker.join.assert_not_called()
+        assert not dlg.timer.isActive()
         assert event.isAccepted() is True
 
     def test_edit_cancels_running_preview_before_starting_replacement(self, dlg):

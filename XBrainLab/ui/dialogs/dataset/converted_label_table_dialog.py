@@ -14,6 +14,11 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
+    wizard_column,
+    wizard_label,
+    wizard_row,
+)
 
 
 class ConvertedLabelTableDialog(BaseDialog):
@@ -34,13 +39,8 @@ class ConvertedLabelTableDialog(BaseDialog):
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(14)
 
-        header = QFrame()
-        header.setObjectName("DataImportPanelHeader")
-        header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(4)
-        title = QLabel("XBrainLab label table")
-        title.setObjectName("DataImportPanelTitle")
+        header, header_layout = wizard_column("PanelHeader", spacing=4)
+        title = wizard_label("PanelTitle", "XBrainLab label table")
         detail = QLabel(
             "Create this CSV/TSV when XBrainLab can load a label file but cannot "
             "tell which values are labels or where they belong in the EEG."
@@ -51,9 +51,7 @@ class ConvertedLabelTableDialog(BaseDialog):
         header_layout.addWidget(detail)
         layout.addWidget(header)
 
-        structure_title = QLabel("Required structure")
-        structure_title.setObjectName("DataImportSourceTitle")
-        layout.addWidget(structure_title)
+        layout.addWidget(wizard_label("SourceTitle", "Required structure"))
 
         requirements = (
             (
@@ -81,9 +79,9 @@ class ConvertedLabelTableDialog(BaseDialog):
 
         layout.addLayout(structure_grid)
 
-        placement_title = QLabel("Choose the placement that matches your file")
-        placement_title.setObjectName("DataImportSourceTitle")
-        layout.addWidget(placement_title)
+        layout.addWidget(
+            wizard_label("SourceTitle", "Choose the placement that matches your file")
+        )
         placements = (
             (
                 "EEG event code",
@@ -159,23 +157,17 @@ class ConvertedLabelTableDialog(BaseDialog):
         title: str,
         detail: str,
     ) -> QFrame:
-        card = QFrame()
-        card.setObjectName("DataImportFormatRequirement")
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(9)
-        number_label = QLabel(number)
-        number_label.setObjectName("DataImportStepNumber")
+        card, layout = wizard_row(
+            "FormatRequirement", spacing=9, margins=(12, 10, 12, 10)
+        )
+        number_label = wizard_label("StepNumber", number)
         number_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         number_label.setFixedSize(24, 24)
         text_layout = QVBoxLayout()
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(3)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        detail_label = QLabel(detail)
-        detail_label.setObjectName("DataImportSourceDetail")
-        detail_label.setWordWrap(True)
+        title_label = wizard_label("SourceTitle", title)
+        detail_label = wizard_label("SourceDetail", detail, wrap=True)
         text_layout.addWidget(title_label)
         text_layout.addWidget(detail_label)
         layout.addWidget(number_label, alignment=Qt.AlignmentFlag.AlignTop)
@@ -184,18 +176,10 @@ class ConvertedLabelTableDialog(BaseDialog):
 
     @staticmethod
     def _label_table_alignment_tile(title: str, columns: str, detail: str) -> QFrame:
-        tile = QFrame()
-        tile.setObjectName("DataImportFormatTile")
-        layout = QVBoxLayout(tile)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        columns_label = QLabel(columns)
-        columns_label.setObjectName("DataImportCodeInline")
-        detail_label = QLabel(detail)
-        detail_label.setObjectName("DataImportSourceDetail")
-        detail_label.setWordWrap(True)
+        tile, layout = wizard_column("FormatTile", spacing=6, margins=(12, 10, 12, 10))
+        title_label = wizard_label("SourceTitle", title)
+        columns_label = wizard_label("CodeInline", columns)
+        detail_label = wizard_label("SourceDetail", detail, wrap=True)
         layout.addWidget(title_label)
         layout.addWidget(columns_label)
         layout.addWidget(detail_label)
@@ -203,15 +187,9 @@ class ConvertedLabelTableDialog(BaseDialog):
 
     @staticmethod
     def _label_table_example_card(title: str, body: str) -> QFrame:
-        card = QFrame()
-        card.setObjectName("DataImportCard")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(7)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        body_label = QLabel(body)
-        body_label.setObjectName("DataImportCodeBlock")
+        card, layout = wizard_column("Card", spacing=7, margins=(14, 12, 14, 12))
+        title_label = wizard_label("SourceTitle", title)
+        body_label = wizard_label("CodeBlock", body)
         body_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(title_label)
         layout.addWidget(body_label)

@@ -895,30 +895,12 @@ def test_interaction_resolution_rejection_is_typed_after_runtime_close(
     assert "closed" in result.message.lower()
 
 
-def test_close_preserves_turn_until_typed_shutdown_terminal() -> None:
+@pytest.mark.parametrize("signalled", [True, False])
+def test_close_preserves_turn_until_typed_shutdown_terminal(signalled):
     controller = _Controller()
-    dispatcher = _CleanupPendingDispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
-    admission = lifecycle.submit("active request")
-    assert admission.accepted
-    terminals: list[AssistantTurnTerminal] = []
-    lifecycle.turn_finished.connect(terminals.append)
-
-    assert lifecycle.close() is False
-
-    assert lifecycle.turn_in_flight is True
-    assert terminals == []
-    assert lifecycle.state is AssistantRuntimeLifecycleState.CLEANUP_PENDING
-    assert lifecycle.close() is True
-    assert lifecycle.turn_in_flight is False
-    assert terminals == [_terminal(admission, outcome="shutdown_cancelled")]
-
-
-def test_async_cleanup_signal_completes_the_same_typed_shutdown_terminal() -> None:
-    controller = _Controller()
-    dispatcher = _SignalledCleanupDispatcher()
+    dispatcher = (
+        _SignalledCleanupDispatcher() if signalled else _CleanupPendingDispatcher()
+    )
     lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
@@ -933,11 +915,18 @@ def test_async_cleanup_signal_completes_the_same_typed_shutdown_terminal() -> No
 
     assert lifecycle.close() is False
     assert lifecycle.turn_in_flight is True
-    dispatcher.cleanup_finished.emit(True, "closed")
+    assert not terminals
+    assert lifecycle.state is AssistantRuntimeLifecycleState.CLEANUP_PENDING
+    if signalled:
+        dispatcher.cleanup_finished.emit(True, "closed")
+    else:
+        assert lifecycle.close()
 
     assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
     assert lifecycle.turn_in_flight is False
     assert terminals == [_terminal(admission, outcome="shutdown_cancelled")]
+    if not signalled:
+        return
     assert cleanup_events == [(True, "closed")]
 
     dispatcher.cleanup_finished.emit(False, "late failure")
@@ -1490,39 +1479,36 @@ def test_failed_start_retains_controller_until_rollback_cleanup_succeeds(
     assert lifecycle.initialized is False
 
 
-def test_failed_close_blocks_dispatch_and_late_ready_until_cleanup_succeeds() -> None:
+@pytest.mark.parametrize("failure", ["", "close"], ids=["pending", "exception"])
+def test_failed_close_blocks_dispatch_and_late_ready_until_cleanup_succeeds(failure):
     controller = _Controller()
-    dispatcher = _CleanupPendingDispatcher()
+    dispatcher = _CleanupPendingDispatcher(failure)
     lifecycle = _lifecycle(controller, dispatcher)
-    assert lifecycle.start() is True
-    activation_id = lifecycle.expected_activation_id
-    assert activation_id is not None
-    ready = ready_local_runtime(
-        LLMConfig.default_local_model_id(), activation_id=activation_id
-    )
-    lifecycle.accept_runtime_snapshot(ready)
-    assert lifecycle.current.phase is AssistantRuntimePhase.READY
-
-    assert lifecycle.close() is False
-    assert lifecycle.initialized is False
+    assert lifecycle.start()
+    if not failure:
+        _publish_ready(lifecycle)
+        ready = lifecycle.current
+        assert ready.phase is AssistantRuntimePhase.READY
+    assert not lifecycle.close()
+    assert dispatcher.close_attempts == 1
+    assert lifecycle.controller is controller
+    assert not lifecycle.initialized and not lifecycle.accepts_commands
     assert lifecycle.state is AssistantRuntimeLifecycleState.CLEANUP_PENDING
-    assert lifecycle.accepts_commands is False
-    assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
-    assert lifecycle.active_local_runtime_blocks_model_deletion() is True
-
     admission = lifecycle.submit("after-close")
-    lifecycle.accept_runtime_snapshot(ready)
-
-    assert dispatcher.submissions == []
+    assert not dispatcher.submissions
     assert admission.status is RuntimeCommandAdmissionStatus.REJECTED
-    assert "shutdown" in admission.message.lower()
-    assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
-    assert lifecycle.start() is False
-    assert lifecycle.close() is True
+    assert ("restart" if failure else "shutdown") in admission.message.lower()
+    if not failure:
+        assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
+        assert lifecycle.active_local_runtime_blocks_model_deletion()
+        lifecycle.accept_runtime_snapshot(ready)
+        assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
+        assert not lifecycle.start()
+    assert lifecycle.close() and lifecycle.close()
     assert dispatcher.close_attempts == 2
     assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
     assert lifecycle.controller is None
-    assert lifecycle.active_local_runtime_blocks_model_deletion() is False
+    assert not lifecycle.active_local_runtime_blocks_model_deletion()
 
 
 @pytest.mark.parametrize("save_ok", [True, False], ids=["saved", "save-failed"])
@@ -1664,35 +1650,6 @@ def test_interrupted_deactivation_never_persists_disabled(monkeypatch, shutdown)
         assert terminal == [(False, "cleanup failed")]
     assert config.local_model_enabled is True
     assert saves == []
-
-
-def test_close_exception_keeps_runtime_retryable_until_cleanup_succeeds() -> None:
-    controller = _Controller()
-    dispatcher = _CleanupPendingDispatcher("close")
-    lifecycle = _lifecycle(controller, dispatcher)
-    assert lifecycle.start() is True
-
-    assert lifecycle.close() is False
-
-    assert dispatcher.close_attempts == 1
-    assert lifecycle.state is AssistantRuntimeLifecycleState.CLEANUP_PENDING
-    assert lifecycle.accepts_commands is False
-    assert lifecycle.initialized is False
-    assert lifecycle.controller is controller
-
-    admission = lifecycle.submit("must remain blocked while cleanup is pending")
-    assert dispatcher.submissions == []
-    assert admission.status is RuntimeCommandAdmissionStatus.REJECTED
-    assert "restart" in admission.message.lower()
-
-    assert lifecycle.close() is True
-
-    assert dispatcher.close_attempts == 2
-    assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
-    assert lifecycle.controller is None
-
-    assert lifecycle.close() is True
-    assert dispatcher.close_attempts == 2
 
 
 def test_activate_closed_lifecycle_reports_unavailable_instead_of_started() -> None:

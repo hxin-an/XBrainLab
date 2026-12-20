@@ -8,19 +8,17 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, ClassVar
 
-from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QTimer
+from PyQt6.QtCore import QEvent, QSignalBlocker, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialogButtonBox,
     QFileDialog,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -56,6 +54,7 @@ from XBrainLab.ui.components.user_error_presentation import (
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import (
     dark_dialog_stylesheet,
+    dialog_scroll_area,
     normalize_dialog_button_box,
 )
 from XBrainLab.ui.dialogs.preprocess.common import create_preprocess_switch
@@ -528,15 +527,8 @@ class TrainingSettingDialog(BaseDialog):
         layout.setContentsMargins(18, 16, 0, 14)
         layout.setSpacing(12)
 
-        content_scroll = QScrollArea(self)
+        content_scroll = dialog_scroll_area("TrainingSettingContentScroll", self)
         self.content_scroll = content_scroll
-        content_scroll.setObjectName("TrainingSettingContentScroll")
-        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content_scroll.setWidgetResizable(True)
-        content_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        content_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         content_scroll.setStyleSheet(
             "QScrollArea#TrainingSettingContentScroll, "
             "QScrollArea#TrainingSettingContentScroll > QWidget > QWidget {"

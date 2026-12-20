@@ -31,6 +31,9 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     event_rules_table,
     label_choice_display,
     pairing_header_label,
+    wizard_column,
+    wizard_label,
+    wizard_row,
 )
 
 from .placement_options import TargetEvents
@@ -56,52 +59,37 @@ class PlacementPanels:
         )
 
     def _time_field_preview_table(self, evidence: PlacementReview) -> QFrame:
-        table = QFrame()
-        table.setObjectName("DataImportTimePreviewTable")
-        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QVBoxLayout(table)
-        layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(6)
+        table, layout = wizard_column(
+            "TimePreviewTable", spacing=6, margins=(12, 10, 12, 12), fixed=True
+        )
 
-        title = QLabel("Preview rows")
-        title.setObjectName("DataImportSourceTitle")
+        title = wizard_label("SourceTitle", "Preview rows")
         layout.addWidget(title)
 
-        header = QFrame()
-        header.setObjectName("DataImportTimePreviewHeader")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(8)
-        time_header = QLabel("Time in EEG")
-        time_header.setObjectName("DataImportPairingHeaderLabel")
+        header, header_layout = wizard_row("TimePreviewHeader", spacing=8)
+        time_header = wizard_label("PairingHeaderLabel", "Time in EEG")
         time_header.setFixedWidth(150)
-        label_header = QLabel("Label value")
-        label_header.setObjectName("DataImportPairingHeaderLabel")
+        label_header = wizard_label("PairingHeaderLabel", "Label value")
         header_layout.addWidget(time_header)
         header_layout.addWidget(label_header, stretch=1)
         layout.addWidget(header)
 
         self.time_rows = []
         for _row_index in range(3):
-            row = QFrame()
-            row.setObjectName("DataImportTimePreviewRow")
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(9, 5, 9, 5)
-            row_layout.setSpacing(10)
-            time_label = QLabel("")
-            time_label.setObjectName("DataImportTimePreviewTime")
+            row, row_layout = wizard_row(
+                "TimePreviewRow", spacing=10, margins=(9, 5, 9, 5)
+            )
+            time_label = wizard_label("TimePreviewTime", "")
             time_label.setFixedWidth(150)
-            label_value = QLabel("")
-            label_value.setObjectName("DataImportTimePreviewValue")
-            label_value.setWordWrap(True)
+            label_value = wizard_label("TimePreviewValue", "", wrap=True)
             row_layout.addWidget(time_label)
             row_layout.addWidget(label_value, stretch=1)
             layout.addWidget(row)
             self.time_rows.append((time_label, label_value))
 
-        self.caption = QLabel(evidence.time_field_preview_caption_text())
-        self.caption.setObjectName("DataImportSourceDetail")
-        self.caption.setWordWrap(True)
+        self.caption = wizard_label(
+            "SourceDetail", evidence.time_field_preview_caption_text(), wrap=True
+        )
         layout.addWidget(self.caption)
 
         self.empty = QLabel(
@@ -158,9 +146,7 @@ class PlacementPanels:
             )
             unlabeled_rows = evidence.unlabeled_eeg_event_rows(review)
             if unlabeled_rows:
-                unlabeled_title = QLabel("EEG events not labeled")
-                unlabeled_title.setObjectName("DataImportSourceTitle")
-                layout.addWidget(unlabeled_title)
+                layout.addWidget(wizard_label("SourceTitle", "EEG events not labeled"))
                 layout.addWidget(
                     event_rules_table(
                         ["Event", "Use as", "Occurrences"],
@@ -195,45 +181,27 @@ class PlacementPanels:
 
 
 def placement_page(title: str, detail: str) -> tuple[QFrame, QVBoxLayout]:
-    page = QFrame()
-    page.setObjectName("DataImportPlacementDetail")
-    page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    layout = QVBoxLayout(page)
-    layout.setContentsMargins(12, 10, 12, 11)
-    layout.setSpacing(8)
+    page, layout = wizard_column(
+        "PlacementDetail", spacing=8, margins=(12, 10, 12, 11), fixed=True
+    )
     layout.addWidget(_placement_section_title(title, detail))
     return page, layout
 
 
 def _placement_section_title(title: str, detail: str) -> QWidget:
-    block = QFrame()
-    block.setObjectName("DataImportPlacementSectionTitle")
-    block.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    layout = QVBoxLayout(block)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(2)
-    title_label = QLabel(title)
-    title_label.setObjectName("DataImportSourceTitle")
-    detail_label = QLabel(detail)
-    detail_label.setObjectName("DataImportSourceDetail")
-    detail_label.setWordWrap(True)
+    block, layout = wizard_column("PlacementSectionTitle", spacing=2, fixed=True)
+    title_label = wizard_label("SourceTitle", title)
+    detail_label = wizard_label("SourceDetail", detail, wrap=True)
     layout.addWidget(title_label)
     layout.addWidget(detail_label)
     return block
 
 
 def rule_control(label: str, selector: QComboBox) -> QFrame:
-    frame = QFrame()
-    frame.setObjectName("DataImportRuleControl")
-    frame.setSizePolicy(
-        QSizePolicy.Policy.Expanding,
-        QSizePolicy.Policy.Fixed,
+    frame, layout = wizard_column(
+        "RuleControl", spacing=4, margins=(8, 5, 8, 6), fixed=True
     )
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(8, 5, 8, 6)
-    layout.setSpacing(4)
-    title = QLabel(label)
-    title.setObjectName("DataImportRuleLabel")
+    title = wizard_label("RuleLabel", label)
     layout.addWidget(title)
     layout.addWidget(selector)
     return frame
@@ -269,11 +237,7 @@ def set_combo_current_data(selector: QComboBox, value: str) -> None:
 
 
 def target_header(register: Callable[[QWidget], None]) -> QFrame:
-    header = QFrame()
-    header.setObjectName("DataImportPairingHeader")
-    layout = QHBoxLayout(header)
-    layout.setContentsMargins(10, 0, 10, 0)
-    layout.setSpacing(10)
+    header, layout = wizard_row("PairingHeader", spacing=10, margins=(10, 0, 10, 0))
     layout.addWidget(pairing_header_label("Target", 64))
     layout.addWidget(pairing_header_label("Event", 58))
     layout.addWidget(pairing_header_label("Use as"), stretch=2)
@@ -306,21 +270,23 @@ def target_row(
     checkbox.setFixedWidth(64)
     checkbox.toggled.connect(changed)
     layout.addWidget(checkbox)
-    code = QLabel(value)
-    code.setObjectName("DataImportTargetEventCode")
+    code = wizard_label("TargetEventCode", value)
     code.setFixedWidth(58)
     layout.addWidget(code)
-    meaning = QLabel(str(event.get("use_as") or event.get("reason") or display))
-    meaning.setObjectName("DataImportSourceTitle")
-    meaning.setWordWrap(True)
+    meaning = wizard_label(
+        "SourceTitle",
+        str(event.get("use_as") or event.get("reason") or display),
+        wrap=True,
+    )
     layout.addWidget(meaning, stretch=2)
-    evidence = QLabel(str(event.get("evidence") or event.get("reason") or ""))
-    evidence.setObjectName("DataImportSourceDetail")
-    evidence.setWordWrap(True)
+    evidence = wizard_label(
+        "SourceDetail",
+        str(event.get("evidence") or event.get("reason") or ""),
+        wrap=True,
+    )
     layout.addWidget(evidence, stretch=3)
     register(evidence)
-    count = QLabel(event_count_text(event) or "")
-    count.setObjectName("DataImportPairingBadge")
+    count = wizard_label("PairingBadge", event_count_text(event) or "")
     count.setAlignment(Qt.AlignmentFlag.AlignCenter)
     count.setFixedWidth(92)
     layout.addWidget(count)
@@ -347,8 +313,7 @@ def method_selector(
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setHorizontalSpacing(8)
     layout.setVerticalSpacing(8)
-    title = QLabel("Place labels by")
-    title.setObjectName("DataImportRuleLabel")
+    title = wizard_label("RuleLabel", "Place labels by")
     layout.addWidget(title, 0, 0, 1, 4)
     buttons = {}
     group = QButtonGroup(frame)
@@ -368,9 +333,7 @@ def method_selector(
         )
         group.addButton(radio)
         option_layout.addWidget(radio)
-        detail = QLabel(hint)
-        detail.setObjectName("DataImportPlacementOptionDetail")
-        detail.setWordWrap(True)
+        detail = wizard_label("PlacementOptionDetail", hint, wrap=True)
         option_layout.addWidget(detail)
         layout.addWidget(option, 1, column)
         buttons[value] = radio
@@ -391,11 +354,8 @@ def conversion_card(
     text_layout = QVBoxLayout()
     text_layout.setContentsMargins(0, 0, 0, 0)
     text_layout.setSpacing(4)
-    title = QLabel("XBrainLab cannot match this label file yet")
-    title.setObjectName("DataImportActionIssue")
-    reason = QLabel("")
-    reason.setObjectName("DataImportActionText")
-    reason.setWordWrap(True)
+    title = wizard_label("ActionIssue", "XBrainLab cannot match this label file yet")
+    reason = wizard_label("ActionText", "", wrap=True)
     text_layout.addWidget(title)
     text_layout.addWidget(reason)
     layout.addLayout(text_layout, 0, 0, 1, 2)
@@ -494,8 +454,6 @@ def target_page(
                 "the recording exposes event markers.",
             )
         )
-    status = QLabel(status_text)
-    status.setObjectName("DataImportRuleStatus")
-    status.setWordWrap(True)
+    status = wizard_label("RuleStatus", status_text, wrap=True)
     layout.addWidget(status)
     return page, buttons, status

@@ -34,16 +34,25 @@ def mock_panel(qtbot):
     def unexpected_refresh(*_args, **_kwargs):
         pytest.fail("Staging settings must not refresh results or start computation")
 
-    return SimpleNamespace(
+    staged = []
+
+    def stage(params, *, reviewed_generation):
+        staged.append((params, reviewed_generation))
+        return panel.selection_current
+
+    panel = SimpleNamespace(
+        staged=staged,
+        selection_current=True,
         main_window=window,
         pending_saliency_params=None,
         saliency_combo=QComboBox(window),
         saliency_settings_generation=lambda: None,
-        stage_saliency_params=Mock(return_value=True),
+        stage_saliency_params=stage,
         on_update=unexpected_refresh,
         update_info=unexpected_refresh,
         mark_refresh_dirty=unexpected_refresh,
     )
+    return panel
 
 
 @pytest.fixture
@@ -229,7 +238,7 @@ def test_sidebar_set_saliency_dialog_rejection_returns_cancelled(
 
     assert sidebar.set_saliency().status is InteractionStatus.CANCELLED
     assert settings_io.opened == [(sidebar, {})]
-    sidebar.panel.stage_saliency_params.assert_not_called()
+    assert not sidebar.panel.staged
 
 
 def test_sidebar_set_saliency_nonrecoverable_query_failure_returns_failed(
@@ -291,18 +300,14 @@ def test_sidebar_set_saliency_stages_params_without_starting_compute(
 
     assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
     _assert_query_only(settings_io.execute)
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"method": "gradient"}, reviewed_generation=None
-    )
+    assert sidebar.panel.staged == [({"method": "gradient"}, None)]
 
 
 def test_sidebar_set_saliency_uses_query_defaults(sidebar, settings_io):
     assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
     assert settings_io.opened == [(sidebar, {"SmoothGrad": {"nt_samples": 4}})]
     _assert_query_only(settings_io.execute)
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}}, reviewed_generation=None
-    )
+    assert sidebar.panel.staged == [({"SmoothGrad": {"nt_samples": 5}}, None)]
 
 
 @pytest.mark.parametrize("query_available", [True, False])
@@ -316,7 +321,7 @@ def test_sidebar_preserves_pending_settings_before_query_defaults(
 
     assert sidebar.set_saliency().status is InteractionStatus.CANCELLED
     assert settings_io.opened == [(sidebar, pending)]
-    sidebar.panel.stage_saliency_params.assert_not_called()
+    assert not sidebar.panel.staged
 
 
 def test_sidebar_missing_query_and_pending_settings_fails_closed(sidebar, settings_io):
@@ -325,7 +330,7 @@ def test_sidebar_missing_query_and_pending_settings_fails_closed(sidebar, settin
     outcome = sidebar.set_saliency()
     assert outcome.status is InteractionStatus.BLOCKED
     assert not settings_io.opened
-    sidebar.panel.stage_saliency_params.assert_not_called()
+    assert not sidebar.panel.staged
     assert settings_io.alerts == [
         (sidebar, AlertSeverity.WARNING, "Saliency blocked", outcome.message)
     ]
@@ -339,24 +344,18 @@ def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
     assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
     _assert_query_only(settings_io.execute)
     assert settings_io.execute.call_args.kwargs["expected_publication_generation"] == 41
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_generation=41,
-    )
+    assert sidebar.panel.staged == [({"SmoothGrad": {"nt_samples": 5}}, 41)]
 
 
 def test_sidebar_set_saliency_surfaces_selection_change_while_dialog_is_open(
     sidebar, settings_io, monkeypatch
 ):
     _review_generation(monkeypatch, sidebar.panel, 17)
-    sidebar.panel.stage_saliency_params.return_value = False
+    sidebar.panel.selection_current = False
     settings_io.execute.return_value = _summary({})
 
     assert sidebar.set_saliency().status is InteractionStatus.BLOCKED
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_generation=17,
-    )
+    assert sidebar.panel.staged == [({"SmoothGrad": {"nt_samples": 5}}, 17)]
     [alert] = settings_io.alerts
     assert alert[1] is AlertSeverity.WARNING
     assert alert[2] == "Review Saliency Settings Again"

@@ -26,10 +26,6 @@ from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 EXPECTED_NAV_TEXTS = [
     "Dataset",
     "Preprocess",
@@ -57,12 +53,12 @@ def _click(qtbot, btn: QPushButton):
     qtbot.mouseClick(btn, Qt.MouseButton.LeftButton)
 
 
-def _checked_states(test_app):
-    return [button.isChecked() for button in test_app.nav_btns]
-
-
-def _checked_state_for(index: int) -> list[bool]:
-    return [button_index == index for button_index in range(len(EXPECTED_NAV_TEXTS))]
+def _assert_selected(window, index):
+    assert window.stack.currentIndex() == index
+    assert [i for i, button in enumerate(window.nav_btns) if button.isChecked()] == [
+        index
+    ]
+    assert type(window.stack.currentWidget()) is EXPECTED_PANEL_TYPES[index]
 
 
 def _tab_texts(tab_widget):
@@ -83,47 +79,15 @@ def _assert_unique_tab_owner(page, expected_labels, *tab_widgets) -> None:
     assert owner.tabText(owner.indexOf(page)) in expected_labels
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
-class TestNavigation:
-    """Tests for the top-bar panel navigation."""
-
-    def test_initial_panel_is_dataset(self, test_app):
-        """Dataset panel (index 0) should be active on launch."""
-        assert test_app.stack.currentIndex() == 0
-        assert [button.text() for button in test_app.nav_btns] == EXPECTED_NAV_TEXTS
-        assert _checked_states(test_app) == _checked_state_for(0)
-
-    @pytest.mark.parametrize(
-        "btn_index, expected_panel",
-        [
-            (1, 1),  # Preprocess
-            (2, 2),  # Training
-            (3, 3),  # Evaluation
-            (4, 4),  # Visualization
-            (0, 0),  # Back to Dataset
-        ],
-    )
-    def test_click_nav_buttons(self, test_app, qtbot, btn_index, expected_panel):
-        """Clicking a nav button switches the stacked widget."""
-        _click(qtbot, test_app.nav_btns[btn_index])
-        _wait_for_panel(qtbot, test_app, expected_panel)
-        assert test_app.stack.currentIndex() == expected_panel
-        assert _checked_states(test_app) == _checked_state_for(expected_panel)
-
-    def test_round_trip_returns_to_original(self, test_app, qtbot):
-        """Navigate away and back — panel index should be restored."""
-        _click(qtbot, test_app.nav_btns[3])
-        _wait_for_panel(qtbot, test_app, 3)
-        assert test_app.stack.currentIndex() == 3
-        assert _checked_states(test_app) == _checked_state_for(3)
-        _click(qtbot, test_app.nav_btns[0])
-        _wait_for_panel(qtbot, test_app, 0)
-        assert test_app.stack.currentIndex() == 0
-        assert _checked_states(test_app) == _checked_state_for(0)
+@pytest.mark.parametrize("path", [(0,), (1,), (2,), (3,), (4,), (3, 0)])
+def test_click_nav_buttons(test_app, qtbot, path):
+    """Check cold navigation, reselecting Dataset and returning after Evaluation."""
+    assert [button.text() for button in test_app.nav_btns] == EXPECTED_NAV_TEXTS
+    _assert_selected(test_app, 0)
+    for index in path:
+        _click(qtbot, test_app.nav_btns[index])
+        _wait_for_panel(qtbot, test_app, index)
+        _assert_selected(test_app, index)
 
 
 def test_script_button_opens_the_empty_study_preview(test_app, qtbot):

@@ -79,14 +79,12 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
     names = [f"{'session' * 18}{index}_events.tsv" for index in range(8)]
     dialog = _make_dialog(
         qtbot,
-        scan_result={"source_kind": "bids", "bids": {"is_bids": True}},
-        preview={
-            "label_carrier_preview": [
-                {"name": name, "path": f"/data/{name}", "format": "BIDS events"}
-                for name in names
-            ]
-        },
+        {"source_kind": "bids", "bids": {"is_bids": True}},
         decision="safe",
+        label_carrier_preview=[
+            {"name": name, "path": f"/data/{name}", "format": "BIDS events"}
+            for name in names
+        ],
     )
     dialog.resize(740, 480)
     _open_labels(qtbot, dialog)
@@ -132,28 +130,26 @@ def _external_label_folder(qtbot, count):
     paths = [f"{folder}/{Path(eeg).stem}.mat" for eeg in eeg_paths]
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/source",
             "eeg_files": eeg_paths,
             "label_sources": [folder],
             "label_source_folders": [folder],
             "label_carriers": paths,
         },
-        preview={
-            "label_carrier_preview": [
-                {
-                    "name": Path(path).name,
-                    "path": path,
-                    "format": "MAT",
-                    "source_kind": "user_added",
-                    "source_location": folder,
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "768",
-                }
-                for path in paths
-            ]
-        },
         decision="safe",
+        label_carrier_preview=[
+            {
+                "name": Path(path).name,
+                "path": path,
+                "format": "MAT",
+                "source_kind": "user_added",
+                "source_location": folder,
+                "selected_label_field": "classlabel",
+                "selected_anchor": "768",
+            }
+            for path in paths
+        ],
     )
     _open_labels(qtbot, dialog)
     return dialog, paths
@@ -244,23 +240,21 @@ def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
     label_file = "/tmp/external-labels/A01T.mat"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
             "label_sources": [label_file],
             "label_carriers": [label_file],
         },
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": label_file,
-                    "name": "A01T.mat",
-                    "source_kind": "user_added",
-                    "source_location": label_file,
-                }
-            ],
-        },
         decision="safe",
+        label_carrier_preview=[
+            {
+                "path": label_file,
+                "name": "A01T.mat",
+                "source_kind": "user_added",
+                "source_location": label_file,
+            }
+        ],
     )
     _open_labels(qtbot, dialog)
 
@@ -357,12 +351,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
             source_path=str(eeg),
             label_sources=sources,
         )
-        return _make_dialog(
-            qtbot,
-            scan_result=scan.to_dict(),
-            preview={},
-            decision="safe",
-        )
+        return _make_dialog(qtbot, scan.to_dict(), decision="safe")
 
     dialog = review([str(outside)])
     _show_step(dialog, "Load Labels", show=True)
@@ -491,9 +480,7 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
     monkeypatch,
 ):
     dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan("/tmp/source/labels/A01T.mat"),
-        decision="safe",
+        qtbot, _gdf_scan("/tmp/source/labels/A01T.mat"), decision="safe"
     )
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(

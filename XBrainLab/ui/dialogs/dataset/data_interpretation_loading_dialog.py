@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.dataset.wizard_state import WIZARD_STEPS
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import wizard_label
 from XBrainLab.ui.status import IMPORT_APPLY_STATUS_LABEL, IMPORT_REVIEW_STATUS_LABEL
 from XBrainLab.ui.styles.theme import Theme
 
@@ -64,8 +65,7 @@ class DataInterpretationLoadingDialog(BaseDialog):
             0,
         )
         for index, (title, _) in enumerate(WIZARD_STEPS):
-            label = QLabel(f"{index + 1}. {title}")
-            label.setObjectName("DataImportLoadingStep")
+            label = wizard_label("LoadingStep", f"{index + 1}. {title}")
             label.setProperty(
                 "stepState",
                 "active" if index == active_index else "upcoming",
@@ -88,11 +88,9 @@ class DataInterpretationLoadingDialog(BaseDialog):
         center.setContentsMargins(28, 26, 28, 26)
         center.setSpacing(12)
 
-        self.status_title = QLabel()
-        self.status_title.setObjectName("DataImportLoadingTitle")
+        self.status_title = wizard_label("LoadingTitle")
         self.status_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_detail = QLabel()
-        self.status_detail.setObjectName("DataImportLoadingDetail")
+        self.status_detail = wizard_label("LoadingDetail")
         self.status_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_detail.setWordWrap(True)
         self.progress_bar = QProgressBar()

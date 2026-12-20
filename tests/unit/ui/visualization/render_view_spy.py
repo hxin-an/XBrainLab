@@ -1,6 +1,8 @@
 """Isolate native rendering for tests that inspect commands at the panel/view boundary."""
 
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -24,6 +26,7 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
+from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
     BaseSaliencyView,
@@ -78,8 +81,7 @@ def publish_panel_state(
 
 def wait_for_plot(qtbot, panel, current_widget):
     qtbot.waitUntil(
-        lambda: current_widget.update_plot.call_count == 1
-        and panel.native_render_work_idle(),
+        lambda: len(current_widget.frames) == 1 and panel.native_render_work_idle(),
         timeout=3000,
     )
 
@@ -94,6 +96,15 @@ def render_data(method="Gradient"):
         channel_positions=((-0.04, 0.0, 0.08), (0.04, 0.0, 0.08)),
         sfreq=128.0,
         tmin=0.0,
+    )
+
+
+def scalp_data():
+    return replace(
+        render_data(),
+        channel_names=("C3", "C4", "Fz"),
+        channel_positions=((-0.04, 0, 0.08), (0.04, 0, 0.08), (0, 0.04, 0.08)),
+        saliency_by_class={0: np.ones((1, 3, 3))},
     )
 
 
@@ -160,7 +171,31 @@ def expect_view_calls(panel, method):
 
 def observe_render_view(view):
     """Keep the actual Qt view and its signals. Stop only native plot submission."""
-    view.update_plot = MagicMock(spec=view.update_plot)
+    view.frames = []
+
+    def submit(publication, absolute, **options):
+        assert isinstance(publication, SaliencyRenderPublication)
+        view.frames.append(PlotFrame(publication, absolute, options))
+
+    view.update_plot = submit
+
+
+class PlotFrame(NamedTuple):
+    publication: SaliencyRenderPublication
+    absolute: bool
+    options: dict[str, object]
+
+
+@contextmanager
+def queued_render(panel):
+    """Hold the actual worker and check that the panel owns its submission."""
+    queued = []
+    with patch.object(
+        PythonThreadWorker, "start", lambda worker: queued.append(worker)
+    ):
+        yield
+    [worker] = queued
+    assert worker is panel._saliency_render_job.worker
 
 
 def displayed_message(view):

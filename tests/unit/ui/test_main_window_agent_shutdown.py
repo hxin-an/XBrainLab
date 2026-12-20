@@ -105,22 +105,24 @@ def window(qtbot, lazy_window):
     return lazy_window
 
 
-def test_terminal_signals_follow_the_current_assistant_only(window):
+def test_terminal_signals_follow_the_current_assistant_only(window, monkeypatch):
     first = _download_manager(window)
     current = _download_manager(window)
     for manager in (first, current, current):
         window.agent_manager = manager
         window._connect_assistant_cleanup_signal()
 
-    with patch.object(window, "_schedule_close_retry") as retry:
-        first.assistant_runtime.cleanup_finished.emit(True, "")
-        first.model_download_lifecycle.complete()
-        retry.assert_not_called()
-        current.assistant_runtime.cleanup_finished.emit(True, "")
-        retry.assert_called_once_with(delay_ms=0)
-        retry.reset_mock()
-        current.model_download_lifecycle.complete()
-        retry.assert_called_once_with(delay_ms=0)
+    delays = []
+    monkeypatch.setattr(
+        window, "_schedule_close_retry", lambda *, delay_ms: delays.append(delay_ms)
+    )
+    first.assistant_runtime.cleanup_finished.emit(True, "")
+    first.model_download_lifecycle.complete()
+    assert not delays
+    current.assistant_runtime.cleanup_finished.emit(True, "")
+    assert delays == [0]
+    current.model_download_lifecycle.complete()
+    assert delays == [0, 0]
 
 
 def test_forced_close_retries_failed_assistant_teardown_before_accepting(qtbot, window):

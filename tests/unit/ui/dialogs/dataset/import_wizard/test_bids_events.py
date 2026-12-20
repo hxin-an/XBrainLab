@@ -64,12 +64,12 @@ def _bids_value_dialog(qtbot, events_path, values, *, task=None, **options):
     ]
     return _make_dialog(
         qtbot,
-        scan_result=_bids_scan([recording], [events_path]),
-        preview=preview,
+        _bids_scan([recording], [events_path]),
         validation_decision=_single_issue(
             "blocked", "Match Labels", "Event values are unresolved."
         ),
         **options,
+        **preview,
     )
 
 
@@ -86,15 +86,7 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(eeg, labels, source="/data"),
-        preview={
-            "selected_eeg_files": eeg,
-            "metadata_preview": [{"file": path} for path in eeg],
-            "label_carrier_preview": [
-                {"path": path, "value_decisions": {"left": source_row}}
-                for path in labels
-            ],
-        },
+        _source_scan(eeg, labels, source="/data"),
         choices={
             "metadata_overrides": {eeg[0]: {"subject": "first"}},
             "label_carrier_choices": {
@@ -106,6 +98,11 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
             },
         },
         decision="safe",
+        selected_eeg_files=eeg,
+        metadata_preview=[{"file": path} for path in eeg],
+        label_carrier_preview=[
+            {"path": path, "value_decisions": {"left": source_row}} for path in labels
+        ],
     )
     rows = [_metadata_row(dialog, index) for index in range(2)]
     assert [row.text(0) for row in rows] == ["test_raw.fif"] * 2
@@ -129,47 +126,38 @@ def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtb
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(
-            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            [events_path],
-            subjects=["01"],
-            sessions=[],
-            tasks=["mi"],
-            runs=["01"],
-        ),
-        preview={
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-            "class_map_source": "label_carriers",
-            "label_carrier_preview": [
-                _bids_events(
-                    events_path,
-                    bids_event_columns=["onset", "duration", "trial_type"],
-                    label_candidates=["trial_type"],
-                    anchor_candidates=["onset"],
-                    time_field_candidates=["onset"],
-                    duration_candidates=["duration"],
-                    label_field_recommendation={
-                        "field": "trial_type",
-                        "source": "bids_multi_run_evidence",
-                        "reason_code": "trial_type_has_task_labels",
-                        "facts": {"selected_run_count": 1},
-                        "reason": "trial_type uses a generic event-role taxonomy and the semantic-refinement evaluator kept untouched runs.",
-                    },
-                    selected_duration_field="duration",
-                    label_value_counts={"left": 3, "right": 3},
-                    value_decisions={
-                        "left": _unresolved_value("Left hand"),
-                        "right": _unresolved_value("Right hand"),
-                    },
-                    placement_method="time_field",
-                    events_json_sidecar_present=True,
-                    warnings=[
-                        "sub-01_task-mi_run-01_events.tsv events.json sidecar is missing; class names and event semantics need confirmation."
-                    ],
-                ),
-            ],
-        },
+        _single_run_bids_scan(events_path, sessions=[]),
         decision="needs_confirmation",
+        class_map={"left": "Left hand", "right": "Right hand"},
+        class_map_source="label_carriers",
+        label_carrier_preview=[
+            _bids_events(
+                events_path,
+                bids_event_columns=["onset", "duration", "trial_type"],
+                label_candidates=["trial_type"],
+                anchor_candidates=["onset"],
+                time_field_candidates=["onset"],
+                duration_candidates=["duration"],
+                label_field_recommendation={
+                    "field": "trial_type",
+                    "source": "bids_multi_run_evidence",
+                    "reason_code": "trial_type_has_task_labels",
+                    "facts": {"selected_run_count": 1},
+                    "reason": "trial_type uses a generic event-role taxonomy and the semantic-refinement evaluator kept untouched runs.",
+                },
+                selected_duration_field="duration",
+                label_value_counts={"left": 3, "right": 3},
+                value_decisions={
+                    "left": _unresolved_value("Left hand"),
+                    "right": _unresolved_value("Right hand"),
+                },
+                placement_method="time_field",
+                events_json_sidecar_present=True,
+                warnings=[
+                    "sub-01_task-mi_run-01_events.tsv events.json sidecar is missing; class names and event semantics need confirmation."
+                ],
+            ),
+        ],
     )
     _show_wizard(qtbot, dialog, 1040, 820)
 
@@ -218,16 +206,14 @@ def test_bids_value_recommendation_uses_short_product_copy(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result=_single_run_bids_scan(events),
-        preview={
-            "label_carrier_preview": [
-                _bids_events(
-                    events,
-                    selected_label_field="value",
-                    label_field_recommendation=recommendation,
-                )
-            ]
-        },
+        _single_run_bids_scan(events),
+        label_carrier_preview=[
+            _bids_events(
+                events,
+                selected_label_field="value",
+                label_field_recommendation=recommendation,
+            )
+        ],
     )
     text = dialog.match.placement.rule_label_field_combo.toolTip()
     assert text == "Recommended from class descriptions across 3 selected runs."
@@ -266,9 +252,9 @@ def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
 
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(eeg_files, events_files),
-        preview={"label_carrier_preview": carriers},
+        _bids_scan(eeg_files, events_files),
         decision="needs_confirmation",
+        label_carrier_preview=carriers,
     )
 
     _show_step(dialog, "Match Labels", qtbot, show=True)
@@ -299,34 +285,32 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
     events = "/tmp/source/sub-01_task-mi_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(["/tmp/source/sub-01_task-mi_eeg.vhdr"], [events]),
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": events,
-                    "name": Path(events).name,
-                    "format": "BIDS events",
-                    "selected_target_file": "/tmp/source/sub-01_task-mi_eeg.vhdr",
-                    "label_candidates": ["trial_type"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "events_json_sidecar_present": True,
-                    "selected_label_field_levels_available": False,
-                    "value_decisions": {
-                        "left": {
-                            "decision": "unresolved",
-                            "suggested_name": "left",
-                        },
-                        "right": {
-                            "decision": "unresolved",
-                            "suggested_name": "right",
-                        },
-                    },
-                }
-            ]
-        },
+        _bids_scan(["/tmp/source/sub-01_task-mi_eeg.vhdr"], [events]),
         decision="needs_confirmation",
+        label_carrier_preview=[
+            {
+                "path": events,
+                "name": Path(events).name,
+                "format": "BIDS events",
+                "selected_target_file": "/tmp/source/sub-01_task-mi_eeg.vhdr",
+                "label_candidates": ["trial_type"],
+                "selected_label_field": "trial_type",
+                "selected_anchor": "onset",
+                "selected_duration_field": "duration",
+                "events_json_sidecar_present": True,
+                "selected_label_field_levels_available": False,
+                "value_decisions": {
+                    "left": {
+                        "decision": "unresolved",
+                        "suggested_name": "left",
+                    },
+                    "right": {
+                        "decision": "unresolved",
+                        "suggested_name": "right",
+                    },
+                },
+            }
+        ],
     )
 
     _show_step(dialog, "Match Labels")
@@ -502,7 +486,7 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
     events_path = "/tmp/source/events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/source",
             "source_kind": "folder",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -513,8 +497,8 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
                 "events_files": [events_path],
             },
         },
-        preview=_interval_preview(events_path),
         validation_decision=_validation_decision("safe"),
+        **_interval_preview(events_path),
     )
     _show_wizard(qtbot, dialog, 1040, 820)
 
@@ -541,44 +525,42 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_single_run_bids_scan(events_path, has_participants_tsv=False),
-        preview={
-            "source_selection": "BIDS folder",
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_run-01_raw.fif",
-                    subject="01",
-                    task="mi",
-                    run="01",
-                )
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events_path,
-                    selected_target_file="/tmp/source/sub-01_task-mi_run-01_raw.fif",
-                    bids_event_columns=["onset", "duration", "trial_type"],
-                    label_candidates=["trial_type", "value"],
-                    anchor_candidates=["onset"],
-                    duration_candidates=["duration"],
-                    selected_duration_field="duration",
-                    placement_method="interval",
-                    events_json_sidecar_present=False,
-                    value_decisions={
-                        "left": {"decision": "unresolved", "suggested_name": "left"}
-                    },
-                    warnings=["events.json sidecar is missing."],
-                ),
-            ],
-            "action_items": [
-                {
-                    "target_step": "Match Labels",
-                    "issue": "Confirm BIDS class names.",
-                    "impact": "events.json was not found.",
-                    "next_action": "Confirm class names in Match Labels.",
-                }
-            ],
-        },
+        _single_run_bids_scan(events_path, has_participants_tsv=False),
         decision="needs_confirmation",
+        source_selection="BIDS folder",
+        metadata_preview=[
+            _metadata(
+                "sub-01_task-mi_run-01_raw.fif",
+                subject="01",
+                task="mi",
+                run="01",
+            )
+        ],
+        label_carrier_preview=[
+            _bids_events(
+                events_path,
+                selected_target_file="/tmp/source/sub-01_task-mi_run-01_raw.fif",
+                bids_event_columns=["onset", "duration", "trial_type"],
+                label_candidates=["trial_type", "value"],
+                anchor_candidates=["onset"],
+                duration_candidates=["duration"],
+                selected_duration_field="duration",
+                placement_method="interval",
+                events_json_sidecar_present=False,
+                value_decisions={
+                    "left": {"decision": "unresolved", "suggested_name": "left"}
+                },
+                warnings=["events.json sidecar is missing."],
+            ),
+        ],
+        action_items=[
+            {
+                "target_step": "Match Labels",
+                "issue": "Confirm BIDS class names.",
+                "impact": "events.json was not found.",
+                "next_action": "Confirm class names in Match Labels.",
+            }
+        ],
     )
     _show_wizard(qtbot, dialog, 1040, 820)
 
@@ -644,27 +626,25 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
     events = "/tmp/source/task-mi_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(eeg_files, [events]),
-        preview={
-            "selected_eeg_files": eeg_files,
-            "metadata_preview": [
-                {
-                    "file": Path(eeg).name,
-                    "subject": {"value": "01", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": str(index), "decision": "safe"},
-                }
-                for index, eeg in enumerate(eeg_files, start=1)
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events,
-                    selected_target_files=eeg_files,
-                    placement_method="time_field",
-                )
-            ],
-        },
+        _bids_scan(eeg_files, [events]),
         validation_decision=_validation_decision("safe"),
+        selected_eeg_files=eeg_files,
+        metadata_preview=[
+            {
+                "file": Path(eeg).name,
+                "subject": {"value": "01", "decision": "safe"},
+                "task": {"value": "mi", "decision": "safe"},
+                "run": {"value": str(index), "decision": "safe"},
+            }
+            for index, eeg in enumerate(eeg_files, start=1)
+        ],
+        label_carrier_preview=[
+            _bids_events(
+                events,
+                selected_target_files=eeg_files,
+                placement_method="time_field",
+            )
+        ],
     )
     _show_step(dialog, "Load Labels", show=True)
     load_text = _visible_step_text(dialog, "Load Labels")
@@ -697,29 +677,27 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan([eeg_1, eeg_2], [events_1]),
-        preview={
-            "source_selection": "BIDS folder",
-            "selected_eeg_files": [eeg_1, eeg_2],
-            "metadata_preview": [
-                _metadata(eeg.rsplit("/", 1)[-1], subject="01", task="mi", run=run)
-                for eeg, run in ((eeg_1, "01"), (eeg_2, "02"))
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events_1,
-                    selected_duration_field="duration",
-                    placement_method="interval",
-                )
-            ],
-            "blocked_reasons": [blocker],
-            "action_items": [action_item],
-        },
+        _bids_scan([eeg_1, eeg_2], [events_1]),
         validation_decision={
             "decision": "blocked",
             "blocked_reasons": [blocker],
             "action_items": [action_item],
         },
+        source_selection="BIDS folder",
+        selected_eeg_files=[eeg_1, eeg_2],
+        metadata_preview=[
+            _metadata(eeg.rsplit("/", 1)[-1], subject="01", task="mi", run=run)
+            for eeg, run in ((eeg_1, "01"), (eeg_2, "02"))
+        ],
+        label_carrier_preview=[
+            _bids_events(
+                events_1,
+                selected_duration_field="duration",
+                placement_method="interval",
+            )
+        ],
+        blocked_reasons=[blocker],
+        action_items=[action_item],
     )
     _show_step(dialog, "Review and Import", qtbot, show=True)
 
@@ -739,13 +717,11 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
 def test_unread_bids_retains_staged_roles_until_the_preview_is_refreshed(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(["/tmp/sub-01_eeg.fif"], []),
-        preview={
-            "class_map_source": "user_choices",
-            "class_map": {"1": "Left", "2": "Right"},
-        },
+        _bids_scan(["/tmp/sub-01_eeg.fif"], []),
         choices={"event_roles": {"2": "not a label"}},
         decision="blocked",
+        class_map_source="user_choices",
+        class_map={"1": "Left", "2": "Right"},
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
     assert dialog.match.internal_event_card.isHidden()

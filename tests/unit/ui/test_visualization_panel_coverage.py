@@ -15,6 +15,7 @@ from PyQt6.QtCore import QRunnable, QSignalBlocker, Qt, QThreadPool
 from PyQt6.QtWidgets import QApplication, QLabel
 
 from tests.unit.ui.button_pixels import assert_result_popup
+from tests.unit.ui.panel_support import forbid_calls
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     RecordingInteractor,
@@ -24,9 +25,11 @@ from tests.unit.ui.visualization.render_view_spy import (
     observe_render_view,
     panel_render_service,
     publish_panel_state,
+    queued_render,
     render_panel,
     render_publication,
     render_service,
+    scalp_data,
     spy,
     wait_for_plot,
 )
@@ -53,6 +56,7 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
+from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.visualization.panel import (
     VisualizationPanel,
@@ -241,6 +245,19 @@ def test_visualization_popup_has_no_white_bands_and_keeps_keyboard_selection(
     )
 
 
+def _use_render_data(panel, publication, data):
+    """Bind a detached render to the generation under test, even on a stale request."""
+    service = render_service(panel)
+    spy(service.get_saliency_render).side_effect = (
+        lambda request: SaliencyRenderPublication(
+            request=request,
+            generation=publication.generation,
+            training_generation=1,
+            data=data,
+        )
+    )
+
+
 def test_overview_class_activation_invalidates_existing_native_binding(
     panel, qtbot, map_submission
 ):
@@ -258,14 +275,7 @@ def test_overview_class_activation_invalidates_existing_native_binding(
         class_map=(("left-key", "motor"), ("right-key", "motor")),
         event_ids={"motor": 10},
     )
-    spy(service.get_saliency_render).side_effect = (
-        lambda request: SaliencyRenderPublication(
-            request=request,
-            generation=publication.generation,
-            training_generation=1,
-            data=data,
-        )
-    )
+    _use_render_data(panel, publication, data)
     view = panel.tab_map
     panel.on_update()
     overview_call = map_submission(1)
@@ -528,9 +538,7 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
 
     with (
         expect_view_calls(panel, "begin_render_shutdown"),
-        patch.object(
-            panel.tab_map, "show_error", wraps=panel.tab_map.show_error
-        ) as error,
+        forbid_calls(panel.tab_map, "show_error", "update_plot"),
     ):
         panel.cleanup()
         assert panel._native_render_shutdown_requested
@@ -547,8 +555,6 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
             panel._query_port.get_owned_operation(operation_id).phase
             is OwnedWorkPhase.CANCELLED
         )
-        panel.tab_map.update_plot.assert_not_called()
-        error.assert_not_called()
 
 
 def test_deferred_delete_fences_the_active_render_without_a_close_event(qapp):
@@ -558,7 +564,7 @@ def test_deferred_delete_fences_the_active_render_without_a_close_event(qapp):
     panel = render_panel(None)
     runtime = render_service(panel)
     _publish_eegnet_run(panel)
-    with patch("XBrainLab.ui.panels.visualization.panel.PythonThreadWorker.start"):
+    with queued_render(panel):
         panel.on_update()
     job = panel._saliency_render_job
     assert job is not None
@@ -603,19 +609,16 @@ def active_render(panel):
 
     observe_render_view(panel.tab_map)
     _publish_eegnet_run(panel)
-    with patch(
-        "XBrainLab.ui.panels.visualization.panel.PythonThreadWorker.start"
-    ) as start:
+    with queued_render(panel):
         panel.on_update()
-        start.assert_called_once()
-        job = panel._saliency_render_job
-        assert job is not None
+    job = panel._saliency_render_job
+    assert job is not None
+    with forbid_calls(PythonThreadWorker, "start"):
         try:
             yield panel, job, job.worker.signals
         finally:
             if panel._saliency_render_job is job:
                 job.worker.signals.finished.emit()
-            start.assert_called_once()
 
 
 def test_saliency_worker_ownership_lasts_until_finished_callback(
@@ -676,11 +679,8 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
 
     assert active.pending == active.request
 
-    with patch(
-        "XBrainLab.ui.panels.visualization.panel.PythonThreadWorker.start"
-    ) as restart:
+    with queued_render(panel):
         signals.finished.emit()
-        restart.assert_called_once()
     retry = panel._saliency_render_job
     assert retry is not None and retry.request == active.request
     assert retry.operation_id != operation_id
@@ -701,8 +701,8 @@ def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
     )
     signals.result.emit((active.request, publication, None))
 
-    panel.tab_map.update_plot.assert_called_once()
-    assert panel.tab_map.update_plot.call_args.args[0] is publication
+    [frame] = panel.tab_map.frames
+    assert frame.publication is publication
     assert not panel._saliency_render_cache
     assert active.discarded is False
 
@@ -830,15 +830,6 @@ def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
     assert panel.tab_map.error_label.isHidden()
 
 
-def _scalp_data():
-    return replace(
-        _render_data(),
-        channel_names=("C3", "C4", "Fz"),
-        channel_positions=((-0.04, 0, 0.08), (0.04, 0, 0.08), (0, 0.04, 0.08)),
-        saliency_by_class={0: np.ones((1, 3, 3))},
-    )
-
-
 def _select_recorded_3d_tab(panel, monkeypatch):
     """Exercise the real 3D worker without requiring an OpenGL display."""
     monkeypatch.setattr(
@@ -858,7 +849,7 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
     monkeypatch,
 ):
     def render(request):
-        return replace(render_publication(request), data=_scalp_data())
+        return replace(render_publication(request), data=scalp_data())
 
     panel = render_panel(qtbot, render=render)
     _publish_eegnet_run(panel)
@@ -899,26 +890,19 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 def test_shared_saliency_selector_drives_real_3d_worker(
     qtbot, monkeypatch, switch, local_saliency_meshes
 ):
-    def render(request):
-        return SaliencyRenderPublication(
-            request=request,
-            generation=publication.generation,
-            training_generation=1,
-            data=data,
-        )
-
-    panel = render_panel(qtbot, render=render)
+    panel = render_panel(qtbot)
     coverage = _covered_classes(("left", 1, "0"), ("right", 2, "1"))
     publication = publish_panel_state(
         panel,
         _visualization_result(_run_coverage(0, methods=(coverage,))),
     )
     data = replace(
-        _scalp_data(),
+        scalp_data(),
         saliency_by_class={"0": np.ones((1, 3, 3)), "1": np.full((1, 3, 3), 2.0)},
         class_map=((1, "left"), (2, "right")),
         event_ids={"left": 1, "right": 2},
     )
+    _use_render_data(panel, publication, data)
     rendered_keys = []
 
     process = Saliency3DEngine.process_data
@@ -1006,7 +990,7 @@ def _render_requests(qtbot, panel, data):
         )
 
     view = current_view(panel)
-    spy(view.update_plot).reset_mock()
+    view.frames.clear()
     fetch = spy(render_service(panel).get_saliency_render)
     fetch.side_effect = get_render
     panel.on_update()
@@ -1152,7 +1136,7 @@ class TestRefreshCombos:
             )
         ]
         assert _captions(panel.method_combo) == ["Gradient"]
-        rendered = spy(current_widget.update_plot).call_args.args[0]
+        rendered = current_widget.frames[-1].publication
         assert rendered.request.normalize is True
         assert rendered.data.normalized is True
         assert panel.method_combo.isEnabled()
@@ -1292,7 +1276,7 @@ class TestRefreshCombos:
         )
         requests = [call.args[0] for call in fetch.call_args_list]
         assert requests == [expected_request] * (1 if initial_normalize else 2)
-        rendered = spy(current_widget.update_plot).call_args.args[0]
+        rendered = current_widget.frames[-1].publication
         assert rendered.request.normalize is not initial_normalize
         assert rendered.data.normalized is not initial_normalize
 
@@ -1434,13 +1418,11 @@ def _assert_placeholder(panel, expected):
     """Exercise the real view while refusing any attempt to dispatch a render."""
     view = current_view(panel)
     with (
-        patch.object(panel._query_port, "begin_saliency_render") as begin,
-        patch.object(view, "update_plot") as plot,
+        forbid_calls(panel._query_port, "begin_saliency_render"),
+        forbid_calls(view, "update_plot"),
     ):
         panel.on_update()
 
-    begin.assert_not_called()
-    plot.assert_not_called()
     assert isinstance(view, SaliencyMapWidget)
     assert view.error_label.isVisibleTo(view)
     assert view.error_label.text() == expected
@@ -1560,15 +1542,13 @@ class TestOnUpdate:
         current_widget, requests = _render_requests(qtbot, panel, data)
         assert requests == [expected_request]
         assert current_widget._saliency_coverage == coverage
-        submit = spy(current_widget.update_plot)
-        submit.assert_called_once()
-        rendered, absolute = submit.call_args.args
+        [(rendered, absolute, options)] = current_widget.frames
         assert isinstance(rendered, SaliencyRenderPublication)
         assert rendered.request == expected_request
         assert rendered.generation == publication.generation
         assert rendered.training_generation == 8
         assert rendered.data == data
-        assert submit.call_args.kwargs == {
+        assert options == {
             "selected_label_key": None,
             "display_mode": "all",
         }
@@ -1610,10 +1590,10 @@ class TestOnUpdate:
             method="Gradient",
         )
         assert [call.args[0] for call in fetch.call_args_list] == [expected_request] * 5
-        plots = spy(current_widget.update_plot).call_args_list
-        operation_ids = {call.args[0].operation_id for call in plots}
+        plots = current_widget.frames
+        operation_ids = {frame.publication.operation_id for frame in plots}
         assert len(operation_ids) == 5
-        assert [call.args[1] for call in plots] == [
+        assert [frame.absolute for frame in plots] == [
             False,
             True,
             True,
@@ -1621,7 +1601,7 @@ class TestOnUpdate:
             False,
         ]
         normalized_publication = next(
-            call.args[0] for call in plots if call.args[0].request.normalize
+            frame.publication for frame in plots if frame.publication.request.normalize
         )
         assert normalized_publication.request.normalize is True
         assert normalized_publication.data.normalized is True
@@ -1647,16 +1627,14 @@ class TestOnUpdate:
             revision=publication.revision + 1,
         )
         assert panel._accept_application_publication(following)
-        spy(view.update_plot).reset_mock()
+        view.frames.clear()
         panel.on_update()
         wait_for_plot(qtbot, panel, view)
         assert [
             call.args[0].publication_generation
             for call in panel._query_port.get_saliency_render.call_args_list
         ] == [publication.generation, following.generation]
-        assert (
-            spy(view.update_plot).call_args.args[0].generation == following.generation
-        )
+        assert view.frames[-1].publication.generation == following.generation
 
     @pytest.mark.parametrize("stale_field", ["generation", "operation"])
     def test_stale_render_publication_is_rejected(

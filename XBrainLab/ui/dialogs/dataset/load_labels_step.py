@@ -29,6 +29,8 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     card,
     clear_layout,
     panel_header,
+    wizard_label,
+    wizard_row,
     wrapped_label,
 )
 
@@ -109,9 +111,9 @@ class LoadLabelsStep(QObject):
         self.label_detection_label = wrapped_label("")
         label_sources_layout.addWidget(self.label_detection_label)
         self._refresh_label_detection()
-        self.label_sources_label = QLabel(self._label_sources_status_text())
-        self.label_sources_label.setObjectName("DataImportStatusLabel")
-        self.label_sources_label.setWordWrap(True)
+        self.label_sources_label = wizard_label(
+            "StatusLabel", self._label_sources_status_text(), wrap=True
+        )
         label_sources_layout.addWidget(self.label_sources_label)
         self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
         self.label_source_rows_widget = QWidget()
@@ -270,14 +272,10 @@ class LoadLabelsStep(QObject):
         )
 
     def _source_scope_row(self, source: str) -> QFrame:
-        row = QFrame()
-        row.setObjectName("DataImportSourceScopeRow")
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(10)
-        source_label = QLabel(f"Label source: {source}")
-        source_label.setObjectName("DataImportSourceScopeText")
-        source_label.setWordWrap(True)
+        row, layout = wizard_row("SourceScopeRow", spacing=10, margins=(10, 6, 10, 6))
+        source_label = wizard_label(
+            "SourceScopeText", f"Label source: {source}", wrap=True
+        )
         source_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )

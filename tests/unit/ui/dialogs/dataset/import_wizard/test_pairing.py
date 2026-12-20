@@ -49,10 +49,7 @@ def test_pair_and_reopen_same_named_recordings(qtbot):
         "label_carrier_preview": [_onset_table(path, "TSV") for path in labels],
     }
     dialog = _make_dialog(
-        qtbot,
-        scan_result=scan,
-        preview=preview,
-        validation_decision=_validation_decision("safe"),
+        qtbot, scan, validation_decision=_validation_decision("safe"), **preview
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
     assert not dialog.next_button.isEnabled()
@@ -84,7 +81,7 @@ def test_pair_and_reopen_same_named_recordings(qtbot):
         for label, choice in choices["label_carrier_choices"].items()
     } == dict(zip(labels, eeg, strict=True))
 
-    restored = _make_dialog(qtbot, scan_result=scan, preview=preview, choices=choices)
+    restored = _make_dialog(qtbot, scan, choices=choices, **preview)
     assert [
         row.findChild(QComboBox).currentData()
         for row in restored.findChildren(QFrame, "DataImportPairingRow")
@@ -117,10 +114,11 @@ def _recipe_pairing_dialog(qtbot, tmp_path, label_names, *, pending=None):
         saved = merge_interpretation_choices(saved, pending)
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(eeg, carriers),
-        preview={"selected_eeg_files": eeg, "label_carrier_preview": plans},
+        _source_scan(eeg, carriers),
         choices=saved,
         validation_decision=_validation_decision("safe"),
+        selected_eeg_files=eeg,
+        label_carrier_preview=plans,
     )
     _show_step(dialog, "Match Labels")
 
@@ -199,18 +197,16 @@ def test_saved_target_outside_scope_requires_explicit_pairing(qtbot):
     old_target = "/excluded/run.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result={"eeg_files": [eeg], "label_carriers": [label]},
-        preview={
-            "selected_eeg_files": [eeg],
-            "label_carrier_preview": [
-                {
-                    "path": label,
-                    "selected_target_file": old_target,
-                    "selected_label_field": "label",
-                }
-            ],
-        },
+        {"eeg_files": [eeg], "label_carriers": [label]},
         choices={"label_carrier_choices": {label: {"target_file": old_target}}},
+        selected_eeg_files=[eeg],
+        label_carrier_preview=[
+            {
+                "path": label,
+                "selected_target_file": old_target,
+                "selected_label_field": "label",
+            }
+        ],
     )
     _show_step(dialog, "Match Labels")
     row = dialog.findChild(QFrame, "DataImportPairingRow")
@@ -231,23 +227,19 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
     labels = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
-            ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"], labels
-        ),
-        preview={
-            "label_carrier_preview": [
-                _mat_trials(
-                    path,
-                    label_candidates=["classlabel", "target"],
-                    anchor_candidates=["trial order", "cue_onset"],
-                    selected_label_field="",
-                    selected_anchor="cue_onset",
-                    role="external labels",
-                )
-                for path in labels
-            ],
-        },
+        _source_scan(["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"], labels),
         decision="needs_confirmation",
+        label_carrier_preview=[
+            _mat_trials(
+                path,
+                label_candidates=["classlabel", "target"],
+                anchor_candidates=["trial order", "cue_onset"],
+                selected_label_field="",
+                selected_anchor="cue_onset",
+                role="external labels",
+            )
+            for path in labels
+        ],
     )
     dialog.show()
     _show_step(dialog, "Match Labels")
@@ -343,9 +335,10 @@ def test_staged_recording_controls_pairing_and_metadata_without_a_full_preview(q
     first, last = "/eeg/first.fif", "/eeg/last.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([first, last], ["/labels/last.mat"]),
+        _source_scan([first, last], ["/labels/last.mat"]),
         choices={"selected_eeg_files": [last]},
-        preview={"source_selection": "1 selected file", "file_count": 1},
+        source_selection="1 selected file",
+        file_count=1,
     )
     assert list(dialog.match.pairing.selectors) == ["last.fif"]
     assert dialog.file_tree.recording_paths() == [last]
@@ -355,9 +348,9 @@ def test_explicit_empty_review_supersedes_staged_files_and_scan(qtbot):
     path = "/eeg/run.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([path], ["/labels/run.mat"]),
+        _source_scan([path], ["/labels/run.mat"]),
         choices={"selected_eeg_files": [path]},
-        preview={"selected_eeg_files": []},
+        selected_eeg_files=[],
     )
     assert not dialog.match.pairing.selectors
     assert not dialog.file_tree.recording_paths()

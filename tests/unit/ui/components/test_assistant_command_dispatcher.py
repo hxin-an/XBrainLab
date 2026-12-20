@@ -8,6 +8,7 @@ import pytest
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
 from tests.assistant_runtime import local_launch_spec
+from tests.unit.llm.examples import turn_request
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
@@ -193,12 +194,7 @@ def _dispatch_all(dispatcher: AssistantCommandDispatcher) -> dict[str, bool]:
     launch_spec = _launch_spec()
     return {
         "initialize": dispatcher.initialize(launch_spec),
-        "submit": dispatcher.submit(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-                text="inspect state",
-            )
-        ),
+        "submit": dispatcher.submit(turn_request("inspect state")),
         "stop": dispatcher.stop(),
         "set_model": dispatcher.set_model(launch_spec),
         "reset": dispatcher.reset(),
@@ -375,14 +371,8 @@ def test_queued_submit_exception_is_acknowledged_without_sys_excepthook(
         lambda _type, value, _traceback: uncaught.append(value),
     )
     dispatcher.bind(controller)
-    first = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-        text="first",
-    )
-    second = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-        text="second",
-    )
+    first = turn_request("first")
+    second = turn_request("second", generation=2, turn_id=2)
 
     try:
         assert dispatcher.submit(first) is True
@@ -408,10 +398,7 @@ def test_queued_submit_contains_hostile_exception_at_public_boundary(
     acknowledgements: list[AssistantTurnDeliveryAcknowledgement] = []
     dispatcher.turn_delivery_acknowledged.connect(acknowledgements.append)
     dispatcher.bind(controller)
-    request = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-        text="inspect state",
-    )
+    request = turn_request("inspect state")
 
     try:
         assert dispatcher.submit(request) is True

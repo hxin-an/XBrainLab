@@ -35,26 +35,24 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
     label_path = "/tmp/labels/A01T.mat"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(label_path),
-        preview={
-            "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "metadata_preview": [
-                _metadata("A01T.gdf", subject="A01", session="T", task="mi", run="01"),
-            ],
-            "label_carrier_preview": [
-                _mat_trials(
-                    label_path,
-                    label_candidates=["classlabel"],
-                    anchor_candidates=["768", "769"],
-                    selected_anchor="768",
-                    selected_target_event_codes=["768"],
-                    placement_method="eeg_event",
-                    role="class cue labels",
-                    label_row_count=288,
-                ),
-            ],
-        },
+        _gdf_scan(label_path),
         decision="safe",
+        selected_eeg_files=["/tmp/source/A01T.gdf"],
+        metadata_preview=[
+            _metadata("A01T.gdf", subject="A01", session="T", task="mi", run="01"),
+        ],
+        label_carrier_preview=[
+            _mat_trials(
+                label_path,
+                label_candidates=["classlabel"],
+                anchor_candidates=["768", "769"],
+                selected_anchor="768",
+                selected_target_event_codes=["768"],
+                placement_method="eeg_event",
+                role="class cue labels",
+                label_row_count=288,
+            ),
+        ],
     )
     _open_review(qtbot, dialog)
 
@@ -82,17 +80,13 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
 def _replacement_dialog(qtbot, kind, saved, current, recording, decision, **options):
     return _make_dialog(
         qtbot,
-        scan_result={
+        {
             "eeg_files": current if kind == "eeg_file" else [recording],
             "label_carriers": current if kind == "label_carrier" else [],
         },
-        preview={
-            "recipe_reload_summary": {
-                f"{kind}_remap_options": _remap_options(saved, current)
-            }
-        },
         validation_decision=decision,
         **options,
+        recipe_reload_summary={f"{kind}_remap_options": _remap_options(saved, current)},
     )
 
 
@@ -125,14 +119,14 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
     )
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview=_left_hand_preview(selected_eeg_files=["/tmp/source/A01T.gdf"]),
+        _gdf_scan(),
         validation_decision=_single_issue(
             "safe",
             "Review Metadata",
             "Optional session values were inferred from the selected EEG files.",
             severity="warning",
         ),
+        **_left_hand_preview(selected_eeg_files=["/tmp/source/A01T.gdf"]),
     )
     dialog.resize(width, 640)
     _show_step(dialog, "Review and Import", show=True)
@@ -199,12 +193,10 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_summary(qtbot):
 def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "recipe_reload_summary": {"message": _REAPPLIED_RECIPE},
-        },
+        _gdf_scan(),
         decision="safe",
+        selected_eeg_files=["/tmp/source/A01T.gdf"],
+        recipe_reload_summary={"message": _REAPPLIED_RECIPE},
     )
     dialog.resize(700, 700)
     _show_step(dialog, "Review and Import", show=True)
@@ -373,18 +365,7 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
     new_events = "/tmp/source/sub-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([first_eeg, second_eeg], [new_events]),
-        preview={
-            "recipe_reload_summary": {
-                "message": "Saved recipe choices require replacement files.",
-                "eeg_file_remap_options": _remap_options(
-                    [old_eeg], [first_eeg, second_eeg]
-                ),
-                "label_carrier_remap_options": _remap_options(
-                    [old_events], [new_events]
-                ),
-            },
-        },
+        _source_scan([first_eeg, second_eeg], [new_events]),
         validation_decision={
             "decision": "blocked",
             "blocked_reasons": [
@@ -403,6 +384,13 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
                     severity="blocked",
                 ),
             ],
+        },
+        recipe_reload_summary={
+            "message": "Saved recipe choices require replacement files.",
+            "eeg_file_remap_options": _remap_options(
+                [old_eeg], [first_eeg, second_eeg]
+            ),
+            "label_carrier_remap_options": _remap_options([old_events], [new_events]),
         },
     )
     dialog.resize(1040, 820)

@@ -81,18 +81,16 @@ def _timed_labels(
 def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    _event("769", 48),
-                ],
-                "not_used_events": [
-                    _event("768", 48),
-                ],
-            },
-        },
+        _gdf_scan(),
         decision="needs_confirmation",
+        internal_event_preview={
+            "candidate_label_events": [
+                _event("769", 48),
+            ],
+            "not_used_events": [
+                _event("768", 48),
+            ],
+        },
     )
     dialog.resize(752, 720)
     dialog.show()
@@ -630,29 +628,9 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
     paths = {name: f"/tmp/source/{name}.mat" for name in codes}
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             [f"/tmp/source/{name}.gdf" for name in codes], list(paths.values())
         ),
-        preview={
-            "label_carrier_preview": [
-                _mat_trials(
-                    paths[name],
-                    target_file=f"{name}.gdf",
-                    label_candidates=["classlabel", "category"],
-                    selected_anchor="trial order" if saved else code,
-                    selected_target_event_codes=[] if saved else [code],
-                    label_row_count=2,
-                    placement_method="eeg_event",
-                    role="external labels",
-                )
-                for name, code in codes.items()
-            ],
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    _event(code, 2, use_as="Class label") for code in codes.values()
-                ],
-            },
-        },
         choices={
             "label_carrier_choices": {
                 paths[name]: {"anchor": code, "target_event_codes": [code]}
@@ -662,6 +640,24 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
         if saved
         else {},
         decision="needs_confirmation",
+        label_carrier_preview=[
+            _mat_trials(
+                paths[name],
+                target_file=f"{name}.gdf",
+                label_candidates=["classlabel", "category"],
+                selected_anchor="trial order" if saved else code,
+                selected_target_event_codes=[] if saved else [code],
+                label_row_count=2,
+                placement_method="eeg_event",
+                role="external labels",
+            )
+            for name, code in codes.items()
+        ],
+        internal_event_preview={
+            "candidate_label_events": [
+                _event(code, 2, use_as="Class label") for code in codes.values()
+            ],
+        },
     )
     choices = dialog.get_result()["choices"].get("label_carrier_choices", {})
     for name, code in codes.items():
@@ -691,24 +687,22 @@ def test_repeated_event_code_keeps_first_evidence_before_display_sort(qtbot):
     path = "/tmp/source/A01T.mat"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(path),
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": path,
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "769",
-                    "placement_method": "eeg_event",
-                    "label_row_count": 3,
-                }
+        _gdf_scan(path),
+        label_carrier_preview=[
+            {
+                "path": path,
+                "selected_label_field": "classlabel",
+                "selected_anchor": "769",
+                "placement_method": "eeg_event",
+                "label_row_count": 3,
+            }
+        ],
+        internal_event_preview={
+            "not_used_events": [{"code": "769", "event_count": 3}],
+            "candidate_label_events": [
+                _event("769", 55, use_as="Class label"),
+                {"event_code": "770", "use_as": "Class label"},
             ],
-            "internal_event_preview": {
-                "not_used_events": [{"code": "769", "event_count": 3}],
-                "candidate_label_events": [
-                    _event("769", 55, use_as="Class label"),
-                    {"event_code": "770", "use_as": "Class label"},
-                ],
-            },
         },
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
@@ -740,26 +734,22 @@ def test_removing_carrier_updates_inferred_targets_and_label_row_count(qtbot):
     paths = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
-            [path.replace(".mat", ".gdf") for path in paths], paths
-        ),
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": path,
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "label_row_count": "2",
-                    "placement_method": "eeg_event",
-                }
-                for path in paths
-            ],
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    {"code": code, "event_count": 2, "use_as": "Class label"}
-                    for code in ("769", "770")
-                ]
-            },
+        _source_scan([path.replace(".mat", ".gdf") for path in paths], paths),
+        label_carrier_preview=[
+            {
+                "path": path,
+                "selected_label_field": "classlabel",
+                "selected_anchor": "trial order",
+                "label_row_count": "2",
+                "placement_method": "eeg_event",
+            }
+            for path in paths
+        ],
+        internal_event_preview={
+            "candidate_label_events": [
+                {"code": code, "event_count": 2, "use_as": "Class label"}
+                for code in ("769", "770")
+            ]
         },
     )
     _show_step(dialog, "Load Labels")

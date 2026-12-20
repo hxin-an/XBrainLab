@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.components.presentation import ElidingLabel
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import wizard_label
 
 _ROLE_CHOICES = (
     ("Choose role", ""),
@@ -120,9 +121,7 @@ class EventValueDecisionEditor(QWidget):
             return
 
         self.setVisible(True)
-        title = QLabel("Event value decisions")
-        title.setObjectName("DataImportSubsectionTitle")
-        self._layout.addWidget(title)
+        self._layout.addWidget(wizard_label("SubsectionTitle", "Event value decisions"))
 
         headers = (
             "Label value",
@@ -139,8 +138,7 @@ class EventValueDecisionEditor(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(7)
         for column, header in enumerate(headers):
-            label = QLabel(header)
-            label.setObjectName("DataImportPairingHeaderLabel")
+            label = wizard_label("PairingHeaderLabel", header)
             grid.addWidget(label, 0, column)
             if column >= 4:
                 self._advanced_widgets.append(label)

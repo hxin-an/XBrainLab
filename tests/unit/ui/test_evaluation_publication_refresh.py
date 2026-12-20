@@ -50,6 +50,8 @@ def _publication(
     generation: int,
     revision: int,
     evaluation_marker: int | None = None,
+    split_specification_fingerprint: str = "split-specification-sha256",
+    split_epoch_revision: int = 3,
     last_error: ErrorSnapshot | None = None,
     progress_message: str | None = None,
     terminal_outcome: TrainingTerminalOutcome | None = None,
@@ -68,8 +70,8 @@ def _publication(
         initial.state,
         dataset=replace(
             initial.state.dataset,
-            split_specification_fingerprint="split-specification-sha256",
-            split_epoch_revision=3,
+            split_specification_fingerprint=split_specification_fingerprint,
+            split_epoch_revision=split_epoch_revision,
         ),
         training=replace(
             initial.state.training,
@@ -328,32 +330,11 @@ def test_evaluation_renders_once_for_one_new_application_revision(
         assert panel.model_combo.count() == 0
 
 
-@pytest.mark.parametrize(
-    "change",
-    [{"split_specification_fingerprint": "other-split"}, {"split_epoch_revision": 4}],
-)
-def test_evaluation_requeries_when_only_saved_split_changes(qtbot, change):
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    newer = _publication(generation=5, revision=5, evaluation_marker=4)
-    port.publication = replace(
-        newer,
-        state=replace(newer.state, dataset=replace(newer.state.dataset, **change)),
-    )
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: panel._last_application_revision == 5)
-    assert port.query_calls == 2
-
-
 def _assert_unchanged_evaluation(qtbot, port, **changes):
     panel = _panel(qtbot, port)
     panel.update_panel()
     renders = _track_updates(panel, port)
-    port.publication = _publication(
-        generation=5, revision=5, evaluation_marker=4, **changes
-    )
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    port.publish(_publication(generation=5, revision=5, evaluation_marker=4, **changes))
     qtbot.wait(25)
     assert renders == []
     assert panel._last_application_revision == 5
@@ -414,6 +395,8 @@ def test_evaluation_ignores_progress_only_application_revision(qtbot) -> None:
 @pytest.mark.parametrize(
     "change",
     [
+        {"split_specification_fingerprint": "other-split"},
+        {"split_epoch_revision": 4},
         {"model_params": {"dropout": 0.5}},
         {"training_boundary_generation": 4},
         {"trainer_identity": "trainer-2"},
@@ -424,14 +407,12 @@ def test_evaluation_ignores_progress_only_application_revision(qtbot) -> None:
         },
     ],
 )
-def test_evaluation_reloads_catalog_for_changed_training_state(qtbot, change):
+def test_evaluation_reloads_catalog_for_split_or_training_change(qtbot, change):
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
-    port.publication = _publication(
-        generation=5, revision=5, evaluation_marker=4, **change
-    )
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    newer = _publication(generation=5, revision=5, evaluation_marker=4, **change)
+    port.publish(newer)
     qtbot.waitUntil(lambda: panel._last_application_revision == 5)
     assert port.query_calls == 2
 
@@ -461,15 +442,16 @@ def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) 
 
     renders: list[int] = []
     panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
-        trainer_identity=run.trainer_id,
-        training_boundary_generation=4,
-        post_training_saliency=running,
+    port.publish(
+        _publication(
+            generation=5,
+            revision=5,
+            evaluation_marker=4,
+            trainer_identity=run.trainer_id,
+            training_boundary_generation=4,
+            post_training_saliency=running,
+        )
     )
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
     qtbot.wait(25)
 
     assert renders == []
@@ -479,15 +461,16 @@ def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) 
         generation=1,
         phase=PostTrainingSaliencyPhase.SUCCEEDED,
     )
-    port.publication = _publication(
-        generation=6,
-        revision=6,
-        evaluation_marker=4,
-        trainer_identity=run.trainer_id,
-        training_boundary_generation=5,
-        post_training_saliency=succeeded,
+    port.publish(
+        _publication(
+            generation=6,
+            revision=6,
+            evaluation_marker=4,
+            trainer_identity=run.trainer_id,
+            training_boundary_generation=5,
+            post_training_saliency=succeeded,
+        )
     )
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
 
     qtbot.waitUntil(lambda: renders == [6])
 
@@ -551,41 +534,38 @@ def test_evaluation_model_summary_request_uses_latest_semantic_no_op_generation(
 def test_evaluation_keeps_transient_progress_out_of_render_refresh(qtbot) -> None:
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
-    panel.update_panel = MagicMock()
+    panel.update_panel = lambda: pytest.fail("unexpected refresh")
 
     port.notify("training_updated")
 
     assert not panel._application_render_ledger.timer.isActive()
-    panel.update_panel.assert_not_called()
 
 
 def test_evaluation_close_unsubscribes_publication_safely(qtbot) -> None:
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
-    panel.update_panel = MagicMock()
+    panel.update_panel = lambda: pytest.fail("unexpected refresh")
 
     panel.close()
     panel.cleanup()
     port.publish(_publication(generation=5, revision=5))
 
     assert port.unsubscribe_calls == 1
-    panel.update_panel.assert_not_called()
 
 
 def test_evaluation_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
-    panel.update_panel = MagicMock()
-    panel.matrix_widget.cleanup = MagicMock()
-    panel.bar_chart.cleanup = MagicMock()
+    panel.update_panel = lambda: pytest.fail("unexpected refresh")
+    panel.matrix_widget.cleanup = MagicMock(wraps=panel.matrix_widget.cleanup)
+    panel.bar_chart.cleanup = MagicMock(wraps=panel.bar_chart.cleanup)
     port.publish(_publication(generation=5, revision=5))
     assert panel._application_render_ledger.timer.isActive()
     panel.cleanup()
     qtbot.wait(25)
 
     assert not panel._application_render_ledger.timer.isActive()
-    panel.update_panel.assert_not_called()
     panel.matrix_widget.cleanup.assert_called_once_with()
     panel.bar_chart.cleanup.assert_called_once_with()
 

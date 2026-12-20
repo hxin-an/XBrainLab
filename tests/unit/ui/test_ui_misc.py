@@ -297,51 +297,33 @@ class TestDatasetActionHandler:
             "selected_eeg_files": ["/mnt/a/sub-01.fif", "/tmp/b/sub-02.fif"],
         }
 
-    def test_remove_files_uses_backend_capability_before_confirm(self, handler):
+    @pytest.mark.parametrize(
+        ("action", "reason"),
+        [
+            ("remove", "removing files"),
+            ("batch", "updating metadata"),
+        ],
+    )
+    def test_dataset_edit_checks_capability_before_prompt(
+        self, handler, action, reason, modal_alerts, monkeypatch
+    ):
         handler.panel.application_runtime = (
             application_capabilities.ApplicationUiRuntime(Study())
         )
-
-        with (
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.ask_confirmation"
-            ) as mock_confirmation,
-        ):
-            handler._remove_files(
-                DatasetTableSelection(
-                    publication_generation=1,
-                    canonical_paths=(
-                        "/data/row-0.fif",
-                        "/data/row-1.fif",
-                    ),
-                )
-            )
-
-        mock_confirmation.assert_not_called()
-        mock_mb.assert_called_once()
-        assert "Load raw data before removing files." in mock_mb.call_args.args[2]
-
-    def test_batch_set_uses_backend_capability_before_prompt(self, handler):
-        handler.panel.application_runtime = (
-            application_capabilities.ApplicationUiRuntime(Study())
+        monkeypatch.setattr(
+            "PyQt6.QtWidgets.QInputDialog.getText",
+            lambda *a, **kw: pytest.fail("unexpected metadata prompt"),
         )
-
-        with (
-            patch("XBrainLab.ui.panels.dataset.actions.QInputDialog") as mock_input,
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
-        ):
-            handler._batch_set(
-                DatasetTableSelection(
-                    publication_generation=1,
-                    canonical_paths=("/data/row-0.fif",),
-                ),
-                "Session",
-            )
-
-        mock_input.getText.assert_not_called()
-        mock_mb.assert_called_once()
-        assert "Load raw data before updating metadata." in (mock_mb.call_args.args[2])
+        selection = DatasetTableSelection(
+            publication_generation=1,
+            canonical_paths=("/data/row-0.fif", "/data/row-1.fif"),
+        )
+        if action == "remove":
+            handler._remove_files(selection)
+        else:
+            handler._batch_set(selection, "Session")
+        [alert] = modal_alerts
+        assert f"Load raw data before {reason}." in alert[3]
 
 
 def test_topographic_view_without_montage_explains_missing_positions(qtbot):

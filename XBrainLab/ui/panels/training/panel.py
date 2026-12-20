@@ -119,9 +119,6 @@ class TrainingPanel(BasePanel):
         self._query_port = query_port
         self._action_port = action_port
         self._transient_port = transient_port
-        self._last_training_publication_signature: (
-            _TrainingPublicationSignature | None
-        ) = None
         self._rendered_training_running: bool | None = None
         self._rendered_terminal_outcome: TrainingTerminalOutcome | None = None
 
@@ -154,10 +151,7 @@ class TrainingPanel(BasePanel):
     ) -> bool:
         previous = self._application_view_publication
         self._application_view_publication = publication
-        if (
-            self._training_publication_signature(publication)
-            != self._last_training_publication_signature
-        ):
+        if self._projection_changed(publication):
             return False
         # Saliency can block a new run without changing the history or plots.
         if (
@@ -172,16 +166,8 @@ class TrainingPanel(BasePanel):
             self.sidebar.check_ready_to_train(publication=publication)
         return True
 
-    def _commit_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._last_training_publication_signature = (
-            self._training_publication_signature(publication)
-        )
-
     @staticmethod
-    def _training_publication_signature(
+    def _publication_signature(
         publication: ApplicationViewPublication,
     ) -> _TrainingPublicationSignature:
         """Project one publication onto state that Training actually renders."""

@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from PyQt6.QtCore import QCoreApplication, QThread
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QStatusBar, QWidget
 
 from tests.import_probe import run_import_probe
 from XBrainLab.llm.agent.ui_handoff import (
@@ -290,22 +290,18 @@ class _DeferredMainWindow:
     def __init__(self) -> None:
         self.callbacks: dict[int, list[Any]] = defaultdict(list)
         self.navigation_calls: list[int] = []
-        self.status_bar = MagicMock()
+        self.status_bar = QStatusBar()
+        self.opened: list[str] = []
+
+        def open_settings(name):
+            self.opened.append(name)
+            return InteractionOutcome.completed(f"{name} settings opened.")
+
         self.preprocess_panel = SimpleNamespace(
-            sidebar=SimpleNamespace(
-                open_epoching=MagicMock(
-                    return_value=InteractionOutcome.completed("Epoch settings opened.")
-                )
-            )
+            sidebar=SimpleNamespace(open_epoching=lambda: open_settings("Epoch"))
         )
         self.training_panel = SimpleNamespace(
-            sidebar=SimpleNamespace(
-                split_data=MagicMock(
-                    return_value=InteractionOutcome.completed(
-                        "Dataset settings opened."
-                    )
-                )
-            )
+            sidebar=SimpleNamespace(split_data=lambda: open_settings("Dataset"))
         )
 
     def switch_page(self, index: int, *, on_ready=None, on_failed=None) -> bool:
@@ -318,7 +314,9 @@ class _DeferredMainWindow:
         return self.status_bar
 
 
-def test_handoff_first_open_completes_surface_through_public_ready_callback() -> None:
+def test_handoff_first_open_completes_surface_through_public_ready_callback(
+    qapp,
+) -> None:
     window = _DeferredMainWindow()
     host = WorkflowUiHandoffHost(window)
 
@@ -331,18 +329,22 @@ def test_handoff_first_open_completes_surface_through_public_ready_callback() ->
 
     assert outcome.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
     assert host.active_request is not None
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
+    assert not window.opened
     assert window.navigation_calls == [1]
     assert len(window.callbacks[1]) == 1
+    messages = []
+    window.statusBar().messageChanged.connect(messages.append)
 
     window.callbacks[1][0](window.preprocess_panel)
     window.callbacks[1][0](window.preprocess_panel)
 
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
+    assert window.opened == ["Epoch"]
+    assert "Opened Preprocess panel." in messages
+    assert window.statusBar().currentMessage() == "Epoch settings opened."
     assert host.active_request is None
 
 
-def test_abandon_and_new_handoff_invalidate_stale_first_open_callback() -> None:
+def test_abandon_and_new_handoff_invalidate_stale_first_open_callback(qapp) -> None:
     window = _DeferredMainWindow()
     host = WorkflowUiHandoffHost(window)
 
@@ -353,13 +355,15 @@ def test_abandon_and_new_handoff_invalidate_stale_first_open_callback() -> None:
     current_callback = window.callbacks[2][0]
 
     assert window.navigation_calls == [1, 2]
+    pending = window.statusBar().currentMessage()
     stale_callback(window.preprocess_panel)
     stale_callback(window.preprocess_panel)
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
+    assert not window.opened
 
     host.abandon_active()
     current_callback(window.training_panel)
-    window.training_panel.sidebar.split_data.assert_not_called()
+    assert not window.opened
+    assert window.statusBar().currentMessage() == pending
 
 
 def test_cold_training_import_keeps_navigation_live_until_model_selection_is_ready():

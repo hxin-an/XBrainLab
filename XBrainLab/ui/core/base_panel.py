@@ -48,6 +48,7 @@ class BasePanel(QWidget):
             if isinstance(publication_port, ApplicationUiRuntime)
             else ApplicationUiRuntime.for_study(study)
         )
+        self._last_rendered_signature: object = None
         self._bridges: list[QtObserverBridge] = []
         self._reset_publication_renderer()
 
@@ -126,7 +127,16 @@ class BasePanel(QWidget):
     def _commit_application_publication(
         self, publication: ApplicationViewPublication
     ) -> None:
-        """Panels with selective refresh record their rendered projection here."""
+        """Only the ledger commits a projection after a successful render."""
+        self._last_rendered_signature = self._publication_signature(publication)
+
+    @staticmethod
+    def _publication_signature(publication: ApplicationViewPublication) -> object:
+        """Panels with selective refresh project only their displayed fields."""
+        return None
+
+    def _projection_changed(self, publication: ApplicationViewPublication) -> bool:
+        return self._publication_signature(publication) != self._last_rendered_signature
 
     def _panel_columns(
         self, *, margin: int = 20, vertical_margin: int = 20, spacing: int = 10

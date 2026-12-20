@@ -20,7 +20,6 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -38,6 +37,7 @@ from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import (
     checkbox_stylesheet,
+    dialog_scroll_area,
     normalize_dialog_button_box,
 )
 from XBrainLab.ui.dialogs.preprocess.common import create_preprocess_switch
@@ -236,12 +236,7 @@ class EpochingDialog(BaseDialog):
         content_layout.setSpacing(8)
         content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        scroll = QScrollArea()
-        scroll.setObjectName("EpochDialogContentScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll = dialog_scroll_area("EpochDialogContentScroll")
         scroll.setWidget(content)
         self.content_scroll = scroll
 

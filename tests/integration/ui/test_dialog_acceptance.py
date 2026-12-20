@@ -89,15 +89,41 @@ def _admitted_epoch_context(events, hint=None, *, sfreq=None):
     )
 
 
-def test_epoching_dialog_accepts_selected_event_and_baseline_toggle(qtbot):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context({"left": 1, "right": 2}),
+def _show_epoch(qtbot, context):
+    dialog = EpochingDialog(None, epoch_context=context)
+    _show_dialog(qtbot, dialog)
+    assert dialog.event_list is not None
+    assert dialog.tmin_spin is not None
+    assert dialog.tmax_spin is not None
+    assert dialog.baseline_check is not None
+    assert dialog.create_button is not None
+    return dialog
+
+
+def _bids_context(
+    events, class_map, count, shortest, longest, *, field="trial_type", sfreq=None
+):
+    known = count if shortest is not None else 0
+    return _admitted_epoch_context(
+        events,
+        {
+            "source": "BIDS events.tsv",
+            "placement_method": "interval",
+            "label_field": field,
+            "time_field": "onset",
+            "duration_field": "duration",
+            "duration_stats": {"numeric_count": known, "min": shortest, "max": longest},
+            "class_map": class_map,
+            "placement_event_count": count,
+            "unknown_duration_count": count - known,
+        },
+        sfreq=sfreq,
     )
 
-    _show_dialog(qtbot, dialog)
 
-    assert dialog.event_list is not None
+def test_epoching_dialog_accepts_selected_event_and_baseline_toggle(qtbot):
+    dialog = _show_epoch(qtbot, _admitted_epoch_context({"left": 1, "right": 2}))
+
     for row in range(dialog.event_list.rowCount()):
         check_item = dialog.event_list.item(row, 0)
         event_item = dialog.event_list.item(row, 1)
@@ -108,9 +134,6 @@ def test_epoching_dialog_accepts_selected_event_and_baseline_toggle(qtbot):
             if event_item.text() == "left"
             else Qt.CheckState.Unchecked
         )
-    assert dialog.baseline_check is not None
-    assert dialog.tmin_spin is not None
-    assert dialog.tmax_spin is not None
     dialog.baseline_check.setChecked(False)
     dialog.tmin_spin.setValue(-0.1)
     dialog.tmax_spin.setValue(0.8)
@@ -122,25 +145,16 @@ def test_epoching_dialog_accepts_selected_event_and_baseline_toggle(qtbot):
 
 
 def test_epoching_dialog_uses_import_interval_defaults(qtbot):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context(
+    dialog = _show_epoch(
+        qtbot,
+        _bids_context(
             {"Left hand": 1, "Right hand": 2, "Artifact": 99},
-            {
-                "source": "BIDS events.tsv",
-                "placement_method": "interval",
-                "label_field": "trial_type",
-                "time_field": "onset",
-                "duration_field": "duration",
-                "duration_stats": {"numeric_count": 288, "min": 0.5, "max": 1.25},
-                "class_map": {"left": "Left hand", "right": "Right hand"},
-                "placement_event_count": 288,
-                "unknown_duration_count": 0,
-            },
+            {"left": "Left hand", "right": "Right hand"},
+            288,
+            0.5,
+            1.25,
         ),
     )
-
-    _show_dialog(qtbot, dialog)
 
     visible_text = _visible_text(dialog)
     assert "BIDS events from import" in visible_text
@@ -150,10 +164,6 @@ def test_epoching_dialog_uses_import_interval_defaults(qtbot):
     assert "Event onset" not in visible_text
     assert "Window mode" in visible_text
     assert "Fixed to largest duration" in visible_text
-    assert dialog.tmin_spin is not None
-    assert dialog.tmax_spin is not None
-    assert dialog.baseline_check is not None
-    assert dialog.event_list is not None
     assert dialog.tmin_spin.value() == 0.0
     assert dialog.tmax_spin.value() == 1.25
     assert dialog.baseline_check.isChecked() is False
@@ -170,25 +180,17 @@ def test_epoching_dialog_uses_import_interval_defaults(qtbot):
 def test_epoching_dialog_shows_effective_event_locked_timing_and_separate_baseline(
     qtbot,
 ):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context(
+    dialog = _show_epoch(
+        qtbot,
+        _bids_context(
             {"TARGET": 1, "NON TARGET": 2},
-            {
-                "source": "BIDS events.tsv",
-                "placement_method": "interval",
-                "label_field": "value",
-                "time_field": "onset",
-                "duration_field": "duration",
-                "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-                "class_map": {"target": "TARGET", "standard": "NON TARGET"},
-                "placement_event_count": 2,
-                "unknown_duration_count": 2,
-            },
+            {"target": "TARGET", "standard": "NON TARGET"},
+            2,
+            None,
+            None,
+            field="value",
         ),
     )
-
-    _show_dialog(qtbot, dialog)
 
     visible_text = _visible_text(dialog)
     import_card = dialog.findChild(QFrame, "EpochImportHintCard")
@@ -265,9 +267,9 @@ def test_epoching_dialog_names_import_timing_fields_by_placement(
     unexpected_labels,
 ):
     """Only actionable imported timing fields belong in the epoch setup card."""
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context(
+    dialog = _show_epoch(
+        qtbot,
+        _admitted_epoch_context(
             {"Left hand": 1, "Right hand": 2},
             {
                 "source": "Loaded label files",
@@ -281,8 +283,6 @@ def test_epoching_dialog_names_import_timing_fields_by_placement(
         ),
     )
 
-    _show_dialog(qtbot, dialog)
-
     visible_text = _visible_text(dialog)
     assert "Imported event setup" in visible_text
     assert dialog.handoff_label is None
@@ -294,9 +294,9 @@ def test_epoching_dialog_names_import_timing_fields_by_placement(
 
 
 def test_epoching_baseline_validation_reacts_without_waiting_for_accept(qtbot):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context(
+    dialog = _show_epoch(
+        qtbot,
+        _admitted_epoch_context(
             {"left": 1},
             {
                 "source": "Labels inside EEG files",
@@ -308,14 +308,10 @@ def test_epoching_baseline_validation_reacts_without_waiting_for_accept(qtbot):
             },
         ),
     )
-    _show_dialog(qtbot, dialog)
 
-    assert dialog.baseline_check is not None
     assert dialog.b_min_spin is not None
     assert dialog.b_max_spin is not None
-    assert dialog.tmin_spin is not None
     assert dialog.baseline_error_label is not None
-    assert dialog.create_button is not None
     dialog.baseline_check.setChecked(True)
 
     dialog.b_min_spin.setValue(0.2)
@@ -352,17 +348,12 @@ def test_epoching_baseline_boundaries_match_live_and_accept_validation(
     baseline_max,
     expected_error,
 ):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context({"left": 1}),
-    )
-    _show_dialog(qtbot, dialog)
+    dialog = _show_epoch(qtbot, _admitted_epoch_context({"left": 1}))
 
     assert dialog.baseline_check is not None
     assert dialog.b_min_spin is not None
     assert dialog.b_max_spin is not None
     assert dialog.baseline_error_label is not None
-    assert dialog.create_button is not None
     dialog.baseline_check.setChecked(True)
     dialog.b_min_spin.setValue(baseline_min)
     dialog.b_max_spin.setValue(baseline_max)
@@ -486,13 +477,8 @@ def test_epoching_live_and_accept_share_event_and_window_validation(
             "recommended_events": ["left"],
         },
     )
-    dialog = EpochingDialog(None, epoch_context=context)
-    _show_dialog(qtbot, dialog)
+    dialog = _show_epoch(qtbot, context)
 
-    assert dialog.event_list is not None
-    assert dialog.tmin_spin is not None
-    assert dialog.tmax_spin is not None
-    assert dialog.create_button is not None
     if case == "events":
         event = dialog.event_list.item(0, 0)
         assert event is not None
@@ -572,11 +558,7 @@ def test_epoching_internal_event_hint_does_not_clip_dialog_at_compact_width(qtbo
 
 
 def test_epoching_short_window_note_is_model_neutral(qtbot):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context({"left": 1}),
-    )
-    _show_dialog(qtbot, dialog)
+    dialog = _show_epoch(qtbot, _admitted_epoch_context({"left": 1}))
 
     assert dialog.tmin_spin is not None
     assert dialog.tmax_spin is not None
@@ -596,25 +578,17 @@ def test_epoching_short_window_note_is_model_neutral(qtbot):
 def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
     qtbot,
 ):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context(
+    dialog = _show_epoch(
+        qtbot,
+        _bids_context(
             {"left": 1, "right": 2},
-            {
-                "source": "BIDS events.tsv",
-                "placement_method": "interval",
-                "label_field": "trial_type",
-                "time_field": "onset",
-                "duration_field": "duration",
-                "duration_stats": {"numeric_count": 2, "min": 0.25, "max": 12.0},
-                "class_map": {"left": "left", "right": "right"},
-                "placement_event_count": 2,
-                "unknown_duration_count": 0,
-            },
+            {"left": "left", "right": "right"},
+            2,
+            0.25,
+            12.0,
             sfreq=100.0,
         ),
     )
-    _show_dialog(qtbot, dialog)
 
     requirement = dialog.confirmation_requirement
     assert requirement is not None
@@ -639,7 +613,6 @@ def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
 
     dialog.confirmation_check.setChecked(True)
     initial_receipt = requirement["receipt"]
-    assert dialog.tmax_spin is not None
     dialog.tmax_spin.setValue(10.0)
     assert dialog.confirmation_check.isChecked() is False
     assert dialog.confirmation_requirement is not None
@@ -647,7 +620,6 @@ def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
 
     window_receipt = dialog.confirmation_requirement["receipt"]
     dialog.confirmation_check.setChecked(True)
-    assert dialog.event_list is not None
     for row in range(dialog.event_list.rowCount()):
         event_item = dialog.event_list.item(row, 1)
         check_item = dialog.event_list.item(row, 0)
@@ -673,25 +645,11 @@ def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
 
 
 def test_epoching_dialog_preserves_sample_aligned_bids_tmax_precision(qtbot):
-    context = _admitted_epoch_context(
-        {"late_event": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
-            "class_map": {"late_event": "late_event"},
-            "placement_event_count": 1,
-            "unknown_duration_count": 0,
-        },
-        sfreq=250.0,
+    context = _bids_context(
+        {"late_event": 1}, {"late_event": "late_event"}, 1, 0.5, 0.5, sfreq=250.0
     )
-    dialog = EpochingDialog(None, epoch_context=context)
-    _show_dialog(qtbot, dialog)
+    dialog = _show_epoch(qtbot, context)
 
-    assert dialog.tmax_spin is not None
     assert dialog.duration_label is not None
     assert context["suggested_t_max"] == 0.496
     assert dialog.tmax_spin.value() == 0.496
@@ -699,9 +657,9 @@ def test_epoching_dialog_preserves_sample_aligned_bids_tmax_precision(qtbot):
 
 
 def test_epoching_dialog_uses_card_sections_not_groupbox_legends(qtbot):
-    dialog = EpochingDialog(
-        None,
-        epoch_context=_admitted_epoch_context(
+    dialog = _show_epoch(
+        qtbot,
+        _admitted_epoch_context(
             {"Left hand": 1, "Right hand": 2},
             {
                 "source": "Labels inside EEG files",
@@ -710,8 +668,6 @@ def test_epoching_dialog_uses_card_sections_not_groupbox_legends(qtbot):
             },
         ),
     )
-
-    _show_dialog(qtbot, dialog)
 
     assert dialog.findChildren(QGroupBox) == []
 

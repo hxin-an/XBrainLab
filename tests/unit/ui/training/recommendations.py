@@ -11,9 +11,9 @@ from XBrainLab.backend.application.training_recommendation import (
 def recommendation(
     fingerprint: str,
     *,
-    epochs: int,
-    batch_size: int,
-    learning_rate: float,
+    epochs: int = 50,
+    batch_size: int = 32,
+    learning_rate: float = 0.001,
     optimizer: str = "Adam",
     evaluation_strategy: str = "Best validation loss",
     warnings: tuple[str, ...] = (

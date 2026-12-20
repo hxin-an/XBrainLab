@@ -19,6 +19,8 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
     list_preview,
     pairing_header_label,
     prepare_table_combo,
+    wizard_label,
+    wizard_row,
 )
 
 
@@ -38,9 +40,7 @@ class PairingView:
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
-        self.summary = QLabel()
-        self.summary.setObjectName("DataImportPairingSummary")
-        self.summary.setWordWrap(True)
+        self.summary = wizard_label("PairingSummary", wrap=True)
         header.addWidget(self.summary, stretch=1)
         layout.addLayout(header)
 
@@ -98,11 +98,7 @@ class PairingView:
         self._layout.addWidget(self._notice)
 
     def _pairing_header_row(self) -> QFrame:
-        header = QFrame()
-        header.setObjectName("DataImportPairingHeader")
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(10, 2, 10, 2)
-        layout.setSpacing(10)
+        header, layout = wizard_row("PairingHeader", spacing=10, margins=(10, 2, 10, 2))
         layout.addWidget(pairing_header_label("EEG file"), stretch=3)
         layout.addWidget(pairing_header_label("Label file"), stretch=3)
         layout.addWidget(pairing_header_label("Status", 92))
@@ -111,14 +107,9 @@ class PairingView:
     def _pairing_row(
         self, eeg_file: str, options: QStandardItemModel, index: int
     ) -> QFrame:
-        row = QFrame()
-        row.setObjectName("DataImportPairingRow")
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(10, 5, 10, 5)
-        layout.setSpacing(10)
+        row, layout = wizard_row("PairingRow", spacing=10, margins=(10, 5, 10, 5))
 
-        eeg_label = QLabel(eeg_file)
-        eeg_label.setObjectName("DataImportPairingFile")
+        eeg_label = wizard_label("PairingFile", eeg_file)
         eeg_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(eeg_label, stretch=3)
 
@@ -136,8 +127,7 @@ class PairingView:
         )
         layout.addWidget(selector, stretch=3)
 
-        badge = QLabel()
-        badge.setObjectName("DataImportPairingBadge")
+        badge = wizard_label("PairingBadge")
         badge.setFixedWidth(92)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.badges[eeg_file] = badge

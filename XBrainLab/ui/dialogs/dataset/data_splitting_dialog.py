@@ -20,7 +20,6 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -39,7 +38,7 @@ from XBrainLab.backend.splitting.options import (
 )
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import checkbox_stylesheet
+from XBrainLab.ui.dialogs.common import checkbox_stylesheet, dialog_scroll_area
 from XBrainLab.ui.styles.theme import Theme
 
 from .data_splitting_preview_dialog import (
@@ -291,16 +290,7 @@ class DataSplittingDialog(BaseDialog):
         self.split_result: dict[str, object] | None = None
         self.split_preview_receipt: DatasetSplitPreviewReceipt | None = None
 
-        # UI Elements
-        self.canvas: PreviewCanvas | None = None
-        self.train_type_combo: QComboBox | None = None
-        self.test_combo: QComboBox | None = None
-        self.val_combo: QComboBox | None = None
-        self.cv_check: QCheckBox | None = None
-        self.btn_confirm: QPushButton | None = None
-        self.blocked_label: QLabel | None = None
         self.content_layout: QBoxLayout | None = None
-        self.content_scroll: QScrollArea | None = None
         self.options_group: QFrame | None = None
 
         super().__init__(parent, title="Data Splitting Setting")
@@ -317,16 +307,9 @@ class DataSplittingDialog(BaseDialog):
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(14)
 
-        content_scroll = QScrollArea()
+        content_scroll = dialog_scroll_area("DataSplitContentScroll")
         self.content_scroll = content_scroll
-        content_scroll.setObjectName("DataSplitContentScroll")
-        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
         content_scroll.setMinimumSize(500, 260)
-        content_scroll.setWidgetResizable(True)
-        content_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        content_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         content_widget = QWidget()
         content_widget.setObjectName("DataSplitContentWidget")
         content_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
@@ -496,8 +479,6 @@ class DataSplittingDialog(BaseDialog):
         train_type_combo = self.train_type_combo
         test_combo = self.test_combo
         val_combo = self.val_combo
-        if train_type_combo is None or test_combo is None or val_combo is None:
-            return
 
         training_mode = self.initial_values.get("training_mode", "").casefold()
         if training_mode == "individual":
@@ -520,27 +501,19 @@ class DataSplittingDialog(BaseDialog):
         specification = split_control_defaults(self.initial_specification)
         if specification is None:
             return
-        if self.train_type_combo is not None:
-            self.train_type_combo.setCurrentText(specification.train_type)
-        if self.cv_check is not None:
-            self.cv_check.setChecked(specification.is_cross_validation)
-        if self.test_combo is not None and specification.test_splitters:
+        self.train_type_combo.setCurrentText(specification.train_type)
+        self.cv_check.setChecked(specification.is_cross_validation)
+        if specification.test_splitters:
             self.test_combo.setCurrentText(specification.test_splitters[0].split_type)
-        if self.val_combo is not None:
-            if specification.val_splitters:
-                self.val_combo.setCurrentText(specification.val_splitters[0].split_type)
-            else:
-                self.val_combo.setCurrentText(ValSplitByType.DISABLE.value)
+        if specification.val_splitters:
+            self.val_combo.setCurrentText(specification.val_splitters[0].split_type)
+        else:
+            self.val_combo.setCurrentText(ValSplitByType.DISABLE.value)
 
     def _sync_strategy_options(self, *_args) -> None:
         """Render the current application-owned availability projection."""
         context = self.split_context
-        if (
-            context is None
-            or self.train_type_combo is None
-            or self.test_combo is None
-            or self.val_combo is None
-        ):
+        if context is None:
             self.update_preview()
             return
         is_individual = self.train_type_combo.currentText() == TrainingType.IND.value
@@ -570,13 +543,6 @@ class DataSplittingDialog(BaseDialog):
 
     def update_preview(self, *args):
         """Recalculate and redraw the split preview based on current settings."""
-        if (
-            not self.canvas
-            or not self.train_type_combo
-            or not self.test_combo
-            or not self.val_combo
-        ):
-            return
         if self.subject_num <= 0 or self.session_num <= 0:
             self.canvas.set_regions([])
             return
@@ -595,13 +561,6 @@ class DataSplittingDialog(BaseDialog):
 
     def confirm(self):
         """Build the splitting config and open the preview dialog (step 2)."""
-        if (
-            not self.train_type_combo
-            or not self.val_combo
-            or not self.test_combo
-            or not self.cv_check
-        ):
-            return
         if not self._sync_availability():
             return
 
@@ -657,12 +616,10 @@ class DataSplittingDialog(BaseDialog):
             message = "Dataset split preview is unavailable."
         else:
             message = ""
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(not message)
-            self.btn_confirm.setToolTip(message)
-        if self.blocked_label is not None:
-            self.blocked_label.setText(message)
-            self.blocked_label.setVisible(bool(message))
+        self.btn_confirm.setEnabled(not message)
+        self.btn_confirm.setToolTip(message)
+        self.blocked_label.setText(message)
+        self.blocked_label.setVisible(bool(message))
         return not message
 
     @staticmethod

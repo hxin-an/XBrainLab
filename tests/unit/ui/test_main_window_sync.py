@@ -3,7 +3,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6 import sip
@@ -21,6 +21,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QDockWidget, QLabel, QTabWidget, QWidget
 
+from tests.unit.ui.panel_support import forbid_calls
 from XBrainLab.backend.application import (
     ChangedState,
     CommandResult,
@@ -42,6 +43,7 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui import main_window as desktop
 from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.application_publication_renderer import (
     DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS,
@@ -95,16 +97,21 @@ def test_assistant_dock_width_keeps_constraints_on_content(main_window, qtbot):
     dock.show()
     qtbot.wait(0)
 
+    widths = []
+    resize = main_window.resizeDocks
+
+    def observe(docks, sizes, orientation):
+        widths.append((docks, sizes, orientation))
+        resize(docks, sizes, orientation)
+
     with (
-        patch.object(dock, "setMinimumWidth", wraps=dock.setMinimumWidth) as set_min,
-        patch.object(
-            main_window, "resizeDocks", wraps=main_window.resizeDocks
-        ) as resize,
+        forbid_calls(dock, "setMinimumWidth"),
+        patch.object(main_window, "resizeDocks", observe),
     ):
         main_window._apply_assistant_dock_width()
-
-    set_min.assert_not_called()
-    resize.assert_called_once()
+    [(docks, sizes, orientation)] = widths
+    assert docks == [dock] and sizes[0] > 0
+    assert orientation is Qt.Orientation.Horizontal
     assert content.minimumWidth() == main_window.ASSISTANT_DOCK_MINIMUM_WIDTH
 
 
@@ -326,7 +333,7 @@ def test_coalesced_navigation_notifies_every_requester_once(lazy_window, qtbot, 
         return lambda **ports: QWidget(ports["parent"])
 
     ready, failures = [], []
-    with patch("XBrainLab.ui.main_window._load_panel_class", load):
+    with patch.object(desktop, "_load_panel_class", load):
         lazy_window.switch_page(2, on_ready=interrupted, on_failed=interrupted)
         lazy_window.switch_page(2, on_ready=ready.append, on_failed=failures.append)
         qtbot.waitUntil(lambda: bool(ready or failures))
@@ -510,8 +517,39 @@ def test_training_status_retains_non_summary_priority(condition):
     ) == (MainWindow._application_publication_status_message(publication))
 
 
+@pytest.fixture
+def pending_stop(main_window, monkeypatch):
+    """Hold the asynchronous stop until the test supplies a terminal callback."""
+    get_application_service(main_window.study)
+    pending = []
+
+    def submit(window, command, *, on_result, on_error, allow_during_shutdown):
+        assert window is main_window
+        assert command == StopTrainingCommand(wait_timeout=0.0)
+        assert allow_during_shutdown
+        assert callable(on_error)
+        pending.append((on_result, on_error))
+        return True
+
+    monkeypatch.setattr(desktop, "execute_application_command_async", submit)
+    return pending
+
+
+@pytest.fixture
+def close_timers(monkeypatch):
+    timers = []
+
+    def schedule(delay, callback):
+        timers.append((delay, callback, QThread.currentThread()))
+
+    monkeypatch.setattr(QTimer, "singleShot", schedule)
+    return timers
+
+
 @pytest.mark.parametrize("stopped", [True, False], ids=["stopped", "still-running"])
-def test_close_shutdown_requests_nonblocking_training_stop(main_window, stopped):
+def test_close_shutdown_requests_nonblocking_training_stop(
+    main_window, stopped, pending_stop, close_timers
+):
     result = CommandResult.success_result(
         "stop_training",
         "Stopped" if stopped else "Stopping",
@@ -519,43 +557,47 @@ def test_close_shutdown_requests_nonblocking_training_stop(main_window, stopped)
         ChangedState(),
         {"stopped": stopped},
     )
-    get_application_service(main_window.study)
-    with (
-        patch(
-            "XBrainLab.ui.main_window.execute_application_command_async",
-            return_value=True,
-        ) as dispatch,
-        patch(
-            "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks"
-        ) as idle,
-        patch("XBrainLab.ui.main_window.QTimer.singleShot") as timer,
-    ):
+    with forbid_calls(ApplicationUiRuntime, "wait_for_background_tasks"):
         main_window._closing_in_progress = True
-        assert main_window._stop_training_for_close() is False
-        assert main_window._training_close_check_in_flight is True
-        dispatch.assert_called_once()
-        command = dispatch.call_args.args[1]
-        assert isinstance(command, StopTrainingCommand)
-        assert command.wait_timeout == 0.0
-        assert callable(dispatch.call_args.kwargs["on_error"])
-        # The callback still owns the async handle, so an idle check here would wait on itself.
-        dispatch.call_args.kwargs["on_result"](result)
+        assert not main_window._stop_training_for_close()
+        assert main_window._training_close_check_in_flight
+        [(complete, _)] = pending_stop
+        complete(result)
 
     assert main_window._training_close_ready is stopped
     assert main_window._closing_in_progress
     assert main_window._training_close_check_in_flight is False
-    idle.assert_not_called()
     assert main_window._close_retry_pending
-    timer.assert_called_once()
+    [(_, callback, thread)] = close_timers
+    assert callback == main_window._retry_close and thread is main_window.thread()
 
 
 @pytest.fixture
 def close_assistant(main_window):
-    close = Mock(return_value=True)
+    attempts = []
+
+    def close():
+        attempts.append(main_window._closing_in_progress)
+        return main_window.agent_manager.ready
+
     main_window.agent_manager = SimpleNamespace(
-        close=close, assistant_runtime=None, assistant_owned_subprocess_count=lambda: 0
+        close=close,
+        ready=True,
+        assistant_runtime=None,
+        assistant_owned_subprocess_count=lambda: 0,
     )
-    return close
+    return attempts
+
+
+@pytest.fixture
+def close_retries(main_window, monkeypatch):
+    delays = []
+
+    def schedule(*, delay_ms=None):
+        delays.append(delay_ms)
+
+    monkeypatch.setattr(main_window, "_schedule_close_retry", schedule)
+    return delays
 
 
 @pytest.fixture
@@ -566,23 +608,26 @@ def assistant_dock(main_window):
     return dock
 
 
-def test_close_waits_when_training_thread_does_not_stop(main_window, close_assistant):
+def test_close_waits_when_training_thread_does_not_stop(
+    main_window, close_assistant, close_timers
+):
     event = QCloseEvent()
 
     with (
         patch.object(main_window, "_stop_training_for_close", return_value=False),
-        patch("XBrainLab.ui.main_window.QTimer.singleShot") as retry,
     ):
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
-    close_assistant.assert_not_called()
-    retry.assert_not_called()
+    assert not close_assistant
+    assert not close_timers
     assert "Training is still stopping" in main_window.statusBar().currentMessage()
 
 
 @pytest.mark.parametrize("source", ["prewarm", "import", "gui"])
-def test_close_waits_for_owned_ui_background_work(main_window, qtbot, source):
+def test_close_waits_for_owned_ui_background_work(
+    main_window, qtbot, source, close_assistant, close_retries
+):
     get_application_service(main_window.study)
     if source == "prewarm":
         main_window._startup_prewarm_worker = object()
@@ -594,25 +639,20 @@ def test_close_waits_for_owned_ui_background_work(main_window, qtbot, source):
     event = QCloseEvent()
 
     with (
-        patch.object(main_window, "_close_assistant_for_shutdown") as close_assistant,
-        patch.object(
-            main_window, "_begin_desktop_render_shutdown"
-        ) as begin_render_shutdown,
-        patch.object(main_window, "_schedule_close_retry") as retry,
+        forbid_calls(main_window, "_begin_desktop_render_shutdown"),
     ):
         main_window.closeEvent(event)
         assert not event.isAccepted()
-        close_assistant.assert_not_called()
+        assert not close_assistant
         qtbot.waitUntil(lambda: main_window._training_close_ready)
-        retry.assert_called_once_with()
-        retry.reset_mock()
+        assert close_retries == [None]
+        close_retries.clear()
         event = QCloseEvent()
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
-    close_assistant.assert_called_once_with()
-    begin_render_shutdown.assert_not_called()
-    retry.assert_called_once_with()
+    assert close_assistant == [True]
+    assert close_retries == [None]
     assert "background interface work" in main_window.statusBar().currentMessage()
 
 
@@ -729,6 +769,17 @@ def test_subprocess_ownership_is_reported_only_by_assistant(main_window, count):
     assert snapshot["idle"] is (type(count) is int and count == 0)
 
 
+def _observe_shutdown(monkeypatch, events, *hooks):
+    """Record call order without replacing any owner's shutdown behavior."""
+    for label, hook in hooks:
+
+        def record(*args, method=hook, event=label, **kwargs):
+            events.append(event)
+            return method(*args, **kwargs)
+
+        monkeypatch.setattr(hook.__self__, hook.__name__, record)
+
+
 @pytest.mark.parametrize(
     "runtime_closed,geometry_saved", [(False, False), (True, False), (True, True)]
 )
@@ -761,43 +812,29 @@ def test_close_verifies_and_releases_owners_in_order(
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
 
-    def step(name, result: bool | int = True):
-        def record(*_args):
-            steps.append(name)
-            return result
-
-        return record
+    from XBrainLab.ui.components.agent_manager import AgentManager
 
     def terminal(snapshot):
         steps.append("terminal")
         emitted.append(snapshot)
 
     main_window.shutdown_completed.connect(terminal)
-    main_window.agent_manager = SimpleNamespace(
-        close=step("assistant"), assistant_owned_subprocess_count=step("processes", 0)
-    )
-    monkeypatch.setattr(
-        main_window,
-        "visualization_panel",
-        SimpleNamespace(
-            native_render_work_idle=step("idle"),
-            finalize_native_render_resources=step("visualization"),
-        ),
-    )
-    monkeypatch.setattr(
-        main_window,
-        "preprocess_panel",
-        SimpleNamespace(
-            preview_widget=SimpleNamespace(
-                prepare_for_shutdown=step("pause"),
-                finalize_native_plot_shutdown=step("preprocess"),
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        main_window,
-        "_application_publication_renderer",
-        SimpleNamespace(cleanup=step("renderer")),
+    renderer = main_window._ensure_application_publication_renderer()
+    assert renderer is not None
+    manager = AgentManager(main_window, main_window.study)
+    main_window.agent_manager = manager
+    plots = main_window._materialize_panel(1).preview_widget
+    visualization = main_window._materialize_panel(4)
+    _observe_shutdown(
+        monkeypatch,
+        steps,
+        ("assistant", manager.close),
+        ("processes", manager.assistant_owned_subprocess_count),
+        ("idle", visualization.native_render_work_idle),
+        ("pause", plots.prepare_for_shutdown),
+        ("visualization", visualization.finalize_native_render_resources),
+        ("preprocess", plots.finalize_native_plot_shutdown),
+        ("renderer", renderer.cleanup),
     )
 
     close_runtime = ApplicationUiRuntime.close
@@ -810,14 +847,25 @@ def test_close_verifies_and_releases_owners_in_order(
         return close_runtime(runtime)
 
     monkeypatch.setattr(ApplicationUiRuntime, "close", close)
-    monkeypatch.setattr(
-        main_window.window_geometry,
-        "persist_before_close",
-        step("geometry", geometry_saved),
-    )
 
+    def persist():
+        steps.append("geometry")
+        return geometry_saved
+
+    monkeypatch.setattr(main_window.window_geometry, "persist_before_close", persist)
     event = QCloseEvent()
     main_window.closeEvent(event)
+    assert not event.isAccepted()
+    qtbot.waitUntil(
+        lambda: main_window._training_close_ready and main_window._close_retry_pending
+    )
+    assert steps == ["fence", "training", "retry"]
+    steps.clear()
+    main_window._close_retry_pending = False
+    main_window.closeEvent(event)
+    assert plots._native_plot_finalized
+    assert visualization.native_render_resources_finalized()
+    assert renderer._disposed
     expected = [
         "fence",
         "training",
@@ -827,6 +875,7 @@ def test_close_verifies_and_releases_owners_in_order(
         "pause",
         "visualization",
         "preprocess",
+        "pause",  # Native finalization checks quiescence again.
         "renderer",
         "application",
     ]
@@ -879,26 +928,32 @@ def test_cancelled_close_clears_attempt_identity_and_pre_close_snapshot(main_win
     assert main_window._pre_close_background_snapshot is None
 
 
-def test_close_waits_for_active_visualization_native_render(main_window):
+@pytest.mark.parametrize("pending", ["render", "finalizer", "forced prewarm"])
+def test_close_retries_until_owned_work_finishes(
+    main_window, close_assistant, close_retries, pending
+):
     steps = []
-    visualization_panel = SimpleNamespace(
-        begin_native_render_shutdown=lambda: steps.append("shutdown"),
-        native_render_work_idle=lambda: steps.append("idle") or False,
-    )
-    main_window.visualization_panel = visualization_panel
+    if pending == "forced prewarm":
+        main_window._force_shutdown_requested = True
+        main_window._startup_prewarm_worker = object()
+    else:
+        main_window.visualization_panel = SimpleNamespace(
+            begin_native_render_shutdown=lambda: steps.append("shutdown"),
+            native_render_work_idle=lambda: steps.append("idle") or pending != "render",
+            finalize_native_render_resources=lambda: steps.append("finalize") or False,
+        )
     event = QCloseEvent()
-
-    with (
-        patch.object(main_window, "_close_assistant_for_shutdown") as close_assistant,
-        patch.object(main_window, "_schedule_close_retry") as retry,
-    ):
+    with forbid_calls(main_window, "_delegate_close_event_if_alive"):
         main_window.closeEvent(event)
-
-    assert event.isAccepted() is False
-    assert steps.count("shutdown") == 1
-    assert "idle" in steps
-    close_assistant.assert_called_once_with()
-    retry.assert_called_once_with()
+    assert not event.isAccepted()
+    if pending == "render":
+        assert steps.count("shutdown") == 1
+        assert "idle" in steps
+        assert "finalize" not in steps
+    if pending == "finalizer":
+        assert steps.count("finalize") == 1
+    assert close_assistant == [True]
+    assert close_retries == [None]
 
 
 def test_unrelated_global_qthreadpool_work_does_not_block_app_owned_close(
@@ -918,9 +973,11 @@ def test_unrelated_global_qthreadpool_work_does_not_block_app_owned_close(
     pool = QThreadPool.globalInstance()
     assert pool is not None
     work = _UnrelatedWork()
+    finalized = []
     visualization_panel = SimpleNamespace(
         native_render_work_idle=lambda: True,
-        finalize_native_render_resources=Mock(return_value=True),
+        finalize_native_render_resources=lambda: finalized.append(finished.is_set())
+        or True,
     )
     main_window.visualization_panel = visualization_panel
     event = QCloseEvent()
@@ -939,7 +996,7 @@ def test_unrelated_global_qthreadpool_work_does_not_block_app_owned_close(
         ):
             main_window.closeEvent(event)
 
-        visualization_panel.finalize_native_render_resources.assert_called_once_with()
+        assert finalized == [False]
         assert event.isAccepted()
         assert not finished.is_set()
     finally:
@@ -947,59 +1004,27 @@ def test_unrelated_global_qthreadpool_work_does_not_block_app_owned_close(
         qtbot.waitUntil(finished.is_set, timeout=1000)
 
 
-def test_close_retries_when_native_resource_finalizer_is_not_terminal(main_window):
-    calls = []
-
-    def finalize():
-        calls.append("finalize")
-        return len(calls) > 1
-
-    main_window.visualization_panel = SimpleNamespace(
-        native_render_work_idle=lambda: True,
-        finalize_native_render_resources=finalize,
-    )
-    event = QCloseEvent()
-    with (
-        patch.object(
-            main_window, "_close_assistant_for_shutdown", return_value=True
-        ) as close_assistant,
-        patch.object(main_window, "_delegate_close_event_if_alive") as accept_close,
-        patch.object(main_window, "_schedule_close_retry") as retry,
-    ):
-        main_window.closeEvent(event)
-
-    assert not event.isAccepted()
-    assert calls == ["finalize"]
-    close_assistant.assert_called_once_with()
-    accept_close.assert_not_called()
-    retry.assert_called_once_with()
-
-
-def test_cancelled_close_restores_each_view_after_quiescence(main_window):
+def test_cancelled_close_restores_each_view_after_quiescence(main_window, monkeypatch):
     events = []
-    main_window.training_panel = SimpleNamespace(
-        sidebar=SimpleNamespace(
-            pause_training_resource_previews=lambda: events.append("stop preview"),
-            resume_training_resource_previews=lambda: events.append("resume preview"),
-        )
-    )
-    main_window.evaluation_panel = SimpleNamespace(
-        begin_evaluation_render_shutdown=lambda: events.append("stop evaluation"),
-        cancel_evaluation_render_shutdown=lambda: events.append("resume evaluation"),
-    )
-    main_window.visualization_panel = SimpleNamespace(
-        begin_native_render_shutdown=lambda: events.append("stop render"),
-        cancel_native_render_shutdown=lambda: events.append("resume render"),
-    )
-    main_window.preprocess_panel = SimpleNamespace(
-        preview_widget=SimpleNamespace(
-            prepare_for_shutdown=lambda: events.append("pause plots"),
-            resume_after_cancelled_shutdown=lambda: events.append("resume plots"),
-        )
-    )
-    main_window._application_publication_renderer = SimpleNamespace(
-        pause_for_shutdown=lambda: events.append("pause delivery"),
-        resume_after_cancelled_shutdown=lambda: events.append("resume delivery"),
+    renderer = main_window._ensure_application_publication_renderer()
+    assert renderer is not None
+    plots = main_window._materialize_panel(1).preview_widget
+    sidebar = main_window._materialize_panel(2).sidebar
+    evaluation = main_window._materialize_panel(3)
+    visualization = main_window._materialize_panel(4)
+    _observe_shutdown(
+        monkeypatch,
+        events,
+        ("stop preview", sidebar.pause_training_resource_previews),
+        ("resume preview", sidebar.resume_training_resource_previews),
+        ("stop evaluation", evaluation.begin_evaluation_render_shutdown),
+        ("resume evaluation", evaluation.cancel_evaluation_render_shutdown),
+        ("stop render", visualization.begin_native_render_shutdown),
+        ("resume render", visualization.cancel_native_render_shutdown),
+        ("pause plots", plots.prepare_for_shutdown),
+        ("resume plots", plots.resume_after_cancelled_shutdown),
+        ("pause delivery", renderer.pause_for_shutdown),
+        ("resume delivery", renderer.resume_after_cancelled_shutdown),
     )
 
     main_window._begin_close_attempt()
@@ -1008,6 +1033,10 @@ def test_cancelled_close_restores_each_view_after_quiescence(main_window):
     main_window._begin_desktop_render_shutdown()
     main_window._begin_desktop_render_shutdown()
     assert events == ["pause delivery", "pause plots"]
+    assert renderer._paused_for_shutdown and plots._native_plot_shutdown
+    assert sidebar._training_resource_preview_shutdown_requested
+    assert evaluation._evaluation_render_shutdown_requested
+    assert visualization._native_render_shutdown_requested
     events.clear()
     main_window._restore_close_interaction()
     assert events == [
@@ -1017,46 +1046,33 @@ def test_cancelled_close_restores_each_view_after_quiescence(main_window):
         "resume plots",
         "resume delivery",
     ]
+    assert not renderer._paused_for_shutdown
+    assert not plots._native_plot_shutdown
+    assert not sidebar._training_resource_preview_shutdown_requested
+    assert not evaluation._evaluation_render_shutdown_requested
+    assert not visualization._native_render_shutdown_requested
     assert not main_window._closing_in_progress
-
-
-def test_force_close_still_waits_for_owned_ui_background_work(main_window):
-    main_window._force_shutdown_requested = True
-    main_window._startup_prewarm_worker = object()
-    event = QCloseEvent()
-
-    with (
-        patch.object(main_window, "_close_assistant_for_shutdown") as close_assistant,
-        patch.object(main_window, "_delegate_close_event_if_alive") as delegate,
-        patch.object(main_window, "_schedule_close_retry") as retry,
-    ):
-        main_window.closeEvent(event)
-
-    assert event.isAccepted() is False
-    close_assistant.assert_called_once_with()
-    delegate.assert_not_called()
-    retry.assert_called_once_with()
 
 
 def test_force_close_does_not_pause_publications_before_application_work_is_idle(
     main_window,
+    close_retries,
 ):
     main_window._force_shutdown_requested = True
     event = QCloseEvent()
 
     with (
-        patch(
-            "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks",
-            return_value=False,
+        patch.object(
+            ApplicationUiRuntime,
+            "wait_for_background_tasks",
+            lambda *_args, **_kw: False,
         ),
-        patch.object(main_window, "_begin_desktop_render_shutdown") as begin_shutdown,
-        patch.object(main_window, "_schedule_close_retry") as retry,
+        forbid_calls(main_window, "_begin_desktop_render_shutdown"),
     ):
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
-    begin_shutdown.assert_not_called()
-    retry.assert_called_once_with()
+    assert close_retries == [None]
 
 
 @pytest.mark.parametrize("stage", ["queued", "gui", "background", "materialize"])
@@ -1071,7 +1087,7 @@ def test_cancelled_close_resumes_pending_panel_request(lazy_window, stage, qtbot
     index = 3 if stage == "gui" else 1
     with (
         _capture_worker_starts() as start,
-        patch("XBrainLab.ui.main_window._load_panel_class", return_value=panel),
+        patch.object(desktop, "_load_panel_class", lambda *_: panel),
     ):
         if stage == "queued":
             window.switch_page(0)
@@ -1090,8 +1106,8 @@ def test_cancelled_close_resumes_pending_panel_request(lazy_window, stage, qtbot
         assert ready == []
         window._restore_close_interaction()
         if stage == "queued":
-            qtbot.waitUntil(lambda: start.call_count == 2, timeout=1000)
-            start.call_args.args[0].run()
+            qtbot.waitUntil(lambda: len(start) == 2, timeout=1000)
+            start[-1].run()
         qtbot.waitUntil(lambda: bool(ready), timeout=1000)
         assert ready == [window.stack.currentWidget()]
         assert not window._panel_prepare_queue
@@ -1116,37 +1132,30 @@ def test_close_disables_all_ui_before_training_check(
 
     assert not event.isAccepted()
     assert enabled_at_stop == [(False, False)]
-    close_assistant.assert_not_called()
+    assert not close_assistant
     assert not main_window.centralWidget().isEnabled()
     assert not dock.isEnabled()
 
 
-def test_close_coalesces_repeated_training_shutdown_retries(main_window):
-    with patch("XBrainLab.ui.main_window.QTimer.singleShot") as retry:
+@pytest.mark.parametrize("background", [False, True])
+def test_close_retry_coalesces_and_arms_on_gui_thread(
+    main_window, qtbot, close_timers, background
+):
+    def schedule():
         main_window._schedule_close_retry()
         main_window._schedule_close_retry()
 
-    retry.assert_called_once()
-
-
-def test_close_retry_from_worker_is_armed_on_the_gui_thread(main_window, qtbot):
-    timer_threads = []
-
-    def record_timer(_delay, _callback):
-        timer_threads.append(QThread.currentThread())
-
-    with patch(
-        "XBrainLab.ui.main_window.QTimer.singleShot",
-        side_effect=record_timer,
-    ):
-        worker = threading.Thread(target=main_window._schedule_close_retry)
+    if background:
+        worker = threading.Thread(target=schedule)
         worker.start()
-        worker.join(timeout=1.0)
-
-        assert worker.is_alive() is False
-        qtbot.waitUntil(lambda: bool(timer_threads), timeout=1_000)
-
-    assert timer_threads == [main_window.thread()]
+        worker.join(timeout=1)
+        assert not worker.is_alive()
+    else:
+        schedule()
+    qtbot.waitUntil(lambda: bool(close_timers), timeout=1000)
+    [(_, callback, thread)] = close_timers
+    assert callback == main_window._retry_close
+    assert thread is main_window.thread()
 
 
 def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
@@ -1203,16 +1212,21 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
         parent=main_window,
     )
     main_window._application_publication_renderer = renderer
+    from XBrainLab.ui import application_publication_renderer as publication_renderer
+
+    delivered = []
+    acknowledge = service.acknowledge_view_publication_delivery
+
+    def record_delivery(revision, *a, **kw):
+        delivered.append(revision)
+        return acknowledge(revision, *a, **kw)
+
     try:
         with (
             patch.object(
-                service,
-                "acknowledge_view_publication_delivery",
-                wraps=service.acknowledge_view_publication_delivery,
-            ) as acknowledge,
-            patch(
-                "XBrainLab.ui.application_publication_renderer.logger.error"
-            ) as log_error,
+                service, "acknowledge_view_publication_delivery", record_delivery
+            ),
+            forbid_calls(publication_renderer.logger, "error"),
         ):
             assert renderer._render_and_acknowledge(first) is not True
             for _ in range(DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS):
@@ -1220,7 +1234,7 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
 
             assert renderer.pending_publication == first
             assert renderer.retry_timer.isActive() is True
-            acknowledge.assert_not_called()
+            assert not delivered
             assert (
                 service._view_event_publisher.has_delivered_revision(first.revision)
                 is False
@@ -1231,11 +1245,9 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
             assert ledger.record_rendered(latest) is True
             assert renderer._attempt_pending_render() is True
 
-            acknowledge.assert_called_once()
-            assert acknowledge.call_args.args[0] == latest.revision
+            assert delivered == [latest.revision]
             assert service._view_event_publisher.has_delivered_revision(latest.revision)
             assert renderer.pending_publication is None
-            log_error.assert_not_called()
     finally:
         renderer.cleanup()
         ledger.cleanup()
@@ -1282,51 +1294,31 @@ def test_failed_stop_depends_only_on_training_liveness(
     assert MainWindow._training_stop_result_allows_close(result) is allows_close
 
 
-def test_training_close_ready_is_not_reused_outside_active_close_attempt(main_window):
+def test_training_close_ready_is_not_reused_outside_active_close_attempt(
+    main_window, pending_stop
+):
     main_window._training_close_ready = True
     main_window._closing_in_progress = False
-
-    get_application_service(main_window.study)
-    with (
-        patch(
-            "XBrainLab.ui.main_window.execute_application_command_async",
-            return_value=True,
-        ) as execute,
-    ):
-        assert main_window._stop_training_for_close() is False
-
-    execute.assert_called_once()
-    assert main_window._training_close_ready is False
+    assert not main_window._stop_training_for_close()
+    assert len(pending_stop) == 1
+    assert not main_window._training_close_ready
 
 
 def test_failed_close_check_restores_window_interaction(
-    main_window, close_assistant, assistant_dock
+    main_window, close_assistant, assistant_dock, pending_stop
 ):
-    dock = assistant_dock
-
-    get_application_service(main_window.study)
-    with (
-        patch(
-            "XBrainLab.ui.main_window.execute_application_command_async",
-            return_value=True,
-        ) as dispatch,
-    ):
-        event = QCloseEvent()
-        main_window.closeEvent(event)
-        assert event.isAccepted() is False
-        dispatch.assert_called_once()
-        assert main_window.centralWidget().isEnabled() is False
-        assert dock.isEnabled() is False
-
-        dispatch.call_args.kwargs["on_error"](
-            (RuntimeError, RuntimeError("state failed"), "")
-        )
-
-    assert main_window._closing_in_progress is False
-    assert main_window._shutdown_fence_active is False
-    assert main_window.centralWidget().isEnabled() is True
-    assert dock.isEnabled() is True
-    close_assistant.assert_not_called()
+    event = QCloseEvent()
+    main_window.closeEvent(event)
+    assert not event.isAccepted()
+    assert not main_window.centralWidget().isEnabled()
+    assert not assistant_dock.isEnabled()
+    [(_, fail)] = pending_stop
+    fail((RuntimeError, RuntimeError("state failed"), ""))
+    assert not main_window._closing_in_progress
+    assert not main_window._shutdown_fence_active
+    assert main_window.centralWidget().isEnabled()
+    assert assistant_dock.isEnabled()
+    assert not close_assistant
 
 
 @pytest.mark.parametrize("released", [True, False])
@@ -1339,6 +1331,7 @@ def test_shutdown_fence_release_retries_before_restoring_interaction(
     main_window._closing_in_progress = True
     main_window._shutdown_fence_active = True
     main_window._set_close_interaction_enabled(False)
+    forced = []
     main_window._shutdown_release_attempts = SHUTDOWN_FENCE_RELEASE_MAX_ATTEMPTS - 1
     with (
         patch.object(
@@ -1346,8 +1339,12 @@ def test_shutdown_fence_release_retries_before_restoring_interaction(
             "release_shutdown_fence",
             side_effect=[False, released],
         ) as release,
-        patch("XBrainLab.ui.main_window.ask_confirmation", return_value=True),
-        patch.object(main_window, "close") as close,
+        patch.object(desktop, "ask_confirmation", lambda *_a, **_kw: True),
+        patch.object(
+            main_window,
+            "close",
+            lambda: forced.append(main_window._force_shutdown_requested),
+        ),
     ):
         main_window._cancel_close_attempt()
         assert main_window._shutdown_release_retry_pending
@@ -1358,16 +1355,16 @@ def test_shutdown_fence_release_retries_before_restoring_interaction(
             assert not main_window._closing_in_progress
             assert not main_window._shutdown_fence_active
             assert main_window.centralWidget().isEnabled()
-            close.assert_not_called()
+            assert not forced
             return
-        qtbot.waitUntil(lambda: close.called, timeout=1000)
+        qtbot.waitUntil(lambda: bool(forced), timeout=1000)
 
     assert main_window._closing_in_progress is True
     assert main_window._shutdown_fence_active is True
     assert main_window._shutdown_only_mode is True
     assert main_window._force_shutdown_requested is True
     assert main_window.centralWidget().isEnabled() is False
-    close.assert_called_once_with()
+    assert forced == [True]
     assert (
         "could not resume normal operation" in main_window.statusBar().currentMessage()
     )
@@ -1379,34 +1376,34 @@ def test_force_shutdown_bypasses_failed_state_verification(
     main_window._force_shutdown_requested = True
     event = QCloseEvent()
 
-    with patch.object(main_window, "_stop_training_for_close") as stop:
+    with forbid_calls(main_window, "_stop_training_for_close"):
         main_window.closeEvent(event)
 
     assert event.isAccepted() is True
-    stop.assert_not_called()
-    close_assistant.assert_called_once_with()
+    assert close_assistant == [True]
 
 
 def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(
-    main_window, assistant_dock
+    main_window, assistant_dock, pending_stop
 ):
     window = main_window
     study = window.study
     dock = assistant_dock
 
     service = get_application_service(study)
-    with patch(
-        "XBrainLab.ui.main_window.execute_application_command_async",
-        return_value=True,
-    ) as dispatch:
-        event = QCloseEvent()
-        window.closeEvent(event)
+    event = QCloseEvent()
+    window.closeEvent(event)
+    [(complete, _)] = pending_stop
 
     assert event.isAccepted() is False
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    service.state_snapshot.build = Mock(
-        side_effect=RuntimeError("state backend unavailable"),
-    )
+    rebuilds = []
+
+    def unavailable(*args, **kwargs):
+        rebuilds.append(args)
+        raise RuntimeError("state backend unavailable")
+
+    service.state_snapshot.build = unavailable
     started_at = time.monotonic()
     result = service.execute(StopTrainingCommand(wait_timeout=0.0))
     elapsed = time.monotonic() - started_at
@@ -1415,10 +1412,9 @@ def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(
     assert result.ok is True
     assert result.diagnostics["control_path"] == "lock_independent"
     assert result.diagnostics["state_publication_deferred"] is True
-    service.state_snapshot.build.assert_not_called()
+    assert not rebuilds
 
-    dispatch.assert_called_once()
-    dispatch.call_args.kwargs["on_result"](result)
+    complete(result)
 
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
     assert window._closing_in_progress is True
@@ -1476,17 +1472,16 @@ def test_close_does_not_wait_for_application_command_lock(main_window, qtbot):
     window._training_close_ready = True
 
 
-def test_close_fences_headless_training_before_async_stop_dispatch(main_window):
+def test_close_fences_headless_training_before_async_stop_dispatch(
+    main_window, pending_stop
+):
     window = main_window
     study = window.study
     service = get_application_service(study)
 
-    with patch(
-        "XBrainLab.ui.main_window.execute_application_command_async",
-        return_value=True,
-    ):
-        event = QCloseEvent()
-        window.closeEvent(event)
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert len(pending_stop) == 1
 
     blocked = service.execute(TrainCommand(confirmed=True))
 
@@ -1523,19 +1518,18 @@ def test_close_before_runtime_initialization_does_not_construct_service(
 
 
 def test_close_waits_when_assistant_thread_ownership_is_not_released(
-    main_window, close_assistant
+    main_window, close_assistant, close_timers
 ):
-    close_assistant.return_value = False
+    main_window.agent_manager.ready = False
     event = QCloseEvent()
 
     with (
         patch.object(main_window, "_stop_training_for_close", return_value=True),
-        patch("XBrainLab.ui.main_window.QTimer.singleShot") as retry,
     ):
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
-    retry.assert_called_once()
+    assert len(close_timers) == 1
     assert "Assistant is still stopping" in main_window.statusBar().currentMessage()
 
 
@@ -1570,20 +1564,20 @@ def test_init_panels_never_resolves_workflow_controllers(
     qtbot,
 ):
     """Lazy product panels must materialize only through typed ports."""
-    with (
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            return_value=lambda **kwargs: QWidget(kwargs["parent"]),
-        ) as load_panel_class,
-    ):
+    loaded_classes = []
+
+    def load(_module, name):
+        loaded_classes.append(name)
+        return lambda **kwargs: QWidget(kwargs["parent"])
+
+    with patch.object(desktop, "_load_panel_class", load):
         window = make_lazy_window()
-        load_panel_class.assert_not_called()
+        assert not loaded_classes
         window.switch_page(0)
         ready_panels: list[QWidget] = []
         window.switch_page(2, on_ready=ready_panels.append)
         qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=1_000)
 
-    loaded_classes = [call.args[1] for call in load_panel_class.call_args_list]
     assert sorted(loaded_classes) == ["DatasetPanel", "TrainingPanel"]
     assert window.stack.count() == 5
 
@@ -1634,10 +1628,7 @@ def test_materialized_panel_receives_its_declared_ports(
 def test_initial_panel_lazy_load_preserves_current_page(lazy_window):
     """Replacing the visible placeholder must not jump to the next panel."""
     window = lazy_window
-    with patch(
-        "XBrainLab.ui.main_window._load_panel_class",
-        return_value=lambda **kwargs: QWidget(),
-    ):
+    with patch.object(desktop, "_load_panel_class", lambda *_: lambda **kw: QWidget()):
         assert window.stack.currentIndex() == 0
         window._schedule_initial_panel_load()
 
@@ -1649,12 +1640,15 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
     make_main_window,
 ):
     """Startup and the background prewarm result must share one Dataset widget."""
+    loaded = []
+
+    def load(_module, name):
+        loaded.append(name)
+        return lambda **kwargs: QLabel("Ready", kwargs["parent"])
+
     with (
         patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            return_value=lambda **kwargs: QLabel("Ready", kwargs["parent"]),
-        ) as load_panel,
+        patch.object(desktop, "_load_panel_class", load),
     ):
         window = make_main_window()
         dataset = window.stack.currentWidget()
@@ -1665,73 +1659,61 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
 
         window._on_startup_prewarm_result({"loaded": [], "failed": []})
 
-    load_panel.assert_called_once()
-    assert load_panel.call_args.args[1] == "DatasetPanel"
+    assert loaded == ["DatasetPanel"]
     assert window.stack.currentWidget() is dataset
     assert window._loaded_panel_indices == {0}
 
 
 @contextmanager
-def _capture_worker_starts():
-    """Keep the real worker and its signals without launching background imports."""
+def _capture_worker_starts(*, reject_first=False):
+    """Queue actual workers and retain their Qt signals for deterministic delivery."""
+    workers = []
+
+    def start(worker):
+        workers.append(worker)
+        if reject_first and len(workers) == 1:
+            raise RuntimeError("worker rejected")
+
     pool = QThreadPool()
     with (
-        patch(
-            "XBrainLab.ui.main_window._require_global_thread_pool", return_value=pool
-        ),
-        patch.object(pool, "start") as start,
+        patch.object(desktop, "_require_global_thread_pool", lambda: pool),
+        patch.object(pool, "start", start),
     ):
-        yield start
+        yield workers
 
 
-def test_startup_prewarm_start_failure_releases_worker_for_retry(main_window):
-    """A thread-pool setup fault must not permanently disable prewarming."""
-    with _capture_worker_starts() as start:
-        start.side_effect = RuntimeError("injected prewarm start failure")
-        main_window._start_startup_prewarm()
-        assert main_window._startup_prewarm_worker is None
-        start.assert_called_once()
+@pytest.mark.parametrize("panel", [False, True], ids=["startup", "panel"])
+def test_worker_start_failure_releases_slot_for_retry(main_window, panel):
+    window = main_window
 
-        start.reset_mock(side_effect=True)
-        main_window._start_startup_prewarm()
-        assert main_window._startup_prewarm_worker is not None
-        start.assert_called_once_with(main_window._startup_prewarm_worker)
+    def submit():
+        if panel:
+            window._request_panel_prepare(1)
+            return window._panel_preparation
+        window._start_startup_prewarm()
+        return window._startup_prewarm_worker
+
+    with _capture_worker_starts(reject_first=True) as workers:
+        assert submit() is None
+        assert len(workers) == 1
+        if panel:
+            assert "Could not open Preprocess" in window.statusBar().currentMessage()
+        retry = submit()
+        assert retry is not None
+        [failed, started] = workers
+        assert failed is not started
+        if panel:
+            assert retry.index == 1 and started is retry.worker
+            retry.handle_finished()
+        else:
+            assert started is retry
 
 
 def test_startup_prewarm_does_not_start_during_shutdown(main_window):
-    window = main_window
-    window._closing_in_progress = True
-
-    with (
-        patch("XBrainLab.ui.main_window.Worker") as worker,
-        patch("XBrainLab.ui.main_window._require_global_thread_pool") as thread_pool,
-    ):
-        window._start_startup_prewarm()
-
-    worker.assert_not_called()
-    thread_pool.assert_not_called()
-    assert window._startup_prewarm_worker is None
-
-
-def test_panel_prepare_start_failure_is_visible_and_retryable(lazy_window):
-    """A failed worker start must release the panel slot for the next click."""
-    window = lazy_window
-
-    with _capture_worker_starts() as start:
-        start.side_effect = RuntimeError("injected panel start failure")
-        window._request_panel_prepare(1)
-        start.assert_called_once()
-        assert window._panel_preparation is None
-        status_bar = window.statusBar()
-        assert status_bar is not None
-        assert "Could not open Preprocess" in status_bar.currentMessage()
-
-        start.reset_mock(side_effect=True)
-        window._request_panel_prepare(1)
-        preparation = window._panel_preparation
-        assert preparation is not None and preparation.index == 1
-        start.assert_called_once_with(preparation.worker)
-    preparation.handle_finished()
+    main_window._closing_in_progress = True
+    with forbid_calls(desktop, "Worker", "_require_global_thread_pool"):
+        main_window._start_startup_prewarm()
+    assert main_window._startup_prewarm_worker is None
 
 
 @pytest.mark.parametrize("failure_kind", ["constructor", "type"])
@@ -1787,7 +1769,7 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
 
     retry_delivery = window._panel_preparation
     assert retry_delivery is not None and retry_delivery.index == 1
-    start.assert_called_once_with(retry_delivery.worker)
+    assert start == [retry_delivery.worker]
     retry_delivery.handle_result(_RetryPanel)
     retry_delivery.handle_finished()
     qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices, timeout=1_000)
@@ -1902,9 +1884,7 @@ def test_navigation_refreshes_first_open_on_gui_thread_without_blocking(
         ready_panels.append((panel, window.stack.currentWidget(), panel.text()))
 
     with (
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class", side_effect=slow_panel_load
-        ),
+        patch.object(desktop, "_load_panel_class", slow_panel_load),
     ):
         window = main_window
 
@@ -1955,7 +1935,7 @@ def test_panel_prepare_result_is_dropped_after_window_deletion(
 
         return panel
 
-    with patch("XBrainLab.ui.main_window._load_panel_class", side_effect=load):
+    with patch.object(desktop, "_load_panel_class", load):
         window.nav_btns[index].click()
         preparation = window._panel_preparation
         assert preparation is not None
@@ -2012,19 +1992,23 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
         def toggle(self):
             self.chat_dock.show()
 
-    with patch(
-        "XBrainLab.ui.main_window._load_agent_manager_class", return_value=RetryManager
-    ) as load_manager:
+    loaded = []
+
+    def load_manager():
+        loaded.append(len(instances))
+        return RetryManager
+
+    with patch.object(desktop, "_load_agent_manager_class", load_manager):
         window = make_lazy_window()
         assert window.agent_manager is None
-        load_manager.assert_not_called()
+        assert not loaded
         if visualization_first:
             window._materialize_panel(4, panel_class=Visualization)
         window.show()
 
         window.ai_btn.click()
 
-        load_manager.assert_called_once()
+        assert loaded == [0]
         first_manager = instances[0]
         assert window.agent_manager is None
         assert first_manager._application_publication_coordinator._closed
@@ -2059,7 +2043,7 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
 
 @pytest.mark.parametrize("failure", [False, RuntimeError("cleanup pending")])
 def test_failed_assistant_keeps_ownership_until_terminal(
-    lazy_window, failure, monkeypatch
+    lazy_window, failure, monkeypatch, close_retries
 ):
     from XBrainLab.ui.components.agent_manager import AgentManager
 
@@ -2068,32 +2052,32 @@ def test_failed_assistant_keeps_ownership_until_terminal(
     manager = AgentManager(window, window.study)
     manager.init_ui()
     dock = manager.chat_dock
+    attempts = []
+
+    def load():
+        attempts.append(window.agent_manager)
+        return lambda *_args, **_kwargs: manager
+
     with (
-        patch(
-            "XBrainLab.ui.main_window._load_agent_manager_class",
-            return_value=lambda *_args, **_kwargs: manager,
-        ) as load,
+        patch.object(desktop, "_load_agent_manager_class", load),
         patch.object(manager, "init_ui", side_effect=RuntimeError("partial setup")),
         patch.object(manager, "close", side_effect=[failure, False, False]),
     ):
         window.init_agent()
         window.toggle_ai_dock()
-        load.assert_called_once()
+        assert attempts == [None]
         assert window.agent_manager is None
         assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.NoDockWidgetArea
         window._force_shutdown_requested = True
-        with patch.object(window, "_schedule_close_retry") as retry:
-            assert not window.close()
-            assert window._shutdown_only_mode
-            assert window._assistant_shutdown_attempts == 1
-            retry.assert_called_once_with()
-            retry.reset_mock()
-            manager.model_download_lifecycle.terminal.emit(False, "Cancelled")
-            retry.assert_called_once_with(delay_ms=0)
-            retry.reset_mock()
-            manager.assistant_runtime.cleanup_finished.emit(True, "")
-            retry.assert_called_once_with(delay_ms=0)
-            assert window._assistant_shutdown_attempts == 0
+        assert not window.close()
+        assert window._shutdown_only_mode
+        assert window._assistant_shutdown_attempts == 1
+        assert close_retries == [None]
+        manager.model_download_lifecycle.terminal.emit(False, "Cancelled")
+        assert close_retries == [None, 0]
+        manager.assistant_runtime.cleanup_finished.emit(True, "")
+        assert close_retries == [None, 0, 0]
+        assert window._assistant_shutdown_attempts == 0
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert not sip.isdeleted(manager)
         assert not sip.isdeleted(dock)
@@ -2118,15 +2102,15 @@ def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
     ):
         window._render_application_view_publication(publication)
         window._render_application_view_publication(publication)
-        qtbot.waitUntil(lambda: start.called and dependency.called)
+        qtbot.waitUntil(lambda: bool(start) and dependency.called)
         assert window.stack.currentIndex() == 0
         assert not window._loaded_panel_indices
         status = window.statusBar().currentMessage()
         if requested:
             window.switch_page(1, on_failed=failures.append)
-        start.assert_called_once()
-        dependency.assert_called_once()
-        for worker in (start.call_args.args[0], dependency.call_args.args[0]):
+        [panel_worker] = start
+        [dependency_start] = dependency.call_args_list
+        for worker in (panel_worker, dependency_start.args[0]):
             worker.signals.error.emit((ImportError, ImportError("unavailable")))
             worker.signals.finished.emit()
         assert window.background_work_snapshot()["idle"]
@@ -2135,8 +2119,8 @@ def test_data_prewarm_does_not_open_hidden_widgets_or_lose_first_click(
         else:
             assert window.statusBar().currentMessage() == status
         window.switch_page(1)
-        assert start.call_count == 2
-        retry = start.call_args.args[0]
+        assert len(start) == 2
+        retry = start[-1]
         retry.signals.result.emit(lambda **kwargs: QWidget(kwargs["parent"]))
         retry.signals.finished.emit()
         qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices)
@@ -2155,10 +2139,7 @@ def test_dependency_submission_failure_allows_immediate_retry_with_another_page_
     window.switch_page(3)
     with (
         patch.object(PythonThreadWorker, "start", autospec=True) as start,
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            return_value=lambda **_: QWidget(),
-        ),
+        patch.object(desktop, "_load_panel_class", lambda *_: lambda **kw: QWidget()),
     ):
         start.side_effect = [RuntimeError("thread unavailable"), None]
         window._startup_prewarm_worker = None

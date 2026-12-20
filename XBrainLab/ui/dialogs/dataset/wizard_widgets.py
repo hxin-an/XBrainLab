@@ -19,18 +19,56 @@ from PyQt6.QtWidgets import (
 )
 
 
+def wizard_label(style: str, text: str | None = None, *, wrap: bool = False) -> QLabel:
+    label = QLabel() if text is None else QLabel(text)
+    label.setObjectName(f"DataImport{style}")
+    if wrap:
+        label.setWordWrap(True)
+    return label
+
+
+def _wizard_frame(style: str, fixed: bool) -> QFrame:
+    frame = QFrame()
+    frame.setObjectName(f"DataImport{style}")
+    if fixed:
+        frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    return frame
+
+
+def wizard_row(
+    style: str,
+    *,
+    spacing: int,
+    margins: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> tuple[QFrame, QHBoxLayout]:
+    frame = _wizard_frame(style, False)
+    layout = QHBoxLayout(frame)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return frame, layout
+
+
+def wizard_column(
+    style: str,
+    *,
+    spacing: int,
+    margins: tuple[int, int, int, int] = (0, 0, 0, 0),
+    fixed: bool = False,
+) -> tuple[QFrame, QVBoxLayout]:
+    frame = _wizard_frame(style, fixed)
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return frame, layout
+
+
 def panel_header(
     title: str,
     *,
     action: QWidget | None = None,
 ) -> QFrame:
-    header = QFrame()
-    header.setObjectName("DataImportPanelHeader")
-    layout = QHBoxLayout(header)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(12)
-    title_label = QLabel(title)
-    title_label.setObjectName("DataImportPanelTitle")
+    header, layout = wizard_row("PanelHeader", spacing=12)
+    title_label = wizard_label("PanelTitle", title)
     layout.addWidget(title_label, 1)
     if action is not None:
         layout.addWidget(action, 0, Qt.AlignmentFlag.AlignTop)
@@ -47,8 +85,7 @@ def card(title: str, *, action: QWidget | None = None) -> tuple[QFrame, QVBoxLay
     layout = QVBoxLayout(card)
     layout.setContentsMargins(14, 12, 14, 12)
     layout.setSpacing(10 if action is None else 8)
-    title_label = QLabel(title)
-    title_label.setObjectName("DataImportCardTitle")
+    title_label = wizard_label("CardTitle", title)
     if action is None:
         layout.addWidget(title_label)
     else:
@@ -63,8 +100,7 @@ def card(title: str, *, action: QWidget | None = None) -> tuple[QFrame, QVBoxLay
 
 
 def pairing_header_label(text: str, width: int | None = None) -> QLabel:
-    label = QLabel(text)
-    label.setObjectName("DataImportPairingHeaderLabel")
+    label = wizard_label("PairingHeaderLabel", text)
     label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     label.setSizePolicy(
         QSizePolicy.Policy.Expanding if width is None else QSizePolicy.Policy.Fixed,
@@ -115,9 +151,7 @@ def clear_layout(layout: QVBoxLayout, *, keep: QWidget | None = None) -> None:
 
 
 def empty_state(text: str) -> QLabel:
-    label = QLabel(text)
-    label.setObjectName("DataImportEmptyState")
-    label.setWordWrap(True)
+    label = wizard_label("EmptyState", text, wrap=True)
     return label
 
 
@@ -133,8 +167,7 @@ def event_grid(name: str, headers: Sequence[str]) -> tuple[QFrame, QGridLayout]:
     grid = QGridLayout(table)
     grid.setContentsMargins(10, 7, 10, 8)
     for column, header in enumerate(headers):
-        label = QLabel(header)
-        label.setObjectName("DataImportPairingHeaderLabel")
+        label = wizard_label("PairingHeaderLabel", header)
         grid.addWidget(label, 0, column)
     return table, grid
 
@@ -253,8 +286,7 @@ def _source_control(combo: QComboBox) -> QFrame:
     layout = QHBoxLayout(frame)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(7)
-    title = QLabel("Source")
-    title.setObjectName("DataImportLabelSourceChoiceLabel")
+    title = wizard_label("LabelSourceChoiceLabel", "Source")
     title.setFixedWidth(48)
     title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     layout.addWidget(title, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -306,8 +338,7 @@ class ReviewGrid(QGridLayout):
         item = row["item"]
         center = Qt.AlignmentFlag.AlignVCenter
         left = Qt.AlignmentFlag.AlignLeft | center
-        name = QLabel(item)
-        name.setObjectName("DataImportReviewItem")
+        name = wizard_label("ReviewItem", item)
         name.setAlignment(left)
         self.addWidget(name, index, 0, alignment=center)
 
@@ -317,9 +348,7 @@ class ReviewGrid(QGridLayout):
         badge.setFixedSize(132, max(badge.fontMetrics().height() + 14, 30))
         self.addWidget(badge, index, 1, alignment=left)
 
-        summary = QLabel()
-        summary.setObjectName("DataImportReviewSummary")
-        summary.setWordWrap(True)
+        summary = wizard_label("ReviewSummary", wrap=True)
         summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         summary.setAlignment(left)
         summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

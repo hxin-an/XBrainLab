@@ -23,7 +23,6 @@ from PyQt6.QtWidgets import (
     QLayout,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QTreeWidget,
     QTreeWidgetItem,
@@ -56,7 +55,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
 )
 from XBrainLab.ui.components.modal_presentation import show_error, show_warning
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import checkbox_stylesheet
+from XBrainLab.ui.dialogs.common import checkbox_stylesheet, dialog_scroll_area
 from XBrainLab.ui.product_language import fold_display_label
 from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
@@ -364,11 +363,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_close_warning_shown = False
         self._content_refit_pending = False
 
-        self.tree: QTreeWidget | None = None
-        self.btn_confirm: QPushButton | None = None
-        self.btn_back: QPushButton | None = None
-        self.preview_status_label: QLabel | None = None
-        self.content_scroll: QScrollArea | None = None
         self.content_layout: QBoxLayout | None = None
         self.controls_column: QWidget | None = None
         self.val_widgets: list[tuple[QComboBox, QLineEdit]] = []
@@ -398,16 +392,9 @@ class DataSplittingPreviewDialog(BaseDialog):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(10)
 
-        content_scroll = QScrollArea(self)
+        content_scroll = dialog_scroll_area("SplitPreviewContentScroll", self)
         self.content_scroll = content_scroll
-        content_scroll.setObjectName("SplitPreviewContentScroll")
-        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content_scroll.setWidgetResizable(True)
         content_scroll.setMinimumHeight(260)
-        content_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        content_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         content = QWidget(content_scroll)
         content.setObjectName("SplitPreviewContent")
         content_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, content)
@@ -599,23 +586,17 @@ class DataSplittingPreviewDialog(BaseDialog):
         for _ in range(2):
             self._update_content_flow(self.width())
             content_height = 0
-            if self.content_scroll is not None:
-                content = self.content_scroll.widget()
-                if content is not None:
-                    content_layout = content.layout()
-                    if content_layout is not None:
-                        content_layout.activate()
-                    content.updateGeometry()
-                    content_height = max(
-                        content.sizeHint().height(),
-                        content.minimumSizeHint().height(),
-                    )
-                self.content_scroll.updateGeometry()
-            chrome_height = (
-                max(self.height() - self.content_scroll.height(), 0)
-                if self.content_scroll is not None
-                else 0
-            )
+            content = self.content_scroll.widget()
+            if content is not None:
+                content_layout = content.layout()
+                if content_layout is not None:
+                    content_layout.activate()
+                content.updateGeometry()
+                content_height = max(
+                    content.sizeHint().height(), content.minimumSizeHint().height()
+                )
+            self.content_scroll.updateGeometry()
+            chrome_height = max(self.height() - self.content_scroll.height(), 0)
             minimum_dialog_height = chrome_height + content_height
             screen = self.screen()
             if (
@@ -721,7 +702,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if not self.timer.isActive():
             self.timer.start()
         self._set_tree_message("Calculating")
-        self._set_preview_feedback("")
+        self.preview_status_label.setText("")
 
         self._preview_generation_id += 1
         generation_id = self._preview_generation_id
@@ -746,8 +727,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             generation_id,
             PREVIEW_STATUS_RUNNING,
         )
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
         try:
             self.preview_worker = threading.Thread(
                 target=self._run_preview_generation,
@@ -834,8 +814,6 @@ class DataSplittingPreviewDialog(BaseDialog):
     def update_table(self):
         """Render detached preview rows without touching Dataset objects."""
         tree = self.tree
-        if tree is None:
-            return
 
         status, error, receipt = self._preview_state()
         if status == PREVIEW_STATUS_RUNNING:
@@ -845,32 +823,31 @@ class DataSplittingPreviewDialog(BaseDialog):
         self.timer.stop()
         if status == PREVIEW_STATUS_IDLE:
             self._set_tree_message("Updating preview")
-            self._set_preview_feedback("")
+            self.preview_status_label.setText("")
         elif status == PREVIEW_STATUS_FAILED:
             self._set_tree_message("Preview failed")
-            self._set_preview_feedback(error or _PREVIEW_FAILURE_MESSAGE)
+            self.preview_status_label.setText(error or _PREVIEW_FAILURE_MESSAGE)
             if error:
                 item0 = tree.topLevelItem(0)
                 if item0 is not None:
                     item0.setToolTip(0, error)
         elif status == PREVIEW_STATUS_CANCELLED:
             self._set_tree_message("Preview cancelled")
-            self._set_preview_feedback(
+            self.preview_status_label.setText(
                 "The split preview was cancelled. Adjust the settings and try again.",
             )
         else:
             if receipt is not None:
                 self._render_completed_preview(tree, receipt.rows)
             return
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
 
     def _render_completed_preview(
         self,
         tree: QTreeWidget,
         rows: tuple[DatasetSplitPreviewRow, ...],
     ) -> None:
-        self._set_preview_feedback("")
+        self.preview_status_label.setText("")
         item0 = tree.topLevelItem(0)
         if tree.topLevelItemCount() == 1 and item0 and item0.text(0) == "Calculating":
             tree.clear()
@@ -883,7 +860,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if current_count < len(rows):
             self._schedule_content_refit()
         confirm = self.btn_confirm
-        if confirm is not None and self._preview_pending_close_action is None:
+        if self._preview_pending_close_action is None:
             confirm.setProperty(
                 "splitConfiguration",
                 self._control_specification().to_payload(),
@@ -924,27 +901,17 @@ class DataSplittingPreviewDialog(BaseDialog):
                 item.setData(col, role, evidence)
 
     def _set_tree_message(self, message: str) -> None:
-        if self.tree is None:
-            return
         self.tree.clear()
         item = QTreeWidgetItem(self.tree)
         item.setSizeHint(0, QSize(0, 28))
         item.setText(0, message)
         self._resize_tree_to_rows()
 
-    def _set_preview_feedback(self, message: str) -> None:
-        if self.preview_status_label is not None:
-            self.preview_status_label.setText(message)
-
     def _clear_tree_current_item(self) -> None:
-        if self.tree is None:
-            return
         self.tree.clearSelection()
         self.tree.setCurrentIndex(QModelIndex())
 
     def _resize_tree_to_rows(self) -> None:
-        if self.tree is None:
-            return
         self._fit_tree_columns_to_viewport()
         header = self.tree.header()
         header_height = 0
@@ -989,14 +956,11 @@ class DataSplittingPreviewDialog(BaseDialog):
                 Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
             )
         self.tree.setFixedHeight(target_height)
-        if self.content_scroll is not None:
-            content = self.content_scroll.widget()
-            if content is not None:
-                content.updateGeometry()
+        content = self.content_scroll.widget()
+        if content is not None:
+            content.updateGeometry()
 
     def _fit_tree_columns_to_viewport(self) -> None:
-        if self.tree is None:
-            return
         viewport = self.tree.viewport()
         if viewport is None or viewport.width() <= 0:
             return
@@ -1113,10 +1077,9 @@ class DataSplittingPreviewDialog(BaseDialog):
             self._preview_generation_id,
             PREVIEW_STATUS_IDLE,
         )
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
         self._set_tree_message("Updating preview")
-        self._set_preview_feedback("")
+        self.preview_status_label.setText("")
         if self.preview_debounce_timer:
             self.preview_debounce_timer.start(PREVIEW_DEBOUNCE_MS)
         else:
@@ -1197,8 +1160,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if self._preview_close_started_at is None:
             self._preview_close_started_at = time.monotonic()
         self._preview_pending_close_action = action
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
         if self._request_preview_worker_stop():
             self._clear_preview_close_state()
             return True
