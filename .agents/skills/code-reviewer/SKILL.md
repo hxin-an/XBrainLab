@@ -21,10 +21,11 @@ showing the author's list, then reconcile both lists against the diff and eviden
 
 ## Cleanup completeness
 
-For a cleanup request, compare the original scope with the remaining implementation, including
-unchanged areas. Challenge retention using the [cleanup criteria](../architecture-reviewer/SKILL.md#cleanup-decisions).
-Check what a simpler alternative would preserve or lose. Report unexamined areas separately.
-Passing regression checks supports behavior preservation. It cannot establish cleanup completeness.
+Give separate verdicts on behavior and simplification. Inspect unchanged paths and trace
+whether the retired decision still exists under other names, in callers or in test setup.
+For contested replacements, apply the withheld scenario to both designs and report the
+edits or lost guarantees. Reject a win from moving lines or weakening assertions. Identify
+unexamined areas and any mismatch between the winning design and the actual diff.
 
 ## Findings
 
