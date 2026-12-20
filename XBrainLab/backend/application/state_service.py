@@ -26,7 +26,9 @@ from .epoch_hints import sampling_frequencies_hz, sampling_frequency_warning
 from .errors import PreconditionError
 from .montage_capability import (
     MontageCoordinateDimension,
-    project_montage_geometry,
+    MontagePosition,
+    montage_geometry_capabilities,
+    montage_position,
 )
 from .pipeline_stage import pipeline_stage_from_snapshots
 from .saliency_coverage import SaliencyCoverageProjector
@@ -132,44 +134,11 @@ class StateSnapshotService:
         has_trainer = self.training_runtime.has_trainer()
         interpretation = self._interpretation_snapshot()
 
-        raw_diagnostics = (
-            self._read_optional_dict(
-                self.dataset.get_runtime_diagnostics,
-                label="dataset.runtime_diagnostics",
-            )
-            if raw_data
-            else {}
+        # Detection populates the shared event cache before the raw summary reads it.
+        preprocessed_state = self._preprocess_snapshot(
+            preprocessed, epoch_data is not None, read_errors
         )
-        preprocess_diagnostics = dict(
-            self._read_optional_dict(
-                self.preprocess.get_runtime_diagnostics,
-                label="preprocess.runtime_diagnostics",
-            )
-            if preprocessed
-            else {}
-        )
-        if preprocessed and epoch_data is None:
-            # Detection populates the same cache used by the import table and
-            # the prepared-command snapshot. Do not recount or copy the events.
-            for recording in preprocessed:
-                with suppress(Exception):
-                    recording.get_event_list()
-            reason = sampling_frequency_warning(sampling_frequencies_hz(preprocessed))
-            if reason:
-                blocker = EpochContextAvailability.unavailable(
-                    EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH, reason
-                )
-                preprocess_diagnostics[EPOCH_CONTEXT_AVAILABILITY_KEY] = (
-                    blocker.to_payload()
-                )
-        event_info = (
-            self._read_optional_dict(
-                self.dataset.get_event_info,
-                label="dataset.event_summary",
-            )
-            if raw_data
-            else {}
-        )
+        raw = self._raw_snapshot(raw_data, read_errors)
         plans = self._read_training_plans(read_errors)
         evaluation, saliency_coverage = self._evaluation_snapshot(
             plans,
@@ -179,59 +148,6 @@ class StateSnapshotService:
             ),
         )
         post_training_saliency = self._post_training_saliency_status(read_errors)
-        filenames = [self.data_filename(item) for item in raw_data]
-        extensions = {os.path.splitext(name)[1].lower() for name in filenames}
-        raw = RawStateSnapshot(
-            loaded=bool(raw_data),
-            count=len(raw_data),
-            files=filenames,
-            formats=sorted(extensions - {""}),
-            channels=self._raw_channels(raw_data),
-            metadata=[
-                {
-                    "index": str(index),
-                    "file": filenames[index],
-                    "subject": self._safe_string_attr(item, "get_subject_name"),
-                    "session": self._safe_string_attr(item, "get_session_name"),
-                }
-                for index, item in enumerate(raw_data)
-            ],
-            event_total=int(event_info.get("total", 0) or 0),
-            unique_events=[
-                str(item) for item in event_info.get("unique_labels", []) or []
-            ],
-            locked=self._read_authoritative_bool(
-                self.study.is_locked,
-                label="dataset.is_locked",
-                errors=read_errors,
-                default=True,
-            ),
-            diagnostics=raw_diagnostics,
-        )
-        is_epoched = False
-        channels: list[str] = []
-        if preprocessed or epoch_data is not None:
-            is_epoched = self._read_authoritative_bool(
-                self.preprocess.is_epoched,
-                label="preprocess.is_epoched",
-                errors=read_errors,
-                default=False,
-            )
-            try:
-                names = self.preprocess.get_channel_names()
-            except Exception as exc:
-                read_errors.append(f"preprocess.channel_names: {exc}")
-            else:
-                channels = list(names) if names is not None else []
-        preprocessed_state = PreprocessedStateSnapshot(
-            available=bool(preprocessed),
-            count=len(preprocessed),
-            files=[self.data_filename(item) for item in preprocessed],
-            is_epoched=is_epoched,
-            channel_names=channels,
-            operations=self._preprocess_history(preprocessed, read_errors),
-            diagnostics=preprocess_diagnostics,
-        )
         epoch = self._epoch_snapshot(epoch_data, read_errors)
         dataset = replace(
             self._dataset_split_state(datasets),
@@ -307,6 +223,94 @@ class StateSnapshotService:
             return snapshot, ()
         return snapshot, tuple(self._history_rows(plans, training.is_running))
 
+    def _raw_snapshot(
+        self, raw_data: list[Any], read_errors: list[str]
+    ) -> RawStateSnapshot:
+        event_info, raw_diagnostics = {}, {}
+        if raw_data:
+            raw_diagnostics = self._read_optional_dict(
+                self.dataset.get_runtime_diagnostics,
+                label="dataset.runtime_diagnostics",
+            )
+            event_info = self._read_optional_dict(
+                self.dataset.get_event_info, label="dataset.event_summary"
+            )
+        filenames = [self.data_filename(item) for item in raw_data]
+        extensions = {os.path.splitext(name)[1].lower() for name in filenames}
+        return RawStateSnapshot(
+            loaded=bool(raw_data),
+            count=len(raw_data),
+            files=filenames,
+            formats=sorted(extensions - {""}),
+            channels=self._raw_channels(raw_data),
+            metadata=[
+                {
+                    "index": str(index),
+                    "file": filenames[index],
+                    "subject": self._safe_string_attr(item, "get_subject_name"),
+                    "session": self._safe_string_attr(item, "get_session_name"),
+                }
+                for index, item in enumerate(raw_data)
+            ],
+            event_total=int(event_info.get("total", 0) or 0),
+            unique_events=[
+                str(item) for item in event_info.get("unique_labels", []) or []
+            ],
+            locked=self._read_authoritative_bool(
+                self.study.is_locked,
+                label="dataset.is_locked",
+                errors=read_errors,
+                default=True,
+            ),
+            diagnostics=raw_diagnostics,
+        )
+
+    def _preprocess_snapshot(
+        self, preprocessed: list[Any], has_epochs: bool, read_errors: list[str]
+    ) -> PreprocessedStateSnapshot:
+        if not preprocessed and not has_epochs:
+            return PreprocessedStateSnapshot()
+        preprocess_diagnostics = {}
+        if preprocessed:
+            preprocess_diagnostics = self._read_optional_dict(
+                self.preprocess.get_runtime_diagnostics,
+                label="preprocess.runtime_diagnostics",
+            ).copy()
+        if preprocessed and not has_epochs:
+            for recording in preprocessed:
+                with suppress(Exception):
+                    recording.get_event_list()
+            reason = sampling_frequency_warning(sampling_frequencies_hz(preprocessed))
+            if reason:
+                blocker = EpochContextAvailability.unavailable(
+                    EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH, reason
+                )
+                preprocess_diagnostics[EPOCH_CONTEXT_AVAILABILITY_KEY] = (
+                    blocker.to_payload()
+                )
+        is_epoched = self._read_authoritative_bool(
+            self.preprocess.is_epoched,
+            label="preprocess.is_epoched",
+            errors=read_errors,
+            default=False,
+        )
+        try:
+            names = self.preprocess.get_channel_names()
+        except Exception as exc:
+            read_errors.append(f"preprocess.channel_names: {exc}")
+            channels = []
+        else:
+            channels = list(names) if names is not None else []
+        return PreprocessedStateSnapshot(
+            available=bool(preprocessed),
+            count=len(preprocessed),
+            files=[self.data_filename(item) for item in preprocessed],
+            is_epoched=is_epoched,
+            channel_names=channels,
+            operations=self._preprocess_history(preprocessed, read_errors),
+            diagnostics=preprocess_diagnostics,
+        )
+
     def _visualization_snapshot(
         self,
         epoch_data: Any,
@@ -339,18 +343,13 @@ class StateSnapshotService:
             montage_source = str(getattr(effective, "source", "bids"))
             if getattr(effective, "coordinate_dimension", 3) == 2:
                 coordinate_dimension = 2
-        geometry = project_montage_geometry(
-            montage_positions,
-            coordinate_dimension=coordinate_dimension,
-        )
-        complete_layout = bool(epoch_channels) and (
-            len(montage_channels) == len(epoch_channels)
-            and len(montage_positions) == len(epoch_channels)
-        )
-        supports_topographic = complete_layout and geometry.supports_topographic
-        supports_three_dimensional = (
-            complete_layout and geometry.supports_three_dimensional
-        )
+        supports_topographic, supports_three_dimensional = False, False
+        if epoch_channels and len(montage_positions) == len(epoch_channels):
+            supports_topographic, supports_three_dimensional = (
+                montage_geometry_capabilities(
+                    tuple(montage_positions), coordinate_dimension=coordinate_dimension
+                )
+            )
         if montage_source == "bids":
             supports_topographic = supports_topographic and bool(
                 getattr(effective, "supports_topographic", True)
@@ -394,7 +393,7 @@ class StateSnapshotService:
             channel_count=len(epoch_channels),
             saliency_params=self._json_mapping(saliency_params),
             montage_channels=(montage_channels if montage_positions else []),
-            montage_positions=montage_positions,
+            montage_positions=[list(row) for row in montage_positions],
             montage_source=montage_source,
             montage_preparation_state=preparation_state,
             montage_preparation_reason=preparation_reason,
@@ -462,10 +461,7 @@ class StateSnapshotService:
             run_count=evaluation.total_runs,
             finished_run_count=evaluation.finished_runs,
             read_generation=boundary.token.generation,
-            progress_message=self._read_optional_string(
-                self.training_runtime.progress_text,
-                label="training.progress",
-            ),
+            progress_message=self._training_progress(),
             terminal_outcome=self.training_runtime.terminal_outcome(),
             missing_requirements=missing,
         )
@@ -653,11 +649,8 @@ class StateSnapshotService:
 
     @staticmethod
     def _safe_string_attr(item: Any, method_name: str) -> str:
-        method = getattr(item, method_name, None)
-        if not callable(method):
-            return ""
         try:
-            return str(method())
+            return str(getattr(item, method_name)())
         except Exception:
             return ""
 
@@ -684,7 +677,7 @@ class StateSnapshotService:
         read_errors: list[str],
     ) -> list[str]:
         """Read capability-driving preprocess history without hiding failures."""
-        history: list[str] = []
+        history: dict[str, None] = {}
         for index, item in enumerate(preprocessed):
             getter = getattr(item, "get_preprocess_history", None)
             if not callable(getter):
@@ -695,8 +688,8 @@ class StateSnapshotService:
                     continue
                 for step in cast(Iterable[Any], steps):
                     text = str(step)
-                    if text and text not in history:
-                        history.append(text)
+                    if text:
+                        history[text] = None
             except Exception as exc:
                 read_errors.append(f"preprocess.history[{index}]: {exc}")
                 logger.debug(
@@ -704,8 +697,7 @@ class StateSnapshotService:
                     StateSnapshotService.data_filename(item),
                     exc,
                 )
-                continue
-        return history
+        return list(history)
 
     @staticmethod
     def _dataset_name(dataset: Any, idx: int) -> str:
@@ -890,32 +882,23 @@ class StateSnapshotService:
         except Exception:
             return []
 
-    @classmethod
+    @staticmethod
     def _epoch_montage_positions(
-        cls,
-        epoch_data: Any,
-        channel_names: Iterable[str],
-    ) -> list[list[float]]:
-        names = tuple(str(name) for name in channel_names)
-        if epoch_data is None or not names:
-            return []
+        epoch_data: Any, names: list[str]
+    ) -> list[MontagePosition]:
+        """An ordered layout must cover the entire axis without shifting any rows."""
         positions = getattr(epoch_data, "channel_position", None)
         if isinstance(positions, dict):
-            ordered: list[list[float]] = []
-            for name in names:
-                normalized = cls._float_position(positions.get(name))
-                if normalized is None:
-                    return []
-                ordered.append(normalized)
-            return ordered
-        if not isinstance(positions, (list, tuple)):
+            positions = [positions.get(name) for name in names]
+        if not isinstance(positions, (list, tuple)) or len(positions) != len(names):
             return []
-        values = [
-            row
-            for position in positions
-            if (row := cls._float_position(position)) is not None
-        ]
-        return values if len(values) == len(names) else []
+        rows = []
+        for position in positions:
+            row = montage_position(position)
+            if row is None:
+                return []
+            rows.append(row)
+        return rows
 
     def _effective_montage(self) -> Any | None:
         provider = self.effective_montage_provider
@@ -940,12 +923,11 @@ class StateSnapshotService:
             logger.debug("Montage preparation status lookup failed", exc_info=True)
             return "failed", "Electrode-position preparation status is unavailable."
 
-    @classmethod
+    @staticmethod
     def _positioned_channels(
-        cls,
         montage: Any | None,
         channel_names: Iterable[str],
-    ) -> tuple[list[str], list[list[float]]]:
+    ) -> tuple[list[str], list[MontagePosition]]:
         if montage is None:
             return [], []
         names = tuple(str(name) for name in getattr(montage, "channel_names", ()))
@@ -954,22 +936,15 @@ class StateSnapshotService:
             return [], []
         by_name = dict(zip(names, positions, strict=True))
         selected_names: list[str] = []
-        result: list[list[float]] = []
+        result: list[MontagePosition] = []
         for channel_name in channel_names:
             name = str(channel_name)
-            normalized = cls._float_position(by_name.get(name))
+            normalized = montage_position(by_name.get(name))
             if normalized is None:
                 continue
             selected_names.append(name)
             result.append(normalized)
         return selected_names, result
-
-    @staticmethod
-    def _float_position(position: Any) -> list[float] | None:
-        try:
-            return [float(value) for value in position]
-        except (TypeError, ValueError):
-            return None
 
     @staticmethod
     def _json_mapping(value: Any) -> dict[str, Any]:
@@ -1009,21 +984,10 @@ class StateSnapshotService:
             errors.append(f"{label}: {exc}")
             return default
 
-    @staticmethod
-    def _read_optional_string(
-        call: Callable[[], Any] | None,
-        *,
-        label: str,
-    ) -> str | None:
-        """Read presentation text without treating its absence as state failure."""
-        if not callable(call):
-            return None
+    def _training_progress(self) -> str | None:
+        """A missing progress label does not invalidate the training state."""
         try:
-            value = call()
-        except Exception as exc:
-            logger.debug("Optional state read %s failed: %s", label, exc)
+            return self.training_runtime.progress_text() or None
+        except Exception:
+            logger.debug("Optional state read training.progress failed", exc_info=True)
             return None
-        if value is None:
-            return None
-        text = str(value)
-        return text if text else None

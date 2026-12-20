@@ -10,11 +10,12 @@ from typing import Any, Literal
 import numpy as np
 
 MontageCoordinateDimension = Literal[2, 3]
-_Position = tuple[float, float, float]
+MontagePosition = tuple[float, float, float]
 _Issues = tuple[tuple[str | None, str], ...]
 
 
-def _position(row: Any) -> _Position | None:
+def montage_position(row: Any) -> MontagePosition | None:
+    """Parse a single finite XYZ row for review, publication or rendering."""
     if isinstance(row, (str, bytes)) or not isinstance(row, Iterable):
         return None
     try:
@@ -33,7 +34,7 @@ def review_montage_layout(
     positions: Iterable[Any],
     *,
     valid_electrodes: Iterable[str] | None = None,
-) -> tuple[tuple[_Position, ...], _Issues]:
+) -> tuple[tuple[MontagePosition, ...], _Issues]:
     """Return the exact rows used for rank validation or the problems to correct."""
     selected = tuple(str(channel) for channel in selected_channels)
     mapped = tuple(str(channel) for channel in mapped_channels)
@@ -54,7 +55,7 @@ def review_montage_layout(
     rows = []
     invalid = []
     for channel, row in zip(mapped, coordinate_rows, strict=True):
-        position = _position(row)
+        position = montage_position(row)
         if position is None:
             invalid.append((channel, "This electrode position is not usable."))
         else:
@@ -106,7 +107,7 @@ def _mapping_issues(
 
 
 def montage_geometry_capabilities(
-    positions: tuple[tuple[float, float, float], ...],
+    positions: tuple[MontagePosition, ...],
     *,
     coordinate_dimension: MontageCoordinateDimension | None,
 ) -> tuple[bool, bool]:
@@ -128,7 +129,7 @@ def montage_geometry_capabilities(
 class MontageGeometryProjection:
     """Normalized finite geometry and the views admitted by its spatial rank."""
 
-    positions: tuple[tuple[float, float, float], ...]
+    positions: tuple[MontagePosition, ...]
     supports_topographic: bool
     supports_three_dimensional: bool
 
@@ -153,7 +154,7 @@ def project_montage_geometry(
     except TypeError:
         rows = ()
     for row in rows:
-        coordinates = _position(row)
+        coordinates = montage_position(row)
         if coordinates is None:
             return MontageGeometryProjection((), False, False)
         normalized.append(coordinates)

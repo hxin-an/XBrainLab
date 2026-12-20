@@ -59,6 +59,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewCoordinator,
     ApplicationViewStore,
 )
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.preprocessor.state import PreprocessStateService
@@ -112,22 +113,13 @@ class _MalformedCapabilityEpoch(_EpochMetadata):
     sfreq = "not-a-frequency"
 
 
-class _EpochWithManualGeometry(_EpochMetadata):
-    data: ClassVar[np.ndarray] = np.zeros((1, 4, 2), dtype=np.float32)
-
-    def __init__(
-        self,
-        positions: tuple[tuple[float, float, float], ...] | None = None,
-    ) -> None:
-        names = self.get_channel_names()
-        self.channel_position = (
-            [None] * len(names)
-            if positions is None
-            else dict(zip(names, positions, strict=True))
-        )
-
-    def get_channel_names(self) -> list[str]:
-        return ["C3", "C4", "Cz", "Pz"]
+def _spatial_epochs(positions=None):
+    epochs = Epochs([])
+    epochs.ch_names = ["C3", "C4", "Cz", "Pz"]
+    epochs.data = np.zeros((1, 4, 2), dtype=np.float32)
+    if positions is not None:
+        epochs.set_channels(epochs.ch_names, list(positions))
+    return epochs
 
 
 class _DatasetController(DatasetStateService):
@@ -367,6 +359,25 @@ def test_state_snapshot_preserves_model_identity_and_detaches_configuration(
     assert _project(service).training.model_params == {"dropout": 0.5}
 
 
+@pytest.mark.parametrize("malformed", ["extra", "missing", "nan", "short"])
+def test_ordered_epoch_positions_must_match_the_channel_axis(malformed):
+    epochs = _spatial_epochs()
+    positions = [(0, 0, 0.08), (0.04, 0, 0.08), (0, 0.04, 0.08), (0.04, 0.04, 0.08)]
+    if malformed == "extra":
+        positions.insert(0, None)
+    else:
+        positions[1] = {"missing": None, "nan": (0, np.nan, 0), "short": (0, 0)}[
+            malformed
+        ]
+    epochs.channel_position = positions
+    service = _snapshot_service()
+    service.study.data_manager.epoch_data = epochs
+    view = _project(service).visualization
+    assert view.montage_channels == view.montage_positions == []
+    assert not view.channel_positions_available
+    assert not view.three_dimensional_positions_available
+
+
 def test_partial_bids_geometry_and_layout_use_the_same_read() -> None:
     montage = SimpleNamespace(
         source="bids",
@@ -409,7 +420,9 @@ def test_epoch_geometry_preserves_source_and_bids_restrictions(
         (0.0, 0.04, 0.08),
         (0.04, 0.04, 0.08),
     )
-    epoch = _EpochWithManualGeometry(positions)
+    epoch = _spatial_epochs(positions)
+    # Keep coverage of named coordinates stored by earlier callers.
+    epoch.channel_position = dict(zip(epoch.ch_names, positions, strict=True))
     service = _snapshot_service(
         effective_montage_provider=lambda: SimpleNamespace(
             source=source,
@@ -465,7 +478,7 @@ def test_partial_four_channel_layout_is_limited_and_not_spatially_ready() -> Non
             supports_three_dimensional=True,
         ),
     )
-    service.study.data_manager.epoch_data = _EpochWithManualGeometry()
+    service.study.data_manager.epoch_data = _spatial_epochs()
 
     state = _project(service)
 
@@ -518,7 +531,7 @@ def test_state_snapshot_applies_manual_geometry_capability_policy(
     supports_three_dimensional: bool,
 ) -> None:
     service = _snapshot_service()
-    service.study.data_manager.epoch_data = _EpochWithManualGeometry(positions)
+    service.study.data_manager.epoch_data = _spatial_epochs(positions)
 
     state = _project(service)
 
