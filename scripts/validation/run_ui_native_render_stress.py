@@ -1062,7 +1062,7 @@ def _close_diagnostics(
         "shutdown_fence_active": window._shutdown_fence_active,
         "training_close_ready": window._training_close_ready,
         "training_close_check_in_flight": (window._training_close_check_in_flight),
-        "close_retry_pending": window._close_retry_pending,
+        "close_retry_pending": window._close_retry_timer.isActive(),
         "startup_prewarm_worker": (
             type(window._startup_prewarm_worker).__name__
             if window._startup_prewarm_worker is not None

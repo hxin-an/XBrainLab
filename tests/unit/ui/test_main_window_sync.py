@@ -504,20 +504,9 @@ def pending_stop(main_window, monkeypatch):
     return pending
 
 
-@pytest.fixture
-def close_timers(monkeypatch):
-    timers = []
-
-    def schedule(delay, callback):
-        timers.append((delay, callback, QThread.currentThread()))
-
-    monkeypatch.setattr(QTimer, "singleShot", schedule)
-    return timers
-
-
 @pytest.mark.parametrize("stopped", [True, False], ids=["stopped", "still-running"])
 def test_close_shutdown_requests_nonblocking_training_stop(
-    main_window, stopped, pending_stop, close_timers
+    main_window, stopped, pending_stop
 ):
     result = CommandResult.success_result(
         "stop_training",
@@ -527,7 +516,7 @@ def test_close_shutdown_requests_nonblocking_training_stop(
         {"stopped": stopped},
     )
     with forbid_calls(ApplicationUiRuntime, "wait_for_background_tasks"):
-        main_window._closing_in_progress = True
+        main_window._begin_close_attempt()
         assert not main_window._stop_training_for_close()
         assert main_window._training_close_check_in_flight
         [(complete, _)] = pending_stop
@@ -536,9 +525,8 @@ def test_close_shutdown_requests_nonblocking_training_stop(
     assert main_window._training_close_ready is stopped
     assert main_window._closing_in_progress
     assert main_window._training_close_check_in_flight is False
-    assert main_window._close_retry_pending
-    [(_, callback, thread)] = close_timers
-    assert callback == main_window._retry_close and thread is main_window.thread()
+    assert main_window._close_retry_timer.isActive()
+    assert main_window._close_retry_timer.thread() is main_window.thread()
 
 
 @pytest.fixture
@@ -578,14 +566,14 @@ def assistant_dock(main_window):
 
 
 def test_close_waits_when_training_thread_does_not_stop(
-    main_window, close_assistant, pending_stop, close_timers
+    main_window, close_assistant, pending_stop
 ):
     event = QCloseEvent()
     main_window.closeEvent(event)
     assert len(pending_stop) == 1
     assert event.isAccepted() is False
     assert not close_assistant
-    assert not close_timers
+    assert not main_window._close_retry_timer.isActive()
     assert "Training is still stopping" in main_window.statusBar().currentMessage()
 
 
@@ -750,9 +738,10 @@ def test_close_verifies_and_releases_owners_in_order(
     emitted = []
 
     class ObservedWindow(MainWindow):
-        def _arm_close_retry(self, delay_ms):
-            # Observe the real scheduling path without leaving a timer in teardown.
-            assert self._close_retry_pending and delay_ms >= 0
+        def _arm_close_retry(self, attempt, delay_ms):
+            assert delay_ms >= 0
+            super()._arm_close_retry(attempt, delay_ms)
+            assert self._close_retry_timer.isActive()
             steps.append("retry")
 
     main_window = make_lazy_window(ObservedWindow)
@@ -808,11 +797,12 @@ def test_close_verifies_and_releases_owners_in_order(
     main_window.closeEvent(event)
     assert not event.isAccepted()
     qtbot.waitUntil(
-        lambda: main_window._training_close_ready and main_window._close_retry_pending
+        lambda: main_window._training_close_ready
+        and main_window._close_retry_timer.isActive()
     )
     assert steps == ["fence", "training", "retry"]
     steps.clear()
-    main_window._close_retry_pending = False
+    main_window._close_retry_timer.stop()
     main_window.closeEvent(event)
     assert plots._native_plot_finalized
     assert visualization.native_render_resources_finalized()
@@ -1078,12 +1068,13 @@ def test_close_disables_all_ui_before_training_check(
 
 
 @pytest.mark.parametrize("background", [False, True])
-def test_close_retry_coalesces_and_arms_on_gui_thread(
-    main_window, qtbot, close_timers, background
-):
+def test_close_retry_coalesces_and_arms_on_gui_thread(main_window, qtbot, background):
+    main_window._begin_close_attempt()
+    timer = main_window._close_retry_timer
+
     def schedule():
-        main_window._schedule_close_retry()
-        main_window._schedule_close_retry()
+        main_window._schedule_close_retry(delay_ms=5000)
+        main_window._schedule_close_retry(delay_ms=10000)
 
     if background:
         worker = threading.Thread(target=schedule)
@@ -1092,10 +1083,11 @@ def test_close_retry_coalesces_and_arms_on_gui_thread(
         assert not worker.is_alive()
     else:
         schedule()
-    qtbot.waitUntil(lambda: bool(close_timers), timeout=1000)
-    [(_, callback, thread)] = close_timers
-    assert callback == main_window._retry_close
-    assert thread is main_window.thread()
+    qtbot.waitUntil(timer.isActive, timeout=1000)
+    QCoreApplication.processEvents()
+    assert timer.thread() is main_window.thread()
+    assert timer.isSingleShot() and timer.interval() == 5000
+    timer.stop()
 
 
 def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
@@ -1213,6 +1205,101 @@ def test_training_close_ready_is_not_reused_outside_active_close_attempt(
     assert not main_window._training_close_ready
 
 
+@pytest.mark.parametrize("queued", [False, True], ids=["timer", "queued-signal"])
+def test_failed_training_stop_discards_queued_close(main_window, pending_stop, queued):
+    event = QCloseEvent()
+    main_window.closeEvent(event)
+    assert not event.isAccepted()
+    [(_, fail)] = pending_stop
+
+    # A download can finish while the asynchronous training check is in flight.
+    def retry():
+        main_window._on_model_download_terminal(True, "")
+
+    if queued:
+        worker = threading.Thread(target=retry)
+        worker.start()
+        worker.join(timeout=1)
+        assert not worker.is_alive()
+    else:
+        retry()
+
+    fail((RuntimeError, RuntimeError("state failed"), ""))
+    assert not main_window._closing_in_progress
+    QCoreApplication.sendPostedEvents(main_window, QEvent.Type.MetaCall)
+    assert not main_window._close_retry_timer.isActive()
+    QCoreApplication.processEvents()
+    assert len(pending_stop) == 1
+    assert not main_window._closing_in_progress
+    assert main_window.centralWidget().isEnabled()
+
+
+def test_retired_stop_cannot_acknowledge_or_cancel_new_close(main_window, pending_stop):
+    window = main_window
+    window.closeEvent(QCloseEvent())
+    [(complete, fail)] = pending_stop
+    failure = (RuntimeError, RuntimeError("old stop failed"), "")
+    fail(failure)
+    assert not window._closing_in_progress
+    window.closeEvent(QCloseEvent())
+    assert len(pending_stop) == 2
+    current = window._close_attempt_id
+    complete(
+        CommandResult.success_result(
+            "stop_training", "Stopped", None, ChangedState(), {"stopped": True}
+        )
+    )
+    assert window._training_close_check_in_flight
+    assert not window._training_close_ready
+    assert not window._close_retry_timer.isActive()
+    fail(failure)
+    assert window._close_attempt_id == current
+    assert not window.centralWidget().isEnabled()
+
+
+def test_recovery_rejects_new_close_and_nested_download_retry(
+    main_window, pending_stop, qtbot, monkeypatch
+):
+    window = main_window
+    window.closeEvent(QCloseEvent())
+    [(_, fail)] = pending_stop
+    window._shutdown_release_attempts = desktop.SHUTDOWN_FENCE_RELEASE_MAX_ATTEMPTS
+
+    def retry_recovery(*args, **kwargs):
+        window._on_model_download_terminal(True, "")
+        QCoreApplication.processEvents()
+        assert not window._close_retry_timer.isActive()
+        return False
+
+    monkeypatch.setattr(desktop, "ask_confirmation", retry_recovery)
+    service = get_application_service(window.study)
+    with patch.object(service, "release_shutdown_fence", return_value=False):
+        fail((RuntimeError, RuntimeError("stop failed"), ""))
+    assert window._shutdown_release_timer.isActive()
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert not event.isAccepted()
+    assert len(pending_stop) == 1
+    qtbot.waitUntil(lambda: not window._closing_in_progress, timeout=2500)
+    assert not window._shutdown_fence_active
+    window.closeEvent(QCloseEvent())
+    assert len(pending_stop) == 2
+
+
+def test_retired_timer_cannot_retry_the_next_close(main_window):
+    main_window._begin_close_attempt()
+    first = main_window._close_attempt_id
+    main_window._cancel_close_attempt()
+    main_window._begin_close_attempt()
+    assert main_window._close_attempt_id != first
+    main_window._arm_close_retry(first, 0)
+    assert not main_window._close_retry_timer.isActive()
+    main_window._schedule_close_retry()
+    assert main_window._close_retry_timer.isActive()
+    main_window._cancel_close_attempt()
+    assert not main_window._close_retry_timer.isActive()
+
+
 def test_failed_close_check_restores_window_interaction(
     main_window, close_assistant, assistant_dock, pending_stop
 ):
@@ -1256,7 +1343,7 @@ def test_shutdown_fence_release_retries_before_restoring_interaction(
         ),
     ):
         main_window._cancel_close_attempt()
-        assert main_window._shutdown_release_retry_pending
+        assert main_window._shutdown_release_timer.isActive()
         assert main_window._closing_in_progress
         assert not main_window.centralWidget().isEnabled()
         qtbot.waitUntil(lambda: release.call_count == 2, timeout=2000)
@@ -1329,7 +1416,7 @@ def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(
     assert window._closing_in_progress is True
     assert window._shutdown_fence_active is True
     assert window._training_close_ready is True
-    assert window._shutdown_release_retry_pending is False
+    assert window._shutdown_release_timer.isActive() is False
     central_widget = window.centralWidget()
     assert central_widget is not None
     assert central_widget.isEnabled() is False
@@ -1423,7 +1510,7 @@ def test_close_before_runtime_initialization_does_not_construct_service(
 
 
 def test_close_waits_when_assistant_thread_ownership_is_not_released(
-    main_window, close_assistant, close_timers
+    main_window, close_assistant
 ):
     main_window.agent_manager.ready = False
     event = QCloseEvent()
@@ -1434,7 +1521,7 @@ def test_close_waits_when_assistant_thread_ownership_is_not_released(
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
-    assert len(close_timers) == 1
+    assert main_window._close_retry_timer.isActive()
     assert "Assistant is still stopping" in main_window.statusBar().currentMessage()
 
 

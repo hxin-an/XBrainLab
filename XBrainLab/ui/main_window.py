@@ -343,7 +343,7 @@ class MainWindow(QMainWindow):
     visualization_panel: "_LazyPanelPlaceholder | VisualizationPanel"
 
     shutdown_completed = pyqtSignal(object)
-    _close_retry_requested = pyqtSignal(int)
+    _close_retry_requested = pyqtSignal(str, int)
     ASSISTANT_DOCK_STANDARD_WIDTH = 420
     ASSISTANT_DOCK_MINIMUM_WIDTH = 320
     ASSISTANT_CENTRAL_WIDGET_MINIMUM_WIDTH = 436
@@ -360,10 +360,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.study = study
         self.application_runtime = ApplicationUiRuntime.for_study(study, self)
-        cast(Any, self._close_retry_requested.connect)(
-            self._arm_close_retry,
-            Qt.ConnectionType.QueuedConnection,
-        )
+        self._close_retry_timer = QTimer(self)
+        self._close_retry_timer.setSingleShot(True)
+        self._close_retry_timer.timeout.connect(self.close)
+        self._shutdown_release_timer = QTimer(self)
+        self._shutdown_release_timer.setSingleShot(True)
+        self._shutdown_release_timer.timeout.connect(self._cancel_close_attempt)
+        self._close_retry_requested.connect(self._arm_close_retry)
         self.setWindowTitle("XBrainLab")
         self.window_geometry = WindowGeometryLifecycle(self)
         self.window_geometry.restore_initial_geometry()
@@ -383,7 +386,6 @@ class MainWindow(QMainWindow):
         self._mount_timer.setSingleShot(True)
         self._mount_timer.timeout.connect(self._mount_current_page)
         self._panel_callbacks: dict[int, list[_PanelCallbacks]] = {}
-        self._close_retry_pending = False
         self._reset_close_attempt(None)
         self._desktop_render_shutdown_started = False
         self._shutdown_fence_active = False
@@ -1499,6 +1501,10 @@ class MainWindow(QMainWindow):
         forced = self._force_shutdown_requested
         if not self._closing_in_progress:
             self._begin_close_attempt()
+        elif self._close_attempt_id is None:
+            # Keep the desktop fenced while a cancelled attempt releases ownership.
+            event.ignore()
+            return
         if not forced and not self._ensure_shutdown_fence_for_close():
             event.ignore()
             self._show_window_status(
@@ -1539,6 +1545,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             self._schedule_close_retry()
             return
+        self._close_retry_timer.stop()
+        self._shutdown_release_timer.stop()
         self._publish_terminal_shutdown_snapshot()
         if not forced:
             self._restore_assistant_collapsed_geometry()
@@ -1563,12 +1571,13 @@ class MainWindow(QMainWindow):
 
     def _reset_close_attempt(self, attempt_id: str | None) -> None:
         """Bind shutdown evidence and retry counts to just one close attempt."""
+        self._close_retry_timer.stop()
+        self._shutdown_release_timer.stop()
         self._closing_in_progress = attempt_id is not None
         self._close_attempt_id = attempt_id
         self._pre_close_background_snapshot: dict[str, Any] | None = None
         self._shutdown_terminal_snapshot_emitted = False
         self._training_close_ready = False
-        self._shutdown_release_retry_pending = False
         self._shutdown_release_attempts = 0
         self._assistant_shutdown_attempts = 0
 
@@ -1912,6 +1921,8 @@ class MainWindow(QMainWindow):
 
     def _cancel_close_attempt(self) -> None:
         """Release the backend fence before restoring user interaction."""
+        self._close_attempt_id = None
+        self._close_retry_timer.stop()
         if not self._shutdown_fence_active or self.application_runtime is None:
             self._shutdown_fence_active = False
             self._restore_close_interaction()
@@ -1932,7 +1943,7 @@ class MainWindow(QMainWindow):
 
     def _schedule_shutdown_release_retry(self) -> None:
         """Retry a failed fence release without reopening unsafe command surfaces."""
-        if self._shutdown_release_retry_pending or sip.isdeleted(self):
+        if sip.isdeleted(self) or self._shutdown_release_timer.isActive():
             return
         if self._shutdown_release_attempts >= SHUTDOWN_FENCE_RELEASE_MAX_ATTEMPTS:
             logger.critical(
@@ -1946,20 +1957,10 @@ class MainWindow(QMainWindow):
             self._enter_shutdown_only_mode()
             return
         self._shutdown_release_attempts += 1
-        self._shutdown_release_retry_pending = True
         self._show_window_status(
             "Restoring XBrainLab after the cancelled close attempt...",
         )
-        QTimer.singleShot(
-            SHUTDOWN_FENCE_RELEASE_RETRY_MS,
-            self._retry_shutdown_fence_release,
-        )
-
-    def _retry_shutdown_fence_release(self) -> None:
-        """Run one bounded release retry while the close fence stays active."""
-        self._shutdown_release_retry_pending = False
-        if not sip.isdeleted(self) and self._closing_in_progress:
-            self._cancel_close_attempt()
+        self._shutdown_release_timer.start(SHUTDOWN_FENCE_RELEASE_RETRY_MS)
 
     def _enter_shutdown_only_mode(self) -> None:
         """Offer an explicit exit when normal command admission cannot be restored."""
@@ -1979,7 +1980,7 @@ class MainWindow(QMainWindow):
             cancel_text="Retry recovery",
             destructive=True,
         ):
-            self._assistant_shutdown_attempts = 0
+            self._reset_close_attempt(uuid4().hex)
             self._force_shutdown_requested = True
             QTimer.singleShot(0, self.close)
             return
@@ -2039,27 +2040,19 @@ class MainWindow(QMainWindow):
         delay_ms: int = ASSISTANT_SHUTDOWN_RETRY_INTERVAL_MS,
     ) -> None:
         """Coalesce close retries and always arm their timer on the GUI thread."""
-        if self._close_retry_pending or sip.isdeleted(self):
-            return
-        self._close_retry_pending = True
-        delay = max(0, int(delay_ms))
-        if QThread.currentThread() is self.thread():
-            self._arm_close_retry(delay)
-            return
-        self._close_retry_requested.emit(delay)
+        attempt = self._close_attempt_id
+        if attempt is not None and not sip.isdeleted(self):
+            self._close_retry_requested.emit(attempt, max(0, int(delay_ms)))
 
-    @pyqtSlot(int)
-    def _arm_close_retry(self, delay_ms: int) -> None:
-        """Create the close timer only on the MainWindow's Qt event loop."""
-        if sip.isdeleted(self):
-            return
-        QTimer.singleShot(max(0, int(delay_ms)), self._retry_close)
-
-    def _retry_close(self) -> None:
-        """Retry a deferred close only while this Qt window still exists."""
-        self._close_retry_pending = False
-        if not sip.isdeleted(self):
-            self.close()
+    @pyqtSlot(str, int)
+    def _arm_close_retry(self, attempt: str, delay_ms: int) -> None:
+        """A queued request cannot restart a cancelled close or interrupt recovery."""
+        if (
+            attempt == self._close_attempt_id
+            and not self._shutdown_terminal_snapshot_emitted
+            and not self._close_retry_timer.isActive()
+        ):
+            self._close_retry_timer.start(delay_ms)
 
     def _stop_training_for_close(self) -> bool:
         """Start a non-blocking training stop check before window teardown."""
@@ -2076,9 +2069,20 @@ class MainWindow(QMainWindow):
             return True
 
         self._training_close_check_in_flight = True
+        attempt = self._close_attempt_id
+
+        def take_reply() -> bool:
+            if (
+                attempt != self._close_attempt_id
+                or not self._training_close_check_in_flight
+            ):
+                return False
+            self._training_close_check_in_flight = False
+            return True
 
         def _handle_result(result) -> None:
-            self._training_close_check_in_flight = False
+            if not take_reply():
+                return
             # This callback still owns its command handle. Only a later close
             # attempt can safely check background idleness.
             self._training_close_ready = self._training_stop_result_allows_close(result)
@@ -2090,9 +2094,9 @@ class MainWindow(QMainWindow):
                 _stop_failed(result.message)
 
         def _handle_error(error: tuple) -> None:
-            self._training_close_check_in_flight = False
-            message, _ = worker_error_details(error)
-            _stop_failed(message)
+            if take_reply():
+                message, _ = worker_error_details(error)
+                _stop_failed(message)
 
         def _stop_failed(message: object) -> None:
             logger.warning("Close-time training stop failed: %s", message)
@@ -2109,7 +2113,7 @@ class MainWindow(QMainWindow):
             on_error=_handle_error,
             allow_during_shutdown=True,
         )
-        if not started:
+        if not started and take_reply():
             self._cancel_close_attempt()
             logger.warning("Could not start close-time training status check.")
         return False
