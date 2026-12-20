@@ -83,7 +83,8 @@ class PreviewRequest:
     choices: dict[str, Any]
     candidate_id: str | None = None
     recipe_path: str | None = None
-    recipe_scope: dict[str, Any] | None = None
+    recipe: ImportRecipe | None = None
+    recipe_digest: str | None = None
 
 
 def apply_key(candidate: InterpretationCandidate, paths: list[str]) -> _AdmissionKey:
@@ -190,6 +191,13 @@ def _confirmation_fingerprints(
 ) -> dict[str, str] | None:
     if not preflight.requires_confirmation:
         return None
+    configuration: dict[str, Any] = {"choices": request.choices}
+    if request.recipe is not None:
+        configuration.update(
+            stage="source_preview",
+            recipe_content_sha256=request.recipe_digest,
+            recipe=request.recipe.to_dict(),
+        )
     return {
         "scope_fingerprint": fingerprint_resource_scope(
             {
@@ -204,9 +212,7 @@ def _confirmation_fingerprints(
                 "resources": resource_scope_entries(resource_paths),
             }
         ),
-        "configuration_fingerprint": fingerprint_resource_scope(
-            {"choices": request.choices, **(request.recipe_scope or {})}
-        ),
+        "configuration_fingerprint": fingerprint_resource_scope(configuration),
         "preflight_fingerprint": fingerprint_resource_preflight(preflight),
     }
 

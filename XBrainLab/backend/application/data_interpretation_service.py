@@ -36,6 +36,7 @@ from .commands import (
     ReloadInterpretationRecipeCommand,
     SaveInterpretationRecipeCommand,
     TableEdit,
+    ValidateInterpretationCommand,
 )
 from .data_interpretation_apply_preparation import (
     InterpretationApplyPlan,
@@ -121,12 +122,19 @@ class DataInterpretationCommandService:
         owned_work_checkpoint("Preparing selected EEG data")
         if not isinstance(command, DiscoveryCommand):
             raise TypeError("command must be a Data Interpretation review command")
+        if (
+            isinstance(command, ValidateInterpretationCommand)
+            and not command.candidate_id
+        ):
+            # Bind the implicit ID now so validation needs no copy of the preview.
+            command = replace(command, candidate_id=self.state.latest_candidate_id)
         return InterpretationDiscoveryPlan(
             command=deepcopy(command),
             application=application_boundary,
             interpretation_identity=self.state.session_identity(),
             staged_state=self.state.stage_command(command),
             safe_preview_admissions=tuple(self._safe_preview_admissions.items()),
+            previous_files=self.state.previous_files(command),
         )
 
     def prepare_interpretation_discovery(
@@ -140,6 +148,7 @@ class DataInterpretationCommandService:
             self._staged_session(plan.staged_state),
             self._receipts,
             dict(plan.safe_preview_admissions),
+            plan.previous_files,
         )
         message, diagnostics = review.prepare(plan.command)
         if not message.strip():

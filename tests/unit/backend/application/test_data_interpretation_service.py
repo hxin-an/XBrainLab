@@ -497,6 +497,35 @@ def test_first_bids_preview_checks_the_cached_directory_snapshot_once(
     )
 
 
+def test_preview_and_validation_exclude_unneeded_review_payloads(tmp_path, monkeypatch):
+    service = _service()
+    _reload(service, _skip_recipe(tmp_path))
+    previous = service.state.resolve_candidate(None)
+    before = previous.to_dict()
+
+    def unexpected_copy(*_args):
+        pytest.fail("copied a review payload not used by this command")
+
+    monkeypatch.setattr(
+        state_module.InterpretationPreview,
+        "__deepcopy__",
+        unexpected_copy,
+        raising=False,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            InterpretationCandidate, "__deepcopy__", unexpected_copy, raising=False
+        )
+        run_discovery(
+            service, PreviewInterpretationCommand(choices={"skip_labels": True})
+        )
+    current = service.state.resolve_candidate(None)
+    assert current.candidate_id != previous.candidate_id
+    result = _discovery_payload(service, ValidateInterpretationCommand())
+    assert result["validation_decision"]["candidate_id"] == current.candidate_id
+    assert service.state.resolve_candidate(previous.candidate_id).to_dict() == before
+
+
 def test_new_scan_avoids_copying_history_but_keeps_old_candidate_addressable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -97,6 +97,7 @@ class ReviewPreparation:
     state: DataInterpretationSessionState
     receipts: Mapping[CommandName, PreflightReceiptAuthority]
     admissions: dict[_AdmissionKey, _PreviewResourceAdmission]
+    previous_files: tuple[tuple[str, int, str], ...] = ()
 
     def prepare(self, command: DiscoveryCommand) -> tuple[str, dict[str, Any]]:
         if isinstance(command, ScanSourceCommand):
@@ -211,13 +212,12 @@ class ReviewPreparation:
         admission: _PreviewResourceAdmission,
         request: resources.PreviewRequest,
         *,
-        recipe: ImportRecipe | None = None,
         replace_scan: bool = True,
     ) -> tuple[str, dict[str, Any]]:
         """Use one admitted candidate for the preview, validation and stored review."""
+        recipe = request.recipe
         candidate_id = self.state.next_id("candidate")
         preview_id = self.state.next_id("preview")
-        previous = self.state.latest_candidate_for_scan(scan.scan_id)
         reuse_hashes = (
             admission.admission_cache_reused
             and resources.stat_change_time_is_reliable()
@@ -231,8 +231,8 @@ class ReviewPreparation:
             resource_reader=admission.resource_reader,
             resource_scope=admission.resource_scope,
             admitted_content_identities=(
-                admission.admitted_identities(previous)
-                if previous and reuse_hashes
+                admission.admitted_identities(self.previous_files)
+                if self.previous_files and reuse_hashes
                 else None
             ),
         )
@@ -244,8 +244,17 @@ class ReviewPreparation:
                 ),
                 admission,
             )
+        # Only a combined review validates here. Validate and Apply recheck the bytes.
+        decision = (
+            None
+            if isinstance(request.command, PreviewInterpretationCommand)
+            else validate_interpretation_candidate(
+                candidate, recheck_content_identity=False
+            )
+        )
         preview = build_interpretation_preview(
             preview_id=preview_id,
+            decision=decision,
             candidate=candidate,
             scan=scan,
             recipe=recipe,
@@ -257,14 +266,6 @@ class ReviewPreparation:
             "preview": preview.to_dict(),
             "resource_preflight": deepcopy(preview.resource_preflight),
         }
-        # Only a combined review validates here. Validate and Apply recheck the bytes.
-        decision = (
-            None
-            if isinstance(request.command, PreviewInterpretationCommand)
-            else validate_interpretation_candidate(
-                candidate, recheck_content_identity=False
-            )
-        )
         self.state.record_preview(
             candidate,
             preview,
@@ -404,14 +405,11 @@ class ReviewPreparation:
             choices,
             candidate_id=recipe.recipe_id,
             recipe_path=recipe_path,
-            recipe_scope={
-                "stage": "source_preview",
-                "recipe_content_sha256": digest,
-                "recipe": recipe.to_dict(),
-            },
+            recipe=recipe,
+            recipe_digest=digest,
         )
         scan, admission = self._scan_after_resource_preflight(recipe, request)
-        return self._finish_review(scan, admission, request, recipe=recipe)
+        return self._finish_review(scan, admission, request)
 
     def _catalog(self, command: ScanSourceCommand) -> tuple[str, dict[str, Any]]:
         source_hint = str(command.source_hint).strip().casefold()

@@ -54,11 +54,23 @@ class ImportReplaySource:
     table_edits: tuple[TableEdit, ...] = ()
 
 
+class InterpretationSessionIdentity:
+    """An opaque revision token. A detached or restored session gets its own."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True)
 class InterpretationSessionCheckpoint:
     """Complete review/session state for a revision-bound detached prepare."""
 
-    session_revision: int = 0
+    # dataclasses.replace always creates a fresh token, including on rollback.
+    identity: InterpretationSessionIdentity = field(
+        default_factory=InterpretationSessionIdentity,
+        init=False,
+        repr=False,
+        compare=False,
+    )
     scans: dict[str, ScanResult] = field(default_factory=dict)
     recipe_paths_by_scan: dict[str, str] = field(default_factory=dict)
     candidates: dict[str, InterpretationCandidate] = field(default_factory=dict)
@@ -134,30 +146,16 @@ class StagedInterpretationSessionState:
         return checkpoint
 
 
-@dataclass(frozen=True, slots=True)
-class InterpretationSessionIdentity:
-    """A revision belongs to one review owner, even after a reset."""
-
-    owner: object = field(repr=False)
-
-    session_revision: int
-
-
 class DataInterpretationSessionState:
     """Own Data Interpretation lifecycle objects, IDs, and snapshots."""
 
     def __init__(self, *, data_filepath: Callable[[Any], str]) -> None:
         self._data_filepath = data_filepath
-        self._owner = object()
         self._session = InterpretationSessionCheckpoint()
 
     def _advance(self, **changes: Any) -> None:
         """Even a same-value edit invalidates outstanding preparations."""
-        self._session = replace(
-            self._session,
-            session_revision=self._session.session_revision + 1,
-            **changes,
-        )
+        self._session = replace(self._session, **changes)
 
     def next_id(self, prefix: str) -> str:
         """Return the next lifecycle identifier for a Data Interpretation object."""
@@ -172,50 +170,60 @@ class DataInterpretationSessionState:
     def bids_index(self, review_id: str) -> BidsDatasetIndex | None:
         return self._session.bids_indexes.get(review_id)
 
-    def latest_candidate_for_scan(
-        self, scan_id: str | None
-    ) -> InterpretationCandidate | None:
-        """Only the latest candidate of the same scan can supply cached identities."""
-        candidate = self._latest_candidate()
-        return candidate if candidate and candidate.scan_id == scan_id else None
+    def previous_files(self, command: Command) -> tuple[tuple[str, int, str], ...]:
+        """A preview of the same scan can reuse admitted file hashes, never choices."""
+        if not isinstance(command, PreviewInterpretationCommand):
+            return ()
+        previous = self._latest_candidate()
+        if not previous or previous.scan_id != (
+            command.scan_id or self._session.latest_scan_id
+        ):
+            return ()
+        return tuple(
+            (
+                str(row.get("path") or "").strip(),
+                size,
+                str(row.get("sha256") or "").strip(),
+            )
+            for row in previous.content_identity.get("files", []) or ()
+            if isinstance(row, dict)
+            and isinstance((size := row.get("file_bytes")), int)
+            and not isinstance(size, bool)
+        )
+
+    @property
+    def latest_candidate_id(self) -> str | None:
+        return self._session.latest_candidate_id
 
     def stage_command(self, command: Command) -> StagedInterpretationSessionState:
-        """Copy only the selected review inputs. Never copy archived payloads."""
+        """Detach just the input selected by this command, excluding the archive."""
         current = self._session
         work = InterpretationSessionCheckpoint(
-            session_revision=current.session_revision,
             interpretation_counter=current.interpretation_counter,
             latest_scan_id=current.latest_scan_id,
             bids_indexes=current.bids_indexes,
         )
         if isinstance(command, PreviewInterpretationCommand):
             scan_id = command.scan_id or current.latest_scan_id
-            candidate = self.latest_candidate_for_scan(scan_id)
-        elif isinstance(
-            command, (ApplyInterpretationCommand, ValidateInterpretationCommand)
-        ):
-            key = command.candidate_id or current.latest_candidate_id
-            candidate = current.candidates.get(key) if key else None
-            scan_id = None
-            if candidate and isinstance(command, ApplyInterpretationCommand):
+            if scan_id and scan_id in current.scans:
+                work.scans[scan_id] = current.scans[scan_id]
+        elif isinstance(command, ValidateInterpretationCommand):
+            key = command.candidate_id
+            if key and key in current.candidates:
+                work.candidates[key] = current.candidates[key]
+        elif isinstance(command, ApplyInterpretationCommand):
+            candidate = self.resolve_candidate(command.candidate_id)
+            key = candidate.candidate_id
+            work.candidates[key] = candidate
+            work.validation_decisions[key] = current.validation_decisions[key]
+            if key == current.latest_candidate_id:
+                # Only Apply updates existing review rows with measured counts.
                 scan_id = candidate.scan_id
-                decision = current.validation_decisions.get(candidate.candidate_id)
-                if decision is not None:
-                    work.validation_decisions[candidate.candidate_id] = decision
-                work = replace(work, recipe=current.recipe)
+                if scan_id in current.scans:
+                    work.scans[scan_id] = current.scans[scan_id]
+                work = replace(work, preview=current.preview, recipe=current.recipe)
         else:
             return StagedInterpretationSessionState(work)
-
-        if scan_id and scan_id in current.scans:
-            work.scans[scan_id] = current.scans[scan_id]
-        if candidate:
-            work.candidates[candidate.candidate_id] = candidate
-            # Validation by explicit ID needs no preview, even for the latest review.
-            if candidate.candidate_id == current.latest_candidate_id and (
-                not isinstance(command, ValidateInterpretationCommand)
-                or not command.candidate_id
-            ):
-                work = replace(work, preview=current.preview)
         return StagedInterpretationSessionState(work.detached())
 
     def publish_command(
@@ -225,7 +233,6 @@ class DataInterpretationSessionState:
         current = self._session
         merged = replace(
             current,
-            session_revision=work.session_revision,
             interpretation_counter=work.interpretation_counter,
             validation_decisions=current.validation_decisions
             | work.validation_decisions,
@@ -252,10 +259,7 @@ class DataInterpretationSessionState:
 
     def session_identity(self) -> InterpretationSessionIdentity:
         """Capture the current lifecycle identity without copying its payloads."""
-        return InterpretationSessionIdentity(
-            owner=self._owner,
-            session_revision=self._session.session_revision,
-        )
+        return self._session.identity
 
     def session_identity_is_current(
         self,
@@ -264,7 +268,7 @@ class DataInterpretationSessionState:
         """Return whether no interpretation-session mutation followed identity."""
         if not isinstance(identity, InterpretationSessionIdentity):
             raise TypeError("identity must be InterpretationSessionIdentity")
-        return identity == self.session_identity()
+        return identity is self._session.identity
 
     def stage_session_state(self) -> StagedInterpretationSessionState:
         """Detach a completed preparation for one publication."""
@@ -276,9 +280,7 @@ class DataInterpretationSessionState:
         """Release the locked source's review only after the receiver commits."""
         session = self._session
         yield session
-        self._session = InterpretationSessionCheckpoint(
-            session_revision=session.session_revision + 1,
-        )
+        self._session = InterpretationSessionCheckpoint()
 
     def publish_staged_session_state(
         self,
@@ -288,11 +290,7 @@ class DataInterpretationSessionState:
         if not isinstance(checkpoint, InterpretationSessionCheckpoint):
             raise TypeError("checkpoint must be InterpretationSessionCheckpoint")
         previous = self._session
-        self._session = replace(
-            checkpoint,
-            session_revision=max(previous.session_revision, checkpoint.session_revision)
-            + 1,
-        )
+        self._session = replace(checkpoint)
         return previous
 
     def record_scan(
@@ -510,13 +508,10 @@ class DataInterpretationSessionState:
     def clear(self, *, force_revision: bool = True) -> None:
         """Invalidate the review while keeping the lifecycle ID sequence."""
         session = self._session
-        changed = (
-            force_revision or session.has_review() or session.edited_import is not None
-        )
-        self._session = InterpretationSessionCheckpoint(
-            session_revision=session.session_revision + int(changed),
-            interpretation_counter=session.interpretation_counter,
-        )
+        if force_revision or session.has_review() or session.edited_import is not None:
+            self._session = InterpretationSessionCheckpoint(
+                interpretation_counter=session.interpretation_counter,
+            )
 
     def import_replay_source(self) -> ImportReplaySource | None:
         """Read the committed origin even after table edits retire the active review."""
@@ -590,6 +585,7 @@ class DataInterpretationSessionState:
         if preview is not None and preview.candidate_id == updated.candidate_id:
             preview = build_interpretation_preview(
                 preview_id=preview.preview_id,
+                decision=decision,
                 candidate=updated,
                 scan=session.scans.get(candidate.scan_id),
                 recipe=session.recipe,

@@ -7,7 +7,6 @@ from typing import Any
 
 from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
 from XBrainLab.backend.load_data.candidate import (
-    InterpretationCandidate,
     InterpretationResourceScope,
 )
 from XBrainLab.backend.load_data.path_identity import normalized_path_identity
@@ -141,7 +140,7 @@ class _PreviewResourceAdmission:
         )
 
     def admitted_identities(
-        self, candidate: InterpretationCandidate
+        self, files: tuple[tuple[str, int, str], ...]
     ) -> dict[str, dict[str, Any]]:
         """Keep only hashes for files still covered by this admission."""
         admitted_path_identities = {
@@ -151,26 +150,13 @@ class _PreviewResourceAdmission:
                 *self.bids_events_json_reader.admitted_files,
             )
         }
-        identities: dict[str, dict[str, Any]] = {}
-        for row in candidate.content_identity.get("files", []) or []:
-            if not isinstance(row, dict):
-                continue
-            path = str(row.get("path") or "").strip()
-            file_bytes = row.get("file_bytes")
-            sha256 = str(row.get("sha256") or "").strip()
-            if (
-                normalized_path_identity(path) not in admitted_path_identities
-                or isinstance(file_bytes, bool)
-                or not isinstance(file_bytes, int)
-                or file_bytes < 0
-                or len(sha256) != 64
-            ):
-                continue
-            identities[path] = {
-                "file_bytes": file_bytes,
-                "sha256": sha256,
-            }
-        return identities
+        return {
+            path: {"file_bytes": size, "sha256": digest}
+            for path, size, digest in files
+            if normalized_path_identity(path) in admitted_path_identities
+            and size >= 0
+            and len(digest) == 64
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +167,7 @@ class InterpretationDiscoveryPlan:
     application: PreparedCommandBoundary
     interpretation_identity: InterpretationSessionIdentity
     staged_state: StagedInterpretationSessionState
+    previous_files: tuple[tuple[str, int, str], ...] = field(repr=False)
     safe_preview_admissions: tuple[tuple[_AdmissionKey, _PreviewResourceAdmission], ...]
 
 

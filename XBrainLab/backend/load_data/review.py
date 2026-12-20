@@ -84,6 +84,7 @@ def build_interpretation_preview(
     *,
     preview_id: str,
     candidate: InterpretationCandidate,
+    decision: ValidationDecision | None = None,
     scan: ScanResult | None = None,
     remap_scan: ScanPreflightScope | None = None,
     recipe: ImportRecipe | None = None,
@@ -103,7 +104,11 @@ def build_interpretation_preview(
         label_carrier_count=label_count,
         source_selection=_source_selection_text(candidate),
         selected_eeg_files=list(candidate.selected_eeg_files),
-        action_items=_build_action_items(candidate),
+        action_items=(
+            [dict(action) for action in decision.action_items]
+            if decision is not None
+            else _build_action_items(candidate)
+        ),
         label_carrier_preview=project_label_carrier_plan(candidate.label_carrier_plan),
         metadata_preview=[
             {**item.to_dict(), "file": Path(item.file).name}
