@@ -1854,23 +1854,55 @@ def test_unverified_run_keeps_previous_success_and_publishes_failure(
         assert "phase sequence" in payload["failure_reason"]
 
 
-@pytest.fixture
-def scan_command():
-    return SimpleNamespace(
-        ok=True,
-        command_name="scan_source",
-        message="Scan ready.",
-        error_type=SimpleNamespace(value="none"),
-        diagnostics={
-            "payload_type": "scan_result",
-            "scan_result": {"scan_id": "scan:1", "eeg_files": ["a.fif"]},
-        },
+@pytest.fixture(scope="module")
+def recorded_workflow(tmp_path_factory, qapp):
+    """Capture a real scan, previewed split and confirmed reset once per process."""
+    from scripts.validation.training_evidence_fixture import (
+        write_training_ready_raw_fif,
+    )
+    from tests.integration.data_interpretation_support import (
+        bandpass_for_training,
+        embedded_fif_commands,
+        execute_ok,
+    )
+    from XBrainLab.backend.application import (
+        CreateEpochCommand,
+        NewSessionCommand,
+        get_application_service,
     )
 
+    root = tmp_path_factory.mktemp("split")
+    source = write_training_ready_raw_fif(root / "input_raw.fif")
+    service = get_application_service(Study())
+    try:
+        first, *rest = embedded_fif_commands(source)
+        scan = execute_ok(service, first)
+        execute_ok(service, *rest)
+        bandpass_for_training(service)
+        execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None))
+        capture = walkthrough_module._Walkthrough(
+            qapp, QMainWindow(), service, source, root, {}
+        )
+        _, handoff = capture._save_split()
+        state = walkthrough_module.compact_state(service.get_state())
+        reset = execute_ok(service, NewSessionCommand(confirmed=True))
+        return {
+            "source": source,
+            "scan": scan,
+            "state": state,
+            "split": handoff,
+            "fresh": walkthrough_module._fresh_session_after_reset(reset),
+        }
+    finally:
+        service.close()
 
-def test_required_command_payload_reads_serializable_diagnostics(scan_command):
-    payload = _required_command_payload(scan_command, "scan_result")
-    assert payload["scan_result"]["scan_id"] == "scan:1"
+
+def test_required_command_payload_reads_serializable_diagnostics(recorded_workflow):
+    scan = recorded_workflow["scan"]
+    payload = _required_command_payload(scan, "scan_result")
+    assert payload["scan_result"]["eeg_files"] == [str(recorded_workflow["source"])]
+    assert payload["scan_result"]["scan_id"]
+    assert payload["scan_result"]["scan_id"] == scan.state.interpretation.latest_scan_id
 
 
 @pytest.mark.parametrize(
@@ -1884,13 +1916,12 @@ def test_required_command_payload_reads_serializable_diagnostics(scan_command):
     ],
 )
 def test_required_command_payload_rejects_missing_or_wrong_diagnostics(
-    scan_command, payload_type, error
+    recorded_workflow, payload_type, error, monkeypatch
 ):
-    result = scan_command.diagnostics.pop("scan_result")
-    scan_command.runtime = (
-        {"scan_result": result} if payload_type == "scan_result" else {}
-    )
-    scan_command.diagnostics["payload_type"] = payload_type
+    scan = recorded_workflow["scan"]
+    scan_command = replace(scan, diagnostics={"payload_type": payload_type})
+    # Runtime-only fields cannot stand in for a missing serializable result.
+    monkeypatch.setattr(type(scan), "runtime", scan.diagnostics, raising=False)
     with pytest.raises(RuntimeError, match=error):
         _required_command_payload(scan_command, "scan_result")
 
@@ -2059,34 +2090,38 @@ def test_workflow_contract_requires_successful_replay_and_recovery(phase, key, c
     assert f"{phase} command {command} did not succeed" in failures
 
 
-@pytest.mark.parametrize("retained", [None, "raw_loaded", "has_applied_interpretation"])
-def test_recipe_replay_requires_a_measured_empty_session(retained):
-    fresh_session = dict.fromkeys(
-        (
-            "raw_loaded",
-            "preprocessed_available",
-            "epoch_exists",
-            "dataset_available",
-            "has_applied_interpretation",
-            "has_recipe",
-        ),
-        False,
-    )
-    notes = {"fresh_session": fresh_session}
+def _workflow_rejects(phase, reason):
+    return any(reason in issue for issue in build_workflow_contract_failures([phase]))
+
+
+@pytest.mark.parametrize(
+    "retained",
+    [
+        None,
+        {"raw_loaded": True},
+        {"has_applied_interpretation": True},
+        {"has_recipe": 0},
+    ],
+)
+def test_recipe_replay_requires_a_measured_empty_session(recorded_workflow, retained):
+    fresh = recorded_workflow["fresh"]
+    assert set(fresh) == {
+        "raw_loaded",
+        "preprocessed_available",
+        "epoch_exists",
+        "dataset_available",
+        "has_applied_interpretation",
+        "has_recipe",
+    }
+    assert all(value is False for value in fresh.values())
+    notes = {"fresh_session": fresh}
     phase = {"phase": "data_interpretation_reload_recipe", "notes": notes}
-
-    def replay_failed():
-        return any(
-            "fresh session" in issue
-            for issue in build_workflow_contract_failures([phase])
-        )
-
-    assert not replay_failed()
-    if retained:
-        fresh_session[retained] = True
-    else:
+    assert not _workflow_rejects(phase, "fresh session")
+    if retained is None:
         notes.clear()
-    assert replay_failed()
+    else:
+        notes["fresh_session"] = fresh | retained
+    assert _workflow_rejects(phase, "fresh session")
 
 
 @pytest.mark.parametrize("decision", ["safe", "needs_confirmation"])
@@ -2105,6 +2140,8 @@ def test_review_decision_determines_whether_unconfirmed_apply_was_probed(decisio
     assert apply_failed()
     notes["unconfirmed_apply"] = skipped
     assert apply_failed() == (decision == "needs_confirmation")
+    notes["unconfirmed_apply"] = {**skipped, "executed": 0}
+    assert apply_failed()
     notes["unconfirmed_apply"] = rejected
     assert apply_failed() == (decision == "safe")
 
@@ -2114,46 +2151,36 @@ def test_review_decision_determines_whether_unconfirmed_apply_was_probed(decisio
     [
         ("split_specification_fingerprint", "different-preview"),
         ("split_epoch_revision", 8),
+        ("generator_exists", 0),
         ("split_preview_summary", {"rows": []}),
         ("generator_exists", True),
     ],
 )
-def test_saved_split_evidence_matches_the_epoch_state(field, damage):
-    dataset = {
-        "split_spec_saved": True,
-        "split_materialized": False,
-        "available": False,
-        "count": 0,
-        "generator_exists": False,
-        "split_lifecycle": "saved",
-        "split_specification_fingerprint": "accepted-preview",
-        "split_epoch_revision": 7,
-        "split_preview_summary": {"rows": [{"trials": 10}]},
-    }
+def test_saved_split_evidence_matches_the_epoch_state(recorded_workflow, field, damage):
+    state = recorded_workflow["state"]
+    dataset = state["dataset"]
+    assert dataset["split_lifecycle"] == "saved" and not dataset["count"]
     handoff = {
-        "dataset_available": False,
-        **{
-            k: v
-            for k, v in dataset.items()
-            if k not in {"available", "count", "split_lifecycle"}
-        },
+        key: dataset[key]
+        for key in (
+            "split_spec_saved",
+            "split_materialized",
+            "generator_exists",
+            "split_specification_fingerprint",
+            "split_epoch_revision",
+            "split_preview_summary",
+        )
     }
+    handoff["dataset_available"] = dataset["available"]
+    assert recorded_workflow["split"] == handoff
     phase = {
         "phase": "epoch_creation",
         "notes": {"split_handoff": handoff},
-        "workflow_state": {"dataset": dataset},
+        "workflow_state": state,
     }
-
-    def split_failures():
-        return [
-            note
-            for note in build_workflow_contract_failures([phase])
-            if "split" in note
-        ]
-
-    assert split_failures() == []
+    assert not _workflow_rejects(phase, "split")
     handoff[field] = damage
-    assert split_failures()
+    assert _workflow_rejects(phase, "split")
 
 
 def test_workflow_contract_requires_observed_training_completion() -> None:
@@ -2573,95 +2600,108 @@ def test_windows_after_close_waits_only_for_native_exit(initial, settled, wait):
     assert build_resource_smoke_summary([start, sample])["passed"] is settled
 
 
-def _pool_notes(
-    extra_count=6,
-    *,
-    platform="linux",
-    thread_name: str | None = "Thread (pooled)",
-    wait_channel="futex_do_wait",
-    active=0,
-    live=(),
-    limit=4,
-    baseline_count=7,
-    include_baseline=False,
-):
-    start_ids = range(10, 10 + baseline_count)
-    extra_ids = range(21, 21 + extra_count)
-    shared = {"platform_name": platform, "qt_max_threads": limit}
-
-    def sample(label, ids, records, **metrics):
-        if thread_name is None:
-            records = ()
-        return _resource_sample(
-            label,
-            os_ids=ids,
-            os_thread_records=[
-                _native_thread(i, thread_name, wait_channel) for i in records
-            ],
-            **shared,
-            **metrics,
-        )
-
-    end_ids = [*start_ids, *extra_ids]
-    return [
-        sample("start", start_ids, start_ids if include_baseline else []),
-        sample(
-            "after_close",
-            end_ids,
-            end_ids if include_baseline else extra_ids,
-            live_ids=[10, *live],
-            qt_active_threads=active,
-            max_rss_kb=120,
-            current_rss_kb=120,
-        ),
-    ]
-
-
 @pytest.mark.parametrize(
-    ("thread_name", "wait_channel", "active", "count", "accepted"),
+    ("options", "accepted"),
     [
-        ("Thread (pooled)", "futex_do_wait", 0, 6, True),
-        ("Thread (pooled)", "futex_wait_queue", 0, 6, True),
-        ("python3.11", "futex_wait_queue", 0, 6, True),
-        ("Thread (pooled)", "do_sys_poll", 0, 6, False),
-        ("python", "0", 0, 6, False),
-        ("Thread (pooled)", "futex_do_wait", 1, 6, False),
-        ("native-worker", "futex_do_wait", 0, 6, False),
-        ("python-worker", "futex_do_wait", 0, 6, False),
-        ("Thread (pooled)", "futex_do_wait", 0, 17, False),
+        ({}, True),
+        ({"wait": "futex_wait_queue"}, True),
+        ({"name": "python3.11", "wait": "futex_wait_queue"}, True),
+        ({"wait": "do_sys_poll"}, False),
+        ({"name": "python", "wait": "0"}, False),
+        ({"active": 1}, False),
+        ({"name": "native-worker"}, False),
+        ({"name": "python-worker"}, False),
+        ({"count": 17}, False),
+        ({"count": 9, "live": [29], "dummy": True}, True),
     ],
 )
 def test_linux_dormant_qt_pool_requires_recognized_idle_threads_within_cap(
-    thread_name, wait_channel, active, count, accepted
+    options, accepted
 ):
-    notes = _pool_notes(
-        count, thread_name=thread_name, wait_channel=wait_channel, active=active
-    )
-    summary = build_resource_smoke_summary(notes)
-    ids = list(range(21, 21 + count))
+    summary, ids = _measure_pool(**options)
     assert summary["passed"] is accepted
     assert summary["persistent_runtime_os_thread_ids"] == (ids if accepted else [])
     assert summary["unexpected_extra_os_thread_ids"] == ([] if accepted else ids)
     assert summary["linux_dormant_qt_thread_limit"] == 16
 
 
-def test_resource_smoke_accepts_product_sized_dormant_qt_pool_with_dummy_wrapper() -> (
-    None
+@pytest.mark.parametrize(
+    ("options", "accepted"),
+    [
+        ({"name": None, "count": 8}, True),
+        ({"count": 8}, True),
+        ({"platform": "linux"}, False),
+        ({"platform": "win32"}, False),
+        ({"active": 1}, False),
+        ({"live": [21]}, False),
+        ({"name": "QThread"}, False),
+        ({"count": 13, "limit": 16}, False),
+    ],
+)
+def test_only_bounded_anonymous_idle_pools_qualify_on_darwin(options, accepted):
+    inputs = {
+        "platform": "darwin",
+        "name": "",
+        "wait": "",
+        "baseline": 3 if accepted else 1,
+    }
+    summary, ids = _measure_pool(**(inputs | options), include_baseline=accepted)
+    assert summary["passed"] is accepted
+    assert summary["persistent_runtime_os_thread_ids"] == (ids if accepted else [])
+    assert summary["limited_introspection_os_thread_ids"] == (ids if accepted else [])
+    assert summary["unexpected_extra_os_thread_ids"] == ([] if accepted else ids)
+    assert summary["extra_live_python_thread_native_ids"] == options.get("live", [])
+    assert summary["limited_introspection_os_thread_limit"] == 12
+    assert "reported as limited-introspection evidence" in summary["boundary"]
+
+
+def _measure_pool(
+    *,
+    count=6,
+    platform="linux",
+    name="Thread (pooled)",
+    wait="futex_do_wait",
+    active=0,
+    live=(),
+    dummy=False,
+    limit=4,
+    baseline=7,
+    include_baseline=False,
 ):
-    notes = _pool_notes(9, live=[29])
-    notes[-1]["python_thread_records"] = [
-        {"native_id": 29, "kind": "_DummyThread", "backed_by_os_thread": True}
-    ]
+    """Grow a known baseline by distinct native IDs. Some Qt workers have Python wrappers."""
+    initial = list(range(10, 10 + baseline))
+    extra = list(range(21, 21 + count))
+    options = {"platform_name": platform, "qt_max_threads": limit}
 
-    summary = build_resource_smoke_summary(notes)
+    def records(ids):
+        return [] if name is None else [_native_thread(i, name, wait) for i in ids]
 
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == list(range(21, 30))
-    assert summary["unexpected_extra_os_thread_ids"] == []
+    prior = records(initial) if include_baseline else []
+    start = _resource_sample(
+        "start", os_ids=initial, os_thread_records=prior, **options
+    )
+    end = _resource_sample(
+        "after_close",
+        os_ids=initial + extra,
+        os_thread_records=prior + records(extra),
+        live_ids=[10, *live],
+        python_thread_records=[
+            {"native_id": i, "kind": "_DummyThread", "backed_by_os_thread": True}
+            for i in live
+            if dummy
+        ],
+        qt_active_threads=active,
+        max_rss_kb=120,
+        current_rss_kb=120,
+        **options,
+    )
+    return build_resource_smoke_summary([start, end]), extra
 
 
-@pytest.mark.parametrize("os_thread_name", ["python3.11", "Thread (pooled)"])
-def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
+@pytest.mark.parametrize(
+    "os_thread_name", ["python3.11", "Thread (pooled)", "pt_autograd_0"]
+)
+def test_resource_smoke_rejects_live_python_worker_with_runtime_name(
     qapp, os_thread_name
 ) -> None:
     import threading
@@ -2683,6 +2723,7 @@ def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
         # Exercise Linux's ambiguous OS-name seam on every CI platform; the
         # Python lifetime and kind evidence above come from the actual worker.
         after["platform_name"] = "linux"
+        after["cuda_runtime_initialized"] = os_thread_name == "pt_autograd_0"
         for record in after["os_thread_records"]:
             if record["native_id"] == worker.native_id:
                 record.update(name=os_thread_name, wait_channel="futex_do_wait")
@@ -2698,65 +2739,6 @@ def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
         release.set()
         worker.join(3)
         assert not worker.is_alive()
-
-
-@pytest.mark.parametrize("blank_records", [False, True], ids=["absent", "blank"])
-def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin(blank_records):
-    retained = list(range(21, 29))
-    notes = _pool_notes(
-        len(retained),
-        platform="darwin",
-        baseline_count=3,
-        thread_name="" if blank_records else None,
-        wait_channel="",
-        include_baseline=True,
-    )
-    summary = build_resource_smoke_summary(notes)
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == retained
-    assert summary["limited_introspection_os_thread_ids"] == retained
-    assert summary["limited_introspection_os_thread_limit"] == 12
-    assert "reported as limited-introspection evidence" in summary["boundary"]
-
-
-@pytest.mark.parametrize(
-    (
-        "platform_name",
-        "qt_active_threads",
-        "extra_live_ids",
-        "record_name",
-        "extra_count",
-        "limit",
-    ),
-    [
-        ("linux", 0, [], "", 6, 4),
-        ("win32", 0, [], "", 6, 4),
-        ("darwin", 1, [], "", 6, 4),
-        ("darwin", 0, [21], "", 6, 4),
-        ("darwin", 0, [], "QThread", 6, 4),
-        pytest.param("darwin", 0, [], "", 13, 16, id="darwin-above-cap"),
-    ],
-)
-def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
-    platform_name, qt_active_threads, extra_live_ids, record_name, extra_count, limit
-):
-    extra_ids = list(range(21, 21 + extra_count))
-    notes = _pool_notes(
-        extra_count,
-        platform=platform_name,
-        baseline_count=1,
-        thread_name=record_name,
-        wait_channel="",
-        active=qt_active_threads,
-        live=extra_live_ids,
-        limit=limit,
-    )
-    summary = build_resource_smoke_summary(notes)
-    assert summary["passed"] is False
-    assert summary["limited_introspection_os_thread_ids"] == []
-    if extra_live_ids:
-        assert summary["extra_live_python_thread_native_ids"] == extra_live_ids
-    assert summary["unexpected_extra_os_thread_ids"] == extra_ids
 
 
 @pytest.mark.parametrize(

@@ -581,7 +581,7 @@ def verify_coverage_summary(coverage_json: Path) -> int:
     """Enforce the approved line floor while recording branch coverage separately."""
     try:
         payload = json.loads(coverage_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         print(f"Coverage summary is unreadable: {error}", file=sys.stderr)
         return 1
 

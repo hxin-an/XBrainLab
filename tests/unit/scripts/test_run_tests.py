@@ -177,11 +177,11 @@ def test_repository_coverage_records_python_worker_thread_execution(
     )
     probe = (
         "import coverage, threading\n"
-        "from worker_probe import worker\n"
         f"cov = coverage.Coverage(config_file={str(root / 'pyproject.toml')!r}, "
         f"data_file={str(tmp_path / '.coverage')!r}, source=[{str(tmp_path)!r}])\n"
         "results = []\n"
         "cov.start()\n"
+        "from worker_probe import worker\n"
         "thread = threading.Thread(target=worker, args=(results,))\n"
         "thread.start()\n"
         "thread.join(timeout=5)\n"
@@ -189,6 +189,7 @@ def test_repository_coverage_records_python_worker_thread_execution(
         "assert not thread.is_alive()\n"
         "assert results == ['worker executed']\n"
         f"assert 2 in (cov.get_data().lines({str(worker.resolve())!r}) or [])\n"
+        "cov.json_report(outfile='coverage.json')\n"
     )
     environment = os.environ.copy()
     environment.pop("COVERAGE_PROCESS_START", None)
@@ -202,6 +203,12 @@ def test_repository_coverage_records_python_worker_thread_execution(
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (
+        run_tests.main(
+            ["verify-coverage", "--coverage-json", str(tmp_path / "coverage.json")]
+        )
+        == 0
+    )
 
 
 @pytest.fixture
@@ -789,64 +796,63 @@ def test_shard_runtime_args_keep_ci_evidence_isolated(
 
 
 @pytest.fixture
-def coverage_calls(monkeypatch, tmp_path):
+def coverage_failure():
+    return None
+
+
+@pytest.fixture
+def coverage_calls(monkeypatch, tmp_path, coverage_failure, pytest_calls):
+    """Record each coverage invocation alongside the already executed pytest shards."""
     calls = []
     summary = tmp_path / "coverage.json"
     monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary)
 
     def record_command(args, **kwargs):
         assert kwargs == {"cwd": run_tests.ROOT, "check": False}
-        calls.append(tuple(args))
-        if args[3] == "json":
+        assert args[:3] == [sys.executable, "-m", "coverage"]
+        calls.append((tuple(args[3:]), list(pytest_calls)))
+        action = args[3]
+        if action == "json":
             assert args[4:] == ["-o", str(summary)]
-            summary.write_text(json.dumps(_coverage_summary(covered_lines=85)))
-        return subprocess.CompletedProcess(args, 0)
+            assert not summary.exists()
+            if coverage_failure != action:
+                lines = 1 if coverage_failure == "line-gate" else 85
+                summary.write_text(json.dumps(_coverage_summary(covered_lines=lines)))
+        return subprocess.CompletedProcess(args, int(action == coverage_failure))
 
     monkeypatch.setattr(run_tests.subprocess, "run", record_command)
     return calls
 
 
-@pytest.mark.parametrize("failure", [None, "erase", "report", "json", "line-gate"])
+@pytest.mark.parametrize(
+    "coverage_failure", [None, "erase", "report", "json", "line-gate"]
+)
 def test_main_reports_coverage_only_after_all_shards(
-    monkeypatch, tmp_path: Path, pytest_calls, failure: str | None, capsys
-) -> None:
+    monkeypatch, tmp_path, pytest_calls, coverage_calls, coverage_failure, capsys
+):
+    failure = coverage_failure
     summary = tmp_path / "coverage.json"
     result_path = tmp_path / "all.json"
-    calls = []
-
-    def run_coverage(args, **kwargs):
-        assert kwargs == {"cwd": run_tests.ROOT, "check": False}
-        assert args[:3] == [sys.executable, "-m", "coverage"]
-        action = args[3]
-        calls.append(tuple(args[3:]))
-        if action == "erase":
-            assert not pytest_calls
-        else:
-            assert [_selectors(call) for call in pytest_calls] == [
-                paths
-                for _, shards in run_tests.LINUX_CI_GROUPS
-                for _, paths in shards
-                if paths
-            ]
-        if action == "json" and failure != "json":
-            assert not summary.exists()
-            lines = 1 if failure == "line-gate" else 85
-            summary.write_text(
-                json.dumps(_coverage_summary(covered_lines=lines)), encoding="utf-8"
-            )
-        return subprocess.CompletedProcess(args, int(action == failure))
-
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests.subprocess, "run", run_coverage)
-    monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary)
     summary.write_text("stale", encoding="utf-8")
     status = run_tests.main(["all", "--result-json", str(result_path)])
     assert status == int(failure is not None)
-    assert json.loads(result_path.read_text(encoding="utf-8"))["exit_code"] == status
-    assert bool(pytest_calls) is (failure != "erase")
-    expected = [("erase",), ("report", "--fail-under=0"), ("json", "-o", str(summary))]
-    stages = {"erase": 1, "report": 2, "json": 3, "line-gate": 3, None: 3}
-    assert calls == expected[: stages[failure]]
+    assert json.loads(result_path.read_bytes())["exit_code"] == status
+    if failure == "erase":
+        assert not pytest_calls
+    else:
+        assert [_selectors(call) for call in pytest_calls] == [
+            paths
+            for _, shards in run_tests.LINUX_CI_GROUPS
+            for _, paths in shards
+            if paths
+        ]
+    expected = [
+        (("erase",), []),
+        (("report", "--fail-under=0"), pytest_calls),
+        (("json", "-o", str(summary)), pytest_calls),
+    ]
+    assert coverage_calls == expected[: {"erase": 1, "report": 2}.get(failure)]
     output = capsys.readouterr()
     if failure is None:
         assert "Line coverage: 85.00%" in output.out
@@ -855,17 +861,17 @@ def test_main_reports_coverage_only_after_all_shards(
 
 
 def test_main_does_not_report_partial_coverage_after_shard_failure(
-    monkeypatch, coverage_calls
+    monkeypatch, coverage_calls, pytest_calls
 ):
     def fail(args):
-        coverage_calls.append(tuple(args))
+        pytest_calls.append(tuple(args))
         return run_tests.AttestedPytestRun(1, None)
 
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
     monkeypatch.setattr(run_tests, "run_pytest_attested", fail)
     assert run_tests.main(["all"]) == 1
-    erase, failed = coverage_calls
-    assert erase == (sys.executable, "-m", "coverage", "erase")
+    assert coverage_calls == [(("erase",), [])]
+    [failed] = pytest_calls
     assert _selectors(failed) == ("tests/unit/backend",)
     assert PRODUCT_COVERAGE in failed
 
@@ -874,7 +880,7 @@ def test_linux_ci_covered_group_defers_coverage_report_until_aggregate(
     pytest_calls, coverage_calls
 ):
     assert run_tests.main(["linux-unit-backend"]) == 0
-    assert coverage_calls == [(sys.executable, "-m", "coverage", "erase")]
+    assert coverage_calls == [(("erase",), [])]
     [args] = pytest_calls
     assert _selectors(args) == ("tests/unit/backend",)
     assert PRODUCT_COVERAGE in args
@@ -910,63 +916,45 @@ def _coverage_summary(
     }
 
 
-def test_coverage_verifier_enforces_line_floor_not_branch_baseline(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    coverage_json = tmp_path / "coverage.json"
-    coverage_json.write_text(
-        json.dumps(_coverage_summary(covered_branches=1)), encoding="utf-8"
-    )
-
-    assert run_tests.verify_coverage_summary(coverage_json) == 0
-    assert "Line coverage: 85.00%" in capsys.readouterr().out
-
-
-def test_coverage_verifier_rejects_low_line_coverage_even_with_full_branches(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    coverage_json = tmp_path / "coverage.json"
-    coverage_json.write_text(
-        json.dumps(_coverage_summary(covered_lines=84, covered_branches=100)),
-        encoding="utf-8",
-    )
-
-    assert run_tests.verify_coverage_summary(coverage_json) == 1
-    assert "below the required 85%" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "status", "message"),
     [
-        {},
-        {"totals": {}},
-        {"meta": {"branch_coverage": False}, "totals": {}},
-        _coverage_summary(statements=0, covered_lines=0),
-        _coverage_summary(covered_lines=101),
-        {"totals": {"num_statements": 100, "covered_lines": 100}},
+        (_coverage_summary(covered_branches=1), 0, "Line coverage: 85.00%"),
+        (
+            _coverage_summary(covered_lines=84, covered_branches=100),
+            1,
+            "below the required 85%",
+        ),
+        (None, 1, "unreadable"),
+        (b"", 1, "unreadable"),
+        (b"\xff", 1, "unreadable"),
+        ({}, 1, "no aggregate totals"),
+        ({"totals": {}}, 1, "no aggregate totals"),
+        (
+            {"meta": {"branch_coverage": False}, "totals": {}},
+            1,
+            "branch coverage enabled",
+        ),
+        (_coverage_summary(statements=0, covered_lines=0), 1, "usable line or branch"),
+        (_coverage_summary(covered_lines=101), 1, "usable line or branch"),
+        (
+            {"totals": {"num_statements": 100, "covered_lines": 100}},
+            1,
+            "no aggregate totals",
+        ),
     ],
 )
-def test_coverage_verifier_fails_closed_for_missing_or_invalid_evidence(
-    tmp_path: Path,
-    payload: dict,
-) -> None:
-    coverage_json = tmp_path / "coverage.json"
-    coverage_json.write_text(json.dumps(payload), encoding="utf-8")
-
-    assert run_tests.verify_coverage_summary(coverage_json) == 1
-
-
-def test_coverage_verifier_fails_closed_for_missing_file(tmp_path: Path) -> None:
-    assert run_tests.verify_coverage_summary(tmp_path / "coverage.json") == 1
-
-
-def test_coverage_verifier_fails_closed_for_empty_file(tmp_path: Path) -> None:
-    coverage_json = tmp_path / "coverage.json"
-    coverage_json.write_text("", encoding="utf-8")
-
-    assert run_tests.verify_coverage_summary(coverage_json) == 1
+def test_coverage_cli_enforces_line_floor_and_requires_branch_evidence(
+    tmp_path, capsys, payload, status, message
+):
+    report = tmp_path / "coverage.json"
+    if payload is not None:
+        report.write_bytes(
+            payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        )
+    assert run_tests.main(["verify-coverage", "--coverage-json", str(report)]) == status
+    streams = capsys.readouterr()
+    assert message in (streams.err if status else streams.out)
 
 
 def test_coverage_verifier_requires_a_coverage_json_argument() -> None:

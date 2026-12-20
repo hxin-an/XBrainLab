@@ -1,10 +1,20 @@
 """Real, isolated checkout for handoff runner and recorder tests."""
 
 import json
+import os
 import shutil
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
+
+
+def isolate_git(monkeypatch):
+    """Synthetic handoff repositories must never use the caller's index or worktree."""
+    for name in tuple(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
 
 
 def git_output(repo: Path, *args: str) -> str:

@@ -67,7 +67,7 @@ from PyQt6.QtWidgets import (
 )
 from scipy import ndimage
 
-from scripts.dev.evidence_io import file_sha256
+from scripts.dev.evidence_io import file_sha256, same_json
 from scripts.validation.capture_artifacts import (
     capture_parser,
     collect_source_identity,
@@ -1305,26 +1305,8 @@ def _candidate_id(value: Any, context: str) -> str:
     return identity
 
 
-_CLEARED_SESSION = dict.fromkeys(
-    (
-        "raw_loaded",
-        "preprocessed_available",
-        "epoch_exists",
-        "dataset_available",
-        "has_applied_interpretation",
-        "has_recipe",
-    ),
-    False,
-)
-
-
-def _fresh_session_after_reset(reset: CommandResult) -> dict[str, bool]:
-    if not reset.ok:
-        raise RuntimeError(
-            "The reviewed import session could not be reset before recipe replay."
-        )
-    state = reset.state
-    observed = {
+def _session_flags(state: ApplicationStateSnapshot) -> dict[str, bool]:
+    return {
         "raw_loaded": bool(state.raw.loaded),
         "preprocessed_available": bool(state.preprocessed.available),
         "epoch_exists": bool(state.epoch.exists),
@@ -1334,6 +1316,19 @@ def _fresh_session_after_reset(reset: CommandResult) -> dict[str, bool]:
         ),
         "has_recipe": bool(state.interpretation.has_recipe),
     }
+
+
+_CLEARED_SESSION = dict.fromkeys(
+    _session_flags(ApplicationStateSnapshot.empty()), False
+)
+
+
+def _fresh_session_after_reset(reset: CommandResult) -> dict[str, bool]:
+    if not reset.ok:
+        raise RuntimeError(
+            "The reviewed import session could not be reset before recipe replay."
+        )
+    observed = _session_flags(reset.state)
     if any(observed.values()):
         retained_state = ", ".join(
             name for name, present in observed.items() if present
@@ -2476,9 +2471,8 @@ def _review_handoff_failures(notes: dict[str, dict[str, Any]]) -> Iterator[str]:
                 yield f"{phase} is missing strict review handoff evidence"
             elif not _matches_reviewed_candidate(handoff):
                 yield f"{phase} did not preserve one generation-bound reviewed candidate through validate and apply"
-        if (
-            phase != "data_interpretation_apply"
-            and row.get("fresh_session") != _CLEARED_SESSION
+        if phase != "data_interpretation_apply" and not same_json(
+            row.get("fresh_session"), _CLEARED_SESSION
         ):
             yield f"{phase} did not record a cleared fresh session before recipe replay"
 
@@ -2506,7 +2500,7 @@ def _reviewed_apply_failure(notes: dict[str, Any]) -> str:
     decision = validation.get("decision") if isinstance(validation, dict) else None
     probe = notes.get("unconfirmed_apply")
     if decision == "safe":
-        if probe != _SKIPPED_PROBE:
+        if not same_json(probe, _SKIPPED_PROBE):
             return "data_interpretation_apply safe review must record an unexecuted unconfirmed Apply marker"
     elif decision == "needs_confirmation":
         if (
@@ -2544,10 +2538,8 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
     if epoch is not None and not _workflow_state(epoch, "epoch").get("exists"):
         failures.append("epoch_creation did not produce epochs")
     handoff = _saved_split_handoff(_workflow_state(epoch or {}, "dataset"))
-    if (
-        handoff is None
-        or notes.get("epoch_creation", {}).get("split_handoff") != handoff
-    ):
+    saved = notes.get("epoch_creation", {}).get("split_handoff")
+    if handoff is None or not same_json(saved, handoff):
         failures.append(
             "epoch_creation did not preserve a previewed, saved, unmaterialized split"
         )

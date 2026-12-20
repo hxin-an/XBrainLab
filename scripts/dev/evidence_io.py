@@ -32,6 +32,11 @@ class JsonDocument:
         return hashlib.sha256(self.content).hexdigest()
 
 
+def same_json(actual: object, expected: object) -> bool:
+    # JSON equality must distinguish boolean decisions from numeric 0 and 1.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def write_text_atomic(
     path: Path, encoded: str, *, newline: str | None = "", sync: bool = True
 ) -> None:

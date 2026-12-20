@@ -54,12 +54,9 @@ def recording_replaced_on_read(tmp_path, monkeypatch):
 
 @pytest.fixture
 def isolated_handoff_git_environment(monkeypatch):
-    """Synthetic handoff repositories must never use the caller's index or worktree."""
-    for name in tuple(os.environ):
-        if name.startswith("GIT_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    from tests.unit.scripts.handoff_checkout import isolate_git
+
+    isolate_git(monkeypatch)
 
 
 @pytest.fixture

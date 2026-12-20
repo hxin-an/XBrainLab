@@ -16,6 +16,7 @@ from typing import Any
 
 from scripts.dev import handoff_gate_spec as registry
 from scripts.dev.evidence_io import (
+    same_json,
     source_file_digests,
     write_json_atomic,
     write_text_atomic,
@@ -324,13 +325,11 @@ def _validate_check_record(
     for field, label in (
         ("pytest_completion_attestation", "pytest attestation"),
         ("pytest_outcomes", "pytest summary"),
+        ("passed", "passed summary"),
+        ("failure_reason", "failure summary"),
     ):
-        if raw_record.get(field) != outcome[field]:
+        if not same_json(raw_record.get(field), outcome[field]):
             raise _invalid_check(check_id, f"{label} was edited")
-    if raw_record.get("passed") is not outcome["passed"]:
-        raise _invalid_check(check_id, "passed summary was edited")
-    if raw_record.get("failure_reason") != outcome["failure_reason"]:
-        raise _invalid_check(check_id, "failure summary was edited")
     if not outcome["passed"]:
         raise HandoffEvidenceError(
             f"Handoff check did not pass: {check_id}. {outcome['failure_reason']}"
@@ -353,8 +352,7 @@ def _check_policy(
         "pytest_attestation_enforced": "pytest policy",
     }
     for field, expected in policy.items():
-        actual = record.get(field)
-        if actual != expected or isinstance(actual, bool) != isinstance(expected, bool):
+        if not same_json(record.get(field), expected):
             label = labels.get(field, field.replace("_", " "))
             raise _invalid_check(check_id, f"{label} was edited")
 
