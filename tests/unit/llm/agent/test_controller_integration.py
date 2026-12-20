@@ -402,7 +402,7 @@ def test_delivery_setup_fault_unwinds_all_controller_turn_state(
         if attempts == 1:
             controller.is_processing = True
             controller.metrics.start_turn()
-            controller._begin_rag_turn()
+            controller._turn_orchestrator.begin_rag_turn()
             controller.assembler.add_context("stale RAG context")
             controller._turn_orchestrator.set_active_publication(
                 PromptToolPublication(

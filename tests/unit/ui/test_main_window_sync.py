@@ -3,13 +3,13 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import (
     QCoreApplication,
+    QEvent,
     QObject,
     QRect,
     QRunnable,
@@ -19,7 +19,7 @@ from PyQt6.QtCore import (
     QTimer,
 )
 from PyQt6.QtGui import QCloseEvent
-from PyQt6.QtWidgets import QDockWidget, QLabel, QWidget
+from PyQt6.QtWidgets import QDockWidget, QLabel, QTabWidget, QWidget
 
 from XBrainLab.backend.application import (
     ChangedState,
@@ -52,6 +52,7 @@ from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
+from XBrainLab.ui.window_placement import ScreenGeometry
 
 
 @pytest.fixture
@@ -130,9 +131,8 @@ def _normal_shell(window, qtbot, *, constrained=False):
     baseline = window.geometry()
     available = QRect(0, 0, 760, 620) if constrained else QRect(0, 0, 1920, 1080)
     geometry = window.window_geometry
-    with (
-        patch.object(geometry, "available_screen_geometry", return_value=available),
-        patch.object(geometry, "full_screen_geometry", return_value=available),
+    with patch.object(
+        geometry, "screen_geometry", return_value=ScreenGeometry(available, available)
     ):
         window.show()
         qtbot.waitUntil(window.isVisible, timeout=1000)
@@ -1983,71 +1983,51 @@ def test_navigation_does_not_prepare_panels_during_shutdown(lazy_window):
     assert not lazy_window._panel_prepare_queue
 
 
+@pytest.mark.parametrize("visualization_first", [True, False])
+@pytest.mark.parametrize("retry_before_delete", [True, False])
 def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
     make_lazy_window,
+    visualization_first,
+    retry_before_delete,
 ):
     """A failed first assistant construction must leave the button retryable."""
 
-    from PyQt6.QtCore import pyqtSignal
+    from XBrainLab.ui.components.agent_manager import AgentManager
 
-    class _AgentManager(QObject):
-        status_message_received = pyqtSignal(str)
-        instances: ClassVar[list["_AgentManager"]] = []
+    instances = []
 
-        def __init__(self, main_window, _study, *, application_service):
-            super().__init__(main_window)
-            self.main_window = main_window
-            self.application_service = application_service
-            self.chat_panel = None
-            self.chat_dock: QDockWidget | None = None
-            self.closed = False
-            self.fail_init = not self.instances
-            self.instances.append(self)
+    class Visualization(QWidget):
+        def __init__(self, parent, **_ports):
+            super().__init__(parent)
+            self.tabs = QTabWidget(self)
+            self.initial_receivers = self.tabs.receivers(self.tabs.currentChanged)
 
+    class RetryManager(AgentManager):
         def init_ui(self):
-            dock = QDockWidget("Assistant", self.main_window)
-            self.chat_dock = dock
-            dock.setWidget(QWidget())
-            self.main_window.addDockWidget(
-                Qt.DockWidgetArea.RightDockWidgetArea,
-                dock,
-            )
-            if self.fail_init:
+            instances.append(self)
+            super().init_ui()
+            if len(instances) == 1:
                 raise RuntimeError("simulated first construction failure")
-            dock.hide()
 
         def toggle(self):
-            assert self.chat_dock is not None
             self.chat_dock.show()
 
-        def close(self):
-            self.closed = True
-            assert self.chat_dock is not None
-            self.chat_dock.close()
-            return True
-
-    with (
-        patch(
-            "XBrainLab.ui.main_window._load_agent_manager_class",
-            return_value=_AgentManager,
-        ) as load_manager,
-        patch.object(
-            MainWindow,
-            "_ensure_application_publication_renderer",
-            return_value=SimpleNamespace(service=object()),
-        ),
-    ):
+    with patch(
+        "XBrainLab.ui.main_window._load_agent_manager_class", return_value=RetryManager
+    ) as load_manager:
         window = make_lazy_window()
         assert window.agent_manager is None
         load_manager.assert_not_called()
+        if visualization_first:
+            window._materialize_panel(4, panel_class=Visualization)
         window.show()
 
         window.ai_btn.click()
 
         load_manager.assert_called_once()
-        first_manager = _AgentManager.instances[0]
+        first_manager = instances[0]
         assert window.agent_manager is None
-        assert first_manager.closed is True
+        assert first_manager._application_publication_coordinator._closed
         assert first_manager.chat_dock is not None
         assert first_manager.chat_dock.isVisible() is False
         assert window.ai_btn.isChecked() is False
@@ -2055,14 +2035,72 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
         assert status_bar is not None
         assert "Try again" in status_bar.currentMessage()
 
+        if not retry_before_delete:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         window.ai_btn.click()
+        if not visualization_first:
+            window._materialize_panel(4, panel_class=Visualization)
 
-    assert len(_AgentManager.instances) == 2
-    second_manager = _AgentManager.instances[1]
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert len(instances) == 2
+    second_manager = instances[1]
     assert second_manager.chat_dock is not None
     assert second_manager.chat_dock.isVisible() is True
     assert window.agent_manager is second_manager
     assert window.ai_btn.isChecked() is True
+    panel = window.visualization_panel
+    assert (
+        panel.tabs.receivers(panel.tabs.currentChanged) == panel.initial_receivers + 1
+    )
+    assert window.findChildren(QDockWidget) == [second_manager.chat_dock]
+    assert sip.isdeleted(first_manager.chat_dock)
+    assert sip.isdeleted(first_manager)
+
+
+@pytest.mark.parametrize("failure", [False, RuntimeError("cleanup pending")])
+def test_failed_assistant_keeps_ownership_until_terminal(
+    lazy_window, failure, monkeypatch
+):
+    from XBrainLab.ui.components.agent_manager import AgentManager
+
+    window = lazy_window
+    monkeypatch.setattr("XBrainLab.ui.main_window.ASSISTANT_SHUTDOWN_MAX_ATTEMPTS", 1)
+    manager = AgentManager(window, window.study)
+    manager.init_ui()
+    dock = manager.chat_dock
+    with (
+        patch(
+            "XBrainLab.ui.main_window._load_agent_manager_class",
+            return_value=lambda *_args, **_kwargs: manager,
+        ) as load,
+        patch.object(manager, "init_ui", side_effect=RuntimeError("partial setup")),
+        patch.object(manager, "close", side_effect=[failure, False, False]),
+    ):
+        window.init_agent()
+        window.toggle_ai_dock()
+        load.assert_called_once()
+        assert window.agent_manager is None
+        assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.NoDockWidgetArea
+        window._force_shutdown_requested = True
+        with patch.object(window, "_schedule_close_retry") as retry:
+            assert not window.close()
+            assert window._shutdown_only_mode
+            assert window._assistant_shutdown_attempts == 1
+            retry.assert_called_once_with()
+            retry.reset_mock()
+            manager.model_download_lifecycle.terminal.emit(False, "Cancelled")
+            retry.assert_called_once_with(delay_ms=0)
+            retry.reset_mock()
+            manager.assistant_runtime.cleanup_finished.emit(True, "")
+            retry.assert_called_once_with(delay_ms=0)
+            assert window._assistant_shutdown_attempts == 0
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not sip.isdeleted(manager)
+        assert not sip.isdeleted(dock)
+    assert window.close()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(manager)
+    assert sip.isdeleted(dock)
 
 
 @pytest.mark.parametrize("requested", [False, True])

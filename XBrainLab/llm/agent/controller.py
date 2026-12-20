@@ -572,7 +572,7 @@ class LLMController(QObject):
         try:
             self._append_history("user", text)
             self._reset_user_turn_state()
-            turn_id = self._begin_rag_turn()
+            turn_id = self._turn_orchestrator.begin_rag_turn()
             self.assembler.clear_context()
             if self._rag_enabled:
                 requested = self._rag_lifecycle.retrieve(
@@ -611,10 +611,6 @@ class LLMController(QObject):
         self._tool_attempt_session.reset_for_user_turn()
         self._turn_orchestrator.reset_for_user_turn()
         self.pending_interactions.clear_workflow_handoff()
-
-    def _begin_rag_turn(self) -> int:
-        """Open a new RAG turn token before asynchronous retrieval starts."""
-        return self._turn_orchestrator.begin_rag_turn()
 
     def _invalidate_pending_rag_turn(self) -> None:
         """Invalidate any queued RAG result for stop/reset/close boundaries."""
@@ -1882,7 +1878,7 @@ class LLMController(QObject):
         self.current_response = ""
         self._tool_attempt_session.reset_for_user_turn()
         self.pending_interactions.reset()
-        self._turn_orchestrator.reset_conversation()
+        self._turn_orchestrator.reset_for_user_turn()
 
         self.metrics.reset()
         self.assembler.clear_context()

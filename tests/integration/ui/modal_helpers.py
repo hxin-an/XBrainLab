@@ -62,7 +62,7 @@ def capture_modal_alerts():
 
 
 @contextmanager
-def answer_dialogs(*steps):
+def answer_dialogs(*steps, expected_result=QDialog.DialogCode.Accepted):
     """Drive real exec loops, including the split preview nested in step one."""
     pending = list(steps)
     errors = []
@@ -81,7 +81,7 @@ def answer_dialogs(*steps):
             timer.start(10)
         try:
             result = respond(dialog)
-            assert result == QDialog.DialogCode.Accepted
+            assert result == expected_result
         except (Exception, pytest.fail.Exception) as exc:
             errors.append(exc)
             dialog.reject()

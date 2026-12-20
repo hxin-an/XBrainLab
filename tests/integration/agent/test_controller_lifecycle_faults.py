@@ -193,7 +193,9 @@ def test_preprocess_generation_keeps_gui_responsive_until_real_terminal(
     panel = manager.chat_panel
     assert panel is not None
     # This harness hosts the real ChatPanel, not the unrelated EEG panel stack.
-    monkeypatch.setattr(manager, "_open_assistant_panel_target", lambda _target: True)
+    monkeypatch.setattr(
+        manager, "_open_assistant_panel_target", lambda _target, **_options: True
+    )
 
     def generate_bandpass(self, messages, *, profile):
         del self, profile, messages

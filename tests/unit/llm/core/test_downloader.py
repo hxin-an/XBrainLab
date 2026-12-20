@@ -1,7 +1,6 @@
 import multiprocessing
 import os
 import queue as stdlib_queue
-import threading
 import time
 from functools import partial
 from pathlib import Path
@@ -9,7 +8,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtCore import QThread
+from PyQt6.QtCore import QThread, QTimer
 
 from XBrainLab.llm.core import downloader, model_catalog
 from XBrainLab.llm.core.downloader import (
@@ -62,16 +61,6 @@ def _write_hf_snapshot(
     with (snapshot / "model.safetensors").open("wb") as stream:
         stream.truncate(weight_bytes)
     return snapshot
-
-
-def _patch_download_process_context(process, result_queue):
-    context = MagicMock()
-    context.Process.return_value = process
-    context.Queue.return_value = result_queue
-    return patch(
-        "XBrainLab.llm.core.downloader.multiprocessing.get_context",
-        return_value=context,
-    )
 
 
 @pytest.mark.parametrize(
@@ -233,6 +222,7 @@ class _AmbiguousStartProcess:
         self.joined = False
         self.close_calls = 0
         self.terminate_calls = 0
+        self.kill_calls = 0
 
     def start(self) -> None:
         raise OSError("parent bootstrap failed after child creation")
@@ -247,6 +237,7 @@ class _AmbiguousStartProcess:
         self.child_alive = False
 
     def kill(self) -> None:
+        self.kill_calls += 1
         self.terminate()
 
     def join(self, _timeout: float) -> None:
@@ -272,34 +263,40 @@ def _download_messages(cache_dir):
         q.join_thread()
 
 
-def _queue_messages(queue, *messages):
-    pending = stdlib_queue.Queue()
-    for message in messages:
-        pending.put(message)
-    queue.get_nowait.side_effect = pending.get_nowait
+class _ResultQueue(stdlib_queue.Queue):
+    """Use a real FIFO and observe subprocess-specific cleanup."""
+
+    def __init__(self):
+        super().__init__()
+        self.close = MagicMock()
+        self.join_thread = MagicMock()
 
 
 @pytest.fixture
-def mock_multiprocessing():
-    with patch("XBrainLab.llm.core.downloader.multiprocessing") as mock_mp:
-        context = mock_mp.get_context.return_value
+def download_context():
+    with patch.object(multiprocessing, "get_context") as get_context:
+        context = get_context.return_value
         process = context.Process.return_value
         process.is_alive.side_effect = lambda: not process.kill.called
-        queue = context.Queue.return_value
-        queue.get_nowait.side_effect = stdlib_queue.Empty
-        yield mock_mp, process, queue
+        context.Queue.return_value = _ResultQueue()
+        yield context
+        get_context.assert_called_once_with("spawn")
+        context.Process.assert_called_once()
+        context.Queue.assert_called_once()
 
 
 class TestModelDownloader:
     @pytest.mark.parametrize("success", [True, False])
-    def test_download_queue_terminal(self, mock_multiprocessing, qtbot, success):
-        mock_mp, process, queue = mock_multiprocessing
+    def test_download_queue_terminal(self, download_context, qtbot, success):
+        process = download_context.Process.return_value
+        queue = download_context.Queue.return_value
         messages = (
             [("progress", (50, "Halfway")), ("finished", "/path/to/model")]
             if success
             else [("error", "Network Error")]
         )
-        _queue_messages(queue, *messages)
+        for message in messages:
+            queue.put(message)
         downloader = ModelDownloader()
         signal = downloader.finished if success else downloader.failed
         with qtbot.waitSignal(signal, timeout=1000) as blocker:
@@ -308,7 +305,6 @@ class TestModelDownloader:
         assert isinstance(outcome, ModelDownloadOutcome)
         assert outcome.target.repo_id == "repo/id"
         assert outcome.target.cache_dir == str(Path("/cache").resolve(strict=False))
-        mock_mp.get_context.return_value.Process.assert_called_once()
         process.start.assert_called_once()
         if success:
             assert outcome.status is ModelDownloadStatus.SUCCEEDED
@@ -320,10 +316,10 @@ class TestModelDownloader:
 
     def test_download_deadline_terminates_owned_process_and_is_retryable(
         self,
-        mock_multiprocessing,
+        download_context,
         qtbot,
     ):
-        _, mock_process, _ = mock_multiprocessing
+        mock_process = download_context.Process.return_value
         downloader = ModelDownloader(download_deadline_seconds=0.01)
 
         with qtbot.waitSignal(downloader.failed, timeout=1000) as blocker:
@@ -337,14 +333,14 @@ class TestModelDownloader:
         mock_process.terminate.assert_called()
         assert downloader.is_idle() is True
 
-    def test_cancellation(self, mock_multiprocessing, qtbot):
+    def test_cancellation(self, download_context, qtbot):
         """Test that cancel() calls process.terminate()."""
-        _, mock_process, _ = mock_multiprocessing
+        mock_process = download_context.Process.return_value
 
         downloader = ModelDownloader()
         downloader.start_download("repo/id", "/cache")
 
-        qtbot.wait(100)
+        qtbot.waitUntil(lambda: mock_process.start.called, timeout=1000)
 
         with qtbot.waitSignal(downloader.failed, timeout=1000) as blocker:
             downloader.cancel_download()
@@ -357,20 +353,18 @@ class TestModelDownloader:
         mock_process.join.assert_any_call(PROCESS_TERMINATE_JOIN_TIMEOUT_SEC)
         mock_process.join.assert_any_call(PROCESS_KILL_JOIN_TIMEOUT_SEC)
 
-    def test_start_download_ignores_if_running(self, mock_multiprocessing, qtbot):
+    def test_start_download_ignores_if_running(self, download_context, qtbot):
         """If a download thread is already running, start_download is a no-op."""
-        mock_mp, _, _ = mock_multiprocessing
 
         downloader = ModelDownloader()
         assert downloader.start_download("repo/id", "/cache") is True
         qtbot.waitUntil(
-            lambda: mock_mp.get_context.return_value.Process.call_count == 1,
+            lambda: download_context.Process.call_count == 1,
             timeout=1000,
         )
 
         assert downloader.start_download("repo/other", "/cache") is False
 
-        mock_mp.get_context.return_value.Process.assert_called_once()
         with qtbot.waitSignal(downloader.terminal, timeout=1000):
             downloader.cancel_download()
 
@@ -444,12 +438,13 @@ class TestModelDownloader:
 
     def test_terminal_signal_is_emitted_after_subprocess_is_reaped(
         self,
-        mock_multiprocessing,
+        download_context,
         qtbot,
     ):
         """Terminal means both the worker thread and child process are gone."""
-        _, mock_process, mock_queue = mock_multiprocessing
-        _queue_messages(mock_queue, ("finished", "/path/to/model"))
+        mock_process = download_context.Process.return_value
+        mock_queue = download_context.Queue.return_value
+        mock_queue.put(("finished", "/path/to/model"))
         mock_process.is_alive.side_effect = [True, False, False]
         downloader = ModelDownloader()
 
@@ -464,66 +459,17 @@ class TestModelDownloader:
         assert downloader.is_idle() is True
         assert downloader._thread is None
 
-    def test_terminate_permission_error_retains_ownership_until_retry_terminal(
-        self,
-        qtbot,
+    @pytest.mark.parametrize(
+        "phase",
+        [ProcessCleanupPhase.RETRY_PENDING, ProcessCleanupPhase.RECOVERY_REQUIRED],
+    )
+    def test_permission_error_retains_child_until_cleanup_retry(
+        self, qtbot, download_context, phase
     ):
-        """A failed cleanup attempt cannot manufacture terminal or idle."""
-        allow_terminate = threading.Event()
-        process_alive = True
-        mock_process = MagicMock()
-
-        def terminate() -> None:
-            nonlocal process_alive
-            if not allow_terminate.is_set():
-                raise PermissionError("process access denied")
-            process_alive = False
-
-        mock_process.terminate.side_effect = terminate
-        mock_process.is_alive.side_effect = lambda: process_alive
-        mock_queue = MagicMock()
-        mock_queue.get_nowait.side_effect = stdlib_queue.Empty
-        downloader = ModelDownloader()
-        terminal_outcomes: list[ModelDownloadOutcome] = []
-        cleanup_phases: list[ProcessCleanupPhase] = []
-        downloader.terminal.connect(terminal_outcomes.append)
-        downloader.cleanup_state_changed.connect(
-            lambda snapshot: cleanup_phases.append(snapshot.phase)
-        )
-
-        with _patch_download_process_context(mock_process, mock_queue):
-            assert downloader.start_download("repo/id", "/cache") is True
-            qtbot.waitUntil(lambda: mock_process.start.called, timeout=1000)
-            downloader.cancel_download()
-            qtbot.waitUntil(
-                lambda: ProcessCleanupPhase.RETRY_PENDING in cleanup_phases,
-                timeout=1000,
-            )
-
-            assert terminal_outcomes == []
-            assert downloader.is_idle() is False
-            assert downloader.worker is not None
-            assert downloader.worker._process is mock_process
-
-            allow_terminate.set()
-            downloader.request_cleanup_retry()
-            qtbot.waitUntil(lambda: bool(terminal_outcomes), timeout=2000)
-
-        assert terminal_outcomes[0].status is ModelDownloadStatus.CANCELLED
-        assert terminal_outcomes[0].target.repo_id == "repo/id"
-        assert downloader.is_idle() is True
-        mock_process.kill.assert_not_called()
-
-    def test_permanent_cleanup_error_is_bounded_and_keeps_gui_responsive(
-        self,
-        qtbot,
-    ):
-        """A retained child enters recovery without terminal or a busy loop."""
         process = _AmbiguousStartProcess()
         start_mock = MagicMock()
         process.start = cast(Any, start_mock)
-        queue = MagicMock()
-        queue.get_nowait.side_effect = stdlib_queue.Empty
+        download_context.Process.return_value = process
         downloader = ModelDownloader()
         terminal_outcomes: list[ModelDownloadOutcome] = []
         cleanup_phases: list[ProcessCleanupPhase] = []
@@ -533,42 +479,37 @@ class TestModelDownloader:
             lambda snapshot: cleanup_phases.append(snapshot.phase)
         )
 
-        with _patch_download_process_context(process, queue):
-            try:
-                assert downloader.start_download("repo/id", "/cache") is True
-                qtbot.waitUntil(lambda: start_mock.called, timeout=1000)
-                downloader.cancel_download()
-                qtbot.waitUntil(
-                    lambda: ProcessCleanupPhase.RECOVERY_REQUIRED in cleanup_phases,
-                    timeout=2000,
-                )
-
+        try:
+            assert downloader.start_download("repo/id", "/cache") is True
+            qtbot.waitUntil(lambda: start_mock.called, timeout=1000)
+            downloader.cancel_download()
+            qtbot.waitUntil(
+                lambda: phase in cleanup_phases,
+                timeout=1000 if phase is ProcessCleanupPhase.RETRY_PENDING else 2000,
+            )
+            if phase is ProcessCleanupPhase.RECOVERY_REQUIRED:
                 attempts_after_recovery = process.terminate_calls
                 qtbot.wait(150)
                 assert process.terminate_calls == attempts_after_recovery
-                assert terminal_outcomes == []
-                assert downloader.is_idle() is False
-                assert downloader.worker is not None
-                assert downloader.worker._process is process
-
-                from PyQt6.QtCore import QTimer
-
                 QTimer.singleShot(0, lambda: heartbeat.append(True))
                 qtbot.waitUntil(lambda: heartbeat == [True], timeout=1000)
-
-                process.allow_cleanup = True
+            assert terminal_outcomes == []
+            assert downloader.is_idle() is False
+            assert downloader.worker is not None
+            assert downloader.worker._process is process
+            process.allow_cleanup = True
+            downloader.request_cleanup_retry()
+            qtbot.waitUntil(lambda: bool(terminal_outcomes), timeout=2000)
+        finally:
+            process.allow_cleanup = True
+            if not downloader.is_idle():
                 downloader.request_cleanup_retry()
-                qtbot.waitUntil(lambda: bool(terminal_outcomes), timeout=2000)
-            finally:
-                process.allow_cleanup = True
-                retry = getattr(downloader, "request_cleanup_retry", None)
-                if callable(retry):
-                    retry()
-                else:
-                    downloader.cancel_download()
                 qtbot.waitUntil(downloader.is_idle, timeout=2000)
 
-        assert terminal_outcomes[0].status is ModelDownloadStatus.CANCELLED
+        (terminal,) = terminal_outcomes
+        assert terminal.status is ModelDownloadStatus.CANCELLED
+        assert terminal.target.repo_id == "repo/id"
+        assert process.kill_calls == 0
         assert process.joined is True
         assert process.child_alive is False
         assert downloader.is_idle() is True
@@ -687,14 +628,13 @@ class TestRunDownloadTask:
 class TestDownloadWorker:
     def test_inflight_limit_failure_terminates_child_and_reports_diagnostic(
         self,
+        download_context,
     ) -> None:
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
         failures: list[str] = []
         worker.download_failed.connect(failures.append)
-        process = MagicMock()
+        process = download_context.Process.return_value
         process.is_alive.side_effect = lambda: not process.terminate.called
-        result_queue = MagicMock()
-        result_queue.get_nowait.side_effect = stdlib_queue.Empty
         consumption = DownloadConsumptionResult(
             ok=False,
             public_message=(
@@ -708,13 +648,9 @@ class TestDownloadWorker:
             available_disk_bytes=10_000_000_000,
         )
 
-        with (
-            _patch_download_process_context(process, result_queue),
-            patch(
-                "XBrainLab.llm.core.downloader.inspect_model_download_consumption",
-                return_value=consumption,
-            ) as inspect,
-        ):
+        with patch.object(
+            downloader, "inspect_model_download_consumption", return_value=consumption
+        ) as inspect:
             worker.run()
 
         assert failures == [consumption.diagnostic_message]
@@ -831,6 +767,9 @@ class TestDownloadWorker:
         self, stalled_snapshot, valid
     ):
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
+        finished, failed = [], []
+        worker.download_finished.connect(finished.append)
+        worker.download_failed.connect(failed.append)
         validate, snapshot = stalled_snapshot(valid)
         assert worker._check_consumption_if_due(now=100.0) is True
         assert (
@@ -838,17 +777,18 @@ class TestDownloadWorker:
             is False
         )
         validate.assert_called_once_with(PRIMARY_MODEL_ID, "/cache", snapshot)
-        assert worker._pending_terminal_kind == ("finished" if valid else "failed")
-        assert worker._pending_terminal_payload == (
-            snapshot if valid else MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC
-        )
+        assert not finished and not failed
+        worker.retry_cleanup()
+        worker.retry_cleanup()
+        assert finished == ([snapshot] if valid else [])
+        assert failed == ([] if valid else [MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC])
 
     def test_valid_stalled_snapshot_reaps_child_before_success_terminal(
-        self, stalled_snapshot, mock_multiprocessing, monkeypatch
+        self, stalled_snapshot, download_context, monkeypatch
     ):
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
         _, snapshot = stalled_snapshot(True)
-        _, process, _ = mock_multiprocessing
+        process = download_context.Process.return_value
         process.is_alive.side_effect = lambda: not process.terminate.called
         monkeypatch.setattr(downloader, "DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC", 0.0)
         monkeypatch.setattr(downloader, "MODEL_DOWNLOAD_INACTIVITY_SEC", 0.0)
@@ -867,19 +807,16 @@ class TestDownloadWorker:
         process.close.assert_called_once_with()
         assert worker._process is None
 
-    def test_worker_uses_explicit_spawn_context(self, mock_multiprocessing) -> None:
-        mock_mp, mock_process, mock_queue = mock_multiprocessing
+    def test_worker_uses_explicit_spawn_context(self, download_context) -> None:
+        mock_process = download_context.Process.return_value
+        mock_queue = download_context.Queue.return_value
         mock_process.is_alive.side_effect = [True, False, False]
-        mock_queue.get_nowait.side_effect = [
-            ("error", "stop after context assertion"),
-        ]
+        mock_queue.put(("error", "download failed"))
         worker = DownloadWorker("repo/id", "/cache")
-
+        failures = []
+        worker.download_failed.connect(failures.append)
         worker.run()
-
-        mock_mp.get_context.assert_called_once_with("spawn")
-        mock_mp.get_context.return_value.Process.assert_called_once()
-        mock_mp.get_context.return_value.Queue.assert_called_once()
+        assert failures == ["download failed"]
 
     @pytest.mark.skipif(
         not hasattr(multiprocessing, "get_context"),
@@ -900,20 +837,21 @@ class TestDownloadWorker:
         assert worker._process is None
         assert worker._queue is None
 
-    def test_process_start_failure_is_reported_and_releases_native_owners(self):
+    def test_process_start_failure_is_reported_and_releases_native_owners(
+        self, download_context
+    ):
         worker = DownloadWorker("repo/id", "/cache")
         failures: list[str] = []
         worker.download_failed.connect(failures.append)
 
-        mock_process = MagicMock()
+        mock_process = download_context.Process.return_value
         mock_process.start.side_effect = OSError("cannot start child")
+        mock_process.is_alive.side_effect = None
         mock_process.is_alive.return_value = False
         mock_process.pid = None
         mock_process._popen = None
-        mock_queue = MagicMock()
-
-        with _patch_download_process_context(mock_process, mock_queue):
-            worker.run()
+        mock_queue = download_context.Queue.return_value
+        worker.run()
 
         assert failures == ["Model download could not start: cannot start child"]
         assert worker._process is None
@@ -921,7 +859,9 @@ class TestDownloadWorker:
         mock_queue.close.assert_called_once()
         mock_queue.join_thread.assert_called_once()
 
-    def test_start_failure_after_child_creation_retains_handle_until_retry(self):
+    def test_start_failure_after_child_creation_retains_handle_until_retry(
+        self, download_context
+    ):
         """A parent-side start exception cannot orphan an already-live child."""
         worker = DownloadWorker("repo/id", "/cache")
         failures: list[str] = []
@@ -931,12 +871,10 @@ class TestDownloadWorker:
             lambda snapshot: cleanup_phases.append(snapshot.phase)
         )
         process = _AmbiguousStartProcess()
-        queue = MagicMock()
-
-        with _patch_download_process_context(process, queue):
-            started_at = time.monotonic()
-            worker.run()
-            elapsed = time.monotonic() - started_at
+        download_context.Process.return_value = process
+        started_at = time.monotonic()
+        worker.run()
+        elapsed = time.monotonic() - started_at
 
         assert elapsed < 1.0
         assert failures == []
@@ -968,9 +906,7 @@ class TestDownloadWorker:
         self, message, expected
     ):
         worker = DownloadWorker("repo/id", "/cache")
-        events = stdlib_queue.Queue()
-        channel = MagicMock()
-        channel.get_nowait.side_effect = events.get_nowait
+        channel = _ResultQueue()
         worker._queue = channel
         progress = []
         terminals = []
@@ -983,11 +919,11 @@ class TestDownloadWorker:
         )
 
         assert worker._check_queue() is False
-        events.put(("progress", (50, "half")))
+        channel.put(("progress", (50, "half")))
         assert worker._check_queue() is False
         assert progress == [(50, "half")]
 
-        events.put(message)
+        channel.put(message)
         assert worker._check_queue() is True
         assert terminals == []
         worker.retry_cleanup()
@@ -1088,19 +1024,18 @@ class TestDownloadWorker:
         assert worker._is_cancelled is True
 
     @pytest.mark.parametrize("alive_at_poll", [True, False])
-    def test_run_joins_download_process_after_finished_message(self, alive_at_poll):
+    def test_run_joins_download_process_after_finished_message(
+        self, download_context, alive_at_poll
+    ):
         """Finished queue messages should still reap the subprocess."""
         worker = DownloadWorker("repo/id", "/cache")
         finished_paths: list[str] = []
         worker.download_finished.connect(finished_paths.append)
 
-        mock_process = MagicMock()
+        mock_process = download_context.Process.return_value
         mock_process.is_alive.side_effect = [alive_at_poll, False, False]
-        mock_queue = MagicMock()
-        _queue_messages(mock_queue, ("finished", "/model/path"))
-
-        with _patch_download_process_context(mock_process, mock_queue):
-            worker.run()
+        download_context.Queue.return_value.put(("finished", "/model/path"))
+        worker.run()
 
         assert finished_paths == ["/model/path"]
         mock_process.join.assert_called()

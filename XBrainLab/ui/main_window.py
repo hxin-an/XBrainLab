@@ -13,7 +13,7 @@ from functools import partial
 from importlib import import_module
 from threading import RLock
 from types import ModuleType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from PyQt6 import sip
@@ -77,6 +77,14 @@ from XBrainLab.ui.refresh_coordinator import refresh_after_navigation
 from XBrainLab.ui.status import transient_status_remaining_ms
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.window_geometry_lifecycle import WindowGeometryLifecycle
+
+if TYPE_CHECKING:
+    from XBrainLab.ui.components.agent_manager import AgentManager
+    from XBrainLab.ui.panels.dataset.panel import DatasetPanel
+    from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
+    from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
+    from XBrainLab.ui.panels.training.panel import TrainingPanel
+    from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 
 _PanelCallbacks = tuple[
     Callable[[QWidget], None] | None,
@@ -327,6 +335,13 @@ class MainWindow(QMainWindow):
 
     """
 
+    # init_panels installs placeholders until each panel is materialized.
+    dataset_panel: "_LazyPanelPlaceholder | DatasetPanel"
+    preprocess_panel: "_LazyPanelPlaceholder | PreprocessPanel"
+    training_panel: "_LazyPanelPlaceholder | TrainingPanel"
+    evaluation_panel: "_LazyPanelPlaceholder | EvaluationPanel"
+    visualization_panel: "_LazyPanelPlaceholder | VisualizationPanel"
+
     shutdown_completed = pyqtSignal(object)
     _close_retry_requested = pyqtSignal(int)
     ASSISTANT_DOCK_STANDARD_WIDTH = 420
@@ -354,6 +369,7 @@ class MainWindow(QMainWindow):
         self.window_geometry.restore_initial_geometry()
 
         self.agent_manager = None
+        self._failed_agent_manager: AgentManager | None = None
         self._loaded_panel_indices: set[int] = set()
         self._dependency_workers: dict[int, PythonThreadWorker] = {}
         self._ready_dependencies: set[str] = set()
@@ -955,9 +971,7 @@ class MainWindow(QMainWindow):
     def _render_publication_shell(
         self, publication: ApplicationViewPublication
     ) -> bool:
-        info_service = getattr(self, "info_service", None)
-        render_info = getattr(info_service, "render_publication", None)
-        if not callable(render_info) or render_info(publication) is not True:
+        if self.info_service.render_publication(publication) is not True:
             return False
         shell_rendered = self._show_application_publication_status(publication)
         if shell_rendered:
@@ -1138,8 +1152,8 @@ class MainWindow(QMainWindow):
             )
             if latest is not None:
                 panel_widget.queue_desktop_publication(latest)
-        if spec.attr == "visualization_panel":
-            self._connect_agent_visualization_monitor()
+        if spec.attr == "visualization_panel" and self.agent_manager is not None:
+            self.agent_manager.connect_visualization_monitor()
         return panel_widget
 
     def _replace_panel_widget(self, index: int, replacement: QWidget) -> None:
@@ -1171,12 +1185,14 @@ class MainWindow(QMainWindow):
             previous.deleteLater()
 
     def init_agent(self):
-        """Initialize the AI agent system via AgentManager.
-
-        Creates the ``AgentManager``, sets up its UI, and connects
-        the debug tool execution signal.
-        """
+        """Publish the Assistant only after constructing its dock successfully."""
         if self.agent_manager is not None:
+            return
+        if (
+            self._failed_agent_manager is not None
+            and not self._close_assistant_for_shutdown()
+        ):
+            self.ai_btn.setChecked(False)
             return
 
         renderer = self._ensure_application_publication_renderer()
@@ -1191,20 +1207,18 @@ class MainWindow(QMainWindow):
             )
             return
 
-        agent_manager_class = _load_agent_manager_class()
-        self.agent_manager = agent_manager_class(
-            self,
-            self.study,
-            application_service=renderer.service,
+        manager = _load_agent_manager_class()(
+            self, self.study, application_service=renderer.service
         )
         try:
-            self.agent_manager.init_ui()
+            manager.init_ui()
         except Exception:
-            failed_manager = self.agent_manager
-            self.agent_manager = None
             logger.exception("AI assistant UI initialization failed")
-            with contextlib.suppress(Exception):
-                failed_manager.close()
+            self._failed_agent_manager = manager
+            dock = manager.chat_dock
+            if dock is not None and not sip.isdeleted(dock):
+                self.removeDockWidget(dock)
+            self._close_assistant_for_shutdown()
             self.ai_btn.setChecked(False)
             self._show_window_status(
                 "AI Assistant could not open. Try again.",
@@ -1212,13 +1226,11 @@ class MainWindow(QMainWindow):
             )
             return
 
-        # Connect Status Updates
-        self.agent_manager.status_message_received.connect(
-            self._on_agent_status_message,
-        )
+        self.agent_manager = manager
+        manager.status_message_received.connect(self._on_agent_status_message)
+        manager.connect_visualization_monitor()
         self._bind_assistant_dock_presentation()
         self._connect_assistant_cleanup_signal()
-        self._connect_agent_visualization_monitor()
 
     def _assistant_dock(self) -> QDockWidget | None:
         """Return the live Assistant dock when its UI has been constructed."""
@@ -1366,7 +1378,8 @@ class MainWindow(QMainWindow):
             return
         current = self.geometry()
         target_width = current.width() + missing_workflow_width
-        available = self.window_geometry.available_screen_geometry()
+        screen = self.window_geometry.screen_geometry()
+        available = screen.available
         if target_width > available.width() or current.height() > available.height():
             return
 
@@ -1376,7 +1389,7 @@ class MainWindow(QMainWindow):
             current.height(),
             current.x(),
             current.y(),
-            screen_geometry=self.window_geometry.full_screen_geometry(),
+            screen_geometry=screen.full,
         )
         target = QRect(
             target_x,
@@ -1392,15 +1405,6 @@ class MainWindow(QMainWindow):
         finally:
             self._assistant_dock_geometry_transition = False
         self._assistant_dock_shell_expanded = True
-
-    def _connect_agent_visualization_monitor(self) -> None:
-        """Connect VRAM monitoring once both agent and visualization panel exist."""
-        agent_manager = getattr(self, "agent_manager", None)
-        if agent_manager is None:
-            return
-        connect = getattr(agent_manager, "connect_visualization_monitor", None)
-        if callable(connect):
-            connect()
 
     def _on_agent_status_message(self, msg: str):
         """Update status bar safely."""
@@ -1612,12 +1616,8 @@ class MainWindow(QMainWindow):
             self._training_sidebar(),
             "pause_training_resource_previews",
         )
-        _notify_shutdown(
-            getattr(self, "evaluation_panel", None), "begin_evaluation_render_shutdown"
-        )
-        _notify_shutdown(
-            getattr(self, "visualization_panel", None), "begin_native_render_shutdown"
-        )
+        _notify_shutdown(self.evaluation_panel, "begin_evaluation_render_shutdown")
+        _notify_shutdown(self.visualization_panel, "begin_native_render_shutdown")
 
     def _begin_desktop_render_shutdown(self) -> None:
         """Quiesce visible native surfaces after final publications are delivered."""
@@ -1628,10 +1628,10 @@ class MainWindow(QMainWindow):
         _notify_shutdown(self._preprocess_preview(), "prepare_for_shutdown")
 
     def _training_sidebar(self) -> Any:
-        return getattr(getattr(self, "training_panel", None), "sidebar", None)
+        return getattr(self.training_panel, "sidebar", None)
 
     def _preprocess_preview(self) -> Any:
-        return getattr(getattr(self, "preprocess_panel", None), "preview_widget", None)
+        return getattr(self.preprocess_panel, "preview_widget", None)
 
     def _finalize_application_publication_renderer_for_shutdown(self) -> bool:
         """Detach publication delivery before Qt destroys rendered surfaces."""
@@ -1726,7 +1726,7 @@ class MainWindow(QMainWindow):
         visualization_idle = self._visualization_native_render_idle()
         evaluation_workers, evaluation_idle = self._panel_workers(
             getattr(
-                getattr(self, "evaluation_panel", None),
+                self.evaluation_panel,
                 "evaluation_background_work_snapshot",
                 None,
             )
@@ -1791,12 +1791,18 @@ class MainWindow(QMainWindow):
         self._shutdown_terminal_snapshot_emitted = True
         self.shutdown_completed.emit({**snapshot, "application_closed": True})
 
+    @property
+    def _assistant_shutdown_owner(self) -> "AgentManager | None":
+        """A partially initialized Assistant still owns any pending cleanup."""
+        return self.agent_manager or self._failed_agent_manager
+
     def _assistant_owned_subprocess_count(self) -> int:
         """Only the runtime can attest to its child processes. Fail closed on errors."""
-        if self.agent_manager is None:
+        manager = self._assistant_shutdown_owner
+        if manager is None:
             return 0
         try:
-            count = self.agent_manager.assistant_owned_subprocess_count()
+            count = manager.assistant_owned_subprocess_count()
             if type(count) is int and count >= 0:
                 return count
             logger.error("Invalid Assistant subprocess count.")
@@ -1806,7 +1812,7 @@ class MainWindow(QMainWindow):
 
     def _visualization_native_render_idle(self) -> bool:
         """Return true when loaded saliency views released terminal ownership."""
-        panel = getattr(self, "visualization_panel", None)
+        panel = self.visualization_panel
         is_idle = getattr(panel, "native_render_work_idle", None)
         if not callable(is_idle):
             return True
@@ -1818,7 +1824,7 @@ class MainWindow(QMainWindow):
 
     def _finalize_visualization_native_render_resources(self) -> bool:
         """Finalize loaded saliency widgets after their workers are terminal."""
-        panel = getattr(self, "visualization_panel", None)
+        panel = self.visualization_panel
         finalize = getattr(panel, "finalize_native_render_resources", None)
         if not callable(finalize):
             return True
@@ -1835,7 +1841,7 @@ class MainWindow(QMainWindow):
 
     def _close_assistant_for_shutdown(self) -> bool:
         """Return true only after assistant-owned Qt resources have stopped."""
-        agent_manager = self.agent_manager
+        agent_manager = self._assistant_shutdown_owner
         if agent_manager is None:
             self._assistant_shutdown_attempts = 0
             return True
@@ -1846,6 +1852,14 @@ class MainWindow(QMainWindow):
             stopped = False
             logger.exception("Assistant teardown failed during GUI shutdown")
         if stopped:
+            if agent_manager is self._failed_agent_manager:
+                # A partial dock belongs to the window, not to its manager.
+                dock = agent_manager.chat_dock
+                if dock is not None and not sip.isdeleted(dock):
+                    dock.deleteLater()
+                agent_manager.deleteLater()
+                self._failed_agent_manager = None
+                self._connect_assistant_cleanup_signal()
             self._assistant_shutdown_attempts = 0
             self._assistant_shutdown_pending_logged = False
             self._assistant_shutdown_slow_logged = False
@@ -1858,8 +1872,9 @@ class MainWindow(QMainWindow):
 
     def _connect_assistant_cleanup_signal(self) -> None:
         """Observe each live terminal signal once, even across close retries."""
-        download = getattr(self.agent_manager, "model_download_lifecycle", None)
-        runtime = getattr(self.agent_manager, "assistant_runtime", None)
+        manager = self._assistant_shutdown_owner
+        download = getattr(manager, "model_download_lifecycle", None)
+        runtime = getattr(manager, "assistant_runtime", None)
         for owner, name, slot in (
             (download, "terminal", self._on_model_download_terminal),
             (runtime, "cleanup_finished", self._on_assistant_cleanup_finished),
@@ -1871,10 +1886,8 @@ class MainWindow(QMainWindow):
                 with contextlib.suppress(AttributeError, RuntimeError, TypeError):
                     getattr(previous, name).disconnect(slot)
                 del self._assistant_shutdown_sources[name]
-            signal = getattr(owner, name, None)
-            connect = getattr(signal, "connect", None)
-            if callable(connect):
-                connect(slot)
+            if owner is not None:
+                getattr(owner, name).connect(slot)
                 self._assistant_shutdown_sources[name] = owner
 
     @pyqtSlot(bool, str)
@@ -1935,7 +1948,6 @@ class MainWindow(QMainWindow):
             self._assistant_shutdown_attempts = ASSISTANT_SHUTDOWN_MAX_ATTEMPTS
             self._shutdown_only_mode = True
             self._set_close_interaction_enabled(False)
-        self._connect_assistant_cleanup_signal()
         self._schedule_close_retry()
 
     def _cancel_close_attempt(self) -> None:
@@ -2028,12 +2040,8 @@ class MainWindow(QMainWindow):
         self._shutdown_release_attempts = 0
         self._shutdown_only_mode = False
         self._assistant_shutdown_attempts = 0
-        _notify_shutdown(
-            getattr(self, "visualization_panel", None), "cancel_native_render_shutdown"
-        )
-        _notify_shutdown(
-            getattr(self, "evaluation_panel", None), "cancel_evaluation_render_shutdown"
-        )
+        _notify_shutdown(self.visualization_panel, "cancel_native_render_shutdown")
+        _notify_shutdown(self.evaluation_panel, "cancel_evaluation_render_shutdown")
         _notify_shutdown(
             self._training_sidebar(),
             "resume_training_resource_previews",

@@ -7,7 +7,7 @@ import logging
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
 
@@ -123,6 +123,13 @@ def _use_execution_study(ctrl: Any, study: object) -> None:
         emit_application_command_started=ctrl.application_command_started.emit,
         emit_application_command_completed=ctrl.application_command_completed.emit,
     )
+
+
+def _script_execution(ctrl, *outcomes):
+    """Reject unexpected attempts and check the real coordinator signature."""
+    coordinator = ctrl._tool_execution_coordinator
+    coordinator.execute = create_autospec(coordinator.execute, side_effect=outcomes)
+    return coordinator.execute
 
 
 def _tool_outcome(
@@ -681,20 +688,10 @@ def test_handle_user_input_does_not_block_qt_event_loop_during_rag(qtbot):
 
 # --- _on_chunk_received ---
 class TestOnChunkReceived:
-    def test_ignores_empty_stream_chunk(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 1
-        turn = ctrl.metrics.start_turn()
-
-        ctrl._on_chunk_received(1, "")
-
-        assert ctrl.current_response == ""
-        assert not ctrl.observed.generation_event
-        assert turn.output_chars == 0
-
     @pytest.mark.parametrize(
         ("generation", "prefix", "chunks"),
         [
+            (1, "", [""]),
             (1, "", ["hi"]),
             (2, "a" * 10, [" more text"]),
             (3, '{"tool": "x"', ["}"]),
@@ -708,7 +705,7 @@ class TestOnChunkReceived:
                 ],
             ),
         ],
-        ids=["short", "prose", "json", "prose-before-split-tool"],
+        ids=["empty", "short", "prose", "json", "prose-before-split-tool"],
     )
     def test_buffers_chunks_in_order_without_presenting_unclassified_text(
         self, ctrl, generation, prefix, chunks
@@ -716,20 +713,21 @@ class TestOnChunkReceived:
         ctrl.is_processing = True
         ctrl._turn_orchestrator.active_generation_id = generation
         ctrl.current_response = prefix
+        turn = ctrl.metrics.start_turn()
         for chunk in chunks:
             ctrl._on_chunk_received(generation, chunk)
             assert not ctrl.observed.response_presentation_ready
 
         assert ctrl.current_response == prefix + "".join(chunks)
+        assert turn.output_chars == sum(map(len, chunks))
         assert ctrl.observed.generation_event == [
-            (
-                AssistantGenerationEvent(
-                    generation_id=generation,
-                    phase=AssistantGenerationEventPhase.CHUNK,
-                    text=chunk,
-                )
+            AssistantGenerationEvent(
+                generation_id=generation,
+                phase=AssistantGenerationEventPhase.CHUNK,
+                text=chunk,
             )
             for chunk in chunks
+            if chunk
         ]
 
 
@@ -1335,12 +1333,12 @@ class TestProcessToolCalls:
     ):
         context = _enabled_tool_context(command, generation=12)
         reads = _set_context_reader(ctrl, context)
-        ctrl._tool_execution_coordinator.execute = MagicMock(return_value=outcome)
+        execute = _script_execution(ctrl, outcome)
         correlation = ctrl._turn_orchestrator.correlation
         _publish_tool(ctrl, command, context.generation)
         ctrl._process_tool_call((command, params), _response(command, params))
 
-        ctrl._tool_execution_coordinator.execute.assert_called_once_with(
+        execute.assert_called_once_with(
             command, params, context=context, expected_publication_generation=None
         )
         assert reads == [command]
@@ -1793,9 +1791,7 @@ class TestExecuteDebugTool:
             {"low_freq": 4.0, "high_freq": 38.0},
             turn_id=9,
         )
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            return_value=_tool_outcome("done")
-        )
+        _script_execution(ctrl, _tool_outcome("done"))
         _set_context_reader(
             ctrl,
             _enabled_tool_context("apply_bandpass_filter"),
@@ -1826,9 +1822,7 @@ class TestExecuteDebugTool:
             ("normalize_data", {"method": "z-score"}),
         )
         messages = [f"completed-{index}" for index in range(1, len(calls) + 1)]
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            side_effect=[_tool_outcome(message) for message in messages]
-        )
+        _script_execution(ctrl, *map(_tool_outcome, messages))
         ctrl._turn_orchestrator.finish_host_turn()
         for index, (tool_name, params) in enumerate(calls, start=1):
             acknowledgement = ctrl.execute_debug_tool(
@@ -2015,9 +2009,7 @@ class TestOnUserConfirmed:
             outcome = ToolExecutionOutcome(False, _training_warning(preflight))
         else:
             outcome = _tool_outcome("Training started.", tool_name="start_training")
-        execute = ctrl._tool_execution_coordinator.execute = MagicMock(
-            return_value=outcome
-        )
+        execute = _script_execution(ctrl, outcome)
         _answer_confirmation(ctrl)
         execute.assert_called_once_with(
             "start_training",
@@ -2075,14 +2067,10 @@ class TestOnUserConfirmed:
                 context=context,
             ),
         )
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            side_effect=[
-                ToolExecutionOutcome(False, resource_warning),
-                _tool_outcome(
-                    "Training started.",
-                    tool_name="start_training",
-                ),
-            ]
+        execute = _script_execution(
+            ctrl,
+            ToolExecutionOutcome(False, resource_warning),
+            _tool_outcome("Training started.", tool_name="start_training"),
         )
         _answer_confirmation(ctrl)
 
@@ -2104,7 +2092,7 @@ class TestOnUserConfirmed:
         _answer_confirmation(ctrl)
 
         assert ctrl.pending_interactions.confirmation is None
-        assert ctrl._tool_execution_coordinator.execute.call_args_list == [
+        assert execute.call_args_list == [
             call(
                 "start_training",
                 {"confirmed": True},
@@ -2185,9 +2173,7 @@ class TestOnUserConfirmed:
         context = _enabled_tool_context(command, generation=generation)
         reads = _set_context_reader(ctrl, context)
         _begin_confirmation(ctrl, _pending_decision(command, context=context))
-        execute = ctrl._tool_execution_coordinator.execute = MagicMock(
-            return_value=response
-        )
+        execute = _script_execution(ctrl, response)
         request = _answer_confirmation(ctrl)
         assert ctrl.pending_interactions.confirmation is None
         execute.assert_called_once_with(
@@ -2697,9 +2683,7 @@ class TestProcessToolCallsConfirmation:
             command_name="start_training",
             message="Estimated RAM is near the available-memory limit.",
         )
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            return_value=ToolExecutionOutcome(False, result)
-        )
+        _script_execution(ctrl, ToolExecutionOutcome(False, result))
         decision = ToolAttemptDecision(
             ToolAttemptAction.EXECUTE,
             "start_training",
@@ -2783,9 +2767,7 @@ class TestProcessToolCallsConfirmation:
             "reset_preprocessing", generation=41, confirmation=True
         )
         reads = _set_context_reader(ctrl, prompt_context, refreshed=current_context)
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            return_value=_tool_outcome("Preprocessing reset.")
-        )
+        execute = _script_execution(ctrl, _tool_outcome("Preprocessing reset."))
 
         _publish_tool(ctrl, "reset_preprocessing", prompt_context.generation)
         ctrl._process_tool_call(("reset_preprocessing", {}), "json")
@@ -2795,7 +2777,7 @@ class TestProcessToolCallsConfirmation:
         _answer_confirmation(ctrl)
 
         assert reads == ["reset_preprocessing", "reset_preprocessing"]
-        execution_kwargs = ctrl._tool_execution_coordinator.execute.call_args.kwargs
+        execution_kwargs = execute.call_args.kwargs
         assert execution_kwargs["context"] is current_context
         assert execution_kwargs["context"] is not prompt_context
         assert execution_kwargs["expected_publication_generation"] == 41
@@ -2882,9 +2864,7 @@ class TestProcessToolCallsConfirmation:
         ]
         context = _enabled_tool_context("apply_bandpass_filter", generation=44)
         reads = _set_context_reader(ctrl, context)
-        ctrl._tool_execution_coordinator.execute = MagicMock(
-            return_value=_tool_outcome("done")
-        )
+        execute = _script_execution(ctrl, _tool_outcome("done"))
         _publish_tool(ctrl, "apply_bandpass_filter", context.generation)
         ctrl._process_tool_call(
             ("apply_bandpass_filter", {"low_freq": 4, "high_freq": 38}),
@@ -2892,7 +2872,7 @@ class TestProcessToolCallsConfirmation:
         )
 
         assert ctrl.pending_interactions.confirmation is None
-        ctrl._tool_execution_coordinator.execute.assert_called_once_with(
+        execute.assert_called_once_with(
             "apply_bandpass_filter",
             {"low_freq": 4, "high_freq": 38},
             context=context,

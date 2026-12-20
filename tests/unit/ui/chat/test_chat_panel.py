@@ -58,6 +58,28 @@ EXPECTED_PROMPTS = [
 ]
 
 
+def _assert_send_button(panel):
+    assert panel.send_btn.text() == "Send"
+    assert panel.send_btn.accessibleName() == "Send request"
+    assert panel.send_btn.icon().isNull()
+    assert panel.send_btn.toolButtonStyle() == (Qt.ToolButtonStyle.ToolButtonTextOnly)
+
+
+def _show_confirmation(qtbot, panel, request, width):
+    panel.resize(width, 680)
+    panel.show_confirmation_request(request)
+    panel.show()
+    _wait_for_layout(qtbot, panel)
+    return panel.confirmation_card_widget
+
+
+@pytest.fixture
+def decisions(chat_panel):
+    observed: list[AgentConfirmationResolution] = []
+    chat_panel.confirmation_decision_requested.connect(observed.append)
+    return observed
+
+
 def _assert_home_copy(panel):
     assert panel.empty_state_title.text() == "Get started with XBrainLab"
     intro = "Choose a prompt or ask your own question."
@@ -430,6 +452,7 @@ class TestChatPanelInit:
 
     def test_confirmation_card_emits_the_exact_correlated_request(
         self,
+        decisions,
         chat_panel,
         qtbot,
     ) -> None:
@@ -439,8 +462,6 @@ class TestChatPanelInit:
             "Reduce GPU memory pressure before training.",
             {"batch_size": 16},
         )
-        decisions: list[AgentConfirmationResolution] = []
-        chat_panel.confirmation_decision_requested.connect(decisions.append)
 
         chat_panel.show_confirmation_request(request)
         _show_panel(qtbot, chat_panel, 420, 680)
@@ -490,12 +511,7 @@ class TestChatPanelInit:
             "The current configuration may exceed available VRAM.",
             {"batch_size": 16},
         )
-        chat_panel.resize(320, 680)
-        chat_panel.show_confirmation_request(request)
-        chat_panel.show()
-        _wait_for_layout(qtbot, chat_panel)
-
-        card = chat_panel.confirmation_card_widget
+        card = _show_confirmation(qtbot, chat_panel, request, 320)
         # Constrain the row to one real button, independent of platform fonts.
         single_action_width = max(
             button.sizeHint().width()
@@ -523,12 +539,7 @@ class TestChatPanelInit:
             "Use the reviewed training configuration.",
             {"batch_size": 16},
         )
-        chat_panel.resize(420, 680)
-        chat_panel.show_confirmation_request(request)
-        chat_panel.show()
-        _wait_for_layout(qtbot, chat_panel)
-
-        card = chat_panel.confirmation_card_widget
+        card = _show_confirmation(qtbot, chat_panel, request, 420)
         for button in (card.secondary_button, card.primary_button):
             assert button.sizeHint().width() <= button.width()
             assert card.rect().contains(button.geometry())
@@ -564,6 +575,7 @@ class TestChatPanelInit:
 
     def test_confirmation_card_uses_transcript_as_its_only_vertical_scroll_owner(
         self,
+        decisions,
         chat_panel,
         qtbot,
     ) -> None:
@@ -576,14 +588,7 @@ class TestChatPanelInit:
             params,
             generation=9,
         )
-        decisions: list[AgentConfirmationResolution] = []
-        chat_panel.confirmation_decision_requested.connect(decisions.append)
-        chat_panel.resize(320, 680)
-        chat_panel.show_confirmation_request(request)
-        chat_panel.show()
-        _wait_for_layout(qtbot, chat_panel)
-
-        card = chat_panel.confirmation_card_widget
+        card = _show_confirmation(qtbot, chat_panel, request, 320)
         assert not card.findChildren(QScrollArea)
         assert chat_panel.transcript_view.horizontalScrollBar().maximum() == 0
         assert chat_panel.transcript_view.verticalScrollBar().maximum() > 0
@@ -629,6 +634,7 @@ class TestChatPanelInit:
 
     def test_confirmation_card_replaces_stale_request_and_blocks_double_submit(
         self,
+        decisions,
         chat_panel,
     ) -> None:
         first = saliency_request(
@@ -645,8 +651,6 @@ class TestChatPanelInit:
             destructive=True,
             publication_generation=3,
         )
-        decisions: list[AgentConfirmationResolution] = []
-        chat_panel.confirmation_decision_requested.connect(decisions.append)
 
         chat_panel.show_confirmation_request(first)
         chat_panel.show_confirmation_request(second)
@@ -716,12 +720,7 @@ class TestChatPanelInit:
         assert panel.input_widget.isHidden() is False
         assert panel.input_field.isEnabled() is False
         assert panel.send_btn.isEnabled() is False
-        assert panel.send_btn.text() == "Send"
-        assert panel.send_btn.accessibleName() == "Send request"
-        assert panel.send_btn.icon().isNull()
-        assert panel.send_btn.toolButtonStyle() == (
-            Qt.ToolButtonStyle.ToolButtonTextOnly
-        )
+        _assert_send_button(panel)
         assert panel.runtime_state_title.text() == "Assistant unavailable"
         assert panel.input_field.placeholderText() == "Assistant unavailable"
 
@@ -818,12 +817,7 @@ class TestChatPanelInit:
         controller.set_processing(True)
 
         assert panel.is_processing is False
-        assert panel.send_btn.text() == "Send"
-        assert panel.send_btn.accessibleName() == "Send request"
-        assert panel.send_btn.icon().isNull()
-        assert panel.send_btn.toolButtonStyle() == (
-            Qt.ToolButtonStyle.ToolButtonTextOnly
-        )
+        _assert_send_button(panel)
         assert panel.send_btn.isEnabled() is False
         assert panel.input_field.isEnabled() is False
 
@@ -2356,12 +2350,7 @@ class TestChatPanelCallbacks:
         assert chat_panel.input_field.isEnabled() is False
         chat_controller.set_processing(False)
         assert chat_panel.is_processing is False
-        assert chat_panel.send_btn.text() == "Send"
-        assert chat_panel.send_btn.accessibleName() == "Send request"
-        assert chat_panel.send_btn.icon().isNull()
-        assert chat_panel.send_btn.toolButtonStyle() == (
-            Qt.ToolButtonStyle.ToolButtonTextOnly
-        )
+        _assert_send_button(chat_panel)
         assert chat_panel.input_field.isEnabled() is True
 
     def test_controller_clear_discards_stale_reader_anchor(
@@ -2382,12 +2371,7 @@ class TestChatPanelCallbacks:
         _assert_home_copy(chat_panel)
         assert chat_panel.empty_state_widget.isHidden() is False
         assert chat_panel.input_field.isHidden() is False
-        assert chat_panel.send_btn.text() == "Send"
-        assert chat_panel.send_btn.accessibleName() == "Send request"
-        assert chat_panel.send_btn.icon().isNull()
-        assert chat_panel.send_btn.toolButtonStyle() == (
-            Qt.ToolButtonStyle.ToolButtonTextOnly
-        )
+        _assert_send_button(chat_panel)
         visible_footer_labels = [
             label.text()
             for label in chat_panel.control_panel.findChildren(QLabel)

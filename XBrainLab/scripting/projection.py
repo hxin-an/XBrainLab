@@ -64,6 +64,8 @@ if TYPE_CHECKING:
     from XBrainLab.backend.training.record import TrainRecord
     from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
+    _PlanRecords = tuple[TrainingPlanHolder, list[TrainRecord]]
+
 
 EMPTY_STUDY_MESSAGE = "Import EEG data and apply its review to create a script."
 
@@ -422,13 +424,14 @@ def _project_training(
     ):
         return "The current settings cannot replay the completed training run."
 
-    rounds: list[dict[str, Any]] = []
-    blocker = _training_rounds(plans, context.datasets, rounds)
-    if blocker:
-        return blocker
+    # Validate and export the same repetitions, taking each plan snapshot once.
+    snapshots = tuple((plan, plan.get_plans()) for plan in plans)
+    rounds = _training_rounds(snapshots, context.datasets)
+    if isinstance(rounds, str):
+        return rounds
 
     round_calls = [session_call("train", args) for args in rounds]
-    blocker = _project_saliency(state, plans, width, round_calls, rounds[0])
+    blocker = _project_saliency(state, snapshots, width, round_calls, rounds[0])
     calls.extend(round_calls)
     if not blocker and current != rounds[-1]:
         calls.append(session_call("configure_training", current))
@@ -436,16 +439,16 @@ def _project_training(
 
 
 def _training_rounds(
-    plans: tuple[TrainingPlanHolder, ...],
+    plans: tuple[_PlanRecords, ...],
     datasets: tuple[Any, ...],
-    rounds: list[dict[str, Any]],
-) -> str:
+) -> list[dict[str, Any]] | str:
     """Verify every fold belongs to the same round, model and training options."""
     width = len(datasets)
+    rounds = []
     round_ids = set()
     for start in range(0, len(plans), width):
         group = plans[start : start + width]
-        first = group[0]
+        first, _ = group[0]
         round_id = first.training_round_id
         if (
             not round_id
@@ -455,8 +458,8 @@ def _training_rounds(
                 or plan.dataset is not dataset
                 or plan.model_holder is not first.model_holder
                 or plan.option is not first.option
-                or len(plan.get_plans()) != plan.option.repeat_num
-                for plan, dataset in zip(group, datasets, strict=True)
+                or len(records) != plan.option.repeat_num
+                for (plan, records), dataset in zip(group, datasets, strict=True)
             )
         ):
             return "The training rounds do not match the current dataset split."
@@ -467,7 +470,7 @@ def _training_rounds(
         if args is None:
             return "The current settings cannot replay the completed training run."
         rounds.append(args)
-    return ""
+    return rounds
 
 
 def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
@@ -516,7 +519,7 @@ _SaliencyRounds = dict[str, tuple[int, dict[str, Any]]]
 
 def _saliency_rounds(
     state: ApplicationStateSnapshot,
-    plans: tuple[TrainingPlanHolder, ...],
+    plans: tuple[_PlanRecords, ...],
     width: int,
     completed: Sequence[str],
 ) -> _SaliencyRounds | None:
@@ -526,8 +529,8 @@ def _saliency_rounds(
         return None
     records = (
         (index, repeat, plan, record)
-        for index, plan in enumerate(plans)
-        for repeat, record in enumerate(plan.get_plans())
+        for index, (plan, rows) in enumerate(plans)
+        for repeat, record in enumerate(rows)
     )
     rounds: _SaliencyRounds = {}
     previous: set[str] | None = None
@@ -563,7 +566,7 @@ def _saliency_rounds(
 
 def _project_saliency(
     state: ApplicationStateSnapshot,
-    plans: tuple[TrainingPlanHolder, ...],
+    plans: tuple[_PlanRecords, ...],
     width: int,
     round_calls: list[str],
     first_training: dict[str, Any],
@@ -593,7 +596,7 @@ def _project_saliency(
     if coverage is None or (completed and not coverage):
         return blocker
     last = max((index for index, _ in coverage.values()), default=len(round_calls))
-    if any(p.saliency_params != view.saliency_params for p in plans[: last * width]):
+    if any(p.saliency_params != view.saliency_params for p, _ in plans[: last * width]):
         return blocker
     if not coverage:
         # A pre-training configuration has no saliency artifacts or completion event.

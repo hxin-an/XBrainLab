@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import QApplication, QBoxLayout, QDialog, QGroupBox
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QBoxLayout, QDialog, QGroupBox
 
 from tests.integration.ui.modal_helpers import answer_dialogs
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
@@ -247,19 +247,21 @@ class TestPreprocessSidebar:
         self,
         sidebar,
         loaded_publication,
+        allow_real_modals,
     ):
         generation = loaded_publication.generation
+
+        def select_reference(dialog):
+            assert dialog.channel_names == ["Cz"]
+            dialog.selected_channels_radio.click()
+            dialog.chan_list.item(0).setSelected(True)
+            dialog.ok_button.click()
+            return dialog.result()
+
         with (
+            answer_dialogs((preprocess.RereferenceDialog, select_reference)),
             patch.object(
-                preprocess,
-                "RereferenceDialog",
-            ) as dialog,
-            patch.object(
-                preprocess,
-                "execute_application_command_async",
-                side_effect=lambda *_args, **kwargs: (
-                    kwargs["on_result"](_command_result()) or True
-                ),
+                preprocess, "execute_application_command_async", return_value=True
             ) as execute_async,
             patch.object(
                 preprocess,
@@ -268,17 +270,15 @@ class TestPreprocessSidebar:
                 return_value=_command_result(preprocessed_rows=[{"channels": ["Cz"]}]),
             ) as query,
         ):
-            dialog.return_value.exec.return_value = True
-            dialog.return_value.get_result.return_value = ["Cz"]
-
             sidebar.open_rereference()
+            execute_async.assert_called_once()
+            execute_async.call_args.kwargs["on_result"](_command_result())
 
         query.assert_called_once_with(
             sidebar,
             QueryStateCommand(query="data_lists"),
             expected_publication_generation=generation,
         )
-        execute_async.assert_called_once()
         assert execute_async.call_args.args[1] == PreprocessCommand(
             PreprocessOperation.REREFERENCE, channels=["Cz"]
         )
@@ -581,12 +581,10 @@ class TestTrainingSidebar:
             yield controls
 
     @pytest.fixture
-    def show_status(self, sidebar):
-        panel = sidebar.panel
-        with patch.object(
-            panel, "show_status_message", wraps=panel.show_status_message
-        ) as show:
-            yield show
+    def status_messages(self, sidebar):
+        messages = []
+        sidebar.panel.main_window.statusBar().messageChanged.connect(messages.append)
+        return messages
 
     @pytest.mark.parametrize(
         ("suggestion", "model_id"),
@@ -637,42 +635,40 @@ class TestTrainingSidebar:
         )
         from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
-        timer = QTimer()
-        timer.setSingleShot(True)
-
-        def schedule(*, accepted=True, preview=True):
+        @contextmanager
+        def review(*, accepted=True, preview=True):
             generation = split_service.get_view_publication().generation
             config = split_config_payload()
-            spec = DatasetSplitSpecification.from_payload(config)
             observed = []
 
-            def decide():
-                dialog = QApplication.activeModalWidget()
-                try:
-                    assert isinstance(dialog, DataSplittingDialog)
-                    observed.append(dialog)
-                    if accepted:
-                        dialog.split_result = config
-                        if preview:
-                            request = DatasetSplitPreviewRequest(
-                                "sidebar", generation, spec
-                            )
-                            assert dialog.preview_provider is not None
-                            dialog.split_preview_receipt = dialog.preview_provider(
-                                request
-                            ).receipt
-                            assert dialog.split_preview_receipt is not None
-                        dialog.accept()
-                finally:
-                    if dialog is not None and dialog.isVisible():
-                        dialog.close()
+            def decide(dialog):
+                observed.append(dialog)
+                if not accepted:
+                    dialog.reject()
+                    return dialog.result()
+                dialog.split_result = config
+                if preview:
+                    request = DatasetSplitPreviewRequest(
+                        "sidebar",
+                        generation,
+                        DatasetSplitSpecification.from_payload(config),
+                    )
+                    dialog.split_preview_receipt = dialog.preview_provider(
+                        request
+                    ).receipt
+                    assert dialog.split_preview_receipt is not None
+                dialog.accept()
+                return dialog.result()
 
-            timer.timeout.connect(decide)
-            timer.start(0)
-            return observed
+            expected = (
+                QDialog.DialogCode.Accepted if accepted else QDialog.DialogCode.Rejected
+            )
+            with answer_dialogs(
+                (DataSplittingDialog, decide), expected_result=expected
+            ):
+                yield observed
 
-        yield schedule
-        timer.stop()
+        return review
 
     @pytest.mark.parametrize(
         ("accepted", "status"),
@@ -683,8 +679,10 @@ class TestTrainingSidebar:
         self, sidebar, split_service, accepted, status, review_split
     ):
         suggestions = {"training_mode": "individual", "split_strategy": "subject"}
-        observed = review_split(accepted=accepted, preview=False)
-        with patch.object(training, "execute_application_command_async") as dispatch:
+        with (
+            review_split(accepted=accepted, preview=False) as observed,
+            patch.object(training, "execute_application_command_async") as dispatch,
+        ):
             outcome = sidebar.split_data(suggested_values=suggestions)
 
         assert outcome.status is status
@@ -694,7 +692,7 @@ class TestTrainingSidebar:
         assert not split_service.get_state().dataset.split_spec_saved
 
     def test_split_data_saves_reviewed_preview_without_replacing_training_data(
-        self, show_status, sidebar, modal_alerts, split_service, review_split
+        self, status_messages, sidebar, modal_alerts, split_service, review_split
     ):
         from tests.split_data import materialized_dataset
         from XBrainLab.backend.application.dataset_split_preview import (
@@ -713,8 +711,8 @@ class TestTrainingSidebar:
         generation = split_service.get_view_publication().generation
         config = split_config_payload()
         spec = DatasetSplitSpecification.from_payload(config)
-        observed = review_split()
         with (
+            review_split() as observed,
             patch.object(
                 training,
                 "get_application_view_publication",
@@ -761,13 +759,13 @@ class TestTrainingSidebar:
         assert sidebar.btn_model.isEnabled()
         assert sidebar.btn_setting.isEnabled()
         sidebar.set_busy(False)
-        show_status.assert_not_called()
+        assert not status_messages
         result = callbacks["runtime"].execute(
             command, expected_publication_generation=generation
         )
         assert result.ok, result.message
         assert callbacks["on_result"](result).status is InteractionStatus.COMPLETED
-        show_status.assert_called_once_with("Data splitting configuration saved")
+        assert status_messages == ["Data splitting configuration saved"]
         assert (
             sidebar.panel.main_window.statusBar().currentMessage()
             == "Data splitting configuration saved"
@@ -784,11 +782,17 @@ class TestTrainingSidebar:
 
     @pytest.mark.parametrize("failure", ["not-started", "stale", "failed"])
     def test_split_data_reports_dispatch_and_terminal_failures(
-        self, show_status, sidebar, modal_alerts, split_service, failure, review_split
+        self,
+        status_messages,
+        sidebar,
+        modal_alerts,
+        split_service,
+        failure,
+        review_split,
     ):
         generation = split_service.get_view_publication().generation
-        observed = review_split()
         with (
+            review_split() as observed,
             patch.object(
                 training,
                 "execute_application_command_async",
@@ -836,7 +840,7 @@ class TestTrainingSidebar:
                 assert terminal.status is status
                 assert modal_alerts == [(sidebar, severity, title, result.message)]
         sync.assert_not_called()
-        show_status.assert_not_called()
+        assert not status_messages
 
     @staticmethod
     def _assert_split_blocked(sidebar, modal_alerts, message):
@@ -1039,7 +1043,7 @@ class TestTrainingSidebar:
     )
     def test_configuration_dispatch_and_result(
         self,
-        show_status,
+        status_messages,
         sidebar,
         modal_alerts,
         training_option,
@@ -1124,9 +1128,9 @@ class TestTrainingSidebar:
         else:
             assert not modal_alerts
             assert outcome.message == success
-            show_status.assert_called_once_with(success)
+            assert status_messages == [success]
         if status is not InteractionStatus.COMPLETED:
-            show_status.assert_not_called()
+            assert not status_messages
             assert service.get_state().training == publication.state.training
         elif action == "training_setting":
             assert study.training_manager.training_option.epoch == 12
@@ -1211,7 +1215,7 @@ class TestTrainingSidebar:
         sync.assert_not_called()
         dispatch.assert_not_called()
 
-    def test_stop_training_uses_backend_capability(self, show_status, sidebar):
+    def test_stop_training_uses_backend_capability(self, status_messages, sidebar):
         study = sidebar.panel.main_window.study
         study.training_manager.trainer = _running_trainer()
         assert get_application_service(study).get_state().active_training.is_running
@@ -1226,7 +1230,7 @@ class TestTrainingSidebar:
 
         execute.assert_called_once()
         assert isinstance(execute.call_args.args[1], StopTrainingCommand)
-        show_status.assert_called_once_with("Training stop requested")
+        assert status_messages == ["Training stop requested"]
         sidebar.on_training_stopped()
         assert not sidebar.btn_stop.isEnabled()
 
@@ -1251,7 +1255,7 @@ class TestTrainingSidebar:
 
     @pytest.mark.parametrize("response", ["cancelled", "stale", "cleared"])
     def test_clear_history_requires_confirmation_for_reviewed_generation(
-        self, show_status, sidebar, response, modal_alerts
+        self, status_messages, sidebar, response, modal_alerts
     ):
         command_name = CommandName.CLEAR_TRAINING_HISTORY
         capability = CommandCapability(
@@ -1310,9 +1314,9 @@ class TestTrainingSidebar:
         else:
             assert not modal_alerts
         if response == "cleared":
-            show_status.assert_called_once_with("Training history cleared")
+            assert status_messages == ["Training history cleared"]
         else:
-            show_status.assert_not_called()
+            assert not status_messages
 
     @pytest.mark.parametrize(
         ("recoverable", "expected_status", "expected_title"),

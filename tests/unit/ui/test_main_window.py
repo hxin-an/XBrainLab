@@ -3,7 +3,7 @@ from threading import Thread
 from unittest.mock import patch
 
 import pytest
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 
 from tests.summary_data import raw_summary_row
 from XBrainLab.backend.application.runtime import get_application_service
@@ -39,51 +39,27 @@ def test_mainwindow_owns_publication_renderer_before_assistant_init(main_window)
     assert renderer.parent() is main_window
 
 
-def test_assistant_first_start_installs_desktop_publication_owner(make_main_window):
-    observations = {}
+def test_assistant_first_start_installs_desktop_publication_owner(lazy_window):
+    from XBrainLab.ui.components.agent_manager import AgentManager
 
-    class RecordingAgentManager(QObject):
-        status_message_received = pyqtSignal(str)
+    def create_manager(window, study, *, application_service):
+        assert window._application_publication_renderer.service is application_service
+        return AgentManager(window, study, application_service=application_service)
 
-        def __init__(
-            self,
-            main_window,
-            study,
-            *,
-            application_service,
-        ):
-            super().__init__(main_window)
-            observations["renderer_before_manager"] = (
-                main_window._application_publication_renderer is not None
-            )
-            observations["service"] = application_service
-            self.chat_dock = None
-
-        def init_ui(self):
-            observations["ui_initialized"] = True
-
-        def connect_visualization_monitor(self):
-            return None
-
-    with (
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch(
-            "XBrainLab.ui.main_window._load_agent_manager_class",
-            return_value=RecordingAgentManager,
-        ),
+    assert lazy_window._application_publication_renderer is None
+    with patch(
+        "XBrainLab.ui.main_window._load_agent_manager_class",
+        return_value=create_manager,
     ):
-        window = make_main_window()
-        assert window._application_publication_renderer is None
+        lazy_window.init_agent()
 
-        window.init_agent()
-
-    renderer = window._application_publication_renderer
-    assert renderer is not None
-    assert observations == {
-        "renderer_before_manager": True,
-        "service": renderer.service,
-        "ui_initialized": True,
-    }
+    manager = lazy_window.agent_manager
+    assert (
+        manager.application_service
+        is lazy_window._application_publication_renderer.service
+    )
+    assert manager.chat_panel is not None
+    assert manager.chat_dock is not None
 
 
 def _dataset_panel(window: MainWindow):

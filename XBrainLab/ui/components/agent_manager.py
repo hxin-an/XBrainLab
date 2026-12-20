@@ -253,7 +253,6 @@ class AgentManager(QObject):
             lambda: self._assistant_runtime.current,
         )
         self._visualization_monitor_connected = False
-        self.connect_visualization_monitor()
 
     @property
     def agent_controller(self) -> LLMController | None:
@@ -338,45 +337,39 @@ class AgentManager(QObject):
 
     def toggle(self):
         """Toggle the Agent dock visibility, initializing on first open."""
-        if (
-            not self.agent_initialized
-            and self.chat_dock
-            and self.chat_dock.isVisible() is True
-        ):
-            self.chat_dock.close()
+        dock = self.chat_dock
+        if dock and dock.isVisible():
+            dock.close()
+            return
+        if self.agent_initialized:
+            if dock:
+                dock.show()
+            return
+        if not self.chat_panel or not dock:
+            logger.warning("Agent dock requested before init_ui completed")
+            if hasattr(self.main_window, "ai_btn"):
+                self.main_window.ai_btn.setChecked(False)
             return
 
-        if not self.agent_initialized:
-            if not self.chat_panel or not self.chat_dock:
-                logger.warning("Agent dock requested before init_ui completed")
-                if hasattr(self.main_window, "ai_btn"):
-                    self.main_window.ai_btn.setChecked(False)
-                return
+        dock.show()
+        if hasattr(self.main_window, "ai_btn"):
+            self.main_window.ai_btn.setChecked(True)
 
-            self.chat_dock.show()
-            if hasattr(self.main_window, "ai_btn"):
-                self.main_window.ai_btn.setChecked(True)
+        runtime = self._assistant_runtime
+        if self._tool_debug_enabled():
+            started = runtime.start_diagnostics()
+            self.refresh_backend_status()
+            if not started:
+                self._show_runtime_unavailable(
+                    runtime.current.error or "Tool diagnostics could not start."
+                )
+            return
 
-            if self._tool_debug_enabled():
-                started = self._assistant_runtime.start_diagnostics()
-                self.refresh_backend_status()
-                if not started:
-                    self._show_runtime_unavailable(
-                        self._assistant_runtime.current.error
-                        or "Tool diagnostics could not start."
-                    )
-                return
-
-            config = self._assistant_runtime.load_config()
-            if self._assistant_runtime.needs_first_run(config):
-                self._show_inline_setup(config)
-                return
-            activation = self._assistant_runtime.activate(config)
-            self._present_runtime_activation(activation)
-        elif self.chat_dock and self.chat_dock.isVisible():
-            self.chat_dock.close()
-        elif self.chat_dock:
-            self.chat_dock.show()
+        config = runtime.load_config()
+        if runtime.needs_first_run(config):
+            self._show_inline_setup(config)
+            return
+        self._present_runtime_activation(runtime.activate(config))
 
     def _show_inline_setup(self, config: LLMConfig) -> None:
         chat_panel = self.chat_panel
@@ -394,10 +387,10 @@ class AgentManager(QObject):
         chat_panel.show_inline_setup(f"{label}\n{memory}", cache_ready=cache_ready)
 
     def _handle_inline_setup(self, action: str) -> None:
-        config = self._assistant_runtime.load_config()
         if action == "open_settings":
             self.open_settings_dialog()
             return
+        config = self._assistant_runtime.load_config()
         outcome = self._assistant_runtime.apply_first_run_choice(config, "enable")
         if outcome.action is RuntimeSetupAction.STOP:
             self._show_runtime_unavailable(outcome.message)
@@ -437,16 +430,6 @@ class AgentManager(QObject):
             )
         self._show_global_status(visible)
 
-    @staticmethod
-    def _activation_is_disabled_setup(
-        activation: RuntimeActivationResult,
-    ) -> bool:
-        failure = activation.failure
-        return bool(
-            failure is not None
-            and failure.code is AssistantRuntimeSelectionFailureCode.RUNTIME_DISABLED
-        )
-
     def _present_runtime_activation(
         self,
         activation: RuntimeActivationResult,
@@ -457,7 +440,11 @@ class AgentManager(QObject):
         self.refresh_backend_status()
         if activation.available:
             self._runtime_unavailable_notice = None
-        elif self._activation_is_disabled_setup(activation):
+        elif (
+            activation.failure is not None
+            and activation.failure.code
+            is AssistantRuntimeSelectionFailureCode.RUNTIME_DISABLED
+        ):
             self._show_runtime_setup_required(activation.message)
         else:
             if repeat_failure_notice:
@@ -597,10 +584,6 @@ class AgentManager(QObject):
     def _on_application_command_completed(self, result) -> None:
         """Release command ownership and track asynchronous training completion."""
         self._application_command_in_flight = False
-        self._begin_assistant_training_watch(result)
-
-    def _begin_assistant_training_watch(self, result: object) -> None:
-        """Track only an asynchronous training run started by this Assistant."""
         correlation = self._assistant_turn_state.lease
         if not isinstance(correlation, AssistantTurnCorrelation):
             return
@@ -660,15 +643,12 @@ class AgentManager(QObject):
             )
             return
         submission = self._assistant_turn_state.begin_submission()
-        debug_options: dict[str, Any] = {"generation": submission.generation}
-        if confirmed:
-            debug_options["confirmed"] = True
-        if authorization_text:
-            debug_options["authorization_text"] = authorization_text
         admission = self._assistant_runtime.debug(
             tool_name,
             dict(params),
-            **debug_options,
+            generation=submission.generation,
+            confirmed=confirmed,
+            authorization_text=authorization_text,
         )
         self._finish_submission(
             submission,
@@ -679,9 +659,8 @@ class AgentManager(QObject):
         )
 
     def _reject_debug_step(self, message: str) -> None:
-        self._show_low_priority_notice(message)
         if self.chat_panel:
-            self.chat_panel.reject_debug_step(message)
+            self.chat_panel.reject_debug_step(redact_public_text(message))
 
     def _finish_submission(
         self,
@@ -697,17 +676,18 @@ class AgentManager(QObject):
             message = invalid
         elif not admission.accepted:
             message = admission.message
-        elif (
-            admission.correlation is None
-            or not self._assistant_turn_state.complete_admission(
-                submission, admission.correlation
-            )
-        ):
+        else:
+            correlation = admission.correlation
+            if (
+                correlation is not None
+                and self._assistant_turn_state.complete_admission(
+                    submission, correlation
+                )
+            ):
+                self._prepare_admitted_transcript_turn()
+                return correlation
             logger.error("Assistant admission does not match the submitted turn")
             message = mismatched
-        else:
-            self._prepare_admitted_transcript_turn()
-            return admission.correlation
         # Rejecting an obsolete submission preserves a newer in-flight request.
         self._assistant_turn_state.reject_admission(submission)
         reject(message)
@@ -762,34 +742,24 @@ class AgentManager(QObject):
         recover_capacity: bool = False,
     ) -> bool:
         """Render one bounded response without leaking contract errors into Qt."""
-        try:
-            self._render_visible_assistant_response(presentation)
-        except ValueError as exc:
-            if not recover_capacity:
+        retried = False
+        while True:
+            try:
+                self._render_visible_assistant_response(presentation)
+            except (TypeError, ValueError) as exc:
+                if recover_capacity and not retried and isinstance(exc, ValueError):
+                    self._prepare_admitted_transcript_turn()
+                    retried = True
+                    continue
                 logger.error(
                     "Ignored assistant response outside the chat presentation "
-                    "contract: %s",
+                    "contract%s: %s",
+                    " after capacity recovery" if retried else "",
                     redact_public_text(exc),
                 )
                 return False
-            self._prepare_admitted_transcript_turn()
-            try:
-                self._render_visible_assistant_response(presentation)
-            except (TypeError, ValueError) as retry_exc:
-                logger.error(
-                    "Ignored assistant response outside the chat presentation "
-                    "contract after capacity recovery: %s",
-                    redact_public_text(retry_exc),
-                )
-                return False
-            return True
-        except TypeError as exc:
-            logger.error(
-                "Ignored assistant response outside the chat presentation contract: %s",
-                redact_public_text(exc),
-            )
-            return False
-        return True
+            else:
+                return True
 
     def _open_assistant_panel_target(
         self,
@@ -952,11 +922,10 @@ class AgentManager(QObject):
 
     def _reject_user_submission(self, text: str, message: str) -> None:
         """Keep a runtime-rejected request editable at the product boundary."""
-        safe_message = redact_public_text(message)
         if self.chat_panel:
-            self.chat_panel.reject_composer_submission(text, safe_message)
-            return
-        self._show_low_priority_notice(safe_message)
+            self.chat_panel.reject_composer_submission(
+                text, redact_public_text(message)
+            )
 
     def _surface_runtime_command_result(
         self,
@@ -1224,21 +1193,12 @@ class AgentManager(QObject):
                 fallback="The assistant could not receive the panel navigation result.",
             )
 
-        if payload.correlation is not None:
-            self._open_assistant_panel_target(
-                payload.target,
-                view_mode=payload.view_mode or "",
-                auto_accept_resource_warning=payload.auto_accept_resource_warning,
-                on_terminal=_resolve,
-            )
-        elif payload.view_mode:
-            self._open_assistant_panel_target(
-                payload.target,
-                view_mode=payload.view_mode,
-                auto_accept_resource_warning=payload.auto_accept_resource_warning,
-            )
-        else:
-            self._open_assistant_panel_target(payload.target)
+        self._open_assistant_panel_target(
+            payload.target,
+            view_mode=payload.view_mode or "",
+            auto_accept_resource_warning=payload.auto_accept_resource_warning,
+            on_terminal=_resolve if payload.correlation is not None else None,
+        )
 
     def handle_workflow_ui_handoff(self, payload: object) -> None:
         """Route one typed backend workflow decision to existing product UI."""

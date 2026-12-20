@@ -1,9 +1,9 @@
 import json
 from contextlib import contextmanager
-from unittest.mock import MagicMock
 
 import pytest
 from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication, QMainWindow, QToolButton, QWidget
 
 from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
@@ -53,58 +53,35 @@ def debug_script_file(tmp_path):
 
 
 def test_debug_mode_ui_flow(qtbot, debug_script_file):
-    """
-    Test the full flow:
-    1. App sets property
-    2. ChatPanel initializes ToolDebugMode
-    3. User clicks Send
-    4. Signal is emitted with correct tool/params
-    """
-
-    # 1. Set Property on QApplication instance
+    """A pending step cannot repeat until rejected, and cancellation is final."""
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     app.setProperty("tool_debug_script", debug_script_file)
-
-    # 2. Init ChatPanel
     panel = ChatPanel()
     qtbot.addWidget(panel)
-
-    # Check if ToolDebugMode is initialized
     assert panel.debug_mode is not None
     assert len(panel.debug_mode.calls) == 1
-
-    # 3. Simulate User Interaction (Click Send)
-    # Mock the signal receiver
-    mock_receiver = MagicMock()
-    panel.debug_tool_requested.connect(mock_receiver)
-
+    requests = QSignalSpy(panel.debug_tool_requested)
     qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
-
-    # 4. Verify Signal
-    mock_receiver.assert_called_once_with(
-        "switch_panel",
-        {"panel_name": "training"},
-        False,
-        "",
-    )
-
-    # Verify State Update
+    assert len(requests) == 1
+    assert requests[0] == ["switch_panel", {"panel_name": "training"}, False, ""]
     assert panel.debug_mode.index == 0
     assert panel.debug_mode.is_waiting
-    assert panel.send_btn.isEnabled() is False
+    assert not panel.send_btn.isEnabled()
 
-    # 5. A second click cannot consume the pending step.
     qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
-    assert mock_receiver.call_count == 1  # Still 1
+    assert len(requests) == 1
+    panel.reject_debug_step("Busy")
+    assert panel.notice_label.text() == "Busy"
+    assert panel.debug_mode.can_dispatch
+    qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
+    assert len(requests) == 2
+    assert requests[1] == requests[0]
     panel.complete_debug_step("cancelled")
     assert panel.debug_mode.index == 0
     assert not panel.debug_mode.can_dispatch
     assert panel.send_btn.isEnabled() is False
     assert "stopped" in panel.input_field.placeholderText().casefold()
-
-    # Clean up property
-    app.setProperty("tool_debug_script", None)
 
 
 def test_tool_debug_session_runs_backend_without_runtime_activation(qtbot, tmp_path):

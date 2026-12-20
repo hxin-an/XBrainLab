@@ -763,12 +763,11 @@ class ChatPanel(QWidget):
 
     def reject_debug_step(self, message: str) -> None:
         """Release a step rejected before controller ownership was established."""
-        if self.debug_mode is None:
-            return
-        self.debug_mode.reject_pending()
+        if self.debug_mode is not None:
+            self.debug_mode.reject_pending()
+            self._refresh_debug_walkthrough_ui()
         if message:
             self.show_notice(message)
-        self._refresh_debug_walkthrough_ui()
 
     def complete_debug_step(self, outcome: str) -> None:
         """Commit one diagnostic step only after its correlated terminal."""

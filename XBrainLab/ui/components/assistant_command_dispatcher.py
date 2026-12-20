@@ -165,17 +165,7 @@ class _ControllerShutdownBridge(QObject):
     @pyqtSlot(bool, str)
     def _on_async_shutdown_finished(self, ok: bool, message: str) -> None:
         """Complete a controller close that intentionally returned pending."""
-        if self._shutdown_finished:
-            return
-        self._shutdown_pending = False
-        self._finish(
-            ok if type(ok) is bool else False,
-            _public_dispatch_message(
-                message,
-                fallback=_CONTROLLER_SHUTDOWN_FAILURE_MESSAGE,
-                allow_empty=ok is True,
-            ),
-        )
+        self._finish(ok, message)
 
     def _finish(self, ok: bool, message: str) -> None:
         """Publish one terminal and restore GUI-thread ownership on success."""
