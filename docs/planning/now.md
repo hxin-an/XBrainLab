@@ -49,6 +49,15 @@ Assistant 的停止與啟動錯誤只能清除所屬推論的逾時計時。以�
 實際 Assistant 准入、Qt 訊號、設定視窗或 MNE 事件物件。保留外部模型、GPU、使用者選擇、
 故障與競態注入，核對實際命令參數、取消後資料、事件分布及同次請求的結果。
 
+補查服務內的跨執行緒讀取。暫停重設時，另一服務能讀取已提交版本，同服務的另一
+執行緒卻收到過期錯誤。限制暫存版本只對實際寫入的服務及執行緒可見。用相同重設命令
+驗證共用服務、不同服務及寫入者重入，保留工作取消和關閉規則，不新增鎖或 UI 變更。
+擴大檢查的 95 個測試檔中，補強跨折紀錄、渲染時間、回復物件、模型和裝置選擇及資源
+釋放。以關閉和重新建立服務驗證重新繫結。合併重複的背景交付和驗收腳本情境，核對
+每個故障、參數及斷言，重跑相關套件及跨來源資料。
+訓練資源預覽的 close 已負責禁止提交與取消待辦，服務關閉只呼叫一次。保留桌面暫時
+封鎖、取消關閉後恢復及獨立服務的生命週期。驗證訓練預覽和關閉測試。
+
 本次全範圍重審從 81d597bb 開始。主審查實際差異及反例，施工者修改程式及測試，
 非作者覆核。下表記錄實作判斷與有區辨力的測試入口。驗收仍需同一版本的整合證據。
 保留現有 UI、命令、查詢、確認、結果格式、EEG 語意、原始資料及使用者設定。
@@ -69,7 +78,7 @@ Assistant 的停止與啟動錯誤只能清除所屬推論的逾時計時。以�
 目前為 **重審中**。表內引用本機的受審程式版本。各項保留可追溯的施工者和覆核者，
 未變更的準則沿用先前審查。整體行數及整合證據仍列在最後一項。
 
-覆核版本 2041d9f478447d404c70d462d8b5757078135f2d
+覆核版本 a6016a3dfb1bfea8c248aaf5c68720519b148cdb
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -82,13 +91,21 @@ Assistant 的停止與啟動錯誤只能清除所屬推論的逾時計時。以�
 | 6 | 訓練與結果 | 0 | XBrainLab/backend/application/saliency_resource.py:216 預算與模型讀取同一批 epoch，保留各裝置的風險判斷 | tests/unit/backend/application/test_saliency_resource.py:99 模型和批次估算必須使用同一份資料 | core_work | 通過 boundary_check |
 | 7 | 評估與顯著圖 | 0 | XBrainLab/ui/panels/visualization/panel.py:782 核對 Fold 和 Run，保留單一與跨 Fold 結果身分 | tests/unit/ui/test_visualization_panel_coverage.py:1450 注入選單更新暫態後不能沿用舊 Run | core_work | 通過 boundary_check |
 | 8 | Assistant 與 Python | 0 | XBrainLab/scripting/projection.py:441 由同次訓練記錄產生重播與顯著圖設定，工具契約不變 | tests/integration/io/test_python_script_projection.py:174 使用 Validation 算顯著圖時仍由 Test 評分 | tools_work | 通過 boundary_check |
-| 9 | UI 生命週期 | 0 | XBrainLab/ui/main_window.py:1966 保留關閉時釋放失敗的重試 | tests/unit/ui/test_main_window_sync.py:1325 釋放成功後才恢復互動 | tools_work | 通過 closure_diff |
+| 9 | UI 生命週期 | 0 | XBrainLab/ui/main_window.py:1966 保留關閉時釋放失敗的重試 | tests/unit/ui/test_main_window_sync.py:1286 釋放成功後才恢復互動 | tools_work | 通過 closure_diff |
 | 10 | 整合 | 1 | XBrainLab/backend/study.py:68 重入不得越過外層的發布限制。合計淨減尚未達標 | tests/integration/ui/test_main_window_training_refresh_runtime.py:1650 檢查中斷後的已完成方法和重試。保留原始測試及資料證據的版本 | root | 待核對 |
 
-最後一批僅變動 Assistant 測試。接受設定時才寫入新模型，核對實際派送身分。重啟與
+Assistant 接受設定時才寫入新模型，核對實際派送身分。重啟與
 停用要分別核對一次請求和畫面通知，避免第二次要求被拒絕而看不出誤呼叫。
 見 tests/unit/ui/components/test_agent_manager.py:389 和同檔第 2088 行。
-施工者 runtime_cleanup，覆核者 closure_diff。模型推論與資料集清單不因測試改寫而變更。
+施工者 runtime_cleanup，覆核者 closure_diff。
+
+跨執行緒讀取的反例見 tests/unit/backend/application/test_application_publication.py:134。
+施工者 root，覆核者 review_expanded。保留直接建構服務時各自的關閉語意。
+覆核者 ownership_judgment 核對共用入口和預覽取消。原逐檔十次門檻的 41 檔已降到零。
+加入 patch.object、monkeypatch 與手工狀態等後仍有 95 檔，已由 broad_ui、
+broad_backend、broad_tools 檢查，測試變更與交付案例合併由 review_expanded 覆核。
+重點核對改錯裝置、遺漏回復、錯用時間點與漏關引擎時能否失敗。外部推論、GPU、
+Windows 安裝和原生圖形仍保留必要隔離。合計淨減距目標仍有差距，未核准刪除有效能力。
 
 ## 驗收範圍
 
