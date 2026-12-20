@@ -31,6 +31,25 @@ UNRELIABLE_STATE_ALLOWED_COMMAND_NAMES = frozenset(
 SALIENCY_TRAINING_ACTIVE_REASON = (
     "Wait for training to finish before configuring saliency."
 )
+READ_COMMANDS = frozenset(
+    {CommandName.QUERY_STATE, CommandName.EVALUATE, CommandName.VISUALIZE}
+)
+_TRAINING_BLOCKERS = {
+    CommandName.TRAIN: "Training is already running.",
+    CommandName.CONFIGURE_TRAINING: (
+        "Stop training before changing training configuration."
+    ),
+    CommandName.CONFIGURE_DATASET_SPLIT: (
+        "Stop training before changing data splitting."
+    ),
+    CommandName.CLEAR_DATASETS: "Stop training before clearing generated datasets.",
+    CommandName.DISCARD_TRAINING_PREPARATION: (
+        "Stop training before discarding training preparation."
+    ),
+    CommandName.CLEAR_TRAINING_HISTORY: "Stop training before clearing history.",
+    CommandName.RESET_PREPROCESS: "Stop training before resetting preprocessing.",
+    CommandName.SALIENCY: SALIENCY_TRAINING_ACTIVE_REASON,
+}
 _MISSING_IMPORT_DEFAULT_BLOCKER_CODES = frozenset(
     {
         EpochHandoffBlockerCode.MISSING_CLASS_LABELS,
@@ -95,6 +114,38 @@ class CapabilityPolicy:
         }
 
 
+def active_work_blocker(
+    name: CommandName, state: ApplicationStateSnapshot, *, saliency_busy: bool = False
+) -> str | None:
+    """A background job keeps its inputs until completion, including after Stop."""
+    if name in READ_COMMANDS or name is CommandName.STOP_TRAINING:
+        return None
+    if state.active_training.is_running:
+        return _TRAINING_BLOCKERS.get(name, "Stop training before changing the study.")
+    if saliency_busy or state.visualization.post_training_saliency.phase.active:
+        return "Saliency computation is already running. Wait for it to finish."
+    return None
+
+
+def saliency_configuration_reasons(
+    state: ApplicationStateSnapshot, *, saliency_busy: bool = False
+) -> list[str]:
+    """Explain configuration independently of access to the read-only summary."""
+    reasons = []
+    if blocker := active_work_blocker(
+        CommandName.SALIENCY, state, saliency_busy=saliency_busy
+    ):
+        reasons.append(blocker)
+    training = state.active_training
+    if not (
+        training.has_trainer or (training.has_model and training.has_training_option)
+    ):
+        reasons.append(
+            "Select a model and training settings before configuring saliency."
+        )
+    return reasons
+
+
 def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy:
     """Build command capabilities from an application state snapshot."""
     active_dataset = state.active_dataset
@@ -124,6 +175,8 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         stop_after_success: bool = False,
         blocks_downstream_until_confirmed: bool = False,
     ) -> None:
+        if blocker := active_work_blocker(command_name, state):
+            reasons = [blocker, *reasons]
         capabilities[command_name.value] = CommandCapability(
             command_name=command_name.value,
             enabled=not reasons,
@@ -226,12 +279,7 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         not clear_dataset_reasons,
         "destructive_dataset_cleanup",
     )
-    add(
-        CommandName.CONFIGURE_TRAINING,
-        ["Stop training before changing training configuration."]
-        if active_training.is_running
-        else [],
-    )
+    add(CommandName.CONFIGURE_TRAINING, [])
     add(
         CommandName.TRAIN,
         _training_blockers(state, label_blockers),
@@ -244,10 +292,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
     )
 
     discard_preparation_reasons = []
-    if active_training.is_running:
-        discard_preparation_reasons.append(
-            "Stop training before discarding training preparation."
-        )
     if not active_dataset.has_saved_split:
         discard_preparation_reasons.append(
             "No saved data splitting specification is being prepared."
@@ -263,8 +307,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
     )
 
     clear_history_reasons = []
-    if active_training.is_running:
-        clear_history_reasons.append("Stop training before clearing history.")
     if not active_training.has_trainer or state.evaluation.total_plans == 0:
         clear_history_reasons.append("No training history is available to clear.")
     destructive(
@@ -286,10 +328,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
     reset_preprocess_reasons = _requires_raw(
         state, "Load raw data before resetting preprocessing."
     )
-    if active_training.is_running:
-        reset_preprocess_reasons.append(
-            "Stop training before resetting preprocessing.",
-        )
     reset_preprocess_confirmation = not reset_preprocess_reasons and (
         bool(state.preprocessed.operations)
         or active_dataset.has_epoch_data
@@ -388,8 +426,6 @@ def _split_blockers(
     if not _has_usable_epoch_payload(state):
         reasons.append("Create EEG epochs before building the training dataset.")
     reasons.extend(label_blockers)
-    if state.active_training.is_running:
-        reasons.append("Stop training before changing data splitting.")
     return reasons
 
 
@@ -397,10 +433,6 @@ def _clear_dataset_blockers(state: ApplicationStateSnapshot) -> list[str]:
     active_dataset = state.active_dataset
     active_training = state.active_training
     reasons = []
-    if active_training.is_running:
-        reasons.append(
-            "Stop training before clearing generated datasets.",
-        )
     if (
         not active_dataset.has_datasets
         and not active_dataset.has_saved_split
@@ -419,8 +451,6 @@ def _training_blockers(
     active_dataset = state.active_dataset
     active_training = state.active_training
     reasons = []
-    if active_training.is_running:
-        reasons.append("Training is already running.")
     if not active_dataset.has_raw_data:
         reasons.append("Load raw data before training.")
     if not active_dataset.has_saved_split:
@@ -473,8 +503,6 @@ def _saliency_blockers(state: ApplicationStateSnapshot) -> list[str]:
             "Create EEG epochs, build the training dataset, or select a model "
             "and training settings before querying saliency readiness."
         )
-    if state.active_training.is_running:
-        reasons.append(SALIENCY_TRAINING_ACTIVE_REASON)
     return reasons
 
 

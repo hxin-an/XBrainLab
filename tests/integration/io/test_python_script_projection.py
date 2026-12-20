@@ -171,6 +171,35 @@ def test_duration_review_epochs_export_with_live_confirmation_and_imported_epoch
         assert _exported_source_path(source) == path
 
 
+def test_script_replays_validation_saliency_without_replacing_test_metrics(tmp_path):
+    with scripts.analysis() as (session, service):
+        scripts.import_motor(session, write_synthetic_raw_fif(tmp_path))
+        session.create_epochs(event_names=["left", "right"], start_s=0.0, end_s=1.3)
+        session.split_data(
+            training_mode="full_data",
+            test_by="trial",
+            test_count=1,
+            validation_by="trial",
+            validation_count=3,
+            seed=123,
+        )
+        scripts.train_eegnet(session, tmp_path / "training", seed=7)
+        session.compute_saliency(methods=["Gradient"])
+        exported = scripts.export(service)
+        assert "session.compute_saliency(" in exported
+        with scripts.analysis(exported) as (replayed, _):
+            for current in (session, replayed):
+                assert current.evaluation_metrics()["macro_avg"]["support"] == 1
+                trainer = current.study.trainer
+                assert trainer is not None
+                (plan,) = trainer.get_training_plan_holders()
+                (record,) = plan.get_plans()
+                saliency = record.get_saliency_eval_record()
+                assert (
+                    saliency is not None and saliency.evaluation_split == "validation"
+                )
+
+
 @pytest.mark.parametrize("saliency_before_append", [True, False])
 def test_complete_script_replays_epochs_split_training_and_saliency(
     tmp_path, monkeypatch, saliency_before_append
@@ -444,10 +473,12 @@ def test_recipe_derived_bids_script_keeps_recipe_and_rechecks_sources(tmp_path):
         _apply_duration_review_bids_run(service, root)
         scripts.execute(service, SaveInterpretationRecipeCommand(str(recipe)))
         restored.load_recipe(recipe, confirmed=True)
+        assert restored_service.wait_for_background_tasks(timeout=5)
         exported = scripts.export(restored_service)
         assert "session.load_recipe(IMPORT_RECIPE" in exported
         assert "recipe_id" not in exported
         with scripts.analysis(exported) as (replay, rebuilt):
+            assert rebuilt.wait_for_background_tasks(timeout=5)
             assert scripts.export(rebuilt) == exported
             original = restored.study.loaded_data_list[0]
             repeated = replay.study.loaded_data_list[0]

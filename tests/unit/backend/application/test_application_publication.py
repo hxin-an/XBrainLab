@@ -25,12 +25,14 @@ from XBrainLab.backend.application import (
     ChangedState,
     CommandName,
     CommandResult,
-    ConfigureTrainingCommand,
     ErrorType,
+    EvaluateCommand,
     NewSessionCommand,
     QueryStateCommand,
     ResetSessionCommand,
+    SaliencyCommand,
     ScanSourceCommand,
+    VisualizeCommand,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.state import (
@@ -100,10 +102,7 @@ def test_shutdown_owner_exists_before_lifecycle_observers_can_publish(
     assert service.is_closed is False
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_nested_command_cannot_publish_an_unfinished_outer_change(
-    service, success, monkeypatch
-):
+def test_nested_command_cannot_publish_an_unfinished_outer_change(service, monkeypatch):
     delivered = []
     service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
     original = service.dataset.clean_dataset
@@ -111,13 +110,14 @@ def test_nested_command_cannot_publish_an_unfinished_outer_change(
 
     def run_nested():
         monkeypatch.setattr(service.dataset, "clean_dataset", original)
-        inner = service.execute(
-            ResetSessionCommand(confirmed=True)
-            if success
-            else ConfigureTrainingCommand(model_name="not-a-real-model")
-        )
+        inner = service.execute(ResetSessionCommand(confirmed=True))
+        assert inner.error_type is ErrorType.PRECONDITION
         observed.append(
-            (inner.ok, service.get_view_publication().usable, len(delivered))
+            (
+                inner.diagnostics["application_busy"],
+                service.get_view_publication().usable,
+                len(delivered),
+            )
         )
         return original()
 
@@ -125,7 +125,7 @@ def test_nested_command_cannot_publish_an_unfinished_outer_change(
     result = service.execute(NewSessionCommand(confirmed=True))
 
     assert result.ok
-    assert observed == [(success, False, 0)]
+    assert observed == [(True, False, 0)]
     final = service.get_view_publication()
     assert final.usable and final.state == result.state
     assert delivered == [final]
@@ -146,27 +146,26 @@ def test_application_services_share_one_study_mutation_boundary(
         return reset()
 
     monkeypatch.setattr(writer.dataset, "clean_dataset", pause_mutation)
-    attempting = Event()
-
-    def second_mutation() -> CommandResult:
-        attempting.set()
-        return reader.execute(NewSessionCommand(confirmed=True))
-
+    reset_command = NewSessionCommand(confirmed=True)
     with ThreadPoolExecutor(max_workers=2) as worker:
-        pending = worker.submit(writer.execute, NewSessionCommand(confirmed=True))
+        pending = worker.submit(writer.execute, reset_command)
         try:
             assert entered.wait(5)
-            live = reader.execute(QueryStateCommand(query="data_lists"))
-            assert live.error_type is ErrorType.PRECONDITION
-            assert live.diagnostics["application_busy"] is True
-            queued = worker.submit(second_mutation)
-            assert attempting.wait(5)
-            with pytest.raises(TimeoutError):
-                queued.result(timeout=0.1)
+            for command in (
+                QueryStateCommand(query="data_lists"),
+                EvaluateCommand(),
+                VisualizeCommand(),
+                SaliencyCommand(),
+                reset_command,
+            ):
+                conflict = worker.submit(reader.execute, command).result(timeout=1)
+                assert conflict.error_type is ErrorType.PRECONDITION
+                assert conflict.diagnostics["application_busy"]
+            assert reader.execute(QueryStateCommand()).ok
         finally:
             release.set()
         assert pending.result(timeout=5).ok
-        assert queued.result(timeout=5).ok
+    assert reader.execute(reset_command).ok
     assert reader.execute(QueryStateCommand(query="data_lists")).ok
 
 

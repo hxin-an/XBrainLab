@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal, get_args
 
 from .capabilities import (
-    SALIENCY_TRAINING_ACTIVE_REASON,
+    READ_COMMANDS,
+    active_work_blocker,
     build_capability_policy,
 )
 from .commands import (
@@ -28,11 +29,7 @@ CommandAccess = Literal["query", "mutation"]
 
 def command_access(command: Command, name: CommandName) -> CommandAccess:
     """Use one classification for admission, detached work and completion."""
-    if name in {
-        CommandName.QUERY_STATE,
-        CommandName.EVALUATE,
-        CommandName.VISUALIZE,
-    }:
+    if name in READ_COMMANDS:
         return "query"
     if isinstance(command, ScanSourceCommand) and command.catalog_only:
         return "query"
@@ -78,16 +75,10 @@ def ensure_command_allowed(
     capability = policy.get(name)
     if not capability.enabled:
         reasons = capability.reasons
-        if (
-            isinstance(command, SaliencyCommand)
-            and command.method is None
-            and command.params is None
-        ):
-            reasons = [
-                reason
-                for reason in reasons
-                if reason != SALIENCY_TRAINING_ACTIVE_REASON
-            ]
+        # Catalog-only scans and saliency summaries share a name with a write.
+        if command_access(command, name) == "query":
+            blocker = active_work_blocker(name, state)
+            reasons = [reason for reason in reasons if reason != blocker]
         if reasons:
             raise PreconditionError("; ".join(reasons))
     if (

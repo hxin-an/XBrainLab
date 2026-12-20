@@ -5,7 +5,7 @@
 ## 命令、資料和畫面如何互動
 
 1. Qt 收集選擇、Assistant 驗證工具輸出、Python Session 翻譯函式參數。三個入口共用 backend 提供的可用操作與確認條件。
-2. Application 在同一個 Study 的命令鎖下檢查狀態。長工作取得 operation ID 後可在鎖外執行，提交結果前再檢查取消、來源和資料版本。
+2. 同一個 Study 僅允許一項主要修改。應用服務先取得修改權，再短暫鎖住研究資料。準備工作可在資料鎖外執行，提交前再次檢查取消、來源和版本。修改權保留到通知結束，衝突的修改會立即被拒絕。
 3. 領域模組接收需要的輸入並傳回資料或結果。DataManager 與 TrainingManager 管理 Study 內的資料與訓練生命週期。對外可見的異動由 Application 提交。
 4. 命令呼叫者收到成功、阻擋或錯誤結果。畫面依帶有 revision 的 `ApplicationViewPublication` 更新。訓練進度另行傳遞；訓練完成通知等對應版本可見後才送出。
 
@@ -27,8 +27,9 @@ Evaluation 的模型摘要在命令鎖下取得選定的 plan／run，於鎖外�
 - 領域模組仍有對應用層的具體依賴。資料與前處理提交前使用 `application/owned_work.py`
   核對取消，視覺化讀取 `SaliencyRenderData`。Script 投影讀已確認的記錄及設定，重用資料表的
   正規化方法。這些路徑分別涉及寫入時機、唯讀資料和格式轉換。
-- 桌面關閉時仍有一個跨層讀取。`MainWindow._assistant_owned_subprocess_count` 缺少程序快照時
-  會查詢 Assistant 的 worker 和 RAG 生命週期。這是目前的耦合點。
+- 桌面明確提供 Study 的操作與查詢介面。關閉時由 Assistant manager 回報子程序數目，
+  無法確認時保留視窗。訓練和 Saliency 在背景工作期間保護研究輸入，仍可停止或取消，
+  已發布的狀態可立即讀取。需要即時資料的查詢遇到鎖定時會回報忙碌。
 
 ## 實作位置
 

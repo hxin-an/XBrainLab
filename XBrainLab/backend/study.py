@@ -35,6 +35,8 @@ class Study:
     """
 
     def __init__(self) -> None:
+        # A write spans unlocked preparation and publication, even across services.
+        self._application_writer = Lock()
         self._application_command_lock = RLock()
         self._synchronous_training_lifecycle_lock = Lock()
         self.data_manager = DataManager()

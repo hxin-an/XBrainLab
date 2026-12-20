@@ -10,8 +10,7 @@ from XBrainLab.backend.evaluation.results import summarize_runs
 
 from ..saliency.policy import normalize_saliency_params
 from ..training.manager import current_post_training_saliency_target
-from ..training.state import PostTrainingSaliencyPhase
-from .capabilities import SALIENCY_TRAINING_ACTIVE_REASON
+from .capabilities import saliency_configuration_reasons
 from .commands import (
     Command,
     EvaluateCommand,
@@ -27,7 +26,7 @@ from .evaluation_render import (
     build_prepared_evaluation_model_summary,
     prepare_evaluation_model_summary,
 )
-from .owned_work import owned_work_checkpoint
+from .owned_work import OwnedOperationCancelledError, owned_work_checkpoint
 from .resource_guard import ResourcePreflightResult
 from .results import HandlerResult
 from .saliency_render import visualization_cross_fold_choices
@@ -127,9 +126,14 @@ class AnalysisCommandService:
     @staticmethod
     def build_prepared_model_summary(
         preparation: EvaluationModelSummaryPreparation,
-    ) -> EvaluationModelSummary:
-        """Perform model construction and torchinfo inspection for one target."""
-        return build_prepared_evaluation_model_summary(preparation)
+    ) -> EvaluationModelSummary | Exception:
+        """Suppress stale inspection errors until the target has been verified."""
+        try:
+            return build_prepared_evaluation_model_summary(preparation)
+        except OwnedOperationCancelledError:
+            raise
+        except Exception as exc:
+            return exc
 
     def _build_evaluation_catalog(
         self,
@@ -257,7 +261,7 @@ class AnalysisCommandService:
             command.method,
             command.params,
         )
-        configure_reasons = self._saliency_configuration_reasons(state)
+        configure_reasons = saliency_configuration_reasons(state)
         if configure_reasons:
             raise PreconditionError("; ".join(configure_reasons))
         automatic_target = current_post_training_saliency_target()
@@ -309,9 +313,13 @@ class AnalysisCommandService:
             return schedule.message, diagnostics
         return "Saliency parameters configured.", diagnostics
 
-    def saliency_summary(self, state: ApplicationStateSnapshot) -> HandlerResult:
+    def saliency_summary(
+        self, state: ApplicationStateSnapshot, *, saliency_busy: bool = False
+    ) -> HandlerResult:
         current_params = self.visualization.get_saliency_params()
-        configure_reasons = self._saliency_configuration_reasons(state)
+        configure_reasons = saliency_configuration_reasons(
+            state, saliency_busy=saliency_busy
+        )
         return (
             (
                 "Saliency summary ready."
@@ -329,30 +337,6 @@ class AnalysisCommandService:
                 "finished_run_count": state.evaluation.finished_runs,
             },
         )
-
-    @staticmethod
-    def _saliency_configuration_reasons(
-        state: ApplicationStateSnapshot,
-    ) -> list[str]:
-        reasons = []
-        if state.visualization.post_training_saliency.phase in {
-            PostTrainingSaliencyPhase.PENDING,
-            PostTrainingSaliencyPhase.RUNNING,
-        }:
-            reasons.append(
-                "Saliency computation is already running. Wait for it to finish."
-            )
-        if state.active_training.is_running:
-            reasons.append(SALIENCY_TRAINING_ACTIVE_REASON)
-        if state.active_training.has_trainer or (
-            state.active_training.has_model
-            and state.active_training.has_training_option
-        ):
-            return reasons
-        reasons.append(
-            "Select a model and training settings before configuring saliency."
-        )
-        return reasons
 
     def _saliency_resource_preflight(
         self,

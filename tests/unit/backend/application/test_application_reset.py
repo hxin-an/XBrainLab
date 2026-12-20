@@ -15,6 +15,7 @@ import pytest
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _positive_epoch_data,
+    _RecoveryBlockingPlan,
     _SlowCancellationPlan,
     _valid_model_holder,
     _valid_training_option,
@@ -219,12 +220,42 @@ def test_session_clear_releases_real_channel_selection_backup(
     assert Path(replacement.get_filepath()) == replacement_path
 
 
-@pytest.mark.parametrize(
-    "recovery_command",
-    ["reset_session", "new_session"],
-)
+def _fail_initial_snapshot(service):
+    return patch.object(
+        service.state_snapshot,
+        "build",
+        wraps=service.state_snapshot.build,
+        side_effect=[RuntimeError("snapshot unavailable"), DEFAULT],
+    )
+
+
+@pytest.mark.parametrize("command_type", [ResetSessionCommand, NewSessionCommand])
+def test_snapshot_failure_does_not_let_recovery_interrupt_training(
+    resettable_pipeline, command_type
+):
+    service = resettable_pipeline
+    trainer = service.study.trainer
+    plan = _RecoveryBlockingPlan()
+    trainer.add_training_plan_holders([plan])
+    before = service.pipeline_transaction.capture()
+    trainer.run(interact=True)
+    try:
+        assert plan.started.wait(THREAD_WATCHDOG_SECONDS)
+        with _fail_initial_snapshot(service):
+            result = service.execute(command_type(confirmed=True))
+
+        assert result.error_type is ErrorType.PRECONDITION
+        assert not plan.interrupt_requested.is_set()
+        assert service.study.trainer is trainer and trainer.is_running()
+        assert service.pipeline_transaction.capture() == before
+    finally:
+        plan.set_interrupt()
+        assert trainer.wait_for_completion(timeout=THREAD_WATCHDOG_SECONDS)
+
+
+@pytest.mark.parametrize("command_type", [ResetSessionCommand, NewSessionCommand])
 def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
-    recovery_command: str,
+    command_type: type[ResetSessionCommand] | type[NewSessionCommand],
 ) -> None:
     study = Study()
     service = ApplicationService(study)
@@ -239,17 +270,8 @@ def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
     study.training_manager._training_option = cast(Any, object())
     study.training_manager.saliency_params = {"SmoothGrad": {"nt_samples": 5}}
     study.training_manager.trainer = Trainer([])
-    command = (
-        ResetSessionCommand(confirmed=True)
-        if recovery_command == "reset_session"
-        else NewSessionCommand(confirmed=True)
-    )
-    with patch.object(
-        service.state_snapshot,
-        "build",
-        wraps=service.state_snapshot.build,
-        side_effect=[RuntimeError("snapshot unavailable"), DEFAULT],
-    ) as build:
+    command = command_type(confirmed=True)
+    with _fail_initial_snapshot(service) as build:
         result = service.execute(command)
 
     assert result.ok is True

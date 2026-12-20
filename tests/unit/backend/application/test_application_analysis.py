@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, Lock, Thread, current_thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -31,13 +31,15 @@ from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from tests.unit.backend.training.plan_fixtures import prediction_record, tiny_cpu_plan
 from XBrainLab.backend.application import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
     ApplyMontageCommand,
     ClearTrainingHistoryCommand,
     CommandName,
-    CommandResult,
+    ConfigureTrainingCommand,
     ErrorType,
     EvaluateCommand,
+    NewSessionCommand,
     QueryStateCommand,
     SaliencyCommand,
     ScanSourceCommand,
@@ -45,6 +47,7 @@ from XBrainLab.backend.application import (
     VisualizeCommand,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
+from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationModelSummaryPreparation,
     EvaluationPlanIdentity,
@@ -328,7 +331,8 @@ def test_replaced_summary_target_takes_priority_over_inspection_error(
         raise RuntimeError("obsolete inspection error")
 
     monkeypatch.setattr(
-        service.analysis, "build_prepared_model_summary", replace_then_fail
+        "XBrainLab.backend.application.analysis_service.build_prepared_evaluation_model_summary",
+        replace_then_fail,
     )
     result = service.execute(command)
 
@@ -455,55 +459,25 @@ def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(
         [_evaluated_plan(tmp_path, "Old plan")]
     )
 
-    command_lock_released = Event()
-    allow_evaluate_to_return = Event()
-    original_lock = service._command_lock
-    lock_depths: dict[object, int] = {}
-
-    class _ReleaseBarrierLock:
-        def acquire(self, *args: Any, **kwargs: Any) -> bool:
-            acquired = original_lock.acquire(*args, **kwargs)
-            if acquired:
-                thread = current_thread()
-                lock_depths[thread] = lock_depths.get(thread, 0) + 1
-            return acquired
-
-        def release(self) -> None:
-            thread = current_thread()
-            depth = lock_depths.get(thread, 0)
-            assert depth > 0
-            if depth == 1:
-                del lock_depths[thread]
-            else:
-                lock_depths[thread] = depth - 1
-            original_lock.release()
-            if (
-                depth == 1
-                and thread.name.startswith("ThreadPoolExecutor")
-                and not command_lock_released.is_set()
-            ):
-                command_lock_released.set()
-                assert allow_evaluate_to_return.wait(timeout=5)
-
-        def __enter__(self) -> _ReleaseBarrierLock:
-            self.acquire()
-            return self
-
-        def __exit__(self, *_args: Any) -> None:
-            self.release()
-
-    service._command_lock = _ReleaseBarrierLock()
+    delivered = Event()
+    resume = Event()
     before_generation = service.get_view_publication().generation
 
+    def pause_first_delivery(_publication):
+        if not delivered.is_set():
+            delivered.set()
+            assert resume.wait(timeout=THREAD_WATCHDOG_SECONDS)
+
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, pause_first_delivery)
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(service.execute, EvaluateCommand())
         try:
-            assert command_lock_released.wait(timeout=5)
+            assert delivered.wait(timeout=THREAD_WATCHDOG_SECONDS)
             clear_result = service.execute(ClearTrainingHistoryCommand(confirmed=True))
             after_generation = service.get_view_publication().generation
         finally:
-            allow_evaluate_to_return.set()
-        evaluate_result = future.result(timeout=5)
+            resume.set()
+        evaluate_result = future.result(timeout=THREAD_WATCHDOG_SECONDS)
 
     assert clear_result.ok is True
     assert after_generation > before_generation
@@ -517,7 +491,7 @@ def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(
 
 def test_visualize_and_saliency_commands_return_typed_query_payloads():
     service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = MagicMock()
+    service.study.data_manager.epoch_data = _positive_epoch_data()
     _configure_eegnet(service)
 
     visualize = service.execute(VisualizeCommand(view="summary"))
@@ -573,89 +547,33 @@ def test_manual_saliency_configuration_retries_failed_view_delivery_once(persist
         )
 
 
-def test_concurrent_manual_saliency_commands_own_their_observer_acknowledgements(
-    monkeypatch,
-) -> None:
-    """A waiting command must not join or erase another command's view batch."""
-    service = ApplicationService(Study())
+def test_second_saliency_edit_is_rejected_before_queued_notifications(monkeypatch):
+    service = ApplicationService()
     _configure_eegnet(service)
-    first_in_handler = Event()
-    release_first = Event()
-    second_batch_entered = Event()
-    batch_entry_count = 0
-    batch_entry_lock = Lock()
-    original_batch = service.visualization.batch_notifications
-    original_set = service.study.training_manager.set_saliency_params
-    observer_attempts: dict[str, int] = {}
-    results: dict[str, CommandResult] = {}
-    failures: list[BaseException] = []
+    started, release = Event(), Event()
+    apply = service.study.training_manager.set_saliency_params
 
-    @contextmanager
-    def tracked_batch():
-        nonlocal batch_entry_count
-        with original_batch():
-            with batch_entry_lock:
-                batch_entry_count += 1
-                entry = batch_entry_count
-            if entry == 2:
-                second_batch_entered.set()
-            yield
+    def paused(params):
+        started.set()
+        assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        return apply(params)
 
-    def controlled_set(params):
-        if current_thread().name == "saliency-first":
-            first_in_handler.set()
-            assert release_first.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_set(params)
+    monkeypatch.setattr(service.study.training_manager, "set_saliency_params", paused)
+    command = SaliencyCommand(params={"method": "Gradient"})
+    with _paused_command(
+        service,
+        command,
+        service.begin_owned_operation(command),
+        started=started,
+        release=release,
+    ) as results:
+        conflict = service.execute(command)
+        assert conflict.error_type is ErrorType.PRECONDITION
+        assert conflict.diagnostics["application_busy"]
+        assert service.execute(QueryStateCommand()).state == conflict.state
 
-    def fail_first_delivery_per_thread() -> None:
-        thread_name = current_thread().name
-        observer_attempts[thread_name] = observer_attempts.get(thread_name, 0) + 1
-        if thread_name == "saliency-first" and observer_attempts[thread_name] == 1:
-            raise RuntimeError("transient first-command observer failure")
-
-    def execute_saliency(name: str) -> None:
-        try:
-            results[name] = service.execute(
-                SaliencyCommand(params={"method": "Gradient"})
-            )
-        except BaseException as exc:  # pragma: no cover - asserted below
-            failures.append(exc)
-
-    monkeypatch.setattr(service.visualization, "batch_notifications", tracked_batch)
-    monkeypatch.setattr(
-        service.study.training_manager,
-        "set_saliency_params",
-        controlled_set,
-    )
-    service.visualization.subscribe("saliency_changed", fail_first_delivery_per_thread)
-    first = Thread(
-        target=execute_saliency,
-        args=("first",),
-        name="saliency-first",
-    )
-    second = Thread(
-        target=execute_saliency,
-        args=("second",),
-        name="saliency-second",
-    )
-
-    first.start()
-    assert first_in_handler.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    second.start()
-    assert second_batch_entered.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    release_first.set()
-    first.join(timeout=THREAD_WATCHDOG_SECONDS)
-    second.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not first.is_alive()
-    assert not second.is_alive()
-    assert failures == []
-    assert results["first"].ok is True
-    assert results["second"].ok is True
-    assert results["first"].diagnostics["view_notification_retry_attempted"] is True
-    assert results["first"].diagnostics["view_notification_delivered"] is True
-    assert "view_notification_retry_attempted" not in results["second"].diagnostics
-    assert observer_attempts == {"saliency-first": 2, "saliency-second": 1}
+    assert results[0].ok
+    assert service.execute(command).ok
 
 
 def _recommended_saliency_command():
@@ -735,6 +653,7 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
     cancel_errors = []
     command = _recommended_saliency_command()
     operation = service.begin_owned_operation(command)
+    queued = service.begin_owned_operation(command)
 
     def evaluate(*_args, **_kwargs):
         compute_started.set()
@@ -764,11 +683,18 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
             assert result.diagnostics["operation_phase"] == "running"
             assert compute_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
             generation = service.training_runtime.saliency_status().generation
+            configuration = service.execute(
+                ConfigureTrainingCommand(model_name="EEGNet")
+            )
+            assert configuration.error_type is ErrorType.PRECONDITION
+            assert "Saliency" in configuration.message
+            assert service.execute(SaliencyCommand()).ok
             service.training_runtime.cancel_saliency_job(
                 expected_generation=generation - 1
             )
             assert service.training_runtime.saliency_status().generation == generation
-            queued = service.begin_owned_operation(command)
+            with pytest.raises(PreconditionError, match="Saliency"):
+                service.begin_owned_operation(command)
             assert service.cancel_owned_operation(queued.operation_id)
             assert (
                 service.execute(command, operation_id=queued.operation_id).error_type
@@ -784,6 +710,14 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
             snapshot = service.get_owned_operation(operation.operation_id)
             assert snapshot.phase is OwnedWorkPhase.CANCELLING
             assert snapshot.cancel_requested is True
+            cancelled = service.training_runtime.saliency_status()
+            for request in (command, ConfigureTrainingCommand(model_name="EEGNet")):
+                rejected = service.execute(request)
+                assert rejected.diagnostics["application_busy"]
+                assert service.training_runtime.saliency_status() == cancelled
+            summary = service.execute(SaliencyCommand())
+            assert summary.ok and not summary.diagnostics["configure_available"]
+            assert summary.diagnostics["configure_reasons"] == [rejected.message]
         finally:
             release_compute.set()
             if cancel_thread.ident is not None:
@@ -796,6 +730,7 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
         OwnedWorkPhase.CANCELLED
     )
     assert record.eval_record is old_eval_record
+    assert service.execute(SaliencyCommand()).diagnostics["configure_available"]
 
 
 def test_saliency_configuration_is_blocked_while_training_but_query_remains_usable():
@@ -809,6 +744,10 @@ def test_saliency_configuration_is_blocked_while_training_but_query_remains_usab
     service.get_state()
 
     try:
+        assert not service.get_capabilities().get(CommandName.NEW_SESSION).available
+        reset = service.execute(NewSessionCommand(confirmed=True))
+        assert reset.error_type is ErrorType.PRECONDITION
+        assert trainer.is_running()
         policy = service.get_capabilities().get(CommandName.SALIENCY)
         configured = service.execute(SaliencyCommand(method="Gradient"))
         queried = service.execute(SaliencyCommand())

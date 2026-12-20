@@ -437,8 +437,10 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(
     assert len(terminal_events) == 1
 
 
-def test_parallel_services_keep_synchronous_training_handoffs_isolated(monkeypatch):
-    """A second run can finish while the first is still awaiting delivery."""
+def test_same_study_rejects_a_second_writer_until_training_handoff_finishes(
+    monkeypatch,
+):
+    """A second service can retry only after the first handoff."""
     first = _configured_training_service()
     second = ApplicationService(first.study)
     first_trainer = _ready_trainer(first)
@@ -458,13 +460,10 @@ def test_parallel_services_keep_synchronous_training_handoffs_isolated(monkeypat
     worker.start()
     try:
         assert waiting.wait(THREAD_WATCHDOG_SECONDS)
-        assert second.execute(SaveDatasetSplitCommand(split_strategy="trial")).ok
-        second_trainer = _ready_trainer(second)
-        second_result = _train_synchronously(second)
-        assert second_result.ok
-        assert second_result.diagnostics["training_trainer_identity"] == (
-            second_trainer.get_state_snapshot_identity()
-        )
+        split = SaveDatasetSplitCommand(split_strategy="trial")
+        rejected = second.execute(split)
+        assert rejected.error_type is ErrorType.PRECONDITION
+        assert rejected.diagnostics["application_busy"]
     finally:
         release.set()
         worker.join(THREAD_WATCHDOG_SECONDS)
@@ -475,6 +474,13 @@ def test_parallel_services_keep_synchronous_training_handoffs_isolated(monkeypat
         first_trainer.get_state_snapshot_identity()
     )
     assert generations == [results[0].diagnostics["training_handoff_generation"]]
+    assert second.execute(split).ok
+    second_trainer = _ready_trainer(second)
+    second_result = _train_synchronously(second)
+    assert second_result.ok
+    assert second_result.diagnostics["training_trainer_identity"] == (
+        second_trainer.get_state_snapshot_identity()
+    )
     assert second_result.diagnostics["training_handoff_generation"] > generations[0]
 
 

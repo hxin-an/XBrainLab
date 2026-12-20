@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from threading import Condition
+from threading import Event
 from typing import Any, Protocol
 
 from XBrainLab.backend.training.state import TrainingRunIdentity
@@ -71,38 +71,17 @@ class SynchronousTrainingLifecycleCoordinator:
         self._command_lock = command_lock
         self._complete_training = complete_training
         self._completion_is_closed = completion_is_closed
-        self._activity_condition = Condition()
-        self._active_deferred_completions = 0
+        self._idle = Event()
+        self._idle.set()
 
     def admit_deferred_completion(self) -> Callable[[], None]:
-        """Register one completion before releasing training-start admission."""
-        with self._activity_condition:
-            self._active_deferred_completions += 1
-        released = False
-
-        def release() -> None:
-            nonlocal released
-            with self._activity_condition:
-                if released:
-                    return
-                released = True
-                self._active_deferred_completions -= 1
-                if self._active_deferred_completions < 0:
-                    self._active_deferred_completions = 0
-                    raise RuntimeError(
-                        "Synchronous training completion activity became unbalanced."
-                    )
-                self._activity_condition.notify_all()
-
-        return release
+        """The Study writer remains reserved through completion and final delivery."""
+        self._idle.clear()
+        return self._idle.set
 
     def wait_until_quiescent(self, *, timeout: float | None = None) -> bool:
-        """Wait until no admitted synchronous completion can still publish."""
-        with self._activity_condition:
-            return self._activity_condition.wait_for(
-                lambda: self._active_deferred_completions == 0,
-                timeout=timeout,
-            )
+        """Wait until the admitted synchronous completion cannot publish again."""
+        return self._idle.wait(timeout=timeout)
 
     def complete_deferred(self, started: CommandResult) -> CommandResult:
         """Wait for and verify one deferred synchronous training command."""

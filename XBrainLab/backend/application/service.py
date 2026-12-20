@@ -40,8 +40,8 @@ from .application_shutdown_lifecycle import (
 from .bids_montage_coordinator import BidsMontagePreparationCoordinator
 from .bids_montage_preparation import MontagePreparationSnapshot
 from .capabilities import (
-    RECOVERY_COMMAND_NAMES,
     CapabilityPolicy,
+    active_work_blocker,
 )
 from .command_gate import (
     CommandAccess,
@@ -191,7 +191,6 @@ if TYPE_CHECKING:
     from .data_interpretation_service import DataInterpretationCommandService
     from .data_interpretation_state import ImportReplaySource
     from .dataset_generation_service import DatasetGenerationCommandService
-    from .evaluation_render import EvaluationModelSummary
     from .training_service import TrainingCommandService
 
     _Preparation = (
@@ -204,6 +203,7 @@ if TYPE_CHECKING:
         | CreateEpochCommand
     )
 
+_BUSY_MESSAGE = "Wait for the active operation to finish."
 _CLOSING_MESSAGE = (
     "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
 )
@@ -684,11 +684,14 @@ class ApplicationService(Observable):
     _SCRIPT_CHANGED = "The study changed. Review it before running the script."
 
     @contextmanager
-    def _idle_script_boundary(self) -> Iterator[ApplicationViewPublication]:
-        busy = "Wait for the active operation to finish."
+    def _idle_script_boundary(
+        self, writers: ExitStack
+    ) -> Iterator[ApplicationViewPublication]:
+        if not self._reserve_writer(writers):
+            raise PreconditionError(_BUSY_MESSAGE)
         with self._try_study_lock() as acquired:
             if not acquired:
-                raise PreconditionError(busy)
+                raise PreconditionError(_BUSY_MESSAGE)
             admission = self.shutdown_lifecycle.snapshot()
             if admission.closed or admission.closing or admission.fenced:
                 raise PreconditionError("The application is closing.")
@@ -704,7 +707,7 @@ class ApplicationService(Observable):
                 or not self.training_publications.wait_for_saliency_delivery(timeout=0)
                 or not self.training_resource_preview.wait_for_idle(timeout=0)
             ):
-                raise PreconditionError(busy)
+                raise PreconditionError(_BUSY_MESSAGE)
             publication = self._view_coordinator.committed_summary()
             if not publication.usable:
                 raise PreconditionError(
@@ -723,15 +726,20 @@ class ApplicationService(Observable):
         self, *, expected_publication_generation: int, confirmed: bool = False
     ) -> None:
         """Check the current destination without blocking a desktop action."""
-        with self._script_destination(expected_publication_generation, confirmed):
+        with (
+            ExitStack() as writers,
+            self._script_destination(
+                writers, expected_publication_generation, confirmed
+            ),
+        ):
             return
 
     @contextmanager
     def _script_destination(
-        self, expected_generation: int, confirmed: bool
+        self, writers: ExitStack, expected_generation: int, confirmed: bool
     ) -> Iterator[None]:
         """Hold the checked destination for preflight or the entire final transfer."""
-        with self._idle_script_boundary() as publication:
+        with self._idle_script_boundary(writers) as publication:
             if type(confirmed) is not bool or type(expected_generation) is not int:
                 raise PreconditionError(
                     "Run requires a valid study generation and confirmation."
@@ -773,7 +781,10 @@ class ApplicationService(Observable):
             raise PreconditionError(
                 "The script returned a session without an active import."
             )
-        with source._idle_script_boundary() as prepared_publication:
+        with (
+            ExitStack() as preflight,
+            source._idle_script_boundary(preflight) as prepared_publication,
+        ):
             self.check_python_script_run(
                 expected_publication_generation=expected_publication_generation,
                 confirmed=confirmed,
@@ -782,30 +793,35 @@ class ApplicationService(Observable):
         # Read saved recipes off both locks. Recheck both studies before transfer.
         if recipe is not None:
             blocker = check_script_recipe(recipe) or blocker
-        with (
-            source._idle_script_boundary() as current_source,
-            self._script_destination(expected_publication_generation, confirmed),
-        ):
-            if current_source.revision != prepared_publication.revision:
-                raise PreconditionError(self._SCRIPT_CHANGED)
-            if blocker:
-                raise PreconditionError(blocker)
-            # The verified preview already requires an origin for any recordings.
-            if (
-                not prepared.loaded_data_list
-                and self.study.loaded_data_list
-                and not confirmed
-            ):
-                raise ConfirmationRequiredError(
-                    "Open a new study to run this settings-only script without "
-                    "removing the current recordings."
-                )
+        # Release both data locks before notifying observers, but keep each
+        # Study reserved until they have seen the result of this transfer.
+        with ExitStack() as writers:
             with (
-                source.owned_work.reserve_idle_study(),
-                self.owned_work.reserve_idle_study(),
+                source._idle_script_boundary(writers) as current_source,
+                self._script_destination(
+                    writers, expected_publication_generation, confirmed
+                ),
             ):
-                self._commit_python_study(source)
-        self._publish_committed_view()
+                if current_source.revision != prepared_publication.revision:
+                    raise PreconditionError(self._SCRIPT_CHANGED)
+                if blocker:
+                    raise PreconditionError(blocker)
+                # The verified preview already requires an origin for any recordings.
+                if (
+                    not prepared.loaded_data_list
+                    and self.study.loaded_data_list
+                    and not confirmed
+                ):
+                    raise ConfirmationRequiredError(
+                        "Open a new study to run this settings-only script without "
+                        "removing the current recordings."
+                    )
+                with (
+                    source.owned_work.reserve_idle_study(),
+                    self.owned_work.reserve_idle_study(),
+                ):
+                    self._commit_python_study(source)
+            self._publish_committed_view()
 
     def _detach_recording_handlers(self) -> dict[str, Any]:
         """Discard only cached handlers that carry recording-specific receipts."""
@@ -1106,10 +1122,6 @@ class ApplicationService(Observable):
     def begin_training_resource_preview_shutdown(self) -> None:
         """Fence new preview work and cancel work that has not started."""
         self.training_resource_preview.begin_close()
-
-    def cancel_training_resource_preview_shutdown(self) -> bool:
-        """Reopen preview admission after a cancelled desktop close attempt."""
-        return self.training_resource_preview.cancel_close()
 
     def _training_preview_generation_is_current(self, generation: int) -> bool:
         """Revalidate application identity after native estimate completion."""
@@ -1417,20 +1429,24 @@ class ApplicationService(Observable):
             return closed
         if isinstance(command, StopTrainingCommand):
             return self._execute_stop_training_control(command)
-        # Hold deferred training through notification flush and view delivery.
-        query = command if isinstance(command, QueryStateCommand) else None
-        notifications = (
-            self._command_notifications(command) if query is None else nullcontext()
-        )
+        if isinstance(command, QueryStateCommand):
+            result = self._execute_query(command, expected_publication_generation)
+            self._publish_committed_view()
+            return result
+        try:
+            name = command_name(command)
+        except Exception as exc:
+            return self._unsupported_command_result(exc)
+        access = command_access(command, name)
+        # Keep the write until delivery finishes, including synchronous training.
         with ExitStack() as completion:
-            with notifications as generation:
-                if query is not None:
-                    result = self._execute_query(query, expected_publication_generation)
-                elif (closed := self._shutdown_rejection(command)) is not None:
-                    result = closed
-                elif _uses_preparation(command):
+            if access == "mutation" and not self._reserve_writer(completion):
+                return self._busy_result(name)
+            with self._command_notifications(command) as generation:
+                if _uses_preparation(command):
                     result = self._execute_prepared_command(
                         command,
+                        access,
                         expected_publication_generation,
                         reviewed_interpretation_revision,
                         reviewed_preprocess_boundary,
@@ -1453,13 +1469,66 @@ class ApplicationService(Observable):
                     )
                 else:
                     result = self._execute_serialized(
-                        command, expected_publication_generation
+                        command, name, access, expected_publication_generation
                     )
                     self._retry_training_delivery()
             if generation is not None:
                 result = self._retry_failed_manual_saliency_delivery(result, generation)
             self._publish_committed_view()
             return result
+
+    def _reserve_writer(self, lifetime: ExitStack) -> bool:
+        """Never wait behind a writer or hold the data lock for detached work."""
+        writer = self.study._application_writer
+        if not writer.acquire(blocking=False):
+            return False
+        lifetime.callback(writer.release)
+        return True
+
+    @contextmanager
+    def _command_boundary(self, access: CommandAccess) -> Iterator[bool]:
+        """Only a reserved writer may wait for an in-flight reader."""
+        with ExitStack() as scope:
+            if access == "query":
+                if not scope.enter_context(self._try_study_lock()):
+                    yield False
+                    return
+            else:
+                scope.enter_context(self._command_lock)
+            with self._defer_publication_delivery():
+                yield True
+
+    def _background_blocker(
+        self, name: CommandName, state: ApplicationStateSnapshot
+    ) -> str | None:
+        if not state.state_reliable:
+            return None  # Recovery verifies the live training boundary separately.
+        return active_work_blocker(
+            name, state, saliency_busy=self.training_runtime.has_active_saliency_work()
+        )
+
+    def _busy_result(
+        self,
+        name: CommandName,
+        message: str = _BUSY_MESSAGE,
+        state: ApplicationStateSnapshot | None = None,
+    ) -> CommandResult:
+        diagnostics: dict[str, Any] = {
+            "application_busy": True,
+            "state_preserved": True,
+        }
+        if state is not None:
+            diagnostics["code"] = (
+                "training_pipeline_active"
+                if state.active_training.is_running
+                else "training_pipeline_saliency_active"
+            )
+        return rejected_precondition(
+            command_name=name.value,
+            message=message,
+            state=state or self._view_coordinator.committed_state(),
+            diagnostics=diagnostics,
+        )
 
     @contextmanager
     def _command_notifications(self, command: Command) -> Iterator[int | None]:
@@ -1483,11 +1552,24 @@ class ApplicationService(Observable):
         command: Command | Any,
     ) -> OwnedOperationSnapshot:
         """Allocate lock-independent identity before scheduling product work."""
+        name = command_name(command)
+        if (
+            name is not CommandName.STOP_TRAINING
+            and command_access(command, name) == "mutation"
+        ):
+            # A saturated UI worker pool must not defer a known conflict to a
+            # later, idle Study. Actual execution still repeats admission.
+            if self.study._application_writer.locked():
+                raise PreconditionError(_BUSY_MESSAGE)
+            if reason := self._background_blocker(
+                name, self._view_coordinator.committed_state()
+            ):
+                raise PreconditionError(reason)
         kind, cancellable = self._owned_work_policy(command)
         return self.owned_work.begin(
             kind,
             cancellable=cancellable,
-            command_identity=self._command_identity(command),
+            command_identity=name.value,
         )
 
     def cancel_owned_operation(self, operation_id: str) -> bool:
@@ -1730,7 +1812,9 @@ class ApplicationService(Observable):
                 )
             ):
                 return self._training_restart_pending_result()
-            result = self._execute_serialized(command, expected_generation)
+            result = self._execute_serialized(
+                command, command.name, "mutation", expected_generation
+            )
             deferred = (
                 not command.interactive
                 and result.ok
@@ -1777,7 +1861,9 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Capture a summary target, inspect its model unlocked, then verify."""
         name = CommandName.EVALUATE
-        with self._command_lock, self._defer_publication_delivery():
+        with self._command_boundary("query") as ready:
+            if not ready:
+                return self._busy_result(name)
             owned_work_checkpoint("Admitting Evaluation model summary")
             admission = self._admit_locked(
                 command, name, "query", expected_publication_generation
@@ -1795,19 +1881,14 @@ class ApplicationService(Observable):
             except Exception as exc:
                 return self._handler_failure_result(admission, exc)
 
-        inspection: EvaluationModelSummary | Exception
-        try:
-            owned_work_checkpoint("Preparing Evaluation model summary")
-            inspection = self.analysis.build_prepared_model_summary(preparation)
-            owned_work_checkpoint("Evaluation model summary prepared")
-        except OwnedOperationCancelledError:
-            raise
-        except Exception as exc:
-            # Report inspection errors only if the target is still current.
-            inspection = exc
+        owned_work_checkpoint("Preparing Evaluation model summary")
+        inspection = self.analysis.build_prepared_model_summary(preparation)
+        owned_work_checkpoint("Evaluation model summary prepared")
 
         owned_work_checkpoint("Admitting Evaluation model summary publication")
-        with self._command_lock, self._defer_publication_delivery():
+        with self._command_boundary("query") as ready:
+            if not ready:
+                return self._busy_result(name)
             rejection = self._shutdown_rejection(command, mutation=True)
             if rejection is not None:
                 return rejection
@@ -1937,6 +2018,8 @@ class ApplicationService(Observable):
             )
             if rejection is not None:
                 return rejection
+        if access == "mutation" and (blocker := self._background_blocker(name, before)):
+            return self._busy_result(name, blocker, before)
         return _Admission(name, access, before, reviewed)
 
     def _reviewed_transition(
@@ -1993,6 +2076,7 @@ class ApplicationService(Observable):
     def _execute_prepared_command(
         self,
         command: _PreparedCommand,
+        access: CommandAccess,
         expected_generation: int | None,
         reviewed_revision: int | None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None,
@@ -2000,8 +2084,9 @@ class ApplicationService(Observable):
         """Admit and publish under lock, preparing EEG data outside it."""
         admission, checking, committing = _preparation_stages(command)
         name = command.name
-        access = command_access(command, name)
-        with self._command_lock:
+        with self._command_boundary(access) as ready:
+            if not ready:
+                return self._busy_result(name)
             owned_work_checkpoint(admission)
             admitted = self._admit_locked(
                 command,
@@ -2018,14 +2103,11 @@ class ApplicationService(Observable):
             if isinstance(plan, CommandResult):
                 return plan
 
-        commit: Callable[[], HandlerResult] | Exception
-        try:
-            commit = self._prepare_commit(plan)
-        except Exception as exc:
-            # A detached failure also needs a freshness check before publication.
-            commit = exc
+        commit = self._prepare_commit(plan)
 
-        with self._command_lock:
+        with self._command_boundary(access) as ready:
+            if not ready:
+                return self._busy_result(name)
             if not isinstance(commit, Exception):
                 owned_work_checkpoint(checking)
                 rejection = self._shutdown_rejection(command, mutation=True)
@@ -2053,32 +2135,38 @@ class ApplicationService(Observable):
                     command, publication, plan.application
                 )
             # Catalog discovery is a read. It must not invalidate an open review.
-            with (
-                self._defer_publication_delivery()
-                if access == "mutation"
-                else nullcontext()
-            ):
-                return self._run_admitted(
-                    command,
-                    admitted,
-                    commit,
-                    stale_reason=committing,
-                )
-
-    def _prepare_commit(self, plan: _Preparation) -> Callable[[], HandlerResult]:
-        """Compute now. Resolve the current owner only when the commit is admitted."""
-        if isinstance(plan, InterpretationDiscoveryPlan):
-            discovery = self.interpretation.prepare_interpretation_discovery(plan)
-            return lambda: self.interpretation.commit_prepared_interpretation_discovery(
-                discovery
+            return self._run_admitted(
+                command,
+                admitted,
+                commit,
+                stale_reason=committing,
             )
-        if isinstance(plan, PreprocessMutationPlan):
-            transform = self.preprocess_commands.prepare_command(plan)
-            return lambda: self.preprocess_commands.commit_prepared_command(transform)
-        recordings = self.interpretation.prepare_apply_interpretation(plan)
-        return lambda: self.interpretation.commit_prepared_apply_interpretation(
-            recordings
-        )
+
+    def _prepare_commit(
+        self, plan: _Preparation
+    ) -> Callable[[], HandlerResult] | Exception:
+        """Check freshness before committing or reporting a preparation failure."""
+        try:
+            if isinstance(plan, InterpretationDiscoveryPlan):
+                discovery = self.interpretation.prepare_interpretation_discovery(plan)
+
+                def commit_discovery() -> HandlerResult:
+                    return self.interpretation.commit_prepared_interpretation_discovery(
+                        discovery
+                    )
+
+                return commit_discovery
+            if isinstance(plan, PreprocessMutationPlan):
+                transform = self.preprocess_commands.prepare_command(plan)
+                return lambda: self.preprocess_commands.commit_prepared_command(
+                    transform
+                )
+            recordings = self.interpretation.prepare_apply_interpretation(plan)
+            return lambda: self.interpretation.commit_prepared_apply_interpretation(
+                recordings
+            )
+        except Exception as exc:
+            return exc
 
     @staticmethod
     def _stale_prepared_result(
@@ -2201,21 +2289,21 @@ class ApplicationService(Observable):
         )
 
     def _execute_serialized(
-        self, command: Command, expected_generation: int | None
+        self,
+        command: Command,
+        name: CommandName,
+        access: CommandAccess,
+        expected_generation: int | None,
     ) -> CommandResult:
         """Check the reviewed publication before refreshing mutable Study state."""
         # Release a scheduled saliency worker only after leaving the command lock.
         with (
             ExitStack() as worker,
-            self._command_lock,
-            self._defer_publication_delivery(),
+            self._command_boundary(access) as ready,
         ):
+            if not ready:
+                return self._busy_result(name)
             owned_work_checkpoint("Product command admitted")
-            try:
-                name = command_name(command)
-            except Exception as exc:
-                return self._unsupported_command_result(self._state_fallback(exc), exc)
-            access = command_access(command, name)
             admission = self._admit_locked(command, name, access, expected_generation)
             if isinstance(admission, CommandResult):
                 return admission
@@ -2383,7 +2471,9 @@ class ApplicationService(Observable):
         elif isinstance(command, VisualizeCommand):
             handler_result = self.analysis.handle_visualize(command, before)
         elif isinstance(command, SaliencyCommand):
-            handler_result = self.analysis.saliency_summary(before)
+            handler_result = self.analysis.saliency_summary(
+                before, saliency_busy=self.training_runtime.has_active_saliency_work()
+            )
         else:
             handler_result = self.analysis.handle_evaluate(command)
         message, diagnostics = unpack_handler_result(handler_result)
@@ -2621,7 +2711,21 @@ class ApplicationService(Observable):
     ) -> ApplicationStateSnapshot | CommandResult:
         """Only serialized recovery commands can proceed with an unknown state."""
         state, error = self._read_state_or_fallback()
-        if error is None or name.value in RECOVERY_COMMAND_NAMES:
+        if not state.state_reliable and name in (
+            CommandName.RESET_SESSION,
+            CommandName.NEW_SESSION,
+        ):
+            # A broken EEG snapshot must not prevent recovery or authorize
+            # interrupting an active training or saliency worker.
+            try:
+                self.training_runtime.begin_downstream_replacement()
+            except PreconditionError as exc:
+                return exc.to_result(name.value, state, ChangedState())
+            except Exception as exc:
+                error = exc
+            else:
+                return state
+        if error is None:
             return state
         return self._unverified_state_result(
             name.value,
@@ -2701,25 +2805,17 @@ class ApplicationService(Observable):
             raise PreconditionError(_CLOSING_MESSAGE)
         ensure_command_allowed(command, call.before, call.publication)
 
-    def _unsupported_command_result(
-        self,
-        before: ApplicationStateSnapshot,
-        exc: Exception,
-    ) -> CommandResult:
+    def _unsupported_command_result(self, exc: Exception) -> CommandResult:
+        """An unrecognized input has no authority to mutate or refresh the Study."""
         error = ApplicationError(
             public_exception_message(exc),
             error_type=ErrorType.UNSUPPORTED_COMMAND,
             diagnostics={"exception_type": safe_exception_type_name(exc)},
         )
-        self._last_error = error.snapshot()
-        after, refresh_error = self._read_state_or_fallback()
-        if refresh_error is not None:
-            error.diagnostics.update(
-                state_refresh_error=public_exception_message(refresh_error),
-                state_refresh_exception_type=safe_exception_type_name(refresh_error),
-            )
         return error.to_result(
-            error.error_type.value, after, ChangedState.between(before, after)
+            error.error_type.value,
+            self._view_coordinator.committed_state(),
+            ChangedState(),
         )
 
 

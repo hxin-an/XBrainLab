@@ -185,7 +185,7 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned(
     assert snapshot["alive_workers"] == 1
     assert snapshot["active_jobs"] == 1
 
-    service.begin_training_resource_preview_shutdown()
+    service.request_shutdown_fence()
     release_estimate.set()
     with pytest.raises(ApplicationError, match="closing"):
         ticket.result(timeout=THREAD_WATCHDOG_SECONDS)
@@ -195,7 +195,7 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned(
     assert service.training_resource_preview.wait_for_idle(
         timeout=THREAD_WATCHDOG_SECONDS
     )
-    assert service.cancel_training_resource_preview_shutdown() is True
+    assert service.release_shutdown_fence() is True
 
     retried = service.begin_training_resource_preview(
         replace(request, request_generation=2)

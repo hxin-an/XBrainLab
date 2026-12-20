@@ -569,6 +569,7 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
     assert command.summary_identity is not None
     preparation = service.prepare_evaluate(command.summary_identity)
     summary = service.build_prepared_model_summary(preparation)
+    assert isinstance(summary, EvaluationModelSummary)
     assert summary == EvaluationModelSummary(
         status="unavailable" if finished else "pending"
     )

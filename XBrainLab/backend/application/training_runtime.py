@@ -420,6 +420,10 @@ class StudyTrainingRuntime:
                 "was not changed.",
             )
 
+    def has_active_saliency_work(self) -> bool:
+        """Cancellation is visible before the native worker releases its resources."""
+        return self._manager.has_active_saliency_work()
+
     def saliency_status(self) -> PostTrainingSaliencyStatus:
         return self._manager.get_post_training_saliency_status()
 

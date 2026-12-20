@@ -7,11 +7,13 @@ from tests.integration.backend.training_inputs import (
     one_epoch,
     write_synthetic_raw_fif,
 )
+from XBrainLab.backend.application import APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT
 from XBrainLab.backend.application import service as application
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     ConfigureTrainingCommand,
     EvaluateCommand,
+    NewSessionCommand,
     PreprocessCommand,
     PreviewInterpretationCommand,
     ReviewInterpretationCommand,
@@ -56,8 +58,30 @@ def _configure_training(session, tmp_path):
 
 
 @pytest.mark.parametrize("target", ["live", "staged"])
+def test_script_transfer_rejects_a_write_on_either_study(studies, monkeypatch, target):
+    live, staged = studies
+    service = live if target == "live" else staged
+    prepare = service.interpretation.prepare_interpretation_discovery
+    prior = live.study.loaded_data_list[0]
+    incoming = staged.study.loaded_data_list[0]
+
+    def try_transfer(plan):
+        with pytest.raises(PreconditionError, match="active operation"):
+            scripts.apply_script(live, staged, live.get_view_publication().generation)
+        return prepare(plan)
+
+    monkeypatch.setattr(
+        service.interpretation, "prepare_interpretation_discovery", try_transfer
+    )
+    result = service.execute(ScanSourceCommand(str(prior.get_filepath())))
+    assert result.ok, result.message
+    assert live.study.loaded_data_list[0] is prior
+    assert staged.study.loaded_data_list[0] is incoming
+
+
+@pytest.mark.parametrize("target", ["live", "staged"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_scan_from_before_script_transfer_cannot_publish_afterwards(
+def test_catalog_scan_from_before_script_transfer_cannot_publish_afterwards(
     tmp_path, monkeypatch, target, failed
 ):
     path = tmp_path / "previous-raw.fif"
@@ -79,7 +103,7 @@ def test_scan_from_before_script_transfer_cannot_publish_afterwards(
             "prepare_interpretation_discovery",
             transfer_before_commit,
         )
-        result = service.execute(ScanSourceCommand(str(path)))
+        result = service.execute(ScanSourceCommand(str(path), catalog_only=True))
         diagnostic = (
             "detached_prepare_failed_after_concurrent_change"
             if failed
@@ -220,22 +244,13 @@ def test_run_rejects_pending_review_or_busy_destination(studies):
 
 
 @pytest.mark.parametrize("scheduled_on", ["destination", "source"])
-def test_work_queued_during_script_preview_stays_with_original_recordings(
-    studies, monkeypatch, scheduled_on
-):
+def test_queued_work_stays_with_original_recordings(studies, scheduled_on):
     live, staged = studies
     target = live if scheduled_on == "destination" else staged
     original = target.study.preprocessed_data_list[0].get_filepath()
     generation = live.get_view_publication().generation
-    preview = application.project_python_script
     command = PreprocessCommand("resample", rate=60)
-
-    def schedule_after_preview(*args):
-        result = preview(*args)
-        target.begin_owned_operation(command)
-        return result
-
-    monkeypatch.setattr(application, "project_python_script", schedule_after_preview)
+    target.begin_owned_operation(command)
     with pytest.raises(PreconditionError, match="active operation"):
         scripts.apply_script(live, staged, generation)
     (pending,) = target.owned_work.active_snapshots()
@@ -243,6 +258,31 @@ def test_work_queued_during_script_preview_stays_with_original_recordings(
     recording = target.study.preprocessed_data_list[0]
     assert recording.get_filepath() == original
     assert recording.get_mne().info["sfreq"] == 60
+
+
+def test_script_observer_can_read_but_cannot_replace_either_study(studies):
+    live, staged = studies
+    incoming = staged.study.preprocessed_data_list[0]
+    observed, conflicts = [], []
+
+    def during_delivery(publication):
+        if observed:
+            return
+        observed.append(live.get_view_publication())
+        conflicts.extend(
+            service.execute(NewSessionCommand(confirmed=True))
+            for service in (live, staged)
+        )
+
+    live.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, during_delivery)
+    scripts.apply_script(live, staged, live.get_view_publication().generation)
+
+    assert observed == [live.get_view_publication()]
+    assert len(conflicts) == 2
+    assert all(result.diagnostics.get("application_busy") for result in conflicts)
+    assert live.study.preprocessed_data_list[0] is incoming
+    assert not staged.study.loaded_data_list
+    assert live.execute(NewSessionCommand(confirmed=True)).ok
 
 
 def test_work_cannot_queue_against_either_study_during_script_publication(

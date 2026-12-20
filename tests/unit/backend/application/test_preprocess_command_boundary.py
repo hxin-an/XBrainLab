@@ -28,7 +28,6 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
     ChangedState,
-    CommandResult,
     CreateEpochCommand,
     ErrorType,
     PreprocessCommand,
@@ -667,7 +666,7 @@ def test_preprocess_heavy_prepare_releases_command_lock_and_cancel_can_retry(
         ("error", ErrorType.INTERNAL),
     ],
 )
-def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
+def test_preprocess_preserves_external_change_and_rejects_competing_command(
     failure_mode: str,
     expected_error: ErrorType,
     monkeypatch,
@@ -679,42 +678,26 @@ def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
     )
     command = _normalize()
     operation = service.begin_owned_operation(command)
-    concurrent_results: list[CommandResult] = []
-    concurrent_done = Event()
-
-    def _update_metadata() -> None:
-        concurrent_results.append(
-            service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        )
-        concurrent_done.set()
-
-    concurrent_worker = Thread(target=_update_metadata, name="concurrent-metadata")
     with _paused_command(
         service,
         command,
         operation,
         started=processing_started,
         release=release_processing,
-        name="preprocess-stale-prepare",
     ) as results:
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        concurrent_worker.start()
-        concurrent_committed_while_prepare_blocked = concurrent_done.wait(timeout=0.5)
-    concurrent_worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-    assert not concurrent_worker.is_alive()
-    assert command_lock_available is True
-    assert concurrent_committed_while_prepare_blocked is True
-    assert len(concurrent_results) == 1
-    assert concurrent_results[0].ok
+        rejected = service.execute(UpdateMetadataCommand(index=0, subject="busy"))
+        assert rejected.error_type is ErrorType.PRECONDITION
+        assert rejected.diagnostics["application_busy"]
+        # A direct change to the underlying recording still invalidates the work.
+        study.loaded_data_list[0].set_subject_name("S99")
+        external = service.get_state()
     assert study.loaded_data_list[0].get_subject_name() == "S99"
     assert len(results) == 1
     failed = results[0]
     assert failed.failed
     assert failed.error_type is expected_error
     assert failed.changed_state == ChangedState()
-    assert failed.state == concurrent_results[0].state
+    assert failed.state == external
     if failure_mode == "stale":
         assert failed.diagnostics["stale_prepared_preprocess"] is True
     else:
@@ -723,7 +706,7 @@ def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
             is True
         )
         assert failed.diagnostics["state_preserved"] is True
-        assert service.get_view_publication().state == concurrent_results[0].state
+        assert service.get_view_publication().state == external
         assert service._last_error is None
     assert service.get_owned_operation(operation.operation_id).phase is (
         OwnedWorkPhase.FAILED
@@ -1057,16 +1040,15 @@ def test_concurrent_metadata_edit_invalidates_prepared_channels_or_epochs(
     ):
         assert service._command_lock.acquire(blocking=False) is True
         service._command_lock.release()
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
+        study.loaded_data_list[0].set_subject_name("S99")
+        external = service.get_state()
 
     assert len(results) == 1
     stale = results[0]
-    assert stale.failed
     assert stale.error_type is ErrorType.PRECONDITION
     assert stale.diagnostics["stale_prepared_preprocess"] is True
     assert stale.changed_state == ChangedState()
-    assert stale.state == concurrent.state
+    assert stale.state == external
     assert study.loaded_data_list[0].get_subject_name() == "S99"
     if processor is ChannelSelection:
         assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]

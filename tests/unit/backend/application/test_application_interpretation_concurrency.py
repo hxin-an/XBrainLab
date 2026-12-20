@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 
@@ -31,6 +32,7 @@ from XBrainLab.backend.application import (
     ErrorType,
     NewSessionCommand,
     PreviewInterpretationCommand,
+    QueryStateCommand,
     ReviewInterpretationCommand,
     ScanSourceCommand,
     UpdateMetadataCommand,
@@ -39,7 +41,7 @@ from XBrainLab.backend.application import (
     data_interpretation_review,
     label_resource_admission,
 )
-from XBrainLab.backend.application.errors import ApplicationError
+from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
@@ -219,29 +221,37 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     ]
 
 
-def test_apply_interpretation_rejects_preparation_staled_by_concurrent_mutation(
-    tmp_path: Path,
-) -> None:
-    service, command, _paths = _review_two_recordings(tmp_path)
-    study = service.study
-    with _pause_second_recording(service, command) as (operation, results):
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
-        concurrent_raw = study.data_manager.loaded_data_list[0]
-        assert concurrent_raw.get_subject_name() == "S99"
-    stale = results[0]
-    assert stale.failed
-    assert stale.error_type is ErrorType.PRECONDITION
-    assert stale.recoverable is True
-    assert stale.diagnostics["stale_prepared_interpretation_apply"] is True
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
-    assert study.data_manager.loaded_data_list == [concurrent_raw]
-    assert concurrent_raw.get_subject_name() == "S99"
-    assert stale.state.interpretation.has_applied_interpretation is False
+def test_import_owns_only_its_study_and_releases_after_commit(tmp_path: Path) -> None:
+    service, command, _ = _review_two_recordings(tmp_path)
+    peer = ApplicationService(service.study)
+    independent = ApplicationService()
+    update = UpdateMetadataCommand(index=0, subject="S99")
+    before = service.get_view_publication()
+    with _pause_second_recording(service, command) as (_, results):
+        for current in (service, peer):
+            with pytest.raises(PreconditionError, match="active operation"):
+                current.begin_owned_operation(update)
+            read = current.begin_owned_operation(QueryStateCommand())
+            assert current.execute(
+                QueryStateCommand(), operation_id=read.operation_id
+            ).ok
+            conflict = current.execute(update)
+            assert conflict.error_type is ErrorType.PRECONDITION
+            assert conflict.diagnostics["application_busy"]
+            assert not conflict.changed_state.any_changed()
+        unknown: Any = object()
+        rejected = service.execute(unknown)
+        assert rejected.error_type is ErrorType.UNSUPPORTED_COMMAND
+        assert not rejected.changed_state.any_changed()
+        assert rejected.state == before.state
+        assert independent.execute(NewSessionCommand(confirmed=True)).ok
+        assert service.execute(QueryStateCommand()).state == before.state
+        assert service.get_view_publication() == before
+
+    assert results[0].ok
+    assert len(service.study.loaded_data_list) == 2
+    assert peer.execute(NewSessionCommand(confirmed=True)).ok
+    assert not service.study.loaded_data_list
 
 
 @pytest.mark.parametrize("blocked_phase", ["resource_preflight", "label_admission"])
@@ -330,8 +340,9 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
     with _pause_second_recording(
         service, command, fail_load=failure_mode == "load_error"
     ) as (operation, results):
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
+        # An externally changed Study can still invalidate a detached result.
+        study.loaded_data_list[0].set_subject_name("S99")
+        service.get_state()
         concurrent_publication = service.get_view_publication()
         if failure_mode == "cancel":
             assert service.cancel_owned_operation(operation.operation_id) is True
@@ -402,35 +413,21 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
         )
 
 
-def test_import_discovery_rejects_prepare_staled_by_concurrent_session_reset(
-    discovery,
-    monkeypatch: pytest.MonkeyPatch,
+def test_import_review_rejects_reset_until_preparation_has_finished(
+    discovery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, command, target = discovery
-    scan_started, release_scan = _pause_import_step(monkeypatch, target)
-    with _paused_import(service, command, scan_started, release_scan) as (
-        operation,
-        results,
-    ):
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-        concurrent = service.execute(NewSessionCommand(confirmed=True))
-        assert concurrent.ok
-
-    stale = results[0]
-    assert stale.failed
-    assert stale.error_type is ErrorType.PRECONDITION
-    assert stale.diagnostics["stale_prepared_interpretation_discovery"] is True
-    assert stale.changed_state == ChangedState()
-    assert stale.state == concurrent.state
-    assert stale.state.interpretation.has_scan_result is False
-    assert stale.state.interpretation.has_candidate is False
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
+    started, release = _pause_import_step(monkeypatch, target)
+    reset = NewSessionCommand(confirmed=True)
+    with _paused_import(service, command, started, release) as (_, results):
+        conflict = service.execute(reset)
+        assert conflict.error_type is ErrorType.PRECONDITION
+        assert conflict.diagnostics["application_busy"]
+    assert results[0].ok
+    assert service.execute(reset).ok
 
 
-def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
+def test_catalog_only_scan_permits_metadata_edit_without_publishing_import_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -442,8 +439,10 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"scan fixture")
-    scan_started, release_scan = _pause_import_step(monkeypatch, "scan_source_path")
-    command = ScanSourceCommand(source_path=str(source))
+    scan_started, release_scan = _pause_import_step(
+        monkeypatch, "discover_source_preflight_scope"
+    )
+    command = ScanSourceCommand(source_path=str(source), catalog_only=True)
     with _paused_import(service, command, scan_started, release_scan) as (
         operation,
         results,
@@ -454,7 +453,7 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
     merged = results[0]
     assert merged.ok
     assert merged.state.raw.metadata[0]["subject"] == "S99"
-    assert merged.state.interpretation.has_scan_result is True
+    assert merged.state.interpretation.has_scan_result is False
     assert study.data_manager.loaded_data_list[0].get_subject_name() == "S99"
     assert service.get_owned_operation(operation.operation_id).phase is (
         OwnedWorkPhase.COMPLETED
@@ -462,7 +461,7 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
-def test_interpretation_review_failure_after_concurrent_reset_keeps_current_truth(
+def test_interpretation_review_failure_after_external_change_keeps_current_truth(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cancelled: bool,
@@ -502,8 +501,9 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
         operation,
         results,
     ):
-        concurrent = service.execute(NewSessionCommand(confirmed=True))
-        assert concurrent.ok
+        service.interpretation.clear()
+        service.study.set_loaded_data_list([_minimal_raw(tmp_path / "external.fif")])
+        service.get_state()
         concurrent_publication = service.get_view_publication()
 
     failed = results[0]
@@ -515,7 +515,7 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
         failed.to_public_dict()["diagnostics"]["publication_revision"]
         == concurrent_publication.revision
     )
-    assert failed.state == concurrent.state
+    assert failed.state == concurrent_publication.state
     assert failed.changed_state == ChangedState()
     assert failed.diagnostics["detached_prepare_failed_after_concurrent_change"]
     assert failed.diagnostics["state_preserved"] is True
