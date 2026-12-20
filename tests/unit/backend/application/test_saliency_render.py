@@ -381,13 +381,8 @@ def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
     with pytest.raises(PreconditionError, match="compatible electrode positions"):
         render("topographic_map")
 
-    montage.channel_names = ("C3", "C4", "Cz", "EOG")
-    montage.positions_m = (
-        (-0.04, 0.0, 0.08),
-        (0.04, 0.0, 0.08),
-        (0.0, 0.04, 0.09),
-        (0.0, -0.04, 0.1),
-    )
+    montage.channel_names += ("EOG",)
+    montage.positions_m += ((0.0, -0.04, 0.1),)
     topographic_render = render("topographic_map")
     assert topographic_render.data.channel_names == ("C3", "C4", "Cz", "EOG")
     assert topographic_render.data.channel_positions == montage.positions_m
@@ -497,11 +492,14 @@ def test_cross_fold_rejects_replaced_second_producer():
     assert stale.value.diagnostics["saliency_render_stale"]
 
 
-def test_cross_fold_render_validates_each_selected_fold_once() -> None:
+def test_cross_fold_render_validates_each_selected_fold_once(monkeypatch) -> None:
     holders = _fold_holders()
     choice = _only_saliency_choice(holders)
     for holder in holders:
         holder._run.record.validation_calls = 0
+        # Subject filtering must use the dataset whose axes were verified.
+        datasets = iter((holder.dataset,))
+        monkeypatch.setattr(holder, "get_dataset", datasets.__next__)
     publisher = saliency_publisher(holders)
     publisher.publish(
         SaliencyRenderRequest(

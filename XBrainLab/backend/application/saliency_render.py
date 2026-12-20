@@ -162,13 +162,14 @@ class SaliencyCrossFoldChoice:
         }
 
 
-@dataclass(frozen=True)
-class _ValidatedSaliencyCrossFoldChoice:
-    """One admitted choice with its validated contexts and EEG axes."""
+@dataclass(frozen=True, slots=True)
+class _SaliencySource:
+    """Keep a sealed evaluation with the exact EEG data used to validate it."""
 
-    choice: SaliencyCrossFoldChoice
-    contexts: tuple[Any, ...]
-    epoch_data: tuple[Any, ...]
+    dataset: Any
+    epoch_data: Any
+    record: Any
+    context: Any
 
 
 SaliencySelectionIdentity = SaliencyRunIdentity | SaliencyCrossFoldIdentity
@@ -564,21 +565,20 @@ def visualization_cross_fold_choices(
     """Pair each admitted evaluation fold set with its available saliency."""
     for evaluation, targets in admitted_cross_fold_runs(plans, _plan_runs):
         try:
-            saliency = _validate_saliency_cross_fold_choice(targets, evaluation)
+            choice, _ = _validate_saliency_cross_fold_choice(targets, evaluation)
         except (AssertionError, TypeError, ValueError):
             yield evaluation, None
         else:
-            yield evaluation, saliency.choice
+            yield evaluation, choice
 
 
 def _validate_saliency_cross_fold_choice(
     targets: EvaluationTargets,
     evaluation_choice: EvaluationCrossFoldChoice,
-) -> _ValidatedSaliencyCrossFoldChoice:
+) -> tuple[SaliencyCrossFoldChoice, list[_SaliencySource]]:
     identity = SaliencyCrossFoldIdentity.from_evaluation(evaluation_choice.identity)
     records: list[tuple[Any, Mapping, tuple[int, ...]]] = []
-    contexts: list[Any] = []
-    epoch_data_items: list[Any] = []
+    sources: list[_SaliencySource] = []
     for holder, run, record in targets:
         # Evaluation can display legacy records without a repeat. Pooling
         # saliency still requires a recorded repeat for every member.
@@ -590,7 +590,7 @@ def _validate_saliency_cross_fold_choice(
         validator = getattr(record, "validate_sealed_saliency_render_snapshot", None)
         if producer_identity is None or not callable(validator):
             raise ValueError("saliency provenance is unavailable")
-        _, epoch_data = _dataset_and_epochs(holder)
+        dataset, epoch_data = _dataset_and_epochs(holder)
         context = validator(
             epoch_data,
             producer_identity=producer_identity,
@@ -604,12 +604,11 @@ def _validate_saliency_cross_fold_choice(
             for i in range(len(getattr(context, "class_map", ())))
         )
         records.append((record, method_parameters, counts))
-        contexts.append(context)
-        epoch_data_items.append(epoch_data)
-    axis_identities = {_context_axis_identity(context) for context in contexts}
+        sources.append(_SaliencySource(dataset, epoch_data, record, context))
+    axis_identities = {_context_axis_identity(source.context) for source in sources}
     if len(axis_identities) != 1:
         raise ValueError("cross-fold EEG axes differ")
-    class_map = tuple(getattr(contexts[0], "class_map", ()))
+    class_map = tuple(getattr(sources[0].context, "class_map", ()))
     if not class_map:
         raise ValueError("cross-fold class map is unavailable")
     methods: list[str] = []
@@ -625,26 +624,23 @@ def _validate_saliency_cross_fold_choice(
         methods.append(method)
     if not methods or class_store_keys is None:
         raise ValueError("cross-fold methods are incomplete")
-    return _ValidatedSaliencyCrossFoldChoice(
-        choice=SaliencyCrossFoldChoice(
-            identity=identity,
-            display_name=evaluation_choice.display_name,
-            run_label=evaluation_choice.run_label,
-            methods=tuple(methods),
-            source_split="test",
-            classes=tuple(
-                SaliencyCrossFoldClass(
-                    class_index=index,
-                    display_name=str(class_map[index][1]),
-                    event_code=class_map[index][0],
-                    store_key=store_key,
-                )
-                for index, store_key in enumerate(class_store_keys)
-            ),
+    choice = SaliencyCrossFoldChoice(
+        identity=identity,
+        display_name=evaluation_choice.display_name,
+        run_label=evaluation_choice.run_label,
+        methods=tuple(methods),
+        source_split="test",
+        classes=tuple(
+            SaliencyCrossFoldClass(
+                class_index=index,
+                display_name=str(class_map[index][1]),
+                event_code=class_map[index][0],
+                store_key=store_key,
+            )
+            for index, store_key in enumerate(class_store_keys)
         ),
-        contexts=tuple(contexts),
-        epoch_data=tuple(epoch_data_items),
     )
+    return choice, sources
 
 
 def _normalize_saliency_store(
@@ -882,141 +878,104 @@ class SaliencyRenderPublisher:
     ) -> tuple[SaliencyRenderData, EvaluationTargets]:
         holders = self._holders()
         if isinstance(request.run, SaliencyCrossFoldIdentity):
-            for choice, targets in admitted_cross_fold_runs(holders, _plan_runs):
-                if (
-                    SaliencyCrossFoldIdentity.from_evaluation(choice.identity)
-                    == request.run
-                ):
-                    return self._copy_cross_fold_render_data(
-                        request, choice, targets
-                    ), targets
-            raise self._target_error(
-                "The selected cross-fold saliency summary is no longer available"
+            choice, sources, targets = self._cross_fold_sources(
+                holders, request.run, request.method
             )
-        holder, run = _holder_and_run(holders, request.run)
-        eval_record = _saliency_eval_record(run)
-        if eval_record is None:
-            raise self._target_error("The selected run has no evaluation record")
-        targets = ((holder, run, eval_record),)
-        dataset, epoch_data = _dataset_and_epochs(holder)
-        saliency_store = self._saliency_store(eval_record, request.method)
-        class_map, producer_identities = self._validated_class_map(
-            eval_record,
-            epoch_data,
-            producer_identity=_saliency_producer_identity(holder, run, eval_record),
-        )
-        saliency_store, subject_choices = self._subject_saliency_store(
-            request,
-            dataset,
-            epoch_data,
-            eval_record,
-            saliency_store,
-            class_map,
-        )
-        self._validate_subject_selection(request, subject_choices)
-        if request.normalize:
-            saliency_store = _normalize_saliency_store(saliency_store)
-        return self._render_data_from_epoch(
-            request=request,
-            epoch_data=epoch_data,
-            saliency_store=saliency_store,
-            class_map=class_map,
-            source_split=_record_source_split(eval_record),
-            aggregation="per-epoch",
-            fold_count=1,
-            producer_identities=producer_identities,
-            subject_choices=subject_choices,
-        ), targets
-
-    def _copy_cross_fold_render_data(
-        self,
-        request: SaliencyRenderRequest,
-        evaluation_choice: EvaluationCrossFoldChoice,
-        targets: EvaluationTargets,
-    ) -> SaliencyRenderData:
-        try:
-            validated = _validate_saliency_cross_fold_choice(targets, evaluation_choice)
-        except (AssertionError, TypeError, ValueError):
-            raise self._target_error(
-                "The selected cross-fold saliency summary is no longer available"
-            ) from None
-        choice = validated.choice
-        if request.method not in choice.methods:
-            raise self._target_error(
-                "The selected cross-fold saliency summary is no longer available"
-            )
-
-        if not validated.epoch_data or not validated.contexts:
-            raise self._target_error("Cross-fold epoch metadata is unavailable")
-        fold_stores: list[Mapping[object, Any]] = []
-        subject_names: dict[int, str] = {}
-        for (holder, _run, record), epoch_data, context in zip(
-            targets,
-            validated.epoch_data,
-            validated.contexts,
-            strict=True,
-        ):
-            store, subjects = self._subject_saliency_store(
-                request,
-                holder.get_dataset(),
-                epoch_data,
+            single_store = None
+        else:
+            holder, run = _holder_and_run(holders, request.run)
+            record = _saliency_eval_record(run)
+            if record is None:
+                raise self._target_error("The selected run has no evaluation record")
+            targets = ((holder, run, record),)
+            dataset, epoch_data = _dataset_and_epochs(holder)
+            single_store = self._saliency_store(record, request.method)
+            context = self._validated_context(
                 record,
-                self._saliency_store(record, request.method),
-                tuple(context.class_map),
+                epoch_data,
+                producer_identity=_saliency_producer_identity(holder, run, record),
             )
-            fold_stores.append(store)
+            sources = [_SaliencySource(dataset, epoch_data, record, context)]
+            choice = None
+
+        # Cross-fold validation already established one class map and EEG axis.
+        # Filter each split in its own trial order before pooling or scaling.
+        first = sources[0]
+        class_map = tuple((key, str(name)) for key, name in first.context.class_map)
+        subject_names: dict[int, str] = {}
+        filtered = []
+        for source in sources:
+            store = (
+                single_store
+                if single_store is not None
+                else self._saliency_store(source.record, request.method)
+            )
+            selected, subjects = self._subject_saliency_store(
+                request, source, store, class_map
+            )
+            filtered.append(selected)
             subject_names.update(subjects)
-        subject_choices = tuple(sorted(subject_names.items()))
-        self._validate_subject_selection(request, subject_choices)
-        aggregated = _pool_cross_fold_saliency(
-            tuple(fold_stores),
-            choice.classes,
-            normalize=request.normalize,
-        )
-        first_class_map = tuple(
-            (key, str(name))
-            for key, name in getattr(validated.contexts[0], "class_map", ())
-        )
-        if not first_class_map:
-            raise self._target_error("Cross-fold class metadata is unavailable")
+        if request.subject_id is not None and request.subject_id not in subject_names:
+            raise self._target_error(
+                "The selected subject has no saliency trials in this selection"
+            )
+
+        if choice is not None:
+            values = _pool_cross_fold_saliency(
+                tuple(filtered), choice.classes, normalize=request.normalize
+            )
+        elif request.normalize:
+            values = _normalize_saliency_store(filtered[0])
+        else:
+            values = filtered[0]
         identity_class = _saliency_producer_identity_class()
         return self._render_data_from_epoch(
             request=request,
-            epoch_data=validated.epoch_data[0],
-            saliency_store=aggregated,
-            class_map=first_class_map,
-            source_split=choice.source_split,
-            aggregation="pooled out-of-fold epochs",
-            fold_count=len(choice.identity.members),
+            epoch_data=first.epoch_data,
+            saliency_store=values,
+            class_map=class_map,
+            source_split=choice.source_split
+            if choice
+            else _record_source_split(first.record),
+            aggregation="pooled out-of-fold epochs" if choice else "per-epoch",
+            fold_count=len(sources),
             producer_identities=tuple(
                 identity
-                for context in validated.contexts
+                for source in sources
                 if isinstance(
-                    (identity := getattr(context, "producer_identity", None)),
+                    (identity := getattr(source.context, "producer_identity", None)),
                     identity_class,
                 )
             ),
-            subject_choices=subject_choices,
-        )
+            subject_choices=tuple(sorted(subject_names.items())),
+        ), targets
 
-    @staticmethod
-    def _validate_subject_selection(
-        request: SaliencyRenderRequest,
-        subject_choices: tuple[tuple[int, str], ...],
-    ) -> None:
-        if request.subject_id is not None and request.subject_id not in dict(
-            subject_choices
-        ):
-            raise SaliencyRenderPublisher._target_error(
-                "The selected subject has no saliency trials in this selection"
-            )
+    def _cross_fold_sources(
+        self, holders: list[Any], selection: SaliencyCrossFoldIdentity, method: str
+    ) -> tuple[SaliencyCrossFoldChoice, list[_SaliencySource], EvaluationTargets]:
+        for evaluation, targets in admitted_cross_fold_runs(holders, _plan_runs):
+            if (
+                SaliencyCrossFoldIdentity.from_evaluation(evaluation.identity)
+                != selection
+            ):
+                continue
+            try:
+                choice, sources = _validate_saliency_cross_fold_choice(
+                    targets, evaluation
+                )
+            except (AssertionError, TypeError, ValueError):
+                break
+            if method in choice.methods:
+                return choice, sources, targets
+            break
+        raise self._target_error(
+            "The selected cross-fold saliency summary is no longer available"
+        )
 
     @staticmethod
     def _subject_saliency_store(
         request: SaliencyRenderRequest,
-        dataset: Any,
-        epoch_data: Any,
-        record: Any,
+        source: _SaliencySource,
         store: Mapping[object, Any],
         class_map: tuple[tuple[object, str], ...],
     ) -> tuple[Mapping[object, Any], tuple[tuple[int, str], ...]]:
@@ -1026,6 +985,7 @@ class SaliencyRenderPublisher:
         traverses np.flatnonzero(mask), then retains that order within each
         true-label class. No model work or persisted representation is needed.
         """
+        dataset, epoch_data, record = source.dataset, source.epoch_data, source.record
         subject_getter = getattr(epoch_data, "get_subject_list", None)
         names_getter = getattr(epoch_data, "get_subject_map", None)
         if not callable(subject_getter) or not callable(names_getter):
@@ -1250,15 +1210,12 @@ class SaliencyRenderPublisher:
         )
 
     @staticmethod
-    def _validated_class_map(
+    def _validated_context(
         eval_record: Any,
         epoch_data: Any,
         *,
         producer_identity: Any | None = None,
-    ) -> tuple[
-        tuple[tuple[object, str], ...],
-        tuple[SaliencyProducerIdentity, ...],
-    ]:
+    ) -> Any:
         validator = getattr(
             eval_record, "validate_sealed_saliency_render_snapshot", None
         )
@@ -1276,12 +1233,7 @@ class SaliencyRenderPublisher:
                 "saliency before rendering.",
                 diagnostics={"retryable": False},
             )
-        context_identity = getattr(context, "producer_identity", None)
-        identity_class = _saliency_producer_identity_class()
-        typed_identities = (
-            (context_identity,) if isinstance(context_identity, identity_class) else ()
-        )
-        return tuple((key, str(name)) for key, name in class_map), typed_identities
+        return context
 
     @staticmethod
     def _saliency_store(eval_record: Any, method: str) -> Mapping[object, Any]:

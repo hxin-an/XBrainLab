@@ -535,11 +535,7 @@ class EvaluationRenderPublisher:
             if isinstance(selection, EvaluationRunIdentity)
             else selection
         )
-        if plan_id.plan_index >= len(plans):
-            raise self._target_error(
-                "The selected training plan is no longer available"
-            )
-        plan = plans[plan_id.plan_index]
+        plan = _selected_plan(plans, plan_id)
         runs = _plan_runs(plan)
         if isinstance(selection, EvaluationRunIdentity):
             index = selection.run_index
@@ -582,40 +578,19 @@ class EvaluationRenderPublisher:
                 raise self._target_error(
                     "The selected training run has incomplete evaluation results"
                 )
-            return EvaluationRenderData(
-                labels=np.asarray(labels),
-                outputs=np.asarray(outputs),
-                metrics=_record_metrics(eval_record),
-                class_labels=run_class_labels(selected_run, selected_plan),
-                summary_identity=EvaluationSummaryIdentity.for_selection(selection),
-                evaluation_split=split,
+            labels, outputs = np.asarray(labels), np.asarray(outputs)
+            metrics = _record_metrics(eval_record)
+            class_labels = run_class_labels(selected_run, selected_plan)
+        else:
+            labels, outputs, metrics, class_labels = self._pool_evaluation_records(
+                selected_targets,
+                cross_fold=isinstance(selection, EvaluationCrossFoldIdentity),
             )
-
-        if not selected_targets:
-            raise self._target_error(
-                "The selected training plan has no completed evaluation results"
-            )
-        progress = (
-            "Collecting evaluation folds"
-            if isinstance(selection, EvaluationCrossFoldIdentity)
-            else "Checking completed evaluation runs"
-        )
-        mappings = []
-        total = len(selected_targets)
-        for index, (plan, run, _) in enumerate(selected_targets):
-            owned_work_checkpoint(progress, completed=index, total=total)
-            mappings.append(dict(run_class_labels(run, plan)))
-        owned_work_checkpoint(progress, completed=total, total=total)
-        if any(mapping != mappings[0] for mapping in mappings[1:]):
-            raise self._target_error(
-                "Class label mappings differ across training folds"
-            )
-        labels, outputs, metrics = self._pool_evaluation_records(selected_targets)
         return EvaluationRenderData(
             labels=labels,
             outputs=outputs,
             metrics=metrics,
-            class_labels=mappings[0],
+            class_labels=class_labels,
             summary_identity=EvaluationSummaryIdentity.for_selection(selection),
             evaluation_split=split,
         )
@@ -623,22 +598,43 @@ class EvaluationRenderPublisher:
     def _pool_evaluation_records(
         self,
         records: EvaluationTargets,
-    ) -> tuple[np.ndarray, np.ndarray, Mapping[Any, Any]]:
+        *,
+        cross_fold: bool,
+    ) -> tuple[np.ndarray, np.ndarray, Mapping[Any, Any], Mapping[Any, Any]]:
+        if not records:
+            raise self._target_error(
+                "The selected training plan has no completed evaluation results"
+            )
+        progress = (
+            "Collecting evaluation folds"
+            if cross_fold
+            else "Checking completed evaluation runs"
+        )
+        total = len(records)
+        mappings = []
+        for index, (plan, run, _) in enumerate(records):
+            owned_work_checkpoint(progress, completed=index, total=total)
+            mappings.append(dict(run_class_labels(run, plan)))
+        owned_work_checkpoint(progress, completed=total, total=total)
+        if any(mapping != mappings[0] for mapping in mappings[1:]):
+            raise self._target_error(
+                "Class label mappings differ across training folds"
+            )
+
         label_parts: list[Any] = []
         output_parts: list[Any] = []
-        total_records = len(records)
         for index, (_, _, record) in enumerate(records):
             owned_work_checkpoint(
                 "Pooling evaluation predictions",
                 completed=index,
-                total=total_records,
+                total=total,
             )
             label_parts.append(record.label)
             output_parts.append(record.output)
         owned_work_checkpoint(
             "Pooling evaluation predictions",
-            completed=total_records,
-            total=total_records,
+            completed=total,
+            total=total,
         )
         try:
             labels = readonly_concatenate(tuple(map(np.asarray, label_parts)))
@@ -651,7 +647,7 @@ class EvaluationRenderPublisher:
                 "The selected evaluation results could not be combined"
             ) from exc
         owned_work_checkpoint("Computing evaluation metrics")
-        return labels, outputs, metrics
+        return labels, outputs, metrics, mappings[0]
 
     @staticmethod
     def _split_unavailable_error(message: str) -> PreconditionError:
@@ -681,61 +677,50 @@ def prepare_evaluation_model_summary(
     """Capture one selected model target without constructing or inspecting it."""
     if not isinstance(identity, EvaluationSummaryIdentity):
         raise TypeError("identity must be an EvaluationSummaryIdentity")
-    selected_plans = _iterable_items(plans, "Training plan collection")
-    if identity.plan.plan_index >= len(selected_plans):
-        raise EvaluationRenderPublisher._target_error(
-            "The selected training plan is no longer available"
-        )
-    selected_plan = selected_plans[identity.plan.plan_index]
-    owned_work_checkpoint("Selecting model summary plan")
-    selected_run: Any | None = None
-    if identity.run is not None:
-        owned_work_checkpoint("Reading model summary runs")
-        runs = _plan_runs(selected_plan)
-        if identity.run.run_index >= len(runs):
-            raise EvaluationRenderPublisher._target_error(
-                "The selected training run is no longer available"
-            )
-        selected_run = runs[identity.run.run_index]
-        owned_work_checkpoint("Selected model summary run")
-        if not run_finished(selected_run):
-            return EvaluationModelSummaryPreparation(
-                identity=identity,
-                selected_plan=selected_plan,
-                selected_run=selected_run,
-                terminal=EvaluationModelSummary(status="pending"),
-            )
-
-    dataset = getattr(selected_run, "dataset", None) or getattr(
-        selected_plan,
-        "dataset",
-        None,
+    selected_plan = _selected_plan(
+        _iterable_items(plans, "Training plan collection"), identity.plan
     )
-    if selected_run is not None:
-        owned_work_checkpoint("Reading trained model instance")
-        model_instance = getattr(selected_run, "model", None)
-        if model_instance is None:
-            return EvaluationModelSummaryPreparation(
-                identity=identity,
-                selected_plan=selected_plan,
-                selected_run=selected_run,
-                terminal=EvaluationModelSummary(status="unavailable"),
-            )
-        get_name = getattr(selected_run, "get_name", None)
-        run_name = str(get_name()) if callable(get_name) else "Selected run"
+    owned_work_checkpoint("Selecting model summary plan")
+    if identity.run is None:
         return EvaluationModelSummaryPreparation(
             identity=identity,
             selected_plan=selected_plan,
-            selected_run=selected_run,
-            dataset=dataset,
-            model_instance=model_instance,
-            run_name=run_name,
+            dataset=getattr(selected_plan, "dataset", None),
+            model_holder=getattr(selected_plan, "model_holder", None),
         )
+
+    owned_work_checkpoint("Reading model summary runs")
+    runs = _plan_runs(selected_plan)
+    if identity.run.run_index >= len(runs):
+        raise EvaluationRenderPublisher._target_error(
+            "The selected training run is no longer available"
+        )
+    run = runs[identity.run.run_index]
+    owned_work_checkpoint("Selected model summary run")
+    if run_finished(run):
+        dataset = getattr(run, "dataset", None) or getattr(
+            selected_plan, "dataset", None
+        )
+        owned_work_checkpoint("Reading trained model instance")
+        model = getattr(run, "model", None)
+        if model is not None:
+            get_name = getattr(run, "get_name", None)
+            return EvaluationModelSummaryPreparation(
+                identity=identity,
+                selected_plan=selected_plan,
+                selected_run=run,
+                dataset=dataset,
+                model_instance=model,
+                run_name=str(get_name()) if callable(get_name) else "Selected run",
+            )
+        status = "unavailable"
+    else:
+        status = "pending"
     return EvaluationModelSummaryPreparation(
         identity=identity,
         selected_plan=selected_plan,
-        dataset=dataset,
-        model_holder=getattr(selected_plan, "model_holder", None),
+        selected_run=run,
+        terminal=EvaluationModelSummary(status),
     )
 
 
@@ -753,14 +738,7 @@ def build_prepared_evaluation_model_summary(
     model_instance = preparation.model_instance
     if model_instance is None:
         owned_work_checkpoint("Reading model summary input metadata")
-        epoch_getter = getattr(dataset, "get_epoch_data", None)
-        if not callable(epoch_getter):
-            raise ValueError("The selected model input metadata is unavailable")
-        epoch_data = epoch_getter()
-        model_args_getter = getattr(epoch_data, "get_model_args", None)
-        if not callable(model_args_getter):
-            raise ValueError("The selected model input metadata is unavailable")
-        model_args = model_args_getter()
+        model_args = _model_input(dataset, "get_model_args")
         if not isinstance(model_args, dict):
             raise ValueError("The selected model input metadata is unavailable")
         model_builder = getattr(preparation.model_holder, "get_model", None)
@@ -772,6 +750,7 @@ def build_prepared_evaluation_model_summary(
     owned_work_checkpoint("Reading model summary input shape")
     input_shape = _model_summary_input_shape(dataset)
     owned_work_checkpoint("Model summary input shape ready")
+    summary_text = None
     try:
         owned_work_checkpoint("Loading detailed model summary")
         import torch  # noqa: PLC0415
@@ -813,13 +792,11 @@ def build_prepared_evaluation_model_summary(
                 "Detailed Evaluation model summary failed; using basic model details",
                 exc_info=True,
             )
-            owned_work_checkpoint("Building fallback model summary")
-            summary_text = _fallback_model_summary(model_instance, input_shape)
-            owned_work_checkpoint("Fallback model summary ready")
     except ModuleNotFoundError:
         logger.warning(
             "Required torchinfo dependency is unavailable; using basic model details"
         )
+    if summary_text is None:
         owned_work_checkpoint("Building fallback model summary")
         summary_text = _fallback_model_summary(model_instance, input_shape)
         owned_work_checkpoint("Fallback model summary ready")
@@ -829,14 +806,17 @@ def build_prepared_evaluation_model_summary(
     return EvaluationModelSummary(status="ready", text=summary_text)
 
 
-def _model_summary_input_shape(dataset: Any) -> tuple[int, int, int]:
+def _model_input(dataset: Any, accessor: str) -> Any:
     epoch_getter = getattr(dataset, "get_epoch_data", None)
-    if not callable(epoch_getter):
+    epochs = epoch_getter() if callable(epoch_getter) else None
+    read = getattr(epochs, accessor, None)
+    if not callable(read):
         raise ValueError("The selected model input metadata is unavailable")
-    data_getter = getattr(epoch_getter(), "get_data", None)
-    if not callable(data_getter):
-        raise ValueError("The selected model input metadata is unavailable")
-    shape = getattr(data_getter(), "shape", None)
+    return read()
+
+
+def _model_summary_input_shape(dataset: Any) -> tuple[int, int, int]:
+    shape = getattr(_model_input(dataset, "get_data"), "shape", None)
     if (
         not isinstance(shape, tuple)
         or len(shape) != 3
@@ -896,6 +876,14 @@ def _iterable_items(value: object, description: str) -> list[Any]:
             diagnostics={"evaluation_render_stale": True, "retryable": True},
         )
     return list(value)
+
+
+def _selected_plan(plans: list[Any], identity: EvaluationPlanIdentity) -> Any:
+    if identity.plan_index >= len(plans):
+        raise EvaluationRenderPublisher._target_error(
+            "The selected training plan is no longer available"
+        )
+    return plans[identity.plan_index]
 
 
 def _plan_runs(plan: Any) -> list[Any]:

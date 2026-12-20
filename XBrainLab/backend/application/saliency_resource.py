@@ -33,8 +33,6 @@ from .resource_guard import (
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
-    DEFAULT_RESOURCE_RECEIPT_LIMIT,
-    DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
     PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
@@ -48,15 +46,9 @@ from .training_resource_estimation import (
     read_optional_resource_input,
 )
 
-SALIENCY_RUNTIME_WORKSPACE_BYTES = TRAINING_RUNTIME_WORKSPACE_BYTES
-SALIENCY_ATTRIBUTION_DTYPE_BYTES = TRAINING_INPUT_DTYPE_BYTES
 SALIENCY_RESULT_PEAK_COPIES = 2
 SALIENCY_BASE_TENSOR_COPIES = 2
 SALIENCY_NOISE_TENSOR_COPIES = 6
-SALIENCY_RAM_SAFETY_MARGIN = RAM_SAFETY_MARGIN
-SALIENCY_VRAM_SAFETY_MARGIN = VRAM_SAFETY_MARGIN
-SALIENCY_PREFLIGHT_RECEIPT_TTL_SECONDS = DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS
-SALIENCY_PREFLIGHT_RECEIPT_LIMIT = DEFAULT_RESOURCE_RECEIPT_LIMIT
 
 SALIENCY_MEMORY_SUGGESTIONS = (
     "reduce noise samples",
@@ -84,8 +76,6 @@ class SaliencyResourceAdmission(PreflightReceiptAuthority):
     ) -> None:
         super().__init__(
             command_name=CommandName.SALIENCY.value,
-            ttl_seconds=SALIENCY_PREFLIGHT_RECEIPT_TTL_SECONDS,
-            max_receipts=SALIENCY_PREFLIGHT_RECEIPT_LIMIT,
             clock=clock or time.monotonic,
         )
 
@@ -226,7 +216,7 @@ def estimate_saliency_resources(
         saliency_params,
     )
     dataset_details: list[dict[str, Any]] = []
-    total_evaluation_input_bytes = 0
+    retained_attribution_bytes = 0
     peak_evaluation_input_bytes = 0
     peak_record_attribution_bytes = 0
     method_count = len(selected_methods)
@@ -245,14 +235,12 @@ def estimate_saliency_resources(
             finished=finished.get(id(dataset)),
             repeat_count=repeat_count,
         )
-        per_epoch_bytes = (
-            channel_count * sample_count * SALIENCY_ATTRIBUTION_DTYPE_BYTES
-        )
+        per_epoch_bytes = channel_count * sample_count * TRAINING_INPUT_DTYPE_BYTES
         evaluation_input_bytes = evaluation_count * per_epoch_bytes
         evaluation_batch_size = min(batch_size, evaluation_count)
         evaluation_batch_bytes = evaluation_batch_size * per_epoch_bytes
         record_attribution_bytes = evaluation_input_bytes * method_count
-        total_evaluation_input_bytes += evaluation_input_bytes * record_count
+        retained_attribution_bytes += record_attribution_bytes * record_count
         peak_evaluation_input_bytes = max(
             peak_evaluation_input_bytes,
             evaluation_batch_bytes,
@@ -274,7 +262,6 @@ def estimate_saliency_resources(
             }
         )
 
-    retained_attribution_bytes = total_evaluation_input_bytes * method_count
     concatenation_peak_bytes = (
         peak_record_attribution_bytes * SALIENCY_RESULT_PEAK_COPIES
     )
@@ -293,7 +280,7 @@ def estimate_saliency_resources(
         model_estimate.bytes
         + tensor_workspace_bytes
         + activation_bytes
-        + SALIENCY_RUNTIME_WORKSPACE_BYTES
+        + TRAINING_RUNTIME_WORKSPACE_BYTES
     )
     host_transfer_peak_bytes = peak_evaluation_input_bytes * 2
     ram_before_margin_bytes = int(
@@ -303,16 +290,12 @@ def estimate_saliency_resources(
         + (
             device_before_margin_bytes
             if includes_cpu_work
-            else model_estimate.bytes + SALIENCY_RUNTIME_WORKSPACE_BYTES
+            else model_estimate.bytes + TRAINING_RUNTIME_WORKSPACE_BYTES
         )
     )
-    estimated_ram_bytes = math.ceil(
-        ram_before_margin_bytes * SALIENCY_RAM_SAFETY_MARGIN
-    )
+    estimated_ram_bytes = math.ceil(ram_before_margin_bytes * RAM_SAFETY_MARGIN)
     estimated_vram_bytes = (
-        0
-        if uses_cpu
-        else math.ceil(device_before_margin_bytes * SALIENCY_VRAM_SAFETY_MARGIN)
+        0 if uses_cpu else math.ceil(device_before_margin_bytes * VRAM_SAFETY_MARGIN)
     )
     return {
         "operation": "saliency_recomputation",
@@ -328,7 +311,7 @@ def estimate_saliency_resources(
         "gpu_index": gpu_indices[0] if gpu_indices else None,
         "gpu_indices": gpu_indices,
         "attribution_dtype": "float32",
-        "attribution_dtype_bytes": SALIENCY_ATTRIBUTION_DTYPE_BYTES,
+        "attribution_dtype_bytes": TRAINING_INPUT_DTYPE_BYTES,
         "peak_noise_partition": peak_noise_partition,
         "peak_evaluation_input_bytes": peak_evaluation_input_bytes,
         "expanded_batch_bytes": expanded_batch_bytes,
@@ -341,15 +324,15 @@ def estimate_saliency_resources(
         "retained_attribution_bytes": retained_attribution_bytes,
         "concatenation_peak_bytes": concatenation_peak_bytes,
         "host_transfer_peak_bytes": host_transfer_peak_bytes,
-        "runtime_workspace_bytes": SALIENCY_RUNTIME_WORKSPACE_BYTES,
+        "runtime_workspace_bytes": TRAINING_RUNTIME_WORKSPACE_BYTES,
         "estimated_ram_before_margin_bytes": ram_before_margin_bytes,
         "estimated_ram_working_set_bytes": estimated_ram_bytes,
         "estimated_vram_before_margin_bytes": (
             0 if uses_cpu else device_before_margin_bytes
         ),
         "estimated_vram_working_set_bytes": estimated_vram_bytes,
-        "ram_safety_margin": SALIENCY_RAM_SAFETY_MARGIN,
-        "vram_safety_margin": SALIENCY_VRAM_SAFETY_MARGIN,
+        "ram_safety_margin": RAM_SAFETY_MARGIN,
+        "vram_safety_margin": VRAM_SAFETY_MARGIN,
         "ram_formula": (
             "(retained_attributions + concatenate_peak + host_transfer + "
             "cpu_device_working_set_or_gpu_host_model_workspace) * safety_margin"
@@ -602,20 +585,16 @@ def _evaluation_count(
     finished: list[tuple[Any, Any]] | None,
     repeat_count: int,
 ) -> tuple[str, int, int]:
-    test_count = _mask_count(
-        getattr(dataset, "test_mask", None),
-        epoch_count=epoch_count,
-        label="test",
-        dataset_index=dataset_index,
-    )
-    validation_count = _mask_count(
-        getattr(dataset, "val_mask", None),
-        epoch_count=epoch_count,
-        label="validation",
-        dataset_index=dataset_index,
-    )
+    split_counts = {
+        label: _mask_count(
+            getattr(dataset, field, None),
+            epoch_count=epoch_count,
+            label=label,
+            dataset_index=dataset_index,
+        )
+        for label, field in (("test", "test_mask"), ("validation", "val_mask"))
+    }
     if finished is not None:
-        split_counts = {"test": test_count, "validation": validation_count}
         selected_splits = [
             split
             for holder, record in finished
@@ -627,10 +606,10 @@ def _evaluation_count(
         # The largest selected split bounds both the batch peak and each retained
         # record. Count actual finished records, not today's repeat setting.
         return largest_split, split_counts[largest_split], len(selected_splits)
-    if test_count > 0:
-        return "test", test_count, repeat_count
-    if validation_count > 0:
-        return "validation", validation_count, repeat_count
+    # With no retained holder, prefer the non-empty test split.
+    for split, count in split_counts.items():
+        if count:
+            return split, count, repeat_count
     raise ValueError(
         "Saliency resource admission requires validation or test epochs for "
         f"dataset {dataset_index + 1}."

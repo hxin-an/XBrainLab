@@ -176,9 +176,9 @@ class AnalysisCommandService:
             available_views.append("montage setup")
         if state.evaluation.finished_runs:
             available_views.extend(["confusion matrix", "metrics", "saliency setup"])
-        if state.visualization.saliency_available:
+        visualization = state.visualization
+        if visualization.saliency_available:
             available_views.extend(["saliency map", "spectrogram"])
-            visualization = state.visualization
             for view, ready, guidance in (
                 (
                     "topographic map",
@@ -202,7 +202,7 @@ class AnalysisCommandService:
                         else guidance
                     ]
         plot_views_available = bool(
-            state.evaluation.finished_runs or state.visualization.saliency_available
+            state.evaluation.finished_runs or visualization.saliency_available
         )
         message = (
             "Visualization summary ready."
@@ -233,24 +233,17 @@ class AnalysisCommandService:
             "blocked_views": blocked_views,
             "plot_views_available": plot_views_available,
             "trainer_count": len(holders),
-            "channel_count": state.visualization.channel_count,
-            "montage_available": state.visualization.montage_available,
-            "montage_source": state.visualization.montage_source,
-            "montage_preparation_state": (
-                state.visualization.montage_preparation_state
-            ),
-            "montage_preparation_reason": (
-                state.visualization.montage_preparation_reason
-            ),
-            "saliency_configured": state.visualization.saliency_configured,
-            "saliency_available": state.visualization.saliency_available,
+            "channel_count": visualization.channel_count,
+            "montage_available": visualization.montage_available,
+            "montage_source": visualization.montage_source,
+            "montage_preparation_state": (visualization.montage_preparation_state),
+            "montage_preparation_reason": (visualization.montage_preparation_reason),
+            "saliency_configured": visualization.saliency_configured,
+            "saliency_available": visualization.saliency_available,
             "saliency_cross_fold_choices": saliency_cross_fold_choices,
             "evaluation_cross_fold_choices": evaluation_cross_fold_choices,
         }
-        return (
-            message,
-            diagnostics,
-        )
+        return message, diagnostics
 
     def handle_saliency(
         self, command: Command, state: ApplicationStateSnapshot
@@ -265,11 +258,15 @@ class AnalysisCommandService:
         if configure_reasons:
             raise PreconditionError("; ".join(configure_reasons))
         automatic_target = current_post_training_saliency_target()
-        resource_preflight = self._saliency_resource_preflight(
-            command,
+        preflight = self._saliency_resource_preflight(
             params,
             evaluator_required=state.active_training.has_trainer,
         )
+        resource_preflight = self._saliency_resource_admission.authorize(
+            command,
+            params,
+            preflight,
+        ).to_diagnostics()
         self.visualization.set_saliency_params(params)
         schedule = (
             automatic_target.schedule_outcome if automatic_target is not None else None
@@ -340,13 +337,12 @@ class AnalysisCommandService:
 
     def _saliency_resource_preflight(
         self,
-        command: SaliencyCommand,
         params: dict[str, Any],
         *,
         evaluator_required: bool,
-    ) -> dict[str, Any]:
+    ) -> ResourcePreflightResult:
         if not evaluator_required:
-            preflight = ResourcePreflightResult(
+            return ResourcePreflightResult(
                 issues=(),
                 diagnostics={
                     "operation": "saliency_recomputation",
@@ -358,11 +354,6 @@ class AnalysisCommandService:
                     ),
                 },
             )
-            return self._saliency_resource_admission.authorize(
-                command,
-                params,
-                preflight,
-            ).to_diagnostics()
         try:
             context = self.training_runtime.resource_context()
             holders = tuple(self.training_runtime.training_plan_holders())
@@ -380,33 +371,22 @@ class AnalysisCommandService:
                     }
                 },
             ) from exc
-        preflight = check_saliency_resource_preflight(
+        return check_saliency_resource_preflight(
             holder_datasets or context.datasets,
             context.training_option,
             context.model_holder,
             params,
             training_plan_holders=holders,
         )
-        return self._saliency_resource_admission.authorize(
-            command,
-            params,
-            preflight,
-        ).to_diagnostics()
 
     @staticmethod
     def _saliency_holder_datasets(holders: tuple[Any, ...]) -> tuple[Any, ...]:
-        datasets: list[Any] = []
-        identities: set[int] = set()
+        datasets = {}
         for holder in holders:
             getter = getattr(holder, "get_dataset", None)
-            if not callable(getter):
-                continue
-            dataset = getter()
-            if dataset is None or id(dataset) in identities:
-                continue
-            identities.add(id(dataset))
-            datasets.append(dataset)
-        return tuple(datasets)
+            if callable(getter) and (dataset := getter()) is not None:
+                datasets[id(dataset)] = dataset
+        return tuple(datasets.values())
 
     @classmethod
     def _json_safe(cls, value: Any) -> Any:
