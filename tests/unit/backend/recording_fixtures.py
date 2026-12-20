@@ -47,6 +47,7 @@ def recording_epochs(
     *,
     labels: list[int] | None = None,
     sample_count: int | None = None,
+    epoch_duration: float = 1.0,
 ) -> Raw:
     sfreq = 100.0
     labels = labels or [index % 2 + 1 for index in range(len(event_samples))]
@@ -71,7 +72,7 @@ def recording_epochs(
         events,
         event_id=event_id,
         tmin=0.0,
-        tmax=0.99,
+        tmax=epoch_duration - 1 / sfreq,
         baseline=None,
         preload=True,
         verbose=False,

@@ -2057,7 +2057,8 @@ def test_sealed_render_rejects_live_model_mask_and_metadata_mutation(
         with torch.no_grad():
             parameter.add_(1.0)
     elif mutation == "mask":
-        holder.dataset.test_mask[0] = not holder.dataset.test_mask[0]
+        mask = holder.dataset.test_mask
+        mask[np.flatnonzero(mask)[0]] = False
     else:
         holder.dataset.get_epoch_data().sfreq = 64.0
 
