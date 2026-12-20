@@ -1,288 +1,44 @@
 # 單一研究的操作規則與全模組簡化
 
-本輪以 refactor/import-workflow 的 6b4543c0 為基準，優先於下方歷史切片。使用者已同意操作
-矩陣並要求完成九階段。僅本機整合，無推送或合併。研究樹、設定、資料與對外 API 保留。
-衝突改成即時拒絕，沿用現有失敗呈現。其餘 UI、確認、分析及結果語意不變。
+本輪以 refactor/import-workflow 上的 6b4543c0 為基準，僅在本機整合。使用者同意同一
+Study 的第二個主要修改立即失敗。UI 沿用原本的失敗提示。其他操作、確認、結果格式和
+EEG 語意保留。完整規則見[目標架構](../target/architecture.md)。
 
-原版匯入準備時可修改 metadata，兩個 Saliency 寫入可排隊。主視窗與子元件自行搜尋
-Study，關閉預覽有多條傳遞鏈。目標為同一 Study 只接受一個主要修改，忙碌不排隊，
-不同 Study 獨立。切換面板、已提交查詢、停止與取消不等待寫入。訓練或 Saliency 未結束時
-保護其輸入，獨立的輔助預覽與渲染仍可用。保留過期確認、外部檔案變動及失敗復原檢查。
-
-1. 固化目標，建立同一及不同 Study、失敗、停止、重試行為測試。
-2. 沿用 Study 同步邊界和工作登記，統一直接與背景命令的准入，不設第二套排程。
-3. 收斂應用服務、狀態讀取和發布。鎖外工作沿用提交前核對。
-4. 明確提供 UI 所需介面，刪除動態搜尋、冗餘轉送與重複關閉控制。
-5. 匯入、前處理、Epoch、Split 逐模組處理重複決策與無效分支，保留 EEG 及檔案語意。
-6. 訓練、評估、Saliency 共用一致的執行條件，保留結果身分和非同步完成順序。
-7. 核對 Assistant、Python Script、腳本替換的准入、內部冗餘及失敗回復。
-8. 逐組核對高 mock、重複測試、腳本入口和唯一產物，清除無用途能力與專屬測試。
-9. 交叉覆核及同版整合，檢查 lint、型別、複雜度、實際資料與 Windows，再一次交付手測。
-
-目前第 1 至 8 階段已在整合樹實作。獨立覆核發現的快照失敗時重設、腳本移轉通知重入、
-無效命令污染狀態均已重現並修正。下一步為第 9 階段同版資料、桌面、整合與覆核。
-擷取重驗已通過。整套 UI 測試揭露原生壓力工具沒有登記非同步讀取，Saliency 設定替身
-也缺明確綁定。最後驗證要用真實登記、拒絕及釋放路徑覆測，已重現開面板與 Assistant 同時查詢摘要，
-第二次讀取遭拒。讓同版同內容的既有查詢完成後執行一次受託操作，保留失效及取消防護。
-用可控制回傳順序的回歸和實際訓練、重算再驗。Windows 共用環境 Qt 較舊，改用隔離安裝的鎖定版本。
-
-逐組比較刪除、併回現有責任與保留的理由。先查實際入口、資料和測試，追蹤大檔內部、
-重複分支、反射、測試替身、工具與 CI。先前六至十一萬五千行為未證實估算，不以行數替代
-品質或驗證。根據實際 diff 計入替代成本。獨立覆核高風險邊界，未完成的任一階段均續做。
-
----
-
-# ApplicationService 重構方法對照
-
-本機基準 ec798280。僅處理 Python Script 交接及重構技能。UI、公開契約、EEG、研究分支
-及設定不變。不推送或合併。資料仍由 Study 持有，服務保留雙端准入、回滾及發布。
-
-- 對照同一歷史查詢與測試修改。兩版審查都能找出時序風險。新版要求比較變更成本，
-  不能由少數案例推論整體效果。
-- 原本工廠和清單須同步更新。候選一改用整組有型別的快取，仍須補欄位和 getter，
-  也會破壞訓練測試的注入，故捨棄。候選二在既有延遲工廠標示有效範圍，無額外狀態。
-  新增處理器少改一處，服務級快取仍可保留。跨資料的 review 和 split 仍有各自的轉移規則。
-- 基準與候選故意漏登 Saliency 均由同一項真實交接測試抓到。獨立覆核確認介面與回滾順序。
-  採用條件為同版腳本、應用服務、確認機制與跨來源資料驗證通過。這項對照只驗證交接責任，
-  不代替下方其他模組與版本驗收。
-
-以 d4d206a1 做獨立設計對照。直接分派會讓錯誤的查詢覆寫舊錯誤，依操作分組後若信任
-路徑預設名稱又會放行錯名命令。只分組訓練時，新增設定和保留的評估題分別改四、三檔，
-最短的基準改法也相同。保留既有分派，快照與停止沿用命令型別核對。拒絕必須早於
-Saliency 待處理狀態的消耗與訓練中斷，兩條路徑仍不等待寫入鎖。
-
----
-
-# ApplicationService 整合核對
-
-從本機 `refactor/import-workflow` 的 `075da8ab` 接續。重構範圍是應用服務、直接相依項及其測試。
-保留可見 UI、Command、Query、Python、Assistant、設定與 EEG 語意。不推送或合併。
-
-- Study 持有資料，應用服務鎖定准入、交接與發布。查詢和設定沿用獲准的快照，只有同版可用
-  的發布能提供既有權限。鎖外準備仍須在提交前核對。腳本交換前核對兩邊 Study 與完整發布。
-- 工作登記負責單次認領、中斷與失敗。訓練終止、原生繪圖提交與預覽各有不同的完成條件。
-  Session 重設共用一個清理入口，預處理重設由既有交易回滾，不另設生命週期服務。
-- 驗收對照前後總量、複雜度與替身依賴。獨立覆核涵蓋跨服務舊確認、重入查詢、訓練換代、
-  命令型別、工作取消與失敗。以同一乾淨提交核對應用、訓練、腳本、Windows 原生桌面和
-  跨來源資料。下方保留既有分支範圍與驗收規則。
-
----
-
-# 分析流程逐模組重構與一次驗收
-
-2026-12-20。沿用本機 `refactor/import-workflow`，起點 `f98f850a`。使用者已將範圍從 Import
-擴至下列分析模組。此處取代過去「不進其他模組」及逐模組手測的安排。不推送或合併。
-預設沿著 EEG 資料流核對，Evaluation、Saliency 只驗證下游相容性。保留可見 UI、公開
-Command、Query、Python、Assistant、現有檔案讀取及 EEG 語意。若需改可見行為，另提決策。
-
-## 共同原則
-
-- 沿用 [目標架構](../target/architecture.md)。Study 持有已提交結果，ApplicationService 管准入、
-  取消、提交與發布。領域層決定資料語意，介面只管草稿與呈現。盤點每一條資料由誰建立、
-  驗證、讀取與失效。內部共用型別，字典留在需要序列化或擴充的邊界，避免平行狀態。
-- 依序比較直接刪除、併回既有責任、改用標準函式與保留。追查動態註冊、原始碼內部、
-  測試、fixture、腳本和 CI。禁止靠搬檔、轉接空殼、壓縮排版或只修眼前缺陷宣告完工。
-- 計量前後及新增檔。檔案逾 800 行、類別逾 500 行或 30 方法、函式逾 60 行、C901 逾 10、
-  連續重複 10 行、測試替身達 3、未定型傳遞均須檢視。清掉無獨立價值的複製和模擬；
-  保留項要能指出實際使用者、故障或資料保護。區分上游模型實作與本專案整合碼。
-- 模組交界以最少資料完成一次交易。優先用真實 recording、切分及小型訓練觀察失敗、
-  取消、重試、舊結果與回滾。獨立覆核高風險變更，修正重大和中度問題後重驗。
-
-## 2026-12-20 維護成本與責任收斂
-
-基線 `29abdc7d` 已完成上一批行為驗證。接續同一工作樹，本次以每個改動是否減少
-重複決策、狀態或修改位置作判準。UI、模型、正式工具、EEG、讀檔與公開契約不變，
-不更動研究工作樹、本機設定或線上資源，不推送。前次測試與手測只是比較基線。
-
-| 責任 | 待解問題與刪除候選 | 區分性驗證 |
-| --- | --- | --- |
-| ApplicationService | 2894 行，命令派送 C901 20，兩階段查詢 11。消除重複分派、型別遺失和無政策的轉送 | 逐命令准入、鎖外運算、過期發布、取消、錯誤及匯入延遲 |
-| TrainingManager | 約 1486 行。收斂分散的工作切換、啟動與完成處理，避免額外世代或平行狀態 | 同步與背景、過期、先停後跑、失敗回滾與結果重開 |
-| UI | 查訓練與視覺化面板共用非同步生命週期、重入、重複回呼和重算 | 原生視窗、取消、換頁、關閉、舊結果晚到及首次縮放 |
-| 測試 | 核心加共用 244 檔有 41 項高替身訊號。追查受影響案例，替換綁內部實作及重複 fixture 的測試 | 以狀態、輸出和真實失敗驗證，保留必要故障注入 |
-| scripts | 97 個追蹤檔，Python 46192 行。核對全部入口與用途，追至 CI、Poe、使用者文件和動態命令 | 移除失效工作及專測，實跑保留入口，對照產物及錯誤條件 |
-
-## 整合驗收
-
-本輪各組沿用既有持有者，沒有新增狀態管理者。基於實際入口做以下取捨。
-
-- 命令派送只在准入後取得服務。發佈查詢不再複製命令，讀取進行中訓練仍須在政策檢查
-  前後核對身分，避免回傳另一代的結果。用同一 Study 上的兩個寫入者與即時讀取驗證。
-- 訓練採用和回滾共用一次置換。停止及清理只等待原工作，逾時保留原工作，鎖外等待
-  不得清掉下一輪。用兩次真實訓練交錯驗證。保留取消、終態發布和 GPU 回收的順序。
-- 共用 Qt 監聽者只接受第一個結果，處理重入與關窗。訓練圖表與紀錄共用同一份快照，
-  顯著圖完成或交給原生視窗後不重複結算。以錯誤後成功、換頁、舊任務晚到驗證。
-- scripts 的 CI、交付、資料、網站、模型與安裝入口仍有使用者。共用交付輸入、摘要、
-  Qt 量測和關閉檢查。每關重驗工作樹，發布時另驗產物。測試以實際分派與讀回覆蓋率
-  報表驗證失敗會阻擋交付。保留程序與硬體隔離、故障注入、時序控制及獨立契約預期。
-- 訓練、服務、UI 與腳本由非作者交叉覆核。靜態指標是查核線索，不能代替行為證據。
-  早期全專案縮減與跨平台目標另列於下方歷史基準，不用本機驗證宣稱已達成。
-
-驗收只採用同一乾淨提交。核對 Ruff、型別差異、架構、後端與腳本測試、Windows 原生
-視窗及縮放、跨來源訓練、D 槽精靈和 E 槽 134 套代表錄音的匯入與 Recipe 重播。
-從已確認的逐檔事件、預處理與 epoch，驗到試次與受試者切分、停止重跑、重新開啟、
-Evaluation 和 Saliency。停用 validation 後若仍選用驗證評估，已獲准在取代結果前阻擋
-並提示重選 Last epoch，保留舊設定與結果。所有適用檢查通過才統一開啟 Windows 一般
-模式與 PowerShell 供手測。無推送或合併。下列歷史表僅供查核先前決策。
-
----
-
-# 全系統行為保持清理
-
-## 基準與範圍
-
-本次從 `a5e88b57` 重新比較，沿用單一 PR #169。舊版已有通過測試的多層轉接、無效欄位、
-自證測試及一次性驗證工具風險。前次的工作表、縮減量及 CI 只適用於舊版。
-依[目標架構](../target/architecture.md)檢查所有產品、測試、腳本、設定與文件。
-維持既有可見操作、文案、布局、功能、資料語意、正式 API、設定與舊資料讀取。
-研究封存、本機設定與共用環境不動。小提交獨立回退，保留切片複雜度審查。
-使用者指定新 subagent 採 `gpt-6.3-astra`。不新增管理平台，不藉縮碼降低 gate。
-
-## 施工順序與範圍
-
-依介面依賴安排階段 0–10，允許互斥寫入並行。先由非作者設計保留行為的簡單方案，
-按互斥檔案估替代成本，再比較實際差異與反例。每批先跑行為基線，再以同一入口核對。
-缺陷修理後回到尚未完成的替換。正確性與剩餘複雜度分開審查，兩者都包含未改路徑。
-工作從原始入口追到輸出、取消及釋放。以變動的資料、可觀察失敗和獨立消費者判斷保留理由。
-
-## 本批跨模組核對
-
-使用者核准單一整合 PR。唯一變更的正常可見互動是資料表選取失效時，
-保留帶原因的警告並重新整理，不由操作處理器重複警告。其餘 UI 設計不變。
-另已核准修正匯入預覽與重新驗證例外直出路徑及受試者代號。沿用既有公開診斷規則，
-用虛構路徑核對載入提示、警告、錯誤原因、重試及終止結果，不改操作順序。
-網站是使用與開發說明的主要入口。清除重複報告、歷史計畫和獨立審查日誌，
-保留安裝、契約、目前任務、來源依據和可重跑驗證。核對兩站嚴格建置與導覽。
-
-### 第一輪獨立設計估算
-
-以 5a933218 的 486,006 行為起點。每列互斥，含未改檔。下列保留量為待驗假設，不是已完成或保證可達。
-產品保留一個 Study 的命令准入和提交，UI 只保留草稿及繪製狀態。測試以真實消費者和不同失敗行為為單位。
-工具維持必要入口、證據及判定，重用既有觀察，保留與產生器分離的失敗檢驗。
-
-| 範圍 | 現行 | 替代後假設 | 優先比較 |
-| --- | ---: | ---: | --- |
-| 核心與 Python 入口，含上游 29,335 行 | 113,059 | 96,259–104,559 | 匯入單次讀取、預覽與生成的切分規則、結果與資源持有 |
-| UI 與 Assistant | 77,471 | 73,521 | 匯入編輯差異、設定欄位、非同步選取與回傳、工具結束處理 |
-| 測試扣除 unit/scripts | 219,687 | 196,544–205,544 | 共用真實版本發布、狀態建置與失敗注入，刪測試自證 |
-| 工具和 unit/scripts 的 UI 擷取 | 36,391 | 30,391–33,391 | 合併畫面建立、觀察與負例建置，保留 DPI 和原生渲染差異 |
-| 資料矩陣及同類測試 | 10,424 | 8,924–9,624 | 分離必要固定預期與派生值，合併重複案例工廠與矩陣轉換 |
-| 模型驗證及同類測試 | 6,702 | 5,702–6,302 | 共用評估輸入與終止紀錄，保留每類別獨立分母 |
-| 其餘工程工具與同類測試 | 22,272 | 19,272–21,072 | 確認 CI 排程、網站產物、安裝工具與證據的獨有職責 |
-
-上述最樂觀保留量合計 430,613 行，仍高於目標 13,823 行。各列是施工前的推估，不能據此宣告無法再減。
-獨立的交付檢查不可因與其他測試使用同一輸入而移除。
-每步含測試及 fixtures。另查產品超過 500 行、測試 600 行、腳本 400 行、函式 60 行、
-C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的候選及未命中處。
-使用者要求本輪以 a5e88b57 的產品、測試與腳本 Python 實體行合計為基準，淨減至少 20%，挑戰 30%。
-按相同範圍重算，搬檔、換格式與刪減有效測試不能充數。未達標時保留差額與阻礙，不能宣告完成。
-
-第 10 階段加查各模組內部重複掃描、重試與解析、狀態副本及腳本重複流程。
-產品與腳本分開核算，逐項核對可移除的工作及保留理由，不能用測試縮減替代。
+九個工作階段依序為操作規格、准入與背景工作、狀態發布、UI 綁定、匯入至切分、
+訓練至視覺化、Assistant 與 Script、測試和工具、整合。下表沿用專案的跨模組覆核分類。
 
 ## 清理結案核對
 
-目前為 **checkpoint**。第 0–9 階段的具體修正與跨檔保留理由已核對，表內為各階段的代表性反例。
-第 10 階段仍須核對整合版本的實際結果與縮減差額。此表沒有宣告全案交付。
+目前為 **已核對**。表內未決數限定本機重構範圍的實作審查。手測前仍需在同版驗證資料、
+原生視窗及實際模型。正式發布、遠端 CI、跨平台和合併另依[驗證契約](../validation/README.md)。
 
-覆核版本 781251095bad315bfa51a29e4cf782b943ee6fec
+覆核版本 c1c11aa920cc6a39fb794fa7558d5981dfb1dd24
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | Harness、Skills、Workflow | 0 | scripts/dev/audit_agent_guidance.py:391 明確納入未追蹤檔，固定指引換行及校正驗證入口 | tests/unit/scripts/test_audit_agent_guidance.py:296 隱藏未追蹤檔仍須拒絕結案 | root | 通過 tests_design |
-| 1 | 架構及模組介面 | 0 | docs/architecture/README.md:22 分開 Study、服務、結果發布與 UI 進度 | tests/unit/test_architecture_compliance.py:102 保留禁止應用層直接取 controller 的規則 | root | 通過 desktop22 |
-| 2 | 腳本、CI、安裝 | 0 | scripts/dev/handoff_gate_spec.py:257 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | 通過 gates22 |
-| 3 | Study、Command、Query、發布 | 0 | XBrainLab/backend/application/view_publication.py:535 合併重試，保留不穩定時的拒絕 | tests/unit/backend/application/test_application_publication.py:276 狀態與能力同世代 | root | 通過 domain22 |
-| 4 | Import、BIDS、Metadata、Labels、Recipe | 0 | XBrainLab/backend/load_data/bids.py:46 一次綁定事件檔，保留重名核對 | tests/unit/backend/load_data/test_atomic_label_import.py:263 交換失敗還原事件與來源 | core_design | 通過 root |
-| 5 | Preprocess、Epoch、Dataset、Split | 0 | XBrainLab/backend/application/dataset_generation_service.py:798 重用切分前核對候選與預覽內容 | tests/unit/backend/application/test_deferred_dataset_split.py:693 同摘要不同列須拒絕 | root | 通過 domain22 |
-| 6 | Training、Model、結果 | 0 | XBrainLab/backend/application/training_service.py:319 直接傳候選組態，保留一次性確認 | tests/unit/backend/application/test_training_resource_receipt.py:148 變更標籤及遮罩使舊確認失效 | root | 通過 domain22 |
-| 7 | Evaluation、Saliency、Visualization | 0 | XBrainLab/backend/saliency/attribution.py:63 共用真實標籤梯度，批次結束後釋放計算圖 | tests/integration/backend/test_saliency_method_accumulation.py:76 重算失敗保留先前結果 | root | 通過 correct22 |
-| 8 | Assistant、RAG、工具、Python | 0 | XBrainLab/llm/core/model_download_lifecycle.py:549 完成通知前釋放清除目標 | tests/unit/llm/core/test_model_download_lifecycle.py:646 失敗提示內重試可再啟動 | root | 通過 desktop22 |
-| 9 | 共用 UI、資源與非同步 | 0 | XBrainLab/ui/application_publication_renderer.py:103 繪製前先取得待處理版本，拋錯後仍由原計時器重試 | tests/unit/ui/test_application_publication_renderer.py:347 同步更新中掛入新版、關閉或失敗時不覆寫後續工作 | root | 通過 correct22 |
-| 10 | 跨模組整合與全域重複設計 | 2 | XBrainLab/ui/application_publication_renderer.py:293 桌面忽略比已確認版本晚抵達的舊通知 | tests/unit/ui/test_application_publication_renderer.py:321 真實背景執行緒先送舊版，GUI 同步送新版後只畫新版 | root | correct22 |
+| 0 | 開發指引 | 0 | .agents/skills/code-reviewer/SKILL.md:38 保留責任及測試品質規則，修正行數超限 | tests/unit/scripts/test_audit_agent_guidance.py:97 實際專案指引通過公開檢查 | root | 通過 nine_tools |
+| 1 | 模組介面 | 0 | docs/target/architecture.md:47 主要修改權屬於 Study | tests/unit/backend/application/test_application_interpretation_concurrency.py:224 同研究拒絕衝突，不同研究可修改 | root | 通過 nine_domains |
+| 2 | 腳本與 CI | 0 | scripts/dev/run_tests.py:233 測試分組與執行共用平台清單 | tests/unit/scripts/test_run_tests.py:443 核對 Windows 與其他平台各自的必要案例 | nine_tools | 通過 nine_domains |
+| 3 | Study 與應用服務 | 0 | XBrainLab/backend/application/service.py:1480 非阻塞取得修改權，準備與發布完成後才釋放 | tests/integration/backend/test_python_script_apply.py:263 通知期間可讀取，不能重入替換雙方研究 | root | 通過 nine_tools |
+| 4 | 匯入與標籤 | 0 | XBrainLab/backend/load_data/parsed_cache.py:223 穩定讀取並解析後才綁定路徑 | tests/unit/backend/load_data/test_parsed_cache.py:585 讀取中變動的側檔不留在快取 | nine_domains | 通過 desktop |
+| 5 | 前處理至切分 | 0 | XBrainLab/backend/splitting/audit.py:53 各切分共用分區資料，保留來源時間 | tests/unit/backend/dataset/test_split_audit.py:119 重排後仍能找出重疊的 epoch | nine_domains | 通過 desktop |
+| 6 | 訓練與結果 | 0 | XBrainLab/backend/training/training_plan.py:465 共用各分區載入，保持資料取得時機 | tests/unit/backend/training/test_training_plan.py:847 選定模型後才讀取 Test 並保存各分區結果 | nine_domains | 通過 nine_tools |
+| 7 | 評估與顯著圖 | 0 | XBrainLab/backend/application/training_runtime.py:423 已取消但仍在清理的運算繼續保護輸入 | tests/unit/backend/application/test_application_analysis.py:645 取消即時生效，工作退出後才允許重算 | root | 通過 nine_domains |
+| 8 | Assistant 與 Python | 0 | XBrainLab/llm/tools/application_surface.py:227 工具選擇與參數檢查共享同一版狀態 | tests/unit/llm/tools/test_application_surface.py:142 缺參數時政策與狀態仍取自同一次發布 | root | 通過 nine_tools |
+| 9 | UI 生命週期 | 0 | XBrainLab/ui/application_capabilities.py:470 只使用明確綁定的介面 | tests/unit/ui/test_application_capabilities.py:128 儲存的預覽回呼仍能找到目前服務 | desktop | 通過 nine_domains |
+| 10 | 整合 | 0 | XBrainLab/ui/panels/visualization/panel.py:2717 同一版目錄讀取只接受一次計算請求 | tests/unit/ui/test_visualization_publication_refresh.py:402 讀取中操作、取消、關閉和例外皆有終態 | nine_domains | 通過 nine_tools |
 
-非作者按呼叫與註冊比對後端 189 檔、桌面與語言模型等 198 檔、測試 617 檔與腳本 80 檔。
-另計 72 個固定上游檔案。檔案索引不能表示逐行審查，也不表示每個函式均有直接行為測試。
-深入覆核包含未修改的替代設計、錯序回呼與失敗注入，保留原生繪製與實際資料的獨立驗證。
+## 驗收範圍
 
-## 跨階段驗收範圍
+- 保留檔案身分、確認與回復。匯入和前處理取消後可重試。分段與切分重播時比對類別、
+  試次、訊號及 subject。停止訓練可在忙碌時使用，評估讀取已提交結果。若 Saliency
+  使用 Validation，匯出重播維持相同分區，評分仍用 Test。
+- 用 Windows 原生桌面、真實模型、公開 EEG 跨來源訓練、D 槽精靈與 E 槽必要案例驗證。
+  134 套代表案例的範圍限已保留的錄音。未授權項目及尚缺來源的項目各自列記。
+- 保留持續使用的安裝、資料、模型、網站及驗收工具。失敗注入、平台差異、原生渲染與
+  程序生命週期仍需部分測試替身。共用發布、真實取消和腳本重播均有直接行為測試。
+- 舊目標以 a5e88b57 的 520,988 行 Python 為分母，含固定上游。尚未達到 20% 縮減。
+  大型檔、超過 60 行的函式、重複片段與替身數仍是維護成本。行數不替代行為驗證，
+  不把刪除有效測試、改格式或搬走上游列為節省。先前各輪取捨可由 Git 追溯。
 
-| 驗收面向 | 待處理的責任與範圍 | 驗證保留或移除的依據 |
-| --- | --- | --- |
-| 腳本、CI、安裝、設定、文件、工作區 | 核對全部工程入口、實際操作者、輸入及獨有產物。追蹤桌面走讀器，連同其他 GUI 擷取、平台與證據讀回工具核對重複判定。再檢查 Poe、hooks、平台啟動、兩個網站、依賴與可清理副產物。 | 以實際 CI 命令和產物消費者追用途；對保留的不同判定準備能分辨的失敗輸入。保留有獨立用途的原生渲染、來源身分與平台證據。 |
-| 測試與 fixtures | 全樹對帳 Git 追蹤的測試、實收案例、平台選取與跳過原因。覆核走讀器專屬測試，再按其餘工作包核對大型 fixture、高 mock、過時斷言及無人觸發的來源規則。 | 保留可觀察失敗；刪除前指出哪個案例仍保護它；必要時以故意損壞的資料或實作確認測試會失敗。關鍵資料與非同步情境用真實 owner。 |
-| Study、應用服務、Python Script、資源 | 查清共用提交入口、錄製更換時服務生命週期、Current Study 與持鎖讀取 recipe 的範圍。檢查 ApplicationService 中的領域判定、轉接與混合責任，沿用已有領域 owner。 | 比較 UI、Assistant、Session 的准入、確認和結果。驗證兩 Study 交錯入隊、失敗回復與外部 recipe 變動，核對匯出與重播的實際資料。 |
-| Import、metadata、labels、recipe | 從 wizard 各頁與草稿追到 backend 的掃描、確認及套用，核對頁面、編輯器重複狀態與跨檔依賴。分清顯示資料、未提交 choices 及已確認研究。 | 內部／外部／無 label、返回修改、同名 recording、首次確認、取消、重播；比 subject、事件、epochs 及波形。保留逐 recording 語意。 |
-| Preprocess、epochs、split、模型、training | 核對處理紀錄與重播、資料複製、策略、候選失效、停止／重跑和訓練結果，包含動態模型目錄。追 GUI 與命令是否重算同一規則。 | 固定輸入和 seed 比對 trial、session、subject、fold 與停用 validation；實測取消後重跑、結果重開，以及資料或正規化洩漏。 |
-| Evaluation、Saliency、Visualization | 查讀取 run/fold/subject/class、草稿、快取、背景任務與渲染的責任；比較面板、sidebar 和既有顯示元件應各自持有什麼。 | 切換選取、遲到結果、SmoothGrad、重開既有結果、縮放和關窗。驗證圖層及資料身分，保留獨有的取消及資源回收保障。 |
-| Assistant、桌面與啟閉 | 工具暴露與派送、確認、單輪狀態、RAG、開窗交回、停止及重啟；比對產品與驗證工具的接線和本機執行環境。 | 需要確認的工具在未取得批准時會被阻擋、批准後僅執行一次、過期回覆不觸發操作、模型缺失仍可啟動 GUI。沿用已固定的英文工具決策案例。 |
-
-## 檢驗與停止條件
-
-1. 依 Git 全部追蹤檔及入口定義分母。比對既有 evidence 與現況，區分已證實、需要追查、可沿用的證據。未改檔也在分母內。
-2. 強制門檻包括零新增未授權跨層依賴、零已證實無用途的內部能力與一次性腳本、零確認重複政策或失去保護的測試、零未決候選。只靠測試或清單互相引用不能證明用途。
-3. 千行檔與 C901 超過 15（含 noqa）不得新增或惡化。每個超標項目比較刪除、合併與保留，列獨有用途、具體替代成本及證據。靜態候選包括相同實作、動態引用、單用轉接、高 mock、重複 fixture 與歷史分支。不能單憑行數刪除或移檔過關。
-4. 重構先跑基線，再驗相同入口。審核實際 diff、斷言和跨入口資料。高風險及反覆失敗部分由非作者獨立挑戰保留理由與功能回歸。未讀、待查、確認應修或未驗不結案。
-5. 分類回報產品、測試、腳本、文件與設定。整合後核對 Ruff、型別、架構、全套測試、文件及適用的同版本平台、來源多樣性、原生 UI、Assistant 與 Script 證據，依[驗證契約](../validation/README.md)區分本機與正式交付。
-
-## 可重跑的關鍵驗證
-
-在安裝專案依賴的工作樹根目錄執行。Windows 請使用短的測試暫存路徑。
-平台與來源 gate 的完整條件依[驗證契約](../validation/README.md)。
-
-```sh
-python scripts/dev/audit_agent_guidance.py
-python tests/architecture_compliance.py
-python scripts/dev/run_basedpyright_regression.py
-python -m pytest tests/unit/backend/application tests/unit/backend/load_data tests/unit/backend/utils tests/unit/backend/training/record tests/integration/io tests/integration/backend/test_python_session.py
-python -m pytest tests/unit/llm tests/unit/ui tests/unit/scripts
-python -m scripts.validation.run_public_cross_source_training_smoke --strict --format json
-```
-
-正式型別基線須維持零診斷。全產品 mypy 仍包含固定上游 Braindecode 原始碼診斷，
-不能改鎖定來源或排除檔案來過關。原生 Windows 以 `QT_QPA_PLATFORM=windows`、
-`PYVISTA_OFF_SCREEN=false` 執行 `python -m pytest tests/integration/ui/test_saliency_compute_entrypoints.py -k tab_3d`。
-本機驗證未涵蓋原生 macOS、跨主機共用磁碟和所有資料集。
-
-## 尚未達成的目標
-
-核對上列版本，Python 共 462,355 行，產品 184,995、測試 231,213、腳本 46,147。
-相對 a5e88b57 共減 58,633 行（11.25%），分別減 15,412、34,263、8,958。
-20% 仍差 45,565 行。29,335 行固定上游模型計入產品分母。以下結構計數排除該上游，C901 含 noqa。
-
-| 項目 | a5e88b57 | fd62e8f6 | 本批 |
-| --- | ---: | ---: | ---: |
-| 超過千行的檔案 | 129 | 108 | 102 |
-| C901 大於 15 的函式 | 71 | 22 | 0 |
-| 超過 60 行的函式 | 1,194 | 858 | 789 |
-| 直接含四次以上疑似替換的測試 | 321 | 144 | 20 |
-| 展開共用準備後含四次以上替換的測試 | 1,006 | 688 | 304 |
-| 疑似替換呼叫，含 setattr 和同名的 patch.* | 4,584 | 3,366 | 2,719 |
-
-展開計數沿可解析的直接呼叫、類別方法及明列的 fixture 參數，每個定義只計一次。
-共同的視窗初始化、磁碟與模型隔離、繪圖提交觀察會被多個測試觸及。
-此方法忽略部分動態呼叫，也可能計入未實際執行的分支。數字不代表失效測試數。
-保留的直接訊號涉及關閉順序、平台與裝置、模型就緒、禁止查詢及多種互斥的失敗注入。
-
-以 tokenize 忽略空白、註解與文件字串，按檔名排序，取連續十個有 token 的來源行。
-扣除首次出現及重疊行後，同 token 的產品 11 行、測試 86 行、腳本 10 行，均為匯入片段。
-若另忽略識別字、字串及數字，分別為 7,395、10,691 與 2,434 行，含不同設定、用語與預期值。
-即使都能消去也不到差額一半，且無法與其他推估相加。這個檢查無法辨認所有語意重複。
-資源與 Assistant 的 SHA 計算已共用。集合排序前已逐項轉為可序列化值，另比對 121 組輸入。
-
-接續核對同一提交的 CI、134 個必要案例、原生 UI 及真模型。保留失敗與重驗紀錄。
-即使驗證通過，行數目標仍應獨立標示。若無可證實的等價替代，不可用刪除測試、
-驗收工具、調整格式或移出上游來填補差額。未經使用者同意不得變更門檻或合併。
-
-## 目前批次
-
-`4b25395f9` 的 24 項 CI、134 組必要資料與 446 項原生測試只代表前版。本批改用真實側欄及
-匯入面板、分離選項與繪圖、共用等待及診斷。已重現並遮蔽兩處匯入錯誤的私人路徑，
-保留權限原因與重試。Windows 相關 364 項通過。補充型別檢查仍有 22 項測試診斷。
-
-腳本由 80 檔收斂至 76 檔。啟動檢查、全套測試與 MOABB 計畫改由既有入口執行。
-移除重複報告，保留檔案檢查、失敗退出和原生啟動證據。已核對兩站本機建置、
-舊 YAML 損壞時保留原檔、部分匯入失敗時拒絕，以及 648 組模型評估輸入與記錄的一致性。
-
-先驗整合版本的 CI、實際資料、原生視窗與模型。再核對仍有多重替身的匯入與啟閉測試，
-以及大型驗證工具各自保留的必要產物。未證明行為等價前保留原有驗證。
+只在本機交付一次整合手測。研究工作樹、共用環境、個人設定、模型和原始資料保持原狀。
