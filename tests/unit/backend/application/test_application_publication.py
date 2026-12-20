@@ -471,22 +471,50 @@ def _complete_training(service: ApplicationService) -> Trainer:
     return trainer
 
 
+@pytest.mark.parametrize(
+    "deferred", [False, True], ids=["repeated-notification", "deferred-render"]
+)
 def test_training_terminal_event_is_emitted_once_after_its_publication(
-    service: ApplicationService,
-) -> None:
+    service, deferred
+):
     trainer = _complete_training(service)
     terminal_events = []
     service.training.subscribe("training_terminal_published", terminal_events.append)
+    if deferred:
+        views = _defer_render(service)
+        assert service.publication_lifecycle.publish_training_terminal_state() is False
+        publication = service.get_view_publication()
+        assert views == [publication]
+        assert terminal_events == []
+        assert (
+            service.training_publications.training_delivery_state().pending_count == 1
+        )
+        assert (
+            service.acknowledge_view_publication_delivery(publication.revision) is True
+        )
+    else:
+        service.training.notify("training_stopped")
+        service.training.notify("training_stopped")
+        publication = service.get_view_publication()
 
-    service.training.notify("training_stopped")
-    service.training.notify("training_stopped")
-
-    assert len(terminal_events) == 1
-    event = terminal_events[0]
-    publication = service.get_view_publication()
+    [event] = terminal_events
     assert event.publication_generation == publication.generation
     assert event.token == trainer.get_state_snapshot_token()
     assert event.outcome.state is TrainingOutcomeState.COMPLETED
+    delivery = service.training_publications.training_delivery_state()
+    assert delivery.pending_count == 0
+    assert delivery.delivered_count == 1
+
+
+def _defer_render(service):
+    views = []
+
+    def render(publication):
+        views.append(publication)
+        return ObserverDeliveryStatus.DEFERRED
+
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, render)
+    return views
 
 
 def test_nonterminal_training_reconciliation_does_not_republish_application_view(
@@ -498,51 +526,13 @@ def test_nonterminal_training_reconciliation_does_not_republish_application_view
     assert publications == []
 
 
-def test_deferred_view_ack_releases_retained_training_terminal_event(
-    service: ApplicationService,
-) -> None:
-    _complete_training(service)
-    deferred_revisions: list[int] = []
-    terminal_events: list[TrainingLifecycleEvent] = []
-
-    def defer_view(publication) -> ObserverDeliveryStatus:
-        deferred_revisions.append(publication.revision)
-        return ObserverDeliveryStatus.DEFERRED
-
-    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, defer_view)
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_events.append,
-    )
-
-    assert service.publication_lifecycle.publish_training_terminal_state() is False
-    publication = service.get_view_publication()
-    delivery = service.training_publications.training_delivery_state()
-
-    assert deferred_revisions == [publication.revision]
-    assert terminal_events == []
-    assert delivery.pending_count == 1
-
-    assert service.acknowledge_view_publication_delivery(publication.revision) is True
-
-    delivery = service.training_publications.training_delivery_state()
-    assert len(terminal_events) == 1
-    assert delivery.pending_count == 0
-    assert delivery.delivered_count == 1
-
-
 @pytest.mark.parametrize("stale", [False, True], ids=["unacknowledged", "stale"])
 def test_saliency_delivery_requires_a_current_acknowledged_view(
     service: ApplicationService, stale, make_service
 ):
-    views = []
+    views = _defer_render(service)
     changes = []
 
-    def render(publication):
-        views.append(publication)
-        return ObserverDeliveryStatus.DEFERRED
-
-    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, render)
     service.visualization.subscribe(
         "saliency_changed", lambda *args: changes.append(args)
     )
@@ -857,101 +847,57 @@ def test_view_store_refuses_to_restore_over_a_newer_domain_generation() -> None:
     assert store.read() == current
 
 
-def test_stale_committed_view_exposes_fail_closed_consumer_capabilities(
-    service: ApplicationService,
-) -> None:
-    service._view_coordinator.mark_stale("background state unavailable")
-
+@pytest.mark.parametrize("refreshes", [0, 5], ids=["direct", "repeated-failure"])
+def test_stale_view_preserves_recovery_actions_and_blocks_state_queries(
+    service, monkeypatch, refreshes
+):
+    before = service.get_view_publication()
+    failure = "background state unavailable"
+    public_reason = "Workflow state is temporarily unavailable."
+    service._view_coordinator.mark_stale(failure)
     publication = service._view_coordinator.committed()
-
     assert publication.usable is False
     assert publication.public_unavailable_code == "application_state_unavailable"
-    assert (
-        publication.unavailable_reason == "Workflow state is temporarily unavailable."
-    )
-    assert publication.diagnostic_error == "background state unavailable"
+    assert publication.unavailable_reason == public_reason
+    assert publication.diagnostic_error == failure
     effective = publication.effective_capabilities
     assert effective.get(CommandName.QUERY_STATE).enabled is True
     assert effective.get(CommandName.STOP_TRAINING).enabled is True
-    assert effective.get(CommandName.RESET_SESSION).enabled is True
-    assert effective.get(CommandName.NEW_SESSION).enabled is True
-    assert effective.get(CommandName.RESET_SESSION).requires_confirmation is True
-    assert effective.get(CommandName.NEW_SESSION).requires_confirmation is True
-    assert effective.get(CommandName.SCAN_SOURCE).enabled is False
-    assert any(
-        "Workflow state is temporarily unavailable." in reason
-        for reason in publication.effective_capabilities.get(
-            CommandName.SCAN_SOURCE
-        ).reasons
-    )
+    for command in (CommandName.NEW_SESSION, CommandName.RESET_SESSION):
+        assert effective.get(command).enabled is True
+        assert effective.get(command).requires_confirmation is True
+    scan = effective.get(CommandName.SCAN_SOURCE)
+    assert scan.enabled is False
+    assert any(public_reason in reason for reason in scan.reasons)
 
+    build = MagicMock(side_effect=RuntimeError(failure))
+    monkeypatch.setattr(service.state_snapshot, "build", build)
+    for _ in range(refreshes):
+        stale = service.get_view_publication()
+        assert stale.generation == before.generation
+        assert stale.usable is False
+        assert stale.state.state_reliable is False
+        assert stale.state.active_training.is_running is True
+        assert stale.state.read_errors == [public_reason]
+        assert stale.stale is True
+        assert stale.refresh_error == failure
 
-def test_query_state_fails_closed_when_publication_recovery_still_fails(
-    service: ApplicationService,
-    monkeypatch,
-) -> None:
-    before = service.get_view_publication()
-    service._view_coordinator.mark_stale("background state unavailable")
-    monkeypatch.setattr(
-        service.state_snapshot,
-        "build",
-        MagicMock(side_effect=RuntimeError("background state unavailable")),
-    )
-
+    assert build.call_count == refreshes
     result = service.execute(QueryStateCommand(query="state"))
-
     assert result.failed is True
     assert result.error_type is ErrorType.PRECONDITION
     assert result.state.state_reliable is False
     assert result.state.active_training.is_running is True
     assert result.state.training.terminal_outcome.state is TrainingOutcomeState.UNKNOWN
+    assert result.state.read_errors == [public_reason]
     assert result.diagnostics["publication_generation"] == before.generation
     assert result.diagnostics["view_stale"] is True
-    assert result.diagnostics["view_refresh_error"] == "background state unavailable"
+    assert result.diagnostics["view_refresh_error"] == failure
     assert (
         result.diagnostics["capabilities"][CommandName.SCAN_SOURCE.value]["enabled"]
         is False
     )
-
-
-def test_repeated_view_refresh_failure_does_not_churn_generation_or_errors(
-    service: ApplicationService,
-    monkeypatch,
-) -> None:
-    before = service.get_view_publication()
-    service._view_coordinator.mark_stale("background state unavailable")
-    build_state = MagicMock(side_effect=RuntimeError("background state unavailable"))
-    monkeypatch.setattr(service.state_snapshot, "build", build_state)
-
-    publications = [service.get_view_publication() for _ in range(5)]
-
-    assert all(item.generation == before.generation for item in publications)
-    assert all(item.usable is False for item in publications)
-    assert all(item.state.state_reliable is False for item in publications)
-    assert all(item.state.active_training.is_running is True for item in publications)
-    assert all(
-        item.state.read_errors == ["Workflow state is temporarily unavailable."]
-        for item in publications
-    )
-    assert all(item.stale is True for item in publications)
-    assert all(
-        item.refresh_error == "background state unavailable" for item in publications
-    )
-    build_calls_before_query = build_state.call_count
-
-    query_result = service.execute(QueryStateCommand(query="state"))
-
-    assert query_result.failed is True
-    assert query_result.error_type is ErrorType.PRECONDITION
-    assert query_result.diagnostics["publication_generation"] == before.generation
-    assert query_result.diagnostics["view_refresh_error"] == (
-        "background state unavailable"
-    )
-    assert query_result.state.read_errors == [
-        "Workflow state is temporarily unavailable."
-    ]
-    assert build_calls_before_query == 5
-    assert build_state.call_count == build_calls_before_query
+    assert build.call_count == refreshes
 
 
 def test_object_query_uses_committed_generation_without_refresh_side_effects(

@@ -21,7 +21,6 @@ from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewCoordinator,
-    ApplicationViewPublication,
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
@@ -34,14 +33,30 @@ from XBrainLab.backend.training.trainer import Trainer
 THREAD_WATCHDOG_SECONDS = 2.0
 
 
-def test_live_training_updates_do_not_starve_a_stable_publication_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A real tracked update arriving mid-read waits for one coherent capture."""
+@pytest.fixture
+def service(request):
+    instance = ApplicationService(Study())
+    request.addfinalizer(instance.close)
+    return instance
+
+
+@pytest.fixture
+def training_service(request):
     study = Study()
     trainer = Trainer([])
     study.training_manager.trainer = trainer
-    service = ApplicationService(study)
+    instance = ApplicationService(study)
+    request.addfinalizer(instance.close)
+    return instance, trainer
+
+
+def test_live_training_updates_do_not_starve_a_stable_publication_capture(
+    training_service,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real tracked update arriving mid-read waits for one coherent capture."""
+    service, trainer = training_service
+    study = service.study
     original_build = service.state_snapshot.build
     writers: list[Thread] = []
     updates: list[Event] = []
@@ -84,87 +99,76 @@ def test_live_training_updates_do_not_starve_a_stable_publication_capture(
         assert not any(writer.is_alive() for writer in writers)
 
 
-def test_publication_during_active_training_mutation_still_fails_closed() -> None:
-    study = Study()
-    trainer = Trainer([])
-    study.training_manager.trainer = trainer
-    service = ApplicationService(study)
+@contextmanager
+def _held_training_update(trainer):
     mutating = Event()
-    finish = Event()
-
-    def unfinished_update():
-        with trainer._state_tracker.mutation():
-            trainer.progress_text = "partial update"
-            mutating.set()
-            assert finish.wait(THREAD_WATCHDOG_SECONDS)
-            trainer.progress_text = "completed update"
-
-    writer = Thread(target=unfinished_update)
-    writer.start()
-    try:
-        assert mutating.wait(THREAD_WATCHDOG_SECONDS)
-        before = time.monotonic()
-        state = service.get_state()
-        assert time.monotonic() - before < 1.0
-        assert state.state_reliable is False
-        assert service._view_coordinator.committed().usable is False
-    finally:
-        finish.set()
-        writer.join(THREAD_WATCHDOG_SECONDS)
-    assert not writer.is_alive()
-    assert service.get_state().state_reliable is True
-    assert service._view_coordinator.committed().usable is True
-
-
-def test_publication_waits_for_an_already_active_short_training_update(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Busy-at-entry is different from an update starting inside a stable read."""
-    study = Study()
-    trainer = Trainer([])
-    study.training_manager.trainer = trainer
-    service = ApplicationService(study)
-    # Enlarge only the test budget to distinguish notification from sleeping
-    # until a timeout; production waits at most 50 ms per busy attempt.
-    monkeypatch.setattr(
-        "XBrainLab.backend.training.state_tracker._STABLE_READ_WAIT_SECONDS", 1.0
-    )
-    mutating = Event()
-    finish_update = Event()
-    reading = Event()
-    read_done = Event()
-    states = []
+    release = Event()
 
     def update():
         with trainer._state_tracker.mutation():
             trainer.progress_text = "partial update"
             mutating.set()
-            assert finish_update.wait(THREAD_WATCHDOG_SECONDS)
+            assert release.wait(THREAD_WATCHDOG_SECONDS)
             trainer.progress_text = "completed update"
+
+    writer = Thread(target=update)
+    writer.start()
+    try:
+        assert mutating.wait(THREAD_WATCHDOG_SECONDS)
+        yield release
+    finally:
+        release.set()
+        writer.join(THREAD_WATCHDOG_SECONDS)
+        assert not writer.is_alive()
+
+
+def test_publication_during_active_training_mutation_still_fails_closed(
+    training_service,
+):
+    service, trainer = training_service
+    with _held_training_update(trainer):
+        before = time.monotonic()
+        state = service.get_state()
+        assert time.monotonic() - before < 1.0
+        assert state.state_reliable is False
+        assert service._view_coordinator.committed().usable is False
+    assert service.get_state().state_reliable is True
+    assert service._view_coordinator.committed().usable is True
+
+
+def test_publication_waits_for_an_already_active_short_training_update(
+    training_service,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Busy-at-entry is different from an update starting inside a stable read."""
+    service, trainer = training_service
+    # Enlarge only the test budget to distinguish notification from sleeping
+    # until a timeout; production waits at most 50 ms per busy attempt.
+    monkeypatch.setattr(
+        "XBrainLab.backend.training.state_tracker._STABLE_READ_WAIT_SECONDS", 1.0
+    )
+    reading = Event()
+    read_done = Event()
+    states = []
 
     def read():
         reading.set()
         states.append(service.get_state())
         read_done.set()
 
-    writer = Thread(target=update)
     reader = Thread(target=read)
-    writer.start()
     try:
-        assert mutating.wait(THREAD_WATCHDOG_SECONDS)
-        reader.start()
-        assert reading.wait(THREAD_WATCHDOG_SECONDS)
-        # Tight optimistic retries used to return unavailable before this short
-        # update could finish. A bounded wait must let the writer complete.
-        assert not read_done.wait(0.02)
-        finish_update.set()
-        assert read_done.wait(0.2), "Mutation completion must notify, not sleep"
+        with _held_training_update(trainer) as finish_update:
+            reader.start()
+            assert reading.wait(THREAD_WATCHDOG_SECONDS)
+            # A bounded wait must let the writer complete before returning.
+            assert not read_done.wait(0.02)
+            finish_update.set()
+            assert read_done.wait(0.2), "Mutation completion must notify, not sleep"
     finally:
-        finish_update.set()
-        writer.join(THREAD_WATCHDOG_SECONDS)
         if reader.ident is not None:
             reader.join(THREAD_WATCHDOG_SECONDS)
-    assert not writer.is_alive()
+
     assert not reader.is_alive()
     assert len(states) == 1
     assert states[0].state_reliable is True
@@ -172,12 +176,11 @@ def test_publication_waits_for_an_already_active_short_training_update(
 
 
 def test_failed_snapshot_releases_training_and_saliency_publication_locks(
+    training_service,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    trainer = Trainer([])
-    study.training_manager.trainer = trainer
-    service = ApplicationService(study)
+    service, trainer = training_service
+    study = service.study
     original_build = service.state_snapshot.build
 
     def broken_build(**_kwargs):
@@ -222,8 +225,7 @@ def _boundary(
 
 
 @pytest.mark.parametrize("drift", [None, "generation", "trainer"])
-def test_refresh_samples_one_boundary_per_attempt(monkeypatch, drift):
-    service = ApplicationService(Study())
+def test_refresh_samples_one_boundary_per_attempt(service, monkeypatch, drift):
     count = 0
 
     def boundary():
@@ -235,12 +237,9 @@ def test_refresh_samples_one_boundary_per_attempt(monkeypatch, drift):
         )
 
     monkeypatch.setattr(service.training_runtime, "capture_read_boundary", boundary)
-    try:
-        state = service.get_state()
-        assert state.state_reliable is (drift is None)
-        assert count == (6 if drift else 2)
-    finally:
-        service.close()
+    state = service.get_state()
+    assert state.state_reliable is (drift is None)
+    assert count == (6 if drift else 2)
 
 
 def test_opportunistic_failure_fails_closed_then_publishes_a_new_generation() -> None:
@@ -275,45 +274,44 @@ def test_opportunistic_failure_fails_closed_then_publishes_a_new_generation() ->
     assert recovered.refresh_error is None
 
 
-def test_strict_failure_self_heals_on_the_next_safe_publication_read(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = ApplicationService(Study())
-    delivered: list[ApplicationViewPublication] = []
-    service.subscribe(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        delivered.append,
-    )
+@pytest.mark.parametrize("cause", ["strict-failure", "mutation"])
+def test_first_safe_publication_read_recovers_stale_state(service, monkeypatch, cause):
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
     initial = service._view_coordinator.committed()
     recovered_state = replace(initial.state, pipeline_stage="data_loaded")
-    build_state = MagicMock(
-        side_effect=[
-            RuntimeError("transient strict read failure"),
-            (recovered_state, ()),
-        ]
-    )
-    monkeypatch.setattr(service.state_snapshot, "build", build_state)
-
-    with pytest.raises(RuntimeError, match="transient strict read failure"):
-        service.get_state()
-
-    failed = service._view_coordinator.committed()
+    failure = "transient strict read failure"
+    strict = cause == "strict-failure"
+    responses = [RuntimeError(failure)] if strict else []
+    build = MagicMock(side_effect=[*responses, (recovered_state, ())])
+    monkeypatch.setattr(service.state_snapshot, "build", build)
+    if strict:
+        with pytest.raises(RuntimeError, match=failure):
+            service.get_state()
+        failed = service._view_coordinator.committed()
+    else:
+        service._view_coordinator.mark_stale("mutation in progress")
+        with service._command_lock, service.study._defer_publication(mutating=True):
+            failed = service.get_view_publication()
+        build.assert_not_called()
     assert failed.usable is False
     assert failed.generation == initial.generation
 
     recovered = service.get_view_publication()
-
     assert recovered.usable is True
     assert recovered.state == recovered_state
     assert recovered.generation > failed.generation
-    assert build_state.call_count == 2
+    assert build.call_count == (2 if strict else 1)
     assert delivered == [recovered]
 
 
-def test_failed_reentrant_live_reads_leave_committed_view_unchanged(monkeypatch):
-    study = Study()
-    writer = ApplicationService(study)
+def test_failed_reentrant_live_reads_leave_committed_view_unchanged(
+    service, request, monkeypatch
+):
+    writer = service
+    study = writer.study
     reader = ApplicationService(study)
+    request.addfinalizer(reader.close)
     initial = reader.get_view_publication()
 
     def fail(**kwargs):
@@ -333,65 +331,34 @@ def test_failed_reentrant_live_reads_leave_committed_view_unchanged(monkeypatch)
         assert reader.get_view_publication() == initial
 
 
-def test_safe_read_does_not_recover_publication_during_a_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = ApplicationService(Study())
-    initial = service._view_coordinator.committed()
-    recovered_state = replace(initial.state, pipeline_stage="data_loaded")
-    build_state = MagicMock(return_value=(recovered_state, ()))
-    monkeypatch.setattr(service.state_snapshot, "build", build_state)
-    service._view_coordinator.mark_stale("mutation in progress")
-
-    with service._command_lock, service.study._defer_publication(mutating=True):
-        during_mutation = service.get_view_publication()
-    assert during_mutation.usable is False
-    assert during_mutation.generation == initial.generation
-    build_state.assert_not_called()
-
-    recovered = service.get_view_publication()
-
-    assert recovered.usable is True
-    assert recovered.state == recovered_state
-    assert recovered.generation > during_mutation.generation
-    assert build_state.call_count == 1
-
-
 def test_stale_publication_read_does_not_wait_for_the_command_lock(
+    service,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service = ApplicationService(Study())
     monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
     service._view_coordinator.mark_stale("mutation owns the command lock")
-    try:
-        publication = while_command_locked(service, service.get_view_publication)
-        assert publication.usable is False
-    finally:
-        service.close()
+    publication = while_command_locked(service, service.get_view_publication)
+    assert publication.usable is False
 
 
-def test_rejected_query_preserves_pending_saliency_until_a_valid_read() -> None:
+def test_rejected_query_preserves_pending_saliency_until_a_valid_read(service) -> None:
     class MisnamedQuery(QueryStateCommand):
         _name = CommandName.RESET_SESSION
 
-    service = ApplicationService(Study())
     service._view_coordinator.mark_stale("pending saliency delivery")
     pending = _cancelled_saliency()
     service.training_publications.remember_saliency_terminal(pending)
-    try:
-        assert service.execute(MisnamedQuery()).failed
-        assert service.training_publications.pending_saliency_terminal() == pending
-        service.execute(QueryStateCommand())
-        assert service.training_publications.pending_saliency_terminal() is None
-    finally:
-        service.close()
+    assert service.execute(MisnamedQuery()).failed
+    assert service.training_publications.pending_saliency_terminal() == pending
+    service.execute(QueryStateCommand())
+    assert service.training_publications.pending_saliency_terminal() is None
 
 
 @pytest.mark.parametrize("stale", [False, True])
 def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
+    service,
     stale,
 ) -> None:
-    service = ApplicationService(Study())
     if stale:
         service._view_coordinator.mark_stale("pending saliency delivery")
     publication = service._view_coordinator.committed()
@@ -409,7 +376,6 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
     assert result.state == publication.state
     assert result.diagnostics["publication_revision"] == publication.revision
     assert result.diagnostics["view_stale"] is stale
-    service.close()
 
 
 def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
@@ -439,10 +405,10 @@ def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
 
 @pytest.mark.parametrize("query", ["state", "data_summary"])
 def test_published_state_query_reads_only_the_committed_fail_closed_view(
+    service,
     monkeypatch: pytest.MonkeyPatch,
     query: str,
 ) -> None:
-    service = ApplicationService(Study())
     initial = service._view_coordinator.committed()
     monkeypatch.setattr(service.state_snapshot, "build", _forbidden_build)
     service._view_coordinator.mark_stale("transient query read failure")
@@ -530,8 +496,7 @@ def test_publication_keeps_history_and_state_inside_one_boundary(refresh: bool) 
     )
 
 
-def test_initial_unstable_training_does_not_read_live_history() -> None:
-    service = ApplicationService(Study())
+def test_initial_unstable_training_does_not_read_live_history(service) -> None:
     service.state_snapshot._history_rows = MagicMock(
         side_effect=AssertionError("unverified history")
     )
@@ -582,25 +547,22 @@ def test_publication_detaches_rows_before_unlock_and_isolates_each_reader():
 
 
 def test_application_service_publication_captures_detached_data_summary_rows(
+    service,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Visible aggregate summaries must share the committed view revision."""
-    service = ApplicationService(Study())
     raw_rows = [raw_summary_row()]
     monkeypatch.setattr(service.dataset, "get_loaded_data_rows", lambda: raw_rows)
     monkeypatch.setattr(service.dataset, "get_preprocessed_data_rows", list)
 
-    try:
-        service.get_state()
-        publication = service.get_view_publication()
+    service.get_state()
+    publication = service.get_view_publication()
 
-        assert publication.data_summary_rows is not None
-        assert publication.data_summary_rows == tuple(raw_rows)
-        raw_rows[0]["event"]["labels"].append("unexpected")
-        assert publication.data_summary_rows[0]["event"]["labels"] == ["left", "right"]
-        assert publication.usable is True
-    finally:
-        service.close()
+    assert publication.data_summary_rows is not None
+    assert publication.data_summary_rows == tuple(raw_rows)
+    raw_rows[0]["event"]["labels"].append("unexpected")
+    assert publication.data_summary_rows[0]["event"]["labels"] == ["left", "right"]
+    assert publication.usable is True
 
 
 def test_state_only_refresh_does_not_copy_history_for_an_unused_view():
