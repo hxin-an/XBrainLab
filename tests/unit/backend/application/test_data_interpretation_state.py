@@ -11,6 +11,7 @@ import pytest
 
 from tests.unit.backend.application.interpretation_state_fixtures import (
     _applied,
+    _apply_review,
     _decision,
     _preview,
     _recipe,
@@ -28,9 +29,6 @@ from XBrainLab.backend.load_data.candidate import (
 )
 from XBrainLab.backend.load_data.recipe import (
     load_import_recipe,
-)
-from XBrainLab.backend.load_data.review import (
-    InterpretationPreview,
 )
 from XBrainLab.backend.load_data.scan import ScanResult
 
@@ -174,6 +172,7 @@ def test_checkpoint_isolates_prepare_input_before_staged_publish() -> None:
     source = _state()
     scan, candidate = _scanned_candidate(source)
     preview = _preview(candidate, source.next_id("preview"))
+    preview.metadata_preview.append({"file": "sub-01_raw.fif"})
     source.record_scan(scan)
     other = replace(_scan(source.next_id("scan")), source_path="/tmp/other")
     source.record_scan(other)
@@ -274,33 +273,7 @@ def _apply_embedded_events(state, classes, codes):
         },
         choices={"label_carrier": "embedded_events"},
     )
-    applied = AppliedInterpretation(
-        interpretation_id=state.next_id("interpretation"),
-        candidate_id=candidate.candidate_id,
-        source_path=candidate.source_path,
-        source_kind=candidate.source_kind,
-        loaded_files=list(candidate.selected_eeg_files),
-        validation_decision="safe",
-        event_roles=dict(candidate.event_roles),
-        class_map=dict(candidate.class_map),
-        internal_event_selection=dict(candidate.internal_event_selection),
-    )
-
-    state.record_scan(scan)
-    state.record_preview(
-        candidate,
-        InterpretationPreview(
-            preview_id=state.next_id("preview"),
-            candidate_id=candidate.candidate_id,
-            summary="Found 1 EEG file(s).",
-            file_count=1,
-            label_carrier_count=0,
-            event_roles=dict(candidate.event_roles),
-            class_map=dict(candidate.class_map),
-        ),
-    )
-    state.record_applied(applied)
-    return applied
+    return _apply_review(state, scan, candidate)
 
 
 def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> None:

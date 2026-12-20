@@ -11,6 +11,7 @@ import pytest
 
 from tests.unit.backend.application.interpretation_state_fixtures import (
     _applied,
+    _apply_review,
     _candidate,
     _decision,
     _recipe,
@@ -32,10 +33,6 @@ from XBrainLab.backend.load_data.recipe import (
     choices_from_import_recipe,
     load_import_recipe,
 )
-from XBrainLab.backend.load_data.review import (
-    InterpretationPreview,
-    ValidationDecision,
-)
 
 
 class _LoadedData:
@@ -54,9 +51,7 @@ def test_new_label_import_does_not_mutate_previous_recipe() -> None:
     previous = weakref.ref(old_applied)
     del old_applied
     scan, new_candidate = _scanned_candidate(state)
-    _record_review(state, scan, new_candidate)
-    current = _applied(state, new_candidate)
-    state.record_applied(current)
+    current = _apply_review(state, scan, new_candidate)
     gc.collect()
     assert previous() is None
     assert state.snapshot().latest_interpretation_id == current.interpretation_id
@@ -97,22 +92,18 @@ def test_apply_does_not_overwrite_saved_recipe_with_matching_session_local_id(
 ) -> None:
     state = _state()
     scan, candidate = _scanned_candidate(state)
-    _record_review(state, scan, candidate)
-    applied = _applied(state, candidate)
+    applied = _apply_review(state, scan, candidate)
     recipe = _recipe(state, applied)
-    state.record_applied(applied)
     path = tmp_path / "before-labels.json"
     recipe.write_json(str(path))
     state.record_recipe(recipe, recipe_path=str(path))
+    [target] = applied.loaded_files
+    [label] = applied.label_carriers
     plan = LabelImportPlan(
         target_indices=[0],
-        label_paths=["/tmp/xbrainlab/source/events.tsv"],
+        label_paths=[label],
         mapping={"left": "left hand"},
-        file_mapping={
-            "/tmp/xbrainlab/source/sub-01_raw.fif": (
-                "/tmp/xbrainlab/source/events.tsv"
-            ),
-        },
+        file_mapping={target: label},
         mode="timestamp",
         selected_event_names={"left"},
     )
@@ -120,7 +111,7 @@ def test_apply_does_not_overwrite_saved_recipe_with_matching_session_local_id(
     before = state.session_identity()
     record = state.record_label_import_for_recipe(
         plan=plan,
-        target_files=[_LoadedData("/tmp/xbrainlab/source/sub-01_raw.fif")],
+        target_files=[_LoadedData(target)],
         success_count=1,
     )
     assert not state.session_identity_is_current(before)
@@ -189,21 +180,11 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
         confirmation_items=[],
         choices={},
     )
-    preview = InterpretationPreview(
-        preview_id=state.next_id("preview"),
-        candidate_id=candidate.candidate_id,
-        summary="Awaiting review.",
-        file_count=1,
-        label_carrier_count=0,
-    )
-    applied = replace(_applied(state, candidate), confirmations=[])
-    state.record_scan(scan)
-    state.record_preview(candidate, preview)
-    state.record_validation(
-        candidate.candidate_id,
-        ValidationDecision(candidate_id=candidate.candidate_id, decision="safe"),
-    )
-    state.record_applied(applied)
+    _record_review(state, scan, candidate)
+    decision = _decision(candidate)
+    assert decision.decision == "safe"
+    state.record_validation(candidate.candidate_id, decision)
+    state.record_applied(_applied(state, candidate))
     target_path = candidate.selected_eeg_files[0]
 
     state.record_label_import_for_recipe(
@@ -224,7 +205,7 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
     updated_preview = state.current_review()["preview"]
     updated_decision = state.resolve_validation_decision(candidate.candidate_id)
     updated_applied = state.resolve_applied_interpretation()
-    updated_recipe = _recipe(state, state.resolve_applied_interpretation())
+    updated_recipe = _recipe(state, updated_applied)
     [carrier] = updated_candidate.label_carrier_plan
     assert carrier["placement_review"]["status"] == "blocked"
     assert updated_preview["label_carrier_preview"] == project_label_carrier_plan(
@@ -278,9 +259,7 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
     candidate = replace(
         _candidate(scan, state.next_id("candidate")), internal_event_preview=evidence
     )
-    _record_review(state, scan, candidate)
-    applied = _applied(state, candidate)
-    state.record_applied(applied)
+    _apply_review(state, scan, candidate)
     recording = _minimal_raw(Path(second), sfreq=10)
     recording.set_event(
         np.array([[1, 0, 1], [2, 0, 2], [3, 0, 1]]), {"left": 1, "right": 2}
@@ -328,8 +307,7 @@ def test_applied_sequence_keeps_reviewed_anchor_or_defaults_if_missing(
     candidate = replace(
         candidate, label_carrier_plan=[{"path": carrier, "selected_anchor": anchor}]
     )
-    _record_review(state, scan, candidate)
-    state.record_applied(_applied(state, candidate))
+    _apply_review(state, scan, candidate)
     state.record_label_import_for_recipe(
         plan=LabelImportPlan(file_mapping={target: carrier}, mode="sequence"),
         target_files=[_LoadedData(target)],
@@ -424,8 +402,6 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
     )
     candidate = replace(
         _candidate(scan, state.next_id("candidate")),
-        selected_eeg_files=target_paths,
-        label_carriers=[shared_labels],
         label_carrier_plan=[
             {
                 "path": shared_labels,
@@ -433,9 +409,7 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
             }
         ],
     )
-    _record_review(state, scan, candidate)
-    applied = _applied(state, candidate)
-    state.record_applied(applied)
+    applied = _apply_review(state, scan, candidate)
     file_mapping = dict.fromkeys(target_paths, shared_labels)
 
     record = state.record_label_import_for_recipe(

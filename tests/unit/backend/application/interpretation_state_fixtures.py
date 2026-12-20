@@ -18,6 +18,8 @@ from XBrainLab.backend.load_data.recipe import (
 from XBrainLab.backend.load_data.review import (
     InterpretationPreview,
     ValidationDecision,
+    build_interpretation_preview,
+    validate_interpretation_candidate,
 )
 from XBrainLab.backend.load_data.scan import ScanResult
 
@@ -73,48 +75,23 @@ def _scanned_candidate(state: DataInterpretationSessionState):
 def _preview(
     candidate: InterpretationCandidate, preview_id: str
 ) -> InterpretationPreview:
-    return InterpretationPreview(
-        preview_id=preview_id,
-        candidate_id=candidate.candidate_id,
-        summary="Found 1 EEG file(s) and 1 label/event carrier(s).",
-        file_count=1,
-        label_carrier_count=1,
-        label_carrier_preview=[dict(candidate.label_carrier_plan[0])],
-        metadata_preview=[{"file": "sub-01_raw.fif"}],
-        format_capabilities=[{"format": "fif", "status": "safe"}],
-        warnings=list(candidate.warnings),
-        confirmation_items=list(candidate.confirmation_items),
-        event_roles=dict(candidate.event_roles),
-        class_map=dict(candidate.class_map),
-    )
+    return build_interpretation_preview(preview_id=preview_id, candidate=candidate)
 
 
 def _decision(candidate: InterpretationCandidate) -> ValidationDecision:
-    return ValidationDecision(
-        candidate_id=candidate.candidate_id,
-        decision="needs_confirmation",
-        required_confirmations=list(candidate.confirmation_items),
-    )
+    # State-only tests model an already reviewed source, without opening its files.
+    return validate_interpretation_candidate(candidate, recheck_content_identity=False)
 
 
 def _applied(
     state: DataInterpretationSessionState,
     candidate: InterpretationCandidate,
 ) -> AppliedInterpretation:
-    return AppliedInterpretation(
+    return AppliedInterpretation.from_candidate(
         interpretation_id=state.next_id("interpretation"),
-        candidate_id=candidate.candidate_id,
-        source_path=candidate.source_path,
-        source_kind=candidate.source_kind,
-        loaded_files=list(candidate.selected_eeg_files),
-        label_carriers=list(candidate.label_carriers),
-        label_carrier_plan=[dict(item) for item in candidate.label_carrier_plan],
-        format_capabilities=[dict(item) for item in candidate.format_capabilities],
-        validation_decision="needs_confirmation",
-        confirmations=list(candidate.confirmation_items),
-        event_roles=dict(candidate.event_roles),
-        class_map=dict(candidate.class_map),
-        recipe_trace=[*candidate.recipe_trace, "validation:needs_confirmation"],
+        candidate=candidate,
+        decision=_decision(candidate),
+        loaded_files=candidate.selected_eeg_files,
     )
 
 
@@ -134,3 +111,10 @@ def _record_review(
 ) -> None:
     state.record_scan(scan)
     state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
+
+
+def _apply_review(state, scan, candidate):
+    _record_review(state, scan, candidate)
+    applied = _applied(state, candidate)
+    state.record_applied(applied)
+    return applied
