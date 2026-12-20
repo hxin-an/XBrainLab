@@ -12,7 +12,6 @@ import csv
 import hashlib
 import io
 import json
-import os
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -30,6 +29,7 @@ from .file_observation import (
     ParsedContentTooLargeError,
     content_probe_sha256,
     open_stable_file,
+    stat_change_time_is_reliable,
 )
 from .path_identity import absolute_path_value
 
@@ -38,7 +38,6 @@ DEFAULT_PARSED_CACHE_MAX_RETAINED_BYTES = 32 * 1024 * 1024
 DEFAULT_PARSED_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
 PARSED_CONTENT_HASH_ALGORITHM = "sha256"
 DELIMITED_TABLE_PARSER_SCHEMA_VERSION = 1
-_STAT_CHANGE_TIME_IS_RELIABLE = os.name != "nt"
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +220,9 @@ class ParsedContentCache:
         hit = self._path_cache_hit(path, contract, value_kind=kind)
         if hit is not None:
             return hit
-        payload, identity = self._read_stable_bytes(path)
+        payload, identity = _stable_file_bytes(path, max_file_bytes=self.max_file_bytes)
+        with self._lock:
+            self._file_read_count += 1
         value, key = self._parse_content(payload, contract, delimiter=delimiter)
         self._bind_path(path, identity=identity, key=key, value_kind=kind)
         return value, key
@@ -241,24 +242,25 @@ class ParsedContentCache:
             raise ValueError("supplied content does not match expected SHA-256")
         key = ParsedContentKey(*contract, len(payload), digest)
         with self._lock:
-            value = self._lookup_locked(key, value_kind=kind)
-            if value is None:
-                self._miss_count += 1
-                value = (
-                    _freeze_json(_parse_json_value(payload))
-                    if delimiter is None
-                    else _parse_delimited_table(
-                        payload, delimiter=delimiter, content_sha256=digest
-                    )
+            entry = self._lookup_locked(key, value_kind=kind)
+            if entry is not None:
+                return entry.value, key
+            self._miss_count += 1
+            value = (
+                _freeze_json(_parse_json_value(payload))
+                if delimiter is None
+                else _parse_delimited_table(
+                    payload, delimiter=delimiter, content_sha256=digest
                 )
-                self._parse_count += 1
-                self._retain_locked(
-                    key,
-                    _CacheEntry(
-                        value, max(len(payload), _estimated_value_bytes(value)), kind
-                    ),
-                )
-        return value, key
+            )
+            self._parse_count += 1
+            self._retain_locked(
+                key,
+                _CacheEntry(
+                    value, max(len(payload), _estimated_value_bytes(value)), kind
+                ),
+            )
+            return value, key
 
     def _path_cache_hit(
         self,
@@ -267,7 +269,7 @@ class ParsedContentCache:
         *,
         value_kind: str,
     ) -> tuple[_CachedValue, ParsedContentKey] | None:
-        canonical_path = _canonical_path(path)
+        canonical_path = absolute_path_value(path)
         verified_identity = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(
             canonical_path
         )
@@ -286,7 +288,7 @@ class ParsedContentCache:
             # Windows exposes creation time as ctime.  Even inside an admitted
             # guard, its bounded probe cannot prove that unchanged middle bytes
             # still match the full-SHA cache identity, so force a complete read.
-            if not _STAT_CHANGE_TIME_IS_RELIABLE:
+            if not stat_change_time_is_reliable():
                 return None
             if verified_identity is None:
                 try:
@@ -304,16 +306,7 @@ class ParsedContentCache:
                 self._path_bindings.pop(binding_key, None)
                 return None
             self._path_bindings.move_to_end(binding_key)
-            return cached, binding.cache_key
-
-    def _read_stable_bytes(self, path: Path) -> tuple[bytes, FileObservation]:
-        payload, identity = _stable_file_bytes(
-            path,
-            max_file_bytes=self.max_file_bytes,
-        )
-        with self._lock:
-            self._file_read_count += 1
-        return payload, identity
+            return cached.value, binding.cache_key
 
     def _bind_path(
         self,
@@ -323,7 +316,7 @@ class ParsedContentCache:
         key: ParsedContentKey,
         value_kind: str,
     ) -> None:
-        binding_key = (_canonical_path(path), key.parser_id, key.schema_version)
+        binding_key = (absolute_path_value(path), key.parser_id, key.schema_version)
         with self._lock:
             if key not in self._entries:
                 return
@@ -341,13 +334,14 @@ class ParsedContentCache:
         key: ParsedContentKey,
         *,
         value_kind: str,
-    ) -> _CachedValue | None:
+    ) -> _CacheEntry | None:
+        """A cached JSON null is a hit even though its value is None."""
         entry = self._entries.get(key)
         if entry is None or entry.value_kind != value_kind:
             return None
         self._entries.move_to_end(key)
         self._hit_count += 1
-        return entry.value
+        return entry
 
     def _retain_locked(self, key: ParsedContentKey, entry: _CacheEntry) -> None:
         if entry.retained_bytes > self.max_retained_bytes:
@@ -403,7 +397,7 @@ def _stable_file_bytes(
     path: Path, *, max_file_bytes: int
 ) -> tuple[bytes, FileObservation]:
     path = path.expanduser()
-    admitted = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(_canonical_path(path))
+    admitted = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(absolute_path_value(path))
     with open_stable_file(
         path, max_file_bytes=max_file_bytes, match_entry=False, admitted=admitted
     ) as (
@@ -430,10 +424,6 @@ def _path_identity(path: Path) -> FileObservation:
     ):
         probe = content_probe_sha256(handle, opened.st_size)
         return FileObservation.from_stat(opened, probe, change_time_ns)
-
-
-def _canonical_path(path: Path) -> str:
-    return absolute_path_value(path)
 
 
 def _parser_contract(parser_id: str, schema_version: int) -> tuple[str, int]:
@@ -507,7 +497,7 @@ def verified_parsed_content_paths(
     """Bind this parser group to the exact identities its guard admitted."""
     verified = dict(_VERIFIED_PARSED_CONTENT_IDENTITIES.get())
     for path, identity in identities.items():
-        verified[_canonical_path(Path(path))] = identity
+        verified[absolute_path_value(path)] = identity
     token = _VERIFIED_PARSED_CONTENT_IDENTITIES.set(MappingProxyType(verified))
     try:
         yield
@@ -536,7 +526,9 @@ def open_delimited_rows(
     try:
         table = parsed_delimited_table(path, delimiter=delimiter)
     except ParsedContentTooLargeError:
-        admitted = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(_canonical_path(path))
+        admitted = _VERIFIED_PARSED_CONTENT_IDENTITIES.get().get(
+            absolute_path_value(path)
+        )
         with open_stable_file(path, match_entry=False, admitted=admitted) as (
             stream,
             _,

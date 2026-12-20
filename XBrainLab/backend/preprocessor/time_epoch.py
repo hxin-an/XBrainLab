@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import mne
 import numpy as np
@@ -52,7 +51,7 @@ class EpochBoundarySummary:
 
 
 def summarize_epoch_boundaries(
-    data_list: list[Any],
+    data_list: list[Raw],
     selected_event_names: list[str] | dict[str, int] | None,
     *,
     tmin: float,
@@ -65,16 +64,16 @@ def summarize_epoch_boundaries(
     for data in checked_recordings(data_list, "Checking EEG epoch boundaries"):
         events, event_id = data.get_event_list()
         event_array = np.asarray(events)
-        if event_array.ndim == 2 and event_array.shape[1] >= 3:
-            mask, _ = epoch_event_selection(event_array, event_id, selected_event_names)
-            selected = event_array[mask]
-            selected_total += len(selected)
-            if len(selected):
-                excluded = TimeEpoch._boundary_drop_count(
-                    data.get_mne(), selected, tmin=tmin, tmax=tmax
-                )
-                excluded_total += excluded
-                affected_recordings += int(excluded > 0)
+        if event_array.ndim != 2 or event_array.shape[1] < 3:
+            continue
+        mask, _ = epoch_event_selection(event_array, event_id, selected_event_names)
+        samples = event_array[mask, 0]
+        if not len(samples):
+            continue
+        selected_total += len(samples)
+        excluded = _boundary_drop_count(data.get_mne(), samples, tmin=tmin, tmax=tmax)
+        excluded_total += excluded
+        affected_recordings += int(excluded > 0)
 
     return EpochBoundarySummary(
         selected_event_count=selected_total,
@@ -195,8 +194,8 @@ class TimeEpoch(PreprocessBase):
             preprocessed_data, selected_event_names, event_label_aliases
         )
         mne_raw = preprocessed_data.get_mne()
-        boundary_drop_count = self._boundary_drop_count(
-            mne_raw, selected_events, tmin=tmin, tmax=tmax
+        boundary_drop_count = _boundary_drop_count(
+            mne_raw, selected_events[:, 0], tmin=tmin, tmax=tmax
         )
         if boundary_drop_count and not allow_boundary_drop:
             suffix = "" if boundary_drop_count == 1 else "s"
@@ -295,21 +294,21 @@ class TimeEpoch(PreprocessBase):
                 selected_events[selected_events[:, -1] == raw_code, -1] = semantic_code
         return selected_events, semantic_event_id
 
-    @staticmethod
-    def _boundary_drop_count(
-        mne_raw,
-        selected_events: np.ndarray,
-        *,
-        tmin: float,
-        tmax: float,
-    ) -> int:
-        """Count selected events whose fixed window exceeds recording bounds."""
-        sfreq = float(mne_raw.info["sfreq"])
-        start_offset, stop_offset = epoch_sample_offsets(tmin, tmax, sfreq)
-        first_sample = int(mne_raw.first_samp)
-        last_sample = int(mne_raw.last_samp)
-        event_samples = selected_events[:, 0].astype(int, copy=False)
-        outside = (event_samples + start_offset < first_sample) | (
-            event_samples + stop_offset > last_sample
-        )
-        return int(np.count_nonzero(outside))
+
+def _boundary_drop_count(
+    mne_raw,
+    samples: np.ndarray,
+    *,
+    tmin: float,
+    tmax: float,
+) -> int:
+    """Count selected events whose fixed window exceeds recording bounds."""
+    sfreq = float(mne_raw.info["sfreq"])
+    start_offset, stop_offset = epoch_sample_offsets(tmin, tmax, sfreq)
+    first_sample = int(mne_raw.first_samp)
+    last_sample = int(mne_raw.last_samp)
+    event_samples = samples.astype(int, copy=False)
+    outside = (event_samples + start_offset < first_sample) | (
+        event_samples + stop_offset > last_sample
+    )
+    return int(np.count_nonzero(outside))

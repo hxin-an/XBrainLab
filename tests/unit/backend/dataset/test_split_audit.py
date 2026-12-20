@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import cast
 
 import numpy as np
 import pytest
@@ -22,46 +20,20 @@ from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import TrainingType
 
 
-class _EpochData:
-    subject = np.array([0, 0, 1, 1, 2, 2])
-    session = np.array([0, 0, 0, 1, 0, 1])
-    label = np.array([0, 1, 0, 1, 0, 1])
-    trial_group = np.array([0, 0, 1, 2, 3, 4])
-
-    def get_subject_list_by_mask(self, mask):
-        return self.subject[mask]
-
-    def get_session_list_by_mask(self, mask):
-        return self.session[mask]
-
-    def get_label_list_by_mask(self, mask):
-        return self.label[mask]
-
-    def get_trial_group_list(self):
-        return self.trial_group
-
-
 def _issue(result, kind):
     return next(issue for issue in result.issues if issue.details.get("kind") == kind)
 
 
-def _dataset(train, val, test, name="split_0") -> Dataset:
-    train_mask = np.array(train, dtype=bool)
-    val_mask = np.array(val, dtype=bool)
-    test_mask = np.array(test, dtype=bool)
-    return cast(
-        Dataset,
-        SimpleNamespace(
-            train_mask=train_mask,
-            val_mask=val_mask,
-            test_mask=test_mask,
-            get_name=lambda: name,
-            get_train_len=lambda: int(train_mask.sum()),
-            get_val_len=lambda: int(val_mask.sum()),
-            get_test_len=lambda: int(test_mask.sum()),
-            get_epoch_data=lambda: _EpochData(),
-        ),
-    )
+def _legacy_dataset(
+    *, train: list[int], validation: list[int], test: list[int]
+) -> Dataset:
+    """Retain atomic trial groups after losing source-coordinate provenance."""
+    recording = recording_epochs("legacy.fif", [100, 150, 300, 400, 500, 600])
+    epochs = Epochs([recording])
+    epochs.subject = np.array([0, 0, 1, 1, 2, 2])
+    epochs.session = np.array([0, 0, 0, 1, 0, 1])
+    epochs.epoch_window_provenance = ()
+    return _split_epoch_data(epochs, train=train, validation=validation, test=test)
 
 
 def _recording_epochs(filepath: str, event_samples: list[int]) -> Raw:
@@ -105,11 +77,7 @@ def _recording_window_dataset(
 
 
 def test_audit_dataset_splits_detects_overlap():
-    dataset = _dataset(
-        [True, True, False],
-        [False, True, False],
-        [False, False, True],
-    )
+    dataset = _legacy_dataset(train=[0, 1], validation=[1], test=[2])
 
     result = audit_dataset_splits([dataset])
 
@@ -119,27 +87,11 @@ def test_audit_dataset_splits_detects_overlap():
 
 
 def test_audit_dataset_splits_rejects_one_class_supervised_data() -> None:
-    labels = np.zeros(6, dtype=int)
-    epoch_data = SimpleNamespace(
-        get_subject_list_by_mask=lambda mask: np.arange(6)[mask],
-        get_session_list_by_mask=lambda mask: np.zeros(6, dtype=int)[mask],
-        get_label_list_by_mask=lambda mask: labels[mask],
+    recording = recording_epochs(
+        "one-class.fif", [100, 200, 300, 400, 500, 600], labels=[1] * 6
     )
-    train_mask = np.array([True, True, False, False, False, False])
-    val_mask = np.array([False, False, True, True, False, False])
-    test_mask = np.array([False, False, False, False, True, True])
-    dataset = cast(
-        Dataset,
-        SimpleNamespace(
-            train_mask=train_mask,
-            val_mask=val_mask,
-            test_mask=test_mask,
-            get_name=lambda: "one-class",
-            get_train_len=lambda: 2,
-            get_val_len=lambda: 2,
-            get_test_len=lambda: 2,
-            get_epoch_data=lambda: epoch_data,
-        ),
+    dataset = _split_epoch_data(
+        Epochs([recording]), train=[0, 1], validation=[2, 3], test=[4, 5]
     )
 
     result = audit_dataset_splits([dataset])
@@ -339,11 +291,7 @@ def test_trial_wise_audit_matches_copied_paths_by_reviewed_content_identity():
 
 
 def test_trial_wise_audit_blocks_when_epoch_window_provenance_is_missing():
-    dataset = _dataset(
-        [True, True, False, False, False, False],
-        [False, False, True, True, False, False],
-        [False, False, False, False, True, True],
-    )
+    dataset = _legacy_dataset(train=[0, 1], validation=[2, 3], test=[4, 5])
 
     result = audit_dataset_splits([dataset], protocol="trial-wise")
 
@@ -377,11 +325,7 @@ def test_trial_wise_audit_blocks_unverified_epoch_array_coordinates():
 
 
 def test_subject_wise_audit_keeps_unknown_coordinates_non_blocking() -> None:
-    dataset = _dataset(
-        [True, True, False, False, False, False],
-        [False, False, True, True, False, False],
-        [False, False, False, False, True, True],
-    )
+    dataset = _legacy_dataset(train=[0, 1], validation=[2, 3], test=[4, 5])
 
     result = audit_dataset_splits([dataset], protocol="subject-wise")
 
@@ -392,11 +336,7 @@ def test_subject_wise_audit_keeps_unknown_coordinates_non_blocking() -> None:
 
 
 def test_audit_dataset_splits_blocks_missing_class_coverage():
-    dataset = _dataset(
-        [True, False, False, False, False, False],
-        [False, True, False, True, False, False],
-        [False, False, True, False, True, False],
-    )
+    dataset = _legacy_dataset(train=[0], validation=[1, 3], test=[2, 4])
 
     result = audit_dataset_splits([dataset])
 
@@ -406,11 +346,7 @@ def test_audit_dataset_splits_blocks_missing_class_coverage():
 
 
 def test_audit_dataset_splits_detects_subject_wise_leakage():
-    dataset = _dataset(
-        [True, False, False, False, False, False],
-        [False, True, False, False, False, False],
-        [False, False, True, False, False, False],
-    )
+    dataset = _legacy_dataset(train=[0], validation=[1], test=[2])
 
     result = audit_dataset_splits([dataset], protocol="subject-wise")
 
@@ -419,11 +355,7 @@ def test_audit_dataset_splits_detects_subject_wise_leakage():
 
 
 def test_audit_dataset_splits_detects_session_wise_leakage():
-    dataset = _dataset(
-        [True, False, False, False, False, False],
-        [False, False, False, False, False, False],
-        [False, True, False, False, False, False],
-    )
+    dataset = _legacy_dataset(train=[0], validation=[], test=[1])
 
     result = audit_dataset_splits([dataset], protocol="session-wise")
 
@@ -432,11 +364,7 @@ def test_audit_dataset_splits_detects_session_wise_leakage():
 
 
 def test_session_audit_distinguishes_same_named_sessions_of_different_subjects():
-    dataset = _dataset(
-        [True, False, False, False, False, False],
-        [False, False, False, False, False, False],
-        [False, False, True, False, False, False],
-    )
+    dataset = _legacy_dataset(train=[0], validation=[], test=[2])
 
     result = audit_dataset_splits([dataset], protocol="session-wise")
 
@@ -445,11 +373,7 @@ def test_session_audit_distinguishes_same_named_sessions_of_different_subjects()
 
 def test_audit_applies_mixed_protocols_to_their_respective_partition_pairs():
     """Only the validation-trial versus train pair leaks in this fixture."""
-    dataset = _dataset(
-        [True, False, False, False, False, False],
-        [False, True, False, False, False, False],
-        [False, False, False, True, False, False],
-    )
+    dataset = _legacy_dataset(train=[0], validation=[1], test=[3])
 
     result = audit_dataset_splits(
         [dataset],
@@ -466,11 +390,7 @@ def test_audit_applies_mixed_protocols_to_their_respective_partition_pairs():
 
 def test_mixed_session_test_and_trial_validation_blocks_unverified_coordinates():
     """Trial validation needs temporal provenance even when test is session-wise."""
-    dataset = _dataset(
-        [True, True, False, False, False, False],
-        [False, False, True, True, False, False],
-        [False, False, False, False, True, True],
-    )
+    dataset = _legacy_dataset(train=[0, 1], validation=[2, 3], test=[4, 5])
 
     result = audit_dataset_splits(
         [dataset],
@@ -538,11 +458,7 @@ def test_epoch_window_audit_ignores_unavailable_epochs_outside_dataset_scope():
 
 
 def test_pair_scoped_trial_protocol_rejects_atomic_group_leakage():
-    dataset = _dataset(
-        [True, False, False, False, False, False],
-        [False, False, False, False, False, False],
-        [False, True, False, False, False, False],
-    )
+    dataset = _legacy_dataset(train=[0], validation=[], test=[1])
 
     result = audit_dataset_splits(
         [dataset],

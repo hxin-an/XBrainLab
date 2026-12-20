@@ -16,6 +16,14 @@ from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_n
 _PROBE_BYTES = 4096
 
 
+def stat_change_time_is_reliable() -> bool:
+    """Return whether ``st_ctime`` tracks content-changing metadata updates."""
+    # Native Windows exposes creation time as st_ctime. A same-size rewrite can
+    # therefore restore mtime and evade a stat-only cache check. In that
+    # environment candidate content digests must be recomputed instead of reused.
+    return os.name != "nt"
+
+
 @dataclass(frozen=True, slots=True)
 class FileObservation:
     """Filesystem observations from the opened file descriptor."""

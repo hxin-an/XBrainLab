@@ -10,6 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    simulate_distinct_handle_metadata,
+)
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
 from XBrainLab.backend.load_data import (
     label_carriers as data_interpretation_label_carriers,
@@ -42,9 +45,13 @@ def _clear_default_cache() -> Iterator[None]:
     default_parsed_content_cache().clear()
 
 
-def test_json_cache_key_binds_parser_schema_and_full_content_identity() -> None:
+@pytest.mark.parametrize(
+    "payload", [b'{"Name":"Example","BIDSVersion":"1.9.0"}', b"null"]
+)
+def test_json_cache_key_binds_parser_schema_and_full_content_identity(
+    payload: bytes,
+) -> None:
     cache = ParsedContentCache(max_entries=8, max_retained_bytes=4096)
-    payload = b'{"Name":"Example","BIDSVersion":"1.9.0"}'
 
     first, first_key = cache.json_value_from_verified_bytes(
         payload,
@@ -62,7 +69,7 @@ def test_json_cache_key_binds_parser_schema_and_full_content_identity() -> None:
         schema_version=2,
     )
 
-    assert first == repeated
+    assert first == repeated == json.loads(payload)
     assert first_key == repeated_key
     assert first_key.content_bytes == len(payload)
     assert first_key.content_sha256 == hashlib.sha256(payload).hexdigest()
@@ -93,8 +100,8 @@ def test_returned_json_cannot_mutate_cached_truth() -> None:
 def _use_reliable_change_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        True,
+        "stat_change_time_is_reliable",
+        lambda: True,
     )
 
 
@@ -148,36 +155,10 @@ def test_stable_descriptor_with_different_metadata_is_accepted(
     monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     path = tmp_path / "sidecar.json"
     path.write_text('{"Name":"Example"}', encoding="utf-8")
-    real_fstat = os.fstat
-    real_lstat = Path.lstat
-
-    def _different_path_metadata(value: Path) -> SimpleNamespace | os.stat_result:
-        observed = real_lstat(value)
-        if value != path:
-            return observed
-        return SimpleNamespace(
-            st_mode=observed.st_mode,
-            st_size=observed.st_size,
-            st_dev=observed.st_dev + 10,
-            st_ino=observed.st_ino + 10,
-            st_mtime_ns=observed.st_mtime_ns + 10,
-            st_ctime_ns=observed.st_ctime_ns + 10,
-            st_file_attributes=0,
-        )
-
-    def _different_descriptor_metadata(fd: int) -> SimpleNamespace:
-        observed = real_fstat(fd)
-        return SimpleNamespace(
-            st_mode=observed.st_mode,
-            st_size=observed.st_size,
-            st_dev=observed.st_dev + 1,
-            st_ino=observed.st_ino + 1,
-            st_mtime_ns=observed.st_mtime_ns + 1,
-            st_ctime_ns=observed.st_ctime_ns + 1,
-        )
-
-    monkeypatch.setattr(os, "fstat", _different_descriptor_metadata)
-    monkeypatch.setattr(Path, "lstat", _different_path_metadata)
+    size = path.stat().st_size
+    descriptor = simulate_distinct_handle_metadata(
+        monkeypatch, path, path_bytes=size, handle_bytes=size
+    )
 
     payload, identity = data_interpretation_parsed_cache._stable_file_bytes(
         path,
@@ -187,7 +168,7 @@ def test_stable_descriptor_with_different_metadata_is_accepted(
 
     assert payload == b'{"Name":"Example"}'
     assert identity.file_bytes == len(payload)
-    assert identity.inode == path.stat().st_ino + 1
+    assert identity.inode == descriptor.st_ino != path.stat().st_ino
     assert probe_identity == identity
 
 
@@ -398,8 +379,8 @@ def test_unreliable_change_time_re_reads_same_size_middle_rewrite(
     )
     monkeypatch.setattr(
         data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        False,
+        "stat_change_time_is_reliable",
+        lambda: False,
     )
 
     repeated = _read_admitted_table(cache, path, parser_id="windows-middle-rewrite")
@@ -674,7 +655,7 @@ def test_label_timing_checks_retained_events_in_one_table_read(
     )
     cache = default_parsed_content_cache()
     monkeypatch.setattr(
-        data_interpretation_parsed_cache, "_STAT_CHANGE_TIME_IS_RELIABLE", False
+        data_interpretation_parsed_cache, "stat_change_time_is_reliable", lambda: False
     )
     if streaming:
         monkeypatch.setattr(cache, "max_file_bytes", 1)

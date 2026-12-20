@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -74,15 +75,10 @@ class AdmittedResourceReader:
                 resolved_path_value(path) for path in requested_paths
             )
         )
-        canonical_paths = [retained_scope.value(path) for path in requested_paths]
-        expected = set(canonical_paths)
-        files = preflight.to_diagnostics().get("files")
-        rows = (
-            [row for row in files if isinstance(row, dict)]
-            if isinstance(files, list)
-            else []
+        expected = {retained_scope.value(path) for path in requested_paths}
+        admitted_bytes, preflight_dependencies, bounds = _preflight_inputs(
+            preflight.to_diagnostics().get("files"), expected, retained_scope
         )
-        admitted_bytes = _preflight_file_bytes(rows, expected, retained_scope)
         missing = sorted(expected - admitted_bytes.keys())
         if missing:
             raise _resource_error(
@@ -108,7 +104,6 @@ class AdmittedResourceReader:
                     purpose="resource admission",
                 )
             admitted[key] = identity
-        preflight_dependencies = _preflight_dependencies(rows, expected, retained_scope)
         explicit_dependencies = _explicit_dependencies(
             dependent_files,
             admitted=expected,
@@ -120,9 +115,7 @@ class AdmittedResourceReader:
                 preflight_dependencies,
                 explicit_dependencies,
             ),
-            recording_bounds=_preflight_recording_bounds(
-                rows, expected, retained_scope
-            ),
+            recording_bounds=bounds,
             path_identity_scope=retained_scope,
         )
 
@@ -163,22 +156,6 @@ class AdmittedResourceReader:
         """Fail closed when a parser input was not admitted or has changed."""
         resource_path = Path(path)
         key = self.canonical_key(resource_path)
-        self._assert_unchanged_now(
-            resource_path,
-            key=key,
-            purpose=purpose,
-            parse_started=parse_started,
-        )
-
-    def _assert_unchanged_now(
-        self,
-        resource_path: Path,
-        *,
-        key: str,
-        purpose: str,
-        parse_started: bool,
-    ) -> None:
-        """Perform one non-memoized admitted identity check."""
         admitted = self.admitted_files.get(key)
         if admitted is None:
             raise _resource_error(
@@ -258,9 +235,9 @@ class AdmittedResourceReader:
         aliases: list[tuple[Path, str]] = []
         expanded: list[Path] = []
         seen: set[str] = set()
-        pending = [Path(path) for path in paths]
+        pending = deque(Path(path) for path in paths)
         while pending:
-            path = pending.pop(0)
+            path = pending.popleft()
             key = self.canonical_key(path)
             if absolute_path_value(path) != key or ".." in path.parts:
                 aliases.append((path, key))
@@ -292,80 +269,63 @@ class AdmittedResourceReader:
         }
 
 
-def _preflight_file_bytes(
-    rows: list[dict[str, Any]],
+def _preflight_inputs(
+    files: object,
     expected: set[str],
     path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, int]:
-    admitted: dict[str, int] = {}
-    for row in rows:
-        raw_path = str(row.get("path") or "").strip()
-        file_bytes = row.get("file_bytes")
-        if not raw_path or not isinstance(file_bytes, int) or file_bytes < 0:
-            continue
-        key = path_identity_scope.value(raw_path)
-        if key in expected:
-            admitted[key] = file_bytes
-    return admitted
-
-
-def _preflight_dependencies(
-    rows: list[dict[str, Any]],
-    admitted: set[str],
-    path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, list[str]]:
+) -> tuple[dict[str, int], dict[str, list[str]], dict[str, AdmittedRecordingBounds]]:
+    """Bind each preflight row once, retaining only this reader's scope."""
+    sizes: dict[str, int] = {}
     dependencies: dict[str, list[str]] = {}
-    for row in rows:
-        owner_text = str(row.get("path") or "").strip()
-        dependency_text = str(row.get("associated_data_file") or "").strip()
-        if not owner_text or not dependency_text:
-            continue
-        owner = path_identity_scope.value(owner_text)
-        dependency = path_identity_scope.value(dependency_text)
-        if owner not in admitted or dependency not in admitted:
-            continue
-        dependencies.setdefault(owner, []).append(dependency)
-    return dependencies
-
-
-def _preflight_recording_bounds(
-    rows: list[dict[str, Any]],
-    admitted: set[str],
-    path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, AdmittedRecordingBounds]:
     bounds: dict[str, AdmittedRecordingBounds] = {}
-    for row in rows:
-        if row.get("size_bound_known", True) is not True:
+    for row in files if isinstance(files, list) else ():
+        if not isinstance(row, dict):
             continue
         raw_path = str(row.get("path") or "").strip()
-        sample_count = row.get("time_samples")
-        sampling_frequency = row.get("sampling_rate_hz")
-        if (
-            not raw_path
-            or isinstance(sample_count, bool)
-            or not isinstance(sample_count, int)
-            or sample_count <= 0
-            or isinstance(sampling_frequency, bool)
-            or not isinstance(sampling_frequency, int | float)
-            or not math.isfinite(float(sampling_frequency))
-            or float(sampling_frequency) <= 0
-            or not _is_continuous_recording(row.get("trials"))
-        ):
+        if not raw_path:
             continue
         key = path_identity_scope.value(raw_path)
-        if key not in admitted:
+        if key not in expected:
             continue
-        bounds[key] = AdmittedRecordingBounds(
-            sample_count=sample_count,
-            sampling_frequency_hz=float(sampling_frequency),
-            first_sample=(
-                row["first_sample"]
-                if isinstance(row.get("first_sample"), int)
-                and not isinstance(row["first_sample"], bool)
-                else None
-            ),
-        )
-    return bounds
+        file_bytes = row.get("file_bytes")
+        if isinstance(file_bytes, int) and file_bytes >= 0:
+            sizes[key] = file_bytes
+        dependency = str(row.get("associated_data_file") or "").strip()
+        if dependency:
+            dependent_path = path_identity_scope.value(dependency)
+            if dependent_path in expected:
+                dependencies.setdefault(key, []).append(dependent_path)
+        recording = _recording_bounds(row)
+        if recording is not None:
+            bounds[key] = recording
+    return sizes, dependencies, bounds
+
+
+def _recording_bounds(row: dict[str, Any]) -> AdmittedRecordingBounds | None:
+    sample_count = row.get("time_samples")
+    sampling_frequency = row.get("sampling_rate_hz")
+    if (
+        row.get("size_bound_known", True) is not True
+        or isinstance(sample_count, bool)
+        or not isinstance(sample_count, int)
+        or sample_count <= 0
+        or isinstance(sampling_frequency, bool)
+        or not isinstance(sampling_frequency, int | float)
+        or not math.isfinite(float(sampling_frequency))
+        or float(sampling_frequency) <= 0
+        or not _is_continuous_recording(row.get("trials"))
+    ):
+        return None
+    first_sample = row.get("first_sample")
+    return AdmittedRecordingBounds(
+        sample_count=sample_count,
+        sampling_frequency_hz=float(sampling_frequency),
+        first_sample=(
+            first_sample
+            if isinstance(first_sample, int) and not isinstance(first_sample, bool)
+            else None
+        ),
+    )
 
 
 def _is_continuous_recording(raw_trials: Any) -> bool:

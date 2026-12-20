@@ -239,7 +239,8 @@ def simulate_distinct_handle_metadata(
     *,
     path_bytes: int,
     handle_bytes: int,
-) -> None:
+) -> SimpleNamespace:
+    """Expose independent, stable observations and return the descriptor metadata."""
     mode = path.stat().st_mode
     real_stat = Path.stat
 
@@ -263,6 +264,7 @@ def simulate_distinct_handle_metadata(
 
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(os, "fstat", lambda _descriptor: handle_stat)
+    return handle_stat
 
 
 def csv_timestamp_plan(labels: Path, eeg: Path, *, decisions, run_class_map):

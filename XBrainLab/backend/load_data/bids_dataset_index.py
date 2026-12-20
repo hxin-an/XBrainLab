@@ -249,6 +249,16 @@ class BidsDatasetIndex:
         )
 
     @cached_property
+    def indexed_files_by_directory(self) -> Mapping[Path, tuple[str, ...]]:
+        """Group the immutable inventory once for per-recording inheritance."""
+        grouped: dict[Path, list[str]] = {}
+        for path in self.indexed_files:
+            grouped.setdefault(Path(path).parent, []).append(path)
+        return MappingProxyType(
+            {directory: tuple(files) for directory, files in grouped.items()}
+        )
+
+    @cached_property
     def _indexed_files_by_key(self) -> dict[str, str]:
         # Derived only from this immutable snapshot; freshness remains is_current's job.
         indexed: dict[str, str] = {}

@@ -12,6 +12,7 @@ import stat
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from heapq import merge
 from pathlib import Path
 from typing import Literal
 
@@ -20,6 +21,7 @@ from XBrainLab.backend.load_data.bids_dataset_index import (
     build_bids_dataset_index,
     current_bids_dataset_index_for_path,
 )
+from XBrainLab.backend.load_data.file_observation import file_stat_key
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 from .errors import PreconditionError
@@ -832,14 +834,7 @@ def _resolve_resources(
             "Selected recording resolves outside its BIDS dataset root."
         )
 
-    recording_entities = _filename_entities(recording.name, suffix="eeg")
-    candidates = _discover_candidates(
-        dataset_root=dataset_root,
-        recording=recording,
-        recording_entities=recording_entities,
-        indexed_files=active_index.indexed_files,
-    )
-    return _select_resources(candidates)
+    return _select_resources(_discover_candidates(active_index, recording))
 
 
 def _select_resources(candidates: tuple[_ResourceCandidate, ...]) -> _ResolvedResources:
@@ -911,45 +906,40 @@ def _select_resources(candidates: tuple[_ResourceCandidate, ...]) -> _ResolvedRe
 
 
 def _discover_candidates(
-    *,
-    dataset_root: Path,
-    recording: Path,
-    recording_entities: dict[str, str],
-    indexed_files: Iterable[str],
+    index: BidsDatasetIndex, recording: Path
 ) -> tuple[_ResourceCandidate, ...]:
-    directories = _inheritance_directories(dataset_root, recording.parent)
-    directory_depths = {directory: depth for depth, directory in enumerate(directories)}
-    directory_entry_counts: dict[Path, int] = {}
-    for path_text in indexed_files:
-        path = Path(path_text)
-        if path.parent in directory_depths:
-            directory_entry_counts[path.parent] = (
-                directory_entry_counts.get(path.parent, 0) + 1
-            )
-    oversized = next(
+    dataset_root = Path(index.root)
+    recording_entities = _filename_entities(recording.name)
+    # Containment was verified before lookup. Count every indexed entry, even
+    # unrelated files, but only resolve candidate sidecars in this ancestry.
+    ancestors = recording.relative_to(dataset_root).parents
+    depth_by_directory = {
+        dataset_root / parent: depth for depth, parent in enumerate(reversed(ancestors))
+    }
+    buckets = [
+        index.indexed_files_by_directory.get(directory, ())
+        for directory in depth_by_directory
+    ]
+    # Report the first offending directory in the original inventory order.
+    offender = min(
         (
-            directory
-            for directory, count in directory_entry_counts.items()
-            if count > _MAX_INHERITANCE_DIRECTORY_ENTRIES
+            files[0]
+            for files in buckets
+            if len(files) > _MAX_INHERITANCE_DIRECTORY_ENTRIES
         ),
-        None,
+        default=None,
     )
-    if oversized is not None:
+    if offender is not None:
         raise _MontageResourceError(
-            f"BIDS inheritance directory has too many entries: {oversized}."
+            f"BIDS inheritance directory has too many entries: {Path(offender).parent}."
         )
     candidates: list[_ResourceCandidate] = []
-    for entry in sorted(
-        (Path(path) for path in indexed_files), key=lambda path: str(path)
-    ):
+    for entry in map(Path, merge(*buckets)):
         directory = entry.parent
-        depth = directory_depths.get(directory)
-        if depth is None:
-            continue
         kind = _resource_kind(entry.name)
         if kind is None:
             continue
-        entities = _filename_entities(entry.name, suffix=kind)
+        entities = _filename_entities(entry.name)
         if not _entities_apply(entities, recording_entities):
             continue
         try:
@@ -967,7 +957,7 @@ def _discover_candidates(
                 path=resolved,
                 kind=kind,
                 entities=tuple(sorted(entities.items())),
-                directory_depth=depth,
+                directory_depth=depth_by_directory[directory],
                 inheritance_level=_inheritance_level(
                     directory,
                     dataset_root=dataset_root,
@@ -976,23 +966,6 @@ def _discover_candidates(
             )
         )
     return tuple(candidates)
-
-
-def _inheritance_directories(dataset_root: Path, local: Path) -> tuple[Path, ...]:
-    directories: list[Path] = []
-    current = local
-    while True:
-        directories.append(current)
-        if current == dataset_root:
-            break
-        parent = current.parent
-        if parent == current:
-            raise _MontageResourceError(
-                "BIDS inheritance scope does not reach the dataset root."
-            )
-        current = parent
-    directories.reverse()
-    return tuple(directories)
 
 
 def _find_dataset_root(recording: Path) -> Path | None:
@@ -1020,14 +993,9 @@ def _resource_kind(name: str) -> MontageResourceKind | None:
     return None
 
 
-def _filename_entities(filename: str, *, suffix: str) -> dict[str, str]:
+def _filename_entities(filename: str) -> dict[str, str]:
+    # A terminal eeg, electrodes or coordsystem token contains no key-value pair.
     lowered = filename.lower()
-    suffixes = {
-        "eeg": "_eeg",
-        "electrodes": "_electrodes",
-        "coordsystem": "_coordsystem",
-    }
-    semantic_suffix = suffixes[suffix]
     without_extensions = filename
     extensions = (
         ".gz",
@@ -1045,8 +1013,6 @@ def _filename_entities(filename: str, *, suffix: str) -> dict[str, str]:
         if lowered.endswith(extension):
             without_extensions = without_extensions[: -len(extension)]
             lowered = lowered[: -len(extension)]
-    if lowered.endswith(semantic_suffix):
-        without_extensions = without_extensions[: -len(semantic_suffix)]
     entities: dict[str, str] = {}
     for part in without_extensions.split("_"):
         if "-" not in part:
@@ -1105,21 +1071,11 @@ def _read_bounded_resource(path: Path) -> tuple[bytes, str]:
         raise _MontageResourceError(
             f"BIDS montage resource could not be read: {path}."
         ) from exc
-    opened_identity = (
-        opened.st_dev,
-        opened.st_ino,
-        opened.st_size,
-        opened.st_mtime_ns,
-        opened.st_ctime_ns,
-    )
-    final_identity = (
-        final.st_dev,
-        final.st_ino,
-        final.st_size,
-        final.st_mtime_ns,
-        final.st_ctime_ns,
-    )
-    if opened_identity != final_identity or len(payload) != file_bytes:
+    if (
+        file_stat_key(opened) != file_stat_key(final)
+        or opened.st_ctime_ns != final.st_ctime_ns
+        or len(payload) != file_bytes
+    ):
         raise _MontageResourceError(
             f"BIDS montage resource changed while it was read: {path}."
         )

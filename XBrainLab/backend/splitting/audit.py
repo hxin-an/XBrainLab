@@ -18,8 +18,12 @@ from XBrainLab.backend.supervised_readiness import (
 from XBrainLab.backend.utils.logger import logger
 
 from ..dataset.dataset import Dataset
-from ..dataset.epochs import EpochWindowProvenance, is_opaque_source_recording_id
-from .config import DataSplittingConfig
+from ..dataset.epochs import (
+    Epochs,
+    EpochWindowProvenance,
+    is_opaque_source_recording_id,
+)
+from .config import DataSplitter, DataSplittingConfig
 from .options import SplitByType, ValSplitByType
 
 EPOCH_WINDOW_INTERVAL_SEMANTICS = "half-open [start, end) samples"
@@ -56,20 +60,21 @@ def _partitions(dataset: Dataset) -> dict[str, np.ndarray]:
 
 def split_protocols_for_config(config: DataSplittingConfig) -> dict[str, str]:
     """Describe the requested audit scope for each enabled split rule."""
-    protocols = {"test": _split_protocol_for_rule(config.test_rule)}
+    protocols = {"test": f"{_group_key(config.test_rule)}-wise"}
     validation_rule = config.validation_rule
     if validation_rule is not None:
-        protocols["validation"] = _split_protocol_for_rule(validation_rule)
+        protocols["validation"] = f"{_group_key(validation_rule)}-wise"
     return protocols
 
 
-def _split_protocol_for_rule(rule: Any) -> str:
-    split_type = getattr(rule, "split_type", None)
+def _group_key(rule: DataSplitter) -> str:
+    """Test and validation use separate enums but share group identities."""
+    split_type = rule.split_type
     if split_type in {SplitByType.SUBJECT, ValSplitByType.SUBJECT}:
-        return "subject-wise"
+        return "subject"
     if split_type in {SplitByType.SESSION, ValSplitByType.SESSION}:
-        return "session-wise"
-    return "trial-wise"
+        return "session"
+    return "trial"
 
 
 @dataclass(frozen=True)
@@ -128,8 +133,8 @@ def materialization_digest(datasets: Iterable[Dataset]) -> str:
 def split_preview_rows(
     datasets: Iterable[Dataset],
     *,
-    test_rule: Any,
-    validation_rule: Any | None,
+    test_rule: DataSplitter,
+    validation_rule: DataSplitter | None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for dataset in datasets:
@@ -144,9 +149,10 @@ def split_preview_rows(
             epoch_data, all_mask, dataset.test_mask, all_labels, names, test_rule
         )
         validation_scope = all_mask
-        if validation_rule is not None and _rule_value(
-            validation_rule, "split_type"
-        ) != _rule_value(test_rule, "split_type"):
+        if (
+            validation_rule is not None
+            and validation_rule.split_type.value != test_rule.split_type.value
+        ):
             validation_scope = all_mask & ~dataset.test_mask
         validation = _partition_evidence(
             epoch_data,
@@ -210,12 +216,12 @@ def blocking_split_audit_issues(
 
 
 def _partition_evidence(
-    epoch_data: Any,
+    epoch_data: Epochs,
     scope_mask: np.ndarray,
     partition_mask: np.ndarray,
     all_labels: list[int],
     label_names: Mapping[Any, str],
-    rule: Any | None,
+    rule: DataSplitter | None,
 ) -> dict[str, Any]:
     if rule is None:
         return {
@@ -225,12 +231,14 @@ def _partition_evidence(
             "requested_value": None,
             "missing_class_names": [],
         }
-    split_type = _rule_value(rule, "split_type")
+    key = _group_key(rule)
     return {
-        "scope_group_count": _group_count(epoch_data, scope_mask, split_type),
-        "selected_group_count": _group_count(epoch_data, partition_mask, split_type),
-        "requested_unit": _rule_value(rule, "split_unit"),
-        "requested_value": _rule_value(rule, "value"),
+        "scope_group_count": len(set(_group_values(epoch_data, scope_mask, key))),
+        "selected_group_count": len(
+            set(_group_values(epoch_data, partition_mask, key))
+        ),
+        "requested_unit": rule.split_unit.value if rule.split_unit else None,
+        "requested_value": rule.value_var,
         "missing_class_names": _missing_label_names(
             epoch_data, partition_mask, all_labels, label_names
         ),
@@ -310,15 +318,8 @@ def _epoch_window_provenance(
     """Return provenance aligned to dataset epoch indices and reported count."""
     expected_count = len(np.asarray(dataset.train_mask))
     epoch_data = dataset.get_epoch_data()
-    getter = getattr(epoch_data, "get_epoch_window_provenance", None)
-    if not callable(getter):
-        return [None] * expected_count, 0
-
     try:
-        raw_reported = getter()
-        if not isinstance(raw_reported, Iterable):
-            return [None] * expected_count, 0
-        reported = list(raw_reported)
+        reported = tuple(epoch_data.get_epoch_window_provenance())
     except Exception:
         logger.debug("Failed to read epoch-window provenance", exc_info=True)
         return [None] * expected_count, 0
@@ -620,26 +621,6 @@ def _label_names(epoch_data: Any) -> dict[Any, str]:
     }
 
 
-def _rule_value(rule: Any, field_name: str) -> Any:
-    if isinstance(rule, Mapping):
-        return rule.get(field_name)
-    if field_name == "value":
-        return getattr(rule, "value_var", getattr(rule, "value", None))
-    value = getattr(rule, field_name, None)
-    return getattr(value, "value", value)
-
-
-def _group_count(epoch_data: Any, mask: np.ndarray, split_type: object) -> int:
-    normalized = str(getattr(split_type, "value", split_type) or "").casefold()
-    if "subject" in normalized:
-        values = epoch_data.get_subject_list_by_mask(mask)
-    elif "session" in normalized:
-        return len(set(_group_values(epoch_data, mask, "session")))
-    else:
-        values = np.asarray(epoch_data.get_trial_group_list())[mask]
-    return len(set(np.asarray(values).tolist()))
-
-
 def _group_leakage_issues(
     dataset: Dataset,
     *,
@@ -691,7 +672,7 @@ def _group_leakage_issues(
     return issues
 
 
-def _group_values(epoch_data: Any, mask: np.ndarray, key: str) -> Iterable[Any]:
+def _group_values(epoch_data: Epochs, mask: np.ndarray, key: str) -> Iterable[Any]:
     if key == "subject":
         return (int(value) for value in epoch_data.get_subject_list_by_mask(mask))
     if key == "trial":

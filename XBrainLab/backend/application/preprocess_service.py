@@ -74,6 +74,9 @@ _T = TypeVar("_T")
 
 
 def _resample_step(rate: float) -> PreprocessStep:
+    frequency = finite_float_or_none(rate)
+    if frequency is None or frequency <= 0:
+        raise PreconditionError("Resampling requires a finite rate greater than zero.")
     return PreprocessStep("Resampling EEG recordings", preprocessor.Resample, (rate,))
 
 
@@ -260,7 +263,6 @@ class PreprocessCommandService:
             return self._prepare_standard(command, source_data)
         if operation == PreprocessOperation.RESAMPLE:
             rate = self._require(command.rate, "rate")
-            self._validate_resampling_rate(rate)
             step = _resample_step(rate)
             message = f"Resampled data to {rate} Hz."
         elif operation == PreprocessOperation.NORMALIZE:
@@ -317,7 +319,6 @@ class PreprocessCommandService:
                 )
             )
         if command.rate is not None:
-            self._validate_resampling_rate(command.rate)
             following.append(_resample_step(command.rate))
         if command.channels:
             channels = command.channels
@@ -348,22 +349,11 @@ class PreprocessCommandService:
             )
 
     @staticmethod
-    def _validate_resampling_rate(rate: float) -> None:
-        frequency = finite_float_or_none(rate)
-        if frequency is None or frequency <= 0:
-            raise PreconditionError(
-                "Resampling requires a finite rate greater than zero."
-            )
-
-    @staticmethod
     def _lowest_reliable_sampling_rate(source_data: Sequence[Raw]) -> float | None:
         reliable_rates: list[float] = []
         for data in source_data:
-            getter = getattr(data, "get_sfreq", None)
-            if not callable(getter):
-                continue
             with suppress(Exception):
-                sampling_rate = finite_float_or_none(getter())
+                sampling_rate = finite_float_or_none(data.get_sfreq())
                 if sampling_rate is not None and sampling_rate > 0:
                     reliable_rates.append(sampling_rate)
         return min(reliable_rates, default=None)

@@ -18,6 +18,7 @@ from tests.unit.backend.application.application_test_support import (
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.application.split_inputs import split_rule
+from tests.unit.backend.recording_fixtures import recording_epochs
 from tests.unit.backend.training.plan_fixtures import prediction_record
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -44,7 +45,7 @@ from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
 from XBrainLab.backend.dataset.dataset import Dataset
-from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.splitting.audit import (
     SplitAuditIssue,
     SplitAuditResult,
@@ -143,31 +144,16 @@ def _two_subject_epoch_data() -> Epochs:
 
 def _split_matrix_epoch_data() -> Epochs:
     """Return real balanced epochs across four subjects and two sessions."""
-    epoch = split_epochs(stride=64)
-    epoch_count = 32
-    epoch.data = np.zeros((epoch_count, 2, 512), dtype=np.float32)
-    epoch.label = np.tile(np.asarray([0, 1, 0, 1], dtype=int), 8)
-    epoch.subject = np.repeat(np.arange(4, dtype=int), 8)
-    epoch.session = np.tile(np.repeat(np.arange(2, dtype=int), 4), 4)
-    epoch.idx = np.arange(epoch_count, dtype=int)
-    epoch.trial_group = np.arange(epoch_count, dtype=int)
-    epoch.subject_map = {index: f"S{index + 1:02d}" for index in range(4)}
-    epoch.session_map = {0: "001", 1: "002"}
-    epoch.epoch_window_provenance = tuple(
-        EpochWindowProvenance(
-            source_recording_id=f"content-sha256:{index:064x}",
-            event_sample=index * 64,
-            window_start_sample=index * 64,
-            window_end_sample_exclusive=index * 64 + 512,
-            source_sfreq=128.0,
-            epoch_sfreq=128.0,
-            tmin_seconds=0.0,
-            tmax_seconds=511 / 128,
-            source_coordinates_verified=True,
-        )
-        for index in range(epoch_count)
-    )
-    return epoch
+    recordings = []
+    for subject in ("S01", "S02", "S03", "S04"):
+        for session in ("001", "002"):
+            recording = recording_epochs(
+                f"{subject}-{session}.fif", [100, 200, 300, 400]
+            )
+            recording.set_subject_name(subject)
+            recording.set_session_name(session)
+            recordings.append(recording)
+    return Epochs(recordings)
 
 
 def _cross_validation_specification(
@@ -480,41 +466,25 @@ def test_real_shorthand_split_command_saves_canonical_non_cv_specification(
 
 
 @pytest.mark.parametrize(
-    ("train_type", "test_type", "validation_type", "protected_values"),
+    ("train_type", "test_type", "expected_groups"),
     [
-        (
-            TrainingType.FULL,
-            SplitByType.SESSION,
-            ValSplitByType.TRIAL,
-            "session",
-        ),
-        (
-            TrainingType.FULL,
-            SplitByType.SUBJECT,
-            ValSplitByType.TRIAL,
-            "subject",
-        ),
-        (
-            TrainingType.IND,
-            SplitByType.SESSION,
-            ValSplitByType.TRIAL,
-            "session",
-        ),
+        (TrainingType.FULL, SplitByType.SESSION, (8, 4, 16, 4)),
+        (TrainingType.FULL, SplitByType.SUBJECT, (4, 2, 16, 4)),
+        (TrainingType.IND, SplitByType.SESSION, (2, 1, 4, 1)),
     ],
 )
 def test_real_cross_split_preview_save_and_preparation_preserve_reviewed_membership(
     service_factory,
     train_type: TrainingType,
     test_type: SplitByType,
-    validation_type: ValSplitByType,
-    protected_values: str,
+    expected_groups: tuple[int, int, int, int],
 ) -> None:
     """Exercise real allocation through preview, save, and deferred preparation."""
     service, _epoch = service_factory(_split_matrix_epoch_data())
     specification = _cross_validation_specification(
         train_type=train_type,
         test_type=test_type,
-        validation_type=validation_type,
+        validation_type=ValSplitByType.TRIAL,
     )
     generation = service.get_view_publication().generation
     preview = _preview(
@@ -547,11 +517,21 @@ def test_real_cross_split_preview_save_and_preparation_preserve_reviewed_members
         for dataset in candidate.datasets
     }
 
+    # A session is local to its subject. Trial validation counts only the
+    # recordings left after holding out the test subjects or sessions.
+    for row in preview.rows:
+        assert (
+            row.test_scope_group_count,
+            row.test_selected_group_count,
+            row.validation_scope_group_count,
+            row.validation_selected_group_count,
+        ) == expected_groups
+
     def group_values(epoch_data, mask):
-        values = getattr(epoch_data, protected_values)[mask]
-        if protected_values == "session":
-            return set(zip(epoch_data.subject[mask], values, strict=True))
-        return set(values.tolist())
+        subjects = epoch_data.subject[mask]
+        if test_type is SplitByType.SESSION:
+            return set(zip(subjects, epoch_data.session[mask], strict=True))
+        return set(subjects.tolist())
 
     for dataset in candidate.datasets:
         epoch_data = dataset.get_epoch_data()

@@ -250,6 +250,24 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
     assert _prepare(recording).aggregate.positions_m == ((0.2, 0.0, 0.0),)
 
 
+def test_montage_counts_all_files_only_in_inheritance_directories(
+    recording: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        bids_montage_preparation, "_MAX_INHERITANCE_DIRECTORY_ENTRIES", 3
+    )
+    sibling = _write_recording(recording.parents[2], "02")
+    for path in (recording, sibling):
+        _write_cz(path.parent, "task-rest_")
+    (sibling.parent / "notes.txt").touch()
+    assert _prepare(recording).state == "ready"
+
+    (recording.parent / "notes.txt").touch()
+    rejected = _prepare(recording)
+    assert rejected.state == "failed"
+    assert f"too many entries: {recording.parent}." in (rejected.reason or "")
+
+
 def test_montage_rejects_still_current_but_incomplete_index(tmp_path: Path) -> None:
     _write_bids_dataset(tmp_path)
     recording = _write_recording(tmp_path, "01")

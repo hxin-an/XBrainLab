@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import stat as stat_module
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ from XBrainLab.backend.load_data.content_identity import identity_paths
 from XBrainLab.backend.load_data.file_observation import (
     FileChangedDuringReadError,
     open_stable_file,
+    stat_change_time_is_reliable,
 )
 from XBrainLab.backend.load_data.path_identity import (
     CanonicalPathIdentityScope,
@@ -69,14 +69,6 @@ def _deduplicate_resource_paths(paths: list[str]) -> list[str]:
         if identity := normalized_path_identity(path):
             first_spelling.setdefault(identity, path)
     return list(first_spelling.values())
-
-
-def stat_change_time_is_reliable() -> bool:
-    """Return whether ``st_ctime`` tracks content-changing metadata updates."""
-    # Native Windows exposes creation time as st_ctime. A same-size rewrite can
-    # therefore restore mtime and evade a stat-only cache check. In that
-    # environment candidate content digests must be recomputed instead of reused.
-    return os.name != "nt"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +160,7 @@ def preview_key(
     paths: list[str],
     command_name: str = CommandName.PREVIEW_INTERPRETATION.value,
 ) -> _AdmissionKey:
-    return command_name, scan.scan_id, tuple(sorted(set(_resource_keys(paths))))
+    return command_name, scan.scan_id, tuple(dict.fromkeys(_resource_keys(paths)))
 
 
 def remember_safe_admission(
