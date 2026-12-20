@@ -329,6 +329,19 @@ def _activity(manager, turn, phase):
     )
 
 
+def _responses(kind, persisted, label, *texts, ambient=None):
+    for text in texts:
+        yield kind, persisted, label, text, None
+    if ambient is not None:
+        yield (
+            kind,
+            persisted,
+            label,
+            "Persist this response using only its own typed kind.",
+            ambient,
+        )
+
+
 def _visible_notices(panel):
     messages = []
     show = panel.show_notice
@@ -602,18 +615,6 @@ class TestAgentManagerMethods:
         assert agent_mgr.assistant_status_projection.usable is False
         assert status_panel.call_count == 1
 
-    def test_backend_publication_is_not_acknowledged_before_chat_panel_exists(
-        self,
-        agent_mgr,
-        publication_retry,
-    ):
-        coordinator, publication = publication_retry
-        assert agent_mgr.chat_panel is None
-        assert coordinator.deliver(publication) is False
-        assert not agent_mgr.application_service._view_event_publisher.has_delivered_revision(
-            publication.revision
-        )
-
     def test_malformed_backend_publication_returns_false(self, agent_mgr):
         assert agent_mgr._application_publication_coordinator.deliver(object()) is False
 
@@ -672,77 +673,58 @@ class TestAgentManagerMethods:
         assert coordinator._render_status.call_count == render.call_count == 2
         assert render.call_args_list[0] == render.call_args_list[1]
 
-    def test_publication_recovers_after_bounded_local_retries(
-        self,
-        agent_mgr,
-        publication_retry,
-        qtbot,
-    ):
+    @pytest.fixture
+    def pending_publication(self, agent_mgr, publication_retry):
         coordinator, publication = publication_retry
         assert agent_mgr.chat_panel is None
-
         assert coordinator.deliver(publication) is False
         assert agent_mgr.assistant_status_projection is None
-        qtbot.waitUntil(
-            lambda: coordinator._render_status.call_count == 4,
-            timeout=1_000,
-        )
-        qtbot.wait(100)
+        publisher = agent_mgr.application_service._view_event_publisher
+        assert not publisher.has_delivered_revision(publication.revision)
+        return coordinator, publication
 
-        assert coordinator._render_status.call_count == 4
+    @pytest.mark.parametrize(
+        "replace_pending", [False, True], ids=["bounded-backoff", "coalesced"]
+    )
+    def test_publication_retry_delivers_latest_revision_when_panel_appears(
+        self, agent_mgr, pending_publication, qtbot, replace_pending
+    ):
+        coordinator, first = pending_publication
+        render = coordinator._render_status
+        if replace_pending:
+            assert (
+                coordinator.deliver(replace(first, generation=5, revision=9)) is False
+            )
+            expected = [8, 9, 9]
+        else:
+            qtbot.waitUntil(lambda: render.call_count == 4, timeout=1_000)
+            qtbot.wait(100)
+            assert render.call_count == 4
+            assert agent_mgr.assistant_status_projection is None
+            expected = [8] * 5
 
-        # After fast retries stop, the next slow retry must recover the same revision.
-        assert agent_mgr.assistant_status_projection is None
         agent_mgr.chat_panel = ChatPanel()
         qtbot.addWidget(agent_mgr.chat_panel)
         qtbot.waitUntil(
             lambda: agent_mgr.assistant_status_projection is not None,
-            timeout=2_000,
+            timeout=1000 if replace_pending else 2000,
         )
-
-        projection = agent_mgr.assistant_status_projection
-        assert projection is not None
-        assert projection.publication_revision == publication.revision
-        assert coordinator._render_status.call_count == 5
+        assert [
+            entry.args[0].publication_revision for entry in render.call_args_list
+        ] == expected
+        assert (
+            agent_mgr.assistant_status_projection.publication_revision == expected[-1]
+        )
         assert coordinator._pending_publication is None
 
-    def test_publication_retry_coalesces_to_latest_pending_revision(
-        self,
-        agent_mgr,
-        publication_retry,
-        qtbot,
-    ):
-        coordinator, first = publication_retry
-        second = replace(first, generation=5, revision=9)
-        assert agent_mgr.chat_panel is None
-        assert coordinator.deliver(first) is False
-        assert coordinator.deliver(second) is False
-        agent_mgr.chat_panel = ChatPanel()
-        qtbot.addWidget(agent_mgr.chat_panel)
-        qtbot.waitUntil(
-            lambda: agent_mgr.assistant_status_projection is not None,
-            timeout=1_000,
-        )
-
-        assert [
-            entry.args[0].publication_revision
-            for entry in coordinator._render_status.call_args_list
-        ] == [8, 9, 9]
-        assert agent_mgr.assistant_status_projection.publication_revision == 9
-
     def test_close_cancels_pending_publication_retry(
-        self, agent_mgr, qtbot, publication_retry
+        self, agent_mgr, qtbot, pending_publication
     ):
-        coordinator, publication = publication_retry
-        assert agent_mgr.chat_panel is None
-
-        assert coordinator.deliver(publication) is False
+        coordinator, publication = pending_publication
         agent_mgr.close()
         qtbot.wait(100)
-
         (rendered,) = coordinator._render_status.call_args_list
-        rendered_projection = rendered.args[0]
-        assert rendered_projection.publication_revision == publication.revision
+        assert rendered.args[0].publication_revision == publication.revision
 
     @pytest.mark.parametrize("entry", ["submit", "stale", "debug"])
     def test_correlated_ui_admission(self, dispatched, entry):
@@ -861,11 +843,12 @@ class TestAgentManagerMethods:
             controller.add_user_message(f"History row {index}")
         controller.add_agent_message("Keep this visible response.")
 
-        serialized_before = json.dumps(
-            controller.get_history(),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        def serialized():
+            return json.dumps(
+                controller.get_history(), ensure_ascii=False, separators=(",", ":")
+            )
+
+        serialized_before = serialized()
         records_before = controller.get_typed_history()
         ui_events: list[str] = []
         controller.history_replaced.connect(
@@ -882,87 +865,99 @@ class TestAgentManagerMethods:
         assert not controller.is_processing
         assert result.accepted is False
         assert result.correlation is None
-        assert (
-            json.dumps(
-                controller.get_history(),
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            == serialized_before
-        )
+        assert serialized() == serialized_before
+
         assert controller.get_typed_history() == records_before
         assert ui_events == []
 
     @pytest.mark.parametrize(
-        ("text", "kind", "expected_kind", "ambient_phase"),
+        ("kind", "persisted", "label", "text", "phase"),
         [
-            (
-                "Choose a next step.",
+            *_responses(
                 AssistantResponseKind.CLARIFICATION,
-                ChatMessagePresentationKind.CLARIFICATION,
-                None,
+                "clarification",
+                "Needs input",
+                "Choose a next step.",
+                "Review the current workflow result.",
             ),
-            (
-                "Review the workflow before continuing.",
+            *_responses(
                 AssistantResponseKind.BLOCKED,
-                ChatMessagePresentationKind.ATTENTION,
-                None,
+                "attention",
+                "Needs attention",
+                "Review the workflow before continuing.",
+                "Review the current workflow result.",
             ),
-            (
+            *_responses(
+                AssistantResponseKind.TOOL_RESULT,
+                "tool_result",
+                "Completed",
+                "Review the current workflow result.",
+            ),
+            *_responses(
+                AssistantResponseKind.ERROR,
+                "error",
+                "Error",
                 "Short failure.",
-                AssistantResponseKind.ERROR,
-                ChatMessagePresentationKind.ERROR,
-                None,
-            ),
-            (
                 "Completely different copy.",
-                AssistantResponseKind.ERROR,
-                ChatMessagePresentationKind.ERROR,
-                None,
+                "The assistant could not complete the request.",
+                "The assistant could not complete the request. Try again.",
             ),
-            *[
-                (
-                    text,
-                    AssistantResponseKind.MESSAGE,
-                    ChatMessagePresentationKind.ASSISTANT,
-                    None,
-                )
-                for text in (
-                    "Request: review the imported EEG metadata.",
-                    '{"status": "ready", "summary": "Dataset is ready."}',
-                    '```json\n{"status": "ready"}\n```',
-                )
-            ],
-            (
-                "Persist this response using only its own typed kind.",
+            *_responses(
                 AssistantResponseKind.MESSAGE,
-                ChatMessagePresentationKind.ASSISTANT,
-                AssistantTurnActivityPhase.RUNNING_COMMAND,
+                "assistant",
+                "",
+                "Request: review the imported EEG metadata.",
+                '{"status": "ready", "summary": "Dataset is ready."}',
+                '```json\n{"status": "ready"}\n```',
+                ambient=AssistantTurnActivityPhase.RUNNING_COMMAND,
             ),
-            (
-                "Persist this response using only its own typed kind.",
+            *_responses(
                 AssistantResponseKind.CANCELLED,
-                ChatMessagePresentationKind.CANCELLED,
-                AssistantTurnActivityPhase.THINKING,
+                "cancelled",
+                "Cancelled",
+                "Request cancelled. You can revise it or ask something else.",
+                "Session reset cancelled. Your current workflow is unchanged.",
+                "Dataset removal cancelled. Your current workspace is unchanged.",
+                "Training history removal cancelled. Your current history is unchanged.",
+                ambient=AssistantTurnActivityPhase.THINKING,
             ),
         ],
     )
     def test_response_persists_verbatim_with_its_typed_kind(
-        self, agent_mgr, text, kind, expected_kind, ambient_phase
-    ) -> None:
+        self, agent_mgr, standalone_panel, qtbot, kind, persisted, label, text, phase
+    ):
+        from tests.qt_lifecycle import latest_visible_bubble
+
+        panel = standalone_panel
+        controller = agent_mgr.chat_controller
+        panel.connect_controller(controller)
+        panel.set_runtime_state("ready")
+        panel.resize(320, 620)
+        panel.show()
+        view = panel.transcript_view
         correlation = admit_turn(
-            agent_mgr._assistant_turn_state,
-            turn_id=901 if ambient_phase is not None else 1,
+            agent_mgr._assistant_turn_state, turn_id=901 if phase else 1
         )
-        if ambient_phase is not None:
-            _activity(agent_mgr, correlation, ambient_phase)
-        presentation = AssistantResponsePresentation(
-            text=text, correlation=correlation, kind=kind
+        if phase:
+            _activity(agent_mgr, correlation, phase)
+        agent_mgr._handle_response_presentation(
+            AssistantResponsePresentation(text=text, correlation=correlation, kind=kind)
         )
-        agent_mgr._handle_response_presentation(presentation)
-        (record,) = agent_mgr.chat_controller.get_typed_history()
+        (record,) = controller.get_typed_history()
         assert record.content == text
-        assert record.presentation_kind is expected_kind
+        assert record.presentation_kind is ChatMessagePresentationKind(persisted)
+        qtbot.waitUntil(lambda: latest_visible_bubble(view) is not None)
+        (bubble,) = view.message_bubbles()
+        assert bubble.property("chatMessageId") == record.message_id
+        assert bubble.get_text() == text
+        assert bubble.presentation_kind.value == persisted
+        assert bubble.kind_label.text() == label
+        assert bubble.kind_label.isVisible() is bool(label)
+        assert bubble.bubble_frame.property("assistantMessageKind") == persisted
+        assert bubble.bubble_frame.width() <= int(view.viewport().width() * 0.84)
+        assert view.horizontalScrollBar().maximum() == 0
+        if kind is AssistantResponseKind.ERROR:
+            assert not bubble.findChildren(QAbstractButton)
 
     def test_invalid_typed_response_payload_is_not_rendered_or_reclassified(
         self, agent_mgr
@@ -1002,26 +997,6 @@ class TestAgentManagerMethods:
 
         (record,) = agent_mgr.chat_controller.get_typed_history()
         assert record.presentation_kind is ChatMessagePresentationKind.ATTENTION
-
-    def test_error_response_does_not_invent_retry_action(
-        self,
-        agent_mgr,
-        ready_panel,
-    ) -> None:
-        correlation = admit_turn(agent_mgr._assistant_turn_state)
-        presentation = AssistantResponsePresentation(
-            text="The assistant could not complete the request.",
-            correlation=correlation,
-            kind=AssistantResponseKind.ERROR,
-        )
-
-        panel = ready_panel
-        agent_mgr._handle_response_presentation(presentation)
-        (record,) = agent_mgr.chat_controller.get_typed_history()
-        assert record.presentation_kind is ChatMessagePresentationKind.ERROR
-        (bubble,) = panel.transcript_view.message_bubbles()
-        assert bubble.get_text() == presentation.text
-        assert not bubble.findChildren(QAbstractButton)
 
     @pytest.mark.parametrize("automatic", [True, False])
     def test_panel_navigation_defers_sub_view_until_materialization(
@@ -1187,10 +1162,20 @@ class TestAgentManagerMethods:
         ] == expected
         assert agent_mgr._assistant_turn_state.lease is None
 
-    def test_double_stop_is_idempotent_at_manager_boundary(self, dispatched):
+    @pytest.mark.parametrize(
+        "finish_first", [True, False], ids=["after-terminal", "superseded"]
+    )
+    def test_stop_latch_matches_turn_and_generation(self, dispatched, finish_first):
         agent_mgr, dispatcher = dispatched
         ready_panel = agent_mgr.chat_panel
-        assert agent_mgr.handle_user_input("stop this request").accepted
+        # The runtime and the UI can have different counters.
+        agent_mgr.assistant_runtime._turn_ids = count(41)
+        admission = agent_mgr.handle_user_input("inspect the current workflow")
+        assert admission.accepted
+        first = admission.correlation
+        assert first == AssistantTurnCorrelation(turn_id=41, generation=1)
+        if finish_first:
+            _activity(agent_mgr, first, AssistantTurnActivityPhase.THINKING)
         stops = QSignalSpy(dispatcher.stop_requested)
         processing = QSignalSpy(agent_mgr.chat_controller.processing_state_changed)
         agent_mgr.stop_generation()
@@ -1198,31 +1183,11 @@ class TestAgentManagerMethods:
         assert len(stops) == 1
         assert len(processing) == 0
         assert agent_mgr._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING
-        assert (
-            ready_panel._turn_presentation.phase is ChatTurnPresentationPhase.STOPPING
-        )
-        assert (
-            ready_panel._turn_presentation.cancelability
-            is ChatTurnCancelability.STOPPING
-        )
-
-    @pytest.mark.parametrize(
-        "finish_first", [True, False], ids=["after-terminal", "superseded"]
-    )
-    def test_stop_latch_matches_turn_and_generation(
-        self, agent_mgr, ready_panel, finish_first
-    ):
-        # The runtime and the UI can have different counters.
-        agent_mgr.assistant_runtime._turn_ids = count(41)
-        first = agent_mgr.handle_user_input("inspect the current workflow").correlation
-        assert first == AssistantTurnCorrelation(turn_id=41, generation=1)
-        if finish_first:
-            _activity(agent_mgr, first, AssistantTurnActivityPhase.THINKING)
-        agent_mgr.stop_generation()
         stopping = ready_panel._turn_presentation
         assert stopping.phase is ChatTurnPresentationPhase.STOPPING
         assert stopping.cancelability is ChatTurnCancelability.STOPPING
         assert not ready_panel.send_btn.isEnabled()
+
         for phase in (
             AssistantTurnActivityPhase.THINKING,
             AssistantTurnActivityPhase.RUNNING_COMMAND,
@@ -1233,10 +1198,9 @@ class TestAgentManagerMethods:
             AssistantTurnTerminal(correlation=replace(first, turn_id=40))
         )
         assert ready_panel._turn_presentation == stopping
+        terminal = AssistantTurnTerminal(correlation=first, outcome="cancelled")
         if finish_first:
-            agent_mgr.agent_controller.turn_finished.emit(
-                AssistantTurnTerminal(correlation=first, outcome="cancelled")
-            )
+            agent_mgr.agent_controller.turn_finished.emit(terminal)
             assert (
                 ready_panel._turn_presentation.phase is ChatTurnPresentationPhase.IDLE
             )
@@ -1244,9 +1208,7 @@ class TestAgentManagerMethods:
         else:
             # Runtime released the turn but the UI has yet to receive its terminal.
             with QSignalBlocker(agent_mgr.assistant_runtime):
-                agent_mgr.agent_controller.turn_finished.emit(
-                    AssistantTurnTerminal(correlation=first, outcome="cancelled")
-                )
+                agent_mgr.agent_controller.turn_finished.emit(terminal)
             assert ready_panel._turn_presentation == stopping
         current = agent_mgr.handle_user_input("replacement turn").correlation
         assert current == AssistantTurnCorrelation(turn_id=42, generation=2)
@@ -2731,57 +2693,46 @@ class TestAgentManagerProductChatFlow:
         assert "Suggested next action: none" in projection.tooltip
         assert "Required choices:" not in projection.tooltip
 
-    def test_normal_chat_response_product_flow(self, qtbot, product_manager):
+    @pytest.mark.parametrize("keyboard", [False, True], ids=["panel", "enter"])
+    def test_normal_chat_response_product_flow(self, qtbot, product_manager, keyboard):
         manager = product_manager
-
-        manager.chat_panel.input_field.setText("hello")
-        manager.chat_panel._on_send()
+        panel = manager.chat_panel
+        composer = panel.input_field
+        new_chat_requests = QSignalSpy(
+            manager.chat_dock.new_conversation_button.clicked
+        )
+        if keyboard:
+            manager.main_window.show()
+            manager.chat_dock.show()
+            composer.setFocus()
+            qtbot.waitUntil(composer.hasFocus)
+        composer.setText("hello")
+        if keyboard:
+            qtbot.keyClick(composer, Qt.Key.Key_Return)
+        else:
+            panel._on_send()
         assert manager._assistant_turn_state.lease is not None
-        assert manager.chat_controller.messages == [
-            {"role": "user", "content": "hello"}
-        ]
+        prompt = {"role": "user", "content": "hello"}
+        assert manager.chat_controller.messages == [prompt]
         qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
 
-        messages = manager.chat_controller.messages
-        assert messages[0] == {"role": "user", "content": "hello"}
-        assert len(messages) == 2
+        first, reply = manager.chat_controller.messages
+        assert first == prompt
         assert [
             m["content"]
             for m in manager.agent_controller.history
             if m["role"] == "user"
         ] == ["hello"]
-        bubbles = manager.chat_panel.findChildren(MessageBubble)
-        assert bubbles
-        bubble = bubbles[-1]
-        assert "Hello from XBrainLab" in bubble.get_text()
+        bubbles = panel.findChildren(MessageBubble)
+        assert bubbles and "Hello from XBrainLab" in bubbles[-1].get_text()
+        assert bubbles[-1].get_text() == reply["content"]
         assert manager.chat_controller.is_processing is False
-        assert manager.chat_panel.is_processing is False
-
-    def test_completed_chat_returns_focus_so_spaces_do_not_start_new_chat(
-        self,
-        qtbot,
-        product_manager,
-    ) -> None:
-        manager = product_manager
-        manager.main_window.show()
-        manager.chat_dock.show()
-        composer = manager.chat_panel.input_field
-        new_chat_requests: list[bool] = []
-        manager.chat_dock.new_conversation_button.clicked.connect(
-            lambda _checked=False: new_chat_requests.append(True)
-        )
-        composer.setFocus()
-        qtbot.waitUntil(composer.hasFocus)
-        composer.setText("hello")
-
-        qtbot.keyClick(composer, Qt.Key.Key_Return)
-        qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
-        assert len(manager.chat_controller.messages) == 2
-        qtbot.waitUntil(composer.hasFocus)
-        qtbot.keyClicks(composer, "   ")
-
-        assert composer.text() == "   "
-        assert new_chat_requests == []
+        assert panel.is_processing is False
+        if keyboard:
+            qtbot.waitUntil(composer.hasFocus)
+            qtbot.keyClicks(composer, "   ")
+            assert composer.text() == "   "
+            assert len(new_chat_requests) == 0
 
     def test_local_unavailable_first_open_is_visible_with_real_panel(
         self, local_manager, backend_check

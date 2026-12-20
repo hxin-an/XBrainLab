@@ -305,6 +305,19 @@ def _enabled_tool_context(
     )
 
 
+def _blocked_training_context(generation, reason, *, state=None):
+    return ToolAvailabilityContext(
+        availability=ToolAvailability(
+            tool_name="start_training",
+            enabled=False,
+            reasons=(reason,),
+            command_name="train",
+        ),
+        state={"pipeline_stage": "empty"} if state is None else state,
+        generation=generation,
+    )
+
+
 def _pending_decision(
     tool_name: str, *, context: Any | None = None
 ) -> ToolAttemptDecision:
@@ -825,28 +838,6 @@ class TestOnGenerationFinished:
         assert ctrl.is_processing is False
         _assert_no_execution(ctrl)
 
-    def test_malformed_generations_stop_at_bounded_retry_limit_without_execution(
-        self,
-        ctrl,
-    ):
-        malformed = '```json\n{"tool_name":"query_state"}\n```'
-        retry_limit = ctrl._strict_envelope_recovery_policy.max_recovery_attempts
-        _finish_generation(ctrl, 20, malformed)
-        for retry in range(retry_limit):
-            assert ctrl.is_processing is True
-            generation_id = ctrl.observed.sig_generate[retry].generation_id
-            assert generation_id == ctrl._turn_orchestrator.active_generation_id
-            ctrl.current_response = malformed
-            ctrl._on_generation_finished(generation_id, [])
-
-        _assert_terminal(ctrl, "invalid_action")
-        _assert_no_execution(ctrl)
-        assert len(ctrl.observed.sig_generate) == retry_limit
-        assert not ctrl.assembler.context_notes
-        assert all(
-            event["kind"] != "admission" for event in ctrl.observed.decision_observed
-        )
-
     @pytest.mark.parametrize(
         "response",
         [
@@ -865,18 +856,34 @@ class TestOnGenerationFinished:
             '{"decision":"reply","request":null,"message":"Legacy proposal."}',
         ],
     )
-    def test_non_contract_tool_output_never_reaches_execution(self, ctrl, response):
+    def test_non_contract_output_exhausts_bounded_retries_without_execution(
+        self, ctrl, response
+    ):
         ctrl._turn_orchestrator.active_publication = PromptToolPublication.empty()
+        retry_limit = ctrl._strict_envelope_recovery_policy.max_recovery_attempts
         _finish_generation(ctrl, 31, response)
-
-        _assert_no_execution(ctrl)
         assert ctrl._tool_attempt_session.retry_count == 1
         assert not ctrl.observed.response_presentation_ready
+        assert len(ctrl.observed.sig_generate) == 1
         assert not ctrl.assembler.context_notes
         assert all(
             event["kind"] != "admission" for event in ctrl.observed.decision_observed
         )
-        assert len(ctrl.observed.sig_generate) == 1
+        _assert_no_execution(ctrl)
+        for retry in range(retry_limit):
+            assert ctrl.is_processing is True
+            generation_id = ctrl.observed.sig_generate[retry].generation_id
+            assert generation_id == ctrl._turn_orchestrator.active_generation_id
+            ctrl.current_response = response
+            ctrl._on_generation_finished(generation_id, [])
+
+        _assert_terminal(ctrl, "invalid_action")
+        _assert_no_execution(ctrl)
+        assert len(ctrl.observed.sig_generate) == retry_limit
+        assert not ctrl.assembler.context_notes
+        assert all(
+            event["kind"] != "admission" for event in ctrl.observed.decision_observed
+        )
 
 
 class TestGenerationErrors:
@@ -961,25 +968,10 @@ class TestHandleToolResultLogic:
         ),
     )
     def test_workflow_handoff_uses_registered_target_contract(
-        self,
-        ctrl,
-        tool_name,
-        command,
-        decision_fields,
+        self, ctrl, tool_name, command, decision_fields
     ):
-        result = ctrl._dispatch_ui_request(
-            UiRequest(
-                UiRequestKind.WORKFLOW_HANDOFF,
-                {
-                    "tool_name": tool_name,
-                    "command": command.value,
-                    "decision_fields": decision_fields,
-                },
-            )
-        )
-
-        assert result is True
-        request = ctrl.observed.workflow_ui_handoff_requested[-1]
+        assert self._dispatch_handoff(ctrl, tool_name, command, decision_fields) is True
+        [request] = ctrl.observed.workflow_ui_handoff_requested
         assert request.command is command
         assert request.tool_name == tool_name
         assert request.decision_fields == decision_fields
@@ -988,37 +980,34 @@ class TestHandleToolResultLogic:
         assert activity.decision_owner is AssistantDecisionOwner.GUI_DIALOG
         assert activity.command_name == tool_name
 
-    def test_workflow_handoff_rejects_forged_contract_fields(self, ctrl):
-        result = ctrl._dispatch_ui_request(
-            UiRequest(
-                UiRequestKind.WORKFLOW_HANDOFF,
-                {
-                    "tool_name": "select_model",
-                    "command": CommandName.CONFIGURE_TRAINING.value,
-                    "decision_fields": ("training_options",),
-                },
-            )
+    @staticmethod
+    def _dispatch_handoff(ctrl, name, command, fields):
+        params = {
+            "tool_name": name,
+            "command": command.value,
+            "decision_fields": fields,
+        }
+        return ctrl._dispatch_ui_request(
+            UiRequest(UiRequestKind.WORKFLOW_HANDOFF, params)
         )
 
+    def test_workflow_handoff_rejects_forged_contract_fields(self, ctrl):
+        result = self._dispatch_handoff(
+            ctrl, "select_model", CommandName.CONFIGURE_TRAINING, ("training_options",)
+        )
         assert result is False
         assert not ctrl.observed.workflow_ui_handoff_requested
-        presentation = ctrl.observed.response_presentation_ready[-1]
-        assert presentation.kind is AssistantResponseKind.BLOCKED
-
-    def test_compute_saliency_handoff_is_a_correlated_action(self, ctrl):
-        result = ctrl._dispatch_ui_request(
-            UiRequest(
-                UiRequestKind.WORKFLOW_HANDOFF,
-                {
-                    "tool_name": "compute_saliency",
-                    "command": CommandName.SALIENCY.value,
-                    "decision_fields": (),
-                },
-            )
+        assert (
+            ctrl.observed.response_presentation_ready[-1].kind
+            is AssistantResponseKind.BLOCKED
         )
 
-        assert result is True
-        request = ctrl.observed.workflow_ui_handoff_requested[-1]
+    def test_compute_saliency_handoff_is_a_correlated_action(self, ctrl):
+        assert (
+            self._dispatch_handoff(ctrl, "compute_saliency", CommandName.SALIENCY, ())
+            is True
+        )
+        [request] = ctrl.observed.workflow_ui_handoff_requested
         assert request.kind is WorkflowUiHandoffKind.ACTION_REQUESTED
         assert request.command is CommandName.SALIENCY
         activity = ctrl.observed.activity_changed[-1]
@@ -1026,68 +1015,45 @@ class TestHandleToolResultLogic:
         assert activity.decision_owner is None
 
     @pytest.mark.parametrize(
-        ("params", "expected_text"),
+        ("panel", "view", "expected_text"),
         [
+            ("dataset", None, "Opened Dataset panel."),
+            ("preprocess", None, "Opened Preprocess panel."),
+            ("training", None, "Opened Training panel."),
+            ("evaluation", None, "Opened Evaluation panel."),
+            ("visualization", None, "Opened Visualization panel."),
             (
-                {"panel": "dataset"},
-                "Opened Dataset panel.",
-            ),
-            (
-                {"panel": "preprocess"},
-                "Opened Preprocess panel.",
-            ),
-            (
-                {"panel": "training"},
-                "Opened Training panel.",
-            ),
-            (
-                {"panel": "evaluation"},
-                "Opened Evaluation panel.",
-            ),
-            (
-                {"panel": "visualization"},
-                "Opened Visualization panel.",
-            ),
-            (
-                {"panel": "visualization", "view_mode": "saliency_map"},
+                "visualization",
+                "saliency_map",
                 "Opened Saliency Map in Visualization panel.",
             ),
             (
-                {"panel": "visualization", "view_mode": "spectrogram"},
+                "visualization",
+                "spectrogram",
                 "Opened Spectrogram in Visualization panel.",
             ),
             (
-                {"panel": "visualization", "view_mode": "topographic_map"},
+                "visualization",
+                "topographic_map",
                 "Opened Topographic Map in Visualization panel.",
             ),
-            (
-                {"panel": "visualization", "view_mode": "3d_plot"},
-                "Opened 3D Plot in Visualization panel.",
-            ),
+            ("visualization", "3d_plot", "Opened 3D Plot in Visualization panel."),
         ],
     )
     def test_switch_panel_names_the_panel_or_visualization_view(
-        self,
-        ctrl,
-        params,
-        expected_text,
+        self, ctrl, panel, view, expected_text
     ):
-        result = ctrl._dispatch_ui_request(
-            UiRequest(
-                UiRequestKind.SWITCH_PANEL,
-                params,
-            )
-        )
-        assert result
-        request = ctrl.observed.panel_navigation_requested[-1]
+        params = {"panel": panel}
+        if view:
+            params["view_mode"] = view
+        assert ctrl._dispatch_ui_request(UiRequest(UiRequestKind.SWITCH_PANEL, params))
+        [request] = ctrl.observed.panel_navigation_requested
         assert request.correlation == ctrl._turn_orchestrator.correlation
-
         ctrl.on_panel_navigation_resolved(request, success=True)
-
-        presentation = ctrl.observed.response_presentation_ready[-1]
+        [presentation] = ctrl.observed.response_presentation_ready
         assert presentation.text == expected_text
         assert presentation.kind is AssistantResponseKind.TOOL_RESULT
-        terminal = ctrl.observed.turn_finished[-1]
+        [terminal] = ctrl.observed.turn_finished
         assert terminal.correlation == request.correlation
         assert terminal.outcome == "completed"
 
@@ -1124,13 +1090,8 @@ class TestHandleToolResultLogic:
         assert ctrl.metrics.current_turn is None
         assert turn.end_time >= turn.start_time
 
-    def test_duplicate_navigation_terminal_cannot_finish_newer_metrics_turn(self, ctrl):
-        request = AssistantPanelNavigationRequest(
-            target=AssistantPanelTarget.TRAINING,
-            correlation=ctrl._turn_orchestrator.correlation,
-        )
-        ctrl.metrics.start_turn()
-        ctrl.on_panel_navigation_resolved(request, success=True)
+        # Replay belongs to the finished turn, even after a fresh binding.
+
         newer_correlation = AssistantTurnCorrelation(generation=2, turn_id=2)
         ctrl._turn_orchestrator.bind_correlation(newer_correlation)
         newer_turn = ctrl.metrics.start_turn()
@@ -1172,27 +1133,25 @@ class TestHandleToolResultLogic:
         assert response.kind is AssistantResponseKind.ERROR
         assert ctrl.observed.turn_finished[-1].outcome == "failed"
 
-    def test_finalize_after_tool_emits_visible_summary(self, ctrl):
-        ctrl._tool_attempt_session.visible_response_sent = False
-        ctrl._tool_attempt_session.last_tool_summary = "Dataset summary is ready."
+    @pytest.mark.parametrize(
+        ("summary", "blocked"),
+        [
+            ("Dataset summary is ready.", False),
+            ("The requested command could not run.", True),
+        ],
+    )
+    def test_finalize_after_tool_emits_visible_summary(self, ctrl, summary, blocked):
+        session = ctrl._tool_attempt_session
+        session.visible_response_sent = False
+        session.last_tool_summary = summary
+        if blocked:
+            session.last_tool_summary_kind = AssistantResponseKind.BLOCKED
         ctrl._finalize_turn_after_tool()
-        presentation = ctrl.observed.response_presentation_ready[-1]
-        assert presentation.text == "Dataset summary is ready."
+        [presentation] = ctrl.observed.response_presentation_ready
+        assert presentation.text == summary
+        if blocked:
+            assert presentation.kind is AssistantResponseKind.BLOCKED
         assert ctrl.observed.processing_finished
-
-    def test_finalize_after_failed_tool_uses_blocked_presentation(self, ctrl):
-        ctrl._tool_attempt_session.visible_response_sent = False
-        ctrl._tool_attempt_session.last_tool_summary = (
-            "The requested command could not run."
-        )
-        ctrl._tool_attempt_session.last_tool_summary_kind = (
-            AssistantResponseKind.BLOCKED
-        )
-
-        ctrl._finalize_turn_after_tool()
-
-        presentation = ctrl.observed.response_presentation_ready[-1]
-        assert presentation.kind is AssistantResponseKind.BLOCKED
 
     def test_finalize_after_tool_retries_when_terminal_publication_fails(self, ctrl):
         ctrl._tool_attempt_session.visible_response_sent = False
@@ -1251,23 +1210,13 @@ class TestProcessToolCalls:
     @pytest.mark.parametrize(
         ("command", "params", "outcome", "terminal"),
         [
-            (
-                "set_montage",
-                {},
-                _tool_outcome("ok", tool_name="set_montage"),
-                "completed",
-            ),
-            (
-                "resample_data",
-                {"rate": 128},
-                _tool_outcome("ok", tool_name="resample_data"),
-                "completed",
-            ),
-            (
-                "import_eeg_data",
-                {},
-                _tool_outcome("ok", tool_name="import_eeg_data"),
-                "completed",
+            *(
+                (name, params, _tool_outcome("ok", tool_name=name), "completed")
+                for name, params in (
+                    ("set_montage", {}),
+                    ("resample_data", {"rate": 128}),
+                    ("import_eeg_data", {}),
+                )
             ),
             (
                 "select_channels",
@@ -1526,6 +1475,12 @@ def test_stop_terminal_finishes_without_execution(ctrl):
 
 
 # --- execute_debug_tool ---
+def _accepted_debug(ctrl, request):
+    acknowledgement = ctrl.execute_debug_tool(request)
+    assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
+    assert acknowledgement.correlation == request.correlation
+
+
 def _debug_request(ctrl, name, params=None, *, turn_id):
     ctrl._turn_orchestrator.finish_host_turn()
     return AssistantDebugToolRequest.from_params(
@@ -1549,8 +1504,7 @@ class TestExecuteDebugTool:
             turn_id=8,
         )
         prior = ctrl.assembler.latest_tool_publication
-        acknowledgement = ctrl.execute_debug_tool(request)
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
+        _accepted_debug(ctrl, request)
         assert ctrl.assembler.latest_tool_publication is not prior
         assert ctrl.assembler.latest_tool_publication.permits("switch_panel")
         _assert_no_execution(ctrl)
@@ -1655,48 +1609,40 @@ class TestExecuteDebugTool:
         _assert_no_execution(ctrl)
         assert "reference method" in ctrl.observed.response_presentation_ready[-1].text
 
-    def test_import_origin_block_has_no_confirmation_or_gui_side_effect(self, ctrl):
-        ctrl._append_history("user", "Import an EEG dataset and create epochs.")
-        _publish_tool(ctrl, "import_eeg_data", generation=17)
-        context = _enabled_tool_context(
-            "import_eeg_data", generation=17, confirmation=True
-        )
-        blocked = replace(
-            context,
-            availability=replace(
-                context.availability, enabled=False, reasons=("Import is unavailable.",)
-            ),
-        )
-        _set_context_reader(ctrl, blocked)
-        ctrl._process_tool_call(
-            ("import_eeg_data", {}), _response("import_eeg_data", {})
-        )
-        _assert_no_execution(ctrl)
-        assert not ctrl.observed.confirmation_requested
-        assert not ctrl.observed.workflow_ui_handoff_requested
-        assert not ctrl.observed.panel_navigation_requested
-        assert not ctrl.pending_interactions.has_pending
-        _assert_terminal(ctrl, "blocked")
-
-    def test_import_requiring_confirmation_waits_before_gui_handoff(self, ctrl):
-        _publish_tool(ctrl, "import_eeg_data", generation=17)
-        context = _enabled_tool_context(
-            "import_eeg_data", generation=17, confirmation=True
-        )
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_import_admission_precedes_confirmation_and_gui_handoff(
+        self, ctrl, enabled
+    ):
+        tool = "import_eeg_data"
+        context = _enabled_tool_context(tool, generation=17, confirmation=True)
+        if not enabled:
+            ctrl._append_history("user", "Import an EEG dataset and create epochs.")
+            context = replace(
+                context,
+                availability=replace(
+                    context.availability,
+                    enabled=False,
+                    reasons=("Import is unavailable.",),
+                ),
+            )
+        _publish_tool(ctrl, tool, generation=17)
         _set_context_reader(ctrl, context)
-        ctrl._process_tool_call(
-            ("import_eeg_data", {}), _response("import_eeg_data", {})
-        )
-        pending = _assert_confirmation_prompt(
-            ctrl,
-            tool_name="import_eeg_data",
-            params={},
-            description=ctrl.registry["import_eeg_data"].description,
-        )
-        assert pending.context is context
+        ctrl._process_tool_call((tool, {}), _response(tool, {}))
         _assert_no_execution(ctrl)
         assert not ctrl.observed.workflow_ui_handoff_requested
         assert not ctrl.observed.panel_navigation_requested
+        if enabled:
+            pending = _assert_confirmation_prompt(
+                ctrl,
+                tool_name=tool,
+                params={},
+                description=ctrl.registry[tool].description,
+            )
+            assert pending.context is context
+        else:
+            assert not ctrl.observed.confirmation_requested
+            assert not ctrl.pending_interactions.has_pending
+            _assert_terminal(ctrl, "blocked")
 
     def test_multiple_strict_envelopes_choose_one_without_side_effects(self, ctrl):
         ctrl._append_history("user", "Resample then apply a notch filter.")
@@ -1757,9 +1703,8 @@ class TestExecuteDebugTool:
             requires_confirmation=not backend_confirmation,
         )
 
-        acknowledgement = ctrl.execute_debug_tool(request)
+        _accepted_debug(ctrl, request)
 
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
         pending = ctrl.pending_interactions.confirmation
         assert isinstance(pending, PendingConfirmation)
         assert pending.decision.command_name == pending.request.command_name == name
@@ -1780,22 +1725,17 @@ class TestExecuteDebugTool:
             ctrl,
             _enabled_tool_context("apply_bandpass_filter"),
         )
-        acknowledgement = ctrl.execute_debug_tool(request)
+        _accepted_debug(ctrl, request)
         assert not ctrl.is_processing
         assert len(ctrl.history) == 2
-        assert len(ctrl.observed.response_presentation_ready) == 1
-        visible_responses = [
-            item.text for item in ctrl.observed.response_presentation_ready
-        ]
-        assert visible_responses == ["done"]
+        [reply] = ctrl.observed.response_presentation_ready
+        assert reply.text == "done"
         activities = ctrl.observed.activity_changed
         assert any(
             activity.phase is AssistantTurnActivityPhase.RUNNING_COMMAND
             and activity.command_name == "apply_bandpass_filter"
             for activity in activities
         )
-        assert acknowledgement.correlation == request.correlation
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
 
     def test_each_diagnostic_preprocess_turn_publishes_its_terminal(self, ctrl):
         calls = (
@@ -1809,7 +1749,8 @@ class TestExecuteDebugTool:
         _script_execution(ctrl, *map(_tool_outcome, messages))
         ctrl._turn_orchestrator.finish_host_turn()
         for index, (tool_name, params) in enumerate(calls, start=1):
-            acknowledgement = ctrl.execute_debug_tool(
+            _accepted_debug(
+                ctrl,
                 AssistantDebugToolRequest.from_params(
                     correlation=AssistantTurnCorrelation(
                         generation=index,
@@ -1817,9 +1758,8 @@ class TestExecuteDebugTool:
                     ),
                     tool_name=tool_name,
                     params=params,
-                )
+                ),
             )
-            assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
 
         visible_responses = [
             item.text for item in ctrl.observed.response_presentation_ready
@@ -1835,16 +1775,8 @@ class TestExecuteDebugTool:
         self, ctrl, confirmation
     ):
         request = _debug_request(ctrl, "start_training", {}, turn_id=9)
-        context = ToolAvailabilityContext(
-            availability=ToolAvailability(
-                tool_name="start_training",
-                enabled=False,
-                reasons=("Load raw data before training.",),
-                command_name="train",
-            ),
-            state={"pipeline_stage": "empty"},
-            generation=42,
-        )
+        context = _blocked_training_context(42, "Load raw data before training.")
+
         _set_context_reader(ctrl, context)
         ctrl.registry["start_training"] = BaseTool(
             "start_training",
@@ -1852,9 +1784,8 @@ class TestExecuteDebugTool:
             requires_confirmation=confirmation,
         )
 
-        acknowledgement = ctrl.execute_debug_tool(request)
+        _accepted_debug(ctrl, request)
         _assert_terminal(ctrl, "blocked", correlation=request.correlation)
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
         visible_responses = [
             item.text for item in ctrl.observed.response_presentation_ready
         ]
@@ -1872,7 +1803,6 @@ class TestExecuteDebugTool:
         )
 
         acknowledgement = ctrl.execute_debug_tool(request)
-
         assert acknowledgement.correlation == request.correlation
         assert acknowledgement.phase is AssistantTurnDeliveryPhase.REJECTED
         _assert_no_execution(ctrl)
@@ -1898,9 +1828,8 @@ class TestExecuteDebugTool:
         tool_name = f"unknown_{private_path} {private_token}"
         request = _debug_request(ctrl, tool_name, {}, turn_id=10)
 
-        acknowledgement = ctrl.execute_debug_tool(request)
+        _accepted_debug(ctrl, request)
 
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
         public_output = f"{ctrl.history!r}\n{ctrl.observed.status_update!r}"
         assert private_path not in public_output
         assert private_token not in public_output
@@ -1923,9 +1852,8 @@ class TestExecuteDebugTool:
         _use_execution_study(ctrl, study)
         request = _debug_request(ctrl, name, params, turn_id=turn)
         with patch.object(service, "execute", wraps=service.execute) as execute:
-            acknowledgement = ctrl.execute_debug_tool(request)
+            _accepted_debug(ctrl, request)
 
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
         execute.assert_not_called()
         assert not ctrl.observed.workflow_ui_handoff_requested
         assert not ctrl.observed.confirmation_requested
@@ -1946,9 +1874,8 @@ class TestExecuteDebugTool:
         )
 
         with caplog.at_level(logging.INFO):
-            acknowledgement = ctrl.execute_debug_tool(request)
+            _accepted_debug(ctrl, request)
 
-        assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
         assert "Tool call REJECTED" in ctrl.history[-1]["content"]
         assert str(private_path) not in repr(ctrl.history)
         assert str(private_path) not in "\n".join(
@@ -2310,20 +2237,33 @@ class TestOnUserConfirmed:
         _assert_no_execution(ctrl)
         _assert_terminal(ctrl, "cancelled")
 
-    def test_stale_handoff_resolution_cannot_consume_current_request(self, ctrl):
-        stale = _epoch_handoff()
+    @pytest.mark.parametrize(
+        ("command", "field", "stale"),
+        [
+            ("configure_dataset_split", "split_strategy", True),
+            (CommandName.APPLY_MONTAGE, "channel_mapping", False),
+        ],
+        ids=["stale-request", "changed-fields"],
+    )
+    def test_mismatched_resolution_cannot_consume_current_handoff(
+        self, ctrl, command, field, stale
+    ):
         current = WorkflowUiHandoffRequest.for_decision(
-            "configure_dataset_split",
-            decision_fields=("split_strategy",),
+            command, decision_fields=(field,)
         )
         ctrl.pending_interactions.begin_workflow_handoff(current)
-
-        _resolve_ui_handoff(
-            ctrl,
-            WorkflowUiHandoffResolutionStatus.COMPLETED,
-            request=stale,
-        )
-
+        status = WorkflowUiHandoffResolutionStatus.COMPLETED
+        if stale:
+            _resolve_ui_handoff(ctrl, status, request=_epoch_handoff())
+        else:
+            ctrl.on_workflow_ui_handoff_resolved(
+                WorkflowUiHandoffResolution(
+                    request_id=current.request_id,
+                    command=current.command,
+                    status=status,
+                    decision_fields=("other_field",),
+                )
+            )
         assert ctrl.pending_interactions.workflow_handoff is current
         assert not ctrl.observed.turn_finished
         assert not ctrl.observed.processing_finished
@@ -2343,25 +2283,6 @@ class TestOnUserConfirmed:
         outcome = ctrl.observed.interaction_resolved[-1]
         assert outcome.request_id == request.request_id
         assert outcome.status is AgentInteractionStatus.FAILED
-
-    def test_montage_resolution_with_changed_fields_is_rejected(self, ctrl):
-        current = WorkflowUiHandoffRequest.for_decision(
-            CommandName.APPLY_MONTAGE,
-            decision_fields=("channel_mapping",),
-        )
-        ctrl.pending_interactions.begin_workflow_handoff(current)
-        mismatched = WorkflowUiHandoffResolution(
-            request_id=current.request_id,
-            command=current.command,
-            status=WorkflowUiHandoffResolutionStatus.COMPLETED,
-            decision_fields=("other_field",),
-        )
-
-        ctrl.on_workflow_ui_handoff_resolved(mismatched)
-
-        assert ctrl.pending_interactions.workflow_handoff is current
-        assert not ctrl.observed.turn_finished
-        assert not ctrl.observed.processing_finished
 
     @pytest.mark.parametrize(
         ("resolution_status", "interaction_status"),
@@ -2762,16 +2683,12 @@ class TestProcessToolCallsConfirmation:
 
     def test_capability_block_uses_one_attempt_context(self, ctrl, blocked_attempt):
         state = {"pipeline_stage": "empty"}
-        context = ToolAvailabilityContext(
-            availability=ToolAvailability(
-                tool_name="start_training",
-                enabled=False,
-                reasons=("Save a valid data splitting specification before training.",),
-                command_name="train",
-            ),
+        context = _blocked_training_context(
+            43,
+            "Save a valid data splitting specification before training.",
             state=state,
-            generation=43,
         )
+
         reads = _set_context_reader(ctrl, context)
 
         _publish_tool(ctrl, "start_training", context.generation)
@@ -2847,21 +2764,11 @@ class TestPipelineGate:
         assert loaded_context.generation == published.generation
 
     def test_blocked_tool_uses_one_publication_for_capability_and_state(self, ctrl):
-        availability = ToolAvailability(
-            tool_name="start_training",
-            enabled=False,
-            reasons=("Load raw data before training.",),
-            command_name="train",
+        state = {"pipeline_stage": "empty", "active_dataset": {"has_raw_data": False}}
+        expected_context = _blocked_training_context(
+            17, "Load raw data before training.", state=state
         )
-        state = {
-            "pipeline_stage": "empty",
-            "active_dataset": {"has_raw_data": False},
-        }
-        expected_context = ToolAvailabilityContext(
-            availability=availability,
-            state=state,
-            generation=17,
-        )
+
         reads = _set_context_reader(ctrl, expected_context)
 
         block = ctrl._tool_attempt_coordinator.context_for("start_training")
@@ -2873,7 +2780,7 @@ class TestPipelineGate:
         assert reads == ["start_training"]
         assert block is expected_context
         assert result.state == state
-        assert result.capability == availability.to_dict()
+        assert result.capability == expected_context.availability.to_dict()
         assert result.diagnostics["publication_generation"] == 17
 
     def test_unavailable_capability_policy_fails_closed(self, ctrl):

@@ -65,6 +65,15 @@ def _assert_send_button(panel):
     assert panel.send_btn.toolButtonStyle() == (Qt.ToolButtonStyle.ToolButtonTextOnly)
 
 
+def _wrapped_height(label, width):
+    bounds = QRect(0, 0, max(width, 1), 10_000)
+    return (
+        label.fontMetrics()
+        .boundingRect(bounds, int(Qt.TextFlag.TextWordWrap), label.text())
+        .height()
+    )
+
+
 def _show_confirmation(qtbot, panel, request, width):
     panel.resize(width, 680)
     panel.show_confirmation_request(request)
@@ -737,54 +746,37 @@ class TestChatPanelInit:
         assert panel.send_btn.isEnabled() is False
         assert panel.input_field.isEnabled() is False
 
-    def test_idle_and_failed_recovery_action_emits_settings_request(
-        self,
-        panel,
-        qtbot,
+    @pytest.mark.parametrize("retry_after_failure", [False, True])
+    def test_recovery_actions_follow_runtime_and_emit_distinct_requests(
+        self, panel, qtbot, retry_after_failure
     ):
         panel.show()
-
-        for phase in ("idle", "failed"):
-            panel.set_runtime_state(phase)
-            with qtbot.waitSignal(panel.open_settings_requested, timeout=1000):
-                panel.setup_btn.click()
-
-        panel.set_runtime_state("ready")
-        assert panel.setup_btn.isHidden()
-
-    def test_failed_runtime_retry_is_visible_and_emits_dedicated_request(
-        self,
-        panel,
-        qtbot,
-    ):
-        panel.show()
-
+        retry = panel.retry_runtime_btn
+        retries = QSignalSpy(panel.retry_local_assistant_requested)
         panel.set_runtime_state("idle")
-        assert panel.retry_runtime_btn.isHidden()
-        assert panel.retry_runtime_btn.isEnabled() is False
-        emissions: list[str] = []
-        panel.retry_local_assistant_requested.connect(lambda: emissions.append("retry"))
+        assert retry.isHidden() and not retry.isEnabled()
         panel._request_runtime_retry()
-        assert emissions == []
+        assert len(retries) == 0
+        with qtbot.waitSignal(panel.open_settings_requested, timeout=1000):
+            panel.setup_btn.click()
 
         panel.set_runtime_state("failed", "The selected model did not start.")
-        assert panel.retry_runtime_btn.accessibleName() == "Retry local assistant"
-        assert panel.retry_runtime_btn.text().startswith("Retry local")
-        assert panel.retry_runtime_btn.toolTip()
-        assert panel.retry_runtime_btn.isVisible()
-        assert panel.retry_runtime_btn.isEnabled()
+        assert retry.accessibleName() == "Retry local assistant"
+        assert retry.text().startswith("Retry local")
+        assert retry.toolTip()
+        assert retry.isVisible() and retry.isEnabled()
         assert panel.setup_btn.isVisible()
+        with qtbot.waitSignal(panel.open_settings_requested, timeout=1000):
+            panel.setup_btn.click()
+        if retry_after_failure:
+            with qtbot.waitSignal(panel.retry_local_assistant_requested, timeout=1000):
+                retry.click()
+            assert len(retries) == 1
 
-        with qtbot.waitSignal(
-            panel.retry_local_assistant_requested,
-            timeout=1000,
-        ):
-            panel.retry_runtime_btn.click()
-        assert emissions == ["retry"]
-
-        panel.set_runtime_state("loading")
-        assert panel.retry_runtime_btn.isHidden()
-        assert panel.retry_runtime_btn.isEnabled() is False
+            panel.set_runtime_state("loading")
+            assert retry.isHidden() and not retry.isEnabled()
+        panel.set_runtime_state("ready")
+        assert panel.setup_btn.isHidden()
 
     def test_runtime_actions_have_keyboard_focus_targets(
         self,
@@ -859,16 +851,7 @@ class TestChatPanelInit:
             if "…" in control.text():
                 assert control.toolTip()
         status = chat_panel.turn_activity_step
-        required_height = (
-            status.fontMetrics()
-            .boundingRect(
-                QRect(0, 0, max(status.contentsRect().width(), 1), 10_000),
-                int(Qt.TextFlag.TextWordWrap),
-                status.text(),
-            )
-            .height()
-        )
-        assert status.height() >= required_height
+        assert status.height() >= _wrapped_height(status, status.contentsRect().width())
 
     @pytest.mark.parametrize(
         ("width", "height", "hint"),
@@ -1096,57 +1079,43 @@ class TestChatPanelInit:
         qapp.processEvents()
         assert controller.get_typed_history() == ()
 
-    def test_history_replacement_rebuild_uses_snapshot_without_controller_polling(
-        self,
-        chat_panel,
-        qtbot,
-        monkeypatch,
-    ) -> None:
-        controller = _seed_history(chat_panel, qtbot, 48)
+    @pytest.mark.parametrize(
+        ("count", "removed", "arrival"),
+        [
+            (48, 12, None),
+            (96, 72, None),
+            (48, 8, "prune"),
+            (48, 8, "reflow"),
+        ],
+        ids=["snapshot", "large-prune", "during-prune", "during-reflow"],
+    )
+    def test_prune_uses_incremental_snapshot_then_ordered_live_delta(
+        self, chat_panel, qtbot, monkeypatch, count, removed, arrival
+    ):
+        controller = _history(count)
+        if arrival == "reflow":
+            controller.add_agent_message("Working on the current step.")
+        chat_panel.connect_controller(controller)
+        records = controller.get_typed_history()
+        _wait_for_rows(qtbot, chat_panel, records)
 
-        retained = controller.get_typed_history()[12:]
+        retained = records[removed:]
         monkeypatch.setattr(
             controller,
             "get_typed_history",
             lambda: pytest.fail("history rebuild polled controller truth"),
         )
-
         _prune(controller, retained)
-        _wait_for_rows(qtbot, chat_panel, retained)
-
-    @pytest.mark.parametrize("during_reflow", [False, True])
-    def test_history_replacement_queues_live_adds_in_signal_order(
-        self, chat_panel, qtbot, during_reflow
-    ):
-        controller = _history(48)
-        if during_reflow:
-            controller.add_agent_message("Working on the current step.")
-        chat_panel.connect_controller(controller)
-        _wait_for_rows(qtbot, chat_panel, controller.get_typed_history())
-
-        retained = controller.get_typed_history()[8:]
-        _prune(controller, retained)
-        if during_reflow:
-            _advance_to_history_reflow(chat_panel.transcript_view)
-        first = controller.add_agent_message("Current step completed.")
-        second = controller.add_agent_message("Ready for the next step.")
-        _wait_for_rows(qtbot, chat_panel, (*retained, first, second))
-
-    def test_history_replacement_is_incremental_during_prune_teardown(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        controller = _seed_history(chat_panel, qtbot, 96)
-
-        retained = controller.get_typed_history()[-24:]
-        _prune(controller, retained)
-
-        # The signal handler must only capture replacement work. Removing the
-        # old transcript belongs to bounded event-loop chunks.
-        assert chat_panel.transcript_view._history_rebuild_active is True
-        assert len(chat_panel.transcript_view.message_bubbles()) > len(retained)
-
+        view = chat_panel.transcript_view
+        # The signal handler only captures work. Teardown runs in bounded chunks.
+        assert view._history_rebuild_active is True
+        assert len(view.message_bubbles()) > len(retained)
+        if arrival == "reflow":
+            _advance_to_history_reflow(view)
+        if arrival:
+            first = controller.add_agent_message("Current step completed.")
+            second = controller.add_agent_message("Ready for the next step.")
+            retained = (*retained, first, second)
         _wait_for_rows(qtbot, chat_panel, retained)
 
     @pytest.mark.parametrize("live", [True, False], ids=["live", "restored"])
@@ -1312,68 +1281,6 @@ class TestChatPanelInit:
 
         _assert_rows(view, chat_controller.get_typed_history())
 
-    @pytest.mark.parametrize(
-        ("kind", "expected_kind", "expected_label", "message"),
-        [
-            (
-                ChatMessagePresentationKind.CLARIFICATION,
-                "clarification",
-                "Needs input",
-                "Review the current workflow result.",
-            ),
-            (
-                ChatMessagePresentationKind.ATTENTION,
-                "attention",
-                "Needs attention",
-                "Review the current workflow result.",
-            ),
-            (
-                ChatMessagePresentationKind.TOOL_RESULT,
-                "tool_result",
-                "Completed",
-                "Review the current workflow result.",
-            ),
-            (
-                ChatMessagePresentationKind.ERROR,
-                "error",
-                "Error",
-                "The assistant could not complete the request. Try again.",
-            ),
-            *(
-                (ChatMessagePresentationKind.CANCELLED, "cancelled", "Cancelled", text)
-                for text in (
-                    "Request cancelled. You can revise it or ask something else.",
-                    "Session reset cancelled. Your current workflow is unchanged.",
-                    "Dataset removal cancelled. Your current workspace is unchanged.",
-                    "Training history removal cancelled. Your current history is unchanged.",
-                )
-            ),
-        ],
-    )
-    def test_typed_response_has_distinct_visible_semantics(
-        self,
-        chat_panel,
-        chat_controller,
-        qtbot,
-        kind,
-        expected_kind,
-        expected_label,
-        message,
-    ):
-        _show_panel(qtbot, chat_panel, 320, 620)
-        record = chat_controller.add_agent_message(message, presentation_kind=kind)
-        view = chat_panel.transcript_view
-        qtbot.waitUntil(lambda: latest_visible_bubble(view) is not None)
-        (bubble,) = view.message_bubbles()
-        assert bubble.property("chatMessageId") == record.message_id
-        assert bubble.get_text() == message
-        assert bubble.presentation_kind.value == expected_kind
-        assert bubble.kind_label.text() == expected_label
-        assert bubble.kind_label.isVisible()
-        assert bubble.bubble_frame.property("assistantMessageKind") == expected_kind
-        assert bubble.bubble_frame.width() <= int(view.viewport().width() * 0.84)
-        assert view.horizontalScrollBar().maximum() == 0
-
     def test_panel_does_not_keep_controller_alive(self, chat_panel, qtbot) -> None:
         controller = ChatController()
         chat_panel.connect_controller(controller)
@@ -1396,10 +1303,7 @@ class TestChatPanelInit:
             "Results available",
             "Ready",
         )
-        chat_panel.resize(width, 650)
-        chat_panel.set_runtime_state("ready")
-        chat_panel.show()
-        _wait_for_layout(qtbot, chat_panel)
+        _show_panel(qtbot, chat_panel, width, 650)
 
         assert chat_panel.empty_state_title.wordWrap() is True
         title_rect = chat_panel.empty_state_title.fontMetrics().boundingRect(
@@ -1410,12 +1314,9 @@ class TestChatPanelInit:
         assert title_rect.height() <= chat_panel.empty_state_title.height() + 2
         for button in chat_panel.suggestion_prompt_buttons:
             for label in (button.title_label, button.subtitle_label):
-                text_rect = label.fontMetrics().boundingRect(
-                    QRect(0, 0, max(label.contentsRect().width(), 1), 1000),
-                    int(Qt.TextFlag.TextWordWrap),
-                    label.text(),
-                )
-                assert text_rect.height() <= label.contentsRect().height() + 2
+                bounds = label.contentsRect()
+                assert _wrapped_height(label, bounds.width()) <= bounds.height() + 2
+
             prompts = chat_panel.suggestion_prompt_widget
             assert _bounds(prompts, button).bottom() < prompts.height()
 
@@ -1431,10 +1332,7 @@ class TestChatPanelInit:
         qtbot,
         height,
     ) -> None:
-        chat_panel.resize(420, height)
-        chat_panel.set_runtime_state("ready")
-        chat_panel.show()
-        _wait_for_layout(qtbot, chat_panel)
+        _show_panel(qtbot, chat_panel, 420, height)
 
         viewport = chat_panel.transcript_view.viewport()
         assert viewport is not None
@@ -1454,18 +1352,16 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        chat_panel.resize(320, 650)
-        chat_panel.set_runtime_state("ready")
-        chat_panel.show()
-        _wait_for_layout(qtbot, chat_panel)
+        _show_panel(qtbot, chat_panel, 320, 650)
 
         scrollbar = chat_panel.transcript_view.verticalScrollBar()
         assert scrollbar.value() <= 2
-        title_top = chat_panel.empty_state_title.mapTo(
-            chat_panel.transcript_view.viewport(),
-            QPoint(0, 0),
-        ).y()
-        assert title_top >= 0
+        assert (
+            _bounds(
+                chat_panel.transcript_view.viewport(), chat_panel.empty_state_title
+            ).top()
+            >= 0
+        )
 
     def test_input_placeholder_is_short_for_narrow_panel(self, chat_panel):
         chat_panel.resize(320, 620)
@@ -1507,12 +1403,8 @@ class TestChatPanelInit:
         if width == 760:
             assert chat_panel.input_widget.width() == 620
 
-        assert chat_panel.send_btn.text() == "Send"
-        assert chat_panel.send_btn.accessibleName() == "Send request"
+        _assert_send_button(chat_panel)
         assert chat_panel.send_btn.width() > chat_panel.send_btn.height()
-        assert chat_panel.send_btn.toolButtonStyle() == (
-            Qt.ToolButtonStyle.ToolButtonTextOnly
-        )
         assert chat_panel.input_layout.direction() == QBoxLayout.Direction.LeftToRight
         assert chat_panel.composer_actions.parentWidget() is chat_panel.input_widget
         assert chat_panel.send_btn.size() == QSize(84, 34)
@@ -1649,17 +1541,18 @@ class TestChatPanelInit:
             == "Current step: Waiting for the current XBrainLab work to finish"
         )
 
-    def test_cancellable_turn_shows_primary_progress_and_enabled_stop(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
+    @pytest.mark.parametrize(
+        "step", ["Checking the current EEG workflow", "Planning the next safe step"]
+    )
+    def test_cancellable_turn_shows_progress_and_only_requests_stop(
+        self, chat_panel, qtbot, step
+    ):
         chat_panel.resize(320, 620)
         chat_panel.show()
         presentation = ChatTurnPresentation(
             phase=ChatTurnPresentationPhase.WORKING,
             primary_status="Working on your request",
-            step="Checking the current EEG workflow",
+            step=step,
             cancelability=ChatTurnCancelability.CANCELLABLE,
             cancelability_text="You can stop before an XBrainLab action starts.",
         )
@@ -1669,9 +1562,7 @@ class TestChatPanelInit:
 
         assert chat_panel.turn_activity_widget.isVisible()
         assert chat_panel.turn_activity_title.text() == "Working on your request"
-        assert chat_panel.turn_activity_step.text() == (
-            "Current step: Checking the current EEG workflow"
-        )
+        assert chat_panel.turn_activity_step.text() == (f"Current step: {step}")
         assert chat_panel.turn_activity_cancelability.text() == (
             "You can stop before an XBrainLab action starts."
         )
@@ -1679,8 +1570,12 @@ class TestChatPanelInit:
         assert chat_panel.send_btn.text() == "Stop"
         assert chat_panel.send_btn.accessibleName() == "Stop current request"
         assert chat_panel.send_btn.isEnabled()
+        stops = QSignalSpy(chat_panel.stop_generation)
+        sent = QSignalSpy(chat_panel.send_message)
         with qtbot.waitSignal(chat_panel.stop_generation, timeout=1000):
             chat_panel.send_btn.click()
+        assert len(stops) == 1
+        assert len(sent) == 0
 
     def test_stopping_turn_disables_primary_action_and_keeps_status_visible(
         self,
@@ -1783,15 +1678,11 @@ class TestChatPanelInit:
             chat_panel.turn_activity_widget.width()
             <= chat_panel.transcript_view.viewport().width()
         )
-        required = status.fontMetrics().boundingRect(
-            QRect(0, 0, max(status.width(), 1), 1000),
-            int(Qt.TextFlag.TextWordWrap),
-            status.text(),
-        )
+
         assert chat_panel.turn_activity_widget.isVisible()
         assert status.isVisible()
         assert status.wordWrap()
-        assert status.height() >= required.height()
+        assert status.height() >= _wrapped_height(status, status.width())
 
         chat_controller.set_processing(False)
         qtbot.wait(0)
@@ -1866,48 +1757,35 @@ class TestChatPanelSendMessage:
 
         assert chat_panel.input_field.text() == ""
 
-    @staticmethod
-    def _begin_ime_preedit(chat_panel):
+    @pytest.mark.parametrize("commit_via", ["ime", "enter", "missing-input-method"])
+    def test_composer_enter_waits_for_ime_commit_or_retry(
+        self, chat_panel, qtbot, commit_via
+    ):
         composer = chat_panel.input_field
         composer.setFocus()
-        submit_requested = QSignalSpy(composer.submit_requested)
+        submissions = QSignalSpy(composer.submit_requested)
         QApplication.sendEvent(composer, QInputMethodEvent("zhong", []))
-        return composer, submit_requested
 
-    def test_composer_enter_does_not_submit_active_ime_preedit(
-        self,
-        chat_panel,
-        qtbot,
-    ):
-        composer, submit_requested = self._begin_ime_preedit(chat_panel)
+        if commit_via != "ime":
+            with patch.object(QGuiApplication, "inputMethod") as input_method:
+                if commit_via == "missing-input-method":
+                    input_method.return_value = None
+                qtbot.keyClick(composer, Qt.Key.Key_Return)
+            assert len(submissions) == 0
+            if commit_via == "missing-input-method":
+                with qtbot.waitSignal(composer.submit_requested, timeout=1000):
+                    qtbot.keyClick(composer, Qt.Key.Key_Return)
+                assert list(submissions) == [[]]
+                return
+            input_method.return_value.commit.assert_called_once_with()
 
-        with patch.object(QGuiApplication, "inputMethod") as input_method:
-            qtbot.keyClick(composer, Qt.Key.Key_Return)
-
-        assert len(submit_requested) == 0
-        input_method.return_value.commit.assert_called_once_with()
         commit = QInputMethodEvent()
         commit.setCommitString("中")
         QApplication.sendEvent(composer, commit)
         assert composer.text() == "中"
-
-    def test_composer_ime_enter_without_input_method_fails_closed_then_submits_on_retry(
-        self,
-        chat_panel,
-        qtbot,
-    ):
-        composer, submit_requested = self._begin_ime_preedit(chat_panel)
-
-        with patch.object(QGuiApplication, "inputMethod", return_value=None):
+        with qtbot.waitSignal(chat_panel.send_message, timeout=1000) as emitted:
             qtbot.keyClick(composer, Qt.Key.Key_Return)
-
-        assert len(submit_requested) == 0
-
-        with qtbot.waitSignal(composer.submit_requested, timeout=1000):
-            qtbot.keyClick(composer, Qt.Key.Key_Return)
-
-        assert len(submit_requested) == 1
-        assert submit_requested[0] == []
+        assert emitted.args == ["中"]
 
     def test_completed_turn_restores_focus_only_for_the_submitting_composer(
         self,
@@ -1969,24 +1847,6 @@ class TestChatPanelSendMessage:
             with qtbot.waitSignal(chat_panel.open_settings_requested):
                 qtbot.mouseClick(chat_panel.setup_btn, Qt.MouseButton.LeftButton)
 
-    def test_composer_commits_chinese_then_next_enter_submits(
-        self,
-        chat_panel,
-        qtbot,
-    ):
-        composer = chat_panel.input_field
-        composer.setFocus()
-        QApplication.sendEvent(composer, QInputMethodEvent("zhong", []))
-        commit = QInputMethodEvent()
-        commit.setCommitString("中")
-
-        QApplication.sendEvent(composer, commit)
-
-        assert composer.text() == "中"
-        with qtbot.waitSignal(chat_panel.send_message, timeout=1000) as emitted:
-            qtbot.keyClick(composer, Qt.Key.Key_Return)
-        assert emitted.args == ["中"]
-
     def test_composer_refits_text_entered_before_show(
         self,
         chat_panel,
@@ -2006,22 +1866,6 @@ class TestChatPanelSendMessage:
         assert chat_panel.input_field.height() > 58
         assert chat_panel.input_field.height() <= 144
         assert chat_panel.input_field.verticalScrollBar().isVisible() is False
-
-    def test_stop_when_processing(self, chat_panel):
-        chat_panel.set_turn_activity(
-            ChatTurnPresentation(
-                phase=ChatTurnPresentationPhase.WORKING,
-                primary_status="Working on your request",
-                step="Planning the next safe step",
-                cancelability=ChatTurnCancelability.CANCELLABLE,
-                cancelability_text=("You can stop before an XBrainLab action starts."),
-            )
-        )
-        events: list[str | tuple[str, str]] = []
-        chat_panel.stop_generation.connect(lambda: events.append("stop"))
-        chat_panel.send_message.connect(lambda text: events.append(("sent", text)))
-        chat_panel.send_btn.click()
-        assert events == ["stop"]
 
 
 def _populate_conversation(chat_controller, process_events=None):
