@@ -691,38 +691,27 @@ def test_linux_ci_evidence_requires_matching_remote_source_and_collection(
     assert payload["exit_code"] == expected
 
 
-def test_linux_ci_evidence_verifier_accepts_owned_parallel_coverage_fragments(
-    tmp_path,
-) -> None:
-    result_path = tmp_path / "all-regression.json"
+@pytest.mark.parametrize(
+    ("fragment", "remove_base", "expected"),
+    [
+        ("linux-unit-llm-agent.runner.pid123.random-fragment", False, 0),
+        ("linux-unknown.pid123", False, 1),
+        (None, True, 1),
+        ("linux-unit-backend.runner.pid123", True, 1),
+    ],
+)
+def test_linux_ci_coverage_fragments_require_a_known_base(
+    tmp_path, fragment, remove_base, expected
+):
+    result = tmp_path / "all-regression.json"
     _write_linux_ci_evidence(tmp_path)
-    fragment = tmp_path / ".coverage.linux-unit-llm-agent.runner.pid123.random-fragment"
-    fragment.write_bytes(b"parallel-coverage-data")
+    if fragment:
+        (tmp_path / f".coverage.{fragment}").write_bytes(b"parallel-coverage-data")
+    if remove_base:
+        (tmp_path / ".coverage.linux-unit-backend").unlink()
 
-    assert run_tests.verify_linux_ci_evidence(tmp_path, result_path) == 0
-
-
-def test_linux_ci_evidence_verifier_rejects_unknown_coverage_fragments(
-    tmp_path,
-) -> None:
-    result_path = tmp_path / "all-regression.json"
-    _write_linux_ci_evidence(tmp_path)
-    (tmp_path / ".coverage.linux-unknown.pid123").write_bytes(b"unknown")
-
-    assert run_tests.verify_linux_ci_evidence(tmp_path, result_path) == 1
-
-
-def test_linux_ci_evidence_verifier_fails_closed_for_missing_coverage(
-    tmp_path,
-) -> None:
-    result_path = tmp_path / "all-regression.json"
-    _write_linux_ci_evidence(tmp_path)
-    (tmp_path / ".coverage.linux-unit-backend").unlink()
-
-    assert run_tests.verify_linux_ci_evidence(tmp_path, result_path) == 1
-
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["exit_code"] == 1
+    assert run_tests.verify_linux_ci_evidence(tmp_path, result) == expected
+    assert json.loads(result.read_text(encoding="utf-8"))["exit_code"] == expected
 
 
 def test_unit_checks_nested_domains_before_starting_any_shard(
@@ -1067,7 +1056,8 @@ def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:
     assert "poetry run pytest tests/" not in workflow_text
 
 
-def test_main_attests_aggregate_shard_completion(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("explicit", [True, False])
+def test_main_attests_aggregate_shard_completion(monkeypatch, tmp_path, explicit):
     result_path = tmp_path / "ui-suite.json"
 
     def attest(args):
@@ -1081,7 +1071,11 @@ def test_main_attests_aggregate_shard_completion(monkeypatch, tmp_path) -> None:
         return run_tests.AttestedPytestRun(0, evidence)
 
     monkeypatch.setattr(run_tests, "run_pytest_attested", attest)
-    assert run_tests.main(["ui", "--result-json", str(result_path)]) == 0
+    fallback = tmp_path / "unused.json" if explicit else result_path
+    monkeypatch.setenv("XBL_PYTEST_RESULT_JSON", f"  {fallback}  ")
+    options = ["--result-json", str(result_path)] if explicit else []
+    assert run_tests.main(["ui", *options]) == 0
+    assert not (tmp_path / "unused.json").exists()
     payload = json.loads(result_path.read_bytes())
     assert payload["runner"] == "xbrainlab.sharded-test-runner"
     assert payload["command_args"] == ["ui"]

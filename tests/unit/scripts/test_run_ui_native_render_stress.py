@@ -5,14 +5,10 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
-from scripts.dev import native_process_safety
 from scripts.validation import native_render_checks as checks
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -65,15 +61,6 @@ def test_native_failure_and_close_probes_run_in_isolated_process(tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-def _load_core_limit_function(
-    monkeypatch,
-    resource_module,
-) -> Callable[[], native_process_safety.NativeProcessSafety]:
-    monkeypatch.setattr(native_process_safety.os, "name", "posix")
-    monkeypatch.setitem(sys.modules, "resource", resource_module)
-    return native_process_safety.disable_core_dumps
 
 
 def _passing_stress_result(
@@ -203,19 +190,17 @@ def test_native_stress_defaults_to_cocoa_on_darwin_and_offscreen_elsewhere(
     monkeypatch,
 ) -> None:
     monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
-    native_qt_platform = checks.native_qt_platform
 
-    assert native_qt_platform("darwin") == "cocoa"
-    assert native_qt_platform("linux") == "offscreen"
-    assert native_qt_platform("win32") == "offscreen"
+    assert checks.native_qt_platform("darwin") == "cocoa"
+    assert checks.native_qt_platform("linux") == "offscreen"
+    assert checks.native_qt_platform("win32") == "offscreen"
 
 
 def test_native_stress_preserves_explicit_windows_desktop(monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "windows")
-    native_qt_platform = checks.native_qt_platform
-    assert native_qt_platform("win32") == "windows"
-    assert native_qt_platform("linux") == "offscreen"
-    assert native_qt_platform("darwin") == "cocoa"
+    assert checks.native_qt_platform("win32") == "windows"
+    assert checks.native_qt_platform("linux") == "offscreen"
+    assert checks.native_qt_platform("darwin") == "cocoa"
 
 
 def test_native_stress_preserves_explicit_headless_windows_ci(monkeypatch) -> None:
@@ -231,8 +216,7 @@ def test_native_render_scope_only_bounds_headless_macos_ci():
 
 
 def test_memory_series_separates_warmup_from_steady_state_growth():
-    memory_series_metrics = checks.memory_series_metrics
-    metrics = memory_series_metrics(
+    metrics = checks.memory_series_metrics(
         [
             {"rss_bytes": 100, "uss_bytes": 80},
             {"rss_bytes": 300, "uss_bytes": 260},
@@ -283,26 +267,27 @@ def test_memory_series_rejects_incomplete_evidence(
     warmup_cycles,
     measurement_cycles,
 ):
-    memory_series_metrics = checks.memory_series_metrics
-
     with pytest.raises(ValueError, match="memory samples"):
-        memory_series_metrics(
+        checks.memory_series_metrics(
             samples,
             warmup_cycles=warmup_cycles,
             measurement_cycles=measurement_cycles,
         )
 
 
-def _stable_memory_samples():
+def _memory_samples(*, retained=False):
+    def owner_count(index):
+        return min(index, 2 if retained else 1)
+
     result = _passing_stress_result(cycles=3, interactive_3d=True)
     result["product_memory_sample_count"] = 6
     result["product_memory_samples"] = [
         {
             "rss_bytes": 100,
             "uss_bytes": 90,
-            "saliency_3d_scene_count": int(index > 0),
-            "saliency_3d_engine_count": int(index > 0),
-            "qt_interactor_wrapper_count": int(index > 0),
+            "saliency_3d_scene_count": owner_count(index),
+            "saliency_3d_engine_count": owner_count(index),
+            "qt_interactor_wrapper_count": owner_count(index),
         }
         for index in range(6)
     ]
@@ -310,7 +295,7 @@ def _stable_memory_samples():
 
 
 def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
-    result = _stable_memory_samples()
+    result = _memory_samples()
     result.update(
         {
             "product_initialization_rss_growth_bytes": 320 * 1024 * 1024,
@@ -342,7 +327,7 @@ def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
     ],
 )
 def test_memory_contract_fails_closed_for_unbounded_native_growth(metric, value):
-    result = _stable_memory_samples()
+    result = _memory_samples()
     result[metric] = value
 
     assert metric in checks.memory_contract_failures(
@@ -353,21 +338,8 @@ def test_memory_contract_fails_closed_for_unbounded_native_growth(metric, value)
 
 
 def test_memory_contract_rejects_retained_3d_python_owners():
-    memory_contract_failures = checks.memory_contract_failures
-    result = _passing_stress_result(cycles=3, interactive_3d=True)
-    result["product_memory_sample_count"] = 6
-    result["product_memory_samples"] = [
-        {
-            "rss_bytes": 100,
-            "uss_bytes": 90,
-            "saliency_3d_scene_count": min(index, 2),
-            "saliency_3d_engine_count": min(index, 2),
-            "qt_interactor_wrapper_count": min(index, 2),
-        }
-        for index in range(6)
-    ]
-
-    failures = memory_contract_failures(
+    result = _memory_samples(retained=True)
+    failures = checks.memory_contract_failures(
         result,
         warmup_cycles=2,
         measurement_cycles=3,
@@ -377,30 +349,17 @@ def test_memory_contract_rejects_retained_3d_python_owners():
 
 
 @pytest.mark.parametrize(
-    "failed_metric",
-    [
-        "pool_drained_before_close",
-        "unrelated_global_work_started",
-        "unrelated_global_work_active_at_finalize",
-        "child_finalizers_completed",
-        "child_finalizers_exactly_once",
-        "two_d_resources_released",
-        "active_3d_engine_close_safe",
-        "active_3d_probe_close_safe",
-        "resources_finalized",
-    ],
-)
-def test_stress_contract_fails_closed_for_required_resource_metrics(failed_metric):
-    contract_failures = checks.stress_contract_failures
-    result = _passing_stress_result()
-    result[failed_metric] = False
-
-    assert failed_metric in contract_failures(result, cycles=1)
-
-
-@pytest.mark.parametrize(
     ("failed_metric", "failed_value"),
     [
+        ("pool_drained_before_close", False),
+        ("unrelated_global_work_started", False),
+        ("unrelated_global_work_active_at_finalize", False),
+        ("child_finalizers_completed", False),
+        ("child_finalizers_exactly_once", False),
+        ("two_d_resources_released", False),
+        ("active_3d_engine_close_safe", False),
+        ("active_3d_probe_close_safe", False),
+        ("resources_finalized", False),
         ("product_saliency_operations_primed", 0),
         ("product_saliency_operations_served", 1),
         ("product_2d_replaced_resources_released", 2),
@@ -412,73 +371,54 @@ def test_stress_contract_fails_closed_for_required_resource_metrics(failed_metri
         ("active_3d_worker_gui_heartbeat_ticks", 0),
     ],
 )
-def test_stress_contract_fails_closed_for_measured_product_counts(
+def test_stress_contract_fails_closed_for_required_resource_metrics(
     failed_metric,
     failed_value,
 ):
-    contract_failures = checks.stress_contract_failures
     result = _passing_stress_result()
     result[failed_metric] = failed_value
 
-    assert failed_metric in contract_failures(result, cycles=1)
-
-
-@pytest.mark.parametrize(
-    "failed_metric",
-    [
-        "three_d_interactor_closed",
-        "three_d_interactor_wrapper_released",
-        "three_d_interactor_close_verified",
-    ],
-)
-def test_stress_contract_fails_closed_when_interactive_3d_is_not_closed(
-    failed_metric,
-):
-    contract_failures = checks.stress_contract_failures
-    result = _passing_stress_result(interactive_3d=True)
-    result[failed_metric] = False
-
-    assert failed_metric in contract_failures(result, cycles=1)
+    assert failed_metric in checks.stress_contract_failures(result, cycles=1)
 
 
 @pytest.mark.parametrize(
     ("failed_metric", "failed_value"),
     [
+        ("three_d_interactor_closed", False),
+        ("three_d_interactor_wrapper_released", False),
+        ("three_d_interactor_close_verified", False),
         ("three_d_interactor_close_attempts", 0),
         ("three_d_interactor_close_successes", 0),
         ("three_d_finalizer_count", 0),
     ],
 )
-def test_stress_contract_requires_exact_interactive_3d_close_evidence(
+def test_stress_contract_fails_closed_for_interactive_3d_finalization(
     failed_metric,
     failed_value,
 ):
-    contract_failures = checks.stress_contract_failures
     result = _passing_stress_result(interactive_3d=True)
     result[failed_metric] = failed_value
 
-    assert failed_metric in contract_failures(result, cycles=1)
+    assert failed_metric in checks.stress_contract_failures(result, cycles=1)
 
 
 def test_stress_contract_requires_3d_render_for_every_interactive_cycle():
-    contract_failures = checks.stress_contract_failures
     result = _passing_stress_result(cycles=3, interactive_3d=True)
 
-    assert contract_failures(result, cycles=3) == []
+    assert checks.stress_contract_failures(result, cycles=3) == []
 
     result["product_3d_tab_updates"] = 1
     result["product_3d_renders_installed"] = 1
-    failures = contract_failures(result, cycles=3)
+    failures = checks.stress_contract_failures(result, cycles=3)
 
     assert "product_3d_tab_updates" in failures
     assert "product_3d_renders_installed" in failures
 
 
 def test_stress_contract_accepts_explicit_headless_macos_blocked_scope():
-    contract_failures = checks.stress_contract_failures
     result = _passing_headless_macos_result(cycles=3)
 
-    assert contract_failures(result, cycles=3) == []
+    assert checks.stress_contract_failures(result, cycles=3) == []
 
 
 @pytest.mark.parametrize(
@@ -490,77 +430,27 @@ def test_stress_contract_accepts_explicit_headless_macos_blocked_scope():
     ],
 )
 def test_headless_macos_contract_requires_a_reason_for_each_blocked_surface(metric):
-    contract_failures = checks.stress_contract_failures
     result = _passing_headless_macos_result()
     result[metric] = ""
 
-    assert metric in contract_failures(result, cycles=1)
+    assert metric in checks.stress_contract_failures(result, cycles=1)
 
 
 def test_headless_macos_contract_rejects_claimed_unexecuted_worker_metrics():
-    contract_failures = checks.stress_contract_failures
     result = _passing_headless_macos_result()
     result["active_3d_engine_close_safe"] = True
 
-    assert "active_3d_engine_close_safe" in contract_failures(result, cycles=1)
+    assert "active_3d_engine_close_safe" in checks.stress_contract_failures(
+        result, cycles=1
+    )
 
 
 @pytest.mark.parametrize("status", ["SKIP", "BLOCKED"])
 def test_stress_contract_requires_a_reason_when_interactive_3d_does_not_run(status):
-    contract_failures = checks.stress_contract_failures
     result = _passing_stress_result()
     result["product_3d_status"] = status
     result["product_3d_block_reason"] = ""
 
-    assert "product_3d_block_reason" in contract_failures(result, cycles=1)
-
-
-def test_core_dump_limit_is_process_local_when_posix_supports_it(monkeypatch):
-    setrlimit = MagicMock()
-    getrlimit = MagicMock(return_value=(0, 0))
-    resource_module = SimpleNamespace(
-        RLIMIT_CORE=4,
-        setrlimit=setrlimit,
-        getrlimit=getrlimit,
+    assert "product_3d_block_reason" in checks.stress_contract_failures(
+        result, cycles=1
     )
-    disable = _load_core_limit_function(monkeypatch, resource_module)
-
-    policy = disable()
-
-    assert policy.core_dump_limit_supported is True
-    assert policy.core_dumps_disabled is True
-    setrlimit.assert_called_once_with(4, (0, 0))
-    getrlimit.assert_called_once_with(4)
-
-
-def test_core_dump_limit_fails_closed_when_zero_limit_cannot_be_verified(
-    monkeypatch,
-):
-    resource_module = SimpleNamespace(
-        RLIMIT_CORE=4,
-        setrlimit=MagicMock(),
-        getrlimit=MagicMock(return_value=(1, 1)),
-    )
-    disable = _load_core_limit_function(monkeypatch, resource_module)
-
-    policy = disable()
-
-    assert policy.core_dump_limit_supported is True
-    assert policy.core_dumps_disabled is False
-
-
-@pytest.mark.parametrize("failure", [AttributeError, OSError, ValueError])
-def test_core_dump_limit_fails_closed_when_posix_limit_setup_errors(
-    monkeypatch,
-    failure,
-):
-    resource_module = SimpleNamespace(
-        RLIMIT_CORE=4,
-        setrlimit=MagicMock(side_effect=failure("unsupported")),
-    )
-    disable = _load_core_limit_function(monkeypatch, resource_module)
-
-    policy = disable()
-
-    assert policy.core_dump_limit_supported is True
-    assert policy.core_dumps_disabled is False

@@ -1,4 +1,4 @@
-"""Shared temporary-path policy for XBrainLab test processes."""
+"""Shared path policy for XBrainLab test processes."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ import tempfile
 from collections.abc import Sequence
 from hashlib import sha256
 from pathlib import Path
+
+
+def default_pytest_result_path() -> Path | None:
+    """Use the caller's evidence destination when --result-json is omitted."""
+    configured = os.environ.get("XBL_PYTEST_RESULT_JSON", "").strip()
+    return Path(configured) if configured else None
 
 
 def select_test_temp_root(repo_root: Path) -> Path:

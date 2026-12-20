@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,12 +21,40 @@ NATIVE_STRESS_SCRIPTS = (
 
 
 def test_non_posix_platform_reports_core_limit_as_unsupported(monkeypatch) -> None:
-    monkeypatch.setattr(native_process_safety.os, "name", "nt")
+    monkeypatch.setattr(native_process_safety, "os", SimpleNamespace(name="nt"))
 
     policy = native_process_safety.disable_core_dumps()
 
     assert policy.core_dump_limit_supported is False
     assert policy.core_dumps_disabled is False
+
+
+@pytest.mark.parametrize(
+    ("limit", "failure"),
+    [
+        ((0, 0), None),
+        ((1, 1), None),
+        (None, AttributeError),
+        (None, OSError),
+        (None, ValueError),
+    ],
+)
+def test_posix_core_limit_requires_successful_setup_and_readback(
+    monkeypatch, limit, failure
+):
+    resource = SimpleNamespace(
+        RLIMIT_CORE=4,
+        setrlimit=Mock(side_effect=failure),
+        getrlimit=Mock(return_value=limit),
+    )
+    monkeypatch.setattr(native_process_safety, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setitem(sys.modules, "resource", resource)
+    policy = native_process_safety.disable_core_dumps()
+    assert policy.core_dump_limit_supported is True
+    assert policy.core_dumps_disabled is (limit == (0, 0))
+    resource.setrlimit.assert_called_once_with(4, (0, 0))
+    if failure is None:
+        resource.getrlimit.assert_called_once_with(4)
 
 
 @pytest.mark.parametrize(

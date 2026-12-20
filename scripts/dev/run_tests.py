@@ -47,6 +47,7 @@ from scripts.dev.run_required_pytest_gate import OPTIONAL_PUBLIC_FIXTURE_SKIP_MA
 from scripts.dev.test_runtime_paths import (
     configure_test_temp_root,
     create_owned_pytest_temp_root,
+    default_pytest_result_path,
     explicit_basetemp,
     matplotlib_cache_root,
     remove_owned_pytest_temp_root,
@@ -884,7 +885,9 @@ def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
             "verify-coverage",
         ),
     )
-    parser.add_argument("--result-json", type=Path)
+    parser.add_argument(
+        "--result-json", type=Path, default=default_pytest_result_path()
+    )
     parser.add_argument(
         "--evidence-dir",
         type=Path,
@@ -893,11 +896,7 @@ def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--provenance-dir", type=Path)
     parser.add_argument("--expected-provenance", type=Path)
     parser.add_argument("--coverage-json", type=Path)
-    parsed = parser.parse_args(list(argv))
-    if parsed.result_json is None:
-        configured = os.environ.get("XBL_PYTEST_RESULT_JSON", "").strip()
-        parsed.result_json = Path(configured) if configured else None
-    return parsed
+    return parser.parse_args(argv)
 
 
 def _run_suite(command: str, attestations: list[dict[str, Any]] | None) -> int:

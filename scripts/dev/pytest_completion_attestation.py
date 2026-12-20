@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -112,9 +113,7 @@ def validate_attestation_payload(
         for nodeid, outcome in outcomes.items()
     ):
         return None, "Pytest completion attestation outcomes are malformed."
-    outcome_counts = dict.fromkeys(OUTCOME_NAMES, 0)
-    for outcome in outcomes.values():
-        outcome_counts[outcome] += 1
+    outcome_counts = Counter(outcomes.values())
     if any(outcome_counts[name] != counts[name] for name in OUTCOME_NAMES):
         return None, "Pytest completion attestation outcomes do not match counts."
     return raw, None
@@ -122,9 +121,7 @@ def validate_attestation_payload(
 
 def aggregate_counts(attestations: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Sum independently attested shard outcomes."""
-    totals: dict[str, int] = {}
-    for name in COUNT_NAMES:
-        totals[name] = 0
+    totals = dict.fromkeys(COUNT_NAMES, 0)
     for attestation in attestations:
         counts = attestation.get("counts", {})
         if not isinstance(counts, Mapping):
