@@ -23,6 +23,7 @@ from tests.unit.ui.publication_support import hold_command_queue
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     assert_empty_run_selection,
+    covered_classes,
     current_view,
     displayed_message,
     expect_unavailable_views,
@@ -54,7 +55,6 @@ from XBrainLab.backend.application.results import ChangedState, CommandResult, E
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
-    SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
 )
@@ -436,14 +436,22 @@ def test_spectrogram_does_not_reserve_absolute_control_hole(qtbot) -> None:
     assert panel.ctrl_layout.indexOf(panel.normalize_check) >= 0
 
 
-def test_visualization_shutdown_cancels_active_explicit_saliency(panel):
+@pytest.mark.parametrize("published", [False, True])
+def test_visualization_shutdown_cancels_active_explicit_saliency(
+    panel, monkeypatch, published
+):
     runtime = render_service(panel)
-    operation = runtime.begin_owned_operation(SaliencyCommand(method="Gradient"))
-    panel._bind_saliency_operation(operation.operation_id)
-
+    if published:
+        _publish_run_for_settings(panel)
+        operation_id = _start_compute(panel, monkeypatch)
+    else:
+        operation_id = runtime.begin_owned_operation(
+            SaliencyCommand(method="Gradient")
+        ).operation_id
+        panel._bind_saliency_operation(operation_id)
+        assert panel._active_saliency_generation == 1
     panel.begin_native_render_shutdown()
-
-    assert runtime.get_owned_operation(operation.operation_id).cancel_requested
+    assert runtime.get_owned_operation(operation_id).cancel_requested
 
 
 def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
@@ -543,16 +551,8 @@ def _saliency_publication(phase, *, generation=3):
     return ApplicationViewStore(result.state, TrainingReadBoundary.no_trainer()).read()
 
 
-def _two_class_coverage() -> SaliencyMethodCoverageSnapshot:
-    return SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=True,
-        classes=[
-            SaliencyClassCoverageSnapshot(index, name, store_key=index, available=True)
-            for index, name in enumerate(("left", "right"))
-        ],
-    )
+def _two_class_coverage():
+    return covered_classes(("left", None, 0), ("right", None, 1))
 
 
 def _motor_imagery_run() -> SaliencyRunCoverageSnapshot:
@@ -1631,10 +1631,19 @@ def test_retired_saliency_reply_cannot_fail_the_next_compute(panel, monkeypatch,
     assert panel.compute_saliency_btn.property("operationPhase") == "pending"
 
 
-def _pending_compute(panel, *, generation=3, operation_id="saliency-operation-1"):
-    panel._saliency_compute_in_progress = True
-    panel._active_saliency_operation_id = operation_id
-    panel._active_saliency_generation = generation
+def _start_compute(panel, monkeypatch, *, generation=None):
+    """Admit the real operation, pausing only the worker that would invoke the model."""
+    commands = hold_command_queue(monkeypatch)
+    assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
+    [runner] = commands
+    assert isinstance(runner.command, SaliencyCommand)
+    operation_id = panel.compute_saliency_btn.property("operationId")
+    assert operation_id and panel._active_saliency_operation_id == operation_id
+    assert panel.compute_saliency_btn.property("operationPhase") == "pending"
+    if generation is not None:
+        runner.on_result(_scheduled_saliency(generation))
+        assert panel._active_saliency_generation == generation
+    return operation_id
 
 
 def _scheduled_saliency(generation):
@@ -1791,20 +1800,16 @@ def test_summary_failure_releases_post_compute_action_from_on_update(qtbot):
 
 
 def test_terminal_saliency_success_settles_staged_settings_before_retraining(
-    qtbot,
-    monkeypatch,
+    panel, monkeypatch
 ):
-    panel = _plain_panel(qtbot)
-    _publish_run_for_settings(panel)
-    publication = panel._application_view_publication
-    assert publication is not None
+    publication = _publish_run_for_settings(panel)
     run_identity = panel.run_combo.currentData()
     assert isinstance(run_identity, SaliencyRunIdentity)
     assert panel.stage_saliency_params(
         _vargrad_settings(5),
         reviewed_generation=panel.saliency_settings_generation(),
     )
-    _pending_compute(panel)
+    _start_compute(panel, monkeypatch, generation=3)
     terminal_publication = _with_saliency_phase(
         publication, PostTrainingSaliencyPhase.SUCCEEDED
     )
@@ -1828,25 +1833,19 @@ def test_terminal_saliency_success_settles_staged_settings_before_retraining(
     assert panel.saliency_action_title.text() != "Review Saliency Settings Again"
 
 
-def test_old_terminal_does_not_release_new_saliency_operation(panel):
-    panel._saliency_compute_in_progress = True
-    panel._active_saliency_generation = 4
-    panel._bind_saliency_operation("saliency-operation-new")
-    assert panel.compute_saliency_btn.property("operationId") == (
-        "saliency-operation-new"
-    )
-    assert panel.compute_saliency_btn.property("operationPhase") == "pending"
+def test_old_terminal_does_not_release_new_saliency_operation(panel, monkeypatch):
+    _publish_gradient(panel, phase=PostTrainingSaliencyPhase.SUCCEEDED)
+    operation_id = _start_compute(panel, monkeypatch)
+    assert panel._active_saliency_generation == 4
     old_publication = _saliency_publication(
         PostTrainingSaliencyPhase.SUCCEEDED, generation=3
     )
     assert panel._accept_application_publication(old_publication)
 
     assert panel._saliency_compute_in_progress is True
-    assert panel._active_saliency_operation_id == "saliency-operation-new"
+    assert panel._active_saliency_operation_id == operation_id
     assert panel.compute_saliency_btn.property("operationPhase") == "pending"
-    assert panel._saliency_operation_presenter.active_operation_id == (
-        "saliency-operation-new"
-    )
+    assert panel._saliency_operation_presenter.active_operation_id == operation_id
     assert panel.cancel_saliency_btn.isEnabled()
 
     new_publication = _saliency_publication(
@@ -1858,11 +1857,13 @@ def test_old_terminal_does_not_release_new_saliency_operation(panel):
     assert panel.compute_saliency_btn.property("operationPhase") == "completed"
 
 
-def test_reset_publication_releases_default_compute_without_staged_settings(qtbot):
-    panel = _plain_panel(qtbot)
+def test_reset_publication_releases_default_compute_without_staged_settings(
+    panel, monkeypatch
+):
+    _publish_run_for_settings(panel)
+    _start_compute(panel, monkeypatch, generation=3)
     publication = _saliency_publication(PostTrainingSaliencyPhase.RUNNING)
     assert panel._accept_application_publication(publication)
-    _pending_compute(panel, operation_id="old-compute")
     assert panel._pending_saliency_generation is None
 
     reset = replace(
@@ -1882,8 +1883,11 @@ def test_terminal_saliency_publication_wins_over_late_schedule_receipt(
     _publish_run_for_settings(panel)
     requests = _hold_saliency(monkeypatch)
     assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
-    _pending_compute(panel)
-    publication = _saliency_publication(PostTrainingSaliencyPhase.SUCCEEDED)
+    panel._bind_saliency_operation("saliency-operation-1")
+    assert panel._active_saliency_generation == 1
+    publication = _saliency_publication(
+        PostTrainingSaliencyPhase.SUCCEEDED, generation=1
+    )
     scheduled = CommandResult.success_result(
         command_name="saliency",
         message="Saliency computation scheduled.",

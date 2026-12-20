@@ -1,7 +1,6 @@
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import call, patch
 
 import pytest
@@ -18,6 +17,10 @@ from PyQt6.QtWidgets import (
 from tests.unit.backend.application.application_test_support import _positive_epoch_data
 from tests.unit.ui.panel_support import forbid_calls, training_sidebar
 from tests.unit.ui.publication_support import PublicationPort
+from tests.unit.ui.training.recommendations import (
+    preview_request,
+    preview_result,
+)
 from tests.unit.ui.training.recommendations import (
     recommendation as _recommended_settings,
 )
@@ -40,17 +43,16 @@ from XBrainLab.backend.application.resource_guard import (
     RISK_SAFE,
     RISK_UNKNOWN,
     RISK_WARNING,
-    ResourcePreflightResult,
     TrainingResourcePreviewReceipt,
-    TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
 )
-from XBrainLab.backend.application.resource_preflight import ResourcePreflightView
+from XBrainLab.backend.application.resource_preflight import (
+    ResourceConfirmationChallenge,
+    ResourcePreflightView,
+)
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_recommendation import (
-    TrainingRecommendation,
     TrainingRecommendationField,
-    TrainingRecommendationValues,
 )
 from XBrainLab.backend.application.training_submission import (
     _HostConfigureTrainingCommand,
@@ -100,66 +102,51 @@ def epoch_sidebar(qtbot):
 
 
 def _training_preflight(
-    *,
-    ram_risk: str = RISK_SAFE,
-    vram_risk: str = RISK_SAFE,
-    confirmation_token: str | None = None,
-) -> ResourcePreflightResult:
-    ram_message = {
+    risk: str = RISK_SAFE, token: str | None = None, **details
+) -> ResourcePreflightView:
+    """Exercise the wire contract with the memory figures shown in the prompt."""
+    challenge = None
+    if token:
+        challenge = ResourceConfirmationChallenge(
+            challenge_id=token,
+            command_name="start_training",
+            scope_fingerprint="scope-1",
+            ttl_seconds=120,
+            configuration_fingerprint="configuration-1",
+            preflight_fingerprint="preflight-1",
+        )
+    blocked = risk == RISK_BLOCKING
+    message = {
         RISK_SAFE: "Training RAM check: Safe",
-        RISK_WARNING: "Training dataset is close to available RAM.",
-        RISK_BLOCKING: "Training dataset is too large for available RAM.",
-        RISK_UNKNOWN: "Unable to estimate available RAM.",
-    }[ram_risk]
-    vram_message = {
-        RISK_SAFE: "GPU resource check: Safe",
         RISK_WARNING: "Training configuration is close to available GPU memory.",
-        RISK_BLOCKING: "Training may exceed available GPU memory.",
+        RISK_BLOCKING: "Training dataset is too large for available RAM.",
         RISK_UNKNOWN: "Unable to estimate GPU memory.",
-    }[vram_risk]
-    messages = (ram_message, vram_message)
-    risks = (ram_risk, vram_risk)
-    diagnostics = {
-        "dataset_ram_risk_level": ram_risk,
+    }[risk]
+    memory = {
         "required_memory_bytes": 7 * 1024**3,
         "available_memory_bytes": 8 * 1024**3,
-        "message": ram_message,
-        "suggestions": ["use a smaller dataset split"],
-        "vram_risk_level": vram_risk,
-        "vram": {
-            "risk_level": vram_risk,
-            "required_memory_bytes": 7 * 1024**3,
-            "available_memory_bytes": 8 * 1024**3,
-            "message": vram_message,
-            "suggestions": ["reduce batch size"],
-            "batch_size": 256,
-            "gpu_name": "NVIDIA Test GPU",
-        },
     }
-    if confirmation_token is not None:
-        diagnostics.update(
-            {
-                "payload_type": "training_resource_preflight",
-                "confirmation_token": confirmation_token,
-                "confirmation_command": "start_training",
-                "confirmation_ttl_seconds": 120.0,
-                "configuration_fingerprint": "configuration-1",
-                "preflight_fingerprint": "preflight-1",
-                "scope_fingerprint": "scope-1",
-            }
-        )
-    return ResourcePreflightResult(
-        issues=tuple(
-            message
-            for risk, message in zip(risks, messages, strict=True)
-            if risk == RISK_BLOCKING
-        ),
-        warnings=tuple(
-            message
-            for risk, message in zip(risks, messages, strict=True)
-            if risk == RISK_WARNING
-        ),
-        diagnostics=diagnostics,
+    return ResourcePreflightView.create(
+        risk_level=risk,
+        message=message,
+        requires_confirmation=risk in (RISK_WARNING, RISK_UNKNOWN),
+        issues=(message,) if blocked else (),
+        warnings=(message,) if risk == RISK_WARNING else (),
+        unknowns=(message,) if risk == RISK_UNKNOWN else (),
+        challenge=challenge,
+        suggestions=("use a smaller dataset split",),
+        details={
+            **details,
+            **memory,
+            "dataset_ram_risk_level": risk if blocked else RISK_SAFE,
+            "vram_risk_level": RISK_SAFE if blocked else risk,
+            "vram": {
+                **memory,
+                "batch_size": 256,
+                "gpu_name": "NVIDIA Test GPU",
+                "suggestions": ["reduce batch size"],
+            },
+        },
     )
 
 
@@ -167,84 +154,53 @@ def _training_preflight(
 def preview_runtime(epoch_sidebar):
     runtime = get_application_service(epoch_sidebar.panel._query_port.study)
     generation = runtime.get_view_publication().generation
-    drafts = [
-        TrainingResourcePreviewRequest(
-            request_generation=index,
-            publication_generation=generation,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
-        for index in (1, 2, 3)
-    ]
+    drafts = [preview_request(generation, generation=index) for index in (1, 2, 3)]
     try:
         yield runtime, drafts
     finally:
         assert runtime.training_resource_preview.close(timeout=2.0)
 
 
-def _resource_preview_result(
-    request: TrainingResourcePreviewRequest,
-) -> TrainingResourcePreviewResult:
-    return TrainingResourcePreviewResult(
-        request_generation=request.request_generation,
-        publication_generation=request.publication_generation,
-        requested_batch_size=request.batch_size,
-        suggested_batch_size=8,
-        estimated_vram_bytes=128 * 1024**2,
-        available_vram_bytes=512 * 1024**2,
-        risk_level=RISK_WARNING,
-        vram_known=True,
-        warning="Batch size was reduced for available GPU memory.",
-    )
+@pytest.fixture
+def blocked_preview(preview_runtime, monkeypatch):
+    runtime, drafts = preview_runtime
+    started = threading.Event()
+    release = threading.Event()
+    requests = []
+
+    def preview(request, _context):
+        requests.append(request.request_generation)
+        started.set()
+        assert release.wait(timeout=2)
+        return preview_result(
+            request,
+            publication=drafts[0].publication_generation,
+            warning="Batch size was reduced for available GPU memory.",
+        )
+
+    monkeypatch.setattr(runtime.training_commands, "get_resource_preview", preview)
+    try:
+        yield runtime, drafts, started, release, requests
+    finally:
+        release.set()
 
 
 def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
-    epoch_sidebar,
-    qtbot,
-    preview_runtime,
-    monkeypatch,
+    epoch_sidebar, qtbot, blocked_preview
 ):
-    sidebar = epoch_sidebar
-    first_started = threading.Event()
-    release_first = threading.Event()
-    requests: list[TrainingResourcePreviewRequest] = []
-
-    def get_preview(request, _context):
-        requests.append(request)
-        if len(requests) == 1:
-            first_started.set()
-            assert release_first.wait(timeout=2.0)
-        return _resource_preview_result(request)
-
-    runtime, drafts = preview_runtime
-    monkeypatch.setattr(runtime.training_commands, "get_resource_preview", get_preview)
-    delivered: list[list[TrainingResourcePreviewResult]] = [[], [], []]
-
-    try:
-        assert sidebar._dispatch_training_resource_preview(
-            drafts[0], delivered[0].append
-        )
-        qtbot.waitUntil(first_started.is_set, timeout=1000)
-        assert sidebar._dispatch_training_resource_preview(
-            drafts[1], delivered[1].append
-        )
-        assert sidebar._dispatch_training_resource_preview(
-            drafts[2], delivered[2].append
-        )
-        assert [request.request_generation for request in requests] == [1]
-
-        release_first.set()
-        qtbot.waitUntil(lambda: len(delivered[2]) == 1, timeout=2000)
-
-        assert [request.request_generation for request in requests] == [1, 3]
-        assert delivered[0] == []
-        assert delivered[1] == []
-        assert delivered[2][0].request_generation == 3
-    finally:
-        release_first.set()
+    _, drafts, started, release, requests = blocked_preview
+    dispatch = epoch_sidebar._dispatch_training_resource_preview
+    superseded, delivered = [], []
+    assert dispatch(drafts[0], superseded.append)
+    qtbot.waitUntil(started.is_set, timeout=1000)
+    assert dispatch(drafts[1], superseded.append)
+    assert dispatch(drafts[2], delivered.append)
+    assert requests == [1]
+    release.set()
+    qtbot.waitUntil(lambda: bool(delivered), timeout=2000)
+    assert requests == [1, 3]
+    assert not superseded
+    assert [result.request_generation for result in delivered] == [3]
 
 
 def test_failed_resource_preview_replacement_drops_completed_older_draft(
@@ -258,7 +214,9 @@ def test_failed_resource_preview_replacement_drops_completed_older_draft(
     monkeypatch.setattr(
         port.training_commands,
         "get_resource_preview",
-        lambda request, _context: _resource_preview_result(request),
+        lambda request, _context: preview_result(
+            request, publication=drafts[0].publication_generation
+        ),
     )
     coordinator = port.training_resource_preview
     delivered: list[TrainingResourcePreviewResult] = []
@@ -280,23 +238,10 @@ def test_failed_resource_preview_replacement_drops_completed_older_draft(
 
 
 def test_panel_close_abandons_preview_without_waiting_or_late_delivery(
-    qtbot, preview_runtime, monkeypatch
+    qtbot, blocked_preview
 ):
-    worker_started = threading.Event()
-    release_worker = threading.Event()
-    worker_finished = threading.Event()
-
-    def get_preview(request, _context):
-        worker_started.set()
-        try:
-            assert release_worker.wait(timeout=2.0)
-            return _resource_preview_result(request)
-        finally:
-            worker_finished.set()
-
-    runtime, drafts = preview_runtime
+    runtime, drafts, worker_started, release_worker, _ = blocked_preview
     coordinator = runtime.training_resource_preview
-    monkeypatch.setattr(runtime.training_commands, "get_resource_preview", get_preview)
 
     # A plain host keeps ownership of close handling with the sidebar event filter.
     class PreviewHost(QMainWindow):
@@ -312,38 +257,32 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(
     qtbot.addWidget(sidebar)
     delivered: list[TrainingResourcePreviewResult] = []
 
-    try:
-        assert sidebar._dispatch_training_resource_preview(
-            drafts[0],
+    assert sidebar._dispatch_training_resource_preview(
+        drafts[0],
+        delivered.append,
+    )
+    qtbot.waitUntil(worker_started.is_set, timeout=1000)
+    worker = coordinator.worker_thread
+    assert worker is not None
+    assert worker.daemon is False
+    panel.show()
+    assert panel.close() is True
+    assert worker.is_alive() is True
+    assert (
+        sidebar._dispatch_training_resource_preview(
+            drafts[1],
             delivered.append,
         )
-        qtbot.waitUntil(worker_started.is_set, timeout=1000)
-        worker = coordinator.worker_thread
-        assert worker is not None
-        assert worker.daemon is False
-
-        panel.show()
-        assert panel.close() is True
-        assert worker.is_alive() is True
-        assert (
-            sidebar._dispatch_training_resource_preview(
-                drafts[1],
-                delivered.append,
-            )
-            is False
-        )
-
-        release_worker.set()
-        qtbot.waitUntil(worker_finished.is_set, timeout=1000)
-        qtbot.waitUntil(
-            lambda: bool(coordinator.background_work_snapshot()["idle"]),
-            timeout=1000,
-        )
-
-        assert coordinator.background_work_snapshot()["remaining_workers"] == 0
-        assert delivered == []
-    finally:
-        release_worker.set()
+        is False
+    )
+    release_worker.set()
+    qtbot.waitUntil(
+        lambda: bool(coordinator.background_work_snapshot()["idle"]),
+        timeout=1000,
+    )
+    assert coordinator.background_work_snapshot()["remaining_workers"] == 0
+    assert not worker.is_alive()
+    assert delivered == []
 
 
 def test_desktop_fences_preview_once_and_reopens_after_cancel(
@@ -578,7 +517,7 @@ def test_training_action_requires_typed_context(sidebar, action, title, modal_al
 
 def _training_result(
     *,
-    preflight: ResourcePreflightResult | None = None,
+    preflight: ResourcePreflightView | None = None,
     error_type: ErrorType | None = None,
 ) -> CommandResult:
     diagnostics = {
@@ -743,17 +682,11 @@ def test_start_training_warning_is_confirmed_on_gui_then_redispatched(
     sidebar, train_dispatch, with_details, monkeypatch
 ):
     receipt = "training-receipt-1" if with_details else "training-receipt-2"
-    warning = _training_preflight(vram_risk=RISK_WARNING, confirmation_token=receipt)
-    if with_details:
-        warning = replace(
-            warning,
-            diagnostics={
-                **warning.diagnostics,
-                "model_name": "EEGNet",
-                "training_batch_size": 256,
-            },
-        )
-    else:
+    details = (
+        {"model_name": "EEGNet", "training_batch_size": 256} if with_details else {}
+    )
+    warning = _training_preflight(RISK_WARNING, receipt, **details)
+    if not with_details:
         monkeypatch.setattr(
             sidebar, "_training_option_snapshot", lambda *args, **kwargs: {}
         )
@@ -780,6 +713,8 @@ def test_start_training_warning_is_confirmed_on_gui_then_redispatched(
         assert "Batch size: 256" in message
         assert "Estimated VRAM required: 7.0 GB" in message
         assert "Available VRAM: 8.0 GB" in message
+        assert message.count("reduce batch size") == 1
+        assert message.count("use a smaller dataset split") == 1
 
 
 @pytest.fixture
@@ -804,8 +739,27 @@ def review_settings(allow_real_modals, modal_alerts):
         timer.start(0)
 
     yield schedule
+    inspected = not timer.isActive()
     timer.stop()
+    assert inspected, "The settings decision must pass through the visible dialog"
     assert not modal_alerts
+
+
+def _commit_settings(sidebar, service, generation, **suggestions):
+    """Observe the actual command pair and return the committed draft."""
+    with patch.object(service, "execute", wraps=service.execute) as execute:
+        outcome = sidebar.training_setting(suggested_values=suggestions)
+    assert outcome.status is InteractionStatus.COMPLETED
+    snapshot, commit = execute.call_args_list
+    assert isinstance(snapshot.args[0], QueryStateCommand)
+    assert isinstance(commit.args[0], ConfigureTrainingCommand)
+    assert snapshot.kwargs["expected_publication_generation"] == generation
+    assert commit.kwargs["expected_publication_generation"] == generation
+    saved = service.get_view_publication()
+    assert saved.generation > generation
+    submitted = commit.args[0]
+    assert saved.state.training.training_option["batch_size"] == submitted.batch_size
+    return submitted
 
 
 def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
@@ -818,27 +772,16 @@ def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
         assert dialog.bs_entry.text() == "8"
 
     review_settings(check_draft, accept=True)
-    with patch.object(service, "execute", wraps=service.execute) as execute:
-        outcome = sidebar.training_setting(suggested_values={"batch_size": "8"})
-
-    assert outcome.status is InteractionStatus.COMPLETED
-    [snapshot, commit] = execute.call_args_list
-    assert isinstance(snapshot.args[0], QueryStateCommand)
-    assert snapshot.kwargs["expected_publication_generation"] == generation
-    assert isinstance(commit.args[0], ConfigureTrainingCommand)
-    assert commit.kwargs["expected_publication_generation"] == generation
     assert (
-        service.get_view_publication().state.training.training_option["batch_size"] == 8
+        _commit_settings(sidebar, service, generation, batch_size="8").batch_size == 8
     )
 
 
-def _displayed_settings(dialog):
-    return {
-        "epoch": dialog.epoch_entry.text(),
-        "batch_size": dialog.bs_entry.text(),
-        "learning_rate": dialog.lr_entry.text(),
-        "optimizer": dialog.optim.__name__,
-    }
+def _assert_displayed_settings(dialog, *, epoch, batch, rate):
+    assert dialog.epoch_entry.text() == epoch
+    assert dialog.bs_entry.text() == batch
+    assert dialog.lr_entry.text() == rate
+    assert dialog.optim.__name__ == "AdamW"
 
 
 def test_training_setting_prefills_backend_recommendation_then_explicit_proposal(
@@ -867,48 +810,32 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
     )
     assert saved.ok, saved.message
     generation = service.get_view_publication().generation
-    captured: dict[str, Any] = {}
-    completed = SimpleNamespace(status="completed")
 
-    def _capture_visible_fields(dialog):
-        captured.update(
-            **_displayed_settings(dialog),
-            evaluation=dialog.evaluation_combo.currentData().value,
-            repeat=dialog.repeat_entry.text(),
-            use_cpu=dialog.use_cpu,
-            manual_fields=dialog.get_recommendation().manual_fields,
-        )
-
-    review_settings(_capture_visible_fields, accept=True)
-    with (
-        patch.object(
-            service, "get_training_recommendation", return_value=recommendation
-        ) as recommend,
-        patch.object(
-            sidebar, "_apply_training_configuration", return_value=completed
-        ) as apply_configuration,
-    ):
-        outcome = sidebar.training_setting(
-            suggested_values={"epoch": "61", "learning_rate": "0.002"}
-        )
-
-    assert outcome is completed
-    recommend.assert_called_once_with(expected_publication_generation=generation)
-    assert captured == {
-        "epoch": "61",
-        "batch_size": "12",
-        "learning_rate": "0.002",
-        "optimizer": "AdamW",
-        "evaluation": "Best validation loss",
-        "repeat": "3",
-        "use_cpu": True,
-        "manual_fields": (
+    def check_draft(dialog):
+        _assert_displayed_settings(dialog, epoch="61", batch="12", rate="0.002")
+        assert dialog.evaluation_combo.currentData().value == "Best validation loss"
+        assert dialog.repeat_entry.text() == "3"
+        assert dialog.use_cpu
+        assert dialog.get_recommendation().manual_fields == (
             TrainingRecommendationField.EPOCHS,
             TrainingRecommendationField.BATCH_SIZE,
             TrainingRecommendationField.LEARNING_RATE,
-        ),
-    }
-    submitted = apply_configuration.call_args.args[0]
+        )
+
+    review_settings(check_draft, accept=True)
+    with patch.object(
+        service, "get_training_recommendation", return_value=recommendation
+    ) as recommend:
+        submitted = _commit_settings(
+            sidebar, service, generation, epoch="61", learning_rate="0.002"
+        )
+
+    recommend.assert_called_once_with(expected_publication_generation=generation)
+    assert (submitted.epoch, submitted.batch_size, submitted.learning_rate) == (
+        61,
+        12,
+        0.002,
+    )
     assert training_submission_edited_fields(submitted) == frozenset(
         {
             TrainingRecommendationField.EPOCHS,
@@ -937,27 +864,11 @@ def test_training_setting_recommendation_unavailable_still_opens_dialog(
 
 
 def test_device_recommendation_uses_same_detached_publication_context(sidebar):
-    cpu_values = TrainingRecommendationValues(
-        epochs=40,
-        batch_size=32,
-        learning_rate=0.0005,
-        optimizer="AdamW",
-        evaluation_strategy="Best validation loss",
+    cpu = _recommended_settings(
+        "cpu", epochs=40, optimizer="AdamW", learning_rate=0.0005
     )
-    gpu_values = replace(cpu_values, batch_size=8)
-    cpu = TrainingRecommendation(
-        context_fingerprint="cpu",
-        recommended_values=cpu_values,
-        values=cpu_values,
-        provenance={},
-        reasons=(),
-        warnings=(),
-    )
-    gpu = replace(
-        cpu,
-        context_fingerprint="gpu",
-        recommended_values=gpu_values,
-        values=gpu_values,
+    gpu = _recommended_settings(
+        "gpu", epochs=40, optimizer="AdamW", learning_rate=0.0005, batch_size=8
     )
     requests = []
 
@@ -1019,14 +930,13 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
         batch_size=16,
         learning_rate=0.0003,
     )
-    captured: dict[str, str] = {}
 
-    def _capture_visible_fields(dialog):
+    def check_draft(dialog):
         assert service.get_view_publication().generation == before.generation
         assert not service.get_view_publication().state.training.has_model
-        captured.update(_displayed_settings(dialog))
+        _assert_displayed_settings(dialog, epoch="75", batch="16", rate="0.0003")
 
-    review_settings(_capture_visible_fields, accept=True)
+    review_settings(check_draft, accept=True)
     with (
         patch.object(
             service,
@@ -1046,12 +956,6 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
         prospective_model_name="braindecode.eegconformer",
         prospective_model_params=params,
     )
-    assert captured == {
-        "epoch": "75",
-        "batch_size": "16",
-        "learning_rate": "0.0003",
-        "optimizer": "AdamW",
-    }
     [commit] = [
         entry
         for entry in execute.call_args_list
@@ -1147,7 +1051,7 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
 def test_start_training_blocking_result_opens_adjust_settings_without_retry(
     sidebar, train_dispatch
 ):
-    blocking_result = _training_preflight(ram_risk=RISK_BLOCKING)
+    blocking_result = _training_preflight(RISK_BLOCKING)
     with (
         patch.object(sidebar, "_show_training_resource_blocking_dialog") as blocking,
     ):
@@ -1170,7 +1074,7 @@ def test_training_start_failure_does_not_retry(
 ):
     result = (
         _training_result(
-            preflight=_training_preflight(vram_risk=RISK_WARNING),
+            preflight=_training_preflight(RISK_WARNING),
             error_type=ErrorType.CONFIRMATION_REQUIRED,
         )
         if missing_receipt
@@ -1188,7 +1092,7 @@ def test_training_start_failure_does_not_retry(
 
 def test_start_training_unknown_retries_once_before_prompt(sidebar, train_dispatch):
     receipt = "unknown-receipt"
-    unknown = _training_preflight(vram_risk=RISK_UNKNOWN, confirmation_token=receipt)
+    unknown = _training_preflight(RISK_UNKNOWN, receipt)
     service = get_application_service(sidebar.panel._action_port.study)
     with (
         patch.object(

@@ -666,62 +666,39 @@ def test_same_trainer_append_preserves_selected_cross_fold_round(
     )
 
 
-def test_all_folds_preparation_keeps_gui_responsive_and_drops_stale_result(
-    qtbot,
-):
-    """All Folds preparation must not block or repaint after selection changes."""
-    runtime = EvaluationResults()
-    main_thread_id = threading.get_ident()
-    started = threading.Event()
-    release = threading.Event()
-    worker_thread_ids = []
-    events = []
-
-    def delayed_cross_fold_render(request):
-        if isinstance(request.selection, EvaluationCrossFoldIdentity):
-            worker_thread_ids.append(threading.get_ident())
-            started.set()
-            release.wait(timeout=0.3)
-            events.append("prepared")
-        return detached_render(request)
-
-    runtime.render = delayed_cross_fold_render
-    panel = _open_evaluation(qtbot, runtime)
-
+def test_all_folds_preparation_keeps_gui_responsive_and_drops_stale_result(qtbot):
+    """Change selection on the GUI loop while the aggregate is still held."""
     rendered_summaries = []
-    original_update_plot = panel.matrix_widget.update_plot
+    with _blocked_fold(qtbot, visible=False) as (panel, runtime, operation_id):
+        update = panel.matrix_widget.update_plot
 
-    def record_render(data, *args, **kwargs):
-        if data is not None:
-            rendered_summaries.append(data.summary_identity)
-        return original_update_plot(data, *args, **kwargs)
+        def record_render(data, *args, **kwargs):
+            if data is not None:
+                rendered_summaries.append(data.summary_identity)
+            return update(data, *args, **kwargs)
 
-    panel.matrix_widget.update_plot = record_render
+        panel.matrix_widget.update_plot = record_render
+        QTimer.singleShot(0, lambda: panel.model_combo.setCurrentIndex(0))
+        qtbot.waitUntil(lambda: panel.model_combo.currentIndex() == 0, timeout=1000)
+        assert (
+            panel.evaluation_background_work_snapshot()["operation_id"] == operation_id
+        )
+        assert runtime.thread_ids[-1] != threading.get_ident()
 
-    def switch_back_to_fold() -> None:
-        events.append("switched")
-        panel.model_combo.setCurrentIndex(0)
-        release.set()
-
-    QTimer.singleShot(30, switch_back_to_fold)
-    panel.model_combo.setCurrentIndex(panel.model_combo.findText("All Folds"))
-
-    try:
-        qtbot.waitUntil(started.is_set, timeout=1_000)
-        qtbot.waitUntil(lambda: len(events) == 2, timeout=1_000)
-    finally:
-        release.set()
-    qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
-
-    assert len(worker_thread_ids) == 1
-    assert worker_thread_ids[0] != main_thread_id
-    assert events == ["switched", "prepared"]
+    assert (
+        sum(
+            isinstance(request.selection, EvaluationCrossFoldIdentity)
+            for request in runtime.requests
+        )
+        == 1
+    )
     assert panel.model_combo.currentText() == "Fold 1 (Plan A)"
-    assert all(identity is not None for identity in rendered_summaries)
+    assert rendered_summaries and all(
+        identity is not None for identity in rendered_summaries
+    )
     assert panel._evaluation_render is not None
     assert not isinstance(
-        panel._evaluation_render.request.selection,
-        EvaluationCrossFoldIdentity,
+        panel._evaluation_render.request.selection, EvaluationCrossFoldIdentity
     )
 
 
@@ -734,7 +711,7 @@ def _blocked_fold(qtbot, *, host=None, visible=True):
     def blocking_render(request):
         if isinstance(request.selection, EvaluationCrossFoldIdentity):
             started.set()
-            release.wait(timeout=1.0)
+            assert release.wait(timeout=2.0)
         return detached_render(request)
 
     runtime.render = blocking_render
@@ -766,30 +743,45 @@ def _wait_for_replacement(qtbot, panel, previous_id):
     )
 
 
-def test_all_folds_internal_cancel_releases_owned_worker_and_retry_publishes_new_identity(
-    qtbot,
-) -> None:
-    with _blocked_fold(
-        qtbot,
-    ) as (panel, runtime, first_operation_id):
+@pytest.mark.parametrize("action", ["cancel", "close", "cancel_close"])
+def test_all_folds_retains_cancelled_worker_until_terminal_cleanup(qtbot, action):
+    with _blocked_fold(qtbot, visible=action != "cancel_close") as (
+        panel,
+        runtime,
+        operation_id,
+    ):
         assert panel.evaluation_background_work_snapshot() == {
             "idle": False,
             "remaining_workers": 1,
             "alive_workers": 1,
-            "operation_id": first_operation_id,
+            "operation_id": operation_id,
         }
         assert not hasattr(panel, "btn_cancel_evaluation")
+        if action == "cancel":
+            panel.cancel_evaluation_render()
+        elif action == "close":
+            panel.close()
+        else:
+            panel.begin_evaluation_render_shutdown()
 
-        panel.cancel_evaluation_render()
         assert (
-            runtime.service.get_owned_operation(first_operation_id).cancel_requested
-            is True
+            runtime.service.get_owned_operation(operation_id).cancel_requested is True
         )
+        assert not panel.evaluation_background_work_idle()
+        if action == "cancel_close":
+            panel.cancel_evaluation_render_shutdown()
+            assert (
+                panel._render_job is not None and panel._render_job.pending is not None
+            )
 
-    runtime.render = detached_render
-    panel.update_views()
-    _wait_for_replacement(qtbot, panel, first_operation_id)
-
+    assert panel.evaluation_background_work_idle()
+    if action == "close":
+        return
+    if action == "cancel":
+        runtime.render = detached_render
+        panel.update_views()
+    _wait_for_replacement(qtbot, panel, operation_id)
+    assert panel.evaluation_background_work_idle()
     render = panel._evaluation_render
     assert render is not None
     assert render.generation == 4
@@ -810,45 +802,6 @@ def test_all_folds_internal_operation_does_not_claim_product_status_surface(
         status_bar = host.statusBar()
         assert status_bar is not None
         assert status_bar.property("operationId") is None
-
-
-def test_evaluation_close_cancels_but_retains_worker_until_terminal_cleanup(
-    qtbot,
-) -> None:
-    with _blocked_fold(
-        qtbot,
-    ) as (panel, runtime, operation_id):
-        panel.close()
-
-        assert not panel.evaluation_background_work_idle()
-        assert (
-            runtime.service.get_owned_operation(operation_id).cancel_requested is True
-        )
-
-    assert panel.evaluation_background_work_idle()
-
-
-def test_cancelled_desktop_close_retries_real_evaluation_panel_render(
-    qtbot,
-) -> None:
-    with _blocked_fold(qtbot, visible=False) as (
-        panel,
-        runtime,
-        first_operation_id,
-    ):
-        panel.begin_evaluation_render_shutdown()
-
-        assert (
-            runtime.service.get_owned_operation(first_operation_id).cancel_requested
-            is True
-        )
-        assert panel.evaluation_background_work_idle() is False
-
-        panel.cancel_evaluation_render_shutdown()
-        assert panel._render_job is not None and panel._render_job.pending is not None
-    _wait_for_replacement(qtbot, panel, first_operation_id)
-
-    assert panel.evaluation_background_work_idle() is True
 
 
 def test_all_folds_worker_requeues_active_request_after_discarded_result(

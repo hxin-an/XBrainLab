@@ -16,15 +16,16 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.unit.ui.button_pixels import assert_iconless_dialog_buttons
-from tests.unit.ui.training.recommendations import recommendation as _recommendation
-from XBrainLab.backend.application.commands import ConfigureTrainingCommand
-from XBrainLab.backend.application.resource_guard import (
-    RISK_UNKNOWN,
-    RISK_WARNING,
-    TrainingResourcePreviewReceipt,
-    TrainingResourcePreviewRequest,
-    TrainingResourcePreviewResult,
+from tests.unit.ui.training.recommendations import (
+    preview_request as _preview_request,
 )
+from tests.unit.ui.training.recommendations import (
+    preview_result as _preview_result,
+)
+from tests.unit.ui.training.recommendations import (
+    recommendation as _recommendation,
+)
+from XBrainLab.backend.application.commands import ConfigureTrainingCommand
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationField,
@@ -43,55 +44,6 @@ from XBrainLab.ui.dialogs.training import (
 )
 
 
-def _preview_request(
-    publication: int, *, batch_size: int
-) -> TrainingResourcePreviewRequest:
-    return TrainingResourcePreviewRequest(
-        request_generation=0,
-        publication_generation=publication,
-        model_name="EEGNet",
-        model_params={},
-        device="cuda:0",
-        batch_size=batch_size,
-        optimizer="Adam",
-    )
-
-
-def _preview_result(
-    request,
-    *,
-    publication,
-    requested,
-    suggested,
-    warning=None,
-    receipt_id=None,
-    known=True,
-):
-    assert request.publication_generation == publication
-    assert request.batch_size == requested
-    receipt = None
-    if receipt_id is not None:
-        receipt = TrainingResourcePreviewReceipt(
-            token=receipt_id,
-            request_generation=request.request_generation,
-            publication_generation=publication,
-            requested_batch_size=requested,
-            suggested_batch_size=suggested,
-        )
-    return TrainingResourcePreviewResult(
-        request_generation=request.request_generation,
-        publication_generation=publication,
-        requested_batch_size=requested,
-        suggested_batch_size=suggested,
-        estimated_vram_bytes=128 * 1024**2,
-        available_vram_bytes=512 * 1024**2 if known else None,
-        risk_level=RISK_WARNING if known else RISK_UNKNOWN,
-        vram_known=known,
-        warning=warning,
-        receipt=receipt,
-    )
-
-
 def _settings_dialog(qtbot, **options):
     dialog = TrainingSettingDialog(None, **options)
     qtbot.addWidget(dialog)
@@ -103,7 +55,7 @@ def _pending_batch_preview(qtbot, **options):
     dialog = _settings_dialog(
         qtbot,
         initial_option={"batch_size": 32, **options},
-        resource_preview_request=_preview_request(27, batch_size=32),
+        resource_preview_request=_preview_request(27),
         resource_preview_dispatcher=lambda request, callback: dispatched.append(
             (request, callback)
         ),
@@ -112,7 +64,7 @@ def _pending_batch_preview(qtbot, **options):
 
 
 def _batch_preview_dialog(qtbot, publication):
-    request = _preview_request(publication, batch_size=32)
+    request = _preview_request(publication)
     return _settings_dialog(
         qtbot,
         recommendation=_recommendation("preview-context", epochs=40),
@@ -998,9 +950,7 @@ class TestTrainingSetting:
 
         if in_flight:
             [(request, callback)] = dispatched
-            assert not callback(
-                _preview_result(request, publication=27, requested=32, suggested=8)
-            )
+            assert not callback(_preview_result(request, publication=27))
             assert dialog.bs_entry.text() == "32"
         else:
             assert not dispatched
@@ -1013,8 +963,6 @@ class TestTrainingSetting:
         result = _preview_result(
             current,
             publication=22,
-            requested=32,
-            suggested=8,
             receipt_id="accepted-preview",
         )
         applied = dialog.apply_training_resource_preview(result)
@@ -1064,8 +1012,6 @@ class TestTrainingSetting:
             result = _preview_result(
                 request,
                 publication=27,
-                requested=32,
-                suggested=8,
                 receipt_id="applied",
                 warning="Batch size was adjusted to 8 for the available GPU memory.",
             )
@@ -1095,15 +1041,13 @@ class TestTrainingSetting:
         stale = dialog.build_training_resource_preview_request()
         current = dialog.build_training_resource_preview_request()
         assert stale is not None and current is not None
-        stale_result = _preview_result(stale, publication=23, requested=32, suggested=4)
+        stale_result = _preview_result(stale, publication=23, suggested=4)
         assert dialog.apply_training_resource_preview(stale_result) is False
         assert dialog.bs_entry.text() == "32"
 
         dialog.bs_entry.setText("12")
         dialog.bs_entry.textEdited.emit("12")
-        current_result = _preview_result(
-            current, publication=23, requested=32, suggested=8
-        )
+        current_result = _preview_result(current, publication=23)
         assert dialog.apply_training_resource_preview(current_result) is False
         assert dialog.bs_entry.text() == "12"
 
@@ -1111,13 +1055,13 @@ class TestTrainingSetting:
         manual = dialog.build_training_resource_preview_request()
         assert manual is not None and manual.batch_size == 12
         assert not dialog.apply_training_resource_preview(
-            _preview_result(manual, publication=23, requested=12, suggested=8)
+            _preview_result(manual, publication=23, requested=12)
         )
         assert dialog.bs_entry.text() == "12"
 
     @pytest.mark.parametrize("change", ["device", "optimizer"])
     def test_edit_invalidates_in_flight_resource_preview(self, qtbot, change):
-        request = _preview_request(26, batch_size=32)
+        request = _preview_request(26)
         dialog = _settings_dialog(
             qtbot,
             initial_option={"device": "cuda:0", "batch_size": 32, "optimizer": "Adam"},
@@ -1157,8 +1101,6 @@ class TestTrainingSetting:
                 _preview_result(
                     in_flight,
                     publication=26,
-                    requested=32,
-                    suggested=8,
                     warning="Batch size was reduced for available GPU memory.",
                 )
             )

@@ -499,126 +499,93 @@ def test_3d_engine_terminal_error_is_sanitized_and_logged(
     assert "OpenGL private tuple ('context', 0)" in caplog.text
 
 
-def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
-    widget,
-    monkeypatch,
+@pytest.mark.parametrize("probe", [False, True], ids=["engine", "probe"])
+@pytest.mark.parametrize("when", ["before_replacement", "after_replacement"])
+def test_3d_replacement_waits_for_finished_and_ignores_retired_results(
+    widget, monkeypatch, probe, when
 ):
-    first_publication = single_channel_publication(generation=21)
-    current_publication = single_channel_publication(
-        method="SmoothGrad",
-        class_names=("left", "right"),
-        generation=22,
-    )
     workers, pool = _install_manual_workers(widget, monkeypatch)
-
-    first_request_id = _start_engine_for_publication(widget, first_publication)
-    current_request_id = _start_engine_for_publication(
-        widget,
-        current_publication,
-        "right",
-        absolute=True,
+    original = single_channel_publication(generation=21)
+    replacement = single_channel_publication(
+        method="SmoothGrad", class_names=("left", "right"), generation=22
     )
 
-    first = workers[0]
-    assert pool.workers == [first]
-    assert current_request_id > first_request_id
-    assert widget._engine_request_id == current_request_id
-    assert widget._current_publication_generation == current_publication.generation
-    with patch.object(
-        pyvistaqt,
-        "QtInteractor",
-        side_effect=AssertionError("stale engine result must not build geometry"),
-    ):
-        first.signals.result.emit((object(), 1))
+    def start(publication, absolute):
+        if probe:
+            widget._start_interactive_3d_runtime_probe(publication, absolute)
+            request_id = widget._engine_request_id
+            assert widget._pending_3d_request == (request_id, (publication, absolute))
+        else:
+            request_id = _start_engine_for_publication(
+                widget, publication, "right" if absolute else "left", absolute=absolute
+            )
+        assert widget._current_publication_generation == publication.generation
+        return request_id
 
-    assert widget._engine_worker is first
-    assert widget._engine_request_id == current_request_id
-    assert widget._current_publication_generation == current_publication.generation
+    first_id = start(original, False)
+    [first] = workers
+    if when == "before_replacement":
+        first.signals.result.emit((False, "unavailable") if probe else (object(), 1))
+    second_id = start(replacement, True)
+    assert second_id > first_id
+    assert pool.workers == workers == [first]
+
+    if when == "after_replacement":
+        with (
+            forbid_calls(pyvistaqt, "QtInteractor"),
+            forbid_calls(widget, "update_plot"),
+        ):
+            first.signals.result.emit((True, "") if probe else (object(), 1))
+
+    assert widget._engine_request_id == second_id
+    assert widget._current_publication_generation == replacement.generation
+    if probe:
+        assert widget._pending_3d_request == (second_id, (replacement, True))
+        assert widget._runtime_probe_worker is first
+    else:
+        assert widget._engine_worker is first
+    assert pool.workers == workers == [first]
+
     first.signals.finished.emit()
-    current = workers[1]
-    assert pool.workers == [first, current]
-    assert widget._engine_worker is current
+    _, second = workers
+    assert pool.workers == [first, second]
+    if probe:
+        assert widget._runtime_probe_worker is second
+        with patch.object(widget, "update_plot") as update:
+            second.signals.result.emit((True, ""))
+        update.assert_called_once_with(replacement, True, request_id=second_id)
+        assert widget._runtime_probe_worker is second
+        assert widget._pending_3d_request is None
+        assert widget._current_publication_generation == replacement.generation
+    else:
+        assert widget._engine_worker is second
+    second.signals.finished.emit()
+    assert widget._runtime_probe_worker is widget._engine_worker is None
 
-    # Finish the current engine before exercising the probe serialization path.
-    current.signals.finished.emit()
-    assert widget._engine_worker is None
 
-    failed_probe_publication = single_channel_publication(generation=23)
-    widget._start_interactive_3d_runtime_probe(
-        failed_probe_publication,
-        False,
-    )
-    first_probe = workers[2]
-    first_probe_request_id = widget._engine_request_id
-    assert widget._pending_3d_request == (
-        first_probe_request_id,
-        (failed_probe_publication, False),
-    )
-    first_probe.signals.error.emit((RuntimeError, RuntimeError("probe failed"), ""))
-    assert widget._runtime_probe_worker is first_probe
+def test_failed_probe_cannot_update_a_later_request(widget, monkeypatch):
+    workers, pool = _install_manual_workers(widget, monkeypatch)
+    old = single_channel_publication(generation=23)
+    widget._start_interactive_3d_runtime_probe(old, False)
+    [first] = workers
+    assert widget._pending_3d_request == (widget._engine_request_id, (old, False))
+    first.signals.error.emit((RuntimeError, RuntimeError("probe failed"), ""))
+    assert widget._runtime_probe_worker is first
     assert widget._pending_3d_request is None
     assert widget._current_publication_generation is None
-    first_probe.signals.finished.emit()
+    first.signals.finished.emit()
     assert widget._runtime_probe_worker is None
 
-    current_probe_publication = single_channel_publication(generation=24)
-    widget._start_interactive_3d_runtime_probe(
-        current_probe_publication,
-        True,
-    )
-    current_probe = workers[3]
-    current_probe_request_id = widget._engine_request_id
-
-    with patch.object(widget, "update_plot") as update_plot:
-        first_probe.signals.result.emit((True, ""))
-
-    assert widget._runtime_probe_worker is current_probe
-    assert widget._engine_request_id == current_probe_request_id
-    assert widget._current_publication_generation == (
-        current_probe_publication.generation
-    )
-    assert widget._pending_3d_request == (
-        current_probe_request_id,
-        (current_probe_publication, True),
-    )
-    update_plot.assert_not_called()
-
-
-@pytest.mark.parametrize("worker_kind", ["engine", "probe"])
-def test_3d_worker_is_owned_until_finished_and_serializes_replacement(
-    widget,
-    monkeypatch,
-    worker_kind,
-):
-    first_publication = single_channel_publication(generation=61)
-    second_publication = single_channel_publication(generation=62)
-    workers, pool = _install_manual_workers(widget, monkeypatch)
-
-    if worker_kind == "engine":
-        _start_engine_for_publication(widget, first_publication)
-        first_worker = workers[0]
-        first_worker.signals.result.emit((object(), 1))
-        _start_engine_for_publication(widget, second_publication)
-        retained_worker = widget._engine_worker
-    else:
-        widget._start_interactive_3d_runtime_probe(first_publication, False)
-        first_worker = workers[0]
-        with patch.object(widget, "update_plot"):
-            first_worker.signals.result.emit((False, "unavailable"))
-        widget._start_interactive_3d_runtime_probe(second_publication, True)
-        retained_worker = widget._runtime_probe_worker
-
-    assert retained_worker is first_worker
-    assert pool.workers == [first_worker]
-
-    first_worker.signals.finished.emit()
-
-    assert len(pool.workers) == 2
-    assert pool.workers[1] is workers[1]
-    if worker_kind == "engine":
-        assert widget._engine_worker is workers[1]
-    else:
-        assert widget._runtime_probe_worker is workers[1]
+    current = single_channel_publication(generation=24)
+    widget._start_interactive_3d_runtime_probe(current, True)
+    request_id = widget._engine_request_id
+    with forbid_calls(widget, "update_plot"):
+        first.signals.result.emit((True, ""))
+    assert widget._runtime_probe_worker is workers[1]
+    assert pool.workers == workers
+    assert widget._engine_request_id == request_id
+    assert widget._current_publication_generation == current.generation
+    assert widget._pending_3d_request == (request_id, (current, True))
 
 
 @pytest.mark.parametrize(
@@ -668,68 +635,6 @@ def test_new_plot_state_invalidates_old_engine_completion(
     assert widget._engine_request_id == invalidated_request_id
     if expected_message is not None:
         assert expected_message in _visible_messages(widget)
-
-
-def test_runtime_probe_completion_is_isolated_to_its_request_generation(
-    widget,
-    monkeypatch,
-):
-    workers, pool = _install_manual_workers(widget, monkeypatch)
-    first_publication = single_channel_publication(
-        method="Gradient",
-        generation=41,
-    )
-    second_publication = single_channel_publication(
-        method="SmoothGrad",
-        generation=42,
-    )
-
-    widget._start_interactive_3d_runtime_probe(first_publication, False)
-    first_probe = workers[0]
-    first_request_id = widget._engine_request_id
-    assert widget._current_publication_generation == first_publication.generation
-    assert widget._pending_3d_request == (
-        first_request_id,
-        (first_publication, False),
-    )
-
-    widget._start_interactive_3d_runtime_probe(second_publication, True)
-    second_request_id = widget._engine_request_id
-    assert pool.workers == [first_probe]
-    assert len(workers) == 1
-    assert second_request_id > first_request_id
-    assert widget._current_publication_generation == second_publication.generation
-    assert widget._pending_3d_request == (
-        second_request_id,
-        (second_publication, True),
-    )
-
-    with patch.object(widget, "update_plot") as update_plot:
-        first_probe.signals.result.emit((True, ""))
-        update_plot.assert_not_called()
-        assert widget._runtime_probe_worker is first_probe
-        assert widget._engine_request_id == second_request_id
-        assert widget._current_publication_generation == (second_publication.generation)
-        assert widget._pending_3d_request == (
-            second_request_id,
-            (second_publication, True),
-        )
-
-        first_probe.signals.finished.emit()
-        second_probe = workers[1]
-        assert pool.workers == [first_probe, second_probe]
-        assert len(workers) == 2
-        assert widget._runtime_probe_worker is second_probe
-        second_probe.signals.result.emit((True, ""))
-
-    update_plot.assert_called_once_with(
-        second_publication, True, request_id=second_request_id
-    )
-    assert widget._runtime_probe_worker is second_probe
-    assert widget._pending_3d_request is None
-    assert widget._current_publication_generation == second_publication.generation
-    second_probe.signals.finished.emit()
-    assert widget._runtime_probe_worker is None
 
 
 @pytest.mark.parametrize("probe", [True, False], ids=["probe", "engine"])
