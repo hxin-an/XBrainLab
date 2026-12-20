@@ -104,9 +104,16 @@ class AssistantUiTurnStateMachine:
         """Record the current admitted transcript's bounded-history notice."""
         self._pending_prune_notice = bool(pending)
 
-    def record_activity(self, activity: AssistantTurnActivity) -> None:
-        """Retain an already accepted activity for turn-local UI decisions."""
+    def record_activity(self, activity: AssistantTurnActivity) -> bool:
+        """Accept only this turn's activity and latch Stop before presentation."""
+        if self._lease is None or activity.correlation != self._lease:
+            return False
+        if activity.phase is AssistantTurnActivityPhase.STOPPING:
+            self._phase = AssistantUiTurnPhase.STOPPING
+        elif self._phase is not AssistantUiTurnPhase.ACTIVE:
+            return False
         self._last_activity = activity
+        return True
 
     def clear_prune_notice(self) -> None:
         """Release the admitted transcript's prune notice."""
@@ -119,64 +126,43 @@ class AssistantUiTurnStateMachine:
     def latch_stop(self, correlation: AssistantTurnCorrelation) -> bool:
         if correlation != self._lease:
             return False
-        if self._phase is AssistantUiTurnPhase.STOPPING:
-            return False
         if self._phase is not AssistantUiTurnPhase.ACTIVE:
             return False
         self._phase = AssistantUiTurnPhase.STOPPING
         return True
 
-    def accepts_activity(
-        self,
-        correlation: AssistantTurnCorrelation | None,
-        phase: AssistantTurnActivityPhase,
+    def _matches_activity(
+        self, request_id: str, command_name: str, owner: AssistantDecisionOwner | None
     ) -> bool:
-        if not isinstance(phase, AssistantTurnActivityPhase):
-            return False
-        if correlation is None or correlation != self._lease:
-            return False
-        if self._phase is AssistantUiTurnPhase.STOPPING:
-            return phase is AssistantTurnActivityPhase.STOPPING
-        return self._phase is AssistantUiTurnPhase.ACTIVE
-
-    def accepts_confirmation(self, *, request_id: str, command_name: str) -> bool:
-        """Bind one confirmation card to the exact active UI/runtime turn."""
+        """Actions run immediately. Cards and dialogs must own a waiting decision."""
         activity = self._last_activity
-        lease = self._lease
-        return bool(
-            lease is not None
-            and isinstance(activity, AssistantTurnActivity)
-            and activity.phase is AssistantTurnActivityPhase.WAITING_FOR_DECISION
-            and activity.decision_owner is AssistantDecisionOwner.CONFIRMATION_CARD
-            and activity.correlation == lease
+        phase = (
+            AssistantTurnActivityPhase.RUNNING_COMMAND
+            if owner is None
+            else AssistantTurnActivityPhase.WAITING_FOR_DECISION
+        )
+        return (
+            self._lease is not None
+            and activity is not None
+            and activity.phase is phase
+            and activity.decision_owner is owner
+            and activity.correlation == self._lease
             and activity.request_id == request_id
             and activity.command_name == command_name
         )
 
-    def accepts_workflow_handoff(self, request: WorkflowUiHandoffRequest) -> bool:
-        """Bind one product-UI request to its exact active waiting lease."""
-        activity = self._last_activity
-        lease = self._lease
-        if request.kind is WorkflowUiHandoffKind.ACTION_REQUESTED:
-            phase_matches = bool(
-                isinstance(activity, AssistantTurnActivity)
-                and activity.phase is AssistantTurnActivityPhase.RUNNING_COMMAND
-                and activity.decision_owner is None
-            )
-        else:
-            phase_matches = bool(
-                isinstance(activity, AssistantTurnActivity)
-                and activity.phase is AssistantTurnActivityPhase.WAITING_FOR_DECISION
-                and activity.decision_owner is AssistantDecisionOwner.GUI_DIALOG
-            )
-        return bool(
-            lease is not None
-            and isinstance(activity, AssistantTurnActivity)
-            and phase_matches
-            and activity.correlation == lease
-            and activity.request_id == request.request_id
-            and activity.command_name == request.tool_name
+    def accepts_confirmation(self, *, request_id: str, command_name: str) -> bool:
+        return self._matches_activity(
+            request_id, command_name, AssistantDecisionOwner.CONFIRMATION_CARD
         )
+
+    def accepts_workflow_handoff(self, request: WorkflowUiHandoffRequest) -> bool:
+        owner = (
+            None
+            if request.kind is WorkflowUiHandoffKind.ACTION_REQUESTED
+            else AssistantDecisionOwner.GUI_DIALOG
+        )
+        return self._matches_activity(request.request_id, request.tool_name, owner)
 
     def accepts_response(
         self,

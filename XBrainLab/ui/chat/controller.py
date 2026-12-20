@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -185,10 +186,9 @@ class ChatController(QObject):
 
     def __init__(self):
         super().__init__()
-        self._messages: list[ChatMessageRecord] = []
+        self._messages: dict[str, ChatMessageRecord] = {}
         self._remaining_prepared_presentation_rows: int | None = None
-        self._history_replacement_depth = 0
-        self._deferred_history_notifications: list[ChatMessageRecord] = []
+        self._pending_additions: deque[ChatMessageRecord] | None = None
         self.is_processing = False
 
     @property
@@ -196,7 +196,7 @@ class ChatController(QObject):
         """Return a detached role/content view for transcript evidence readers."""
         return [
             {"role": record.role.value, "content": record.content}
-            for record in self._messages
+            for record in self._messages.values()
         ]
 
     def add_user_message(self, text: str) -> ChatMessageRecord:
@@ -251,23 +251,16 @@ class ChatController(QObject):
             )
             return 0
 
-        prune_count = max(
-            1,
-            len(self._messages) - CHAT_HISTORY_LIVE_WINDOW_ROWS,
-        )
+        records = self.get_typed_history()
+        prune_count = max(1, len(records) - CHAT_HISTORY_LIVE_WINDOW_ROWS)
         while (
-            prune_count < len(self._messages)
-            and self._messages[prune_count].role is ChatMessageRole.ASSISTANT
+            prune_count < len(records)
+            and records[prune_count].role is ChatMessageRole.ASSISTANT
         ):
             prune_count += 1
-
-        self._messages = self._messages[prune_count:]
-        self._remaining_prepared_presentation_rows = MAX_CHAT_PRESENTATION_ROWS_PER_TURN
-        self._publish_history_replacement(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.PRUNE,
-                records=tuple(self._messages),
-            )
+        self._replace_history(
+            ChatHistoryReplacementKind.PRUNE,
+            {row.message_id: row for row in records[prune_count:]},
         )
         return prune_count
 
@@ -284,53 +277,45 @@ class ChatController(QObject):
             raise ValueError(
                 f"Chat history may contain at most {MAX_CHAT_HISTORY_ROWS} rows."
             )
-        if any(item.message_id == message.message_id for item in self._messages):
+        if message.message_id in self._messages:
             raise ValueError("Chat message ids must be unique.")
-        self._messages.append(message)
+        self._messages[message.message_id] = message
         if consumes_row and remaining is not None:
             self._remaining_prepared_presentation_rows = remaining - 1
-        if self._history_replacement_depth:
-            self._deferred_history_notifications.append(message)
-        else:
+        if self._pending_additions is None:
             self.message_record_added.emit(message)
+        else:
+            self._pending_additions.append(message)
 
-    def _publish_history_replacement(
-        self,
-        replacement: ChatHistoryReplacement,
-    ) -> None:
-        """Publish one snapshot, then drain reentrant record deltas in FIFO order."""
-        if not isinstance(replacement, ChatHistoryReplacement):
-            raise TypeError("Chat history replacement must be typed.")
+    def _replace_history(
+        self, kind: ChatHistoryReplacementKind, records: dict[str, ChatMessageRecord]
+    ) -> int:
+        """Commit the ordered snapshot before delivering any reentrant additions."""
         self._require_history_replacement_idle()
-        self._history_replacement_depth = 1
-        self._deferred_history_notifications.clear()
+        snapshot = ChatHistoryReplacement(kind, tuple(records.values()))
+        self._messages = records
+        self._remaining_prepared_presentation_rows = (
+            MAX_CHAT_PRESENTATION_ROWS_PER_TURN
+            if kind is ChatHistoryReplacementKind.PRUNE
+            else None
+        )
+        pending: deque[ChatMessageRecord] = deque()
+        self._pending_additions = pending
         try:
-            self.history_replaced.emit(replacement)
-            notification_index = 0
-            while notification_index < len(self._deferred_history_notifications):
-                record = self._deferred_history_notifications[notification_index]
-                notification_index += 1
-                self.message_record_added.emit(record)
+            self.history_replaced.emit(snapshot)
+            while pending:
+                self.message_record_added.emit(pending.popleft())
         finally:
-            self._deferred_history_notifications.clear()
-            self._history_replacement_depth = 0
+            self._pending_additions = None
+        return len(snapshot.records)
 
     def _require_history_replacement_idle(self) -> None:
-        """Reject a second replacement before it can mutate canonical history."""
-        if self._history_replacement_depth:
+        if self._pending_additions is not None:
             raise RuntimeError("Chat history replacement cannot be nested.")
 
     def clear_conversation(self) -> None:
         """Clear the entire conversation history and notify the UI."""
-        self._require_history_replacement_idle()
-        self._messages.clear()
-        self._remaining_prepared_presentation_rows = None
-        self._publish_history_replacement(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.CLEAR,
-                records=(),
-            ),
-        )
+        self._replace_history(ChatHistoryReplacementKind.CLEAR, {})
 
     def set_processing(self, state: bool) -> None:
         """Publish the legacy busy flag; typed cancelability is owned by the UI host."""
@@ -339,40 +324,27 @@ class ChatController(QObject):
 
     def get_typed_history(self) -> tuple[ChatMessageRecord, ...]:
         """Return immutable typed records for UI restore."""
-        return tuple(self._messages)
+        return tuple(self._messages.values())
 
     def get_history(self) -> list[dict[str, Any]]:
         """Return versioned JSON-safe history for persistence."""
-        return [record.to_history_dict() for record in self._messages]
+        return [record.to_history_dict() for record in self._messages.values()]
 
     def restore_history(self, history: Iterable[object]) -> int:
         """Atomically replace history only when every persisted row is valid."""
         self._require_history_replacement_idle()
         if isinstance(history, (str, bytes, Mapping)):
             return 0
-        parsed: list[ChatMessageRecord] = []
-        message_ids: set[str] = set()
+        parsed: dict[str, ChatMessageRecord] = {}
         try:
             for value in history:
                 if len(parsed) >= MAX_CHAT_HISTORY_ROWS:
                     return 0
                 record = ChatMessageRecord.from_history_value(value)
-                if record is None:
+                if record is None or record.message_id in parsed:
                     return 0
-                if record.message_id in message_ids:
-                    return 0
-                parsed.append(record)
-                message_ids.add(record.message_id)
+                parsed[record.message_id] = record
         except Exception:
             return 0
 
-        self._messages = parsed
-        self._remaining_prepared_presentation_rows = None
-        restored_records = tuple(parsed)
-        self._publish_history_replacement(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.RESTORE,
-                records=restored_records,
-            )
-        )
-        return len(restored_records)
+        return self._replace_history(ChatHistoryReplacementKind.RESTORE, parsed)

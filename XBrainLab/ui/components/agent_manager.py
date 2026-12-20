@@ -23,7 +23,6 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
-    AssistantTurnActivityPhase,
 )
 from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
@@ -836,41 +835,34 @@ class AgentManager(QObject):
 
     def stop_generation(self):
         """Stop the currently running LLM generation."""
-        if self.agent_controller:
-            if self._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING:
-                return
-            if self._application_command_in_flight:
-                self._show_low_priority_notice(
-                    "This action has already started and cannot be stopped safely. "
-                    "Wait for it to finish."
-                )
-                return
-            active_before_stop = self._assistant_turn_state.lease
-            result = self._assistant_runtime.stop_generation()
-            accepted = self._surface_runtime_command_result(
-                result,
-                fallback="The assistant could not stop the current request.",
+        state = self._assistant_turn_state
+        if not self.agent_controller or state.phase is AssistantUiTurnPhase.STOPPING:
+            return
+        if self._application_command_in_flight:
+            self._show_low_priority_notice(
+                "This action has already started and cannot be stopped safely. "
+                "Wait for it to finish."
             )
-            if accepted:
-                correlation = result.correlation
-                if correlation is None or correlation != active_before_stop:
-                    logger.error("Assistant Stop admission had no matching turn lease")
-                    self._show_low_priority_notice(
-                        "The assistant could not correlate the Stop request."
-                    )
-                    return
-                if self._assistant_turn_state.lease is None:
-                    return
-                if (
-                    self._assistant_turn_state.phase
-                    is not AssistantUiTurnPhase.STOPPING
-                    and not self._assistant_turn_state.latch_stop(correlation)
-                ):
-                    logger.error("Assistant Stop could not latch its active turn lease")
-                    return
-                self._workflow_ui_handoff_host.abandon_active()
-                if self.chat_panel:
-                    self.chat_panel.set_turn_activity(ChatTurnPresentation.stopping())
+            return
+        active = state.lease
+        result = self._assistant_runtime.stop_generation()
+        if not self._surface_runtime_command_result(
+            result, fallback="The assistant could not stop the current request."
+        ):
+            return
+        if active is None or result.correlation != active:
+            logger.error("Assistant Stop admission had no matching turn lease")
+            self._show_low_priority_notice(
+                "The assistant could not correlate the Stop request."
+            )
+            return
+        # The synchronous controller may have published STOPPING or a terminal.
+        if state.lease != active:
+            return
+        state.latch_stop(active)
+        self._workflow_ui_handoff_host.abandon_active()
+        if self.chat_panel:
+            self.chat_panel.set_turn_activity(ChatTurnPresentation.stopping())
 
     def start_new_conversation(self):
         """Start a new chat without mutating the application workflow state."""
@@ -978,15 +970,8 @@ class AgentManager(QObject):
                 redact_public_text(payload),
             )
             return
-        if not self._assistant_turn_state.accepts_activity(
-            payload.correlation, payload.phase
-        ):
+        if not self._assistant_turn_state.record_activity(payload):
             return
-        if payload.phase is AssistantTurnActivityPhase.STOPPING:
-            correlation = payload.correlation
-            if correlation is not None:
-                self._assistant_turn_state.latch_stop(correlation)
-        self._assistant_turn_state.record_activity(payload)
         presentation = present_assistant_activity(
             payload,
             application_command_in_flight=self._application_command_in_flight,

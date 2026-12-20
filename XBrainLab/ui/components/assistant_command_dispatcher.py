@@ -6,7 +6,7 @@ from enum import Enum
 from typing import Any, cast
 
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, Qt, QThread, pyqtSignal, pyqtSlot
 
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.public_diagnostics import (
@@ -268,15 +268,53 @@ class AssistantCommandDispatcher(QObject):
         if not isinstance(controller, QObject) or gui_thread is None:
             raise TypeError("Assistant dispatch requires a QObject controller.")
 
-        self._controller = controller
+        if (
+            controller.isWidgetType()
+            or controller.parent() is not None
+            or controller.thread() is not gui_thread
+            or QThread.currentThread() is not gui_thread
+        ):
+            raise TypeError(
+                "Bind an unparented Assistant controller on the GUI thread."
+            )
 
         command_thread = QThread(self)
         command_thread.setObjectName("AssistantCommandThread")
         qt_controller = cast(Any, controller)
 
         shutdown_bridge = _ControllerShutdownBridge(controller, gui_thread)
-        controller.moveToThread(command_thread)
-        shutdown_bridge.moveToThread(command_thread)
+        self.shutdown_requested.connect(shutdown_bridge.shutdown)
+        shutdown_bridge.finished.connect(self._on_controller_shutdown_finished)
+
+        # Only install ownership after the command loop accepted the controller.
+        # Qt can report a failed transfer as a warning instead of an exception.
+        try:
+            command_thread.start()
+            if command_thread.isRunning():
+                controller.moveToThread(command_thread)
+        finally:
+            if controller.thread() is command_thread:
+                # The transfer itself can raise after moving the receiver. Keep
+                # shutdown on the correct thread even during startup rollback.
+                command_thread.finished.connect(self._on_command_thread_finished)
+                shutdown_bridge.moveToThread(command_thread)
+                self._controller = controller
+                self._command_thread = command_thread
+                self._shutdown_bridge = shutdown_bridge
+            else:
+                sip.delete(shutdown_bridge)
+                if command_thread.isRunning():
+                    # Rollback may destroy this dispatcher before quit completes.
+                    command_thread.setParent(QCoreApplication.instance())
+                    command_thread.finished.connect(command_thread.deleteLater)
+                    command_thread.quit()
+                else:
+                    command_thread.deleteLater()
+        if self._command_thread is None:
+            raise RuntimeError("Assistant command thread transfer failed.")
+
+        # PyQt binds ordinary Python handlers to receiver affinity at connect.
+        # Install command slots only after both receivers are on the worker loop.
         self.initialize_requested.connect(qt_controller.initialize)
         self.input_requested.connect(shutdown_bridge.deliver_turn)
         shutdown_bridge.turn_delivery_acknowledged.connect(
@@ -293,13 +331,6 @@ class AssistantCommandDispatcher(QObject):
             qt_controller.on_panel_navigation_resolved
         )
         self.debug_requested.connect(shutdown_bridge.deliver_debug)
-        self.shutdown_requested.connect(shutdown_bridge.shutdown)
-        shutdown_bridge.finished.connect(self._on_controller_shutdown_finished)
-        command_thread.finished.connect(self._on_command_thread_finished)
-
-        self._command_thread = command_thread
-        self._shutdown_bridge = shutdown_bridge
-        command_thread.start()
 
     @classmethod
     def _validate_controller_contract(cls, controller: Any) -> None:

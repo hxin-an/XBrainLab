@@ -8,10 +8,10 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
 from itertools import count
-from typing import Any, Protocol, cast
+from typing import Any
 
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, QTimer, pyqtBoundSignal, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.chat_contract import (
@@ -56,46 +56,6 @@ def _log_failure(error: Exception, operation: str) -> None:
     safe_unexpected_failure(
         logger, error, boundary="assistant_runtime_lifecycle", operation=operation
     )
-
-
-class _RuntimeDispatcher(Protocol):
-    """Command dispatcher contract owned by the runtime lifecycle."""
-
-    @property
-    def cleanup_finished(self) -> pyqtBoundSignal: ...
-
-    @property
-    def turn_delivery_acknowledged(self) -> pyqtBoundSignal: ...
-
-    def bind(self, controller: object) -> None: ...
-
-    def initialize(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool: ...
-
-    def submit(self, request: AssistantTurnRequest) -> bool: ...
-
-    def stop(self) -> bool: ...
-
-    def set_model(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool: ...
-
-    def reset(self) -> bool: ...
-
-    def confirm(self, resolution: AgentConfirmationResolution) -> bool: ...
-
-    def resolve_ui_handoff(
-        self,
-        resolution: WorkflowUiHandoffResolution,
-    ) -> bool: ...
-
-    def resolve_panel_navigation(
-        self,
-        request: AssistantPanelNavigationRequest,
-        *,
-        success: bool,
-    ) -> bool: ...
-
-    def debug(self, request: AssistantDebugToolRequest) -> bool: ...
-
-    def close(self) -> bool: ...
 
 
 class RuntimeSetupAction(str, Enum):
@@ -259,8 +219,8 @@ class AssistantRuntimeLifecycle(QObject):
         study: object,
         *,
         controller_factory: Callable[[object], object],
-        dispatcher: _RuntimeDispatcher | None = None,
-        dispatcher_factory: Callable[[], _RuntimeDispatcher] | None = None,
+        dispatcher: AssistantCommandDispatcher | None = None,
+        dispatcher_factory: Callable[[], AssistantCommandDispatcher] | None = None,
         config_loader: Callable[[], LLMConfig] | None = None,
         resolver: AssistantRuntimeLaunchResolver | None = None,
         activation_timeout_ms: int = DEFAULT_ACTIVATION_TIMEOUT_MS,
@@ -270,18 +230,13 @@ class AssistantRuntimeLifecycle(QObject):
         super().__init__(parent)
         self._study = study
         self._controller_factory = controller_factory
-        self._dispatcher_factory: Callable[[], _RuntimeDispatcher] | None = (
-            dispatcher_factory
-        )
-        self._dispatcher: _RuntimeDispatcher
+        self._dispatcher_factory = dispatcher_factory
         if dispatcher is None:
             self._dispatcher_factory = dispatcher_factory or (
-                # PyQt's stubs expose class signals, not their bound descriptors.
-                lambda: cast(_RuntimeDispatcher, AssistantCommandDispatcher(self))
+                lambda: AssistantCommandDispatcher(self)
             )
-            self._dispatcher = self._dispatcher_factory()
-        else:
-            self._dispatcher = dispatcher
+            dispatcher = self._dispatcher_factory()
+        self._dispatcher = dispatcher
         self._connect_dispatcher_signals()
         self._config_loader = config_loader or self._default_config_loader
         self._action_confirmation = ActionConfirmation.STANDARD
@@ -297,12 +252,16 @@ class AssistantRuntimeLifecycle(QObject):
         self._activation_ids = count(1)
         self._turn_ids = count(1)
         self._standalone_ui_generations = count(1)
+        # Both timers live on this QObject's thread. Restarting a QTimer gives
+        # it a fresh Qt timer id, so a previous deadline cannot expire a retry.
         self._activation_timeout_ms = max(1, int(activation_timeout_ms))
-        self._activation_watchdog: QTimer | None = None
-        self._watchdog_activation_id: int | None = None
+        self._activation_watchdog = QTimer(self)
+        self._activation_watchdog.setSingleShot(True)
+        self._activation_watchdog.timeout.connect(self._on_activation_timeout)
         self._turn_delivery_timeout_ms = max(1, int(turn_delivery_timeout_ms))
-        self._turn_delivery_watchdog: QTimer | None = None
-        self._delivery_watchdog_correlation: AssistantTurnCorrelation | None = None
+        self._turn_delivery_watchdog = QTimer(self)
+        self._turn_delivery_watchdog.setSingleShot(True)
+        self._turn_delivery_watchdog.timeout.connect(self._on_turn_delivery_timeout)
         self._active_turn: AssistantTurnCorrelation | None = None
         self._last_released_turn: AssistantTurnCorrelation | None = None
         self._stop_requested_for: AssistantTurnCorrelation | None = None
@@ -367,7 +326,7 @@ class AssistantRuntimeLifecycle(QObject):
     @property
     def dispatcher(self) -> AssistantCommandDispatcher:
         """Expose diagnostics without transferring dispatcher ownership."""
-        return cast(AssistantCommandDispatcher, self._dispatcher)
+        return self._dispatcher
 
     @staticmethod
     def _default_config_loader() -> LLMConfig:
@@ -380,7 +339,7 @@ class AssistantRuntimeLifecycle(QObject):
             self._on_turn_delivery_acknowledged
         )
 
-    def _replace_dispatcher(self, dispatcher: _RuntimeDispatcher) -> None:
+    def _replace_dispatcher(self, dispatcher: AssistantCommandDispatcher) -> None:
         with suppress(RuntimeError, TypeError):
             self._dispatcher.cleanup_finished.disconnect(
                 self._on_dispatcher_cleanup_finished
@@ -499,7 +458,7 @@ class AssistantRuntimeLifecycle(QObject):
         resolution = self.preview_launch(config)
         if resolution.failure is not None:
             failure = resolution.failure
-            self._stop_activation_watchdog()
+            self._activation_watchdog.stop()
             self._coordinator.mark_unavailable(
                 redact_public_text(failure.message),
                 request_context=AssistantRuntimeSnapshot(
@@ -530,7 +489,7 @@ class AssistantRuntimeLifecycle(QObject):
                 launch_spec=launch_spec,
             )
 
-        return self._queue_model_switch(launch_spec)
+        return self._dispatch_activation(launch_spec, switching=True)
 
     def activate_persisted(self) -> RuntimeActivationResult:
         return self.activate(self.load_config())
@@ -543,22 +502,16 @@ class AssistantRuntimeLifecycle(QObject):
         """Create, publish, bind, and initialize the controller exactly once."""
         return self._initialized or self._start_model(launch_spec).available
 
-    def _can_start(self, action: str) -> bool:
-        if not self._lifecycle_is_open:
-            self.mark_unavailable(self._admission_failure_message())
-            return False
-        if self._startup_cleanup_via_dispatcher is not None:
-            self.mark_unavailable(
-                "The previous assistant startup did not finish shutting down. "
-                f"Restart XBrainLab before {action}."
-            )
-            return False
-        return True
+    def _can_start(self) -> bool:
+        if self._lifecycle_is_open:
+            return True
+        self.mark_unavailable(self._admission_failure_message())
+        return False
 
     def _start_model(
         self, launch_spec: AssistantRuntimeLaunchSpec | None
     ) -> RuntimeActivationResult:
-        if not self._can_start("trying to start the assistant again"):
+        if not self._can_start():
             return RuntimeActivationResult(
                 RuntimeActivationStatus.UNAVAILABLE, self.current.error
             )
@@ -573,24 +526,45 @@ class AssistantRuntimeLifecycle(QObject):
         if launch_spec is None:  # pragma: no cover - resolution invariant
             raise RuntimeError("Assistant runtime resolution returned no launch spec.")
 
-        request = self._begin_activation(launch_spec)
-        if not self._start_bound_controller(request):
+        return self._dispatch_activation(launch_spec, switching=False)
+
+    def _dispatch_activation(
+        self, launch_spec: AssistantRuntimeLaunchSpec, *, switching: bool
+    ) -> RuntimeActivationResult:
+        """Publish one loading identity before dispatching either launch command."""
+        if switching and self.turn_in_flight:
+            return self._busy_activation_result()
+        request = replace(launch_spec, activation_id=next(self._activation_ids))
+        self._coordinator.begin_loading(request)
+        # A loading observer can synchronously close or replace this runtime.
+        if self.expected_activation_id != request.activation_id:
+            return RuntimeActivationResult(
+                RuntimeActivationStatus.UNAVAILABLE,
+                self.current.error,
+                launch_spec=request,
+            )
+        self._activation_watchdog.start(self._activation_timeout_ms)
+        if switching:
+            accepted = self._queue_model_switch(request)
+            status = RuntimeActivationStatus.SWITCHING
+        else:
+            accepted = self._start_bound_controller(request)
+            status = RuntimeActivationStatus.STARTED
+        if not accepted:
             return RuntimeActivationResult(
                 RuntimeActivationStatus.UNAVAILABLE,
                 self.current.error or self._START_FAILURE_MESSAGE,
                 launch_spec=request,
             )
         return RuntimeActivationResult(
-            RuntimeActivationStatus.STARTED,
-            request.selection_detail,
-            launch_spec=request,
+            status, request.selection_detail, launch_spec=request
         )
 
     def start_diagnostics(self) -> bool:
         """Start the existing command transport without a generation engine."""
         if self._initialized:
             return self._diagnostic_only
-        if not self._can_start("running diagnostics again"):
+        if not self._can_start():
             return False
         if not self._start_bound_controller(None):
             return False
@@ -624,7 +598,9 @@ class AssistantRuntimeLifecycle(QObject):
             _log_failure(exc, operation)
             self._rollback_failed_start(
                 controller,
-                dispatcher_bound=dispatcher_bound,
+                # A signal connection may fail after Qt affinity transferred.
+                dispatcher_bound=dispatcher_bound
+                or self._dispatcher.command_thread is not None,
             )
             return False
 
@@ -711,11 +687,8 @@ class AssistantRuntimeLifecycle(QObject):
                 correlation=payload.correlation,
                 outcome="delivery_timeout",
             )
-        self._stop_turn_delivery_watchdog(payload.correlation)
         self._last_released_turn = payload.correlation
-        self._active_turn = None
-        self._stop_requested_for = None
-        self._delivery_timeout_for = None
+        self._clear_active_turn()
         self.turn_finished.emit(terminal)
 
     @pyqtSlot(object)
@@ -733,7 +706,7 @@ class AssistantRuntimeLifecycle(QObject):
                 self._active_turn,
             )
             return
-        self._stop_turn_delivery_watchdog(payload.correlation)
+        self._turn_delivery_watchdog.stop()
         if payload.phase is AssistantTurnDeliveryPhase.ACCEPTED:
             return
         if payload.message:
@@ -750,48 +723,12 @@ class AssistantRuntimeLifecycle(QObject):
             )
         )
 
-    def _arm_turn_delivery_watchdog(
-        self,
-        correlation: AssistantTurnCorrelation,
-    ) -> None:
-        """Bound queued delivery to a terminal acknowledgement deadline."""
-        self._stop_turn_delivery_watchdog()
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.setInterval(self._turn_delivery_timeout_ms)
-        timer.timeout.connect(
-            lambda owned=correlation: self._on_turn_delivery_timeout(owned)
-        )
-        self._turn_delivery_watchdog = timer
-        self._delivery_watchdog_correlation = correlation
-        timer.start()
-
-    def _stop_turn_delivery_watchdog(
-        self,
-        correlation: AssistantTurnCorrelation | None = None,
-    ) -> None:
-        """Cancel only the watchdog that owns the named turn."""
-        owned = self._delivery_watchdog_correlation
-        if correlation is not None and owned != correlation:
-            return
-        timer = self._turn_delivery_watchdog
-        self._turn_delivery_watchdog = None
-        self._delivery_watchdog_correlation = None
-        if timer is not None:
-            timer.stop()
-            timer.deleteLater()
-
-    def _on_turn_delivery_timeout(
-        self,
-        correlation: AssistantTurnCorrelation,
-    ) -> None:
+    @pyqtSlot()
+    def _on_turn_delivery_timeout(self) -> None:
         """Fence retries until the unacknowledged turn reaches a typed terminal."""
-        if (
-            correlation != self._active_turn
-            or correlation != self._delivery_watchdog_correlation
-        ):
+        correlation = self._active_turn
+        if correlation is None or not self._lifecycle_is_open:
             return
-        self._stop_turn_delivery_watchdog(correlation)
         logger.error(
             "Assistant turn %s delivery acknowledgement timed out",
             correlation.turn_id,
@@ -813,54 +750,20 @@ class AssistantRuntimeLifecycle(QObject):
         self,
         correlation: AssistantTurnCorrelation | None = None,
     ) -> None:
-        """Release an owner-side lease when transport never admitted the request."""
+        """Forget one finished or rejected turn before any reentrant dispatch."""
         if correlation is None or correlation == self._active_turn:
-            self._stop_turn_delivery_watchdog(correlation)
+            self._turn_delivery_watchdog.stop()
             self._active_turn = None
             self._stop_requested_for = None
             self._delivery_timeout_for = None
 
-    def _begin_activation(
-        self,
-        launch_spec: AssistantRuntimeLaunchSpec,
-    ) -> AssistantRuntimeLaunchSpec:
-        request = replace(launch_spec, activation_id=next(self._activation_ids))
-        self._coordinator.begin_loading(request)
-        self._arm_activation_watchdog(request.activation_id)
-        return request
-
-    def _arm_activation_watchdog(self, activation_id: int) -> None:
-        self._stop_activation_watchdog()
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.timeout.connect(
-            lambda request_id=activation_id: self._on_activation_timeout(request_id)
-        )
-        self._activation_watchdog = timer
-        self._watchdog_activation_id = activation_id
-        timer.start(self._activation_timeout_ms)
-
-    def _stop_activation_watchdog(self) -> None:
-        timer = self._activation_watchdog
-        self._activation_watchdog = None
-        self._watchdog_activation_id = None
-        if timer is None:
-            return
-        timer.stop()
-        with suppress(TypeError, RuntimeError):
-            timer.timeout.disconnect()
-        timer.deleteLater()
-
-    def _on_activation_timeout(self, activation_id: int) -> None:
-        if not self._coordinator.fail_activation(
-            activation_id,
-            self._ACTIVATION_TIMEOUT_MESSAGE,
-            keep_expected=True,
+    @pyqtSlot()
+    def _on_activation_timeout(self) -> None:
+        activation_id = self.expected_activation_id
+        if activation_id is not None and self._coordinator.fail_activation(
+            activation_id, self._ACTIVATION_TIMEOUT_MESSAGE, keep_expected=True
         ):
-            return
-        if self._watchdog_activation_id == activation_id:
-            self._stop_activation_watchdog()
-        self._finish_restart(False, self._ACTIVATION_TIMEOUT_MESSAGE)
+            self._finish_restart(False, self._ACTIVATION_TIMEOUT_MESSAGE)
 
     @staticmethod
     def _close_unbound_controller(controller: object | None) -> bool:
@@ -909,7 +812,7 @@ class AssistantRuntimeLifecycle(QObject):
             )
         if cleanup_complete and self._dispatcher_factory is not None:
             self._replace_dispatcher(self._dispatcher_factory())
-        self._stop_activation_watchdog()
+        self._activation_watchdog.stop()
         self._coordinator.clear_active_runtime(self._START_FAILURE_MESSAGE)
 
     def accept_runtime_snapshot(self, payload: object) -> None:
@@ -921,7 +824,11 @@ class AssistantRuntimeLifecycle(QObject):
             )
             return
         if self._coordinator.accept_worker_snapshot(payload):
-            self._stop_activation_watchdog()
+            # READY/FAILED delivery can synchronously begin a new activation.
+            # Its timeout and restart outcome belong to the new request.
+            if self.expected_activation_id is not None:
+                return
+            self._activation_watchdog.stop()
             if self.current.phase is AssistantRuntimePhase.FAILED:
                 self._finish_restart(False, self.current.error)
             else:
@@ -948,17 +855,12 @@ class AssistantRuntimeLifecycle(QObject):
         self._coordinator.replay()
 
     def mark_unavailable(self, message: str) -> None:
-        self._stop_activation_watchdog()
+        self._activation_watchdog.stop()
         self._coordinator.mark_unavailable(redact_public_text(message))
 
     def _queue_model_switch(
-        self,
-        launch_spec: AssistantRuntimeLaunchSpec,
-    ) -> RuntimeActivationResult:
-        """Dispatch a pre-resolved spec without applying selection policy again."""
-        if self.turn_in_flight:
-            return self._busy_activation_result()
-        activation_request = self._begin_activation(launch_spec)
+        self, activation_request: AssistantRuntimeLaunchSpec
+    ) -> bool:
         try:
             delivered = self._dispatcher.set_model(activation_request)
         except Exception as exc:
@@ -970,21 +872,14 @@ class AssistantRuntimeLifecycle(QObject):
                 "activation %s",
                 activation_request.activation_id,
             )
-            self._stop_activation_watchdog()
+            if self.expected_activation_id == activation_request.activation_id:
+                self._activation_watchdog.stop()
             self._coordinator.fail_activation(
                 activation_request.activation_id,
                 self._DELIVERY_FAILURE_MESSAGE,
             )
-            return RuntimeActivationResult(
-                RuntimeActivationStatus.UNAVAILABLE,
-                message=self.current.error,
-                launch_spec=activation_request,
-            )
-        return RuntimeActivationResult(
-            RuntimeActivationStatus.SWITCHING,
-            message=activation_request.selection_detail,
-            launch_spec=activation_request,
-        )
+            return False
+        return True
 
     def active_local_runtime_blocks_model_deletion(self) -> bool:
         """Return whether deleting a local model could invalidate the runtime."""
@@ -1054,7 +949,7 @@ class AssistantRuntimeLifecycle(QObject):
         """Reserve one turn until its correlated delivery fails or it terminates."""
         correlation = request.correlation
         self._active_turn = correlation
-        self._arm_turn_delivery_watchdog(correlation)
+        self._turn_delivery_watchdog.start(self._turn_delivery_timeout_ms)
         if isinstance(request, AssistantDebugToolRequest):
             admission = self._dispatch_if_open(
                 "debug", lambda: self._dispatcher.debug(request), require_ready=True
@@ -1296,8 +1191,8 @@ class AssistantRuntimeLifecycle(QObject):
         self._deactivation_config = config
         self._state = AssistantRuntimeLifecycleState.DEACTIVATING
         self._initialized = False
-        self._stop_activation_watchdog()
-        self._stop_turn_delivery_watchdog()
+        self._activation_watchdog.stop()
+        self._turn_delivery_watchdog.stop()
         if intent == "restart":
             self._restart_in_progress = True
             active = self._active_turn
@@ -1406,15 +1301,16 @@ class AssistantRuntimeLifecycle(QObject):
             return True
         if self._state is AssistantRuntimeLifecycleState.CLOSING:
             return False
+        unloading = self._state is AssistantRuntimeLifecycleState.DEACTIVATING
         self._close_requested = True
+        self._state = AssistantRuntimeLifecycleState.CLOSING
         self._finish_restart(
             False, "Application shutdown replaced the restart request."
         )
-        if self._state is AssistantRuntimeLifecycleState.DEACTIVATING:
+        if unloading:
             intent = self._unload_intent
             self._unload_intent = None
             self._deactivation_config = None
-            self._state = AssistantRuntimeLifecycleState.CLOSING
             self._coordinator.mark_unavailable(self._SHUTTING_DOWN_MESSAGE)
             if intent == "deactivate":
                 self.deactivation_finished.emit(
@@ -1422,11 +1318,9 @@ class AssistantRuntimeLifecycle(QObject):
                     "Application shutdown replaced the disable request.",
                 )
             return False
-        self._close_requested = True
-        self._state = AssistantRuntimeLifecycleState.CLOSING
         self._initialized = False
-        self._stop_activation_watchdog()
-        self._stop_turn_delivery_watchdog()
+        self._activation_watchdog.stop()
+        self._turn_delivery_watchdog.stop()
         self._coordinator.mark_unavailable(self._SHUTTING_DOWN_MESSAGE)
         try:
             if self._startup_cleanup_via_dispatcher is False:

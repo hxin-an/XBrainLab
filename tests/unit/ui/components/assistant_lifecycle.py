@@ -1,8 +1,8 @@
-"""Synchronous transport for testing lifecycle decisions at the Qt boundary."""
+"""Controller and synchronous transport for Assistant lifecycle tests."""
 
 from typing import Any, cast
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from XBrainLab.llm.agent.confirmation import AgentConfirmationResolution
 from XBrainLab.llm.agent.response_presentation import AssistantPanelNavigationRequest
@@ -19,6 +19,50 @@ class RuntimeController(QObject):
     turn_finished = pyqtSignal(object)
     pending_confirmation_id: str | None = None
     closed = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+        self.initialization_thread: QThread | None = None
+        self.navigation_resolutions = []
+
+    def initialize(self, _launch_spec: AssistantRuntimeLaunchSpec) -> None:
+        self.initialization_thread = QThread.currentThread()
+        self.calls.append("initialize")
+
+    def handle_user_turn(self, _request: AssistantTurnRequest) -> None:
+        self.calls.append("submit")
+
+    def stop_generation(self) -> None:
+        self.calls.append("stop")
+
+    def set_model(self, _launch_spec: AssistantRuntimeLaunchSpec) -> None:
+        self.calls.append("set_model")
+
+    def reset_conversation(self) -> None:
+        self.calls.append("reset")
+
+    def on_user_confirmation_resolved(
+        self,
+        _resolution: AgentConfirmationResolution,
+    ) -> None:
+        self.calls.append("confirm")
+
+    def on_workflow_ui_handoff_resolved(
+        self,
+        _resolution: WorkflowUiHandoffResolution,
+    ) -> None:
+        self.calls.append("resolve_ui_handoff")
+
+    def on_panel_navigation_resolved(self, request, success) -> None:
+        self.calls.append("resolve_panel_navigation")
+        self.navigation_resolutions.append((request, success, QThread.currentThread()))
+
+    def execute_debug_tool(
+        self,
+        _request: AssistantDebugToolRequest,
+    ) -> None:
+        self.calls.append("debug")
 
     def close(self) -> bool:
         self.closed = True

@@ -627,65 +627,40 @@ class TestChatPanelInit:
         assert len(chat_panel.input_field.text()) == MAX_CHAT_MESSAGE_CONTENT_LENGTH
 
     def test_composer_waits_for_runtime_readiness(self, panel):
-        assert panel.input_field.isEnabled() is False
-        assert panel.send_btn.isEnabled() is False
-        assert panel.input_field.placeholderText() == "Set up assistant"
-        assert panel.input_widget.isHidden() is False
-        assert panel.runtime_state_widget.isHidden() is False
-        assert panel.runtime_state_title.text() == "Assistant setup required"
-        assert panel.setup_btn.isHidden() is False
-        assert panel.setup_btn.isEnabled()
-        assert panel.retry_runtime_btn.isHidden()
-        assert panel.retry_runtime_btn.isEnabled() is False
-        assert panel.runtime_progress.isHidden()
+        def check(phase, title, placeholder):
+            assert not panel.input_widget.isHidden()
+            assert panel.input_field.isEnabled() is (phase == "ready")
+            assert panel.input_field.placeholderText() == placeholder
+            assert not panel.send_btn.isEnabled()
+            _assert_send_button(panel)
+            assert panel.setup_btn.isHidden() is (phase not in {"idle", "failed"})
+            assert panel.setup_btn.isEnabled()
+            assert panel.retry_runtime_btn.isHidden() is (phase != "failed")
+            assert panel.retry_runtime_btn.isEnabled() is (phase == "failed")
+            assert panel.runtime_progress.isHidden() is (phase != "loading")
+            assert panel.runtime_state_widget.isHidden() is (phase == "ready")
+            if title:
+                assert panel.runtime_state_title.text() == title
 
+        check("idle", "Assistant setup required", "Set up assistant")
         panel.set_runtime_state("loading", "Loading model")
-        assert panel.input_field.isEnabled() is False
-        assert panel.send_btn.isEnabled() is False
-        assert panel.runtime_state_title.text() == "Loading local assistant"
-        assert panel.runtime_state_widget.isHidden() is False
+        check("loading", "Loading local assistant", "Loading assistant...")
         assert panel.workflow_run_status_label.isHidden()
-        assert panel.setup_btn.isHidden()
-        assert panel.retry_runtime_btn.isHidden()
-        assert panel.runtime_progress.isHidden() is False
-        assert panel.runtime_progress.minimum() == 0
-        assert panel.runtime_progress.maximum() == 0
-        assert panel.runtime_progress.isTextVisible() is False
+        assert panel.runtime_progress.minimum() == panel.runtime_progress.maximum() == 0
+        assert not panel.runtime_progress.isTextVisible()
 
         panel.set_runtime_state("failed", "Model unavailable")
-        assert panel.setup_btn.isHidden() is False
-        assert panel.setup_btn.isEnabled()
-        assert panel.retry_runtime_btn.isHidden() is False
-        assert panel.retry_runtime_btn.isEnabled()
-        assert panel.runtime_progress.isHidden()
-        assert panel.input_widget.isHidden() is False
-        assert panel.input_field.isEnabled() is False
-        assert panel.send_btn.isEnabled() is False
-        _assert_send_button(panel)
-        assert panel.runtime_state_title.text() == "Assistant unavailable"
-        assert panel.input_field.placeholderText() == "Assistant unavailable"
-
-        panel.set_runtime_state("loading")
-        assert panel.runtime_state_title.text() == "Retrying local assistant"
-        assert "retry" in panel.runtime_state_detail.text().lower()
-        assert "unavailable" not in panel.runtime_state_detail.text().lower()
-        assert "setup required" not in panel.runtime_state_detail.text().lower()
-        assert panel.setup_btn.isHidden()
-        assert panel.retry_runtime_btn.isHidden()
-        assert panel.runtime_progress.isHidden() is False
-
-        panel.set_runtime_state("loading")
-        assert panel.runtime_state_title.text() == "Retrying local assistant"
+        check("failed", "Assistant unavailable", "Assistant unavailable")
+        for _ in range(2):
+            panel.set_runtime_state("loading")
+            check("loading", "Retrying local assistant", "Retrying assistant...")
+            detail = panel.runtime_state_detail.text().lower()
+            assert "retry" in detail
+            assert "unavailable" not in detail
+            assert "setup required" not in detail
 
         panel.set_runtime_state("ready")
-        assert panel.input_field.isEnabled() is True
-        assert panel.send_btn.isEnabled() is False
-        assert panel.input_field.placeholderText() == "Ask about EEG..."
-        assert panel.setup_btn.isHidden()
-        assert panel.retry_runtime_btn.isHidden()
-        assert panel.runtime_progress.isHidden()
-        assert panel.input_widget.isHidden() is False
-        assert panel.runtime_state_widget.isHidden()
+        check("ready", None, "Ask about EEG...")
 
     @pytest.mark.parametrize("phase", ["idle", "loading", "failed", "ready"])
     def test_only_ready_runtime_owns_the_empty_homepage(self, panel, phase):

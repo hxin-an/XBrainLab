@@ -335,16 +335,19 @@ def test_terminal_before_delivery_ack_is_not_reported_as_stale(
     assert "Ignored stale assistant turn delivery" not in caplog.text
 
 
-def test_delivery_timeout_fences_retry_until_correlated_terminal(delivery) -> None:
+def test_delivery_timeout_fences_retry_until_correlated_terminal(
+    delivery, qtbot
+) -> None:
     lifecycle, controller, dispatcher = delivery
     terminals: list[AssistantTurnTerminal] = []
     lifecycle.turn_finished.connect(terminals.append)
 
+    lifecycle._turn_delivery_timeout_ms = 10
     admission = lifecycle.submit("request with a lost delivery acknowledgement")
     correlation = admission.correlation
     assert correlation is not None
 
-    lifecycle._on_turn_delivery_timeout(correlation)
+    qtbot.waitUntil(lambda: "stop_generation" in dispatcher.calls, timeout=1000)
 
     assert lifecycle.turn_in_flight is True
     assert lifecycle._stop_requested_for == correlation
@@ -378,11 +381,12 @@ def test_async_close_disarms_delivery_watchdog_until_shutdown_terminal(
     admission = lifecycle.submit("request still waiting for delivery acknowledgement")
     correlation = admission.correlation
     assert correlation is not None
-    assert lifecycle._turn_delivery_watchdog is not None
+    assert lifecycle._turn_delivery_watchdog.isActive()
 
     assert lifecycle.close() is False
-    assert lifecycle._turn_delivery_watchdog is None
-    lifecycle._on_turn_delivery_timeout(correlation)
+    assert not lifecycle._turn_delivery_watchdog.isActive()
+    lifecycle._turn_delivery_watchdog.timeout.emit()
+    assert "stop_generation" not in dispatcher.calls
 
     assert lifecycle.turn_in_flight is True
     assert terminals == []

@@ -394,27 +394,13 @@ class TestAgentManagerInit:
         config = runtime.load_config()
         config.max_new_tokens = 257
         if command == "restart":
-            with (
-                forbid_calls(runtime, "request_deactivation"),
-                patch.object(
-                    runtime, "request_restart", wraps=runtime.request_restart
-                ) as restart,
-            ):
-                result = agent_mgr.request_assistant_restart()
-            assert restart.call_args_list == [call()]
+            result = agent_mgr.request_assistant_restart()
             assert len(restarted) == 1 and not disabled
             (launch,) = runtime.dispatcher.launch_specs
             assert launch.model_id == config.model_name
             assert runtime.current.phase is AssistantRuntimePhase.LOADING
         else:
-            with (
-                forbid_calls(runtime, "request_restart"),
-                patch.object(
-                    runtime, "request_deactivation", wraps=runtime.request_deactivation
-                ) as disable,
-            ):
-                result = agent_mgr.request_assistant_deactivation(config)
-            assert disable.call_args_list == [call(config)]
+            result = agent_mgr.request_assistant_deactivation(config)
             assert list(disabled) == [[True, "Assistant disabled."]]
             assert not restarted and not runtime.dispatcher.launch_specs
             assert not config.local_model_enabled
