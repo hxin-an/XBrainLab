@@ -14,6 +14,10 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QBoxLayout, QDialog, QGroupBox
 
 from tests.integration.ui.modal_helpers import answer_dialogs
+from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
+    _SlowCancellationPlan,
+)
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.ui.data_split_test_support import split_config_payload
 from tests.unit.ui.panel_support import StudyWindow, forbid_calls, training_sidebar
@@ -32,7 +36,6 @@ from XBrainLab.backend.application import (
     ResetPreprocessCommand,
     SaveDatasetSplitCommand,
     StopTrainingCommand,
-    TrainCommand,
     get_application_service,
 )
 from XBrainLab.backend.application.capabilities import CapabilityPolicy
@@ -48,7 +51,6 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-    CommandReviewContext,
     execute_application_command,
 )
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
@@ -160,15 +162,6 @@ def _standalone_sidebar(qtbot, panel_type):
             yield panel.sidebar
     finally:
         window.close_service()
-
-
-def _running_trainer():
-    """Return a contract-valid trainer whose liveness reads as active."""
-
-    trainer = Trainer([])
-    with trainer._state_lock:
-        trainer._admit_locked()
-    return trainer
 
 
 @pytest.fixture
@@ -891,12 +884,13 @@ class TestTrainingSidebar:
                 sidebar, modal_alerts, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
             )
 
-    @pytest.mark.parametrize(
-        "suggestion", ["sccnet", None], ids=["suggested", "button"]
-    )
+    @pytest.mark.parametrize("entry", ["suggested", "button", "direct"])
     def test_model_dialog_rejection_uses_only_the_explicit_suggestion(
-        self, sidebar, suggestion, model_dialog
+        self, sidebar, entry, model_dialog
     ):
+        suggestion = "sccnet" if entry == "suggested" else None
+        assert sidebar.panel._query_port is not None
+
         def cancel(dialog):
             dialog.reject()
             return dialog.result()
@@ -908,36 +902,27 @@ class TestTrainingSidebar:
             ) as dialog,
             forbid_calls(training, "execute_application_command"),
         ):
-            if suggestion:
-                assert (
-                    sidebar.select_model(suggestion).status
-                    is InteractionStatus.CANCELLED
-                )
-            else:
+            if entry == "button":
                 sidebar.btn_model.click()
+            else:
+                select = (
+                    sidebar.select_model
+                    if suggestion
+                    else sidebar._collect_model_selection
+                )
+                assert select(suggestion).status is InteractionStatus.CANCELLED
         dialog.assert_called_once_with(
             sidebar, initial_model_name=suggestion, query_port=sidebar.panel._query_port
         )
 
     @pytest.fixture
     def training_option(self):
-        import torch
+        from tests.unit.backend.training.option_inputs import cpu_option_args
+        from XBrainLab.backend.training.option import TrainingOption
 
-        from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
-
-        return TrainingOption(
-            output_dir="./snapshot-output",
-            optim=torch.optim.Adam,
-            optim_params={},
-            use_cpu=True,
-            gpu_idx=None,
-            epoch=7,
-            bs=16,
-            lr=0.002,
-            checkpoint_epoch=2,
-            evaluation_option=TrainingEvaluation.LAST_EPOCH,
-            repeat_num=3,
-        )
+        options = cpu_option_args("./snapshot-output", bs=16)
+        options.update(epoch=7, lr=0.002, checkpoint_epoch=2, repeat_num=3)
+        return TrainingOption(**options)
 
     def test_configure_training_handoff_cancel_preserves_real_study_state(
         self, sidebar, training_option, select_sccnet
@@ -1149,6 +1134,22 @@ class TestTrainingSidebar:
         else:
             assert study.training_manager.model_holder.model_params_map["ns"] == 22
 
+    @pytest.fixture
+    def active_plan(self, sidebar):
+        """Keep the real worker alive until the UI observes its stop request."""
+        study = sidebar.panel.main_window.study
+        plan = _SlowCancellationPlan()
+        trainer = Trainer([plan])
+        study.training_manager.trainer = trainer
+        trainer.run(interact=True)
+        try:
+            assert plan.started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+            assert get_application_service(study).get_state().active_training.is_running
+            yield plan
+        finally:
+            plan.release.set()
+            assert trainer.wait_for_completion(timeout=THREAD_WATCHDOG_SECONDS)
+
     @pytest.mark.parametrize(
         ("action", "dialog_name"),
         [
@@ -1158,15 +1159,13 @@ class TestTrainingSidebar:
         ],
     )
     def test_running_study_blocks_configuration_before_dialog(
-        self, sidebar, action, dialog_name, modal_alerts
+        self, sidebar, action, dialog_name, modal_alerts, active_plan
     ):
-        study = sidebar.panel.main_window.study
-        study.training_manager.trainer = _running_trainer()
-        assert get_application_service(study).get_state().active_training.is_running
         with forbid_calls(training, dialog_name):
             outcome = getattr(sidebar, action)()
 
         assert outcome.status is InteractionStatus.BLOCKED
+        assert not active_plan.interrupt_requested.is_set()
         assert modal_alerts == [
             (
                 sidebar,
@@ -1226,19 +1225,29 @@ class TestTrainingSidebar:
             )
         ]
 
-    def test_stop_training_uses_backend_capability(self, status_messages, sidebar):
-        study = sidebar.panel.main_window.study
-        study.training_manager.trainer = _running_trainer()
-        assert get_application_service(study).get_state().active_training.is_running
+    @pytest.mark.parametrize("button", [True, False], ids=["button", "direct"])
+    def test_stop_training_uses_backend_capability(
+        self, status_messages, sidebar, button, active_plan
+    ):
+        service = get_application_service(sidebar.panel.main_window.study)
         sidebar.on_training_started()
         assert sidebar.btn_stop.isEnabled()
-        with _command_result_for(training, sidebar, _command_result()) as commands:
-            sidebar.btn_stop.click()
+        with patch.object(service, "execute", wraps=service.execute) as execute:
+            if button:
+                sidebar.btn_stop.click()
+            else:
+                sidebar.stop_training()
 
-        [(command, _)] = commands
-        assert isinstance(command, StopTrainingCommand)
+        [request] = execute.call_args_list
+        assert request.args == (StopTrainingCommand(),)
+        assert active_plan.interrupt_requested.is_set()
+        assert sidebar.btn_stop.isEnabled()
         assert status_messages == ["Training stop requested"]
-        sidebar.on_training_stopped()
+        active_plan.release.set()
+        trainer = service.study.training_manager.trainer
+        assert trainer.wait_for_completion(timeout=THREAD_WATCHDOG_SECONDS)
+        assert trainer.get_terminal_outcome().state.value == "cancelled"
+        sidebar.on_training_stopped(refresh_ready=button)
         assert not sidebar.btn_stop.isEnabled()
 
     @pytest.mark.parametrize(
@@ -1361,63 +1370,58 @@ class TestTrainingSidebar:
         ]
 
     def test_training_setting_merges_snapshot_with_allowed_suggestions(
-        self,
-        sidebar,
+        self, sidebar, training_option
     ):
-        snapshot = {
-            "epoch": 7,
-            "batch_size": 16,
-            "learning_rate": 0.002,
-            "repeat": 3,
-            "optimizer": "Adam",
-            "device": "cpu",
-            "checkpoint_epoch": 2,
-            "output_dir": "./saved-output",
-            "evaluation_option": "val_loss",
-            "validation_samples_available": False,
-        }
-        suggestions = {
+        from XBrainLab.backend.training.option import TrainingEvaluation
+
+        study = sidebar.panel.main_window.study
+        training_option.output_dir = "./saved-output"
+        training_option.evaluation_option = TrainingEvaluation.VAL_LOSS
+        study.training_manager.apply_configuration(training_option=training_option)
+        service = get_application_service(study)
+        saved = service.get_state().training.training_option
+        allowed = {
             "epoch": "12",
             "batch_size": "64",
             "learning_rate": "0.0005",
             "repeat": "4",
             "optimizer": "SGD",
             "device": "cuda:0",
+        }
+        suggestions = {
+            **allowed,
             "output_dir": "./suggested-output",
             "training_algorithm": "replacement",
         }
-        saved = snapshot.copy()
-        service = get_application_service(sidebar.panel.main_window.study)
 
         def inspect_draft(dialog):
             assert dialog.initial_option == {
                 **saved,
-                "epoch": "12",
-                "batch_size": "64",
-                "learning_rate": "0.0005",
-                "repeat": "4",
-                "optimizer": "SGD",
-                "device": "cuda:0",
+                **allowed,
+                "validation_samples_available": False,
             }
             assert dialog.output_dir == "./saved-output"
             assert dialog.epoch_entry.text() == "12"
             assert dialog.bs_entry.text() == "64"
             return QDialog.DialogCode.Rejected
 
+        execute = service.execute
+        snapshots = []
+
+        def observe_query(command, **kwargs):
+            result = execute(command, **kwargs)
+            snapshots.append(result.diagnostics["state"]["training"]["training_option"])
+            return result
+
         with (
-            patch.object(
-                service,
-                "execute",
-                return_value=_command_result(
-                    state={"training": {"training_option": snapshot}}
-                ),
-            ),
+            patch.object(service, "execute", observe_query),
             patch.object(training.TrainingSettingDialog, "exec", inspect_draft),
         ):
             outcome = sidebar.training_setting(suggestions)
 
         assert outcome.status is InteractionStatus.CANCELLED
-        assert snapshot == saved
+        assert snapshots == [saved]
+        assert service.get_state().training.training_option == saved
 
     def test_start_training_reports_real_empty_study_blocker_before_dispatch(
         self, sidebar, modal_alerts
@@ -1427,54 +1431,6 @@ class TestTrainingSidebar:
         [alert] = modal_alerts
         assert alert[:3] == (sidebar, AlertSeverity.WARNING, "Training Not Ready")
         assert "Load raw data before training" in alert[3]
-
-    @pytest.mark.parametrize("scheduled", [True, False])
-    def test_reviewed_start_dispatches_exactly_once_without_second_prompt(
-        self, sidebar, modal_alerts, scheduled
-    ):
-        review = CommandReviewContext(
-            capability=CommandCapability(
-                command_name=CommandName.TRAIN.value,
-                enabled=True,
-                requires_confirmation=True,
-            ),
-            publication_generation=17,
-        )
-
-        requests = []
-
-        def dispatch(context, command, *, on_result, **kwargs):
-            requests.append((context, command, kwargs))
-            if scheduled:
-                on_result(_command_result())
-            return scheduled
-
-        with (
-            patch.object(
-                training,
-                "get_command_review_context",
-                return_value=review,
-            ),
-            patch.object(training, "execute_application_command_async", dispatch),
-            forbid_calls(sidebar, "check_ready_to_train"),
-        ):
-            sidebar.start_training_ui_action()
-
-        [(context, command, options)] = requests
-        assert context is sidebar
-        assert isinstance(command, TrainCommand)
-        assert command.confirmed is True
-        assert options["expected_publication_generation"] == 17
-        if scheduled:
-            assert not modal_alerts
-        else:
-            [alert] = modal_alerts
-            assert alert[:3] == (
-                sidebar,
-                AlertSeverity.WARNING,
-                "Start Training Blocked",
-            )
-            assert "could not safely complete" in alert[3]
 
 
 # ============ DatasetSidebar ============
