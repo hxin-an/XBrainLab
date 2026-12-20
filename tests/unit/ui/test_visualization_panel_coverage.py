@@ -16,14 +16,15 @@ from PyQt6.QtWidgets import QApplication, QLabel
 
 from tests.unit.ui.button_pixels import assert_result_popup
 from tests.unit.ui.panel_support import forbid_calls
+from tests.unit.ui.publication_support import hold_command_queue
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     RecordingInteractor,
     assert_empty_run_selection,
+    covered_classes,
     current_view,
     displayed_message,
     expect_unavailable_views,
-    hold_command_queue,
     observe_render_view,
     panel_render_service,
     publish_panel_state,
@@ -33,6 +34,7 @@ from tests.unit.ui.visualization.render_view_spy import (
     render_publication,
     render_service,
     scalp_data,
+    two_fold_saliency_choice,
     visualization_result,
     wait_for_plot,
 )
@@ -68,44 +70,6 @@ from XBrainLab.ui.panels.visualization.saliency_views import (
     plot_3d_view,
 )
 from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
-
-
-def _covered_classes(*classes) -> SaliencyMethodCoverageSnapshot:
-    return SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=True,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                index, label, event_code=code, store_key=key, available=True
-            )
-            for index, (label, code, key) in enumerate(classes)
-        ],
-    )
-
-
-def _two_fold_saliency_choice():
-    return {
-        "identity": {
-            "members": [
-                {"plan_index": 0, "run_index": 0},
-                {"plan_index": 1, "run_index": 0},
-            ]
-        },
-        "display_name": "All Folds",
-        "run_label": "Run 1 (Summary)",
-        "methods": ["Gradient"],
-        "source_split": "test",
-        "fold_count": 2,
-        "classes": [
-            {
-                "class_index": 0,
-                "display_name": "left",
-                "event_code": 769,
-                "store_key": 0,
-            }
-        ],
-    }
 
 
 def _finished_evaluation_choice():
@@ -159,7 +123,7 @@ def _run_coverage(
         run_index=run_index,
         model_name=model_name,
         run_name=run_name,
-        methods=list(methods or (_covered_classes(("left", 0, None)),)),
+        methods=list(methods or (covered_classes(("left", 0, None)),)),
     )
 
 
@@ -253,7 +217,7 @@ def test_overview_class_activation_invalidates_existing_native_binding(
     panel, qtbot, map_submission
 ):
     """Changing display mode/class must rerender an already bound canvas."""
-    coverage = _covered_classes(("motor", 10, "left-key"), ("motor", 20, "right-key"))
+    coverage = covered_classes(("motor", 10, "left-key"), ("motor", 20, "right-key"))
     result = _visualization_result(_run_coverage(0, methods=(coverage,)))
     publication = publish_panel_state(panel, result)
     service = render_service(panel)
@@ -583,7 +547,7 @@ def test_deferred_delete_fences_the_active_render_without_a_close_event(qapp):
 def test_identical_fold_labels_preserve_exact_cohort_and_reset_subject(
     panel,
 ):
-    first = _two_fold_saliency_choice()
+    first = two_fold_saliency_choice()
     second = {**first, "identity": _finished_evaluation_choice()["identity"]}
     result = _visualization_result(cross_fold_choices=(first, second))
     publish_panel_state(panel, result)
@@ -889,7 +853,7 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 def test_shared_saliency_selector_drives_real_3d_worker(
     panel, qtbot, monkeypatch, switch, local_saliency_meshes
 ):
-    coverage = _covered_classes(("left", 1, "0"), ("right", 2, "1"))
+    coverage = covered_classes(("left", 1, "0"), ("right", 2, "1"))
     publication = publish_panel_state(
         panel,
         _visualization_result(_run_coverage(0, methods=(coverage,))),
@@ -962,7 +926,7 @@ def _select_cross_fold(panel):
     result = _visualization_result(
         _run_coverage(0),
         _run_coverage(1),
-        cross_fold_choices=(_two_fold_saliency_choice(),),
+        cross_fold_choices=(two_fold_saliency_choice(),),
     )
     publication = publish_panel_state(panel, result)
     index = panel.plan_combo.findText("All Folds")
@@ -1089,7 +1053,7 @@ class TestRefreshCombos:
     def test_malformed_fold_member_never_selects_a_different_cohort(
         self, panel, invalid_member
     ):
-        choice = _two_fold_saliency_choice()
+        choice = two_fold_saliency_choice()
         if invalid_member is None:
             choice["identity"]["members"].append(None)
         else:
@@ -1432,7 +1396,7 @@ class TestOnUpdate:
                 panel.run_combo.addItem("Stale run", selected)
                 panel.run_combo.setCurrentIndex(1)
         view = current_view(panel)
-        view.set_saliency_coverage(_covered_classes(("left", 0, None)))
+        view.set_saliency_coverage(covered_classes(("left", 0, None)))
         _assert_placeholder(panel, message)
         assert panel.run_combo.currentData() == selected
         assert not panel.method_combo.isEnabled()
@@ -1457,7 +1421,7 @@ class TestOnUpdate:
             ),
         )
         view = current_view(panel)
-        view.set_saliency_coverage(_covered_classes(("left", 0, None)))
+        view.set_saliency_coverage(covered_classes(("left", 0, None)))
         _assert_placeholder(
             panel,
             "Gradient saliency has not been computed for this run. Use Compute Saliency to continue.",
@@ -1472,7 +1436,7 @@ class TestOnUpdate:
         self, panel, qtbot, plan_index, run_index
     ):
         observe_render_view(panel.tab_map)
-        coverage = _covered_classes(("left", 0, None))
+        coverage = covered_classes(("left", 0, None))
         publication = publish_panel_state(
             panel,
             _visualization_result(

@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 from PyQt6.QtWidgets import QLabel
 
+from tests.unit.ui.evaluation_results import EvaluationResults
+from tests.unit.ui.publication_support import hold_command_queue
 from XBrainLab.backend.application import (
     EvaluationPlanIdentity,
     EvaluationRenderData,
@@ -22,7 +22,6 @@ from XBrainLab.backend.application.results import (
     ErrorType,
 )
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
-from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
 
 @pytest.mark.parametrize(
@@ -36,26 +35,14 @@ def test_model_summary_async_failure_replaces_loading_with_actionable_terminal_s
     capture_product_logs,
     terminal_kind: str,
 ) -> None:
-    callbacks: dict[str, Callable[..., Any]] = {}
-    requested_commands = []
-
-    def capture_async(_panel, command, *, on_result, on_error, **_kwargs):
-        requested_commands.append(command)
-        callbacks["result"] = on_result
-        callbacks["error"] = on_error
-        return True
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.evaluation.panel.execute_application_command_async",
-        capture_async,
-    )
-    panel = EvaluationPanel()
+    queue = hold_command_queue(monkeypatch)
+    panel = EvaluationResults().panel()
     qtbot.addWidget(panel)
     panel.resize(900, 650)
-    panel.bottom_tabs.setCurrentWidget(panel.summary_tab)
     with qtbot.waitExposed(panel):
         panel.show()
-    panel._application_generation = 4
+    panel.update_panel()
+    qtbot.waitUntil(panel.evaluation_background_work_idle)
     run_identity = EvaluationRunIdentity(
         plan=EvaluationPlanIdentity(plan_index=0),
         run_index=0,
@@ -65,10 +52,11 @@ def test_model_summary_async_failure_replaces_loading_with_actionable_terminal_s
         run=run_identity,
     )
 
-    panel.update_model_summary(summary_identity)
+    panel.bottom_tabs.setCurrentWidget(panel.summary_tab)
 
     assert panel.summary_text.toPlainText() == "Loading model details..."
-    assert requested_commands[0].summary_identity == summary_identity
+    [runner] = queue
+    assert runner.command.summary_identity == summary_identity
 
     with capture_product_logs(
         logging.ERROR,
@@ -83,14 +71,14 @@ def test_model_summary_async_failure_replaces_loading_with_actionable_terminal_s
                 error_type=ErrorType.EVALUATION,
                 recoverable=True,
             )
-            callbacks["result"](failed)
+            runner.on_result(failed)
         elif terminal_kind == "worker_error":
             error = RuntimeError("private worker traceback detail")
-            callbacks["error"](
+            runner.on_error(
                 (RuntimeError, error, "Traceback: private worker traceback detail"),
             )
         else:
-            callbacks["result"](object())
+            runner.on_result(object())
 
     visible = panel.summary_text.toPlainText()
     assert visible == (

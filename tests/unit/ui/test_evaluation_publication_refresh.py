@@ -1,22 +1,19 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from dataclasses import replace
 from threading import Event
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from PyQt6.QtWidgets import QWidget
 
-from tests.unit.ui.publication_support import PublicationPort, check_render_retry
+from tests.unit.ui.evaluation_results import EvaluationResults
+from tests.unit.ui.publication_support import check_render_retry, detached_publication
 from XBrainLab.backend.application import (
     ApplicationError,
-    evaluation_work,
-    get_application_service,
 )
-from XBrainLab.backend.application.commands import Command, EvaluateCommand
+from XBrainLab.backend.application.commands import EvaluateCommand
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
     EvaluationRenderData,
@@ -24,17 +21,12 @@ from XBrainLab.backend.application.evaluation_render import (
     EvaluationRenderRequest,
     EvaluationSummaryIdentity,
 )
-from XBrainLab.backend.application.owned_work import OwnedWorkRegistry
-from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.state import (
-    ApplicationStateSnapshot,
     ErrorSnapshot,
-    PreparedCommandBoundary,
 )
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
-    ApplicationViewStore,
 )
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
@@ -64,10 +56,7 @@ def _publication(
     training_boundary_generation: int = 0,
     post_training_saliency: PostTrainingSaliencyStatus | None = None,
 ) -> ApplicationViewPublication:
-    initial = ApplicationViewStore(
-        ApplicationStateSnapshot.empty(),
-        TrainingReadBoundary.no_trainer(),
-    ).read()
+    initial = detached_publication()
     marker = generation if evaluation_marker is None else evaluation_marker
     state = replace(
         initial.state,
@@ -114,118 +103,17 @@ def _publication(
     )
 
 
-class _EvaluationApplicationPort(PublicationPort):
-    def __init__(self) -> None:
-        super().__init__(_publication(generation=4, revision=4))
-        self.available = True
-        self.query_calls = 0
-        self.render: Callable[
-            [EvaluationRenderRequest], EvaluationRenderPublication
-        ] = self._reject_render
-        self.owned_work = OwnedWorkRegistry()
-
-    def execute(
-        self,
-        command: Command,
-        *,
-        expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
-        operation_id: str | None = None,
-    ) -> CommandResult:
-        assert reviewed_preprocess_boundary is None
-        assert expected_publication_generation == self.publication.generation
-        if (
-            isinstance(command, EvaluateCommand)
-            and command.summary_identity is not None
-        ):
-            return CommandResult.success_result(
-                command_name="evaluate",
-                message="Evaluation model summary pending.",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={
-                    "evaluation_publication_generation": self.publication.generation,
-                    "model_summary": {
-                        "identity": command.summary_identity.to_dict(),
-                        "status": "pending",
-                        "text": "",
-                    },
-                },
-            )
-        assert command == EvaluateCommand()
-        self.query_calls += 1
-        return CommandResult.success_result(
-            command_name="evaluate",
-            message="Evaluation summary ready.",
-            state={},
-            changed_state=ChangedState(),
-            diagnostics={
-                "payload_type": "evaluation_summary",
-                "available": self.available,
-                "plans": (
-                    [
-                        {
-                            "identity": {"plan_index": 0},
-                            "name": "EEGNet",
-                            "runs": [],
-                        }
-                    ]
-                    if self.available
-                    else []
-                ),
-                "evaluation_publication_generation": self.publication.generation,
-            },
-        )
-
-    def get_evaluation_render(
-        self,
-        request: EvaluationRenderRequest,
-    ) -> EvaluationRenderPublication:
-        return self.render(request)
-
-    @staticmethod
-    def _reject_render(
-        _request: EvaluationRenderRequest,
-    ) -> EvaluationRenderPublication:
+def _empty_results():
+    def reject_render(_request):
         raise AssertionError("An empty run catalog must not request chart data.")
 
-    def begin_evaluation_render(self, request: EvaluationRenderRequest):
-        return evaluation_work.begin(self.owned_work, request)
-
-    def run_evaluation_render(
-        self,
-        operation_id: str,
-        request: EvaluationRenderRequest,
-    ) -> EvaluationRenderPublication:
-        return evaluation_work.run(
-            self.owned_work, self.get_evaluation_render, operation_id, request
-        )
-
-    def cancel_owned_operation(self, operation_id: str) -> bool:
-        return self.owned_work.cancel(operation_id)
-
-    def get_owned_operation(self, operation_id: str):
-        return self.owned_work.snapshot(operation_id)
-
-    def fail_owned_operation(self, operation_id: str, *, message: str):
-        return self.owned_work.fail(operation_id, message=message)
-
-
-def _panel(
-    qtbot,
-    port: _EvaluationApplicationPort,
-    *,
-    parent: QWidget | None = None,
-) -> EvaluationPanel:
-    service = get_application_service()
-    service._execute_command = port.execute
-    panel = EvaluationPanel(
-        parent=parent,
-        query_port=port,
-        publication_port=port,
-        action_port=service,
+    return EvaluationResults(
+        _publication(generation=4, revision=4), render=reject_render, empty_plan=True
     )
-    panel.destroyed.connect(lambda *_: service.close())
+
+
+def _panel(qtbot, port: EvaluationResults, *, parent=None) -> EvaluationPanel:
+    panel = port.panel(parent)
     qtbot.addWidget(panel)
     return panel
 
@@ -256,11 +144,11 @@ def _render_publication(
 
 
 def test_evaluation_renders_from_explicit_application_ports(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
 
-    assert port.query_calls == 1
+    assert port.commands.count(EvaluateCommand()) == 1
     assert panel._application_view_publication == port.publication
     assert panel.model_combo.count() == 0
     assert panel.model_combo.isEnabled() is False
@@ -281,7 +169,7 @@ def test_evaluation_fails_closed_without_application_ports(qtbot) -> None:
 
 
 def test_evaluation_render_request_fails_closed_without_publication(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     panel._application_view_publication = None
@@ -309,13 +197,13 @@ def _track_updates(panel, port):
 def test_evaluation_renders_once_for_one_new_application_revision(
     qtbot, redeliver, available
 ):
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle)
-    assert port.query_calls == 1
+    assert port.commands.count(EvaluateCommand()) == 1
     renders = _track_updates(panel, port)
-    port.available = available
+    port.catalog["available"] = available
     port.publish(_publication(generation=5, revision=5))
     if redeliver:
         port.publish(port.publication)
@@ -324,10 +212,10 @@ def test_evaluation_renders_once_for_one_new_application_revision(
             _publication(generation=4, revision=3),
         )
     assert renders == []
-    assert port.query_calls == 1
+    assert port.commands.count(EvaluateCommand()) == 1
     qtbot.waitUntil(lambda: renders == [5])
-    assert port.query_calls == 2
-    if not port.available:
+    assert port.commands.count(EvaluateCommand()) == 2
+    if not available:
         assert panel.model_combo.count() == 0
 
 
@@ -346,7 +234,7 @@ def _assert_unchanged_evaluation(qtbot, port, **changes):
 def test_evaluation_ignores_new_revision_when_only_last_error_changes(
     qtbot,
 ) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _assert_unchanged_evaluation(
         qtbot,
         port,
@@ -373,7 +261,7 @@ def test_evaluation_ignores_new_revision_when_only_last_error_changes(
 
 
 def test_evaluation_ignores_progress_only_application_revision(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     port.publication = _publication(
         generation=4,
         revision=4,
@@ -409,13 +297,13 @@ def test_evaluation_ignores_progress_only_application_revision(qtbot) -> None:
     ],
 )
 def test_evaluation_reloads_catalog_for_split_or_training_change(qtbot, change):
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     newer = _publication(generation=5, revision=5, evaluation_marker=4, **change)
     port.publish(newer)
     qtbot.waitUntil(lambda: panel._last_application_revision == 5)
-    assert port.query_calls == 2
+    assert port.commands.count(EvaluateCommand()) == 2
 
 
 def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) -> None:
@@ -429,7 +317,7 @@ def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) 
         generation=1,
         phase=PostTrainingSaliencyPhase.RUNNING,
     )
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     port.publication = _publication(
         generation=4,
         revision=4,
@@ -477,7 +365,7 @@ def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) 
 
 
 def test_evaluation_coalesces_multiple_semantic_revisions_to_the_latest(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
 
@@ -492,16 +380,15 @@ def test_evaluation_coalesces_multiple_semantic_revisions_to_the_latest(qtbot) -
     assert panel._application_view_publication == port.publication
     assert renders == []
     qtbot.waitUntil(lambda: renders == [6])
-    assert port.query_calls == 2
+    assert port.commands.count(EvaluateCommand()) == 2
     assert panel._last_application_revision == 6
     assert panel._application_generation == 6
 
 
 def test_evaluation_model_summary_request_uses_latest_semantic_no_op_generation(
     qtbot,
-    monkeypatch,
 ) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     port.publication = _publication(
@@ -512,16 +399,6 @@ def test_evaluation_model_summary_request_uses_latest_semantic_no_op_generation(
     )
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
 
-    expected_generations: list[int | None] = []
-
-    def capture_async(*_args, expected_publication_generation=None, **_kwargs):
-        expected_generations.append(expected_publication_generation)
-        return True
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.evaluation.panel.execute_application_command_async",
-        capture_async,
-    )
     started = panel._refresh_application_query_async(
         summary_identity=EvaluationSummaryIdentity(
             plan=EvaluationPlanIdentity(plan_index=0),
@@ -529,11 +406,15 @@ def test_evaluation_model_summary_request_uses_latest_semantic_no_op_generation(
     )
 
     assert started is True
-    assert expected_generations == [5]
+    qtbot.waitUntil(
+        lambda: port.generations == [4, 5]
+        and not port.service.owned_work.active_snapshots()
+    )
+    assert port.generations == [4, 5]
 
 
 def test_evaluation_keeps_transient_progress_out_of_render_refresh(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel = lambda: pytest.fail("unexpected refresh")
 
@@ -543,7 +424,7 @@ def test_evaluation_keeps_transient_progress_out_of_render_refresh(qtbot) -> Non
 
 
 def test_evaluation_close_unsubscribes_publication_safely(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel = lambda: pytest.fail("unexpected refresh")
 
@@ -555,7 +436,7 @@ def test_evaluation_close_unsubscribes_publication_safely(qtbot) -> None:
 
 
 def test_evaluation_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     panel.update_panel = lambda: pytest.fail("unexpected refresh")
@@ -573,7 +454,7 @@ def test_evaluation_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
 
 @pytest.mark.parametrize("scenario", ["transient", "exhausted", "cleanup"])
 def test_evaluation_render_retry(qtbot, scenario):
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     assert panel._application_render_ledger.last_rendered_revision == 4
@@ -586,7 +467,7 @@ def test_evaluation_render_retry(qtbot, scenario):
 
 
 def _selected_test_panel(qtbot):
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle)
@@ -674,17 +555,9 @@ def test_evaluation_stale_reporting_preserves_real_worker_failure_boundary(
 
 @pytest.mark.parametrize("invalidate", ["selection", "shutdown"])
 def test_delayed_expected_stale_result_cannot_replace_current_panel(qtbot, invalidate):
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    qtbot.waitUntil(panel.evaluation_background_work_idle)
-    selection = EvaluationPlanIdentity(plan_index=0)
+    port, panel, selection = _selected_test_panel(qtbot)
     panel.run_combo.blockSignals(True)
-    panel.run_combo.clear()
-    panel.run_combo.addItem("Average", selection)
     panel.split_combo.blockSignals(True)
-    panel.split_combo.clear()
-    panel.split_combo.addItem("Test", "test")
     started, release = Event(), Event()
 
     def delayed_stale(_request):
@@ -721,7 +594,7 @@ def test_delayed_expected_stale_result_cannot_replace_current_panel(qtbot, inval
 def test_evaluation_publication_ledger_does_not_wait_for_detached_chart_render(
     qtbot,
 ) -> None:
-    port = _EvaluationApplicationPort()
+    port = _empty_results()
     panel = _panel(qtbot, port)
     panel.update_panel()
     port.publish(_publication(generation=5, revision=5))

@@ -18,6 +18,7 @@ from XBrainLab.backend.training.state import (
     TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui.async_command_runner import QtApplicationCommandRunner
 
 
 def detached_publication(*, generation=1, revision=1, state=None, verified=True):
@@ -86,6 +87,18 @@ class PublicationPort(Observable):
     def unsubscribe(self, event_name, callback) -> None:
         self.unsubscribe_calls += 1
         super().unsubscribe(event_name, callback)
+
+
+def hold_command_queue(monkeypatch):
+    """Keep admission, busy target and callback wiring real. Pause at worker startup."""
+    commands = []
+
+    def hold(runner):
+        commands.append(runner)
+        return True
+
+    monkeypatch.setattr(QtApplicationCommandRunner, "start", hold)
+    return commands
 
 
 def check_render_retry(qtbot, panel, publish, revision, scenario, *, updates=1):

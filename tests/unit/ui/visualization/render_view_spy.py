@@ -35,7 +35,6 @@ from XBrainLab.backend.training.state import (
     TrainingReadBoundary,
 )
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
-from XBrainLab.ui.async_command_runner import QtApplicationCommandRunner
 from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
@@ -44,6 +43,44 @@ from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import 
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
 )
+
+
+def covered_classes(*classes) -> SaliencyMethodCoverageSnapshot:
+    return SaliencyMethodCoverageSnapshot(
+        method="Gradient",
+        available=True,
+        complete=True,
+        classes=[
+            SaliencyClassCoverageSnapshot(
+                index, label, event_code=code, store_key=key, available=True
+            )
+            for index, (label, code, key) in enumerate(classes)
+        ],
+    )
+
+
+def two_fold_saliency_choice(*, event_code=769):
+    return {
+        "identity": {
+            "members": [
+                {"plan_index": 0, "run_index": 0},
+                {"plan_index": 1, "run_index": 0},
+            ]
+        },
+        "display_name": "All Folds",
+        "run_label": "Run 1 (Summary)",
+        "methods": ["Gradient"],
+        "source_split": "test",
+        "fold_count": 2,
+        "classes": [
+            {
+                "class_index": 0,
+                "display_name": "left",
+                "event_code": event_code,
+                "store_key": 0,
+            }
+        ],
+    }
 
 
 def method_coverage(
@@ -122,18 +159,6 @@ def publish_panel_state(
     panel._application_summary_dirty = False
     panel._sync_result_choices()
     return publication
-
-
-def hold_command_queue(monkeypatch):
-    """Keep admission, busy target and callback wiring real. Pause at worker startup."""
-    commands = []
-
-    def hold(runner):
-        commands.append(runner)
-        return True
-
-    monkeypatch.setattr(QtApplicationCommandRunner, "start", hold)
-    return commands
 
 
 def assert_empty_run_selection(panel):

@@ -19,13 +19,13 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.unit.ui.panel_support import forbid_calls
+from tests.unit.ui.publication_support import hold_command_queue
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     assert_empty_run_selection,
     current_view,
     displayed_message,
     expect_unavailable_views,
-    hold_command_queue,
     method_coverage,
     observe_render_view,
     publish_panel_state,
@@ -1574,10 +1574,13 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
         assert requests[-1].command.params == params
 
 
-def test_stale_saliency_compute_requests_settings_review(panel):
+def test_stale_saliency_compute_requests_settings_review(panel, monkeypatch):
     _observe_views(panel)
     current_widget = current_view(panel)
-    panel._saliency_compute_in_progress = True
+    _publish_run_for_settings(panel)
+    requests = _hold_saliency(monkeypatch)
+    panel.compute_saliency_btn.click()
+    [request] = requests
     stale_result = CommandResult.failure_result(
         command_name="saliency",
         message="The reviewed application state changed.",
@@ -1588,11 +1591,7 @@ def test_stale_saliency_compute_requests_settings_review(panel):
         diagnostics={"stale_publication": True},
     )
 
-    outcome = panel._on_lazy_saliency_configured(
-        stale_result,
-        attempt_key=("manual",),
-        current_widget=current_widget,
-    )
+    outcome = request.complete(stale_result)
 
     assert outcome.status is InteractionStatus.BLOCKED
     assert outcome.message == "Review Saliency Settings Again"
@@ -1652,12 +1651,15 @@ def _scheduled_saliency(generation):
 
 
 @pytest.mark.parametrize("generation", [4, 6, 3, True, None])
-def test_scheduled_saliency_requires_a_current_integer_generation(qtbot, generation):
-    panel = _plain_panel(qtbot)
-    _pending_compute(panel, generation=4)
-    result = _scheduled_saliency(generation)
-
-    outcome = panel._on_lazy_saliency_configured(result)
+def test_scheduled_saliency_requires_a_current_integer_generation(
+    panel, monkeypatch, generation
+):
+    _publish_gradient(panel, phase=PostTrainingSaliencyPhase.SUCCEEDED)
+    requests = _hold_saliency(monkeypatch)
+    assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
+    panel._bind_saliency_operation("saliency-operation-1")
+    assert panel._active_saliency_generation == 4
+    outcome = requests[0].complete(_scheduled_saliency(generation))
 
     if generation not in (4, 6):
         assert outcome.status is InteractionStatus.FAILED
@@ -1874,8 +1876,12 @@ def test_reset_publication_releases_default_compute_without_staged_settings(qtbo
     assert not panel._saliency_settings_review_required
 
 
-def test_terminal_saliency_publication_wins_over_late_schedule_receipt(qtbot):
-    panel = _plain_panel(qtbot)
+def test_terminal_saliency_publication_wins_over_late_schedule_receipt(
+    panel, monkeypatch
+):
+    _publish_run_for_settings(panel)
+    requests = _hold_saliency(monkeypatch)
+    assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
     _pending_compute(panel)
     publication = _saliency_publication(PostTrainingSaliencyPhase.SUCCEEDED)
     scheduled = CommandResult.success_result(
@@ -1887,7 +1893,7 @@ def test_terminal_saliency_publication_wins_over_late_schedule_receipt(qtbot):
     )
 
     assert panel._accept_application_publication(publication)
-    outcome = panel._on_lazy_saliency_configured(scheduled)
+    outcome = requests[0].complete(scheduled)
 
     assert outcome.status is InteractionStatus.COMPLETED
     assert panel._saliency_compute_in_progress is True

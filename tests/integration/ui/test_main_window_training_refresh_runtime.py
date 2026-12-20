@@ -2005,15 +2005,12 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     )
     assert evaluation._evaluation_summary is not None
     assert evaluation._evaluation_summary.available is True
-    assert (
-        sum(
-            run.finished
-            for plan in evaluation._evaluation_summary.plans
-            for run in plan.runs
-        )
-        == 1
-    )
+    assert evaluation_publication.state.evaluation.finished_runs == 1
     assert evaluation.model_combo.count() == 1
+    assert evaluation.run_combo.count() == 1
+    assert evaluation.run_combo.currentData() == EvaluationRunIdentity(
+        plan=EvaluationPlanIdentity(plan_index=0), run_index=0
+    )
     assert evaluation.run_combo.currentText() == "Run 1"
 
     visualization_query = visualization.last_application_query

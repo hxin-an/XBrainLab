@@ -9,7 +9,18 @@ import pytest
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QWidget
 
-from tests.unit.ui.publication_support import PublicationPort, check_render_retry
+from tests.unit.ui.publication_support import (
+    PublicationPort,
+    check_render_retry,
+    detached_publication,
+)
+from tests.unit.ui.visualization.render_view_spy import (
+    covered_classes,
+    observe_render_view,
+    record_render_requests,
+    render_publication,
+    two_fold_saliency_choice,
+)
 from XBrainLab.backend.application import (
     ErrorType,
     SaliencyCommand,
@@ -20,20 +31,15 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.state import (
-    ApplicationStateSnapshot,
     ErrorSnapshot,
     PreparedCommandBoundary,
-    SaliencyClassCoverageSnapshot,
-    SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
     VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
-    ApplicationViewStore,
 )
-from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionSession,
@@ -54,10 +60,7 @@ def _publication(
     last_error: ErrorSnapshot | None = None,
     visualization: VisualizationStateSnapshot | None = None,
 ) -> ApplicationViewPublication:
-    initial = ApplicationViewStore(
-        ApplicationStateSnapshot.empty(),
-        TrainingReadBoundary.no_trainer(),
-    ).read()
+    initial = detached_publication()
     marker = generation if visualization_marker is None else visualization_marker
     state = replace(
         initial.state,
@@ -96,6 +99,10 @@ class _VisualizationApplicationPort(PublicationPort):
         self.result_after_notification_gate: Event | None = None
         self.commands: list[Command] = []
 
+    def hold_read(self):
+        self.visualize_gate = Event()
+        self.visualize_entered = Event()
+
     def execute(
         self,
         command: Command,
@@ -114,7 +121,7 @@ class _VisualizationApplicationPort(PublicationPort):
         if self.visualize_gate is not None:
             if self.visualize_entered is not None:
                 self.visualize_entered.set()
-            self.visualize_gate.wait(timeout=2)
+            assert self.visualize_gate.wait(timeout=2), "Catalog read was not released"
         result_publication = self.publication
         diagnostics = {
             "payload_type": "visualization_summary",
@@ -175,12 +182,22 @@ def _panel(
     port: _VisualizationApplicationPort,
     *,
     parent: QWidget | None = None,
+    render_map=False,
 ) -> VisualizationPanel:
     service = get_application_service()
     service._execute_command = port.execute
+    if render_map:
+        service.get_view_publication = port.get_view_publication
+        service.saliency_render.publish = render_publication
     panel = VisualizationPanel(
-        parent=parent, query_port=port, publication_port=port, action_port=service
+        parent=parent,
+        query_port=service if render_map else port,
+        publication_port=port,
+        action_port=service,
     )
+    if render_map:
+        observe_render_view(panel.tab_map)
+
     panel.destroyed.connect(lambda *_: service.close())
     qtbot.addWidget(panel)
     return panel
@@ -361,11 +378,9 @@ def test_visualization_summary_query_keeps_qt_and_selectors_responsive(
         ),
     )
     panel = _panel(qtbot, port)
-    with patch.object(panel, "on_update"):
-        _prime_panel(panel, qtbot)
-        panel.refresh_combos()
-    port.visualize_gate = Event()
-    port.visualize_entered = Event()
+    _prime_panel(panel, qtbot)
+    panel.refresh_combos()
+    port.hold_read()
     ticks: list[bool] = []
 
     panel._refresh_application_query(view="Saliency Map")
@@ -384,8 +399,7 @@ def test_visualization_summary_query_keeps_qt_and_selectors_responsive(
 def test_visualization_cleanup_ignores_a_late_summary_callback(qtbot) -> None:
     """Closing a panel fences its held summary-query callback."""
     port = _VisualizationApplicationPort()
-    port.visualize_gate = Event()
-    port.visualize_entered = Event()
+    port.hold_read()
     panel = _panel(qtbot, port)
 
     panel._refresh_application_query(view="Saliency Map")
@@ -402,8 +416,7 @@ def test_visualization_cleanup_ignores_a_late_summary_callback(qtbot) -> None:
 def test_one_saliency_action_can_share_the_opening_catalog(qtbot, finish) -> None:
     """Assistant may arrive while navigation is still reading this same catalog."""
     port = _VisualizationApplicationPort()
-    port.visualize_gate = Event()
-    port.visualize_entered = Event()
+    port.hold_read()
     port.publication = _publication(
         generation=4,
         revision=4,
@@ -475,8 +488,7 @@ def test_action_owned_summary_stale_result_never_starts_saliency(
 ) -> None:
     """A stale catalog read must fail its handoff before its compute callback."""
     port = _VisualizationApplicationPort()
-    port.visualize_gate = Event()
-    port.visualize_entered = Event()
+    port.hold_read()
     panel = _panel(qtbot, port)
     terminals = []
     session = InteractionCompletionSession(
@@ -484,9 +496,9 @@ def test_action_owned_summary_stale_result_never_starts_saliency(
         command_name="saliency",
         on_terminal=terminals.append,
     )
-    compute_after_catalog = MagicMock(
-        return_value=InteractionOutcome.accepted("Saliency computation started.")
-    )
+
+    def compute_after_catalog():
+        pytest.fail("Stale catalog resumed saliency computation")
 
     if opening:
         panel.update_panel()
@@ -513,7 +525,6 @@ def test_action_owned_summary_stale_result_never_starts_saliency(
 
     qtbot.waitUntil(lambda: bool(terminals), timeout=3_000)
     assert terminals[-1].status is InteractionCompletionStatus.FAILED
-    compute_after_catalog.assert_not_called()
     assert not any(isinstance(command, SaliencyCommand) for command in port.commands)
     assert panel._application_view_publication is not None
     assert panel._application_view_publication.generation == 5
@@ -568,43 +579,9 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
     superseded_outcome,
 ) -> None:
     """A selected Fold Set automatically renders P2, never P1's placeholder."""
-    members = [
-        {"plan_index": 0, "run_index": 0},
-        {"plan_index": 1, "run_index": 0},
-    ]
-    placeholder = {
-        "identity": {"members": members},
-        "display_name": "All Folds",
-        "run_label": "Run 1 (Summary)",
-        "methods": [],
-        "classes": [],
-    }
-    renderable = {
-        **placeholder,
-        "methods": ["Gradient"],
-        "classes": [
-            {
-                "class_index": 0,
-                "display_name": "left",
-                "event_code": 0,
-                "store_key": 0,
-            },
-        ],
-    }
-    coverage = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=True,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                event_code=0,
-                store_key=0,
-                available=True,
-            ),
-        ],
-    )
+    renderable = two_fold_saliency_choice(event_code=0)
+    placeholder = {**renderable, "methods": [], "classes": []}
+    coverage = covered_classes(("left", 0, 0))
     p2 = _publication(
         generation=5,
         revision=5,
@@ -622,19 +599,15 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
         ),
     )
     port = _VisualizationApplicationPort()
-    port.visualization_diagnostics_by_generation[4] = {
-        "evaluation_cross_fold_choices": [placeholder],
-        "saliency_cross_fold_choices": [],
-        "available_views": ["Saliency Map"],
-        "plot_views_available": True,
-    }
-    port.visualization_diagnostics_by_generation[5] = {
-        "evaluation_cross_fold_choices": [placeholder],
-        "saliency_cross_fold_choices": [renderable],
-        "available_views": ["Saliency Map"],
-        "plot_views_available": True,
-    }
-    panel = _panel(qtbot, port)
+    for generation, choices in ((4, []), (5, [renderable])):
+        port.visualization_diagnostics_by_generation[generation] = {
+            "evaluation_cross_fold_choices": [placeholder],
+            "saliency_cross_fold_choices": choices,
+            "available_views": ["Saliency Map"],
+            "plot_views_available": True,
+        }
+    panel = _panel(qtbot, port, render_map=True)
+    requests = record_render_requests(panel)
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.run_combo.currentData() is not None)
     qtbot.waitUntil(lambda: application_command_registry().active_count(panel) == 0)
@@ -647,7 +620,6 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
     result_gate = Event()
     port.result_after_notification_gate = result_gate
     panel._application_summary_dirty = True
-    requested = MagicMock()
     ledger = panel._application_render_ledger
     render_publication = ledger._render_publication
     render_attempts_before_result: list[int] = []
@@ -663,10 +635,7 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
             QTimer.singleShot(0, result_gate.set)
         return result
 
-    with (
-        patch.object(panel, "_request_saliency_render", requested),
-        patch.object(ledger, "_render_publication", render_before_releasing_result),
-    ):
+    with patch.object(ledger, "_render_publication", render_before_releasing_result):
         try:
             getattr(panel, refresh_method)()
             qtbot.waitUntil(
@@ -676,7 +645,8 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
                         "visualization_publication_generation"
                     )
                     == 5
-                    and requested.called
+                    and bool(panel.tab_map.frames)
+                    and panel.native_render_work_idle()
                 ),
                 timeout=3000,
             )
@@ -685,7 +655,8 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
 
     assert render_attempts_before_result == [5]
     assert panel.run_combo.currentData() == selected
-    request = requested.call_args.args[0]
+    [request] = requests
+    assert panel.tab_map.frames[0].publication.request == request
     assert request.run == selected
     assert request.publication_generation == 5
 

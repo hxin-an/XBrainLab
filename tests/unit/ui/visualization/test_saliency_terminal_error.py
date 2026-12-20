@@ -6,17 +6,28 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.unit.ui.visualization.render_view_spy import single_channel_publication
+from tests.unit.ui.publication_support import hold_command_queue
+from tests.unit.ui.visualization.render_view_spy import (
+    method_coverage,
+    publish_panel_state,
+    render_panel,
+    single_channel_publication,
+    visualization_result,
+)
 from XBrainLab.backend.application.results import (
     ChangedState,
     CommandResult,
     ErrorType,
 )
 from XBrainLab.backend.application.state import (
-    SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
+    SaliencyRunCoverageSnapshot,
 )
-from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.interaction_outcome import (
+    InteractionCompletionSession,
+    InteractionCompletionStatus,
+    bind_interaction_completion,
+)
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
     BaseSaliencyView,
@@ -68,18 +79,7 @@ def test_preparation_exception_is_sanitized_before_render_dispatch(
 ) -> None:
     view = SaliencyMapWidget()
     qtbot.addWidget(view)
-    view.set_saliency_coverage(
-        SaliencyMethodCoverageSnapshot(
-            method="Gradient",
-            classes=[
-                SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="left",
-                    available=True,
-                ),
-            ],
-        ),
-    )
+    view.set_saliency_coverage(method_coverage(left=True))
 
     with (
         patch.object(
@@ -128,29 +128,32 @@ def test_visualization_query_failure_message_sanitizes_internal_backend_detail(
     assert "private visualization state tuple" in caplog.text
 
 
-def _pending_saliency(qtbot):
-    panel = VisualizationPanel()
-    qtbot.addWidget(panel)
-    current_widget = panel.tabs.currentWidget()
-    assert isinstance(current_widget, BaseSaliencyView)
-    attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
-    panel._saliency_compute_attempted.add(attempt_key)
-    panel._saliency_compute_in_progress = True
-    return panel, current_widget, attempt_key
-
-
 @pytest.mark.parametrize("failure", ["command", "worker"])
 def test_compute_failure_shows_retryable_message_and_logs_details(
-    qtbot, caplog, capture_product_logs, failure
+    qtbot, caplog, capture_product_logs, failure, monkeypatch
 ):
-    panel, view, attempt = _pending_saliency(qtbot)
+    panel = render_panel(qtbot)
+    view = panel.tabs.currentWidget()
+    assert isinstance(view, BaseSaliencyView)
+    run = SaliencyRunCoverageSnapshot(
+        0, 0, methods=[SaliencyMethodCoverageSnapshot(method="Gradient")]
+    )
+    publish_panel_state(panel, visualization_result(run))
+    commands = hold_command_queue(monkeypatch)
+    terminal = []
+    session = InteractionCompletionSession(
+        request_id="compute", command_name="saliency", on_terminal=terminal.append
+    )
+    with bind_interaction_completion(session):
+        panel.compute_saliency_btn.click()
+    [worker] = commands
+    assert panel._saliency_compute_attempted
+    assert panel._saliency_compute_in_progress
     with capture_product_logs(logging.ERROR):
         if failure == "worker":
             detail = "private async tuple"
-            panel._on_lazy_saliency_error(
+            worker.on_error(
                 (RuntimeError, RuntimeError(detail), f"Traceback: {detail}"),
-                attempt_key=attempt,
-                current_widget=view,
             )
         else:
             detail = "RuntimeError: CUDA kernel tuple ('private', 0)"
@@ -162,11 +165,12 @@ def test_compute_failure_shows_retryable_message_and_logs_details(
                 ErrorType.VISUALIZATION,
                 recoverable=True,
             )
-            outcome = panel._on_lazy_saliency_configured(
-                result, attempt_key=attempt, current_widget=view
-            )
-            assert outcome.status is InteractionStatus.FAILED
+            worker.on_result(result)
+            [outcome] = terminal
+            assert outcome.status is InteractionCompletionStatus.FAILED
             assert outcome.message == panel.saliency_action_detail.text()
+    assert not panel._saliency_compute_attempted
+    assert not panel._saliency_compute_in_progress
     expected = "Saliency could not be computed. Adjust the settings and try again."
     assert view.error_label.text() == f"Error: {expected}"
     assert panel.saliency_action_detail.text() == expected

@@ -4,7 +4,7 @@ import gc
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -20,7 +20,6 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
@@ -208,40 +207,27 @@ def test_stale_engine_callback_cannot_replace_a_newer_scene(
     widget: Saliency3DPlotWidget, rendered, failed
 ) -> None:
     publication = _publication(generation=32 if failed else 31)
-    request_id = widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation
-    worker = Worker(lambda: None)
-    widget._engine_worker = worker
+    # Retain the real worker before it runs, then supersede the request.
+    with patch.object(widget._worker_pool_owner.thread_pool, "start") as start:
+        widget.update_plot(publication, False)
+    [worker] = start.call_args.args
+    widget.invalidate_render_publication()
+    widget._current_publication_generation = publication.generation + 1
+    newer_scene_key = ("newer-scene",)
+    widget._active_scene_key = newer_scene_key
     try:
-        cache_key = widget._prepared_engine_cache_key(
-            publication, "left", absolute=False
-        )
-        widget._invalidate_async_requests()
-        widget._current_publication_generation = publication.generation + 1
-        newer_scene_key = ("newer-scene",)
-        widget._active_scene_key = newer_scene_key
         if failed:
-            widget._on_3d_engine_error(
-                worker,
-                request_id,
-                (RuntimeError, RuntimeError("stale engine failure"), ""),
-                publication_generation=publication.generation,
+            worker.signals.error.emit(
+                (RuntimeError, RuntimeError("stale engine failure"), "")
             )
         else:
-            widget._on_3d_engine_ready(
-                worker,
-                request_id,
-                (object(), 2),
-                publication_generation=publication.generation,
-                publication=publication,
-                prepared_cache_key=cache_key,
-            )
-
+            worker.signals.result.emit((object(), 2))
         assert widget._active_scene_key == newer_scene_key
         assert not widget._prepared_engine_cache
         assert not rendered
     finally:
-        widget._engine_worker = None
+        worker.signals.finished.emit()
+    assert widget.native_render_work_idle()
 
 
 def test_cached_engine_failure_releases_scene_key_for_identical_retry(
