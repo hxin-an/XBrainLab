@@ -20,8 +20,8 @@ from .metadata import (
 )
 from .path_identity import file_choice_keys
 from .public_projection import (
-    project_bids_review,
     project_label_carrier_plan,
+    project_review_evidence,
 )
 
 IMPORT_RECIPE_MAX_BYTES = 1_048_576
@@ -79,7 +79,9 @@ class ImportRecipe:
     def _project(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         """Bound derived evidence before traversing the replay payload."""
         return replace(
-            self, label_carrier_plan=rows, bids=_persisted_bids_review(self.bids)
+            self,
+            label_carrier_plan=rows,
+            bids=project_review_evidence(self.bids, "event_validation"),
         ).to_dict()
 
     def write_json(self, path: str) -> None:
@@ -98,35 +100,20 @@ def _persisted_label_carrier_plan(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Bound only known derived review sections; preserve replay choices verbatim."""
-    persisted: list[dict[str, Any]] = []
+    # A raw label can itself be named "event_code_label_counts". Only discard
+    # the preview count at the top level of each carrier.
+    persisted = []
     for row in rows:
-        item = dict(row)
-        # This top-level count map is preview-only.  Do not project the whole
-        # row: arbitrary raw label values can legitimately equal this key.
-        item.pop("event_code_label_counts", None)
-        for key in (
+        item = project_review_evidence(
+            row,
             "placement_reviews",
             "bids_event_review",
             "bids_event_review_by_target",
             "selected_anchor_stats",
             "selected_duration_stats",
-        ):
-            evidence = item.get(key)
-            if isinstance(evidence, dict):
-                [projected] = project_label_carrier_plan([{key: evidence}])
-                item[key] = projected[key]
+        )
+        item.pop("event_code_label_counts", None)
         persisted.append(item)
-    return persisted
-
-
-def _persisted_bids_review(bids: dict[str, Any]) -> dict[str, Any]:
-    """Bound BIDS event-validation evidence without changing BIDS admission data."""
-    persisted = dict(bids)
-    event_validation = persisted.get("event_validation")
-    if isinstance(event_validation, dict):
-        persisted["event_validation"] = project_bids_review(
-            {"event_validation": event_validation},
-        )["event_validation"]
     return persisted
 
 

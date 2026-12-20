@@ -21,7 +21,6 @@ from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
     split_context,
 )
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
@@ -559,13 +558,6 @@ class TestDataSplittingDialog:
         assert dlg.get_result() is None
 
     def test_preview_dialog_rejects_missing_epoch_data(self, qtbot):
-        config = DataSplittingConfig(
-            train_type=TrainingType.FULL,
-            is_cross_validation=False,
-            val_splitter_list=[],
-            test_splitter_list=[],
-        )
-
         kwargs = dialog_context_kwargs(
             context=split_context(epoch_available=False),
         )
@@ -573,20 +565,23 @@ class TestDataSplittingDialog:
             DataSplittingPreviewDialog(
                 None,
                 "Data Splitting Step 2",
-                config=config,
+                train_type=TrainingType.FULL,
+                is_cross_validation=True,
+                validation_strategy=ValSplitByType.TRIAL,
+                test_strategy=SplitByType.TRIAL,
                 **kwargs,
             )
 
     @pytest.fixture
     def trial_preview(self, qtbot):
-        config = DataSplittingConfig(
+        dialog = DataSplittingPreviewDialog(
+            None,
+            "Data Splitting Step 2",
             train_type=TrainingType.FULL,
             is_cross_validation=True,
-            val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-            test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-        )
-        dialog = DataSplittingPreviewDialog(
-            None, "Data Splitting Step 2", config=config, **dialog_context_kwargs()
+            validation_strategy=ValSplitByType.TRIAL,
+            test_strategy=SplitByType.TRIAL,
+            **dialog_context_kwargs(),
         )
         qtbot.addWidget(dialog)
         if dialog.timer is not None:
@@ -666,9 +661,9 @@ class TestDataSplittingDialog:
         qtbot,
         dialog: DataSplittingDialog,
     ):
-        config = _open_preview(qtbot, dialog).config
-        assert config.test_splitter_list[0].split_type == SplitByType.TRIAL
-        assert config.val_splitter_list == []
+        config = _open_preview(qtbot, dialog).get_current_specification()
+        assert config.test_splitters[0].split_type == SplitByType.TRIAL.value
+        assert config.val_splitters == ()
 
     def test_validation_disable_passes_an_empty_validation_rule_to_step_two(
         self,
@@ -682,5 +677,5 @@ class TestDataSplittingDialog:
         assert dialog.val_combo.currentText() == ValSplitByType.TRIAL.value
         dialog.val_combo.setCurrentText(ValSplitByType.DISABLE.value)
 
-        config = _open_preview(qtbot, dialog).config
-        assert config.val_splitter_list == []
+        config = _open_preview(qtbot, dialog).get_current_specification()
+        assert config.val_splitters == ()

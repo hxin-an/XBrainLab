@@ -335,7 +335,7 @@ def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch)
 def test_folder_scope_survives_rescan_and_excludes_only_its_files(
     qtbot, monkeypatch, tmp_path, name
 ):
-    from XBrainLab.backend.load_data.scan import scan_source_path
+    from tests.unit.backend.load_data.interpretation_fixtures import scan_fixture
 
     eeg = tmp_path / "study" / "A01T.gdf"
     eeg.parent.mkdir()
@@ -352,7 +352,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
         path.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
 
     def review(sources):
-        scan = scan_source_path(
+        scan = scan_fixture(
             scan_id="scan-test",
             source_path=str(eeg),
             label_sources=sources,

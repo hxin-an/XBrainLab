@@ -52,7 +52,6 @@ from XBrainLab.ui.panels.dataset import (
 from XBrainLab.ui.panels.dataset import (
     import_commands,
 )
-from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _ReviewSource,
 )
@@ -62,7 +61,6 @@ from .interpretation_support import (
     _assert_only_initial_apply,
     _cancelled_result,
     _command_replies,
-    _ImportPanel,
     _publish_review,
     _record_handoff,
     _review_state,
@@ -489,7 +487,6 @@ def test_worker_completion_clears_busy_state_after_a_responsive_wait(
     handler, qtbot, monkeypatch, paused_worker, review_service, fail, modal_alerts
 ):
     panel = handler.panel
-    assert isinstance(panel, _ImportPanel)
     hold, resume_after_heartbeat = paused_worker
     results = []
     error = RuntimeError("scan failed")
@@ -516,9 +513,9 @@ def test_worker_completion_clears_busy_state_after_a_responsive_wait(
         assert outcome.status is InteractionStatus.ACCEPTED
 
         resume_after_heartbeat(lambda: bool(results) or present_error.called)
-        assert panel.busy_states == [True]
+        assert not panel.table.isEnabled()
         qtbot.waitUntil(lambda: application_command_registry().active_count(panel) == 0)
-        assert panel.busy_states == [True, False]
+        assert panel.table.isEnabled()
     if fail:
         assert not results
         [alert] = modal_alerts
@@ -675,12 +672,10 @@ def test_abandoned_import_never_dispatches_after_a_modal(
 
 
 def test_apply_interpretation_real_study_keeps_qt_event_loop_responsive(
-    import_window, qtbot, monkeypatch, paused_worker
+    import_window, qtbot, monkeypatch, paused_worker, handler
 ):
     """A safe decision may be submitted without explicit confirmation."""
-    panel = _ImportPanel(import_window.study)
-    import_window.setCentralWidget(panel)
-    handler = DatasetActionHandler(panel)
+    panel = handler.panel
     statuses = []
     import_window.statusBar().messageChanged.connect(statuses.append)
     hold, resume_after_heartbeat = paused_worker
@@ -697,11 +692,11 @@ def test_apply_interpretation_real_study_keeps_qt_event_loop_responsive(
         review_state=_review_state(),
     )
     assert outcome.status is InteractionStatus.ACCEPTED
-    resume_after_heartbeat(lambda: bool(statuses))
-    assert panel.busy_states == [True]
+    resume_after_heartbeat(lambda: "ok" in statuses)
+    assert not panel.table.isEnabled()
     qtbot.waitUntil(lambda: application_command_registry().active_count(panel) == 0)
-    assert panel.busy_states == [True, False]
-    assert statuses == ["ok"]
+    assert panel.table.isEnabled()
+    assert statuses[-1] == "ok"
     assert commands == [
         call(
             ApplyInterpretationCommand(candidate_id="candidate-1", confirmed=False),

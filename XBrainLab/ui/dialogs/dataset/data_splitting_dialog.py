@@ -32,7 +32,6 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewReceipt,
     DatasetSplitPreviewRequest,
 )
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
@@ -606,37 +605,25 @@ class DataSplittingDialog(BaseDialog):
         if not self._sync_availability():
             return
 
-        validation = ValSplitByType(self.val_combo.currentText())
-        config = DataSplittingConfig(
-            train_type=TrainingType(self.train_type_combo.currentText()),
-            is_cross_validation=self.cv_check.isChecked(),
-            val_splitter_list=[]
-            if validation is ValSplitByType.DISABLE
-            else [DataSplitter(validation)],
-            test_splitter_list=[
-                DataSplitter(SplitByType(self.test_combo.currentText()))
-            ],
-        )
-        if self.initial_specification is not None:
-            config.seed = self.initial_specification.seed
-
         self.step2_window = DataSplittingPreviewDialog(
             self.parent(),
             "Data Splitting Step 2",
             split_context=self.split_context,
             publication_generation=self.publication_generation,
-            config=config,
+            train_type=TrainingType(self.train_type_combo.currentText()),
+            is_cross_validation=self.cv_check.isChecked(),
+            test_strategy=SplitByType(self.test_combo.currentText()),
+            validation_strategy=ValSplitByType(self.val_combo.currentText()),
             preview_provider=self.preview_provider,
             preview_canceller=self.preview_canceller,
             initial_values=self.initial_values,
             initial_specification=self.initial_specification,
         )
         if self.step2_window.exec():
-            split_result = self.step2_window.get_result()
             preview_receipt = self.step2_window.get_preview_receipt()
-            if split_result is None or preview_receipt is None:
+            if preview_receipt is None:
                 return
-            self.split_result = split_result
+            self.split_result = preview_receipt.specification.to_payload()
             self.split_preview_receipt = preview_receipt
             super().accept()
         else:

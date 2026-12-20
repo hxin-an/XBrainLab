@@ -15,6 +15,10 @@ from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.load_data.metadata import MetadataFieldResolution
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.scan import (
+    discover_source_preflight_scope,
+    scan_source_path,
+)
 
 
 def eeg_signal(n_times: int, *, sfreq: float = 100.0) -> mne.io.RawArray:
@@ -116,6 +120,26 @@ def admitted_reader(paths: list[str], monkeypatch=None) -> AdmittedResourceReade
         stub_system_ram(monkeypatch)
     return AdmittedResourceReader.from_resource_preflight(
         paths, check_import_resource_preflight(paths)
+    )
+
+
+def scan_fixture(
+    *,
+    source_path,
+    scan_id="scan-1",
+    source_hint="auto",
+    label_sources=None,
+    materialize_metadata=True,
+):
+    """Exercise the same discovery and admitted reads as application scans."""
+    scope = discover_source_preflight_scope(
+        source_path=source_path, source_hint=source_hint, label_sources=label_sources
+    )
+    return scan_source_path(
+        scan_id=scan_id,
+        preflight_scope=scope,
+        resource_reader=admitted_reader(scope.paths),
+        materialize_metadata=materialize_metadata,
     )
 
 

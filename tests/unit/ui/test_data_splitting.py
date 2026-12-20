@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -18,7 +19,6 @@ from PyQt6.QtWidgets import (
 from tests.split_data import split_epochs
 from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
-    split_config_payload,
     split_context,
     successful_preview,
 )
@@ -28,13 +28,11 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRow,
 )
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
     ValSplitByType,
 )
-from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
     DataSplittingPreviewDialog,
 )
@@ -65,24 +63,17 @@ def _join_preview(dialog: DataSplittingPreviewDialog):
     assert not worker.is_alive()
 
 
-def _publish_preview(dialog, name="Fold_0"):
-    row = DatasetSplitPreviewRow(
-        name=name, train_count=80, validation_count=10, test_count=10
-    )
-    dialog._set_preview_state(dialog._preview_generation_id, "succeeded", rows=(row,))
-
-
 class TestDataSplittingPreviewDialogSplitters:
     @pytest.fixture
     def dlg(self, qtbot):
-        config = DataSplittingConfig(
-            TrainingType.FULL,
-            False,
-            [DataSplitter(ValSplitByType.SESSION)],
-            [DataSplitter(SplitByType.SUBJECT)],
-        )
         dialog = DataSplittingPreviewDialog(
-            None, "Preview", config=config, **dialog_context_kwargs()
+            None,
+            "Preview",
+            train_type=TrainingType.FULL,
+            is_cross_validation=False,
+            validation_strategy=ValSplitByType.SESSION,
+            test_strategy=SplitByType.SUBJECT,
+            **dialog_context_kwargs(),
         )
         qtbot.addWidget(dialog)
         dialog.timer.stop()
@@ -150,43 +141,29 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.get_result() is None
         assert dlg._preview_status == "cancelled"
 
-    def test_on_entry_change_debounces_preview_worker_restart(self, dlg):
-        splitter = dlg.config.val_splitter_list[0]
-        with patch.object(dlg, "preview") as preview:
-            dlg.on_entry_change(splitter, "0.4")
-
-        preview.assert_not_called()
-        assert dlg.preview_debounce_timer is not None
-        assert dlg.preview_debounce_timer.isActive()
-        dlg.preview_debounce_timer.stop()
-
     def test_split_control_signals_update_values_and_debounce(self, dlg):
-        for widgets, splitters in (
-            (dlg.val_widgets, dlg.config.val_splitter_list),
-            (dlg.test_widgets, dlg.config.test_splitter_list),
+        for widgets, key in (
+            (dlg.val_widgets, "val_splitters"),
+            (dlg.test_widgets, "test_splitters"),
         ):
             combo, entry = widgets[0]
-            splitter = splitters[0]
-            assert splitter.split_unit.value == combo.currentText()
-            assert splitter.value_var == entry.text()
             combo.setCurrentText("Number")
             entry.setText("2")
-            assert splitter.split_unit.value == "Number"
-            assert splitter.value_var == "2"
             assert dlg.preview_debounce_timer.isActive()
             dlg.preview_debounce_timer.stop()
+            [rule] = dlg.get_current_specification().to_payload()[key]
+            assert rule["split_unit"] == "Number"
+            assert rule["value"] == "2"
+            assert dlg.get_result() is None
 
     def test_cross_validation_defaults_testing_to_kfold(self, qtbot):
-        config = DataSplittingConfig(
-            TrainingType.FULL,
-            True,
-            [DataSplitter(ValSplitByType.TRIAL)],
-            [DataSplitter(SplitByType.TRIAL)],
-        )
         dialog = DataSplittingPreviewDialog(
             None,
             "Preview",
-            config=config,
+            train_type=TrainingType.FULL,
+            is_cross_validation=True,
+            validation_strategy=ValSplitByType.TRIAL,
+            test_strategy=SplitByType.TRIAL,
             **dialog_context_kwargs(context=split_context(subject_count=1)),
         )
         qtbot.addWidget(dialog)
@@ -242,7 +219,16 @@ class TestDataSplittingPreviewDialogSplitters:
             )
             for index in range(5)
         )
-        dlg._set_preview_state(dlg._preview_generation_id, "succeeded", rows=rows)
+        dlg.preview_provider = lambda request: replace(
+            successful_preview(request),
+            rows=rows,
+            total_count=None,
+            train_count=None,
+            validation_count=None,
+            test_count=None,
+        )
+        dlg.preview()
+        _join_preview(dlg)
         dlg.update_table()
         dlg.show()
         qtbot.waitUntil(
@@ -292,32 +278,17 @@ class TestDataSplittingPreviewDialogSplitters:
         ]
         assert separators == []
 
-    def test_update_table_with_detached_rows(self, dlg):
-        _publish_preview(dlg, "ds1")
-        dlg.update_table()
-        assert dlg.tree.topLevelItem(0).text(0) == "ds1"
-
-    def test_update_table_preview_failed(self, dlg):
-        dlg._set_preview_state(
-            dlg._preview_generation_id,
-            "failed",
-            "Preview failed safely.",
-        )
-        dlg.update_table()
-        assert dlg.tree.topLevelItem(0).text(0) == "Preview failed"
-
     def test_debounce_clears_rows_that_no_longer_match_controls(self, dlg):
-        _publish_preview(dlg, "stale split")
         dlg.update_table()
-        assert dlg.tree.topLevelItem(0).text(0) == "stale split"
+        assert dlg.tree.topLevelItem(0).text(0) == "Fold 1"
 
-        dlg.on_entry_change(dlg.config.val_splitter_list[0], "0.4")
+        dlg.val_widgets[0][1].setText("0.4")
 
         visible_rows = [
             dlg.tree.topLevelItem(index).text(0)
             for index in range(dlg.tree.topLevelItemCount())
         ]
-        assert "stale split" not in visible_rows
+        assert "Fold 1" not in visible_rows
         assert visible_rows == ["Updating preview"]
         assert dlg.preview_debounce_timer.isActive()
         dlg.preview_debounce_timer.stop()
@@ -352,7 +323,6 @@ class TestDataSplittingPreviewDialogSplitters:
         qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
 
     def test_successful_preview_is_accepted_only_after_worker_finishes(self, dlg):
-        _publish_preview(dlg)
         dlg.preview_worker = MagicMock()
         dlg.preview_worker.is_alive.return_value = True
         dlg.show()
@@ -473,7 +443,6 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.preview_worker.is_alive.return_value = False
         provider = MagicMock()
         dlg.preview_provider = provider
-        _publish_preview(dlg)
 
         dlg.confirm()
 
@@ -639,10 +608,6 @@ class TestDataSplittingPreviewDialogSplitters:
     def test_close_retries_cancellation_before_publisher_registration(
         self, dlg, qtbot, action
     ):
-        config = DatasetSplitSpecification.from_payload(
-            split_config_payload()
-        ).to_config()
-        dlg.config = config
         factory_entered = threading.Event()
         release_factory = threading.Event()
         generation_started = threading.Event()

@@ -397,7 +397,7 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
     ],
 )
 def test_changed_choices_reopen_fresh_review_without_applying(
-    loading_import,
+    visible_import,
     qtbot,
     monkeypatch,
     dismissed_previews,
@@ -406,7 +406,7 @@ def test_changed_choices_reopen_fresh_review_without_applying(
     reopened_step,
 ):
     """Only intermediate edits transfer the loading dialog to the new review."""
-    _window, handler, status = loading_import
+    _window, handler, status = visible_import
     messages: list[str] = []
     status.messageChanged.connect(messages.append)
     coordinator = handler._data_interpretation

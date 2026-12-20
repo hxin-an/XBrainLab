@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import call
 
 from PyQt6 import QtCore
-from PyQt6.QtWidgets import QMainWindow, QWidget
+from PyQt6.QtWidgets import QMainWindow
 
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
@@ -48,19 +48,6 @@ from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _InterpretationReviewState,
     _ReviewSource,
 )
-
-
-class _ImportPanel(QWidget):
-    """Minimal dataset surface for tests without the product sidebar."""
-
-    def __init__(self, study: Study):
-        super().__init__()
-        self.study = study
-        self.application_runtime = application_capabilities.ApplicationUiRuntime(study)
-        self.busy_states: list[bool] = []
-
-    def set_busy(self, busy: bool):
-        self.busy_states.append(busy)
 
 
 def _command_replies(monkeypatch, handler, *results, pause_last=None):

@@ -518,7 +518,6 @@ class BidsMontagePreparationCoordinator:
             return self._prepare(
                 work.recordings,
                 generation=work.generation,
-                resource_reader=receipt.resource_reader,
                 resource_receipt=receipt,
             )
         except Exception as exc:

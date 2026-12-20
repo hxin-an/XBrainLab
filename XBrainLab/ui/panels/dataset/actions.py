@@ -23,7 +23,6 @@ from XBrainLab.ui.application_capabilities import (
     blocked_reason,
     execute_application_command,
     get_command_review_context,
-    has_real_application_context,
     is_stale_publication_result,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -91,7 +90,7 @@ class DatasetActionHandler:
         rows = sorted({i.row() for i in self.panel.table.selectedIndexes()})
         if not rows:
             return
-        selection = self._capture_table_selection(rows)
+        selection = self.panel.capture_table_selection(rows)
         if selection is None:
             self._reject_stale_table_action(
                 "Review Dataset Selection Again",
@@ -112,39 +111,6 @@ class DatasetActionHandler:
         elif action == a_rem:
             self._remove_files(selection)
 
-    def _capture_table_selection(
-        self,
-        rows: list[int] | tuple[int, ...],
-    ) -> DatasetTableSelection | None:
-        capture = getattr(self.panel, "capture_table_selection", None)
-        if callable(capture):
-            selection = capture(list(rows))
-            if isinstance(selection, DatasetTableSelection):
-                return selection
-        return None
-
-    def _resolve_table_selection(
-        self,
-        selection: DatasetTableSelection,
-        *,
-        stale_title: str,
-        action_description: str,
-    ) -> list[int] | None:
-        resolve = getattr(self.panel, "resolve_table_selection", None)
-        if callable(resolve):
-            rows = resolve(
-                selection,
-                stale_title=stale_title,
-                action_description=action_description,
-            )
-            # The panel already explained the stale selection and refreshed the table.
-            if rows is None:
-                return None
-            if isinstance(rows, list) and all(isinstance(row, int) for row in rows):
-                return rows
-        self._reject_stale_table_action(stale_title, action_description)
-        return None
-
     def _reject_stale_table_action(
         self,
         title: str,
@@ -156,15 +122,11 @@ class DatasetActionHandler:
             "The selected Dataset files changed or could not be verified. "
             f"Refresh Dataset, then {action_description} again.",
         )
-        update_panel = getattr(self.panel, "update_panel", None)
-        if callable(update_panel):
-            update_panel()
+        self.panel.update_panel()
 
     def _can_edit(self, command: CommandName, title: str, fallback: str) -> bool:
         review = get_command_review_context(self.panel, command)
-        if review is None and not has_real_application_context(self.panel):
-            return True
-        capability = getattr(review, "capability", None)
+        capability = review.capability if review is not None else None
         if capability is not None and capability.enabled:
             return True
         message = (
@@ -210,7 +172,7 @@ class DatasetActionHandler:
         text, ok = QInputDialog.getText(self.panel, f"Set {attr}", f"Enter {attr}:")
         if not ok or not text:
             return
-        rows = self._resolve_table_selection(
+        rows = self.panel.resolve_table_selection(
             selection, stale_title=stale_title, action_description="edit metadata"
         )
         if rows is None:
@@ -247,7 +209,7 @@ class DatasetActionHandler:
             destructive=True,
         ):
             return
-        rows = self._resolve_table_selection(
+        rows = self.panel.resolve_table_selection(
             selection, stale_title=stale_title, action_description="remove files"
         )
         if rows is not None:

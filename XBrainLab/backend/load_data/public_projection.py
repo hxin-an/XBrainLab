@@ -38,6 +38,16 @@ def project_bids_review(payload: Mapping[str, Any]) -> dict[str, Any]:
     return _project_mapping(payload)
 
 
+def project_review_evidence(payload: dict[str, Any], *keys: str) -> dict[str, Any]:
+    """Bound only derived sections of a recipe, leaving replay choices intact."""
+    result = dict(payload)
+    for key in keys:
+        evidence = payload.get(key)
+        if isinstance(evidence, dict):
+            result[key] = _project_mapping(evidence, parent_key=key)
+    return result
+
+
 def project_interpretation_candidate(
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:

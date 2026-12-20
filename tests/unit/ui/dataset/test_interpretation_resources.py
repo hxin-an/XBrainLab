@@ -21,7 +21,6 @@ from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionStatus,
     InteractionStatus,
 )
-from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _ReviewSource,
 )
@@ -34,7 +33,6 @@ from .interpretation_support import (
     _command_replies,
     _confirmed_retry,
     _drain_deferred_deletes,
-    _ImportPanel,
     _publish_review,
     _record_handoff,
     _resource_blocking_result,
@@ -283,11 +281,10 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
 
 
 def test_apply_resource_callback_is_dropped_after_owner_deletion(
-    qtbot, monkeypatch, paused_worker, review_service
+    qtbot, monkeypatch, paused_worker, handler
 ):
     # The test deletes this owner before the worker returns.
-    panel = _ImportPanel(review_service.study)
-    handler = DatasetActionHandler(panel)
+    panel = handler.panel
     hold, resume_after_heartbeat = paused_worker
     question = MagicMock()
 

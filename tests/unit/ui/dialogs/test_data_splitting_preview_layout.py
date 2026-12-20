@@ -14,7 +14,6 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
     DatasetSplitPreviewRow,
 )
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
@@ -58,15 +57,6 @@ def _preview_rows(count: int) -> tuple[DatasetSplitPreviewRow, ...]:
     )
 
 
-def _preview_config() -> DataSplittingConfig:
-    return DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=True,
-        val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-
-
 def _async_preview_provider(
     rows: tuple[DatasetSplitPreviewRow, ...],
     release: threading.Event,
@@ -95,7 +85,10 @@ def _pending_dialog(qtbot, rows):
     dialog = DataSplittingPreviewDialog(
         None,
         "Data Splitting Step 2",
-        config=_preview_config(),
+        train_type=TrainingType.FULL,
+        is_cross_validation=True,
+        validation_strategy=ValSplitByType.TRIAL,
+        test_strategy=SplitByType.TRIAL,
         **dialog_context_kwargs(
             preview_provider=_async_preview_provider(rows, release)
         ),

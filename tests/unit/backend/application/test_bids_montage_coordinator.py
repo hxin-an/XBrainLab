@@ -223,10 +223,9 @@ def test_coordinator_supplies_admitted_resources_to_background_parser(
         recordings,
         *,
         generation: int,
-        resource_reader=None,
-        resource_receipt=None,
+        resource_receipt,
     ):
-        admitted.append((resource_reader, resource_receipt))
+        admitted.append(resource_receipt)
         return _ready(recordings, generation=generation)
 
     coordinator = BidsMontagePreparationCoordinator(prepare=prepare)
@@ -235,11 +234,10 @@ def test_coordinator_supplies_admitted_resources_to_background_parser(
 
         assert coordinator.wait_for_idle(timeout=2.0)
         assert len(admitted) == 1
-        resource_reader, resource_receipt = admitted[0]
+        resource_reader = admitted[0].resource_reader
         assert resource_reader is not None
         assert resource_reader.admits(electrodes)
         assert resource_reader.admits(coordsystem)
-        assert resource_receipt is not None
     finally:
         coordinator.close()
 

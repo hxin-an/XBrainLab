@@ -35,20 +35,6 @@ class EventValueReview:
     warnings: list[str] = field(default_factory=list)
 
 
-def review_event_values(
-    *,
-    value_counts: Mapping[Any, Any],
-    selected_field: str,
-    carrier_format: str,
-    carrier_role: str,
-    suggested_names: Mapping[Any, Any] | None,
-    choices: Mapping[Any, Any] | None,
-) -> EventValueReview:
-    """Build one complete decision row for every currently observed raw value."""
-    rules = EventValueRules(selected_field, carrier_format, carrier_role, choices)
-    return rules.review(value_counts, suggested_names)
-
-
 class EventValueRules:
     """Use the same explicit and implicit decisions for timing and class review."""
 

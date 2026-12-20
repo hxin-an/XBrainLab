@@ -314,9 +314,9 @@ def test_deferred_import_stops_when_its_surface_closes(qtbot, stage, teardown, h
     "cancel", [False, True], ids=["completed", "cancelled-with-late-success"]
 )
 def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
-    loading_import, qtbot, monkeypatch, paused_worker, rest_eeg, review_service, cancel
+    visible_import, qtbot, monkeypatch, paused_worker, rest_eeg, review_service, cancel
 ):
-    _window, handler, status = loading_import
+    _window, handler, status = visible_import
     coordinator = handler._data_interpretation
     hold, resume_after_heartbeat = paused_worker
     statuses = []
@@ -340,7 +340,8 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
     execute = review_service._execute_command
 
     def pause_review(command, **kwargs):
-        assert isinstance(command, ReviewInterpretationCommand)
+        if not isinstance(command, ReviewInterpretationCommand):
+            return execute(command, **kwargs)
         assert kwargs["expected_publication_generation"] is None
         hold()
         return execute(command, **kwargs)
@@ -354,6 +355,8 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
         assert previous.ok, previous.message
 
         def late_success(command, **kwargs):
+            if not isinstance(command, ReviewInterpretationCommand):
+                return worker(command, **kwargs)
             cancelled_results.append(worker(command, **kwargs))
             return previous
 
@@ -363,7 +366,8 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
         source=_ReviewSource(str(rest_eeg), "auto"), choices={}
     )
     assert outcome.status is InteractionStatus.ACCEPTED
-    assert statuses == ["Preparing selected EEG data..."]
+    assert statuses[0] == "Preparing selected EEG data..."
+    assert "Import review ready." not in statuses
     session = coordinator.surface.loading
     assert session is not None
     loading = session.dialog
@@ -402,14 +406,14 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
     else:
         assert loading_at_preview == [(session, True)]
         assert coordinator.surface.loading is None
-        assert statuses == ["Preparing selected EEG data...", "Import review ready."]
+        assert statuses.count("Import review ready.") == 1
 
 
 def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
-    loading_import, qtbot, monkeypatch, rest_eeg, review_service
+    visible_import, qtbot, monkeypatch, rest_eeg, review_service
 ) -> None:
     """A slow constructor must not create a loader-to-preview visibility gap."""
-    _window, handler, _status = loading_import
+    _window, handler, _status = visible_import
     preview_results: list[int] = []
     release_visibility: list[bool] = []
 
@@ -459,9 +463,9 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
 
 
 @pytest.fixture
-def active_loader(loading_import):
+def active_loader(visible_import):
     """A real loader and its owner immediately before opening the review."""
-    window, handler, _status = loading_import
+    window, handler, _status = visible_import
     coordinator = handler._data_interpretation
     token = coordinator.surface.open_loading(initial_step="", retry=lambda: None)
     assert coordinator.surface.loading is not None
@@ -628,6 +632,7 @@ def test_preview_does_not_exec_after_transition_context_is_invalidated(
     if transition == "owned_cancel":
         assert registry.snapshot(operation_id).cancel_requested
         registry.finish_cancelled(operation_id)
+        statuses.clear()
         coordinator.surface._handle_owned_operation_terminal("unrelated", "cancelled")
         assert statuses == []
         coordinator.surface._handle_owned_operation_terminal(operation_id, "cancelled")

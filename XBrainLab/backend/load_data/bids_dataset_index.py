@@ -25,7 +25,7 @@ from .bids_inheritance import (
 )
 from .bids_resources import is_bids_events_file
 from .formats import SUPPORTED_EEG_EXTENSIONS
-from .metadata import extract_bids_entity, relative_text
+from .metadata import recording_entities, relative_text
 from .path_identity import absolute_path_value as _path_key
 from .scan_walk import (
     _candidate_files,
@@ -703,10 +703,7 @@ def _recording_from_path(
     return BidsRecording(
         file=str(path),
         relative_path=relative,
-        subject=extract_bids_entity(relative, "sub") or "",
-        session=extract_bids_entity(relative, "ses") or "",
-        task=extract_bids_entity(relative, "task") or "",
-        run=extract_bids_entity(relative, "run") or "",
+        **recording_entities(relative),
         datatype="eeg" if "/eeg/" in f"/{relative}/" else "",
         events_file=selected.get("events.tsv", ""),
         channels_file=selected.get("channels.tsv", ""),

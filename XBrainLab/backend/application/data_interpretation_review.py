@@ -146,9 +146,6 @@ class ReviewPreparation:
         )
         scan = scan_source_path(
             scan_id=scan_id,
-            source_path=command.source_path,
-            source_hint=command.source_hint,
-            label_sources=command.label_sources,
             preflight_scope=scope,
             materialize_metadata=False,
             resource_reader=resource_reader,
@@ -393,9 +390,6 @@ class ReviewPreparation:
         """Refresh candidate metadata without widening the admitted sidecar catalog."""
         scan = scan_source_path(
             scan_id=scan_id,
-            source_path=scope.source_path,
-            source_hint=scope.source_hint,
-            label_sources=scope.label_sources,
             preflight_scope=scope,
             materialize_metadata=True,
             resource_reader=admission.resource_reader,

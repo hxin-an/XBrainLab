@@ -144,23 +144,14 @@ def _scan_progress(stage: str, total: int) -> Callable[[], None]:
 def scan_source_path(
     *,
     scan_id: str,
-    source_path: str,
-    source_hint: str = "auto",
-    label_sources: list[str] | None = None,
-    preflight_scope: ScanPreflightScope | None = None,
+    preflight_scope: ScanPreflightScope,
+    resource_reader: AdmittedResourceReader,
     materialize_metadata: bool = True,
-    resource_reader: AdmittedResourceReader | None = None,
 ) -> ScanResult:
-    """Scan a file, folder, BIDS root, device export, or recipe path."""
-    scope = preflight_scope or discover_source_preflight_scope(
-        source_path=source_path,
-        source_hint=source_hint,
-        label_sources=label_sources,
-    )
-    if resource_reader is not None:
-        scope = _admitted_scope(scope, resource_reader, materialize_metadata)
+    """Materialize only the files admitted from this discovery."""
+    scope = _admitted_scope(preflight_scope, resource_reader, materialize_metadata)
     source_kind, bids, metadata = _review_metadata(
-        scope, source_hint, materialize_metadata, resource_reader
+        scope, materialize_metadata, resource_reader
     )
     all_files = list(map(Path, scope.all_files))
     capabilities = _format_capabilities(
@@ -219,9 +210,8 @@ def _admitted_scope(
 
 def _review_metadata(
     scope: ScanPreflightScope,
-    source_hint: str,
     materialize_metadata: bool,
-    resource_reader: AdmittedResourceReader | None,
+    resource_reader: AdmittedResourceReader,
 ) -> tuple[str, dict[str, Any], list[FileMetadataResolution]]:
     scan_root = Path(scope.scan_root)
     source_kind = scope.source_kind
@@ -240,14 +230,7 @@ def _review_metadata(
     advance_metadata = _scan_progress(BIDS_REVIEW_METADATA_STAGE, metadata_units)
 
     def _metadata_file_guard(path: Path) -> contextlib.AbstractContextManager[None]:
-        return (
-            resource_reader.guard(
-                [path],
-                purpose="BIDS metadata materialization",
-            )
-            if resource_reader is not None
-            else contextlib.nullcontext()
-        )
+        return resource_reader.guard([path], purpose="BIDS metadata materialization")
 
     bids = _bids_summary(
         scan_root,
@@ -258,15 +241,9 @@ def _review_metadata(
         materialize=materialize_metadata,
         admitted_metadata_files=scope.metadata_files,
         on_metadata_checkpoint=advance_metadata if metadata_units else None,
-        metadata_file_guard=(
-            _metadata_file_guard
-            if materialize_metadata and resource_reader is not None
-            else None
-        ),
+        metadata_file_guard=_metadata_file_guard,
     )
-    source_kind = _bind_discovery(
-        scope, bids, source_hint, materialize_metadata, admitted_metadata
-    )
+    source_kind = _bind_discovery(scope, bids, materialize_metadata, admitted_metadata)
     metadata: list[FileMetadataResolution] = []
     for file_path in scope.eeg_files:
         advance_metadata()
@@ -279,7 +256,6 @@ def _review_metadata(
 def _bind_discovery(
     scope: ScanPreflightScope,
     bids: dict[str, Any],
-    source_hint: str,
     materialize: bool,
     admitted_metadata: set[str],
 ) -> str:
@@ -288,7 +264,7 @@ def _bind_discovery(
     looks_like_bids = bool(scope.bids.get("looks_like_bids"))
     if materialize:
         issue = str(bids.get("root_validation_issue") or issue)
-        hint = str(scope.source_hint or source_hint or "auto").strip().lower()
+        hint = str(scope.source_hint or "auto").strip().lower()
         if issue and hint == "auto" and source_kind == "bids":
             source_kind = "folder"
         looks_like_bids = looks_like_bids and not issue

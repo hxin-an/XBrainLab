@@ -184,7 +184,6 @@ def bids_summary(
     layout: list[dict[str, Any]] | None = None,
     discovered_files: Iterable[str | Path] | None = None,
     admitted_metadata_files: Iterable[str] | None = None,
-    metadata_read_budget: BidsMetadataReadBudget | None = None,
     on_metadata_checkpoint: Callable[[], None] | None = None,
     metadata_file_guard: Callable[[Path], AbstractContextManager[None]] | None = None,
 ) -> dict[str, Any]:
@@ -221,7 +220,7 @@ def bids_summary(
     )
     channels_files = _unique_paths(row.get("channels_file") for row in layout)
     checkpoint()
-    read_budget = metadata_read_budget or BidsMetadataReadBudget()
+    read_budget = BidsMetadataReadBudget()
     tables = _bids_tables(
         participants_file,
         dataset_description,
@@ -238,7 +237,7 @@ def bids_summary(
         "root": str(bids_root),
         "scan_location": str(scan_root),
         **_entity_summary(
-            _recording_entities(relative_text(Path(path), bids_root))
+            recording_entities(relative_text(Path(path), bids_root))
             for path in eeg_files
         ),
         "datatypes": _unique_strings(row.get("datatype") for row in layout),
@@ -355,7 +354,7 @@ def bids_metadata_resource_paths(summary: dict[str, Any]) -> list[str]:
     )
 
 
-def _recording_entities(relative: str) -> dict[str, str]:
+def recording_entities(relative: str) -> dict[str, str]:
     return {
         field: extract_bids_entity(relative, key) or ""
         for field, key in RECORDING_ENTITIES.items()
@@ -399,7 +398,7 @@ def _local_eeg_layout(
                 "file": str(path),
                 "name": path.name,
                 "relative_path": rel,
-                **_recording_entities(rel),
+                **recording_entities(rel),
                 "datatype": datatype,
                 "events_file": str(events_file) if events_file else "",
                 "channels_file": (

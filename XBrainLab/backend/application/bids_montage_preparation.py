@@ -10,7 +10,6 @@ import math
 import os
 import stat
 from collections.abc import Iterable
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from heapq import merge
 from pathlib import Path
@@ -294,55 +293,29 @@ def prepare_bids_montage(
     recordings: Iterable[BidsMontageRecordingRequest],
     *,
     generation: int,
-    resource_reader: AdmittedResourceReader | None = None,
-    resource_receipt: BidsMontageResourceReceipt | None = None,
-    bids_index: BidsDatasetIndex | None = None,
+    resource_receipt: BidsMontageResourceReceipt,
 ) -> MontagePreparationSnapshot:
-    """Resolve and parse per-recording BIDS geometry without mutating import state."""
+    """Parse the admitted geometry after revalidating inheritance and content."""
     requests = tuple(recordings)
-    if not requests:
-        return MontagePreparationSnapshot.not_applicable(
-            generation=generation,
-            reason="No selected recordings require BIDS montage preparation.",
-        )
     paths = tuple(_canonical_or_lexical(item.recording_path) for item in requests)
-    if len(set(paths)) != len(paths):
-        raise ValueError("selected montage recording paths must be unique")
-    if resource_receipt is not None:
-        if resource_receipt.recording_paths != paths:
-            raise PreconditionError(
-                "BIDS montage preparation was denied because the selected recordings "
-                "do not match the admitted resource receipt."
-            )
-        if (
-            resource_reader is not None
-            and resource_reader is not resource_receipt.resource_reader
-        ):
-            raise ValueError("resource reader and BIDS montage receipt do not match")
-        resource_reader = resource_receipt.resource_reader
+    if resource_receipt.recording_paths != paths:
+        raise PreconditionError(
+            "BIDS montage preparation was denied because the selected recordings "
+            "do not match the admitted resource receipt."
+        )
 
-    # Both sets of keys are unique and complete by receipt construction.
-    rows = dict(resource_receipt.recording_resources) if resource_receipt else {}
-    digests = dict(resource_receipt.resource_sha256) if resource_receipt else {}
+    digests = dict(resource_receipt.resource_sha256)
     prepared: list[RecordingMontagePreparation] = []
     non_bids_count = 0
-    for request in requests:
-        recording_path = _canonical_or_lexical(request.recording_path)
-        expected = rows.get(recording_path)
-        if resource_receipt is not None and expected is None:
-            raise PreconditionError(
-                "BIDS montage preparation was denied because the recording is outside "
-                "the admitted resource receipt."
-            )
+    for request, (recording_path, expected) in zip(
+        requests, resource_receipt.recording_resources, strict=True
+    ):
         result, not_applicable = _prepare_one_recording(
             request,
             recording_path,
-            bids_index=bids_index,
-            resource_reader=resource_reader,
+            resource_reader=resource_receipt.resource_reader,
             expected_resource_paths=expected,
-            expected_resource_sha256=tuple(digests[path] for path in expected)
-            if expected
-            else None,
+            expected_resource_sha256=tuple(digests[path] for path in expected),
         )
         prepared.append(result)
         non_bids_count += int(not_applicable)
@@ -434,10 +407,9 @@ def _prepare_one_recording(
     request: BidsMontageRecordingRequest,
     recording_path: str,
     *,
-    bids_index: BidsDatasetIndex | None,
     resource_reader: AdmittedResourceReader | None,
-    expected_resource_paths: tuple[str, ...] | None,
-    expected_resource_sha256: tuple[str, ...] | None,
+    expected_resource_paths: tuple[str, ...],
+    expected_resource_sha256: tuple[str, ...],
 ) -> tuple[RecordingMontagePreparation, bool]:
     base = RecordingMontagePreparation(
         recording_path=recording_path,
@@ -445,23 +417,16 @@ def _prepare_one_recording(
         state="failed",
     )
     try:
-        resolved = _resolve_resources(
-            Path(request.recording_path), bids_index=bids_index
-        )
-    except _MontageResourceError as exc:
-        reason = (
-            str(exc)
-            if expected_resource_paths is None
-            else (
+        resolved = _resolve_resources(Path(request.recording_path))
+    except _MontageResourceError:
+        return replace(
+            base,
+            reason=(
                 "BIDS montage resources could not be revalidated after admission; "
                 "review the import again."
-            )
-        )
-        return replace(base, reason=reason), False
-    if (
-        expected_resource_paths is not None
-        and _resolved_resource_paths(resolved) != expected_resource_paths
-    ):
+            ),
+        ), False
+    if _resolved_resource_paths(resolved) != expected_resource_paths:
         return replace(
             base,
             reason=(
@@ -479,18 +444,14 @@ def _prepare_one_recording(
     coordsystem_digest: str | None = None
     parsed: tuple[_ElectrodeRow, ...] = ()
     metadata: _CoordinateMetadata | None = None
-    guard = (
-        resource_reader.guard(paths, purpose="BIDS montage preparation")
-        if resource_reader is not None
-        else nullcontext()
-    )
+    if resource_reader is None:
+        raise PreconditionError("BIDS montage resources require an admitted reader.")
     try:
-        with guard:
+        with resource_reader.guard(paths, purpose="BIDS montage preparation"):
             electrodes_payload, electrodes_digest = _read_bounded_resource(paths[0])
             coordsystem_payload, coordsystem_digest = _read_bounded_resource(paths[1])
             _assert_resource_content_unchanged(
-                observed=(electrodes_digest, coordsystem_digest),
-                expected=expected_resource_sha256,
+                (electrodes_digest, coordsystem_digest), expected_resource_sha256
             )
             metadata = _parse_coordinate_metadata(coordsystem_payload)
             parsed = _parse_electrodes(
@@ -523,6 +484,16 @@ def _prepare_one_recording(
     return _map_recording_electrodes(
         request, replace(result, state="unavailable"), parsed
     ), False
+
+
+def _assert_resource_content_unchanged(
+    observed: tuple[str, str], expected: tuple[str, ...]
+) -> None:
+    if observed != expected:
+        raise _MontageResourceError(
+            "BIDS montage resource content changed after admission; review the "
+            "import again before preparing electrode positions."
+        )
 
 
 def _map_recording_electrodes(
@@ -594,18 +565,6 @@ class _CoordinateMetadata:
     coordinate_frame: MontageCoordinateFrame
     source_units: Literal["m", "cm", "mm"]
     scale_to_meters: float
-
-
-def _assert_resource_content_unchanged(
-    *,
-    observed: tuple[str, str],
-    expected: tuple[str, ...] | None,
-) -> None:
-    if expected is not None and observed != expected:
-        raise _MontageResourceError(
-            "BIDS montage resource content changed after admission; review the "
-            "import again before preparing electrode positions."
-        )
 
 
 @dataclass(frozen=True, slots=True)

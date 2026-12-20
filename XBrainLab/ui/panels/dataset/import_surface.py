@@ -33,6 +33,8 @@ if TYPE_CHECKING:
         DataInterpretationLoadingDialog,
     )
 
+    from .panel import DatasetPanel
+
 
 @dataclass(slots=True, eq=False)
 class LoadingSession:
@@ -45,12 +47,12 @@ class LoadingSession:
 class ImportSurface:
     """Keep Cancel operable while Dataset mutations are fenced by the runner."""
 
-    def __init__(self, panel: Any) -> None:
+    def __init__(self, panel: DatasetPanel) -> None:
         self.panel = panel
         self.loading: LoadingSession | None = None
         self._closing_review_dialogs: set[QObject] = set()
         self.presenter: OwnedOperationPresenter | None = None
-        self._busy_control: tuple[Any, bool] | None = None
+        self._busy_control: tuple[QWidget, bool] | None = None
 
     def open_loading(
         self,
@@ -76,13 +78,10 @@ class ImportSurface:
         dialog.show()
         return session
 
-    def _loading_dialog_parent(self) -> Any | None:
+    def _loading_dialog_parent(self) -> QWidget | None:
         """Keep the modal surface independent from the disabled busy panel."""
-        window_getter = getattr(self.panel, "window", None)
-        if not callable(window_getter):
-            return None
         try:
-            top_level = window_getter()
+            top_level = self.panel.window()
         except RuntimeError:
             return None
         return top_level if top_level is not self.panel else None
@@ -129,41 +128,24 @@ class ImportSurface:
         """Fence table edits while leaving the operation's Cancel button enabled."""
         if self.is_busy == busy:
             return
-        sidebar = getattr(self.panel, "sidebar", None)
         if busy:
-            if sidebar is None:
-                self._busy_control = (self.panel, True)
-                self._set_panel_busy(True)
-                return
-            table = getattr(self.panel, "table", None)
-            self._busy_control = (table, table is not None and table.isEnabled())
-            if table is not None:
-                table.setEnabled(False)
+            table = self.panel.table
+            self._busy_control = (table, table.isEnabled())
+            table.setEnabled(False)
         elif self._busy_control is not None:
-            control, was_enabled = self._busy_control
+            table, was_enabled = self._busy_control
             self._busy_control = None
-            if control is self.panel:
-                self._set_panel_busy(False)
-            elif control is not None and not qt_object_deleted(control):
-                control.setEnabled(was_enabled)
-        if sidebar is not None and not qt_object_deleted(sidebar):
-            sidebar.update_sidebar()
+            if not qt_object_deleted(table):
+                table.setEnabled(was_enabled)
+        if not qt_object_deleted(self.panel.sidebar):
+            self.panel.sidebar.update_sidebar()
 
-    def _set_panel_busy(self, busy: bool) -> None:
-        set_busy = getattr(self.panel, "set_busy", None)
-        if callable(set_busy):
-            set_busy(busy)
-
-    def _ensure_presenter(self) -> OwnedOperationPresenter | None:
+    def _ensure_presenter(self) -> OwnedOperationPresenter:
         if self.presenter is not None:
             return self.presenter
-        sidebar = getattr(self.panel, "sidebar", None)
-        cancel_button = getattr(sidebar, "import_cancel_btn", None)
-        if cancel_button is None or not isinstance(self.panel, QWidget):
-            return None
         self.presenter = OwnedOperationPresenter(
             self.panel,
-            cancel_button=cancel_button,
+            cancel_button=self.panel.sidebar.import_cancel_btn,
         )
         self.presenter.terminal.connect(self._handle_owned_operation_terminal)
         self.presenter.snapshot_updated.connect(
@@ -290,7 +272,7 @@ class ImportSurface:
         session = current_interaction_completion()
         if session is not None and session.is_terminal:
             return False
-        if isinstance(self.panel, QObject) and context_is_closing(self.panel):
+        if context_is_closing(self.panel):
             return False
         return loading is None or self.active_dialog(loading) is not None
 
@@ -315,16 +297,11 @@ class ImportSurface:
             )
 
     def bind_operation(self, operation_id: str, loading: LoadingSession | None) -> None:
-        presenter = self._ensure_presenter()
-        if presenter is not None:
-            presenter.bind(operation_id, stage="Preparing selected EEG data")
+        self._ensure_presenter().bind(operation_id, stage="Preparing selected EEG data")
         session = self.loading
         if session is not None and session is loading and session.dialog is not None:
             session.operation_id = operation_id
-            sidebar = getattr(self.panel, "sidebar", None)
-            cancel_button = getattr(sidebar, "import_cancel_btn", None)
-            if cancel_button is not None:
-                cancel_button.setVisible(False)
+            self.panel.sidebar.import_cancel_btn.setVisible(False)
             session.dialog.set_operation(operation_id)
 
     def _present_loading_operation_snapshot(

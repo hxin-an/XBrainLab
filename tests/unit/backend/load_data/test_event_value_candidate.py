@@ -9,6 +9,7 @@ import mne
 import numpy as np
 
 from tests.interpretation_choices import event_value_choice, mixed_bids_recording
+from tests.unit.backend.load_data.interpretation_fixtures import scan_fixture
 from XBrainLab.backend.load_data.candidate import (
     build_interpretation_candidate,
 )
@@ -18,7 +19,6 @@ from XBrainLab.backend.load_data.label_carriers import (
 from XBrainLab.backend.load_data.review import (
     validate_interpretation_candidate,
 )
-from XBrainLab.backend.load_data.scan import scan_source_path
 
 CHANNELS = (
     "name\ttype\tunits\tstatus\tstatus_description\n"
@@ -56,9 +56,7 @@ def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
 
 def _scan_mixed_events(tmp_path):
     bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
-    scan = scan_source_path(
-        scan_id="scan-1", source_path=str(bids_root), source_hint="bids"
-    )
+    scan = scan_fixture(source_path=str(bids_root), source_hint="bids")
     return scan, eeg, events
 
 
@@ -189,7 +187,7 @@ def test_multi_run_same_raw_value_keeps_distinct_confirmed_semantics(
         )
         eeg_files.append(eeg.resolve())
         event_files.append(events.resolve())
-    scan = scan_source_path(
+    scan = scan_fixture(
         scan_id="scan-runs",
         source_path=str(root),
         source_hint="bids",

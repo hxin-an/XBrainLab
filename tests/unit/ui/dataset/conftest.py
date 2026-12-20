@@ -24,7 +24,7 @@ from XBrainLab.ui.dialogs.dataset import (
 from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
-from .interpretation_support import _ImportPanel, _ImportWindow
+from .interpretation_support import _ImportWindow
 
 
 @pytest.fixture
@@ -100,17 +100,6 @@ def visible_import(import_window):
 
 
 @pytest.fixture
-def loading_import(import_window):
-    """The loading dialog owns progress when there is no sidebar presenter."""
-    panel = _ImportPanel(import_window.study)
-    import_window.setCentralWidget(panel)
-    import_window.show()
-    status = import_window.statusBar()
-    assert status is not None
-    return import_window, DatasetActionHandler(panel), status
-
-
-@pytest.fixture
 def reviewed_bids(tmp_path, review_service):
     """Review a small BrainVision recording with two distinct labeled samples."""
     from tests.integration.data_interpretation_support import (
@@ -128,9 +117,9 @@ def reviewed_bids(tmp_path, review_service):
 
 
 @pytest.fixture
-def pending_import(loading_import, monkeypatch):
+def pending_import(visible_import, monkeypatch):
     """Deliver worker callbacks manually and observe the real status bar."""
-    _window, handler, status = loading_import
+    _window, handler, status = visible_import
     statuses: list[str] = []
     status.messageChanged.connect(statuses.append)
     execute = MagicMock(return_value=True)
@@ -187,10 +176,10 @@ def rest_eeg(tmp_path):
 
 
 @pytest.fixture
-def handler(qtbot, review_service) -> DatasetActionHandler:
-    panel = _ImportPanel(review_service.study)
-    qtbot.addWidget(panel)
-    return DatasetActionHandler(panel)
+def handler(import_window) -> DatasetActionHandler:
+    panel = DatasetPanel(parent=import_window)
+    import_window.setCentralWidget(panel)
+    return panel.action_handler
 
 
 @pytest.fixture

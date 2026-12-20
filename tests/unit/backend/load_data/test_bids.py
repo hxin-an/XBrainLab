@@ -11,6 +11,7 @@ from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.load_data.interpretation_fixtures import (
     bids_interval_choices,
     eeg_signal,
+    scan_fixture,
     write_bids_run,
 )
 from XBrainLab.backend.application.data_interpretation_apply import (
@@ -27,14 +28,12 @@ from XBrainLab.backend.load_data.candidate import (
 )
 from XBrainLab.backend.load_data.label_carriers import review_label_carriers
 from XBrainLab.backend.load_data.review import validate_interpretation_candidate
-from XBrainLab.backend.load_data.scan import scan_source_path
 
 
 def _candidate_for_bids(
     root: Path, *, carrier_targets: dict[Path, Path] | None = None
 ) -> InterpretationCandidate:
-    scan = scan_source_path(
-        scan_id="scan-1",
+    scan = scan_fixture(
         source_path=str(root),
         source_hint="bids",
     )
@@ -66,7 +65,7 @@ def test_strict_bids_keeps_full_issue_evidence_but_bounds_blocker_text(
     eeg, events = write_bids_run(
         root, event_rows=[("0", "1", "left", "1")] * 31 + [("1", "1", "right", "2")]
     )
-    scan = scan_source_path(scan_id="scan", source_path=str(root), source_hint="bids")
+    scan = scan_fixture(scan_id="scan", source_path=str(root), source_hint="bids")
     plans, _, _ = review_label_carriers(
         [str(events)],
         {
