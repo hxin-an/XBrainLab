@@ -9,25 +9,23 @@ from PyQt6 import sip
 from PyQt6.QtCore import QMetaObject, QObject, Qt, QThread, pyqtSignal, pyqtSlot
 
 from tests.assistant_runtime import ready_local_runtime
+from tests.unit.ui.components.assistant_lifecycle import (
+    RecordingDispatcher as _Dispatcher,
+)
+from tests.unit.ui.components.assistant_lifecycle import (
+    RuntimeController,
+)
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
 )
 from XBrainLab.chat_contract import MAX_CHAT_MESSAGE_CONTENT_LENGTH
-from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationResolution,
-)
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantDebugToolRequest,
-    AssistantTurnRequest,
     AssistantTurnTerminal,
-)
-from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffResolution,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
@@ -460,17 +458,9 @@ def _terminal(
     return AssistantTurnTerminal(correlation=correlation, outcome=outcome)
 
 
-class _Controller(QObject):
-    runtime_state_changed = pyqtSignal(object)
+class _Controller(RuntimeController):
     processing_finished = pyqtSignal()
-    turn_finished = pyqtSignal(object)
     error_occurred = pyqtSignal(str)
-
-    closed = False
-
-    def close(self) -> bool:
-        self.closed = True
-        return True
 
     def initialize(self, _launch_spec: object) -> bool:
         return True
@@ -526,90 +516,6 @@ class _ControllerMissingTerminalSignal(QObject):
     runtime_state_changed = pyqtSignal(object)
 
     closed = False
-
-    def close(self) -> bool:
-        self.closed = True
-        return True
-
-
-class _Dispatcher(QObject):
-    _cleanup_finished = pyqtSignal(bool, str)
-    _turn_delivery_acknowledged = pyqtSignal(object)
-
-    @property
-    def cleanup_finished(self):
-        return self._cleanup_finished
-
-    @property
-    def turn_delivery_acknowledged(self):
-        return self._turn_delivery_acknowledged
-
-    def resolve_panel_navigation(self, request: object, *, success: bool) -> bool:
-        raise AssertionError(f"Unexpected panel navigation: {request!r} ({success=})")
-
-    def __init__(self, *, failure: str = "") -> None:
-        super().__init__()
-        self.failure = failure
-        self.bound_controller: object | None = None
-        self.bind_calls = 0
-        self.initialized = False
-        self.launch_specs: list[AssistantRuntimeLaunchSpec] = []
-        self.models: list[AssistantRuntimeLaunchSpec] = []
-        self.turn_requests: list[AssistantTurnRequest] = []
-        self.confirmation_resolutions: list[AgentConfirmationResolution] = []
-        self.handoff_resolutions: list[WorkflowUiHandoffResolution] = []
-        self.closed = False
-        self.stop_calls = 0
-        self.reset_calls = 0
-
-    def bind(self, controller: object) -> None:
-        if self.failure == "bind":
-            raise RuntimeError("bind failed")
-        self.bind_calls += 1
-        self.bound_controller = controller
-
-    def initialize(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool:
-        if self.failure == "initialize":
-            raise RuntimeError("initialize failed")
-        self.initialized = True
-        self.launch_specs.append(launch_spec)
-        return True
-
-    def set_model(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool:
-        self.models.append(launch_spec)
-        return True
-
-    @property
-    def submissions(self) -> list[str]:
-        return [request.text for request in self.turn_requests]
-
-    def submit(self, request: AssistantTurnRequest) -> bool:
-        assert isinstance(request, AssistantTurnRequest)
-        self.turn_requests.append(request)
-        return self.failure != "submit"
-
-    def stop(self) -> bool:
-        self.stop_calls += 1
-        return True
-
-    def reset(self) -> bool:
-        self.reset_calls += 1
-        return True
-
-    def confirm(self, resolution: AgentConfirmationResolution) -> bool:
-        self.confirmation_resolutions.append(resolution)
-        return True
-
-    def resolve_ui_handoff(
-        self,
-        resolution: WorkflowUiHandoffResolution,
-    ) -> bool:
-        self.handoff_resolutions.append(resolution)
-        return True
-
-    def debug(self, request: AssistantDebugToolRequest) -> bool:
-        del request
-        return True
 
     def close(self) -> bool:
         self.closed = True
@@ -712,7 +618,6 @@ def test_lifecycle_owns_start_snapshot_dispatch_and_shutdown(qtbot) -> None:
     assert dispatcher.submissions == []
     assert created == [controller]
     assert dispatcher.bound_controller is controller
-    assert dispatcher.initialized is True
     assert len(dispatcher.launch_specs) == 1
     launch_spec = dispatcher.launch_specs[0]
     assert launch_spec.model_id == LLMConfig.default_local_model_id()
@@ -762,7 +667,6 @@ def test_diagnostic_start_binds_tools_without_loading_a_model(qtbot) -> None:
         selection_detail="Tool diagnostics ready without a generation model.",
     )
     assert dispatcher.bound_controller is controller
-    assert dispatcher.initialized is False
     assert dispatcher.launch_specs == []
 
     normal_turn = lifecycle.submit("this must not invoke generation")
@@ -880,11 +784,11 @@ def test_reset_is_rejected_until_active_turn_reaches_its_terminal_signal(
     blocked = lifecycle.reset_conversation()
 
     assert blocked.status is RuntimeCommandAdmissionStatus.BUSY
-    assert dispatcher.reset_calls == 0
+    assert dispatcher.calls.count("reset_conversation") == 0
 
     controller.turn_finished.emit(_terminal(turn))
     assert lifecycle.reset_conversation().accepted is True
-    assert dispatcher.reset_calls == 1
+    assert dispatcher.calls.count("reset_conversation") == 1
 
 
 def test_model_switch_is_rejected_while_a_turn_is_active(
@@ -920,24 +824,25 @@ def test_invalid_submit_is_rejected_before_turn_reservation_or_dispatch(
     assert dispatcher.turn_requests == []
 
 
-def test_cancel_keeps_turn_reserved_until_terminal_processing_finished(
-    ready_runtime,
-) -> None:
+@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
+def test_turn_stays_busy_until_correlated_terminal(ready_runtime, outcome):
     lifecycle, controller, dispatcher = ready_runtime
-
-    turn = lifecycle.submit("cancel me")
+    turn = lifecycle.submit("active request")
     assert turn.accepted
     assert turn.turn_id is not None
-    lifecycle.stop_generation()
+    if outcome == "cancelled":
+        lifecycle.stop_generation()
+        assert dispatcher.calls.count("stop_generation") == 1
+    else:
+        controller.error_occurred.emit("generation failed")
 
-    assert dispatcher.stop_calls == 1
-    assert lifecycle.turn_in_flight is True
-    assert lifecycle.submit("too soon").status is RuntimeCommandAdmissionStatus.BUSY
-
-    controller.turn_finished.emit(_terminal(turn, outcome="cancelled"))
-
-    assert lifecycle.turn_in_flight is False
-    assert lifecycle.submit("after cancel").accepted
+    assert lifecycle.turn_in_flight
+    assert (
+        lifecycle.submit("before terminal").status is RuntimeCommandAdmissionStatus.BUSY
+    )
+    controller.turn_finished.emit(_terminal(turn, outcome=outcome))
+    assert not lifecycle.turn_in_flight
+    assert lifecycle.submit("after terminal").accepted
 
 
 def test_stop_reaches_active_turn_after_runtime_phase_becomes_failed(
@@ -951,7 +856,7 @@ def test_stop_reaches_active_turn_after_runtime_phase_becomes_failed(
 
     lifecycle.stop_generation()
 
-    assert dispatcher.stop_calls == 1
+    assert dispatcher.calls.count("stop_generation") == 1
     assert lifecycle.turn_in_flight is True
     controller.turn_finished.emit(_terminal(turn, outcome="cancelled"))
     assert lifecycle.turn_in_flight is False
@@ -988,40 +893,6 @@ def test_interaction_resolution_rejection_is_typed_after_runtime_close(
 
     assert result.status is RuntimeCommandAdmissionStatus.REJECTED
     assert "closed" in result.message.lower()
-
-
-def test_error_signal_waits_for_terminal_finish_before_releasing_turn(
-    ready_runtime,
-) -> None:
-    lifecycle, controller, _ = ready_runtime
-
-    turn = lifecycle.submit("failing request")
-    assert turn.accepted
-    assert turn.turn_id is not None
-    controller.error_occurred.emit("generation failed")
-
-    assert lifecycle.turn_in_flight is True
-    assert lifecycle.submit("before terminal").status is (
-        RuntimeCommandAdmissionStatus.BUSY
-    )
-
-    controller.turn_finished.emit(_terminal(turn, outcome="failed"))
-
-    assert lifecycle.turn_in_flight is False
-    assert lifecycle.submit("after error").accepted
-
-
-def test_failed_transport_admission_releases_reserved_turn() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher(failure="submit")
-    lifecycle = _lifecycle(controller, dispatcher)
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
-
-    admission = lifecycle.submit("cannot queue")
-
-    assert admission.status is RuntimeCommandAdmissionStatus.REJECTED
-    assert lifecycle.turn_in_flight is False
 
 
 def test_close_preserves_turn_until_typed_shutdown_terminal() -> None:
@@ -1534,22 +1405,21 @@ def test_start_rolls_back_factory_failure_and_can_retry(qtbot) -> None:
     assert created == [controller]
 
 
-def test_start_rolls_back_bind_failure_without_publishing_controller(qtbot) -> None:
-    del qtbot
+@pytest.mark.parametrize("failure", ["bind", "initialize"])
+def test_start_rolls_back_through_the_current_owner(failure):
     controller = _Controller()
-    dispatcher = _Dispatcher(failure="bind")
-    created: list[object] = []
+    dispatcher = _Dispatcher(failure=failure)
+    created = []
     lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.controller_created.connect(created.append)
 
-    assert lifecycle.start() is False
-
+    assert not lifecycle.start()
     assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
     assert lifecycle.controller is None
-    assert lifecycle.initialized is False
-    assert controller.closed is True
-    assert dispatcher.closed is False
+    assert not lifecycle.initialized
     assert created == []
+    assert dispatcher.closed is (failure == "initialize")
+    assert controller.closed
 
 
 def test_restart_unbound_cleanup_failure_is_retryable_without_replacement(qtbot):
@@ -1595,25 +1465,6 @@ def test_restart_unbound_cleanup_failure_is_retryable_without_replacement(qtbot)
     finally:
         old.allow_close = True
         lifecycle.close()
-
-
-def test_start_rolls_back_initialize_failure_and_closes_bound_dispatcher(
-    qtbot,
-) -> None:
-    del qtbot
-    controller = _Controller()
-    dispatcher = _Dispatcher(failure="initialize")
-    created: list[object] = []
-    lifecycle = _lifecycle(controller, dispatcher)
-    lifecycle.controller_created.connect(created.append)
-
-    assert lifecycle.start() is False
-
-    assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
-    assert lifecycle.controller is None
-    assert lifecycle.initialized is False
-    assert dispatcher.closed is True
-    assert created == []
 
 
 def test_failed_start_retains_controller_until_rollback_cleanup_succeeds(
