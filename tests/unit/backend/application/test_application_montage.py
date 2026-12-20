@@ -405,14 +405,12 @@ def test_restore_bids_accepts_complete_retained_topographic_geometry() -> None:
     assert effective.channel_names == request.channel_names
 
 
-def test_apply_montage_malformed_epoch_keeps_existing_layout_atomic() -> None:
-    study = Study()
-    study.data_manager.loaded_data_list = [
-        _minimal_raw(Path("run.fif"), channel_names=("C3", "C4"))
-    ]
+@pytest.mark.parametrize("shape", [(2, 10), (2, 1, 10), (2, 3, 10)])
+def test_apply_montage_checks_epoch_axis_before_changing_layout(shape) -> None:
+    study = _three_channel_study()
     epoch = Epochs([])
-    epoch.ch_names = ["C3", "C4"]
-    epoch.data = np.zeros((2, 10))
+    epoch.ch_names = ["C3", "Cz", "C4"]
+    epoch.data = np.zeros(shape)
     study.data_manager.epoch_data = epoch
     service = ApplicationService(study)
     service.bids_montage_preparation.select_manual(
@@ -425,11 +423,19 @@ def test_apply_montage_malformed_epoch_keeps_existing_layout_atomic() -> None:
     )
 
     result = service.execute(
-        ApplyMontageCommand(channels=["C4"], positions=[(0.1, 0.2, 0.3)])
+        ApplyMontageCommand(
+            montage_name="replacement",
+            channels=["C3", "Cz", "C4"],
+            positions=[(-0.07, 0, 0), (0, 0.07, 0), (0.07, 0, 0)],
+        )
     )
 
-    assert result.failed is True
-    assert service.bids_montage_preparation.effective_montage().name == "existing"
+    layout = service.bids_montage_preparation.effective_montage()
+    assert layout is not None
+    if shape == (2, 3, 10):
+        assert result.ok and layout.name == "replacement"
+    else:
+        assert result.failed and layout.name == "existing"
 
 
 @pytest.mark.parametrize(
