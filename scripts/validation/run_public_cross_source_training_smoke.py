@@ -159,10 +159,12 @@ def _require_supervised_epoch_block(
 ) -> str:
     if "expected_epoch_block" not in fixture or "boundary_reason" not in fixture:
         raise ValueError("boundary fixture must define its expected block and reason")
-    if result.ok:
+    if not result.failed or result.state.epoch.available is not False:
         raise RuntimeError(
             "boundary fixture unexpectedly admitted supervised EEG epoch creation"
         )
+    if result.state.interpretation.class_map != fixture["class_map"]:
+        raise RuntimeError("boundary fixture lost its reviewed class mapping")
     if fixture["expected_epoch_block"] not in result.message:
         raise RuntimeError(
             f"boundary fixture was blocked for an unexpected reason: {result.message}"
@@ -258,10 +260,10 @@ def _reviewed_candidate_id(
     return candidate_id
 
 
-def preprocess_public_epoch(
+def _preprocess(
     service: ApplicationService,
     fixture: PublicTrainingFixture,
-) -> tuple[CommandResult, CommandResult]:
+) -> CommandResult:
     """Normalization is deferred. The epoch command may intentionally be rejected."""
     _run(
         service,
@@ -273,25 +275,51 @@ def preprocess_public_epoch(
         service,
         PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z score"),
     )
-    epoch = service.execute(
+    diagnostics = normalized.diagnostics
+    if (
+        diagnostics["normalization_scope"] != "per_epoch_per_channel"
+        or diagnostics["raw_requests_deferred"] != 1
+    ):
+        raise RuntimeError("normalization must be deferred for one recording")
+    if (
+        "split_ratio" in fixture
+        and diagnostics["recording_statistics_used"] is not False
+    ):
+        raise RuntimeError("training normalization used recording statistics")
+    return service.execute(
         CreateEpochCommand(
             t_min=fixture["tmin"],
             t_max=fixture["tmax"],
             event_ids=fixture["epoch_event_ids"],
         )
     )
-    return normalized, epoch
 
 
-def train_public_epoch(
+def _train(
     service: ApplicationService,
+    fixture: PublicTrainingFixture,
     epoch: CommandResult,
-    split_ratio: float,
     output_root: Path,
-) -> tuple[CommandResult, CommandResult]:
-    """Run the same one-epoch CPU protocol for the CLI and integration assertions."""
+) -> tuple[CommandResult, int]:
+    """Validate epoch semantics before running one CPU epoch."""
     if not epoch.ok:
         raise RuntimeError(epoch.message)
+    if (
+        epoch.diagnostics["deferred_normalization_applied_count"] != 1
+        or epoch.diagnostics["recording_statistics_used"] is not False
+    ):
+        raise RuntimeError(
+            "expected per-epoch normalization without recording statistics"
+        )
+    expected = [fixture["class_map"][name] for name in fixture["epoch_event_ids"]]
+    state = epoch.state.epoch
+    if state.event_names != expected or state.event_ids != {
+        name: index for index, name in enumerate(expected)
+    }:
+        raise RuntimeError("epoched labels differ from the reviewed event order")
+    if state.epoch_count is None or state.epoch_count <= 0:
+        raise RuntimeError("training fixture produced no epochs")
+    split_ratio = fixture["split_ratio"]
     split = _run(
         service,
         SaveDatasetSplitCommand(
@@ -301,8 +329,11 @@ def train_public_epoch(
             training_mode="individual",
         ),
     )
-    if not split.state.dataset.split_spec_saved:
-        raise RuntimeError("data splitting specification was not saved")
+    if (
+        split.state.dataset.split_spec_saved is not True
+        or split.state.dataset.available is not False
+    ):
+        raise RuntimeError("expected a saved split pending materialization")
     _run(service, ConfigureTrainingCommand(model_name="EEGNet"))
     _run(
         service,
@@ -318,7 +349,8 @@ def train_public_epoch(
     )
     if not service.get_capabilities().get(CommandName.TRAIN).available:
         raise RuntimeError("training unavailable after model and options configuration")
-    return split, _run(service, TrainCommand(confirmed=True, interactive=False))
+    trained = _run(service, TrainCommand(confirmed=True, interactive=False))
+    return trained, state.epoch_count
 
 
 def run_fixture_smoke(fixture: PublicTrainingFixture, repo_root: Path) -> SmokeResult:
@@ -349,13 +381,11 @@ def run_fixture_smoke(fixture: PublicTrainingFixture, repo_root: Path) -> SmokeR
             output_root = Path(
                 tempfile.mkdtemp(prefix=f"{fixture['name']}-", dir=validation_root)
             )
-        _, epoch_result = preprocess_public_epoch(service, fixture)
+        epoch_result = _preprocess(service, fixture)
         if output_root is not None:
-            _, train_result = train_public_epoch(
-                service, epoch_result, fixture.get("split_ratio", 0.2), output_root
-            )
+            train_result, epochs = _train(service, fixture, epoch_result, output_root)
             result.dataset_count = int(train_result.state.dataset.count or 0)
-            verify_public_training(service, train_result, output_root)
+            _verify_training(service, train_result, epochs, output_root)
             result.artifacts_reloaded = True
             result.message = "one-epoch CPU smoke and safe artifact reload passed"
         else:
@@ -387,18 +417,42 @@ def run_fixture_smoke(fixture: PublicTrainingFixture, repo_root: Path) -> SmokeR
     return result
 
 
-def verify_public_training(
-    service: ApplicationService, train_result: CommandResult, output_root: Path
-) -> CommandResult:
-    """Read back the first training record and the persisted files."""
-    if (train_result.state.dataset.count or 0) <= 0:
-        raise RuntimeError("training preparation produced no datasets")
-    if train_result.state.training.run_count <= 0:
-        raise RuntimeError("training produced no trainer")
+def _verify_training(
+    service: ApplicationService, result: CommandResult, epochs: int, output_root: Path
+) -> None:
+    """Require one audited partition, a finished run and readable artifacts."""
+    dataset, training = result.state.dataset, result.state.training
+    if dataset.available is not True or dataset.count != 1:
+        raise RuntimeError("training did not materialize one dataset")
+    if result.diagnostics["split_preparation"]["split_audit"] != {
+        "ok": True,
+        "dataset_count": 1,
+        "issues": [],
+        "truncated_issue_count": 0,
+    }:
+        raise RuntimeError("training split failed its audit")
+    counts = [
+        dataset.active_split_summary[k]
+        for k in ("train_count", "val_count", "test_count")
+    ]
+    if min(counts) <= 0 or sum(counts) != epochs:
+        raise RuntimeError("training split lost epochs or has an empty partition")
+    if (
+        not training.plan_count
+        == training.run_count
+        == training.finished_run_count
+        == 1
+    ):
+        raise RuntimeError("expected one training plan with one finished run")
     history = _run(service, QueryStateCommand(query="training_history"))
     rows = history.diagnostics.get("rows")
-    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-        raise RuntimeError("training history did not include a run record")
+    if (
+        history.diagnostics["row_count"] != 1
+        or not isinstance(rows, list)
+        or len(rows) != 1
+        or not isinstance(rows[0], dict)
+    ):
+        raise RuntimeError("training history did not include exactly one run record")
     metrics = rows[0].get("metrics")
     train_metrics = metrics.get("train") if isinstance(metrics, dict) else None
     if not isinstance(train_metrics, dict) or (
@@ -406,7 +460,6 @@ def verify_public_training(
     ):
         raise RuntimeError("training record missing loss/acc metrics")
     verify_real_training_artifacts(output_root)
-    return history
 
 
 def build_snapshot(repo_root: Path = ROOT) -> dict[str, Any]:

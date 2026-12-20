@@ -35,7 +35,7 @@ def test_ci_has_required_public_dataset_gate() -> None:
         "tests/integration/ui/test_data_import_wizard_format_matrix.py -q" in workflow
     )
     assert (
-        "tests/integration/pipeline/test_public_cross_source_training_smoke.py"
+        "tests/integration/pipeline/test_public_cross_source_training_smoke.py::test_verified_public_fixture_facts"
         in workflow
     )
     assert workflow.count("scripts.dev.run_required_pytest_gate") == 2
