@@ -62,9 +62,12 @@ def capture_modal_alerts():
 
 
 @contextmanager
-def answer_dialogs(*steps, expected_result=QDialog.DialogCode.Accepted):
+def answer_dialogs(
+    *steps, expected_result=QDialog.DialogCode.Accepted, timeout_ms=15_000
+):
     """Drive real exec loops, including the split preview nested in step one."""
     pending = list(steps)
+    answering: list[QDialog] = []
     errors = []
     timer = QTimer()
     timer.setSingleShot(True)
@@ -73,10 +76,16 @@ def answer_dialogs(*steps, expected_result=QDialog.DialogCode.Accepted):
     def advance():
         dialog = visible_modal_dialog()
         kind, respond = pending[0]
-        if not isinstance(dialog, QDialog) or not isinstance(dialog, kind):
+        # Capture can pump events mid-answer. Only a different dialog can be nested.
+        if (
+            not isinstance(dialog, QDialog)
+            or not isinstance(dialog, kind)
+            or any(dialog is active for active in answering)
+        ):
             timer.start(10)
             return
         pending.pop(0)
+        answering.append(dialog)
         if pending:
             timer.start(10)
         try:
@@ -85,6 +94,8 @@ def answer_dialogs(*steps, expected_result=QDialog.DialogCode.Accepted):
         except (Exception, pytest.fail.Exception) as exc:
             errors.append(exc)
             dialog.reject()
+        finally:
+            answering.pop()
 
     def abort():
         dialog = visible_modal_dialog()
@@ -99,7 +110,7 @@ def answer_dialogs(*steps, expected_result=QDialog.DialogCode.Accepted):
     timer.timeout.connect(advance)
     watchdog.timeout.connect(abort)
     timer.start(10)
-    watchdog.start(15000)
+    watchdog.start(timeout_ms)
     try:
         yield
     finally:

@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 from PyQt6 import QtWidgets
 
+from tests.integration.ui.modal_helpers import answer_dialogs
+from tests.unit.ui.dialogs.dataset.import_wizard.controls import _show_step
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     ChangedState,
@@ -37,8 +39,8 @@ from XBrainLab.backend.load_data.recipe import (
 from XBrainLab.ui import application_capabilities
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
-from XBrainLab.ui.dialogs.dataset import (
-    data_interpretation_preview_dialog,
+from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
+    DataInterpretationPreviewDialog,
 )
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionStatus,
@@ -56,7 +58,6 @@ from .interpretation_support import (
     _review_publication,
     _save_reviewed_recipe,
     _success_result,
-    _use_preview_dialog,
 )
 
 
@@ -275,13 +276,13 @@ def test_reload_recipe_resumes_once_after_worker_finishes(
 
 
 @contextmanager
-def _reloaded_recipe(qtbot, monkeypatch, path, dialog_type):
+def _reloaded_recipe(qtbot, monkeypatch, path, *responses):
     """Load a recipe in the real dataset panel, closing its runtime on every exit."""
     from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
 
     host, panel, runtime = build_dataset_panel(qtbot)
-    with closing(runtime):
-        _use_preview_dialog(monkeypatch, dialog_type)
+    steps = [(DataInterpretationPreviewDialog, respond) for respond in responses]
+    with closing(runtime), answer_dialogs(*steps, expected_result=None):
         monkeypatch.setattr(
             QtWidgets.QFileDialog, "getOpenFileName", lambda *_: (str(path), "")
         )
@@ -290,7 +291,7 @@ def _reloaded_recipe(qtbot, monkeypatch, path, dialog_type):
 
 
 def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
-    qtbot, monkeypatch, tmp_path: Path, rest_eeg
+    qtbot, monkeypatch, tmp_path: Path, rest_eeg, allow_real_modals
 ) -> None:
     eeg = rest_eeg
     source = eeg.parent
@@ -308,27 +309,25 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
         ],
         skip_labels=True,
     ).write_json(str(recipe_path))
-    reviews = []
+    scans = []
 
-    class Review(data_interpretation_preview_dialog.DataInterpretationPreviewDialog):
-        def exec(self) -> int:
-            step = self._step_titles[self.step_stack.currentIndex()]
-            reviews.append((step, self.scan_result))
-            if len(reviews) == 1:
-                self._go_to_step(self._step_titles.index("Load Labels"))
-                self.labels.skip_labels_btn.click()
-            else:
-                self.reject()
-            return self.result()
+    def restore(dialog):
+        scans.append(dialog.scan_result)
+        assert not dialog.scan_result["label_carriers"]
+        _show_step(dialog, "Load Labels")
+        dialog.labels.skip_labels_btn.click()
 
-    with _reloaded_recipe(qtbot, monkeypatch, recipe_path, Review) as (host, runtime):
-        qtbot.waitUntil(lambda: len(reviews) == 2, timeout=5000)
+    def decline(dialog):
+        assert dialog._step_titles[dialog.step_stack.currentIndex()] == "Load Labels"
+        assert dialog.scan_result["scan_id"] != scans[0]["scan_id"]
+        scans.append(dialog.scan_result)
+        dialog.reject()
 
-        assert len(reviews) == 2
-        (_, skipped_scan), (step, restored_scan) = reviews
-        assert skipped_scan["label_carriers"] == []
-        assert restored_scan["scan_id"] != skipped_scan["scan_id"]
-        assert step == "Load Labels"
+    with _reloaded_recipe(qtbot, monkeypatch, recipe_path, restore, decline) as (
+        host,
+        runtime,
+    ):
+        qtbot.waitUntil(lambda: len(scans) == 2, timeout=5000)
         restored = runtime.get_interpretation_review()
         assert restored["choices"]["recipe_id"] == "rest-recipe"
         assert restored["choices"]["selected_eeg_files"] == [str(eeg)]
@@ -340,7 +339,7 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
 
 
 def test_same_named_recordings_keep_independent_subjects_through_review_and_recipe(
-    qtbot, monkeypatch, tmp_path
+    qtbot, monkeypatch, tmp_path, allow_real_modals
 ):
     from XBrainLab import Session
 
@@ -379,32 +378,41 @@ def test_same_named_recordings_keep_independent_subjects_through_review_and_reci
         metadata=metadata,
     ).write_json(str(recipe))
 
-    observed = []
+    def edit_subject(dialog):
+        _show_step(dialog, "Review Metadata")
+        rows = [
+            dialog.file_tree.topLevelItem(i)
+            for i in range(dialog.file_tree.topLevelItemCount())
+        ]
+        assert [row.text(0) for row in rows] == ["rest_raw.fif"] * 2
+        assert sorted(row.text(1) for row in rows) == ["first", "second"]
+        for row in rows:
+            if row.text(1) == "second":
+                row.setText(1, "updated")
+        _show_step(dialog, "Review and Import")
+        dialog.review.save_recipe_check.setChecked(False)
+        dialog.apply_button.click()
 
-    class Review(data_interpretation_preview_dialog.DataInterpretationPreviewDialog):
-        def exec(self):
-            self._go_to_step(self._step_titles.index("Review Metadata"))
-            subjects = []
-            for i in range(self.file_tree.topLevelItemCount()):
-                row = self.file_tree.topLevelItem(i)
-                assert row is not None
-                assert row.text(0) == "rest_raw.fif"
-                subjects.append(row.text(1))
-                if row.text(1) == "second":
-                    row.setText(1, "updated")
-            observed.append(subjects)
-            self._go_to_step(self._step_titles.index("Review and Import"))
-            self.review.save_recipe_check.setChecked(False)
-            self.apply_button.click()
-            return self.result()
+    def confirm_edited(dialog):
+        assert not host.study.loaded_data_list
+        assert dialog._initial_step == "Review and Import"
+        assert sorted(dialog.file_tree.topLevelItem(i).text(1) for i in range(2)) == [
+            "first",
+            "updated",
+        ]
+        _show_step(dialog, "Review and Import")
+        dialog.review.save_recipe_check.setChecked(False)
+        dialog.apply_button.click()
 
-    with _reloaded_recipe(qtbot, monkeypatch, recipe, Review) as (host, runtime):
+    with _reloaded_recipe(qtbot, monkeypatch, recipe, edit_subject, confirm_edited) as (
+        host,
+        runtime,
+    ):
         qtbot.waitUntil(
             lambda: len(host.study.loaded_data_list) == 2
             and application_command_registry().active_count(host.dataset_panel) == 0,
             timeout=7000,
         )
-        assert sorted(observed[0]) == ["first", "second"]
         assert {raw.get_subject_name() for raw in host.study.loaded_data_list} == {
             "first",
             "updated",
@@ -432,7 +440,7 @@ def test_same_named_recordings_keep_independent_subjects_through_review_and_reci
 
 @pytest.mark.parametrize("accept_replacement", [False, True])
 def test_recipe_remap_requires_review_of_replacement_before_import(
-    qtbot, monkeypatch, tmp_path, rest_eeg, accept_replacement
+    qtbot, monkeypatch, tmp_path, rest_eeg, accept_replacement, allow_real_modals
 ):
     eeg = rest_eeg
     source = eeg.parent
@@ -449,37 +457,35 @@ def test_recipe_remap_requires_review_of_replacement_before_import(
 
     reviews = []
 
-    class Review(data_interpretation_preview_dialog.DataInterpretationPreviewDialog):
-        def exec(self):
-            reviews.append(self.decision)
-            if len(reviews) == 1:
-                self._go_to_step(self._step_titles.index("Review and Import"))
-                selector = next(iter(self.review._eeg_file_remap_widgets.values()))
-                assert Path(selector.currentData()) == eeg
-                assert self.apply_button.text() == "Apply Remap"
-                assert self.apply_button.isEnabled()
-                self.apply_button.click()
-            else:
-                assert (
-                    self._step_titles[self.step_stack.currentIndex()]
-                    == "Review and Import"
-                )
-                assert not host.study.loaded_data_list
-                assert self.preview["selected_eeg_files"] == [str(eeg)]
-                if accept_replacement:
-                    assert self.apply_button.isEnabled()
-                    self.apply_button.click()
-                else:
-                    self.reject()
-            return self.result()
+    def remap(dialog):
+        reviews.append(dialog.decision)
+        _show_step(dialog, "Review and Import")
+        selector = next(iter(dialog.review._eeg_file_remap_widgets.values()))
+        assert Path(selector.currentData()) == eeg
+        assert dialog.apply_button.text() == "Apply Remap"
+        assert dialog.apply_button.isEnabled()
+        dialog.apply_button.click()
 
-    with _reloaded_recipe(qtbot, monkeypatch, recipe, Review) as (host, runtime):
-        qtbot.waitUntil(
-            lambda: len(reviews) >= 2 or bool(host.study.loaded_data_list), timeout=5000
+    def verify(dialog):
+        reviews.append(dialog.decision)
+        assert (
+            dialog._step_titles[dialog.step_stack.currentIndex()] == "Review and Import"
         )
-        assert len(reviews) == 2
-        assert reviews[0] == "blocked"
-        assert reviews[1] in {"safe", "needs_confirmation"}
+        assert not host.study.loaded_data_list
+        assert dialog.preview["selected_eeg_files"] == [str(eeg)]
+        if accept_replacement:
+            assert dialog.apply_button.isEnabled()
+            dialog.apply_button.click()
+        else:
+            dialog.reject()
+
+    with _reloaded_recipe(qtbot, monkeypatch, recipe, remap, verify) as (host, runtime):
+        qtbot.waitUntil(
+            lambda: len(reviews) == 2 or bool(host.study.loaded_data_list), timeout=5000
+        )
+        blocked, fresh = reviews
+        assert blocked == "blocked"
+        assert fresh in {"safe", "needs_confirmation"}
         if accept_replacement:
             qtbot.waitUntil(lambda: bool(host.study.loaded_data_list), timeout=5000)
             assert [

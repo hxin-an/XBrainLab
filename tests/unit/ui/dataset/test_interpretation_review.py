@@ -11,7 +11,6 @@ from weakref import ref
 
 import pytest
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QDialog
 
 from XBrainLab.backend.application import (
     ErrorType,
@@ -24,6 +23,9 @@ from XBrainLab.backend.application.view_publication import (
 )
 from XBrainLab.ui import application_capabilities
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
+from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
+    DataInterpretationPreviewDialog,
+)
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionStatus,
     InteractionOutcome,
@@ -255,14 +257,12 @@ def test_review_continuation_survives_gc_before_deferred_delete(
 ) -> None:
     """GC must not disconnect an accepted wizard's pending continuation."""
     events: list[str] = []
-    dialogs: list[ref[QDialog]] = []
+    dialogs: list[ref[DataInterpretationPreviewDialog]] = []
 
-    class _Dialog(QDialog):
-        def __init__(self, parent, **_kwargs) -> None:
-            super().__init__(parent)
-            # Real wizard widgets/slots form Python cycles too. Do not retain
-            # this wrapper in the test: that hid the production failure.
-            self._cycle = [self]
+    class _Dialog(DataInterpretationPreviewDialog):
+        def __init__(self, parent, **kwargs) -> None:
+            super().__init__(parent, **kwargs)
+            # Retain only a weak reference to the real wizard and its signal cycles.
             dialogs.append(ref(self))
             self.destroyed.connect(lambda: events.append("destroyed"))
             QTimer.singleShot(0, self.accept if accepted else self.reject)

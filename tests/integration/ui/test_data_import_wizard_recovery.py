@@ -7,9 +7,9 @@ import time
 from pathlib import Path
 from threading import Event
 from typing import Any
+from weakref import ref
 
 import pytest
-from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
     QComboBox,
     QLabel,
@@ -29,7 +29,7 @@ from tests.integration.ui.data_import_wizard_harness import (
     capture_teacher_ui,
     left_click,
 )
-from tests.integration.ui.modal_helpers import visible_modal_dialog
+from tests.integration.ui.modal_helpers import answer_dialogs, visible_modal_dialog
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
@@ -62,35 +62,30 @@ pytestmark = [
 ]
 
 
-def _block_first_apply_raw_load(service, monkeypatch):
-    """Pause the first detached Raw prepare at the real loader boundary.
+@pytest.fixture
+def pause_read(monkeypatch):
+    """Release one in-flight read after cancellation and still run the real reader."""
+    entered, release, finished = Event(), Event(), Event()
 
-    Cancellation wins while the production factory call is active.  Releasing
-    the barrier still executes the original MNE/BrainVision loader so this
-    test proves that a late native result is discarded rather than committed.
-    The retry then uses the same production loader again for the same source.
-    """
-    load_started = Event()
-    release_load = Event()
-    real_load_finished = Event()
-    original_reader = service.dataset._read_recording
-    should_block = True
+    def pause(owner, name, *, when=None):
+        read = getattr(owner, name)
 
-    def load(path: str):
-        nonlocal should_block
-        if should_block:
-            should_block = False
-            load_started.set()
-            if not release_load.wait(timeout=20.0):
-                raise TimeoutError("Timed out waiting to release BIDS Raw load.")
+        def delayed(*args, **kwargs):
+            if entered.is_set() or (when is not None and not when(*args, **kwargs)):
+                return read(*args, **kwargs)
+            entered.set()
+            if not release.wait(timeout=20):
+                raise TimeoutError(f"Timed out waiting to release {name}")
             try:
-                return original_reader(path)
+                return read(*args, **kwargs)
             finally:
-                real_load_finished.set()
-        return original_reader(path)
+                finished.set()
 
-    monkeypatch.setattr(service.dataset, "_read_recording", load)
-    return load_started, release_load, real_load_finished
+        monkeypatch.setattr(owner, name, delayed)
+        return entered, release, finished
+
+    yield pause
+    release.set()
 
 
 def _observe_real_apply(monkeypatch, service):
@@ -135,16 +130,15 @@ def _wait_for_cancel(qtbot, service, operation_id):
 def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
+    pause_read,
 ) -> None:
     """The real BIDS Apply Cancel preserves and reopens its exact review."""
     _choose_public_bids(monkeypatch)
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
-    load_started, release_load, real_load_finished = _block_first_apply_raw_load(
-        service, monkeypatch
+    load_started, release_load, real_load_finished = pause_read(
+        service.dataset, "_read_recording"
     )
-    request.addfinalizer(release_load.set)
     driver = _WizardDriver(
         resolve_bids_values=True,
         source_picker="folder",
@@ -170,44 +164,38 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
         "cancelling",
     }
 
-    reopened_identities: list[dict[str, Any]] = []
     submitted = _observe_real_apply(monkeypatch, service)
-    reopened_classes = []
-    retry_timer = QTimer()
-    request.addfinalizer(retry_timer.stop)
+    reopened = []
 
-    def _accept_reopened_review() -> None:
-        modal = visible_modal_dialog()
-        if not isinstance(modal, DataInterpretationPreviewDialog):
-            return
-        reopened_identities.append(
-            {
-                "scan_id": modal.scan_result["scan_id"],
-                "candidate_id": modal.validation_decision["candidate_id"],
-                "preview_id": modal.preview["preview_id"],
-            }
-        )
+    def accept_reopened_review(modal):
+        identity = {
+            "scan_id": modal.scan_result["scan_id"],
+            "candidate_id": modal.validation_decision["candidate_id"],
+            "preview_id": modal.preview["preview_id"],
+        }
+        reopened.append(identity)
         editor = modal.match.event_value_editor
         assert editor is not None
-        reopened_classes.append(_event_class_controls(editor)["show_stimulus"][:2])
+        assert _event_class_controls(editor)["show_stimulus"][:2] == (
+            "class",
+            "show stimulus",
+        )
         assert modal.apply_button.isEnabled()
         left_click(modal.apply_button)
-        retry_timer.stop()
 
-    retry_timer.timeout.connect(_accept_reopened_review)
-    retry_timer.start(10)
-    cancel_started_at = time.monotonic()
-    left_click(panel.sidebar.import_cancel_btn)
-    assert time.monotonic() - cancel_started_at <= 0.1
-    release_load.set()
-    qtbot.waitUntil(real_load_finished.is_set, timeout=20_000)
-    _wait_for_cancel(qtbot, service, cancelled_operation_id)
-    qtbot.waitUntil(
-        lambda: bool(reopened_identities),
-        timeout=20_000,
-    )
-    assert reopened_identities == [expected_identity]
-    assert reopened_classes == [("class", "show stimulus")]
+    with answer_dialogs(
+        (DataInterpretationPreviewDialog, accept_reopened_review),
+        expected_result=None,
+        timeout_ms=60_000,
+    ):
+        cancel_started_at = time.monotonic()
+        left_click(panel.sidebar.import_cancel_btn)
+        assert time.monotonic() - cancel_started_at <= 0.1
+        release_load.set()
+        qtbot.waitUntil(real_load_finished.is_set, timeout=20_000)
+        _wait_for_cancel(qtbot, service, cancelled_operation_id)
+        qtbot.waitUntil(lambda: bool(reopened), timeout=20_000)
+    assert reopened == [expected_identity]
     assert runtime.get_view_publication() == before
     assert runtime.get_interpretation_review() == review_before
     assert host.study.loaded_data_list == []
@@ -240,15 +228,11 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
 def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
+    pause_read,
     cancelled_phase: str,
 ) -> None:
     """Cancel before or after Preview publication, then confirm a fresh review."""
     _choose_public_bids(monkeypatch)
-    revalidation_started = Event()
-    release_revalidation = Event()
-    request.addfinalizer(release_revalidation.set)
-
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     target = (
@@ -256,19 +240,10 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
         if cancelled_phase == "preview"
         else ValidateInterpretationCommand
     )
-    prepare = service.interpretation.prepare_interpretation_discovery
-
-    def pause_first_revalidation(plan):
-        if isinstance(plan.command, target) and not revalidation_started.is_set():
-            revalidation_started.set()
-            if not release_revalidation.wait(timeout=20.0):
-                raise TimeoutError("Timed out waiting to release BIDS revalidation.")
-        return prepare(plan)
-
-    monkeypatch.setattr(
+    revalidation_started, release_revalidation, _ = pause_read(
         service.interpretation,
         "prepare_interpretation_discovery",
-        pause_first_revalidation,
+        when=lambda plan: isinstance(plan.command, target),
     )
     driver = _WizardDriver(
         resolve_bids_values=True,
@@ -294,73 +269,57 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     assert loading.cancel_button.isEnabled()
     assert not panel.sidebar.import_cancel_btn.isVisibleTo(panel)
 
-    reopened_snapshots: list[dict[str, Any]] = []
-    submitted = _observe_real_apply(monkeypatch, get_application_service(host.study))
+    submitted = _observe_real_apply(monkeypatch, service)
     fresh_reviews = []
-    reopen_timer = QTimer()
-    request.addfinalizer(reopen_timer.stop)
+    inspected = []
 
-    def _inspect_and_confirm_reopened_review() -> None:
-        modal = visible_modal_dialog()
-        if not isinstance(modal, DataInterpretationPreviewDialog):
-            return
-        if reopened_snapshots:
-            assert modal.decision == "safe"
-            assert modal.apply_button.isEnabled()
-            assert host.study.loaded_data_list == []
-            current = runtime.get_view_publication()
-            assert current.generation > publication_before.generation
-            candidate_id = modal.validation_decision["candidate_id"]
-            assert candidate_id == current.state.interpretation.latest_candidate_id
-            fresh_reviews.append((candidate_id, current.generation))
-            capture_teacher_ui(modal, f"bids-{cancelled_phase}-cancel-fresh-review.png")
-            left_click(modal.apply_button)
-            reopen_timer.stop()
-            return
+    def inspect_preserved(modal):
+        assert (
+            modal._step_titles[modal.step_stack.currentIndex()] == "Review and Import"
+        )
         editor = modal.match.event_value_editor
-        if editor is None:
-            return
-        action_text = "\n".join(
-            label.text()
-            for label in modal.review.review_actions_panel.findChildren(QLabel)
-            if label.text().strip()
-        )
-        reopened_snapshots.append(
-            {
-                "step": modal._step_titles[modal.step_stack.currentIndex()],
-                "classes": _event_class_controls(editor),
-                "recheck": modal.match.values_ready_for_recheck(),
-                "action_text": action_text,
-                "apply_enabled": modal.apply_button.isEnabled(),
-            }
-        )
+        assert editor is not None
+        classes = _event_class_controls(editor)
+        for raw_value, count in expected_counts.items():
+            assert f"{count} occurrences" in classes[raw_value][2]
+        assert classes["show_stimulus"][:2] == ("class", "show stimulus")
+        assert modal.match.values_ready_for_recheck() is True
+        actions = modal.review.review_actions_panel.findChildren(QLabel)
+        assert all("Cannot import yet" not in label.text() for label in actions)
+        assert modal.apply_button.isEnabled()
         assert runtime.get_view_publication() == publication_before
         assert host.study.loaded_data_list == []
         capture_teacher_ui(modal, f"bids-{cancelled_phase}-cancel-preserved-review.png")
+        inspected.append(ref(modal))
         left_click(modal.apply_button)
 
-    reopen_timer.timeout.connect(_inspect_and_confirm_reopened_review)
-    reopen_timer.start(10)
-    left_click(loading.cancel_button)
-    release_revalidation.set()
-    _wait_for_cancel(qtbot, service, cancelled_operation_id)
-    qtbot.waitUntil(
-        lambda: bool(reopened_snapshots),
-        timeout=20_000,
-    )
-    assert len(reopened_snapshots) == 1
-    reopened = reopened_snapshots[0]
-    assert reopened["step"] == "Review and Import"
-    for raw_value, count in expected_counts.items():
-        assert f"{count} occurrences" in reopened["classes"][raw_value][2]
-    assert reopened["classes"]["show_stimulus"][:2] == ("class", "show stimulus")
-    assert reopened["recheck"] is True
-    assert "Cannot import yet" not in reopened["action_text"]
-    assert reopened["apply_enabled"] is True
-    qtbot.waitUntil(
-        lambda: runtime.get_view_publication().state.interpretation.has_applied_interpretation,
-        timeout=45_000,
-    )
+    def confirm_fresh(modal):
+        assert modal is not inspected[0]()
+        assert modal.decision == "safe"
+        assert modal.apply_button.isEnabled()
+        assert host.study.loaded_data_list == []
+        current = runtime.get_view_publication()
+        assert current.generation > publication_before.generation
+        candidate_id = modal.validation_decision["candidate_id"]
+        assert candidate_id == current.state.interpretation.latest_candidate_id
+        fresh_reviews.append((candidate_id, current.generation))
+        capture_teacher_ui(modal, f"bids-{cancelled_phase}-cancel-fresh-review.png")
+        left_click(modal.apply_button)
+
+    with answer_dialogs(
+        (DataInterpretationPreviewDialog, inspect_preserved),
+        (DataInterpretationPreviewDialog, confirm_fresh),
+        expected_result=None,
+        timeout_ms=85_000,
+    ):
+        left_click(loading.cancel_button)
+        release_revalidation.set()
+        _wait_for_cancel(qtbot, service, cancelled_operation_id)
+        qtbot.waitUntil(lambda: bool(inspected), timeout=20_000)
+        qtbot.waitUntil(
+            lambda: runtime.get_view_publication().state.interpretation.has_applied_interpretation,
+            timeout=45_000,
+        )
     assert len(fresh_reviews) == 1
     assert submitted == fresh_reviews
     assert runtime.get_view_publication().state.interpretation.class_map == {
@@ -375,34 +334,16 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
 def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
+    pause_read,
 ) -> None:
     """Post-subject loading must expose one cancel and discard late metadata."""
     _choose_public_bids(monkeypatch)
-    original_bids_summary = data_interpretation_scan._bids_summary
-    metadata_read_started = Event()
-    release_metadata_read = Event()
-    request.addfinalizer(release_metadata_read.set)
-    real_metadata_read_finished = Event()
-    block_materialized_summary = True
-
-    def _blocking_bids_summary(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal block_materialized_summary
-        if block_materialized_summary and kwargs.get("materialize") is True:
-            block_materialized_summary = False
-            metadata_read_started.set()
-            if not release_metadata_read.wait(timeout=20.0):
-                raise TimeoutError("Timed out waiting to release BIDS metadata read.")
-            try:
-                return original_bids_summary(*args, **kwargs)
-            finally:
-                real_metadata_read_finished.set()
-        return original_bids_summary(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_scan,
-        "_bids_summary",
-        _blocking_bids_summary,
+    metadata_read_started, release_metadata_read, real_metadata_read_finished = (
+        pause_read(
+            data_interpretation_scan,
+            "_bids_summary",
+            when=lambda *args, **kwargs: kwargs.get("materialize") is True,
+        )
     )
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)

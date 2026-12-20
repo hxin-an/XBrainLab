@@ -11,9 +11,9 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 from PyQt6 import QtWidgets
-from PyQt6.QtWidgets import QDialog
 
 from tests.integration.ui.modal_helpers import answer_dialogs
+from tests.unit.ui.dialogs.dataset.import_wizard.controls import _show_step
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -38,6 +38,9 @@ from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.dialogs.dataset import (
     data_interpretation_loading_dialog,
+)
+from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
+    DataInterpretationPreviewDialog,
 )
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionSession,
@@ -68,7 +71,6 @@ from .interpretation_support import (
     _submit_preview_dialog,
     _success_result,
     _successful_review_result,
-    _use_preview_dialog,
 )
 
 
@@ -132,6 +134,7 @@ def _cancel_first_discovery(service, phase, monkeypatch):
 )
 def test_edited_bids_review_applies_only_freshly_validated_choices(
     visible_import,
+    allow_real_modals,
     qtbot,
     modal_alerts,
     reviewed_bids,
@@ -143,14 +146,22 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
     """Confirm through Qt and read the revised class and event from the loaded EEG."""
     service, root, events, original, initial = reviewed_bids
     revised = deepcopy(original)
-    revised["label_carrier_choices"][str(events)]["value_decisions"]["0"][
-        "class_name"
-    ] = "Revised target"
+    carrier = revised["label_carrier_choices"][str(events)]
+    carrier["role"] = "external labels"
+    for value, decision in carrier["value_decisions"].items():
+        decision.update(
+            decision_source="user_choice",
+            provenance="ui_event_value_editor",
+            suggested_name=f"Target {value}",
+        )
+    carrier["value_decisions"]["0"]["class_name"] = "Revised target"
     _window, handler, status = visible_import
     coordinator = handler._data_interpretation
     messages: list[str] = []
     status.messageChanged.connect(messages.append)
-    dialogs = []
+    expected_steps = [""] if entrypoint == "final_review" else []
+    expected_steps.extend(["Review and Import"] * (2 if cancelled_phase else 1))
+    decisions = []
     applied = []
     commands = []
     execute = service.execute
@@ -162,62 +173,55 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
             applied.append(kwargs["expected_publication_generation"])
         return result
 
-    class ConfirmDraft(QDialog):
-        def __init__(self, parent, **kwargs):
-            super().__init__(parent)
-            dialogs.append(kwargs)
-            self.choices = (
-                revised if not kwargs.get("initial_step") else kwargs["choices"]
+    def confirm(dialog):
+        assert not service.study.loaded_data_list
+        assert dialog._initial_step == expected_steps[len(decisions)]
+        decisions.append(dialog.validation_decision["decision"])
+        if dialog._initial_step:
+            assert dialog._initial_choices == revised
+        else:
+            _show_step(dialog, "Match Labels")
+            dialog.match.event_value_editor.set_value_decision(
+                "0", role="stimulus", use="class", class_name="Revised target"
             )
+        _show_step(dialog, "Review and Import")
+        assert dialog.apply_button.isEnabled()
+        dialog.apply_button.click()
+        return dialog.result()
 
-        @staticmethod
-        def exec():
-            assert service.study.loaded_data_list == []
-            return True
-
-        def get_result(self):
-            return {"confirmed": True, "choices": self.choices}
-
-    _use_preview_dialog(monkeypatch, ConfirmDraft)
     if cancelled_phase:
         _cancel_first_discovery(service, cancelled_phase, monkeypatch)
 
     review = import_flow.verified_review(handler.panel, initial)
     monkeypatch.setattr(service, "execute", record)
-    common = {
-        "source": _ReviewSource(str(root), "bids"),
-        "review_state": review,
-    }
+    source = _ReviewSource(str(root), "bids")
     observe = pause_eeg_read() if cancelled_phase is None else None
-    with _record_handoff("edited-bids", "preview_interpretation") as terminal:
-        if entrypoint == "final_review":
-            outcome = coordinator._prepare_review_async(
-                source=_ReviewSource(str(root), "bids"), choices=original
-            )
-        else:
-            outcome = coordinator._prepare_review_async(
-                **common, choices=revised, initial_step="Review and Import"
-            )
-    assert outcome.status is InteractionStatus.ACCEPTED
-    if observe:
-        observe(status)
-    qtbot.waitUntil(lambda: bool(terminal), timeout=10_000)
+    responses = [(DataInterpretationPreviewDialog, confirm) for _ in expected_steps]
+    with answer_dialogs(*responses):
+        with _record_handoff("edited-bids", "preview_interpretation") as terminal:
+            if entrypoint == "final_review":
+                outcome = coordinator._prepare_review_async(
+                    source=source, choices=original
+                )
+            else:
+                outcome = coordinator._prepare_review_async(
+                    source=source,
+                    review_state=review,
+                    choices=revised,
+                    initial_step="Review and Import",
+                )
+        assert outcome.status is InteractionStatus.ACCEPTED
+        if observe:
+            observe(status)
+        qtbot.waitUntil(lambda: bool(terminal), timeout=10_000)
     assert [item.status for item in terminal] == [InteractionCompletionStatus.COMPLETED]
     assert [name for name, error in commands if error is ErrorType.CANCELLED] == (
         [f"{cancelled_phase}_interpretation"] if cancelled_phase else []
     )
-    steps = [dialog.get("initial_step") for dialog in dialogs]
-    expected_steps: list[str | None] = [None] if entrypoint == "final_review" else []
     if cancelled_phase:
-        expected_steps.append("Review and Import")
         assert "Dataset import cancelled · Review preserved" in messages
-    assert steps == [*expected_steps, "Review and Import"]
     assert not modal_alerts
-    assert dialogs[-1]["validation_decision"]["decision"] == "safe"
-    assert dialogs[-1]["initial_step"] == "Review and Import"
-    assert all(
-        dialog["choices"] == revised for dialog in dialogs if dialog.get("initial_step")
-    )
+    assert decisions[-1] == "safe"
     [applied_generation] = applied
     assert applied_generation > review.identity.publication_generation
     qtbot.waitUntil(

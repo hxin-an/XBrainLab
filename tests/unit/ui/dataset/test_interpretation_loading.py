@@ -23,8 +23,8 @@ from XBrainLab.ui import application_capabilities, async_command_runner
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components import modal_presentation
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
-from XBrainLab.ui.dialogs.dataset import (
-    data_interpretation_preview_dialog,
+from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
+    DataInterpretationPreviewDialog,
 )
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionEvent,
@@ -207,14 +207,10 @@ def test_stop_in_modal_does_not_resume_an_abandoned_import(
         resumed.append(stage)
         return InteractionOutcome.accepted("Unexpected import retry")
 
-    class StoppedDialog(QDialog):
-        def exec(self):
-            return stop()
-
-        def get_result(self):
-            return {"confirmed": True}
-
-    _use_preview_dialog(monkeypatch, lambda parent, **_kwargs: StoppedDialog(parent))
+    monkeypatch.setattr(DataInterpretationPreviewDialog, "exec", stop)
+    monkeypatch.setattr(
+        DataInterpretationPreviewDialog, "get_result", lambda self: {"confirmed": True}
+    )
     monkeypatch.setattr(coordinator, "_apply_interpretation_async", proceed)
     monkeypatch.setattr(modal_presentation, "ask_confirmation", stop)
 
@@ -323,9 +319,7 @@ def test_slow_review_keeps_loading_visible_and_discards_cancelled_results(
     status.messageChanged.connect(statuses.append)
     loading_at_preview = []
 
-    class InspectLoading(
-        data_interpretation_preview_dialog.DataInterpretationPreviewDialog
-    ):
+    class InspectLoading(DataInterpretationPreviewDialog):
         def __init__(self, parent, **kwargs):
             current = coordinator.surface.loading
             assert current is not None
@@ -417,9 +411,9 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
     preview_results: list[int] = []
     release_visibility: list[bool] = []
 
-    class _SlowPreviewDialog(QDialog):
-        def __init__(self, parent, **_kwargs) -> None:
-            super().__init__(parent)
+    class _SlowPreviewDialog(DataInterpretationPreviewDialog):
+        def __init__(self, parent, **kwargs) -> None:
+            super().__init__(parent, **kwargs)
             session = handler._data_interpretation.surface.loading
             assert session is not None
             loading = session.dialog
@@ -444,10 +438,6 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
             result = self.result()
             preview_results.append(int(result))
             return result
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {}
 
     _use_preview_dialog(monkeypatch, _SlowPreviewDialog)
     outcome = handler._data_interpretation._prepare_review_async(
@@ -602,9 +592,9 @@ def test_preview_does_not_exec_after_transition_context_is_invalidated(
         coordinator.surface.bind_operation(operation_id, token)
     exec_calls: list[bool] = []
 
-    class _InvalidatingPreviewDialog(QDialog):
-        def __init__(self, parent, **_kwargs) -> None:
-            super().__init__(parent)
+    class _InvalidatingPreviewDialog(DataInterpretationPreviewDialog):
+        def __init__(self, parent, **kwargs) -> None:
+            super().__init__(parent, **kwargs)
             if phase == "construct":
                 self._invalidate()
 
