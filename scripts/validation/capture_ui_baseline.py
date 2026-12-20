@@ -40,6 +40,7 @@ configure_qt_platform_for_runtime()
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
+from scripts.dev.evidence_io import same_json
 from scripts.validation.app_polish_capture_contract import FILTERING_SURFACES
 from scripts.validation.capture_artifacts import (
     capture_parser,
@@ -255,6 +256,8 @@ def build_ui_baseline_evidence(
     shutdown: Mapping[str, object],
 ) -> tuple[dict[str, object] | None, str]:
     """Bind the recorded measurements to the exact image bytes compared."""
+    if reason := _capture_path_error(output_dir, reference_dir):
+        return None, reason
     screenshots = screenshot_manifest(output_dir, EXPECTED_UI_ARTIFACTS)
     references = screenshot_manifest(reference_dir, EXPECTED_UI_ARTIFACTS)
     comparisons, summary = _compare_ui_artifacts(
@@ -321,6 +324,8 @@ def _validate_baseline_record(
         return False, "UI baseline did not publish a clean terminal shutdown."
     if payload.get("expected_artifacts") != list(EXPECTED_UI_ARTIFACTS):
         return False, "UI baseline artifact inventory is incomplete."
+    if reason := _capture_path_error(output_dir, reference_dir):
+        return False, reason
     for key, root in (("screenshots", output_dir), ("references", reference_dir)):
         records = payload.get(key)
         if not isinstance(records, Mapping) or set(records) != set(
@@ -330,7 +335,7 @@ def _validate_baseline_record(
         for filename, observed in screenshot_manifest(
             root, EXPECTED_UI_ARTIFACTS
         ).items():
-            if records[filename] != observed:
+            if not same_json(records[filename], observed):
                 return False, f"UI baseline {key} changed: {filename}."
             if not observed["readable"] or observed["format"] != "PNG":
                 return False, f"UI baseline {key} requires a readable PNG: {filename}."
@@ -365,7 +370,7 @@ def validate_ui_baseline_evidence(
     )
     if measured is None:
         return False, summary
-    if measured != payload.get("comparisons"):
+    if not same_json(measured, payload.get("comparisons")):
         return False, "UI baseline comparison measurements disagree with the images."
     return True, summary
 
@@ -566,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         # Re-read the publication and both complete inventories. The hashes bind
         # the pixels already measured above, so only external readers repeat the diff.
         published = json.loads((output_dir / MANIFEST_NAME).read_bytes())
-        if published != evidence:
+        if not same_json(published, evidence):
             print("Published UI baseline evidence changed.", file=sys.stderr)
             return 8
         ok, reason = _validate_baseline_record(

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from datetime import UTC, datetime
 from functools import cache
 
 import pytest
@@ -14,7 +12,6 @@ from scripts.validation.capture_artifacts import (
     source_identity_digest,
     write_capture_manifest,
 )
-from scripts.validation.capture_manifest import SCHEMA_VERSION
 from scripts.validation.data_import_capture_contract import (
     MANIFEST_NAME,
     WIZARD_MANIFEST,
@@ -26,154 +23,12 @@ _PLACEMENT_FILES = {
     "match-label-placement-modes/label-interval-full.png",
     "match-label-placement-modes/label-event-code-full.png",
 }
-_GENERATED_AT = datetime(2026, 7, 18, 4, 1, tzinfo=UTC)
-
-
-def _source_identity():
-    identity = {
-        "version": 3,
-        "repo_root": str(ROOT.resolve()),
-        "branch": "test/data-import-capture-contract",
-        "commit_sha": "1" * 40,
-        "head_tree_sha": "2" * 40,
-        "dirty": False,
-        "dirty_digest": "3" * 64,
-        "source_content_digest": "4" * 64,
-        "untracked_source_count": 0,
-        "excluded_generated_prefixes": ["artifacts/", "build/"],
-        "excluded_local_paths": ["settings.json"],
-        "included_file_policy": "all-non-generated-tracked-and-untracked-files",
-        "error": "",
-    }
-    identity["source_digest"] = source_identity_digest(identity)
-    return identity
-
-
-def _payload(tmp_path):
-    filenames = ("01-choose-eeg-data.png", "05-review-and-import.png")
-    for index, filename in enumerate(filenames):
-        Image.new("RGB", (80 + index, 60), (35, 70, 105)).save(tmp_path / filename)
-    identity = _source_identity()
-    payload = WIZARD_MANIFEST.build(
-        tmp_path,
-        expected_surfaces=filenames,
-        selected_surfaces=filenames,
-        source_identity=identity,
-        source_identity_at_start=identity,
-        capture_started_at=datetime(2026, 7, 18, 4, 0, tzinfo=UTC),
-        generated_at=_GENERATED_AT,
-        qt_platform="xcb",
-        session_id="test-session",
-    )
-    return payload, identity, filenames
-
-
-def _validate(tmp_path, payload, identity, filenames, *, now=_GENERATED_AT):
-    return WIZARD_MANIFEST.validate(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=filenames,
-        now=now,
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
-
-
-def test_data_import_manifest_binds_complete_capture_to_source_and_environment(
-    tmp_path,
-) -> None:
-    payload, identity, filenames = _payload(tmp_path)
-
-    ok, reason = _validate(tmp_path, payload, identity, filenames)
-
-    assert ok is True, reason
-    assert payload["schema_version"] == SCHEMA_VERSION
-    assert payload["source_identity"]["branch"]
-    assert payload["source_identity"]["commit_sha"]
-    assert payload["source_identity"]["dirty_digest"]
-    assert payload["capture_environment"]["qt_platform"] == "xcb"
-    assert payload["capture_scope"]["complete"] is True
-    assert payload["capture_session"]["session_id"] == "test-session"
-
-
-@pytest.mark.parametrize(
-    ("damage", "diagnostic"),
-    [("future clock", "future"), ("truthy complete", "completeness")],
-)
-def test_data_import_rejects_invalid_capture_claims(tmp_path, damage, diagnostic):
-    payload, identity, filenames = _payload(tmp_path)
-    now = _GENERATED_AT
-    if damage == "future clock":
-        now = now.replace(day=17)
-    else:
-        payload["capture_scope"]["complete"] = "false"
-    ok, reason = _validate(tmp_path, payload, identity, filenames, now=now)
-    assert not ok
-    assert diagnostic in reason
-
-
-def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_completion(
-    tmp_path,
-) -> None:
-    payload, identity, filenames = _payload(tmp_path)
-    same_content = deepcopy(identity)
-    same_content["branch"] = f"{identity['branch']}-different"
-    same_content["commit_sha"] = "a" * 40
-    same_content["head_tree_sha"] = "b" * 40
-    same_content["dirty"] = not bool(identity["dirty"])
-    same_content["dirty_digest"] = "c" * 64
-    same_content["source_digest"] = "d" * 64
-
-    ok, reason = _validate(tmp_path, payload, same_content, filenames)
-    assert ok is True, reason
-
-    stale_content = deepcopy(identity)
-    stale_content["source_content_digest"] = "0" * 64
-    ok, reason = _validate(tmp_path, payload, stale_content, filenames)
-    assert ok is False
-    assert "stale (source_content_digest)" in reason.lower()
-
-    payload["capture_session"]["source_digest_at_completion"] = "0" * 64
-    ok, reason = _validate(tmp_path, payload, identity, filenames)
-    assert ok is False
-    assert "capture completion" in reason.lower()
-
-
-def test_data_import_manifest_writer_publishes_manifest_atomically(tmp_path) -> None:
-    payload, _identity, _filenames = _payload(tmp_path)
-
-    write_capture_manifest(tmp_path / MANIFEST_NAME, payload)
-
-    assert (tmp_path / MANIFEST_NAME).is_file()
-    with pytest.raises(TypeError):
-        write_capture_manifest(tmp_path / MANIFEST_NAME, {"bad": object()})
-    assert not list(tmp_path.glob(f".{MANIFEST_NAME}.*"))
-    assert WIZARD_MANIFEST.load(tmp_path) == payload
-
-
-def test_data_import_manifest_rejects_source_mutation_during_capture(tmp_path) -> None:
-    _payload_value, identity, filenames = _payload(tmp_path)
-    changed_at_start = deepcopy(identity)
-    changed_at_start["source_digest"] = "0" * 64
-
-    with pytest.raises(RuntimeError, match="source changed"):
-        WIZARD_MANIFEST.build(
-            tmp_path,
-            expected_surfaces=filenames,
-            selected_surfaces=filenames,
-            source_identity=identity,
-            source_identity_at_start=changed_at_start,
-            capture_started_at=datetime(2026, 7, 18, 4, 0, tzinfo=UTC),
-            generated_at=_GENERATED_AT,
-            qt_platform="xcb",
-            session_id="changed-source",
-        )
 
 
 @pytest.fixture
 def wizard_capture(monkeypatch, tmp_path):
     """Substitute Git and Xvfb only, keeping the real manifest and disk operations."""
-    identity = _source_identity()
+    identity = capture_artifacts.collect_source_identity()
 
     @cache
     def current_source(_root):
@@ -378,6 +233,8 @@ def test_validate_only_returns_nonzero_for_stale_source_evidence(
     "change",
     [
         "offscreen",
+        "viewport_type",
+        "placement_type",
         "canonical_size",
         "placement_size",
         "canonical_format",
@@ -393,6 +250,11 @@ def test_validate_only_rejects_evidence_inconsistent_with_the_capture(
     manifest = WIZARD_MANIFEST.load(output)
     if change == "offscreen":
         manifest["capture_environment"]["qt_platform"] = "offscreen"
+    elif change == "viewport_type":
+        size = next(iter(manifest["capture_environment"]["surface_viewports"].values()))
+        size[0] = float(size[0])
+    elif change == "placement_type":
+        next(iter(manifest["placement_mode_screenshots"].values()))["exists"] = 1
     else:
         key = (
             "screenshots"

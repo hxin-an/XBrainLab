@@ -52,6 +52,7 @@ from scripts.validation.app_polish_capture_contract import (
     INTERNAL_EPOCH_SCREENSHOT,
     MANIFEST_NAME,
     build_app_polish_evidence,
+    button_visual,
     data_split_state_error,
     training_history_state_error,
     validate_app_polish_evidence,
@@ -1267,9 +1268,6 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
         for row in range(table.rowCount())
         if (item := table.item(row, 3)) is not None
     ]
-    key_columns_fit = True
-    all_visible_text_fits = True
-    padding = table.KEY_COLUMN_PADDING
     header = _require_qt_value(
         table.horizontalHeader(),
         "Training History horizontal header",
@@ -1282,28 +1280,20 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
         table.verticalScrollBar(),
         "Training History vertical scroll bar",
     )
-    header_metrics = header.fontMetrics()
-    for column in range(table.columnCount()):
-        header_item = table.horizontalHeaderItem(column)
-        if header_item is None or table.columnWidth(column) < (
-            header_metrics.horizontalAdvance(header_item.text()) + table.HEADER_PADDING
-        ):
-            all_visible_text_fits = False
-    for row in range(table.rowCount()):
-        for column in range(table.columnCount()):
-            item = table.item(row, column)
-            if item is None:
-                all_visible_text_fits = False
-                if column in (0, 1, 2, 3):
-                    key_columns_fit = False
-                continue
-            required_width = (
-                table.fontMetrics().horizontalAdvance(item.text()) + padding
-            )
-            if table.columnWidth(column) < required_width:
-                all_visible_text_fits = False
-                if column in (0, 1, 2, 3):
-                    key_columns_fit = False
+    headers_fit = all(
+        (title := table.horizontalHeaderItem(column)) is not None
+        and table.columnWidth(column)
+        >= header.fontMetrics().horizontalAdvance(title.text()) + table.HEADER_PADDING
+        for column in range(table.columnCount())
+    )
+    clipped_columns = {
+        column
+        for row in range(table.rowCount())
+        for column in range(table.columnCount())
+        if (cell := table.item(row, column)) is None
+        or table.columnWidth(column)
+        < table.fontMetrics().horizontalAdvance(cell.text()) + table.KEY_COLUMN_PADDING
+    }
     return {
         "row_count": table.rowCount(),
         "visible_row_capacity": table.MAX_VISIBLE_ROWS,
@@ -1314,8 +1304,8 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
         "summary_has_data": panel.sidebar.info_panel.has_data,
         "start_visual": _control_visual_signature(panel.sidebar.btn_start),
         "stop_visual": _control_visual_signature(panel.sidebar.btn_stop),
-        "key_columns_fit": key_columns_fit,
-        "all_visible_text_fits": all_visible_text_fits,
+        "key_columns_fit": clipped_columns.isdisjoint(range(4)),
+        "all_visible_text_fits": headers_fit and not clipped_columns,
         "horizontal_scroll_maximum": horizontal_scroll.maximum(),
         "horizontal_scroll_visible": horizontal_scroll.isVisible(),
         "all_columns_visible_without_scroll": (
@@ -1334,12 +1324,7 @@ def _control_visual_signature(control: QWidget) -> dict[str, object]:
     if inset:
         image = image.crop((inset, inset, image.width - inset, image.height - inset))
     mean_rgb = [round(value, 3) for value in ImageStat.Stat(image).mean[:3]]
-    luminance = mean_rgb[0] * 0.2126 + mean_rgb[1] * 0.7152 + mean_rgb[2] * 0.0722
-    return {
-        "mean_rgb": mean_rgb,
-        "luminance": round(luminance, 3),
-        "color_span": round(max(mean_rgb) - min(mean_rgb), 3),
-    }
+    return button_visual(mean_rgb)
 
 
 def _assert_epoching_dialog_contract(

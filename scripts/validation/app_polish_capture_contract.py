@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import ROOT, collect_source_identity
 from scripts.validation.capture_manifest import (
     SurfaceManifest,
@@ -277,9 +279,9 @@ def _validate_history_surface(
         return False, reason
     _, expected_running = TRAINING_HISTORY_SCENARIOS[filename]
     horizontal_scroll = contract.get("horizontal_scroll_maximum")
-    if (
-        _button_visual_signature(contract.get("start_visual")) is None
-        or _button_visual_signature(contract.get("stop_visual")) is None
+    if not all(
+        _valid_button_visual(contract.get(key))
+        for key in ("start_visual", "stop_visual")
     ):
         return False, f"Training History button evidence is incomplete: {filename}."
     required_chrome = {
@@ -404,59 +406,38 @@ def _validate_training_history_visual_pair(
     many = manifest_mapping(contracts.get("training-history-many-rows.png"))
     if not few or not many:
         return True, ""
-    few_start = _button_visual_signature(few.get("start_visual"))
-    many_start = _button_visual_signature(many.get("start_visual"))
-    few_stop = _button_visual_signature(few.get("stop_visual"))
-    many_stop = _button_visual_signature(many.get("stop_visual"))
-    signatures = [
-        signature
-        for signature in (few_start, many_start, few_stop, many_stop)
-        if signature is not None
-    ]
-    if len(signatures) != 4:
-        return False, "Training History button visual evidence is incomplete."
-    few_start, many_start, few_stop, many_stop = signatures
-    if _rgb_distance(few_start, many_start) < 35.0:
-        return False, "Training History disabled Start is not visually distinct."
-    if _rgb_distance(few_stop, many_stop) < 35.0:
-        return False, "Training History disabled Stop is not visually distinct."
-    if many_start["color_span"] >= few_start["color_span"] - 8.0:
+    # Each individual surface has already checked both signatures against its RGB.
+    for button in ("Start", "Stop"):
+        key = f"{button.lower()}_visual"
+        if math.dist(few[key]["mean_rgb"], many[key]["mean_rgb"]) < 35.0:
+            return (
+                False,
+                f"Training History disabled {button} is not visually distinct.",
+            )
+    if many["start_visual"]["color_span"] >= few["start_visual"]["color_span"] - 8.0:
         return False, "Training History disabled Start still reads as primary."
     return True, ""
 
 
-def _button_visual_signature(value: object) -> dict[str, float] | None:
-    signature = manifest_mapping(value)
-    rgb = signature.get("mean_rgb")
-    if (
-        not isinstance(rgb, list)
-        or len(rgb) != 3
-        or not all(isinstance(channel, (int, float)) for channel in rgb)
-    ):
-        return None
-    try:
-        parsed = {
-            "red": float(rgb[0]),
-            "green": float(rgb[1]),
-            "blue": float(rgb[2]),
-            "luminance": float(signature["luminance"]),
-            "color_span": float(signature["color_span"]),
-        }
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return None
-    return parsed if all(0.0 <= value <= 255.0 for value in parsed.values()) else None
+def button_visual(mean_rgb: list[float]) -> dict[str, object]:
+    """Derive brightness and color range from the stored channel means."""
+    red, green, blue = mean_rgb
+    return {
+        "mean_rgb": mean_rgb,
+        "luminance": round(red * 0.2126 + green * 0.7152 + blue * 0.0722, 3),
+        "color_span": round(max(mean_rgb) - min(mean_rgb), 3),
+    }
 
 
-def _rgb_distance(
-    first: Mapping[str, float],
-    second: Mapping[str, float],
-) -> float:
+def _valid_button_visual(value: object) -> bool:
+    rgb = manifest_mapping(value).get("mean_rgb")
     return (
-        sum(
-            (first[channel] - second[channel]) ** 2
-            for channel in ("red", "green", "blue")
+        isinstance(rgb, list)
+        and len(rgb) == 3
+        and all(
+            type(channel) in (int, float) and 0 <= channel <= 255 for channel in rgb
         )
-        ** 0.5
+        and same_json(value, button_visual(rgb))
     )
 
 

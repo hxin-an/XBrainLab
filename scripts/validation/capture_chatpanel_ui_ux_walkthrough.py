@@ -13,9 +13,10 @@ import inspect
 import os
 import sys
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
@@ -82,17 +83,18 @@ from scripts.validation.chatpanel_capture_contract import (
     FIRST_PAINT_SCREEN_FILES,
     METRIC_TAB_SCREEN_FILES,
     RESPONSE_SCREEN,
+    content_matches_pixels,
     first_paint_contract_failures,
     first_paint_dock_checks,
     first_paint_panel_checks,
     frame_geometry_checks,
-    image_content_evidence,
     machine_checks_passed,
     matches_pixel_size,
     matches_scale,
     panel_layout_checks,
     render_content_passed,
     screen_observation_failures,
+    widget_content,
     widget_geometry,
 )
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
@@ -1037,7 +1039,6 @@ def _capture_widget(
     output_path: Path,
     *,
     required_content_widgets: Mapping[str, QWidget] | None = None,
-    text_content_regions: Collection[str] = (),
     first_paint: bool = False,
 ) -> dict[str, Any]:
     """Grab immediately after first paint, otherwise require two ready frames."""
@@ -1064,19 +1065,13 @@ def _capture_widget(
             # A provisional frame only establishes readiness. Keep the last
             # attempt on failure so that the diagnostic still has an image.
             if not (first_paint or previous_ready or attempt == 10):
-                previous_ready = image_content_evidence(
-                    image,
-                    required_regions=regions,
-                    text_region_names=text_content_regions,
-                )["passed"]
+                previous_ready = widget_content(image, regions)["passed"]
                 continue
             image.save(output_path, format="PNG")
             pixel_size = list(image.size)
         png = output_path.read_bytes()
         with Image.open(BytesIO(png)) as saved:
-            content = image_content_evidence(
-                saved, required_regions=regions, text_region_names=text_content_regions
-            )
+            content = widget_content(saved, regions)
         if first_paint or (previous_ready and content["passed"]):
             dpr = float(pixmap.devicePixelRatio())
             return {
@@ -1246,9 +1241,6 @@ def _capture_metric_tab_transition(
                     tab,
                     output_dir / filename,
                     required_content_widgets={name: widget},
-                    text_content_regions=("empty_state",)
-                    if name == "empty_state"
-                    else (),
                 )
             )
             evidence["file"] = filename
@@ -1374,11 +1366,6 @@ def _main_window_screen_record(
         window,
         output_dir / filename,
         required_content_widgets=required_content_widgets,
-        text_content_regions=(
-            ("assistant_activity",)
-            if "assistant_activity" in required_content_widgets
-            else ()
-        ),
     )
     return _finish_screen(evidence, capture)
 
@@ -2011,7 +1998,6 @@ def _capture_assistant_settings(
                 dialog,
                 output_dir / filename,
                 required_content_widgets=regions,
-                text_content_regions=() if advanced else ("heading",),
             )
             evidence = {
                 "file": filename,
@@ -2072,7 +2058,10 @@ def _screenshot_failures(
     if not isinstance(record, dict):
         return [f"{label}: screenshot record is missing"]
     screenshot = directory / str(record.get("file") or "")
-    observed = inspect_screenshot_artifact(screenshot)
+    observed = inspect_screenshot_artifact(
+        screenshot,
+        measure_nonblank=partial(content_matches_pixels, record.get("render_content")),
+    )
     if not observed["exists"]:
         return [
             f"{label}: screenshot is missing"
@@ -2091,6 +2080,8 @@ def _screenshot_failures(
         or observed["dimensions"] != record.get("pixel_size")
     ):
         return [f"{label}: expected a readable PNG matching the recorded dimensions"]
+    if not observed.get("nonblank"):
+        return [f"{label}: rendered UI content does not match PNG pixels"]
     return []
 
 
@@ -2105,17 +2096,14 @@ def _panel_observation_failures(
     screen: dict[str, Any], name: str, observed_dpr: float, observed_labels: set[str]
 ) -> list[str]:
     """Check each screen and count only labels that match the semantic contract."""
-    failures = screen_observation_failures(screen, name)
     labels = manifest_mapping(screen.get("state_labels"))
     scenario = _SCENARIOS_BY_FILE.get(str(screen.get("file")))
     required = scenario.required_kinds if scenario else ()
-    if scenario:
-        try:
-            observed = _scenario_checks(scenario, screen)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            failures.append(f"{name}: scenario observations are missing or invalid")
-        else:
-            failures.extend(f"{name}: {key}" for key, ok in observed.items() if not ok)
+    try:
+        observed = _scenario_checks(scenario, screen) if scenario else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        observed = None
+    failures = screen_observation_failures(screen, name, scenario=observed)
     for kind, expected in EXPECTED_STATE_LABELS.items():
         if labels.get(kind) == expected:
             observed_labels.add(expected)

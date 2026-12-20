@@ -146,6 +146,22 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
             current_source_identity=source_identity,
         )
 
+    with monkeypatch.context() as patch:
+
+        def unexpected_comparison(*args):
+            pytest.fail("Fresh publication repeated the pixel comparison")
+
+        patch.setattr(baseline, "_compare_rgb", unexpected_comparison)
+        assert baseline._validate_baseline_record(
+            payload,
+            output_dir=candidate_dir,
+            reference_dir=reference_dir,
+            current_source_identity=source_identity,
+        ) == (True, "")
+        patch.setitem(payload["screenshots"][EXPECTED_UI_ARTIFACTS[0]], "exists", 1)
+        ok, reason = verify(payload)
+        assert not ok and "screenshots changed" in reason
+
     ok, reason = verify(payload)
     assert ok, reason
     assert payload["passed"] is True
@@ -163,9 +179,13 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
 
     comparisons = payload["comparisons"]
     assert isinstance(comparisons, dict)
-    for metric in ("mean_diff", "changed_ratio"):
+    for metric, damage in (
+        ("mean_diff", 0.5),
+        ("changed_ratio", 0.5),
+        ("mean_diff", False),
+    ):
         with monkeypatch.context() as patch:
-            patch.setitem(comparisons[EXPECTED_UI_ARTIFACTS[0]], metric, 0.5)
+            patch.setitem(comparisons[EXPECTED_UI_ARTIFACTS[0]], metric, damage)
             ok, reason = verify(payload)
             assert not ok and "comparison" in reason, metric
 

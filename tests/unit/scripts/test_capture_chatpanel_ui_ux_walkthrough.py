@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-from functools import cache
 from pathlib import Path
 
 import pytest
@@ -139,8 +138,16 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(chat_capture) -
         assert not capture_passed({**stored, key: value})
     # Only the JSON changes until the final file-corruption probes.
     with pytest.MonkeyPatch.context() as patch:
-        inspect = cache(walkthrough_module.inspect_screenshot_artifact)
-        patch.setattr(walkthrough_module, "inspect_screenshot_artifact", inspect)
+        inspect = walkthrough_module.inspect_screenshot_artifact
+        measured = {}
+
+        def inspect_once(path, *, measure_nonblank):
+            key = path, json.dumps(measure_nonblank.args)
+            if key not in measured:
+                measured[key] = inspect(path, measure_nonblank=measure_nonblank)
+            return measured[key]
+
+        patch.setattr(walkthrough_module, "inspect_screenshot_artifact", inspect_once)
         _assert_mutations_fail(stored, payload["source_identity"])
     _assert_file_mutations_fail(stored, tmp_path, payload["source_identity"])
     for screen in payload["assistant_settings"]["screens"]:
@@ -290,6 +297,7 @@ def _check_first_paint_faults(contract, reject):
         reject(dock[stage], failure, send=damaged)
     inside = "assistant_entry_inside_visible_central_area"
     fits = "assistant_entry_text_fits"
+    reject(dock["panel_relative_geometry"]["send"]["sides"], failure, left=1)
     reject(entry, inside, right=100000, left=-1, dock_left=0)
     reject(entry, inside, right=entry["right"] - 1)
     reject(entry, fits, width=0, required_text_width=10000)
@@ -367,6 +375,11 @@ def _check_screen_faults(report, reject):
     )
     reject(frame, "rendered UI content", pixel_count=0)
     reject(frame, desktop, passed=False)
+    reject(frame, "does not match PNG pixels", color_count=frame["color_count"] + 1)
+    reject(frame, "does not match PNG pixels", minimum_color_count=2)
+    incomplete = dict(screen["checks"])
+    del incomplete["expected_actions_present"]
+    reject(screen, "missing checks: expected_actions_present", checks=incomplete)
     reject(screen["send_icon_contrast"], desktop, passed=False)
 
     navigation = report["main_window_dock_walkthrough"]["response_and_navigation"]

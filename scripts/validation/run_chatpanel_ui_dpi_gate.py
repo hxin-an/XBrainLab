@@ -15,8 +15,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
@@ -44,7 +42,7 @@ from scripts.validation.chatpanel_capture_contract import (
     FULL_WINDOW_CHECKS,
     FULL_WINDOW_DOCK_SCREENSHOTS,
     capture_passed,
-    image_content_evidence,
+    content_matches_pixels,
     matches_pixel_size,
     matches_scale,
     positive_dimensions,
@@ -495,28 +493,13 @@ def _validate_records(payload: Mapping[str, Any], output_dir: Path) -> tuple[boo
                     return False, failures[0]
                 if name in _DPI_WIDTHS:
                     checks[filename] = partial(
-                        _dpi_pixels_match, entry["render_content"]
+                        content_matches_pixels, entry["render_content"]
                     )
     if failures := validate_cross_scale_records(records):
         return False, failures[0]
     return validate_screenshots(
         output_dir, screenshots, filenames, "ChatPanel DPI gate", check_pixels=checks
     )
-
-
-def _dpi_pixels_match(content: dict[str, Any], image: Image.Image) -> bool:
-    """Recompute the validated region reports on the same PNG bytes as the hash."""
-    if image.mode != "RGB":
-        return False
-    regions = {}
-    for name, region in content["regions"].items():
-        # The report stores clipped edges. The capture measures x, y, width, height.
-        box = region["box"]
-        if not isinstance(box, list) or not all(type(n) is int for n in box):
-            return False
-        left, top, right, bottom = box
-        regions[name] = (left, top, right - left, bottom - top)
-    return image_content_evidence(image, required_regions=regions) == content
 
 
 def validate_dpi_manifest(

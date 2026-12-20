@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
@@ -168,8 +169,19 @@ def _publish_screenshots(output_dir: Path, only: list[str] | None) -> None:
             qt_platform=qt_platform,
             session_id=session_id,
         )
-        _bind_generator_manifest(
-            manifest, staging_dir, selected_specs, () if only else PLACEMENT_SPECS
+        manifest["capture_environment"].update(
+            platform=sys.platform,
+            virtual_screen=[1600, 1400],
+            scale_factor=os.environ.get("QT_SCALE_FACTOR", "1"),
+        )
+        viewports, modes = _generator_observations(
+            manifest, staging_dir, complete=not only
+        )
+        manifest["capture_environment"]["surface_viewports"] = viewports
+        manifest.update(
+            claims=list(GENERATOR_CLAIMS),
+            limitations=list(GENERATOR_LIMITATIONS),
+            placement_mode_screenshots=modes,
         )
         ok, reason = _validate_generator_manifest(
             manifest,
@@ -187,43 +199,29 @@ def _publish_screenshots(output_dir: Path, only: list[str] | None) -> None:
             replace_capture_directory(staging_dir, output_dir, manifest=MANIFEST_NAME)
 
 
-def _bind_generator_manifest(
-    manifest: dict[str, Any],
-    output_dir: Path,
-    canonical_specs: Sequence[CanonicalCaptureSpec],
-    placement_specs: Sequence[CanonicalCaptureSpec],
-) -> None:
-    """Attach generator-specific viewport, claim, and placement evidence."""
-    scale_factor = os.environ.get("QT_SCALE_FACTOR", "1")
-    manifest["capture_environment"].update(
-        {
-            "platform": sys.platform,
-            "virtual_screen": [1600, 1400],
-            "scale_factor": scale_factor,
-            "surface_viewports": {
-                spec.filename: list(spec.expected_size)
-                for spec in (*canonical_specs, *placement_specs)
-            },
-        }
-    )
-    manifest["claims"] = list(GENERATOR_CLAIMS)
-    manifest["limitations"] = list(GENERATOR_LIMITATIONS)
-    manifest["placement_mode_screenshots"] = {
-        spec.placement_mode: _placement_metadata(output_dir, spec, scale_factor)
-        for spec in placement_specs
+def _generator_observations(
+    manifest: Mapping[str, Any], root: Path, *, complete: bool
+) -> tuple[dict[str, list[int]], dict[str, dict[str, Any]]]:
+    """Derive required sizes and remeasure each placement from the capture inventory."""
+    viewports = {
+        spec.filename: list(spec.expected_size)
+        for spec in CANONICAL_SPECS
+        if spec.filename in manifest["screenshots"]
     }
-
-
-def _placement_metadata(
-    root: Path, spec: CanonicalCaptureSpec, scale_factor: str
-) -> dict[str, Any]:
-    return {
-        **inspect_screenshot_artifact(root / spec.filename),
-        "path": spec.filename,
-        "mode": spec.placement_mode,
-        "viewport": list(spec.expected_size),
-        "scale_factor": scale_factor,
-    }
+    modes = {}
+    if complete:
+        for spec in PLACEMENT_SPECS:
+            viewports[spec.filename] = list(spec.expected_size)
+            modes[str(spec.placement_mode)] = {
+                **inspect_screenshot_artifact(root / spec.filename),
+                "path": spec.filename,
+                "mode": spec.placement_mode,
+                "viewport": list(spec.expected_size),
+                "scale_factor": str(
+                    manifest["capture_environment"].get("scale_factor") or ""
+                ),
+            }
+    return viewports, modes
 
 
 def _validate_generator_manifest(
@@ -233,7 +231,6 @@ def _validate_generator_manifest(
     require_complete: bool = True,
 ) -> tuple[bool, str]:
     """Validate the base integrity contract plus generator-owned evidence."""
-    placement_specs = PLACEMENT_SPECS if require_complete else ()
     ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=output_dir,
@@ -250,45 +247,31 @@ def _validate_generator_manifest(
     # The base contract has verified the selected paths and decoded metadata.
     environment = payload["capture_environment"]
     screenshots = dict(payload["screenshots"])
-    expected_viewports = {
-        spec.filename: list(spec.expected_size)
-        for spec in (*CANONICAL_SPECS, *placement_specs)
-        if spec.filename in screenshots or spec.placement_mode
-    }
+    viewports, modes = _generator_observations(
+        payload, output_dir.expanduser().resolve(), complete=require_complete
+    )
     if (
         environment.get("qt_platform") != "xcb"
-        or environment.get("virtual_screen") != [1600, 1400]
+        or not same_json(environment.get("virtual_screen"), [1600, 1400])
         or not str(environment.get("scale_factor") or "")
-        or environment.get("surface_viewports") != expected_viewports
+        or not same_json(environment.get("surface_viewports"), viewports)
     ):
         return False, "Data Import environment/viewport/scale binding is incomplete."
-    placement_value = payload.get("placement_mode_screenshots")
-    placement = placement_value if isinstance(placement_value, Mapping) else {}
-    expected_modes = {
-        str(spec.placement_mode): spec
-        for spec in placement_specs
-        if spec.placement_mode
-    }
-    if set(placement) != set(expected_modes):
+    placement = payload.get("placement_mode_screenshots")
+    if not isinstance(placement, Mapping) or placement.keys() != modes.keys():
         return False, "Data Import placement screenshot manifest is incomplete."
-    root = output_dir.expanduser().resolve()
-    scale_factor = str(environment.get("scale_factor") or "")
-    for mode, spec in expected_modes.items():
-        observed = _placement_metadata(root, spec, scale_factor)
-        if placement[mode] != observed:
+    for mode, observed in modes.items():
+        if not same_json(placement[mode], observed):
             return (
                 False,
                 f"Data Import placement screenshot metadata/hash mismatch: {mode}.",
             )
-        screenshots[spec.filename] = observed
+        screenshots[observed["path"]] = observed
 
     for name, metadata in screenshots.items():
         if not metadata["readable"]:
             return False, f"Data Import screenshot is missing or unreadable: {name}."
-        if (
-            metadata["format"] != "PNG"
-            or metadata["dimensions"] != expected_viewports[name]
-        ):
+        if metadata["format"] != "PNG" or metadata["dimensions"] != viewports[name]:
             return False, f"Data Import PNG format or dimensions do not match: {name}."
     return True, ""
 
