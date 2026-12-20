@@ -172,40 +172,20 @@ def _assert_responsive_split(window, dock):
     assert central.width() >= window.ASSISTANT_DOCK_CENTRAL_MINIMUM_WIDTH - 4
 
 
-def test_assistant_dock_expands_normal_shell_without_shrinking_workflow(
-    main_window,
-    qtbot,
+def test_assistant_dock_repeated_toggle_preserves_workflow_and_shell(
+    main_window, qtbot
 ):
-    """A roomy normal window must preserve its pre-open workflow width."""
-    with _normal_shell(main_window, qtbot) as (dock, _):
+    """Every open preserves the workflow width and every hide restores geometry."""
+    with _normal_shell(main_window, qtbot) as (dock, baseline):
         central = main_window.centralWidget()
         assert central is not None
-        workflow_width_before = central.width()
-        _set_dock_visible(qtbot, main_window, dock, True)
-
-    # A two-pixel tolerance covers Qt dock chrome/frame rounding only.
-    assert abs(central.width() - workflow_width_before) <= 2
-
-
-def test_assistant_dock_hide_restores_normal_geometry(main_window, qtbot):
-    """Closing a temporarily expanded normal shell restores its baseline."""
-    with _normal_shell(main_window, qtbot) as (dock, baseline):
-        _set_dock_visible(qtbot, main_window, dock, True)
-        _set_dock_visible(qtbot, main_window, dock, False)
-
-    assert main_window.geometry() == baseline
-
-
-def test_assistant_dock_repeated_toggle_does_not_accumulate_normal_width(
-    main_window,
-    qtbot,
-):
-    """Every open uses the same baseline instead of compounding shell growth."""
-    with _normal_shell(main_window, qtbot) as (dock, baseline):
+        workflow_width = central.width()
         for _ in range(3):
             _set_dock_visible(qtbot, main_window, dock, True)
+            # Allow two pixels for Qt dock chrome and frame rounding.
+            assert abs(central.width() - workflow_width) <= 2
             _set_dock_visible(qtbot, main_window, dock, False)
-            assert main_window.width() == baseline.width()
+            assert main_window.geometry() == baseline
 
 
 def test_assistant_dock_uses_responsive_bounds_when_screen_space_is_insufficient(
@@ -404,19 +384,9 @@ def test_publication_status_waits_for_transient_action_feedback(
         service.close()
 
 
-@pytest.mark.parametrize(
-    "split,model,settings",
-    [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (False, False, True),
-        (True, True, False),
-        (True, False, True),
-        (False, True, True),
-        (True, True, True),
-    ],
-)
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("model", [False, True])
+@pytest.mark.parametrize("settings", [False, True])
 def test_training_status_reflects_saved_configuration(
     main_window, split, model, settings
 ):
@@ -609,15 +579,11 @@ def assistant_dock(main_window):
 
 
 def test_close_waits_when_training_thread_does_not_stop(
-    main_window, close_assistant, close_timers
+    main_window, close_assistant, pending_stop, close_timers
 ):
     event = QCloseEvent()
-
-    with (
-        patch.object(main_window, "_stop_training_for_close", return_value=False),
-    ):
-        main_window.closeEvent(event)
-
+    main_window.closeEvent(event)
+    assert len(pending_stop) == 1
     assert event.isAccepted() is False
     assert not close_assistant
     assert not close_timers
@@ -694,17 +660,12 @@ def test_background_snapshot_observes_only_existing_work(main_window):
 def test_close_requires_explicit_terminal_panel_evidence(
     main_window, monkeypatch, owner_snapshot
 ):
-    main_window._startup_prewarm_worker = None
+    assert main_window.background_work_snapshot()["idle"]
     main_window._close_attempt_id = "pending-render"
     monkeypatch.setattr(
         main_window,
         "evaluation_panel",
         SimpleNamespace(evaluation_background_work_snapshot=lambda: owner_snapshot),
-    )
-    monkeypatch.setattr(main_window, "_visualization_native_render_idle", lambda: True)
-    monkeypatch.setattr(
-        "XBrainLab.ui.application_capabilities.ApplicationUiRuntime.wait_for_background_tasks",
-        lambda *a, **kw: True,
     )
     assert not main_window.background_work_snapshot()["idle"]
     assert not main_window._capture_pre_close_background_snapshot()
@@ -1628,10 +1589,11 @@ def test_materialized_panel_receives_its_declared_ports(
 def test_initial_panel_lazy_load_preserves_current_page(lazy_window):
     """Replacing the visible placeholder must not jump to the next panel."""
     window = lazy_window
-    with patch.object(desktop, "_load_panel_class", lambda *_: lambda **kw: QWidget()):
-        assert window.stack.currentIndex() == 0
-        window._schedule_initial_panel_load()
-
+    assert window.stack.currentIndex() == 0
+    placeholder = window.stack.currentWidget()
+    window._schedule_initial_panel_load()
+    assert window.stack.currentWidget() is not placeholder
+    assert window.stack.currentWidget() is window.dataset_panel
     assert window.stack.currentIndex() == 0
     assert window.nav_btns[0].isChecked()
 

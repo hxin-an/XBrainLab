@@ -968,50 +968,35 @@ def test_app_polish_validator_rejects_missing_surface(
 
 
 @pytest.mark.parametrize(
-    ("mutation", "expected_reason"),
+    ("damage", "expected"),
     [
-        (lambda payload: payload.pop("schema_version"), "schema version"),
-        (
-            lambda payload: payload["screenshots"][APP_POLISH_SURFACES[0]].update(
-                dimensions=list(
-                    map(
-                        float,
-                        payload["screenshots"][APP_POLISH_SURFACES[0]]["dimensions"],
-                    )
-                )
-            ),
-            "dimensions",
-        ),
-        (
-            lambda payload: payload["capture_session"].update(
-                source_digest_at_completion="0" * 64
-            ),
-            "capture completion",
-        ),
-        (
-            lambda payload: payload["screenshots"][APP_POLISH_SURFACES[0]].pop(
-                "sha256"
-            ),
-            "incomplete",
-        ),
-        (
-            lambda payload: payload["source_identity"].pop("head_tree_sha"),
-            "missing fields",
-        ),
+        ("missing-schema", "schema version"),
+        ("float-dimensions", "dimensions"),
+        ("changed-digest", "capture completion"),
+        ("missing-sha256", "incomplete"),
+        ("missing-tree", "missing fields"),
     ],
 )
 def test_app_polish_validator_rejects_inconsistent_contract(
-    polish_evidence,
-    mutation,
-    expected_reason,
-) -> None:
+    polish_evidence, damage, expected
+):
     payload, _, validate = polish_evidence
-    mutation(payload)
+    screenshot = payload["screenshots"][APP_POLISH_SURFACES[0]]
+    match damage:
+        case "missing-schema":
+            del payload["schema_version"]
+        case "float-dimensions":
+            screenshot["dimensions"] = list(map(float, screenshot["dimensions"]))
+        case "changed-digest":
+            payload["capture_session"]["source_digest_at_completion"] = "0" * 64
+        case "missing-sha256":
+            del screenshot["sha256"]
+        case "missing-tree":
+            del payload["source_identity"]["head_tree_sha"]
 
     ok, reason = validate()
-
     assert ok is False
-    assert expected_reason in reason.lower()
+    assert expected in reason.lower()
 
 
 @pytest.mark.parametrize("glyph_width", [4, 6, 7])
@@ -1075,28 +1060,26 @@ def test_app_polish_validator_rejects_stale_source_content(polish_evidence) -> N
     assert "stale (source_content_digest)" in reason.lower()
 
 
-def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path, polish_evidence):
+@pytest.mark.parametrize(
+    ("image_format", "color", "expected"),
+    [
+        ("JPEG", (40, 80, 120), "PNG"),
+        ("PNG", (255, 0, 0), "metadata/hash mismatch"),
+    ],
+    ids=["non-png-matching-hash", "tampered-png"],
+)
+def test_app_polish_rejects_invalid_screenshot(
+    tmp_path, polish_evidence, image_format, color, expected
+):
     payload, _, validate = polish_evidence
     filename = APP_POLISH_SURFACES[0]
     path = tmp_path / filename
-    Image.new("RGB", (20, 12), (40, 80, 120)).save(path, format="JPEG")
-    payload["screenshots"][filename] = {
-        **capture_artifacts.inspect_screenshot_artifact(path),
-        "path": filename,
-    }
-
+    Image.new("RGB", (20, 12), color).save(path, format=image_format)
+    if image_format == "JPEG":
+        payload["screenshots"][filename] = {
+            **capture_artifacts.inspect_screenshot_artifact(path),
+            "path": filename,
+        }
     ok, reason = validate(output=tmp_path)
-
-    assert not ok and "PNG" in reason
-
-
-def test_app_polish_validator_rejects_tampered_screenshot_bytes(
-    tmp_path, polish_evidence
-) -> None:
-    _, _, validate = polish_evidence
-    Image.new("RGB", (20, 12), (255, 0, 0)).save(tmp_path / APP_POLISH_SURFACES[0])
-
-    ok, reason = validate(output=tmp_path)
-
     assert ok is False
-    assert "metadata/hash mismatch" in reason.lower()
+    assert expected in (reason if image_format == "JPEG" else reason.lower())

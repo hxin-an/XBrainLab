@@ -2063,13 +2063,11 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
 
 def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
     qtbot,
-    tmp_path: Path,
     monkeypatch,
-    runtime_lifecycle,
+    training_publications,
     request,
 ) -> None:
-    study, service = _prepare_training_runtime(tmp_path)
-    window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
+    window, service, _, _ = training_publications
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
@@ -2120,80 +2118,38 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
     pending_evaluation_query = evaluation._application_generation
     pending_visualization_query = visualization.last_application_query
     update_counts = _install_panel_update_probes(monkeypatch, window)
-    command_registry = AsyncCommandRegistry()
+    registry = AsyncCommandRegistry()
     command_results: list[CommandResult] = []
     command_errors: list[tuple[Any, ...]] = []
-    outer_started = Event()
-    inner_started = Event()
-    release_outer = Event()
-    release_inner = Event()
+    expected = {"training": 0, "evaluation": 1, "visualization": 2}
 
-    def blocked_query(started: Event, release: Event) -> CommandResult:
-        started.set()
-        assert release.wait(timeout=30.0)
-        return _query_result()
+    with _held_query(
+        evaluation, registry, command_results, command_errors, qtbot=qtbot
+    ):
+        with _held_query(
+            visualization, registry, command_results, command_errors, qtbot=qtbot
+        ):
+            release_saliency.set()
+            qtbot.waitUntil(saliency_published.is_set, timeout=5_000)
+            qtbot.waitUntil(
+                lambda: update_counts["evaluation"] == 1
+                and update_counts["visualization"] == 2,
+                timeout=5_000,
+            )
+            assert update_counts == expected
+            assert (
+                visualization.last_application_query is not pending_visualization_query
+            )
 
-    def query_runner(panel, started, release):
-        return QtApplicationCommandRunner(
-            context=panel,
-            command=QueryStateCommand(),
-            execute=lambda: blocked_query(started, release),
-            on_result=command_results.append,
-            on_error=command_errors.append,
-            busy_target=None,
-            allow_during_shutdown=False,
-            registry=command_registry,
-        )
-
-    outer_runner = query_runner(evaluation, outer_started, release_outer)
-    inner_runner = query_runner(visualization, inner_started, release_inner)
-
-    try:
-        assert outer_runner.start() is True
-        qtbot.waitUntil(outer_started.is_set, timeout=3_000)
-        assert inner_runner.start() is True
-        qtbot.waitUntil(inner_started.is_set, timeout=3_000)
-
-        release_saliency.set()
-        qtbot.waitUntil(saliency_published.is_set, timeout=5_000)
         qtbot.waitUntil(
-            lambda: (
-                update_counts["evaluation"] == 1 and update_counts["visualization"] == 2
-            ),
-            timeout=5_000,
-        )
-        assert update_counts == {
-            "training": 0,
-            "evaluation": 1,
-            "visualization": 2,
-        }
-        assert visualization.last_application_query is not pending_visualization_query
-
-        release_inner.set()
-        qtbot.waitUntil(
-            lambda: command_registry.active_count(visualization) == 0,
-            timeout=3_000,
+            lambda: registry.active_count(visualization) == 0, timeout=3_000
         )
         _deliver_pending_qt_events()
-        assert update_counts == {
-            "training": 0,
-            "evaluation": 1,
-            "visualization": 2,
-        }
+        assert update_counts == expected
 
-        release_outer.set()
-        qtbot.waitUntil(lambda: command_registry.active_count() == 0, timeout=3_000)
-        _deliver_pending_qt_events()
-    finally:
-        release_saliency.set()
-        release_inner.set()
-        release_outer.set()
-
-    assert update_counts == {
-        "training": 0,
-        "evaluation": 1,
-        "visualization": 2,
-    }
+    qtbot.waitUntil(lambda: registry.active_count() == 0, timeout=3_000)
+    _deliver_pending_qt_events()
+    assert update_counts == expected
     assert evaluation._application_generation != pending_evaluation_query
     assert visualization.last_application_query is not pending_visualization_query
     publication = visualization._application_view_publication
@@ -2401,19 +2357,12 @@ def test_delayed_terminal_refreshes_each_preterminal_panel_once(
 @pytest.mark.parametrize("terminal_first", [False, True])
 def test_cross_sender_legacy_events_cannot_override_typed_terminal(
     qtbot,
-    tmp_path: Path,
     monkeypatch,
-    runtime_lifecycle,
+    training_publications,
     terminal_first: bool,
 ) -> None:
-    study, service = _prepare_training_runtime(tmp_path)
-    window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
+    window, service, terminal_publications, _ = training_publications
     training = window.training_panel
-    terminal_publications: list[TrainingLifecycleEvent] = []
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_publications.append,
-    )
 
     def raise_oom(_holder, _record) -> None:
         raise torch.cuda.OutOfMemoryError("CUDA out of memory")
@@ -2457,20 +2406,12 @@ def test_cross_sender_legacy_events_cannot_override_typed_terminal(
         publication_generation=published.publication_generation + 1,
     )
     visible_log = training.log_text.toPlainText()
-    if terminal_first:
-        ordered_events = (
-            ("training_terminal_published", terminal),
-            ("training_started_state", started),
-        )
-    else:
-        ordered_events = (
-            ("training_started_state", started),
-            ("training_terminal_published", terminal),
-        )
-
+    events = (
+        ("training_started_state", started),
+        ("training_terminal_published", terminal),
+    )
     _emit_lifecycle_events_from_distinct_threads(
-        service.training,
-        ordered_events,
+        service.training, events[::-1] if terminal_first else events
     )
     _deliver_pending_qt_events()
 
@@ -2495,13 +2436,45 @@ class _BusyTarget(QWidget):
         self.setEnabled(not busy)
 
 
-def _query_result() -> CommandResult:
-    return CommandResult.success_result(
-        command_name="query_state",
-        message="ok",
-        state=None,
-        changed_state=ChangedState(training_changed=True),
+@contextmanager
+def _held_query(
+    owner, registry, results, errors, *, qtbot=None, busy_target=None, fail=False
+):
+    """Hold a real runner until the enclosing UI action has finished."""
+    started, release = Event(), Event()
+
+    def execute() -> CommandResult:
+        started.set()
+        assert release.wait(timeout=3.0 if qtbot is None else 30.0)
+        if fail:
+            raise RuntimeError("barrier command failed")
+        return CommandResult.success_result(
+            command_name="query_state",
+            message="ok",
+            state=None,
+            changed_state=ChangedState(training_changed=True),
+        )
+
+    runner = QtApplicationCommandRunner(
+        context=owner,
+        command=QueryStateCommand(),
+        execute=execute,
+        on_result=results.append,
+        on_error=errors.append,
+        busy_target=busy_target,
+        allow_during_shutdown=False,
+        registry=registry,
     )
+    try:
+        assert runner.start() is True
+        if qtbot is None:
+            # The deleted-owner case must retain the queued callbacks.
+            assert started.wait(timeout=1.0)
+        else:
+            qtbot.waitUntil(started.is_set, timeout=3_000)
+        yield
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("worker_outcome", ["success", "error"])
@@ -2518,42 +2491,25 @@ def test_deleted_async_owner_drops_callbacks_and_releases_runtime_ownership(
     owner.show()
     busy_target.show()
     registry = AsyncCommandRegistry()
-    worker_started = Event()
-    worker_release = Event()
     results: list[CommandResult] = []
     errors: list[tuple[Any, ...]] = []
     uncaught: list[tuple[Any, ...]] = []
     monkeypatch.setattr(sys, "excepthook", lambda *args: uncaught.append(args))
 
-    def execute() -> CommandResult:
-        worker_started.set()
-        assert worker_release.wait(timeout=3.0)
-        if worker_outcome == "error":
-            raise RuntimeError("barrier command failed")
-        return _query_result()
-
-    runner = QtApplicationCommandRunner(
-        context=owner,
-        command=QueryStateCommand(),
-        execute=execute,
-        on_result=results.append,
-        on_error=errors.append,
+    with _held_query(
+        owner,
+        registry,
+        results,
+        errors,
         busy_target=busy_target,
-        allow_during_shutdown=False,
-        registry=registry,
-    )
-
-    try:
-        assert runner.start() is True
-        assert worker_started.wait(timeout=1.0)
+        fail=worker_outcome == "error",
+    ):
         assert registry.active_count(owner) == 1
         assert busy_target.busy_states == [True]
         assert not busy_target.isEnabled()
 
         owner.deleteLater()
         qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=1_000)
-    finally:
-        worker_release.set()
     qtbot.waitUntil(lambda: registry.active_count(owner) == 0, timeout=3_000)
     qtbot.waitUntil(busy_target.isEnabled, timeout=1_000)
 

@@ -2355,26 +2355,22 @@ def test_resource_snapshot_distinguishes_stale_dummy_wrapper_from_live_thread() 
 
 
 @pytest.mark.parametrize(
-    "platform_name",
-    ["offscreen", "minimal", "xcb", " OFFSCREEN "],
+    ("platform", "window", "screen", "native"),
+    [
+        ("offscreen", True, True, False),
+        ("minimal", True, True, False),
+        ("xcb", True, True, False),
+        (" OFFSCREEN ", True, True, False),
+        ("windows", True, True, True),
+        ("windows", False, True, False),
+        ("windows", True, False, False),
+    ],
 )
-def test_virtual_qt_platform_uses_widget_backing_store(platform_name):
-    assert not _use_native_window_capture(
-        is_window=True, platform_name=platform_name, screen_available=True
+def test_capture_requires_native_window_and_screen(platform, window, screen, native):
+    use_native = _use_native_window_capture(
+        is_window=window, platform_name=platform, screen_available=screen
     )
-
-
-def test_real_qt_window_platform_uses_native_capture():
-    assert _use_native_window_capture(
-        is_window=True, platform_name="windows", screen_available=True
-    )
-
-
-@pytest.mark.parametrize(("window", "screen"), [(False, True), (True, False)])
-def test_child_widget_or_missing_screen_uses_widget_capture(window, screen):
-    assert not _use_native_window_capture(
-        is_window=window, platform_name="windows", screen_available=screen
-    )
+    assert use_native is native
 
 
 def _resource_sample(

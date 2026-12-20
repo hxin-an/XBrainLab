@@ -136,26 +136,20 @@ def _passing_stress_result(*, cycles=1, interactive_3d=False, headless_macos=Fal
     }
 
 
-def test_native_stress_defaults_to_cocoa_on_darwin_and_offscreen_elsewhere(
-    monkeypatch,
-) -> None:
-    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
-
+@pytest.mark.parametrize(
+    ("configured", "windows_plugin"),
+    [(None, "offscreen"), ("windows", "windows"), ("offscreen", "offscreen")],
+)
+def test_native_qt_platform_respects_only_explicit_windows_desktop(
+    monkeypatch, configured, windows_plugin
+):
+    if configured is None:
+        monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    else:
+        monkeypatch.setenv("QT_QPA_PLATFORM", configured)
     assert checks.native_qt_platform("darwin") == "cocoa"
     assert checks.native_qt_platform("linux") == "offscreen"
-    assert checks.native_qt_platform("win32") == "offscreen"
-
-
-def test_native_stress_preserves_explicit_windows_desktop(monkeypatch) -> None:
-    monkeypatch.setenv("QT_QPA_PLATFORM", "windows")
-    assert checks.native_qt_platform("win32") == "windows"
-    assert checks.native_qt_platform("linux") == "offscreen"
-    assert checks.native_qt_platform("darwin") == "cocoa"
-
-
-def test_native_stress_preserves_explicit_headless_windows_ci(monkeypatch) -> None:
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    assert checks.native_qt_platform("win32") == "offscreen"
+    assert checks.native_qt_platform("win32") == windows_plugin
 
 
 def test_native_render_scope_only_bounds_headless_macos_ci():
@@ -198,30 +192,14 @@ def test_memory_series_separates_warmup_from_steady_state_growth():
 
 
 @pytest.mark.parametrize(
-    ("samples", "warmup_cycles", "measurement_cycles"),
-    [
-        ([], 2, 3),
-        ([{"rss_bytes": 1, "uss_bytes": 1}], 0, 1),
-        (
-            [
-                {"rss_bytes": 1, "uss_bytes": 1},
-                {"rss_bytes": 2, "uss_bytes": 2},
-            ],
-            1,
-            1,
-        ),
-    ],
+    ("sample_count", "warmup", "measurement"),
+    [(0, 2, 3), (1, 0, 1), (2, 1, 1)],
 )
-def test_memory_series_rejects_incomplete_evidence(
-    samples,
-    warmup_cycles,
-    measurement_cycles,
-):
+def test_memory_series_rejects_incomplete_evidence(sample_count, warmup, measurement):
+    samples = [{"rss_bytes": i, "uss_bytes": i} for i in range(1, sample_count + 1)]
     with pytest.raises(ValueError, match="memory samples"):
         checks.memory_series_metrics(
-            samples,
-            warmup_cycles=warmup_cycles,
-            measurement_cycles=measurement_cycles,
+            samples, warmup_cycles=warmup, measurement_cycles=measurement
         )
 
 
@@ -239,104 +217,76 @@ def _memory_samples(*, retained=False):
                 "qt_interactor_wrapper_count": owners,
             }
         )
-    return {
+    return samples
+
+
+@pytest.mark.parametrize(
+    ("metric", "growth_mib"),
+    [
+        pytest.param(None, None, id="bounded-trend"),
+        ("product_initialization_rss_growth_bytes", 385),
+        ("product_warmup_rss_growth_bytes", 449),
+        ("steady_rss_peak_growth_bytes", 257),
+        ("steady_rss_slope_bytes_per_cycle", 9),
+        ("product_3d_python_owner_counts", None),
+    ],
+)
+def test_memory_contract(metric, growth_mib):
+    cycles = {"warmup_cycles": 2, "measurement_cycles": 3}
+    samples = _memory_samples(retained=metric == "product_3d_python_owner_counts")
+    result = {
         "product_3d_status": "PASS",
         "product_memory_samples": samples,
-        **checks.memory_series_metrics(samples, warmup_cycles=2, measurement_cycles=3),
+        **checks.memory_series_metrics(samples, **cycles),
     }
-
-
-def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
-    result = _memory_samples()
-    assert (
-        checks.memory_contract_failures(result, warmup_cycles=2, measurement_cycles=3)
-        == []
-    )
-
-
-@pytest.mark.parametrize(
-    ("metric", "value"),
-    [
-        ("product_initialization_rss_growth_bytes", 385 * 1024 * 1024),
-        ("product_warmup_rss_growth_bytes", 449 * 1024 * 1024),
-        ("steady_rss_peak_growth_bytes", 257 * 1024 * 1024),
-        ("steady_rss_slope_bytes_per_cycle", 9 * 1024 * 1024),
-    ],
-)
-def test_memory_contract_fails_closed_for_unbounded_native_growth(metric, value):
-    result = _memory_samples()
-    result[metric] = value
-
-    assert metric in checks.memory_contract_failures(
-        result,
-        warmup_cycles=2,
-        measurement_cycles=3,
-    )
-
-
-def test_memory_contract_rejects_retained_3d_python_owners():
-    result = _memory_samples(retained=True)
-    failures = checks.memory_contract_failures(
-        result,
-        warmup_cycles=2,
-        measurement_cycles=3,
-    )
-
-    assert "product_3d_python_owner_counts" in failures
+    if growth_mib is not None:
+        result[metric] = growth_mib * 1024**2
+    failures = checks.memory_contract_failures(result, **cycles)
+    if metric is None:
+        assert failures == []
+    else:
+        assert metric in failures
 
 
 @pytest.mark.parametrize(
-    ("failed_metric", "failed_value"),
+    ("mode", "metric", "invalid"),
     [
-        ("pool_drained_before_close", False),
-        ("unrelated_global_work_started", False),
-        ("unrelated_global_work_active_at_finalize", False),
-        ("child_finalizers_completed", False),
-        ("child_finalizers_exactly_once", False),
-        ("two_d_resources_released", False),
-        ("active_3d_engine_close_safe", False),
-        ("active_3d_probe_close_safe", False),
-        ("resources_finalized", False),
-        ("product_saliency_operations_primed", 0),
-        ("product_saliency_operations_served", 1),
-        ("product_2d_replaced_resources_released", 2),
-        ("product_map_renders_installed", 0),
-        ("product_spectrogram_renders_installed", 0),
-        ("product_topomap_renders_installed", 0),
-        ("active_3d_engine_late_callbacks", 1),
-        ("active_3d_probe_late_callbacks", 1),
-        ("active_3d_worker_gui_heartbeat_ticks", 0),
+        ("default", "pool_drained_before_close", False),
+        ("default", "unrelated_global_work_started", False),
+        ("default", "unrelated_global_work_active_at_finalize", False),
+        ("default", "child_finalizers_completed", False),
+        ("default", "child_finalizers_exactly_once", False),
+        ("default", "two_d_resources_released", False),
+        ("default", "active_3d_engine_close_safe", False),
+        ("default", "active_3d_probe_close_safe", False),
+        ("default", "resources_finalized", False),
+        ("default", "product_saliency_operations_primed", 0),
+        ("default", "product_saliency_operations_served", 1),
+        ("default", "product_2d_replaced_resources_released", 2),
+        ("default", "product_map_renders_installed", 0),
+        ("default", "product_spectrogram_renders_installed", 0),
+        ("default", "product_topomap_renders_installed", 0),
+        ("default", "active_3d_engine_late_callbacks", 1),
+        ("default", "active_3d_probe_late_callbacks", 1),
+        ("default", "active_3d_worker_gui_heartbeat_ticks", 0),
+        ("interactive", "three_d_interactor_closed", False),
+        ("interactive", "three_d_interactor_wrapper_released", False),
+        ("interactive", "three_d_interactor_close_verified", False),
+        ("interactive", "three_d_interactor_close_attempts", 0),
+        ("interactive", "three_d_interactor_close_successes", 0),
+        ("interactive", "three_d_finalizer_count", 0),
+        ("headless", "product_topomap_block_reason", ""),
+        ("headless", "product_3d_block_reason", ""),
+        ("headless", "active_3d_worker_block_reason", ""),
+        ("headless", "active_3d_engine_close_safe", True),
     ],
 )
-def test_stress_contract_fails_closed_for_required_resource_metrics(
-    failed_metric,
-    failed_value,
-):
-    result = _passing_stress_result()
-    result[failed_metric] = failed_value
-
-    assert failed_metric in checks.stress_contract_failures(result, cycles=1)
-
-
-@pytest.mark.parametrize(
-    ("failed_metric", "failed_value"),
-    [
-        ("three_d_interactor_closed", False),
-        ("three_d_interactor_wrapper_released", False),
-        ("three_d_interactor_close_verified", False),
-        ("three_d_interactor_close_attempts", 0),
-        ("three_d_interactor_close_successes", 0),
-        ("three_d_finalizer_count", 0),
-    ],
-)
-def test_stress_contract_fails_closed_for_interactive_3d_finalization(
-    failed_metric,
-    failed_value,
-):
-    result = _passing_stress_result(interactive_3d=True)
-    result[failed_metric] = failed_value
-
-    assert failed_metric in checks.stress_contract_failures(result, cycles=1)
+def test_stress_contract_rejects_invalid_lifecycle_metric(mode, metric, invalid):
+    result = _passing_stress_result(
+        interactive_3d=mode == "interactive", headless_macos=mode == "headless"
+    )
+    result[metric] = invalid
+    assert metric in checks.stress_contract_failures(result, cycles=1)
 
 
 def test_stress_contract_requires_3d_render_for_every_interactive_cycle():
@@ -356,30 +306,6 @@ def test_stress_contract_accepts_explicit_headless_macos_blocked_scope():
     result = _passing_stress_result(headless_macos=True, cycles=3)
 
     assert checks.stress_contract_failures(result, cycles=3) == []
-
-
-@pytest.mark.parametrize(
-    "metric",
-    [
-        "product_topomap_block_reason",
-        "product_3d_block_reason",
-        "active_3d_worker_block_reason",
-    ],
-)
-def test_headless_macos_contract_requires_a_reason_for_each_blocked_surface(metric):
-    result = _passing_stress_result(headless_macos=True)
-    result[metric] = ""
-
-    assert metric in checks.stress_contract_failures(result, cycles=1)
-
-
-def test_headless_macos_contract_rejects_claimed_unexecuted_worker_metrics():
-    result = _passing_stress_result(headless_macos=True)
-    result["active_3d_engine_close_safe"] = True
-
-    assert "active_3d_engine_close_safe" in checks.stress_contract_failures(
-        result, cycles=1
-    )
 
 
 @pytest.mark.parametrize("status", ["SKIP", "BLOCKED"])
