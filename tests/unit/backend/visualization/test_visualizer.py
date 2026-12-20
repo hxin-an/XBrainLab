@@ -379,75 +379,33 @@ def test_topomap_rejects_channel_position_count_mismatch(
         visualizer.get_plt("Gradient", False)
 
 
-def test_saliency_map_uses_sequential_scale_for_nonnegative_methods(
-    epochs,
-):
-    _label_epochs(epochs, "left")
-    gradient = {0: np.full((2, len(ch_names), 64), 2.0)}
-
-    visualizer = SaliencyMapViz(_class_data(epochs, gradient, "SmoothGrad_Squared"))
-    fig = visualizer.get_plt("SmoothGrad_Squared", False)
-    image = fig.axes[0].images[0]
-
-    assert image.get_cmap().name == "Reds"
-    assert image.get_clim() == pytest.approx((0.0, 2.0))
-    plt.close(fig)
-
-
-def test_saliency_map_centers_signed_scale_on_zero(
-    epochs,
-):
-    _label_epochs(epochs, "left")
-    signed = np.empty((2, len(ch_names), 64))
-    signed[:, 0, :] = -2.0
-    signed[:, 1, :] = 1.0
-    gradient = {0: signed}
-
-    visualizer = SaliencyMapViz(_class_data(epochs, gradient))
-    fig = visualizer.get_plt("Gradient", False)
-    image = fig.axes[0].images[0]
-
-    assert image.get_cmap().name == "coolwarm"
-    assert image.get_clim() == pytest.approx((-2.0, 2.0))
-    plt.close(fig)
-
-
-def test_saliency_map_shares_signed_scale_across_classes(
-    epochs,
-):
-    _label_epochs(epochs, "left", "right")
-    left = np.full((2, len(ch_names), 64), -1.0)
-    right = np.full((2, len(ch_names), 64), 4.0)
-    gradient = {0: left, 1: right}
-
-    visualizer = SaliencyMapViz(_class_data(epochs, gradient))
-    fig = visualizer.get_plt("Gradient", False)
-    images = [axis.images[0] for axis in fig.axes if axis.images]
-
-    assert len(images) == 2
-    for image in images:
-        assert image.get_clim() == pytest.approx((-4.0, 4.0))
-    plt.close(fig)
-
-
 @pytest.mark.parametrize(
-    ("method", "absolute"),
-    [("SmoothGrad_Squared", False), ("Gradient", True)],
+    ("method", "absolute", "channels", "cmap", "limits"),
+    [
+        ("SmoothGrad_Squared", False, [(2, 2)], "Reds", (0, 2)),
+        ("Gradient", False, [(-2, 1)], "coolwarm", (-2, 2)),
+        ("Gradient", False, [(-1, -1), (4, 4)], "coolwarm", (-4, 4)),
+        ("SmoothGrad_Squared", False, [(2, 2), (7, 7)], "Reds", (0, 7)),
+        ("Gradient", True, [(2, 2), (7, 7)], "Reds", (0, 7)),
+    ],
 )
-def test_saliency_map_shares_nonnegative_scale_across_classes(epochs, method, absolute):
-    _label_epochs(epochs, "left", "right")
+def test_saliency_map_shares_scale_across_classes(
+    epochs, method, absolute, channels, cmap, limits
+):
+    _label_epochs(epochs, *("left", "right")[: len(channels)])
     gradient = {
-        0: np.full((2, len(ch_names), 64), 2.0),
-        1: np.full((2, len(ch_names), 64), 7.0),
+        key: np.broadcast_to(
+            np.array(values, dtype=float)[:, None], (2, len(ch_names), 64)
+        )
+        for key, values in enumerate(channels)
     }
-
     visualizer = SaliencyMapViz(_class_data(epochs, gradient, method))
     fig = visualizer.get_plt(method, absolute)
     images = [axis.images[0] for axis in fig.axes if axis.images]
-
-    assert len(images) == 2
+    assert len(images) == len(channels)
     for image in images:
-        assert image.get_clim() == pytest.approx((0.0, 7.0))
+        assert image.get_cmap().name == cmap
+        assert image.get_clim() == pytest.approx(limits)
     plt.close(fig)
 
 

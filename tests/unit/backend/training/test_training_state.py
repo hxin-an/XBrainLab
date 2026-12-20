@@ -118,6 +118,24 @@ def test_async_stop_waits_for_terminal_publication_before_restart() -> None:
     service.shutdown()
 
 
+def test_shutdown_from_training_update_does_not_join_its_own_monitor():
+    service = TrainingStateService(_TrainingStudy([]))
+    returned = Event()
+
+    def shutdown():
+        service.shutdown()
+        returned.set()
+
+    service.subscribe("training_updated", shutdown)
+    generation = service.start_training(interactive=True)
+    try:
+        assert returned.wait(timeout=2)
+        assert not service.wait_for_terminal_notification(generation, timeout=0)
+    finally:
+        service.stop_training()
+        service.shutdown()
+
+
 def _terminal(run_id: int) -> TrainingLifecycleEvent:
     return TrainingLifecycleEvent(
         token=TrainingStateToken(generation=7, stable=True),

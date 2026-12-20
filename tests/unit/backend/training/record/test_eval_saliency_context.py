@@ -346,72 +346,42 @@ def test_legacy_context_schema_artifact_is_rejected_as_unsafe(
         EvalRecord.load(str(tmp_path))
 
 
-def test_previous_bounded_hash_artifact_keeps_metrics_but_saliency_fails_closed(
-    tmp_path,
-) -> None:
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("legacy", "schema version 2"),
+        ("missing", "incomplete"),
+        ("epoch", "integrity"),
+        ("model", "integrity"),
+    ],
+)
+def test_incompatible_saliency_preserves_metrics_and_refuses_render(
+    tmp_path, damage, reason
+):
     epoch_data = _EpochContext()
     _record(context=_context(epoch_data)).export(str(tmp_path))
     manifest = _read_eval_manifest(tmp_path)
-    payload = manifest["payload"]
-    payload["saliency_context"]["schema_version"] = 2
-    payload["saliency_context"]["producer_identity"]["schema_version"] = 1
+    context = manifest["payload"]["saliency_context"]
+    if damage == "legacy":
+        context["schema_version"] = 2
+        context["producer_identity"]["schema_version"] = 1
+    elif damage == "missing":
+        context.pop("producer_identity")
+    elif damage == "epoch":
+        context["epoch_data_fingerprint"] = "f" * 64
+    else:
+        context["producer_identity"]["model_fingerprint"] = "f" * 64
     _write_eval_manifest(tmp_path, manifest)
 
     loaded = EvalRecord.load(str(tmp_path))
-
     assert loaded is not None
     np.testing.assert_array_equal(loaded.label, np.array([0, 1]))
     assert loaded.saliency_context_status == "incompatible"
-    assert "schema version 2" in (loaded.saliency_recompute_reason or "")
-    with pytest.raises(SaliencyContextError, match=r"schema version 2"):
-        loaded.validate_sealed_saliency_render_snapshot(
-            epoch_data, producer_identity=_producer_identity()
-        )
-
-
-def test_current_schema_missing_producer_field_fails_closed(tmp_path) -> None:
-    epoch_data = _EpochContext()
-    _record(context=_context(epoch_data)).export(str(tmp_path))
-    manifest = _read_eval_manifest(tmp_path)
-    manifest["payload"]["saliency_context"].pop("producer_identity")
-    _write_eval_manifest(tmp_path, manifest)
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
-    assert loaded.saliency_context_status == "incompatible"
-    assert "incomplete" in (loaded.saliency_recompute_reason or "").lower()
-
-
-def test_tampered_context_fingerprint_fails_closed(tmp_path) -> None:
-    epoch_data = _EpochContext()
-    _record(context=_context(epoch_data)).export(str(tmp_path))
-    manifest = _read_eval_manifest(tmp_path)
-    manifest["payload"]["saliency_context"]["epoch_data_fingerprint"] = "f" * 64
-    _write_eval_manifest(tmp_path, manifest)
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
-    assert loaded.saliency_context_status == "incompatible"
-    assert "integrity" in (loaded.saliency_recompute_reason or "").lower()
-
-
-def test_tampered_producer_fingerprint_fails_closed(tmp_path) -> None:
-    epoch_data = _EpochContext()
-    _record(context=_context(epoch_data)).export(str(tmp_path))
-    manifest = _read_eval_manifest(tmp_path)
-    manifest["payload"]["saliency_context"]["producer_identity"][
-        "model_fingerprint"
-    ] = "f" * 64
-    _write_eval_manifest(tmp_path, manifest)
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
-    assert loaded.saliency_context_status == "incompatible"
-    assert "integrity" in (loaded.saliency_recompute_reason or "").lower()
-    with pytest.raises(SaliencyContextError, match=r"integrity.*Recompute saliency"):
+    assert reason in (loaded.saliency_recompute_reason or "").lower()
+    match = (
+        r"integrity.*Recompute saliency" if reason == "integrity" else f"(?i){reason}"
+    )
+    with pytest.raises(SaliencyContextError, match=match):
         loaded.validate_sealed_saliency_render_snapshot(
             epoch_data, producer_identity=_producer_identity()
         )

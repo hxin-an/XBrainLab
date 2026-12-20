@@ -512,51 +512,34 @@ def test_braindecode_factory_contains_third_party_matplotlib_style_changes(
     assert matplotlib.rcParams["font.size"] == original_font_size
 
 
-def _build_two_channel_model(spec):
-    chs_info = [{"ch_name": "C3"}, {"ch_name": "C4"}]
-
-    return spec.factory(
+@pytest.mark.parametrize(
+    ("module", "model", "context"),
+    [
+        (
+            "eegpt",
+            "InterpolatedEEGPT",
+            {"chs_info": [{"ch_name": "C3"}, {"ch_name": "C4"}]},
+        ),
+        ("steegformer", "STEEGFormer", {"n_chans": 2, "chan_pos_idx": [0, 1]}),
+    ],
+)
+def test_factory_passes_only_declared_signal_context(
+    monkeypatch, module, model, context
+):
+    spec = get_model_spec(
+        f"braindecode.{model.casefold()}", provider_status=_healthy_provider()
+    )
+    monkeypatch.setitem(
+        sys.modules, f"braindecode.models.{module}", SimpleNamespace(**{model: dict})
+    )
+    built = spec.factory(
         n_classes=2,
         channels=2,
         samples=128,
         sfreq=128.0,
-        chs_info=chs_info,
+        chs_info=[{"ch_name": "C3"}, {"ch_name": "C4"}],
     )
-
-
-def test_factory_passes_only_declared_signal_context(monkeypatch) -> None:
-    spec = get_model_spec(
-        "braindecode.interpolatedeegpt",
-        provider_status=_healthy_provider(),
-    )
-    monkeypatch.setitem(
-        sys.modules, "braindecode.models.eegpt", SimpleNamespace(InterpolatedEEGPT=dict)
-    )
-    built = _build_two_channel_model(spec)
-
-    assert built == {
-        "n_outputs": 2,
-        "n_times": 128,
-        "chs_info": [{"ch_name": "C3"}, {"ch_name": "C4"}],
-    }
-
-
-def test_factory_passes_local_steegformer_channel_mapping(monkeypatch) -> None:
-    spec = get_model_spec(
-        "braindecode.steegformer",
-        provider_status=_healthy_provider(),
-    )
-    monkeypatch.setitem(
-        sys.modules, "braindecode.models.steegformer", SimpleNamespace(STEEGFormer=dict)
-    )
-    built = _build_two_channel_model(spec)
-
-    assert built == {
-        "n_chans": 2,
-        "n_outputs": 2,
-        "n_times": 128,
-        "chan_pos_idx": [0, 1],
-    }
+    assert built == {"n_outputs": 2, "n_times": 128, **context}
 
 
 @pytest.mark.parametrize("model_id", _BASELINE_FORWARD_MODEL_IDS)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -305,11 +305,10 @@ class TrainingManager:
         self._training_option: TrainingOption | None = None
         self.trainer: Trainer | None = None
         self.saliency_params: dict | None = None
-        # Acquire pipeline before saliency when both are needed; never wait for a
-        # worker while holding the saliency lock.
+        # Trainer and saliency generations publish together. Never join a worker
+        # or deliver notifications under this lock.
         self._training_pipeline_lock = RLock()
         self._training_operation_owner: _TrainingPipelineOperationLease | None = None
-        self._saliency_job_lock = RLock()
         self._saliency_request_sequence = 0
         self._saliency_cancellation_epoch = 0
         self._saliency_request_owner: _SaliencyRequest | None = None
@@ -349,8 +348,8 @@ class TrainingManager:
         expected: TrainingPipelineMutationBoundary,
         replacement: CompletedStudyTraining | None,
     ) -> Iterator[CompletedStudyTraining]:
-        """Detach or adopt a completed study under the existing lifecycle locks."""
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        """Detach or adopt a completed study under the lifecycle lock."""
+        with self._training_pipeline_lock:
             if self._capture_pipeline_mutation_boundary_locked() != expected:
                 raise StaleTrainingPipelineMutationError
             previous = CompletedStudyTraining(
@@ -502,7 +501,7 @@ class TrainingManager:
                 self._require_operation_current_locked(
                     lease, RuntimeError("Trainer changed before training could start")
                 )
-                self._retire_post_training_saliency_status()
+                self._retire_post_training_saliency_status_locked()
                 trainer.run(interact=True)
                 if not interact or admission.stop_requested:
                     admission.run = read_training_terminal_outcome(trainer).run
@@ -659,7 +658,7 @@ class TrainingManager:
 
     def get_post_training_saliency_status(self) -> PostTrainingSaliencyStatus:
         """Return the immutable status of the latest background saliency job."""
-        with self._saliency_job_lock:
+        with self._training_pipeline_lock:
             return self._post_training_saliency_status
 
     def get_post_training_saliency_terminal_delivery_state(
@@ -759,7 +758,7 @@ class TrainingManager:
     ) -> PostTrainingSaliencyScheduleOutcome:
         """Verify the completed run before reserving a generation for preparation."""
         methods = self._requested_saliency_methods(params)
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             trainer = self.trainer
             request = _SaliencyRequest(
                 self._saliency_request_sequence + 1,
@@ -796,7 +795,7 @@ class TrainingManager:
         if not entries:
             return self._decline(request, _Reason.NO_FINISHED_RECORDS)
 
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             if not self._can_admit_saliency_locked(request):
                 return self._decline_locked(request, _Reason.REQUEST_SUPERSEDED)
             self._saliency_request_sequence = request.generation
@@ -807,7 +806,7 @@ class TrainingManager:
                 request, params, entries
             )
         finally:
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 if self._saliency_request_owner is request:
                     self._saliency_request_owner = None
                 self._saliency_request_cleanup_events.pop(request.generation).set()
@@ -859,7 +858,7 @@ class TrainingManager:
             )
         except Exception as exc:
             return self._decline(request, _Reason.PREVIOUS_JOB_NOT_CANCELLED, exc)
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             if not current or self._saliency_request_owner is not request:
                 return self._decline_locked(request, _Reason.REQUEST_SUPERSEDED)
             if self.trainer is not request.trainer:
@@ -912,7 +911,7 @@ class TrainingManager:
             logger.warning(
                 "Could not schedule saliency: %s", reason.value, exc_info=exc
             )
-        with self._saliency_job_lock:
+        with self._training_pipeline_lock:
             return self._decline_locked(request, reason, exc)
 
     def _decline_locked(
@@ -952,7 +951,7 @@ class TrainingManager:
         """Compute outside shared locks, then compare-and-publish once."""
 
         def should_cancel() -> bool:
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 return not self._saliency_job_is_current_locked(request)
 
         sequence = request.generation
@@ -961,7 +960,7 @@ class TrainingManager:
             from . import saliency_update  # noqa: PLC0415
 
             request.target.wait_for_command_completion()
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 if not self._saliency_job_is_current_locked(request):
                     return
                 self._transition_post_training_saliency_locked(
@@ -973,7 +972,7 @@ class TrainingManager:
             updates = saliency_update.compute_saliency_updates(
                 request.trainer, plans, should_cancel=should_cancel
             )
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 if not self._saliency_job_is_current_locked(request):
                     return
                 try:
@@ -1001,7 +1000,7 @@ class TrainingManager:
         except Exception as exc:
             oom = is_cuda_oom_error(exc)
             logger.exception("Automatic post-training saliency failed")
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 terminal_status = self._transition_post_training_saliency_locked(
                     sequence,
                     PostTrainingSaliencyPhase.FAILED,
@@ -1026,7 +1025,7 @@ class TrainingManager:
         status: PostTrainingSaliencyStatus | None,
     ) -> None:
         if status is None:
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 status = self._transition_post_training_saliency_locked(
                     request.generation,
                     PostTrainingSaliencyPhase.CANCELLED,
@@ -1036,7 +1035,7 @@ class TrainingManager:
             if status is not None:
                 self._notify_post_training_saliency_terminal(status)
         finally:
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 if (
                     self._saliency_worker
                     and self._saliency_worker.thread is current_thread()
@@ -1068,7 +1067,7 @@ class TrainingManager:
         message: str | None = None,
         diagnostic_type: str | None = None,
     ) -> PostTrainingSaliencyStatus | None:
-        """Compare-and-transition while ``_saliency_job_lock`` is held."""
+        """Compare-and-transition while ``_training_pipeline_lock`` is held."""
         current = self._post_training_saliency_status
         if current.generation != generation or not current.phase.active:
             return None
@@ -1088,7 +1087,7 @@ class TrainingManager:
         """Notify observers only while this terminal generation remains current."""
         if not status.phase.terminal:
             return
-        with self._saliency_job_lock:
+        with self._training_pipeline_lock:
             if self._post_training_saliency_status != status:
                 return
         stage = self._stage_terminal.get()
@@ -1117,7 +1116,7 @@ class TrainingManager:
     ) -> bool:
         """Cancel one job, bounding any wait before the GPU can be reused."""
         cancelled_status: PostTrainingSaliencyStatus | None = None
-        with self._saliency_job_lock:
+        with self._training_pipeline_lock:
             if (
                 request_generation is not None
                 and request_generation != self._saliency_request_sequence
@@ -1150,16 +1149,15 @@ class TrainingManager:
             raise SaliencyCancellationTimeoutError
         return True
 
-    def _retire_post_training_saliency_status(self) -> None:
+    def _retire_post_training_saliency_status_locked(self) -> None:
         """Start a fresh lifecycle generation after its trainer becomes stale."""
-        with self._saliency_job_lock:
-            self._saliency_cancellation_epoch += 1
-            self._saliency_request_sequence += 1
-            self._saliency_request_owner = None
-            self._saliency_job_owner = None
-            self._post_training_saliency_status = PostTrainingSaliencyStatus.idle(
-                generation=self._saliency_request_sequence,
-            )
+        self._saliency_cancellation_epoch += 1
+        self._saliency_request_sequence += 1
+        self._saliency_request_owner = None
+        self._saliency_job_owner = None
+        self._post_training_saliency_status = PostTrainingSaliencyStatus.idle(
+            generation=self._saliency_request_sequence,
+        )
 
     def wait_for_saliency_job(self, timeout: float | None = None) -> bool:
         """Wait for the current background saliency job at lifecycle gates."""
@@ -1179,7 +1177,7 @@ class TrainingManager:
             return None if deadline is None else max(0.0, deadline - monotonic())
 
         while True:
-            with self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 preparations = self._saliency_request_cleanup_events
                 events = [
                     event
@@ -1227,13 +1225,13 @@ class TrainingManager:
         """Capture one view in the same lock order as result publication.
 
         Identity and saliency publication precede the trainer tracker. Status
-        getters re-enter these manager locks while assembling the view; no
+        getters re-enter the manager lock while assembling the view; no
         callback or worker join runs inside this read scope. Active training
         mutations touch only trainer/holder/record state, so their completion
-        needs neither manager lock while the tracker waits briefly. Untracked
+        needs no manager lock while the tracker waits briefly. Untracked
         or long-busy trainers still require optimistic boundary verification.
         """
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             trainer = self.trainer
             read = getattr(type(trainer), "state_snapshot_read", None)
             if callable(read):
@@ -1249,12 +1247,12 @@ class TrainingManager:
         self,
     ) -> TrainingPipelineMutationBoundary:
         """Capture all training truth that a pipeline commit must preserve."""
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             return self._capture_pipeline_mutation_boundary_locked()
 
     def capture_startup_rollback_snapshot(self) -> TrainingStartupRollbackSnapshot:
         """Retain one quiescent trainer, its results, and saliency lifecycle."""
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             boundary = self._capture_pipeline_mutation_boundary_locked()
             trainer = self.trainer
             if not boundary.is_quiescent:
@@ -1276,7 +1274,7 @@ class TrainingManager:
         """Clean failed startup state before atomically restoring prior truth."""
         if not isinstance(snapshot, TrainingStartupRollbackSnapshot):
             raise TypeError("snapshot must be a TrainingStartupRollbackSnapshot")
-        with self._training_pipeline_lock, self._saliency_job_lock:
+        with self._training_pipeline_lock:
             self._require_training_operation_idle_locked()
             if self._has_active_saliency_work_locked():
                 raise StaleTrainingPipelineMutationError
@@ -1289,7 +1287,7 @@ class TrainingManager:
             if trainer is not None and snapshot.trainer_startup_snapshot is not None:
                 trainer.restore_startup_snapshot(snapshot.trainer_startup_snapshot)
 
-            with self._training_pipeline_lock, self._saliency_job_lock:
+            with self._training_pipeline_lock:
                 self._require_operation_current_locked(lease)
                 if self._has_active_saliency_work_locked():
                     raise StaleTrainingPipelineMutationError
@@ -1302,7 +1300,11 @@ class TrainingManager:
         self,
     ) -> TrainingPipelineMutationBoundary:
         outcome = read_training_terminal_outcome(self.trainer)
-        worker_exiting = outcome.is_terminal and self.is_training()
+        worker_exiting = (
+            outcome.is_terminal
+            and self.trainer is not None
+            and self.trainer.is_running()
+        )
         return TrainingPipelineMutationBoundary(
             read_boundary=self._capture_training_read_boundary_locked(),
             terminal_outcome=outcome,
@@ -1392,7 +1394,7 @@ class TrainingManager:
 
     def has_active_saliency_work(self) -> bool:
         """Return whether a saliency request, worker, or cleanup still owns work."""
-        with self._saliency_job_lock:
+        with self._training_pipeline_lock:
             return self._has_active_saliency_work_locked()
 
     def _has_active_saliency_work_locked(self) -> bool:
@@ -1420,18 +1422,19 @@ class TrainingManager:
             raise TypeError("expected must be a TrainingPipelineMutationBoundary")
         if not callable(publish):
             raise TypeError("publish must be callable")
-        with self._training_pipeline_lock:
-            with self._saliency_job_lock:
+        # Keep admission through cleanup, but let observers read from another
+        # thread as soon as the publication lock is released.
+        with ExitStack() as operation:
+            with (
+                self.defer_post_training_saliency_terminal_notifications(),
+                self._training_pipeline_lock,
+            ):
                 current = self._capture_pipeline_mutation_boundary_locked()
-            if current != expected or not current.is_quiescent:
-                raise StaleTrainingPipelineMutationError
-            lease = self._begin_training_operation_locked()
-            try:
+                if current != expected or not current.is_quiescent:
+                    raise StaleTrainingPipelineMutationError
+                lease = self._begin_training_operation_locked()
+                operation.enter_context(self._operation_scope(lease))
                 publish()
-            except BaseException:
-                self._finish_training_operation_locked(lease)
-                raise
-        with self._operation_scope(lease):
             self._replace_trainer_with_lease(lease)
         return lease.trainer is not None
 
@@ -1474,4 +1477,4 @@ class TrainingManager:
         with self._training_pipeline_lock:
             self._require_operation_current_locked(lease)
             self.trainer = replacement
-            self._retire_post_training_saliency_status()
+            self._retire_post_training_saliency_status_locked()

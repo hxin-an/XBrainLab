@@ -90,66 +90,29 @@ def test_3d_assets_share_exact_geometry_and_reload_when_files_change(
     assert len(Saliency3DEngine._mesh_cache) == 1
 
 
-def _one_based_label_keys(saliency_store):
-    data = _render_data(saliency_store, first_code=1)
-    return tuple(
-        Saliency3DEngine._resolve_saliency_label_key(data, label)
-        for label in ("left", "right")
+@pytest.mark.parametrize(
+    ("first_code", "keys"), [(1, (0, 1)), (1, (1, 2)), (0, ("0", "1"))]
+)
+def test_3d_saliency_resolves_indices_and_event_codes(first_code, keys):
+    store = {key: np.full((2, 4, 32), value) for value, key in enumerate(keys, 1)}
+    data = _render_data(store, first_code=first_code)
+    assert (
+        tuple(
+            Saliency3DEngine._resolve_saliency_label_key(data, label)
+            for label in ("left", "right")
+        )
+        == keys
     )
 
 
-def test_3d_saliency_key_resolution_does_not_confuse_one_based_event_codes_with_class_keys() -> (
-    None
-):
-    saliency_store = {
-        0: np.ones((2, 4, 32)),
-        1: np.ones((2, 4, 32)) * 2,
-    }
-
-    assert _one_based_label_keys(saliency_store) == (0, 1)
-
-
-def test_3d_saliency_key_resolution_preserves_raw_event_code_keys() -> None:
-    saliency_store = {
-        1: np.ones((2, 4, 32)),
-        2: np.ones((2, 4, 32)) * 2,
-    }
-
-    assert _one_based_label_keys(saliency_store) == (1, 2)
-
-
-def test_3d_saliency_key_resolution_does_not_substitute_another_class() -> None:
-    saliency_store = {
-        0: np.empty((0, 4, 32)),
-        1: np.ones((2, 4, 32)),
-    }
+@pytest.mark.parametrize("other_class", [False, True])
+def test_3d_saliency_rejects_empty_class_without_substitution(other_class):
+    store = {0: np.empty((0, 4, 32))}
+    if other_class:
+        store[1] = np.ones((2, 4, 32))
 
     with pytest.raises(KeyError, match="No saliency for selected class 'left'"):
-        Saliency3DEngine._resolve_saliency_label_key(
-            _render_data(saliency_store), "left"
-        )
-
-
-def test_3d_saliency_key_resolution_requires_nonempty_saliency_data() -> None:
-    saliency_store = {0: np.empty((0, 4, 32))}
-
-    with pytest.raises(KeyError, match="No saliency for selected class 'left'"):
-        Saliency3DEngine._resolve_saliency_label_key(
-            _render_data(saliency_store), "left"
-        )
-
-
-def test_3d_saliency_key_resolution_preserves_stringified_class_keys() -> None:
-    saliency_store = {
-        "0": np.ones((2, 4, 32)),
-        "1": np.ones((2, 4, 32)) * 2,
-    }
-
-    key = Saliency3DEngine._resolve_saliency_label_key(
-        _render_data(saliency_store), "right"
-    )
-
-    assert key == "1"
+        Saliency3DEngine._resolve_saliency_label_key(_render_data(store), "left")
 
 
 @pytest.mark.parametrize(

@@ -60,7 +60,6 @@ from XBrainLab.backend.training.training_plan import (
     TrainingPlanHolder,
     TrainRecord,
 )
-from XBrainLab.backend.utils import set_seed
 from XBrainLab.backend.utils.seed import get_random_state
 
 epoch_template = plan_fixtures.epoch_template
@@ -276,7 +275,13 @@ def test_epoch_runner_receives_a_distinct_unweighted_validation_criterion(
 ):
     record = base_holder.get_plans()[0]
     train, validation, _ = base_holder.get_loader(record)
-    with patch("XBrainLab.backend.training.epoch_runner.EpochRunner.run") as run:
+    criteria = []
+
+    def observe(module, inputs, output):
+        if isinstance(module, torch.nn.CrossEntropyLoss):
+            criteria.append(module)
+
+    with torch.nn.modules.module.register_module_forward_hook(observe):
         base_holder.train_one_epoch(
             record.model,
             train,
@@ -286,7 +291,8 @@ def test_epoch_runner_receives_a_distinct_unweighted_validation_criterion(
             record,
         )
 
-    validation_criterion = run.call_args.kwargs["validation_criterion"]
+    assert criteria[0] is record.criterion
+    validation_criterion = criteria[-1]
     assert validation_criterion is not record.criterion
     assert validation_criterion.weight is None
 
@@ -327,20 +333,29 @@ def test_training_plan_fails_if_epoch_data_becomes_nonfinite_after_configuration
     assert all(not record.is_finished() for record in base_holder.get_plans())
 
 
-def test_explicit_seed_derives_repeat_seeds_before_model_creation(
+@pytest.mark.parametrize("seed, repeats", [(8128, 3), (None, 2)])
+def test_seed_derives_repeat_seeds_before_model_creation(
+    seed,
+    repeats,
     model_holder,
     dataset,
     training_option,
 ):
-    training_option.repeat_num = 3
-    training_option.seed = 8128
+    training_option.repeat_num = repeats
+    training_option.seed = seed
     training_option.validate()
 
     first = TrainingPlanHolder(model_holder, dataset, training_option, {})
     second = TrainingPlanHolder(model_holder, dataset, training_option, {})
 
-    assert [record.seed for record in first.get_plans()] == [8128, 8129, 8130]
-    assert [record.seed for record in second.get_plans()] == [8128, 8129, 8130]
+    base = training_option.seed
+    assert type(base) is int
+    if seed is not None:
+        assert base == seed
+    for holder in (first, second):
+        assert [record.seed for record in holder.get_plans()] == list(
+            range(base, base + repeats)
+        )
     for first_record, second_record in zip(
         first.get_plans(),
         second.get_plans(),
@@ -355,7 +370,7 @@ def test_explicit_seed_derives_repeat_seeds_before_model_creation(
             )
         )
 
-    training_option.seed = 8129
+    training_option.seed = base + 1
     different = TrainingPlanHolder(model_holder, dataset, training_option, {})
     assert any(
         not first_weight.equal(different_weight)
@@ -457,31 +472,6 @@ def test_partial_repeat_cannot_resume_without_optimizer_and_loader_state(
     assert (record.start_timestamp, record.end_timestamp) == timestamps
 
 
-def test_default_training_seed_resolves_one_base_for_all_repeats(
-    model_holder,
-    dataset,
-    training_option,
-):
-    training_option.repeat_num = 2
-
-    with patch(
-        "XBrainLab.backend.training.training_plan.set_seed",
-        wraps=set_seed,
-    ) as apply_seed:
-        holder = TrainingPlanHolder(model_holder, dataset, training_option, {})
-
-    assert type(training_option.seed) is int
-    assert len(holder.get_plans()) == 2
-    assert [record.seed for record in holder.get_plans()] == [
-        training_option.seed,
-        training_option.seed + 1,
-    ]
-    assert [item.kwargs["seed"] for item in apply_seed.call_args_list] == [
-        training_option.seed,
-        training_option.seed + 1,
-    ]
-
-
 def test_training_plan_holder_get_loader(base_holder):
     train, validation, test = base_holder.get_loader(base_holder.get_plans()[0])
     dataset = base_holder.dataset
@@ -501,10 +491,8 @@ def test_training_plan_holder_get_loader(base_holder):
     torch.testing.assert_close(next(iter(test)), next(iter(validation)))
 
 
-@pytest.mark.parametrize("change", ["weights", "early_stopping"])
-def test_saliency_identity_tracks_training_settings_separately_from_weights(
-    base_holder, change
-):
+@pytest.fixture
+def saliency_identity(base_holder):
     record = base_holder.get_plans()[0]
     record.best_val_loss_model = record.model.state_dict()
 
@@ -513,11 +501,21 @@ def test_saliency_identity_tracks_training_settings_separately_from_weights(
             record, evaluation_split="test"
         )
 
+    return record, identity
+
+
+@pytest.mark.parametrize("change", ["weights", "early_stopping", "seed"])
+def test_saliency_identity_tracks_training_settings_separately_from_weights(
+    base_holder, saliency_identity, change
+):
+    record, identity = saliency_identity
     baseline = identity()
     unchanged = identity()
     assert unchanged == baseline
     assert unchanged.fingerprint == baseline.fingerprint
-    if change == "weights":
+    if change == "seed":
+        record.seed += 1
+    elif change == "weights":
         resolved = record.class_weighting["resolved"]
         resolved["weights"] = [2.0] * len(resolved["class_order"])
     else:
@@ -530,89 +528,52 @@ def test_saliency_identity_tracks_training_settings_separately_from_weights(
     assert changed.model_fingerprint == baseline.model_fingerprint
 
 
-def test_saliency_rejects_holder_identity_different_from_captured_run(base_holder):
-    record = base_holder.get_plans()[0]
-    record.best_val_loss_model = record.model.state_dict()
-    baseline = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    original_provider = base_holder.model_holder.provider
-    original_revision = base_holder.model_holder.source_revision
-    base_holder.model_holder.provider = "legacy-braindecode"
-    base_holder.model_holder.source_revision = "braindecode==1.6.1+xbrainlab-reviewed"
-
-    with pytest.raises(ValueError, match="no longer matches"):
-        base_holder.build_saliency_producer_identity(
-            record,
-            evaluation_split="test",
-        )
-
-    base_holder.model_holder.provider = original_provider
-    base_holder.model_holder.source_revision = original_revision
-    assert baseline.model_fingerprint
-
-
-def test_saliency_producer_identity_separates_dataset_split_run_and_model(
-    base_holder,
+def test_saliency_rejects_holder_identity_different_from_captured_run(
+    base_holder, saliency_identity, monkeypatch
 ):
-    record = base_holder.get_plans()[0]
-    record.best_val_loss_model = record.model.state_dict()
-    epoch_data = base_holder.dataset.get_epoch_data()
-    baseline = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
+    _, identity = saliency_identity
+    assert identity().model_fingerprint
+    holder = base_holder.model_holder
+    monkeypatch.setattr(holder, "provider", "legacy-braindecode")
+    monkeypatch.setattr(
+        holder, "source_revision", "braindecode==1.6.1+xbrainlab-reviewed"
+    )
+    with pytest.raises(ValueError, match="no longer matches"):
+        identity()
+
+
+@pytest.mark.parametrize("change", ["data", "split"])
+def test_saliency_identity_separates_dataset_and_split(
+    base_holder, saliency_identity, change
+):
+    _, identity = saliency_identity
+    baseline = identity()
+    dataset = base_holder.dataset
+    if change == "data":
+        dataset.get_epoch_data().data.flat[-1] += 1.0
+    else:
+        dataset.test_mask[0] = not dataset.test_mask[0]
+    changed = identity()
+    assert (changed.dataset_fingerprint != baseline.dataset_fingerprint) == (
+        change == "data"
+    )
+    assert (changed.split_fingerprint != baseline.split_fingerprint) == (
+        change == "split"
     )
 
-    original_value = float(epoch_data.data.flat[-1])
-    epoch_data.data.flat[-1] = original_value + 1.0
-    dataset_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    epoch_data.data.flat[-1] = original_value
 
-    original_test_mask = base_holder.dataset.test_mask.copy()
-    base_holder.dataset.test_mask[0] = not base_holder.dataset.test_mask[0]
-    split_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    base_holder.dataset.test_mask = original_test_mask
-
-    original_seed = record.seed
-    record.seed = original_seed + 1
-    run_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    record.seed = original_seed
-
-    with torch.no_grad():
-        original_weight = record.model.fc.weight.flatten()[0].item()
-        record.model.fc.weight.flatten()[0] = original_weight + 1.0
-    model_state_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    with torch.no_grad():
-        record.model.fc.weight.flatten()[0] = original_weight
-
-    original_model_holder = base_holder.model_holder
-    base_holder.model_holder = ModelHolder(FakeModel, {"variant": 1})
-    model_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    base_holder.model_holder = original_model_holder
-
-    assert dataset_changed.dataset_fingerprint != baseline.dataset_fingerprint
-    assert dataset_changed.split_fingerprint == baseline.split_fingerprint
-    assert split_changed.dataset_fingerprint == baseline.dataset_fingerprint
-    assert split_changed.split_fingerprint != baseline.split_fingerprint
-    assert run_changed.run_fingerprint != baseline.run_fingerprint
-    assert model_state_changed.model_fingerprint != baseline.model_fingerprint
-    assert model_changed.model_fingerprint != baseline.model_fingerprint
+@pytest.mark.parametrize("change", ["state", "variant"])
+def test_saliency_identity_tracks_model_state_and_variant(
+    base_holder, saliency_identity, change
+):
+    record, identity = saliency_identity
+    baseline = identity()
+    if change == "state":
+        with torch.no_grad():
+            record.model.fc.weight.flatten()[0] += 1.0
+    else:
+        base_holder.model_holder = ModelHolder(FakeModel, {"variant": 1})
+    assert identity().model_fingerprint != baseline.model_fingerprint
 
 
 @pytest.mark.parametrize(
@@ -683,16 +644,14 @@ def test_unavailable_final_evaluation_saves_progress_without_predictions(
         base_holder.dataset.val_mask[:] = False
         base_holder.dataset.test_mask[:] = False
 
+    def unavailable(*args, **kwargs):
+        pytest.fail("evaluation attempted with no selected model or held-out data")
+
     with (
-        patch.object(Evaluator, "evaluate") as evaluate,
-        patch.object(
-            record, "export_checkpoint", wraps=record.export_checkpoint
-        ) as export,
+        patch.object(Evaluator, "evaluate", unavailable),
         pytest.raises(FinalEvaluationUnavailableError, match=reason),
     ):
         base_holder.train_one_repeat(record)
-    evaluate.assert_not_called()
-    export.assert_called_once_with()
     assert record.eval_record is None
     assert (Path(record.target_path) / "record").is_file()
     assert not list(Path(record.target_path).glob("eval*"))
@@ -787,41 +746,39 @@ def test_training_plan_holder_one_epoch(base_holder, interrupt):
             model, train_loader, val_loader, record.optim, record.criterion, record
         )
 
-    with patch.object(
-        record, "export_checkpoint", wraps=record.export_checkpoint
-    ) as export:
-        if interrupt:
-            base_holder.set_interrupt()
-            train_epoch()
-            assert record.get_epoch() == 0
-            assert all(not values for values in record.train.values())
-            assert all(not values for values in record.val.values())
-            assert initial.equal(model.fc.weight)
-            export.assert_not_called()
-            return
-
-        start = time.monotonic()
+    output = Path(record.target_path)
+    if interrupt:
+        base_holder.set_interrupt()
         train_epoch()
-        elapsed = time.monotonic() - start
-        assert record.get_epoch() == 1
-        assert not initial.equal(model.fc.weight)
-        assert record.train["lr"] == [0.01]
-        assert 0 <= record.train["time"][0] <= elapsed + 0.1
-        assert record.train[RecordKey.LOSS][0] > 0
-        assert record.val[RecordKey.LOSS][0] > 0
-        assert record.best_record["best_val_loss"] == record.val[RecordKey.LOSS][0]
-        export.assert_not_called()
-
-        train_epoch()
-        assert record.get_epoch() == 2
-        assert len(record.val[RecordKey.LOSS]) == 2
-        export.assert_called_once()
-        state = torch.load(
-            Path(record.target_path) / "Epoch-2-model",
-            weights_only=True,
-            map_location="cpu",
-        )
-        torch.testing.assert_close(state, model.state_dict())
+        assert record.get_epoch() == 0
+        assert all(not values for values in record.train.values())
+        assert all(not values for values in record.val.values())
+        assert initial.equal(model.fc.weight)
+        assert not (output / "record").exists()
+        assert not list(output.glob("Epoch-*-model"))
+        return
+    start = time.monotonic()
+    train_epoch()
+    elapsed = time.monotonic() - start
+    assert record.get_epoch() == 1
+    assert not initial.equal(model.fc.weight)
+    assert record.train["lr"] == [0.01]
+    assert 0 <= record.train["time"][0] <= elapsed + 0.1
+    assert record.train[RecordKey.LOSS][0] > 0
+    assert record.val[RecordKey.LOSS][0] > 0
+    assert record.best_record["best_val_loss"] == record.val[RecordKey.LOSS][0]
+    assert not (output / "record").exists()
+    assert not list(output.glob("Epoch-*-model"))
+    train_epoch()
+    assert record.get_epoch() == 2
+    assert len(record.val[RecordKey.LOSS]) == 2
+    assert list(output.glob("Epoch-*-model")) == [output / "Epoch-2-model"]
+    state = torch.load(
+        Path(record.target_path) / "Epoch-2-model",
+        weights_only=True,
+        map_location="cpu",
+    )
+    torch.testing.assert_close(state, model.state_dict())
 
 
 @pytest.mark.timeout(10)
@@ -1023,9 +980,11 @@ def test_train_one_repeat_keeps_saliency_out_of_training_thread(
     record = _pending_evaluation(base_holder)
     record.eval_record = None
 
-    with patch.object(attribution, "evaluate_with_saliency") as saliency:
+    def unexpected_saliency(*args, **kwargs):
+        pytest.fail("training thread attempted saliency")
+
+    with patch.object(attribution, "evaluate_with_saliency", unexpected_saliency):
         base_holder.train_one_repeat(record)
-    saliency.assert_not_called()
     assert list(record.evaluation_records) == ["training", "validation", "test"]
     evaluation = record.get_eval_record()
     assert evaluation is not None and evaluation is record.evaluation_records["test"]
@@ -1385,6 +1344,13 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
     assert manager.saliency_params is old_params
 
 
+def _count_epoch_hashes():
+    return patch(
+        "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
+        wraps=fingerprint_saliency_epoch_data,
+    )
+
+
 def test_saliency_update_atomically_recomputes_multiple_finished_records(
     base_holder,
 ):
@@ -1403,10 +1369,7 @@ def test_saliency_update_atomically_recomputes_multiple_finished_records(
     params = {"SmoothGrad": {"nt_samples": 1}}
     with (
         _observe_saliency(observe_before_commit) as new_eval_records,
-        patch(
-            "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
-            wraps=fingerprint_saliency_epoch_data,
-        ) as hash_epoch_data,
+        _count_epoch_hashes() as hash_epoch_data,
     ):
         selection = base_holder.prepare_saliency_update_plan(params)
         prepared = base_holder.compute_saliency_update(selection)
@@ -1484,10 +1447,7 @@ def test_manual_saliency_hashes_shared_epochs_once_per_command(finished_holders)
     epochs = finished_holders[0].dataset.get_epoch_data()
     assert finished_holders[1].dataset.get_epoch_data() is epochs
 
-    with patch(
-        "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
-        wraps=fingerprint_saliency_epoch_data,
-    ) as fingerprint:
+    with _count_epoch_hashes() as fingerprint:
         for command in (1, 2):
             manager.set_saliency_params({"_methods": ["Gradient"]})
             assert fingerprint.call_count == command

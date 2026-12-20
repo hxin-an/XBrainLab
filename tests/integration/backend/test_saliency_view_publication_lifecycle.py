@@ -553,9 +553,9 @@ def _observe_publications(
 def _delivery_lock_states(service: ApplicationService) -> tuple[bool, bool, bool]:
     return (
         _lock_available_from_another_thread(
-            service.study.training_manager._saliency_job_lock
+            service.study.training_manager._training_pipeline_lock
         ),
-        _lock_available_from_another_thread(service._command_admission_lock),
+        _lock_available_from_another_thread(service.shutdown_lifecycle.admission_lock),
         _lock_available_from_another_thread(service._command_lock),
     )
 
@@ -1045,7 +1045,7 @@ def _successful_statuses(
 
 
 def _set_manager_status(manager, status: PostTrainingSaliencyStatus) -> None:
-    with manager._saliency_job_lock:
+    with manager._training_pipeline_lock:
         manager._post_training_saliency_status = status
 
 

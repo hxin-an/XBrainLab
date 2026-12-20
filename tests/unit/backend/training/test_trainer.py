@@ -98,23 +98,6 @@ def _publish_predictions(record):
     assert record.get_eval_record() is evaluation
 
 
-def test_trainer_runtime_generation_tracks_nested_record_mutations(tmp_path):
-    holder = tiny_cpu_plan(tmp_path, "tracked")
-    [record] = holder.get_plans()
-    trainer = Trainer([holder])
-    initial = trainer.get_state_generation()
-
-    record.update_train({RecordKey.LOSS: 1.0})
-    after_metric = trainer.get_state_generation()
-    record.step()
-    after_epoch = trainer.get_state_generation()
-    _publish_predictions(record)
-    after_evaluation = trainer.get_state_generation()
-
-    assert initial < after_metric < after_epoch < after_evaluation
-    assert trainer.get_state_snapshot_token().stable is True
-
-
 def test_nested_record_mutation_exception_restores_stable_token(tmp_path):
     holder = tiny_cpu_plan(tmp_path, "tracked")
     [record] = holder.get_plans()
@@ -153,7 +136,7 @@ def test_stable_training_read_does_not_wait_when_already_stable(monkeypatch):
     def unexpected_wait(*_args, **_kwargs):
         pytest.fail("Stable reads must not wait")
 
-    monkeypatch.setattr(tracker._stable, "wait", unexpected_wait)
+    monkeypatch.setattr(tracker.lock, "wait", unexpected_wait)
     with tracker.stable_read():
         assert tracker.token().stable is True
 
@@ -175,7 +158,7 @@ def test_training_snapshot_wait_exception_releases_tracker_lock(monkeypatch, fai
     def interrupted_wait(*_args, **_kwargs):
         raise failure("wait interrupted")
 
-    monkeypatch.setattr(tracker._stable, "wait", interrupted_wait)
+    monkeypatch.setattr(tracker.lock, "wait", interrupted_wait)
     with (
         tracker.mutation(),
         pytest.raises(failure, match="wait interrupted"),
@@ -186,10 +169,10 @@ def test_training_snapshot_wait_exception_releases_tracker_lock(monkeypatch, fai
     lock_available = []
 
     def check_lock():
-        acquired = tracker._lock.acquire(timeout=0.2)
+        acquired = tracker.lock.acquire(timeout=0.2)
         lock_available.append(acquired)
         if acquired:
-            tracker._lock.release()
+            tracker.lock.release()
 
     checker = threading.Thread(target=check_lock)
     checker.start()
@@ -226,28 +209,33 @@ def test_training_state_tracker_concurrent_overlap_stays_unstable():
     assert token == TrainingStateToken(generation=2, stable=True)
 
 
-@pytest.mark.parametrize("add_many", [False, True])
-def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(
-    add_many, tmp_path
-):
+@pytest.mark.parametrize(
+    "prepend_count", [None, 0, 1], ids=["initial", "append", "append-many"]
+)
+def test_plans_track_metrics_epochs_and_predictions(prepend_count, tmp_path):
     holder = tiny_cpu_plan(tmp_path, "tracked")
     [record] = holder.get_plans()
     plans = [holder]
-    if add_many:
+    if prepend_count:
         plans.insert(0, tiny_cpu_plan(tmp_path, "first"))
 
-    trainer = Trainer([])
-    initial = trainer.get_state_generation()
-    trainer.add_training_plan_holders(plans)
+    if prepend_count is None:
+        trainer = Trainer(plans)
+    else:
+        trainer = Trainer([])
+        initial = trainer.get_state_generation()
+        trainer.add_training_plan_holders(plans)
+        assert initial < trainer.get_state_generation()
     assert trainer.get_training_plan_holders() == plans
-    after_add = trainer.get_state_generation()
-
+    before_metric = trainer.get_state_generation()
+    record.update_train({RecordKey.LOSS: 1.0})
+    after_metric = trainer.get_state_generation()
     record.step()
     after_epoch = trainer.get_state_generation()
     _publish_predictions(record)
     after_evaluation = trainer.get_state_generation()
 
-    assert initial < after_add < after_epoch < after_evaluation
+    assert before_metric < after_metric < after_epoch < after_evaluation
     assert trainer.get_state_snapshot_token().stable is True
 
 

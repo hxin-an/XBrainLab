@@ -96,8 +96,7 @@ class SaliencyDelivery(Generic[_Notification]):
         self._pending: dict[int, _Notification] = {}
         self._delivering: int | None = None
         self.delivered = delivered
-        self._timer: Timer | None = None
-        self._fallback: Thread | None = None
+        self._retry: Thread | None = None
         self.unavailable = False
 
     def state(self) -> SaliencyTerminalDeliveryState:
@@ -128,8 +127,10 @@ class SaliencyDelivery(Generic[_Notification]):
 
     def resume(self, worker: Thread | None = None) -> None:
         with self.lock:
-            if worker is not None and not self.claim_locked(worker):
-                return
+            if worker is not None:
+                if worker is not self._retry:
+                    return  # Discarded before wakeup.
+                self._retry = None
             if self._delivering is not None:
                 return
             self.unavailable = False
@@ -170,7 +171,7 @@ class SaliencyDelivery(Generic[_Notification]):
     @property
     def active(self) -> bool:
         """Called under the queue lock, including when reading delivery state."""
-        return self._timer is not None or self._fallback is not None
+        return self._retry is not None
 
     def schedule(self) -> None:
         """Try a timer, then a sleeping worker if the timer cannot be started."""
@@ -187,21 +188,18 @@ class SaliencyDelivery(Generic[_Notification]):
                     if use_timer:
                         worker = Timer(RETRY_DELAY, self._wake)
                         worker.daemon = True
-                        self._timer = worker
                     else:
                         worker = Thread(
                             target=self._wait_then_wake,
                             name="xbrainlab-saliency-delivery-retry",
                             daemon=True,
                         )
-                        self._fallback = worker
+                    self._retry = worker
                 worker.start()
             except Exception:
                 with self.lock:
-                    if worker is self._timer:
-                        self._timer = None
-                    if worker is self._fallback:
-                        self._fallback = None
+                    if worker is self._retry:
+                        self._retry = None
                     if not use_timer and self._pending and not self.active:
                         self.unavailable = True
                         self.idle.clear()
@@ -216,25 +214,14 @@ class SaliencyDelivery(Generic[_Notification]):
     def _wake(self) -> None:
         self.resume(current_thread())
 
-    def claim_locked(self, worker: Thread) -> bool:
-        """Transfer the wakeup to the drainer under the same queue lock."""
-        if worker is self._timer:
-            self._timer = None
-        elif worker is self._fallback:
-            self._fallback = None
-        else:
-            return False  # This queue discarded the wakeup.
-        return True
-
     def discard_locked(self) -> None:
         """Release pending wakeups when the queue is discarded under its lock."""
         self._pending.clear()
         self._delivering = None
         self.idle.set()
-        if self._timer is not None:
-            self._timer.cancel()
-        self._timer = None
-        self._fallback = None
+        if isinstance(self._retry, threading.Timer):
+            self._retry.cancel()
+        self._retry = None
         self.unavailable = False
 
 
@@ -269,8 +256,6 @@ class TrainingStateService(Observable):
         self._monitor_thread: threading.Thread | None = None
         self._shutdown_event = threading.Event()
         self._terminal_handoff_lock = threading.Lock()
-        self._terminal_handoff_sequence = 0
-        self._active_terminal_handoff: _TerminalHandoff | None = None
         self._terminal_handoffs: dict[int, _TerminalHandoff] = {}
 
     def is_training(self) -> bool:
@@ -281,7 +266,8 @@ class TrainingStateService(Observable):
         if self.is_training():
             raise RuntimeError("Training is already running")
 
-        self._retire_previous_monitor()
+        if not self._retire_previous_monitor(timeout=1.0):
+            raise RuntimeError("The previous training monitor is still shutting down")
         handoff = self._reserve_terminal_handoff()
 
         try:
@@ -334,8 +320,7 @@ class TrainingStateService(Observable):
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
-        if self._monitor_thread and self._monitor_thread.is_alive():
-            self._monitor_thread.join(timeout=1.0)
+        self._retire_previous_monitor(timeout=1.0)
         self.cancel_terminal_notification_waits(
             "Training monitoring stopped during application shutdown."
         )
@@ -347,12 +332,11 @@ class TrainingStateService(Observable):
         timeout: float | None = None,
     ) -> bool:
         with self._terminal_handoff_lock:
-            target_generation = (
-                self._terminal_handoff_sequence if generation is None else generation
-            )
-            if target_generation == 0:
+            if generation is None:
+                generation = next(reversed(self._terminal_handoffs), 0)
+            if generation == 0:
                 return True
-            handoff = self._terminal_handoffs.get(target_generation)
+            handoff = self._terminal_handoffs.get(generation)
         return handoff is not None and handoff.wait(timeout)
 
     def wait_until_restart_safe(self, *, timeout: float | None = None) -> bool:
@@ -368,17 +352,21 @@ class TrainingStateService(Observable):
             return max(0.0, deadline - monotonic())
 
         with self._terminal_handoff_lock:
-            handoff = self._active_terminal_handoff
+            handoff = self._pending_handoff_locked()
         if handoff is not None and not handoff.wait(remaining()):
             return False
 
+        return self._retire_previous_monitor(timeout=remaining())
+
+    def _retire_previous_monitor(self, *, timeout: float | None) -> bool:
+        """Only release the exact monitor after it has physically exited."""
         thread = self._monitor_thread
         if thread is None:
             return True
-        if thread is threading.current_thread():
+        if thread is current_thread():
             return False
         if thread.is_alive():
-            thread.join(timeout=remaining())
+            thread.join(timeout=timeout)
         if thread.is_alive():
             return False
         if self._monitor_thread is thread:
@@ -387,7 +375,7 @@ class TrainingStateService(Observable):
 
     def cancel_terminal_notification_waits(self, reason: str) -> None:
         with self._terminal_handoff_lock:
-            handoff = self._active_terminal_handoff
+            handoff = self._pending_handoff_locked()
         if handoff is not None:
             logger.debug("Training terminal wait cancelled: %s", reason)
             self._finish_handoff(handoff, delivered=False)
@@ -423,34 +411,29 @@ class TrainingStateService(Observable):
             if delivered:
                 self._finish_handoff(handoff, delivered=True)
 
+    def _pending_handoff_locked(self) -> _TerminalHandoff | None:
+        """Only the newest generation can still be awaiting delivery."""
+        latest = next(reversed(self._terminal_handoffs.values()), None)
+        return latest if latest and not latest.complete.is_set() else None
+
     def _reserve_terminal_handoff(self) -> _TerminalHandoff:
         with self._terminal_handoff_lock:
-            if self._active_terminal_handoff is not None:
+            if self._pending_handoff_locked() is not None:
                 raise RuntimeError(
                     "The previous training terminal handoff was not delivered"
                 )
-            self._terminal_handoff_sequence += 1
-            handoff = _TerminalHandoff(generation=self._terminal_handoff_sequence)
+            generation = next(reversed(self._terminal_handoffs), 0) + 1
+            handoff = _TerminalHandoff(generation=generation)
             self._terminal_handoffs[handoff.generation] = handoff
-            self._active_terminal_handoff = handoff
             # Keep the latest 32 completed generations for delayed synchronous readers.
             self._terminal_handoffs.pop(handoff.generation - 33, None)
             return handoff
 
     def _finish_handoff(self, handoff: _TerminalHandoff, *, delivered: bool) -> None:
         with self._terminal_handoff_lock:
-            if self._active_terminal_handoff is handoff:
+            if self._pending_handoff_locked() is handoff:
                 handoff.delivered = delivered
-                self._active_terminal_handoff = None
                 handoff.complete.set()
-
-    def _retire_previous_monitor(self) -> None:
-        thread = self._monitor_thread
-        if thread is None or not thread.is_alive():
-            return
-        thread.join(timeout=1.0)
-        if thread.is_alive():
-            raise RuntimeError("The previous training monitor is still shutting down")
 
     def clear_history(self) -> None:
         if self.is_training():
@@ -466,7 +449,7 @@ class TrainingStateService(Observable):
 
     def publish_training_terminal(self, event: TrainingLifecycleEvent) -> object:
         with self._terminal_handoff_lock:
-            handoff = self._active_terminal_handoff
+            handoff = self._pending_handoff_locked()
         delivered = self.notify("training_terminal_published", event)
         if delivered and handoff is not None and handoff.run == event.outcome.run:
             self._finish_handoff(handoff, delivered=True)

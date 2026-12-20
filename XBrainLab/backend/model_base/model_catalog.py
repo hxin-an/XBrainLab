@@ -404,29 +404,31 @@ def discover_model_specs(
     never causes an implicit recovery projection.
     """
     local_models = inspect.getmembers(local_model_module, inspect.isclass)
-    known_local_models = any(name in _LOCAL_DISPLAY_NAMES for name, _ in local_models)
-    specs: list[ModelSpec] = []
-    if include_braindecode and known_local_models:
+    upstream: tuple[ModelSpec, ...] = ()
+    if include_braindecode and any(
+        name in _LOCAL_DISPLAY_NAMES for name, _ in local_models
+    ):
         if provider_status is None:
-            # The searchable dialog renders this cheap metadata projection while
-            # its one checked provider snapshot is still running in the background.
-            specs.extend(_braindecode_specs(signal_context=signal_context))
-        elif provider_status.checked and not provider_status.available:
-            specs.extend(
-                discover_legacy_braindecode_model_specs(
-                    signal_context=signal_context,
+            # The dialog shows only the curated subset until preflight completes.
+            status = _braindecode_installation_status()
+            entries = {entry.model_id: entry for entry in BRAINCDECODE_CATALOG_ENTRIES}
+            upstream = tuple(
+                _braindecode_model_spec(
+                    entries[key], status, signal_context=signal_context
                 )
+                for key in BRAINDECODE_MODEL_IDS
+            )
+        elif provider_status.checked and not provider_status.available:
+            upstream = discover_legacy_braindecode_model_specs(
+                signal_context=signal_context
             )
         else:
-            specs.extend(
-                discover_braindecode_model_specs(
-                    provider_status=provider_status,
-                    signal_context=signal_context,
-                )
+            upstream = discover_braindecode_model_specs(
+                provider_status=provider_status, signal_context=signal_context
             )
-    for class_name, model_class in local_models:
-        specs.append(_local_model_spec(class_name, model_class))
-    return tuple(specs)
+    return upstream + tuple(
+        _local_model_spec(name, model) for name, model in local_models
+    )
 
 
 def discover_braindecode_model_specs(
@@ -435,10 +437,10 @@ def discover_braindecode_model_specs(
     signal_context: Mapping[str, Any] | None = None,
 ) -> tuple[ModelSpec, ...]:
     """Return the complete pinned upstream catalog, including unavailable entries."""
-    return _braindecode_specs(
-        BRAINCDECODE_CATALOG_ENTRIES,
-        provider_status=provider_status,
-        signal_context=signal_context,
+    status = provider_status or _braindecode_installation_status()
+    return tuple(
+        _braindecode_model_spec(entry, status, signal_context=signal_context)
+        for entry in BRAINCDECODE_CATALOG_ENTRIES
     )
 
 
@@ -484,31 +486,6 @@ def get_model_spec(
                 break
             return _braindecode_model_spec(entry, status, signal_context=signal_context)
     raise ValueError(f"Unknown model architecture: {model_name}")
-
-
-def _braindecode_specs(
-    entries: tuple[BraindecodeCatalogEntry, ...] | None = None,
-    *,
-    provider_status: BraindecodeProviderStatus | None = None,
-    signal_context: Mapping[str, Any] | None = None,
-) -> tuple[ModelSpec, ...]:
-    projected_status = provider_status or _braindecode_installation_status()
-    selected_entries = entries
-    if selected_entries is None:
-        entries_by_id = {
-            entry.model_id: entry for entry in BRAINCDECODE_CATALOG_ENTRIES
-        }
-        selected_entries = tuple(
-            entries_by_id[model_id] for model_id in BRAINDECODE_MODEL_IDS
-        )
-    return tuple(
-        _braindecode_model_spec(
-            entry,
-            projected_status,
-            signal_context=signal_context,
-        )
-        for entry in selected_entries
-    )
 
 
 def _braindecode_model_spec(

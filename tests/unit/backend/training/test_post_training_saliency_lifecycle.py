@@ -156,8 +156,6 @@ def make_manager(monkeypatch):
     ) -> tuple[TrainingManager, TrainingRunIdentity]:
         run = TrainingRunIdentity(trainer_id=trainer_id, run_id=1)
         manager = TrainingManager()
-        # Re-acquiring this lock from a lifecycle callback must fail the test.
-        monkeypatch.setattr(manager, "_saliency_job_lock", Lock())
         monkeypatch.setattr(manager, "trainer", _Trainer(_Holder(compute), run))
         return manager, run
 
@@ -258,6 +256,21 @@ def test_pipeline_replacement_blocks_saliency_admission(make_manager) -> None:
     manager, run = make_manager(lambda *_: pytest.fail("unadmitted work ran"))
     boundary = manager.capture_pipeline_mutation_boundary()
 
+    observer_reads = []
+
+    def observe(status):
+        # A callback may wait for another thread to read the manager.
+        def read():
+            observer_reads.append(manager.get_post_training_saliency_status())
+
+        reader = WorkerThread(target=read)
+        reader.start()
+        reader.join(timeout=1)
+        assert not reader.is_alive()
+        assert observer_reads == [status]
+
+    manager.subscribe_post_training_saliency_terminal(observe)
+
     def publish():
         with post_training_saliency_target(_target(run)):
             outcome = manager.set_saliency_params(_BASELINE_PARAMS)
@@ -266,6 +279,13 @@ def test_pipeline_replacement_blocks_saliency_admission(make_manager) -> None:
         assert not manager.has_active_saliency_work()
 
     assert manager.commit_pipeline_replacement(boundary, publish=publish)
+    assert [status.phase for status in observer_reads] == [
+        PostTrainingSaliencyPhase.CANCELLED
+    ]
+    assert (
+        manager.get_post_training_saliency_terminal_delivery_state().delivered_generation
+        == 1
+    )
 
 
 @pytest.mark.parametrize("use_prior_boundary", [True, False])
@@ -617,17 +637,19 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
 
 def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release(
     make_manager,
+    monkeypatch,
 ) -> None:
     manager, run = make_manager()
+    monkeypatch.setattr(manager, "_training_pipeline_lock", Lock())
     target = _target(run)
     terminal_events: list[PostTrainingSaliencyStatus] = []
     lock_states: list[bool] = []
 
     def observe_terminal(status: PostTrainingSaliencyStatus) -> None:
-        acquired = manager._saliency_job_lock.acquire(blocking=False)
+        acquired = manager._training_pipeline_lock.acquire(blocking=False)
         lock_states.append(acquired)
         if acquired:
-            manager._saliency_job_lock.release()
+            manager._training_pipeline_lock.release()
         terminal_events.append(status)
 
     manager.subscribe_post_training_saliency_terminal(observe_terminal)
@@ -650,9 +672,11 @@ def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release(
 @pytest.mark.parametrize("scenario", ["trainer_replaced", "thread_construction_failed"])
 def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
     make_manager,
+    monkeypatch,
     scenario: str,
 ) -> None:
     manager, run = make_manager()
+    monkeypatch.setattr(manager, "_training_pipeline_lock", Lock())
     trainer = _trainer(manager)
     target = _target(run)
     schedules: list[PostTrainingSaliencyScheduleOutcome | None] = []
@@ -686,30 +710,13 @@ def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
         worker.start()
         worker.join(timeout=1.0)
 
-    assert not worker.is_alive(), f"{scenario} deadlocked on _saliency_job_lock"
+    assert not worker.is_alive(), f"{scenario} deadlocked on _training_pipeline_lock"
     assert errors == []
     assert len(schedules) == 1
     outcome = schedules[0]
     assert isinstance(outcome, PostTrainingSaliencyScheduleOutcome)
     assert outcome.reason is expected_reason
     assert outcome.status.phase.terminal is True
-
-
-def test_clean_trainer_retires_previous_saliency_success_generation(
-    make_manager,
-) -> None:
-    """A removed trainer must not leave its saliency status looking current."""
-    manager, run = make_manager()
-    succeeded = _run_baseline(manager, run)
-    assert succeeded.phase is PostTrainingSaliencyPhase.SUCCEEDED
-
-    manager.clean_trainer()
-
-    retired = manager.get_post_training_saliency_status()
-    assert retired.phase is PostTrainingSaliencyPhase.IDLE
-    assert retired.generation > succeeded.generation
-    assert retired.run is None
-    assert manager.trainer is None
 
 
 def test_delayed_target_cannot_recreate_owner_after_trainer_deletion(
@@ -729,6 +736,8 @@ def test_delayed_target_cannot_recreate_owner_after_trainer_deletion(
         _assert_stale_request(manager, run, retired, ScheduleReason.TRAINER_UNAVAILABLE)
         assert terminal_events == observed_events
 
+    assert manager.trainer is None
+    assert retired.generation > succeeded.generation
     assert retired.phase is PostTrainingSaliencyPhase.IDLE
     assert retired.run is None
 
@@ -751,30 +760,23 @@ def test_starting_new_training_retires_previous_saliency_success_generation(
     assert trainer.run_calls == [True]
 
 
-def test_post_training_saliency_general_failure_is_safe_and_terminal(
-    make_manager,
-) -> None:
-    raw_error = "private/path/subject-01 failed"
-
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (RuntimeError("private/path/subject-01 failed"), "computation_failed"),
+        (
+            torch.cuda.OutOfMemoryError(
+                "CUDA out of memory: allocation 123456 at private kernel"
+            ),
+            "cuda_oom",
+        ),
+    ],
+)
+def test_saliency_failure_releases_cache_and_hides_diagnostics(
+    make_manager, error, code
+):
     def compute(_plan, _should_cancel):
-        raise RuntimeError(raw_error)
-
-    manager, run = make_manager(compute)
-    failed = _run_baseline(manager, run)
-    assert failed.phase is PostTrainingSaliencyPhase.FAILED
-    assert failed.error_code == "computation_failed"
-    assert failed.diagnostic_type == "RuntimeError"
-    assert raw_error not in (failed.message or "")
-    assert manager.saliency_params is None
-
-
-def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely(
-    make_manager,
-) -> None:
-    raw_error = "CUDA out of memory: allocation 123456 at private kernel"
-
-    def compute(_plan, _should_cancel):
-        raise torch.cuda.OutOfMemoryError(raw_error)
+        raise error
 
     manager, run = make_manager(compute)
     with patch(
@@ -783,9 +785,9 @@ def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely(
         failed = _run_baseline(manager, run)
 
     assert failed.phase is PostTrainingSaliencyPhase.FAILED
-    assert failed.error_code == "cuda_oom"
-    assert failed.diagnostic_type == "OutOfMemoryError"
-    assert raw_error not in (failed.message or "")
+    assert failed.error_code == code
+    assert failed.diagnostic_type == type(error).__name__
+    assert str(error) not in (failed.message or "")
     release_cache.assert_called_once()
     assert manager.saliency_params is None
 
@@ -1151,7 +1153,7 @@ def failed_job(make_manager) -> tuple[TrainingManager, PostTrainingSaliencyStatu
         message="Injected terminal failure.",
         diagnostic_type=RuntimeError.__name__,
     )
-    with manager._saliency_job_lock:
+    with manager._training_pipeline_lock:
         manager._post_training_saliency_status = status
     return manager, status
 

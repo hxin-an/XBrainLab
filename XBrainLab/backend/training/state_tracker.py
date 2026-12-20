@@ -23,30 +23,35 @@ class TrainingStateTracker:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._stable = threading.Condition(self._lock)
+        self.lock = threading.Condition()
         self._generation = 0
         self._active_mutations = 0
 
     @contextmanager
     def mutation(self) -> Iterator[None]:
         """Mark one exception-safe mutation interval."""
-        with self._lock:
+        with self.lock:
             if self._active_mutations == 0:
                 self._generation += 1
             self._active_mutations += 1
         try:
             yield
         finally:
-            with self._lock:
+            with self.lock:
                 self._active_mutations -= 1
                 if self._active_mutations == 0:
                     self._generation += 1
-                    self._stable.notify_all()
+                    self.lock.notify_all()
+
+    @contextmanager
+    def exclusive_mutation(self) -> Iterator[None]:
+        """Keep short queue transitions atomic with respect to snapshot reads."""
+        with self.lock, self.mutation():
+            yield
 
     def token(self) -> TrainingStateToken:
         """Return the current generation and whether no mutation is active."""
-        with self._lock:
+        with self.lock:
             return TrainingStateToken(
                 generation=self._generation,
                 stable=self._active_mutations == 0,
@@ -61,37 +66,28 @@ class TrainingStateTracker:
         budget expires, the caller still uses ordinary before/after tokens and
         must fail closed on any overlap; long work is never certified stable.
         """
-        acquired = self._lock.acquire(blocking=False)
+        acquired = self.lock.acquire(blocking=False)
         if not acquired:
             yield
             return
         try:
-            if not self._stable.wait_for(
+            if not self.lock.wait_for(
                 lambda: self._active_mutations == 0,
                 timeout=_STABLE_READ_WAIT_SECONDS,
             ):
                 acquired = False
-                self._lock.release()
+                self.lock.release()
             yield
         finally:
             if acquired:
-                self._lock.release()
+                self.lock.release()
 
     @contextmanager
     def mutation_if_current(self, expected_generation: int) -> Iterator[bool]:
         """Enter a short exclusive mutation only from the expected stable state."""
-        self._lock.acquire()
-        if self._active_mutations != 0 or self._generation != expected_generation:
-            self._lock.release()
-            yield False
-            return
-
-        self._generation += 1
-        self._active_mutations += 1
-        try:
-            yield True
-        finally:
-            self._active_mutations -= 1
-            self._generation += 1
-            self._stable.notify_all()
-            self._lock.release()
+        with self.lock:
+            if self._active_mutations == 0 and self._generation == expected_generation:
+                with self.mutation():
+                    yield True
+                return
+        yield False
