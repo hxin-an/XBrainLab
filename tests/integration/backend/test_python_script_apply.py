@@ -170,7 +170,10 @@ def test_run_replaces_recordings_in_existing_service_and_fences_old_actions(stud
 def test_run_admission_and_verification_preserve_live_data(studies, monkeypatch):
     live, staged = studies
     assert live.execute(scripts.manual_montage()).ok
-    generation = live.get_view_publication().generation
+    assert live.execute(ConfigureTrainingCommand(model_name="missing")).failed
+    before = live.get_view_publication()
+    assert before.state.last_error is not None
+    generation = before.generation
 
     previous = live.study.loaded_data_list[0]
     pending = staged.study.loaded_data_list[0]
@@ -189,10 +192,12 @@ def test_run_admission_and_verification_preserve_live_data(studies, monkeypatch)
     assert live.study.loaded_data_list[0] is previous
     assert staged.study.loaded_data_list[0] is pending
     assert live.get_view_publication().state.electrode_layout.source == "manual"
+    assert live.get_state().last_error == before.state.last_error
     script = scripts.export(live)
     assert "set_electrode_layout(" in script
     assert live.get_view_publication().generation == generation
     scripts.apply_script(live, staged, generation, confirmed=True)
+    assert live.get_state().last_error is None
     assert not live.get_python_script_preview()[1]
 
 

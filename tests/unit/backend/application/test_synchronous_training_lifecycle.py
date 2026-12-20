@@ -136,7 +136,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
         after = ApplicationStateSnapshot.empty(
             read_errors=["training projection unavailable"]
         )
-    service._last_error = ErrorSnapshot(message="previous failure")
+    service._session.last_error = ErrorSnapshot(message="previous failure")
     call_order: list[str] = []
 
     def terminal_outcome() -> TrainingTerminalOutcome:
@@ -148,7 +148,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
 
     def get_state() -> ApplicationStateSnapshot:
         assert service.study._application_command_lock._is_owned()
-        assert service._last_error is None
+        assert service._session.last_error is None
         call_order.append("verify_state")
         return after
 
@@ -192,7 +192,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
 
 def test_late_completion_after_close_cannot_mutate_application_state() -> None:
     service = ApplicationService(Study())
-    before_error = service._last_error
+    before_error = service._session.last_error
     before_publication = service._view_coordinator.committed()
     callbacks: list[ApplicationViewPublication] = []
     service.subscribe("view_publication_changed", callbacks.append)
@@ -201,7 +201,7 @@ def test_late_completion_after_close_cannot_mutate_application_state() -> None:
     result = service._complete_deferred_training(_started_result())
 
     assert service.is_closed is True
-    assert service._last_error is before_error
+    assert service._session.last_error is before_error
     assert service._view_coordinator.committed() == before_publication
     assert callbacks == []
     assert result.failed is True

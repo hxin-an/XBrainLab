@@ -7,6 +7,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 from weakref import ReferenceType
 
+from XBrainLab.scripting.projection import project_python_script
+
 from .bids_montage_coordinator import BidsMontagePreparationCoordinator
 from .bids_montage_preparation import MontagePreparationSnapshot
 from .data_table_service import DataTableCommandService
@@ -25,8 +27,13 @@ if TYPE_CHECKING:
     from XBrainLab.backend.study import Study
 
     from .data_interpretation_service import DataInterpretationCommandService
+    from .data_interpretation_state import ImportReplaySource
     from .dataset_generation_service import DatasetGenerationCommandService
     from .service import ApplicationService
+    from .state import ApplicationStateSnapshot
+
+
+SCRIPT_CHANGED = "The study changed. Review it before running the script."
 
 
 class _StudySession:
@@ -141,6 +148,28 @@ class _StudySession:
             )
         return self.split
 
+    def project_script(
+        self, state: ApplicationStateSnapshot
+    ) -> tuple[str, str, ImportReplaySource | None]:
+        """Project a locked study and retain only a recipe requiring external I/O."""
+        loaded = self.study.loaded_data_list
+        interpretation = self.interpretation
+        origin = (
+            interpretation.state.import_replay_source()
+            if loaded and interpretation is not None
+            else None
+        )
+        script, blocker = project_python_script(
+            loaded,
+            self.study.preprocessed_data_list,
+            origin,
+            state,
+            self.training_runtime,
+            self.bids_montage_preparation.effective_montage(),
+        )
+        needs_recipe = script and origin and origin.candidate.choices.get("recipe_id")
+        return script, blocker, origin if needs_recipe else None
+
     def transfer_from(
         self,
         source: _StudySession,
@@ -148,7 +177,40 @@ class _StudySession:
         origin: ApplicationViewCoordinator,
         destination: ApplicationViewCoordinator,
     ) -> None:
-        """Verify the replacement on the writer's view under both write fences."""
+        """Replace both live sessions or restore both publications on failure."""
+        prior, incoming = destination.committed(), origin.committed()
+        # Verify both live pipelines before transferring their contents.
+        for views, publication in ((destination, prior), (origin, incoming)):
+            _, matches = views.verify_unchanged(publication)
+            if not matches:
+                views.mark_stale(SCRIPT_CHANGED)
+                raise PreconditionError(SCRIPT_CHANGED)
+        prior_error = self.last_error
+        with (
+            self.study._defer_publication(mutating=True),
+            source.study._defer_publication(mutating=True),
+            destination.mutation("Publishing the completed Python study."),
+        ):
+            try:
+                self._replace_pipeline(source, origin, destination)
+            except BaseException:
+                self.last_error = prior_error
+                try:
+                    _, restored = destination.restore_control_flow_if_unchanged(prior)
+                    if not restored:
+                        destination.refresh_opportunistic()
+                finally:
+                    # A second destination failure must not strand the source.
+                    origin.restore_control_flow_if_unchanged(incoming)
+                raise
+
+    def _replace_pipeline(
+        self,
+        source: _StudySession,
+        origin: ApplicationViewCoordinator,
+        destination: ApplicationViewCoordinator,
+    ) -> None:
+        """Transfer the working pipeline while both studies defer notifications."""
         review = source.interpretation
         with (
             source.training_runtime.replace_study_training() as completed,

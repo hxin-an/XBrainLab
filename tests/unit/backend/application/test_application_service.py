@@ -179,7 +179,7 @@ def test_queries_and_stop_use_detached_state_without_copying_published_rows() ->
         message="concurrent command failure",
         recoverable=True,
     )
-    service._last_error = retained_error
+    service._session.last_error = retained_error
     service.state_snapshot.build = MagicMock(
         side_effect=AssertionError("control acknowledgement rebuilt mutable state"),
     )
@@ -189,7 +189,7 @@ def test_queries_and_stop_use_detached_state_without_copying_published_rows() ->
     assert result.ok is True
     assert result.state == committed.state
     assert result.changed_state == ChangedState()
-    assert service._last_error is retained_error
+    assert service._session.last_error is retained_error
     service.state_snapshot.build.assert_not_called()
     assert copies == []
     result.state.read_errors.append("caller edit")

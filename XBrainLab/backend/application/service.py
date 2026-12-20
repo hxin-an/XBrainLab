@@ -33,7 +33,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     safe_exception_type_name,
 )
 from XBrainLab.backend.utils.waiting import try_lock, wait_budget
-from XBrainLab.scripting.projection import check_script_recipe, project_python_script
+from XBrainLab.scripting.projection import check_script_recipe
 
 from . import evaluation_work, saliency_render_work
 from . import synchronous_training_lifecycle as synchronous
@@ -148,11 +148,10 @@ from .saliency_render import (
 )
 from .state import (
     ApplicationStateSnapshot,
-    ErrorSnapshot,
     PreparedCommandBoundary,
     only_montage_preparation_status_changed,
 )
-from .study_session import _StudySession
+from .study_session import SCRIPT_CHANGED, _StudySession
 from .training_operation_monitor import TrainingOperationMonitor
 from .training_recommendation import TrainingRecommendation
 from .training_resource_preview_coordinator import (
@@ -180,7 +179,6 @@ if TYPE_CHECKING:
     from .analysis_service import AnalysisCommandService
     from .data_interpretation_apply_preparation import InterpretationApplyPlan
     from .data_interpretation_service import DataInterpretationCommandService
-    from .data_interpretation_state import ImportReplaySource
     from .dataset_generation_service import DatasetGenerationCommandService
     from .training_service import TrainingCommandService
 
@@ -294,14 +292,6 @@ class ApplicationService(Observable):
     @property
     def _peers(self) -> tuple[ApplicationService, ...]:
         return self._session.peers()
-
-    @property
-    def _last_error(self) -> ErrorSnapshot | None:
-        return self._session.last_error
-
-    @_last_error.setter
-    def _last_error(self, value: ErrorSnapshot | None) -> None:
-        self._session.last_error = value
 
     def _configure_handle(self, session: _StudySession) -> None:
         self.training_runtime = session.training_runtime
@@ -599,8 +589,6 @@ class ApplicationService(Observable):
             self.owned_work, self.evaluation_render.publish, operation_id, request
         )
 
-    _SCRIPT_CHANGED = "The study changed. Review it before running the script."
-
     @contextmanager
     def _idle_script_boundary(
         self, writers: ExitStack
@@ -663,7 +651,7 @@ class ApplicationService(Observable):
                     "Run requires a valid study generation and confirmation."
                 )
             if publication.generation != expected_generation:
-                raise PreconditionError(self._SCRIPT_CHANGED)
+                raise PreconditionError(SCRIPT_CHANGED)
             self.pipeline_transaction.begin_downstream_replacement()
             state = publication.state
             if not confirmed and (
@@ -711,8 +699,10 @@ class ApplicationService(Observable):
             # Reading, closing or collecting that peer cannot approve its edits.
             writer = source._session.last_writer
             if writer is not None and writer() is not source:
-                raise PreconditionError(self._SCRIPT_CHANGED)
-            _, blocker, recipe = source._project_script(prepared_publication)
+                raise PreconditionError(SCRIPT_CHANGED)
+            _, blocker, recipe = source._session.project_script(
+                prepared_publication.state
+            )
         # Read saved recipes off both locks. Recheck both studies before transfer.
         if recipe is not None:
             blocker = check_script_recipe(recipe) or blocker
@@ -726,7 +716,7 @@ class ApplicationService(Observable):
                 ),
             ):
                 if current_source.revision != prepared_publication.revision:
-                    raise PreconditionError(self._SCRIPT_CHANGED)
+                    raise PreconditionError(SCRIPT_CHANGED)
                 if blocker:
                     raise PreconditionError(blocker)
                 # The verified preview already requires an origin for any recordings.
@@ -742,70 +732,17 @@ class ApplicationService(Observable):
                 with ExitStack() as idle:
                     for peer in (*source._peers, *self._peers):
                         idle.enter_context(peer.owned_work.reserve_idle_study())
-                    self._commit_python_study(source)
+                    self._session.transfer_from(
+                        source._session,
+                        origin=source._view_coordinator,
+                        destination=self._view_coordinator,
+                    )
+                    self._session.last_writer = ref(self)
+                    # A transfer invalidates every local training/saliency approval.
+                    for peer in (*source._peers, *self._peers):
+                        vars(peer).pop("training_commands", None)
+                        vars(peer).pop("analysis", None)
             self._publish_committed_view()
-
-    def _discard_resource_receipts(self) -> None:
-        """Local training and saliency approvals expire on study transfer."""
-        for peer in self._peers:
-            vars(peer).pop("training_commands", None)
-            vars(peer).pop("analysis", None)
-
-    def _commit_python_study(self, source: ApplicationService) -> None:
-        destination = self._view_coordinator
-        origin = source._view_coordinator
-        prior, incoming = destination.committed(), origin.committed()
-        # Verify both live pipelines before transferring their contents.
-        for views, publication in ((destination, prior), (origin, incoming)):
-            _, matches = views.verify_unchanged(publication)
-            if not matches:
-                views.mark_stale(self._SCRIPT_CHANGED)
-                raise PreconditionError(self._SCRIPT_CHANGED)
-        prior_error = self._last_error
-        with (
-            self.study._defer_publication(mutating=True),
-            source.study._defer_publication(mutating=True),
-            destination.mutation("Publishing the completed Python study."),
-        ):
-            try:
-                self._session.transfer_from(
-                    source._session, origin=origin, destination=destination
-                )
-            except BaseException:
-                self._last_error = prior_error
-                try:
-                    _, restored = destination.restore_control_flow_if_unchanged(prior)
-                    if not restored:
-                        destination.refresh_opportunistic()
-                finally:
-                    # A second destination failure must not strand the source.
-                    origin.restore_control_flow_if_unchanged(incoming)
-                raise
-        self._session.last_writer = ref(self)
-        self._discard_resource_receipts()
-        source._discard_resource_receipts()
-
-    def _project_script(
-        self, publication: ApplicationViewPublication
-    ) -> tuple[str, str, ImportReplaySource | None]:
-        """Project a locked study and retain only a recipe requiring external I/O."""
-        loaded = self.study.loaded_data_list
-        interpretation = self._session.interpretation
-        origin = (
-            interpretation.state.import_replay_source()
-            if loaded and interpretation is not None
-            else None
-        )
-        script, blocker = project_python_script(
-            loaded,
-            self.study.preprocessed_data_list,
-            origin,
-            publication.state,
-            self.training_runtime,
-            self.bids_montage_preparation.effective_montage(),
-        )
-        needs_recipe = script and origin and origin.candidate.choices.get("recipe_id")
-        return script, blocker, origin if needs_recipe else None
 
     @contextmanager
     def _script_preview_publication(
@@ -826,7 +763,9 @@ class ApplicationService(Observable):
         busy = "Updating study. Reopen Python Script in a moment."
         try:
             with self._script_preview_publication(busy) as publication:
-                script, blocker, recipe = self._project_script(publication)
+                script, blocker, recipe = self._session.project_script(
+                    publication.state
+                )
             if recipe is None:
                 return script, blocker
             error = check_script_recipe(recipe)
@@ -2505,10 +2444,10 @@ class ApplicationService(Observable):
         """Verify once after every possible write, including partial failures."""
         name, before = call.name, call.before
         if isinstance(outcome, ApplicationError):
-            self._last_error = outcome.snapshot()
+            self._session.last_error = outcome.snapshot()
             diagnostics = outcome.diagnostics
         else:
-            self._last_error = None
+            self._session.last_error = None
             diagnostics = outcome[1]
         after = self._verified_post_state(name, diagnostics)
         if isinstance(after, CommandResult):
@@ -2647,10 +2586,10 @@ class ApplicationService(Observable):
         if read_only:
             error.diagnostics["read_only_query"] = True
         else:
-            self._last_error = error.snapshot()
+            self._session.last_error = error.snapshot()
         return error.to_result(
             name,
-            replace(state, last_error=self._last_error, state_reliable=False),
+            replace(state, last_error=self._session.last_error, state_reliable=False),
             ChangedState(error_changed=not read_only, state_unknown=True),
         )
 
