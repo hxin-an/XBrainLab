@@ -35,7 +35,8 @@ PUBLIC_LOG_BOUNDARIES = (
 )
 PUBLIC_EXCEPTION_TYPE_BOUNDARIES = (
     "XBrainLab/backend/utils/public_diagnostics.py",
-    "XBrainLab/backend/utils/public_diagnostic_projection.py",
+    "XBrainLab/backend/utils/diagnostic_text.py",
+    "XBrainLab/backend/utils/diagnostic_identifiers.py",
     "XBrainLab/backend/utils/logger.py",
     "XBrainLab/backend/application/service.py",
     "XBrainLab/llm/tools/result_contract.py",
