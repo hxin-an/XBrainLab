@@ -36,6 +36,7 @@ class PreprocessPanel(BasePanel):
         parent=None,
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
+        desktop_dispatch: bool = False,
     ):
         super().__init__(parent=parent, publication_port=publication_port)
         self._publication_port = resolve_application_port(self, publication_port)
@@ -48,7 +49,9 @@ class PreprocessPanel(BasePanel):
 
         self.preview_widget.request_plot_update.connect(self.update_plot_only)
 
-        self._subscribe_to_publications(self._publication_port)
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
+        )
         self.init_ui()
 
     def _application_publication_for_controls(

@@ -166,6 +166,7 @@ class EvaluationPanel(BasePanel):
         *,
         query_port: EvaluationQueryPort | None = None,
         publication_port: ApplicationPublicationSubscriptionPort | None = None,
+        desktop_dispatch: bool = False,
         action_port: ApplicationCommandPort | None = None,
     ):
         """Initialize the evaluation panel.
@@ -174,6 +175,7 @@ class EvaluationPanel(BasePanel):
             parent: Parent widget (typically the main window).
             query_port: Typed application publication/render query port.
             publication_port: Typed application publication subscription port.
+            desktop_dispatch: Receive publications from the owning desktop.
             action_port: Typed Evaluation command port.
 
         """
@@ -198,7 +200,9 @@ class EvaluationPanel(BasePanel):
         self._publication_port = resolve_application_port(self, publication_port)
         self._query_port = resolve_application_port(self, query_port)
         self._action_port = resolve_application_port(self, action_port)
-        self._subscribe_to_publications(self._publication_port)
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
+        )
         self.init_ui()
 
     def _apply_publication_inline(

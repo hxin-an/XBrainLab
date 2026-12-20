@@ -402,29 +402,21 @@ class ApplicationUiRuntime:
             expected_publication_generation=expected_publication_generation,
         )
 
-    def _publication_host(self, event_name: str) -> MainWindow | None:
+    @staticmethod
+    def _validate_publication_event(event_name: str) -> None:
         from XBrainLab.backend.application.view_publication import (  # noqa: PLC0415
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         )
 
         if event_name != APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT:
             raise ValueError("UI runtime exposes only application publications.")
-        return self._desktop_host()
 
     def subscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        host = self._publication_host(event_name)
-        if host is not None and host._defer_application_runtime_subscription(
-            event_name, callback
-        ):
-            return
+        self._validate_publication_event(event_name)
         self._service().subscribe(event_name, callback)
 
     def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        host = self._publication_host(event_name)
-        if host is not None and host._cancel_deferred_application_runtime_subscription(
-            event_name, callback
-        ):
-            return
+        self._validate_publication_event(event_name)
         service = self.existing_service()
         if service is not None:
             service.unsubscribe(event_name, callback)

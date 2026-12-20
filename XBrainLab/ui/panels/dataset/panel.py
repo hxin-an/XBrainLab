@@ -109,6 +109,7 @@ class DatasetPanel(BasePanel):
         parent=None,
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
+        desktop_dispatch: bool = False,
     ):
         super().__init__(parent=parent, publication_port=publication_port)
         self._publication_port = resolve_application_port(self, publication_port)
@@ -119,19 +120,10 @@ class DatasetPanel(BasePanel):
         self._table_metadata_capability: CommandCapability | None = None
         self._metadata_edit_selections: dict[int, DatasetTableSelection] = {}
 
-        self._subscribe_to_publications(self._publication_port)
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
+        )
         self.init_ui()
-
-    def rebind_application_publication_port(
-        self,
-        publication_port: ApplicationViewPublicationPort,
-    ) -> None:
-        """Reconnect this Dataset view after its command runtime is replaced."""
-        super().cleanup()
-        self._application_render_ledger.deleteLater()
-        self._publication_port = publication_port
-        self._reset_publication_renderer()
-        self._subscribe_to_publications(publication_port)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.cleanup()

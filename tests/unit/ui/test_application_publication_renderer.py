@@ -318,6 +318,35 @@ def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
     assert renderer.pending_publication is None
 
 
+def test_render_exception_after_cleanup_does_not_restart_retry(service, desktop):
+    def render(publication):
+        renderer.cleanup()
+        raise RuntimeError("window closed during render")
+
+    renderer = desktop(render)
+    assert not renderer.render_initial_publication(service.get_view_publication())
+    assert renderer.pending_publication is None
+    assert not renderer.retry_timer.isActive()
+
+
+def test_reentrant_publication_finishes_the_newest_render_last(service, desktop, qtbot):
+    first = _next_publication(service.get_view_publication())
+    latest = _next_publication(first)
+    finished = []
+
+    def render(publication):
+        if publication is first:
+            renderer._render_and_acknowledge(latest)
+        finished.append(publication.revision)
+        return True
+
+    renderer = desktop(render)
+    renderer._render_and_acknowledge(first)
+    qtbot.waitUntil(lambda: renderer.pending_publication is None)
+    assert finished == [first.revision, latest.revision]
+    assert service._view_event_publisher.has_delivered_revision(latest.revision)
+
+
 def test_delayed_worker_publication_does_not_rewind_desktop(
     service, desktop, aggregate_render
 ):

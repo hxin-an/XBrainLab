@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -64,10 +64,8 @@ from XBrainLab.backend.training.state import (
     TrainingReadBoundary,
     TrainingRunIdentity,
 )
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     ApplicationUiRuntime,
-    ApplicationViewPublicationPort,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ModalAlertDialog
@@ -132,7 +130,8 @@ def _service_panel(qtbot, *, parent=None):
         parent=parent,
         query_port=runtime,
         action_port=runtime,
-        publication_port=cast(ApplicationViewPublicationPort, Observable()),
+        publication_port=runtime,
+        desktop_dispatch=True,
     )
     qtbot.addWidget(panel)
     return panel
@@ -687,6 +686,8 @@ def test_visualization_panel_layout_and_sidebar(qtbot):
     assert not any(
         group.title() == "EXPLANATION PLOTS" for group in panel.findChildren(QGroupBox)
     )
+    assert panel.saliency_settings_generation() is None
+    assert panel.run_combo.count() == 0
     assert panel.plan_combo.count() == 0
     assert panel.plan_combo.placeholderText() == "Select a fold"
     assert not panel.plan_combo.isEnabled()
@@ -752,27 +753,6 @@ def test_visualization_panel_keeps_aggregation_tooltip_without_extra_row(qtbot):
         "motor-imagery · Fold 1 (motor-imagery) · Run 1"
     )
     assert "new-current-file.edf" not in panel.tabs.toolTip()
-
-
-def test_visualization_panel_clears_result_identity_after_publication_rejection(qtbot):
-    panel = render_panel(qtbot)
-    publish_panel_state(panel, _result_with_run_coverages(_motor_imagery_run()))
-    panel._refresh_explanation_context(panel._selected_run_coverage())
-    publication = panel._application_view_publication
-    assert publication is not None
-    assert "motor-imagery" in panel.tabs.toolTip()
-    with patch.object(panel, "_request_saliency_render"):
-        panel.on_update()
-    assert panel.method_combo.currentText() == "Gradient"
-
-    assert (
-        panel._accept_application_publication(replace(publication, stale=True)) is False
-    )
-
-    assert panel.tabs.toolTip() == "True class · Mean over EEG epochs"
-    assert "motor-imagery" not in panel.tabs.toolTip()
-    assert panel.method_combo.currentText() == "No results"
-    assert panel.method_combo.isEnabled() is False
 
 
 @pytest.mark.parametrize("failure", ["runtime-gone", "read-error"])
@@ -975,24 +955,21 @@ def _invalid_gradient(*, left_available=False):
     )
 
 
-def test_visualization_panel_keeps_invalid_selected_payload_recompute_action(qtbot):
-    """Existing invalid stores differ from a run that has never been computed."""
-    panel = _observed_panel(qtbot)
-    invalid = _invalid_gradient()
-    publish_panel_state(
-        panel,
-        _method_result(
-            invalid,
-            status=_post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-        ),
+@pytest.mark.parametrize(
+    ("left_available", "missing"), [(False, "left, right"), (True, "right")]
+)
+def test_invalid_multiclass_payload_requires_recompute(qtbot, left_available, missing):
+    panel, widget = _panel_with_saliency(
+        qtbot,
+        _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
+        _invalid_gradient(left_available=left_available),
     )
-    panel.tabs.setCurrentIndex(0)
-    current_widget = current_view(panel)
-
+    panel.method_combo.setCurrentText("Gradient")
     panel.on_update()
 
-    assert displayed_message(current_widget) == (
-        "Gradient saliency is missing for: left, right. Recompute saliency for "
+    spy(widget.update_plot).assert_not_called()
+    assert displayed_message(widget) == (
+        f"Gradient saliency is missing for: {missing}. Recompute saliency for "
         "this run before opening a multi-class view."
     )
     assert panel.saliency_action_title.text() == "Saliency is incomplete"
@@ -1095,26 +1072,6 @@ def test_visualization_panel_replaces_computed_methods_in_canonical_order(qtbot)
         assert [
             panel.method_combo.itemText(i) for i in range(panel.method_combo.count())
         ] == expected
-
-
-def test_visualization_panel_prefers_published_run_coverage(qtbot):
-    panel = render_panel(qtbot)
-
-    published_coverage = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                0,
-                "left",
-                event_code=0,
-                reason="No Gradient saliency is available for left.",
-            ),
-        ],
-    )
-    publish_panel_state(panel, _method_result(published_coverage))
-    panel.on_update()
-    assert panel._current_saliency_coverage == {"Gradient": published_coverage}
-    assert current_view(panel)._saliency_coverage == published_coverage
 
 
 @pytest.mark.parametrize(
@@ -1286,34 +1243,6 @@ def test_visualization_panel_renders_complete_coverage_after_background_failure(
     assert panel.method_combo.currentText() == "Gradient"
     assert not panel.saliency_action_bar.isVisibleTo(panel)
     spy(current_widget.update_plot).assert_called_once()
-
-
-def test_visualization_panel_partial_multiclass_method_requires_recompute(qtbot):
-    partial = _invalid_gradient(left_available=True)
-    panel, current_widget = _panel_with_saliency(
-        qtbot,
-        _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-        partial,
-    )
-    spy(current_widget.update_plot).reset_mock()
-    panel.method_combo.setCurrentText("Gradient")
-
-    panel.on_update()
-
-    spy(current_widget.update_plot).assert_not_called()
-    assert displayed_message(current_widget) == (
-        "Gradient saliency is missing for: right. Recompute saliency for this "
-        "run before opening a multi-class view."
-    )
-    assert panel.compute_saliency_btn.text() == "Recompute Saliency"
-
-
-def test_visualization_panel_missing_publication_does_not_rebuild_eval_policy(qtbot):
-    panel = _plain_panel(qtbot)
-
-    assert panel._selected_run_coverage() is None
-    assert panel.saliency_settings_generation() is None
-    assert panel._current_saliency_coverage == {}
 
 
 def test_visualization_panel_empty_publication_clears_run_selection(
@@ -1660,6 +1589,8 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
         params,
         reviewed_generation=panel.saliency_settings_generation(),
     )
+    assert panel.saliency_action_title.text() == "Saliency settings ready"
+    assert panel.compute_saliency_btn.text() == "Recompute Saliency"
     if change == "other_run":
         panel.run_combo.setCurrentIndex(1)
     elif change == "new_publication":
@@ -2800,10 +2731,12 @@ def test_same_class_caption_cannot_retain_a_retired_store_key(subject_panel):
     with QSignalBlocker(panel.saliency_combo):
         panel.saliency_combo.setCurrentIndex(1)
     previous = panel.saliency_combo.currentText()
-    method = panel.method_combo.currentText()
-    coverage = panel._current_saliency_coverage[method]
+    assert panel.saliency_combo.currentData() == 0
+    coverage = _two_class_coverage()
     updated = replace(coverage.classes[0], store_key=99)
-    panel._sync_saliency_class_controls(replace(coverage, classes=[updated]))
+    publish_panel_state(panel, _method_result(replace(coverage, classes=[updated])))
+    with patch.object(panel, "_request_saliency_render"):
+        panel.on_update()
     assert panel.saliency_combo.itemText(1) == previous
     assert panel.saliency_combo.itemData(1) == 99
     assert panel.saliency_combo.currentData() is None

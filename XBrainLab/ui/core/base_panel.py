@@ -62,13 +62,38 @@ class BasePanel(QWidget):
         )
 
     def _subscribe_to_publications(
-        self, port: ApplicationPublicationSubscriptionPort | None
+        self,
+        port: ApplicationPublicationSubscriptionPort | None,
+        *,
+        desktop_dispatch: bool,
     ) -> None:
+        if desktop_dispatch:
+            return
         self._create_bridge(
             cast("Observable | None", port),
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
             self._on_application_view_publication_changed,
         )
+
+    def reset_publication_sequence(self) -> None:
+        """Replacement services restart revisions. Preserve transient bridges."""
+        self._application_render_ledger.cleanup()
+        self._application_render_ledger.deleteLater()
+        self._reset_publication_renderer()
+
+    def queue_desktop_publication(
+        self, publication: ApplicationViewPublication
+    ) -> None:
+        """Let the panel timer own retries once the desktop has queued a render."""
+        pending = self._application_render_ledger.pending_publication
+        if pending is not None and pending.revision >= publication.revision:
+            return
+        try:
+            self._application_render_ledger.queue(
+                publication, apply_inline=self._apply_publication_inline
+            )
+        except Exception:
+            logger.exception("Could not queue %s publication.", type(self).__name__)
 
     @property
     def _last_application_revision(self) -> int:

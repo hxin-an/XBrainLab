@@ -21,7 +21,6 @@ from tests.unit.ui.visualization.render_view_spy import (
     current_view,
     displayed_message,
     expect_view_calls,
-    method_coverage,
     observe_render_view,
     panel_render_service,
     publish_panel_state,
@@ -1156,7 +1155,7 @@ class TestRefreshCombos:
         rendered = spy(current_widget.update_plot).call_args.args[0]
         assert rendered.request.normalize is True
         assert rendered.data.normalized is True
-        assert panel._current_saliency_coverage["Gradient"].complete is True
+        assert panel.method_combo.isEnabled()
         assert rendered.data.fold_count == 2
 
     def test_evaluation_admitted_fold_set_is_selectable_before_saliency_exists(
@@ -1172,8 +1171,13 @@ class TestRefreshCombos:
         assert panel.plan_combo.currentIndex() == fold_set_index
         assert panel.run_combo.currentText() == "Run 1"
         assert isinstance(panel.run_combo.currentData(), SaliencyCrossFoldIdentity)
-        panel.on_update()
-        assert panel._current_saliency_coverage == {}
+        _assert_placeholder(
+            panel,
+            "Gradient saliency has not been computed for this run. Use Compute Saliency to continue.",
+        )
+        assert not panel.method_combo.isEnabled()
+        assert panel.method_combo.currentText() == "No results"
+        assert panel.compute_saliency_btn.isEnabled()
 
     @pytest.mark.parametrize("summary_available", [True, False])
     def test_replacement_study_with_reused_indexes_selects_its_newest_fold_set(
@@ -1360,10 +1364,16 @@ class TestRefreshCombos:
         reliable,
     ):
         result = _visualization_result(
-            _run_coverage(0),
+            replace(_run_coverage(0), plan_name="motor-imagery"),
             evaluation_cross_fold_choices=(_finished_evaluation_choice(),),
         )
         accepted = publish_panel_state(panel, result)
+        _select_run(panel, SaliencyRunIdentity(SaliencyPlanIdentity(0), 0))
+        with patch.object(panel, "_request_saliency_render"):
+            panel.on_update()
+        assert "motor-imagery" in panel.tabs.toolTip()
+        assert panel.method_combo.currentText() == "Gradient"
+        assert panel.method_combo.isEnabled()
         rejected = replace(
             accepted,
             verified=verified,
@@ -1374,6 +1384,10 @@ class TestRefreshCombos:
         assert rejected.state.state_reliable is reliable
         with expect_view_calls(panel, "invalidate_render_publication"):
             assert panel._accept_application_publication(rejected) is False
+        # Reject the old identity immediately, before a later selector refresh.
+        assert panel.tabs.toolTip() == "True class · Mean over EEG epochs"
+        assert panel.method_combo.currentText() == "No results"
+        assert not panel.method_combo.isEnabled()
         with patch.object(panel, "on_update"):
             panel.refresh_combos()
 
@@ -1445,37 +1459,49 @@ class TestOnUpdate:
         assert panel.run_combo.currentData() is None
         _assert_placeholder(panel, "Select a fold and run to continue.")
 
-    def test_missing_publication_with_typed_selection_fails_closed(self, panel):
+    @pytest.mark.parametrize(
+        ("missing_publication", "message"),
+        [
+            (
+                True,
+                "Saliency coverage is unavailable because application state could not be verified.",
+            ),
+            (False, "Saliency coverage is unavailable for the selected result."),
+        ],
+        ids=["missing-publication", "unknown-run"],
+    )
+    def test_unverified_selection_never_falls_back(
+        self, panel, missing_publication, message
+    ):
         _publish_eegnet_run(panel)
-        assert isinstance(panel.plan_combo.currentData(), SaliencyPlanIdentity)
-        assert isinstance(panel.run_combo.currentData(), SaliencyRunIdentity)
-        panel._application_view_publication = None
+        selected = panel.run_combo.currentData()
+        assert isinstance(selected, SaliencyRunIdentity)
+        if missing_publication:
+            panel._application_view_publication = None
+        else:
+            selected = replace(selected, run_index=99)
+            with QSignalBlocker(panel.run_combo):
+                panel.run_combo.addItem("Stale run", selected)
+                panel.run_combo.setCurrentIndex(1)
         view = current_view(panel)
         view.set_saliency_coverage(_covered_classes(("left", 0, None)))
-        _assert_placeholder(
-            panel,
-            "Saliency coverage is unavailable because application state could not be verified.",
-        )
-        assert view._saliency_coverage is None
-
-    def test_unknown_typed_run_identity_fails_closed(self, panel):
-        _publish_eegnet_run(panel)
-        plan_identity = panel.plan_combo.currentData()
-        assert isinstance(plan_identity, SaliencyPlanIdentity)
-        stale_run = SaliencyRunIdentity(plan=plan_identity, run_index=99)
-        with QSignalBlocker(panel.run_combo):
-            panel.run_combo.clear()
-            panel.run_combo.addItem("Stale run", stale_run)
-        view = current_view(panel)
-        view.set_saliency_coverage(_covered_classes(("left", 0, None)))
-        _assert_placeholder(
-            panel,
-            "Saliency coverage is unavailable for the selected result.",
-        )
+        _assert_placeholder(panel, message)
+        assert panel.run_combo.currentData() == selected
+        assert not panel.method_combo.isEnabled()
         assert view._saliency_coverage is None
 
     def test_unavailable_published_method_never_requests_render(self, panel):
-        unavailable = method_coverage(left=False)
+        unavailable = SaliencyMethodCoverageSnapshot(
+            method="Gradient",
+            classes=[
+                SaliencyClassCoverageSnapshot(
+                    0,
+                    "left",
+                    event_code=0,
+                    reason="No Gradient saliency is available for left.",
+                )
+            ],
+        )
         publish_panel_state(
             panel,
             _visualization_result(
@@ -1489,6 +1515,9 @@ class TestOnUpdate:
             "Gradient saliency has not been computed for this run. Use Compute Saliency to continue.",
         )
         assert view._saliency_coverage == unavailable
+        assert panel.method_combo.currentText() == "No results"
+        assert not panel.method_combo.isEnabled()
+        assert panel.compute_saliency_btn.text() == "Compute Saliency"
 
     @pytest.mark.parametrize(("plan_index", "run_index"), [(0, 0), (2, 4)])
     def test_render_request_uses_exact_publication_and_run_identity(

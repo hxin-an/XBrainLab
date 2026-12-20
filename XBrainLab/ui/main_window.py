@@ -55,7 +55,6 @@ from XBrainLab.ui.application_capabilities import (
     execute_application_command_async,
 )
 from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
     DesktopApplicationPublicationRenderer,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
@@ -65,6 +64,7 @@ from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
     present_unexpected_error,
 )
+from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, worker_error_details
 from XBrainLab.ui.panel_navigation import (
     PANEL_DATASET,
@@ -381,9 +381,6 @@ class MainWindow(QMainWindow):
         self._assistant_shutdown_slow_logged = False
         self._assistant_shutdown_sources: dict[str, Any] = {}
         self._defer_initial_application_runtime = True
-        self._deferred_application_subscriptions: list[
-            tuple[str, Callable[..., Any]]
-        ] = []
         self._startup_prewarm_retry_pending = False
         self._assistant_dock_resize_pending = False
         self._assistant_dock_expand_pending = False
@@ -933,6 +930,31 @@ class MainWindow(QMainWindow):
             self
         ):
             return False
+        panels_rendered = True
+        dispatched = self._loaded_panel_indices.copy()
+        for index in dispatched:
+            panel = self._materialized_panel(index)
+            if not isinstance(panel, BasePanel) or sip.isdeleted(panel):
+                panels_rendered = False
+                continue
+            panel.queue_desktop_publication(publication)
+            if panel._last_application_revision < publication.revision:
+                panels_rendered = False
+
+        # Either an inline update or the shell can synchronously open another panel.
+        shell_rendered = (
+            self._last_rendered_application_publication is publication
+            or self._render_publication_shell(publication)
+        )
+        return (
+            shell_rendered
+            and panels_rendered
+            and dispatched == self._loaded_panel_indices
+        )
+
+    def _render_publication_shell(
+        self, publication: ApplicationViewPublication
+    ) -> bool:
         info_service = getattr(self, "info_service", None)
         render_info = getattr(info_service, "render_publication", None)
         if not callable(render_info) or render_info(publication) is not True:
@@ -947,11 +969,7 @@ class MainWindow(QMainWindow):
                 and not (previous and previous.usable and previous.state.raw.loaded)
             ):
                 QTimer.singleShot(0, self._prewarm_analysis)
-        panels_rendered = all(
-            self._panel_rendered_application_revision(index, publication.revision)
-            for index in tuple(self._loaded_panel_indices)
-        )
-        return shell_rendered and panels_rendered
+        return shell_rendered
 
     def _restore_training_status_when_idle(self, message: str) -> None:
         """Restore Training's saved-settings summary after temporary feedback."""
@@ -1028,24 +1046,6 @@ class MainWindow(QMainWindow):
             return f"Split {split}  ·  Model {model}  ·  Training settings {settings}"
         return workflow_stage_hint(publication.state.pipeline_stage)
 
-    def _panel_rendered_application_revision(
-        self,
-        index: int,
-        revision: int,
-    ) -> bool:
-        """Return whether one materialized workflow panel committed a revision."""
-        if index < 0 or index >= len(_PANEL_SPECS):
-            return False
-        panel = getattr(self, _PANEL_SPECS[index].attr, None)
-        if panel is None or isinstance(panel, _LazyPanelPlaceholder):
-            return False
-        if isinstance(panel, QObject) and sip.isdeleted(panel):
-            return False
-        ledger = getattr(panel, "_application_render_ledger", None)
-        if not isinstance(ledger, ApplicationPublicationRenderLedger):
-            return False
-        return ledger.last_rendered_revision >= revision
-
     def init_panels(self):
         """Create the first panel now and defer hidden panels until first use."""
         for spec in _PANEL_SPECS:
@@ -1073,7 +1073,9 @@ class MainWindow(QMainWindow):
             raise TypeError(f"{spec.class_name} did not resolve to a panel class")
         runtime = self.application_runtime
         if spec.attr in {"dataset_panel", "preprocess_panel"}:
-            panel = panel_class(parent=self, publication_port=runtime)
+            panel = panel_class(
+                parent=self, publication_port=runtime, desktop_dispatch=True
+            )
         elif spec.attr in {"training_panel", "evaluation_panel", "visualization_panel"}:
             extra = (
                 {
@@ -1088,6 +1090,7 @@ class MainWindow(QMainWindow):
                 parent=self,
                 query_port=runtime,
                 publication_port=runtime,
+                desktop_dispatch=True,
                 action_port=runtime,
                 **extra,
             )
@@ -1127,6 +1130,14 @@ class MainWindow(QMainWindow):
         self._loaded_panel_indices.add(index)
         self._prepared_panel_classes.pop(index, None)
         self._panel_materialization_pending.discard(index)
+        renderer = self._application_publication_renderer
+        if isinstance(panel_widget, BasePanel) and renderer is not None:
+            latest = (
+                renderer.pending_publication
+                or self._last_rendered_application_publication
+            )
+            if latest is not None:
+                panel_widget.queue_desktop_publication(latest)
         if spec.attr == "visualization_panel":
             self._connect_agent_visualization_monitor()
         return panel_widget
@@ -1468,12 +1479,16 @@ class MainWindow(QMainWindow):
 
         service = get_application_service(self.study)
         renderer = self._application_publication_renderer
-        replacing_renderer = renderer is not None
         if renderer is not None and renderer.service is service:
             return renderer
         if renderer is not None:
             renderer.cleanup()
             self._application_publication_renderer = None
+            self._last_rendered_application_publication = None
+            for index in self._loaded_panel_indices:
+                panel = self._materialized_panel(index)
+                if isinstance(panel, BasePanel) and not sip.isdeleted(panel):
+                    panel.reset_publication_sequence()
 
         renderer = DesktopApplicationPublicationRenderer(
             service=service,
@@ -1482,78 +1497,13 @@ class MainWindow(QMainWindow):
         )
         self._application_publication_renderer = renderer
         self._defer_initial_application_runtime = False
-        if replacing_renderer:
-            self._rebind_dataset_publication_port()
-        initial_publication = self._flush_deferred_application_subscriptions(
-            renderer.service,
-        )
-        if initial_publication is not None:
-            renderer.render_initial_publication(initial_publication)
-        return renderer
-
-    def _rebind_dataset_publication_port(self) -> None:
-        """Reconnect the Dataset view to a replacement application runtime."""
-        panel = getattr(self, "dataset_panel", None)
-        rebind = getattr(panel, "rebind_application_publication_port", None)
-        if callable(rebind) and self.application_runtime is not None:
-            rebind(self.application_runtime)
-
-    def _defer_application_runtime_subscription(
-        self,
-        event_name: str,
-        callback: Callable[..., Any],
-    ) -> bool:
-        """Queue a panel subscription without constructing the command runtime."""
-        if (
-            not self._defer_initial_application_runtime
-            or self._application_publication_renderer is not None
-            or self._closing_in_progress
-        ):
-            return False
-        subscription = (str(event_name), callback)
-        if subscription not in self._deferred_application_subscriptions:
-            self._deferred_application_subscriptions.append(subscription)
-        return True
-
-    def _cancel_deferred_application_runtime_subscription(
-        self,
-        event_name: str,
-        callback: Callable[..., Any],
-    ) -> bool:
-        """Remove a bridge that was disposed before runtime initialization."""
-        subscription = (str(event_name), callback)
         try:
-            self._deferred_application_subscriptions.remove(subscription)
-        except ValueError:
-            return False
-        return True
-
-    def _flush_deferred_application_subscriptions(
-        self,
-        service: Any,
-    ) -> ApplicationViewPublication | None:
-        """Bind queued observers and replay the latest committed publication."""
-        pending = tuple(self._deferred_application_subscriptions)
-        self._deferred_application_subscriptions.clear()
-        try:
-            publication = service.get_view_publication()
+            initial_publication = service.get_view_publication()
         except Exception:
             logger.exception("Could not read the initial application publication.")
-            self._deferred_application_subscriptions.extend(pending)
-            return None
-        for event_name, callback in pending:
-            try:
-                service.subscribe(event_name, callback)
-            except Exception:
-                logger.exception(
-                    "Could not bind a deferred application publication observer.",
-                )
-                self._deferred_application_subscriptions.append(
-                    (event_name, callback),
-                )
-                continue
-            callback(publication)
-        return publication
+        else:
+            renderer.render_initial_publication(initial_publication)
+        return renderer
 
     def _clear_startup_prewarm_worker(self) -> None:
         """Release the worker reference after the background task completes."""

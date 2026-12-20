@@ -97,6 +97,7 @@ class TrainingPanel(BasePanel):
         *,
         query_port: TrainingQueryPort | None = None,
         publication_port: ApplicationViewPublicationPort | None = None,
+        desktop_dispatch: bool = False,
         action_port: ApplicationCommandPort | None = None,
         transient_port: ApplicationPublicationSubscriptionPort | None = None,
     ):
@@ -135,7 +136,9 @@ class TrainingPanel(BasePanel):
         self._rendered_history_rows: list[dict] = []
         self._latest_terminal_outcome: TrainingTerminalOutcome | None = None
 
-        self._subscribe_to_publications(self._publication_port)
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
+        )
         self._create_bridge(
             cast("Observable | None", self._transient_port),
             TRAINING_PROGRESS_UPDATED_EVENT,

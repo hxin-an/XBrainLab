@@ -45,10 +45,10 @@ from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.application_publication_renderer import (
     DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS,
-    ApplicationPublicationRenderLedger,
     DesktopApplicationPublicationRenderer,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
+from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
@@ -1149,18 +1149,6 @@ def test_close_retry_from_worker_is_armed_on_the_gui_thread(main_window, qtbot):
     assert timer_threads == [main_window.thread()]
 
 
-class _PublicationPanel(QWidget):
-    def __init__(self, parent, publication_port=None):
-        super().__init__(parent)
-        self._publication_port = publication_port
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Test panel",
-            render_publication=lambda _publication: None,
-            commit_publication=lambda _publication: None,
-            parent=self,
-        )
-
-
 def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     main_window,
 ):
@@ -1169,7 +1157,7 @@ def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     assert runtime is not None
     service = get_application_service(study)
     publication = service.get_view_publication()
-    panel = _PublicationPanel(main_window, runtime)
+    panel = BasePanel(main_window, publication_port=runtime)
     main_window.visualization_panel = panel
     main_window._loaded_panel_indices.add(4)
     main_window._application_publication_renderer = SimpleNamespace(
@@ -1177,7 +1165,7 @@ def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     )
 
     try:
-        assert panel._publication_port is not service
+        assert panel.application_runtime is runtime
         assert main_window._render_application_view_publication(publication) is False
 
         assert panel._application_render_ledger.record_rendered(publication) is True
@@ -1204,7 +1192,7 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
         generation=first.generation + 1,
         revision=first.revision + 1,
     )
-    panel = _PublicationPanel(main_window)
+    panel = BasePanel(main_window)
     ledger = panel._application_render_ledger
     main_window.dataset_panel = panel
     main_window._loaded_panel_indices.add(0)
@@ -1268,7 +1256,8 @@ def test_materialized_panel_without_revision_ledger_blocks_desktop_revision(
     main_window._loaded_panel_indices.add(4)
     main_window._application_publication_renderer = SimpleNamespace(service=object())
 
-    assert main_window._panel_rendered_application_revision(4, 8) is False
+    publication = get_application_service(main_window.study).get_view_publication()
+    assert main_window._render_application_view_publication(publication) is False
 
 
 @pytest.mark.parametrize(
@@ -1628,6 +1617,7 @@ def test_materialized_panel_receives_its_declared_ports(
 
     panel = window._materialize_panel(index, panel_class=PanelProbe)
     expected = dict.fromkeys(port_names, runtime)
+    expected["desktop_dispatch"] = True
     if "transient_port" in expected:
         expected["transient_port"] = runtime.training_progress
     assert received == [(window, expected)]

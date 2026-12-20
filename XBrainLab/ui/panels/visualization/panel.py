@@ -242,6 +242,7 @@ class VisualizationPanel(BasePanel):
         *,
         query_port: VisualizationQueryPort | None = None,
         publication_port: ApplicationViewPublicationPort | None = None,
+        desktop_dispatch: bool = False,
         action_port: ApplicationCommandPort | None = None,
     ):
         """Initialize the visualization panel.
@@ -250,6 +251,7 @@ class VisualizationPanel(BasePanel):
             parent: Parent widget (typically the main window).
             query_port: Typed application publication/render query port.
             publication_port: Typed application publication subscription port.
+            desktop_dispatch: Receive publications from the owning desktop.
             action_port: Typed Visualization command port.
 
         """
@@ -274,10 +276,6 @@ class VisualizationPanel(BasePanel):
         self._saliency_interaction_continuation: InteractionContinuationLease | None = (
             None
         )
-        self._current_saliency_coverage: dict[
-            str,
-            SaliencyMethodCoverageSnapshot,
-        ] = {}
         self._saliency_action_requires_recompute = False
         self._native_render_shutdown_requested = False
         self._native_render_resources_finalized = False
@@ -285,10 +283,12 @@ class VisualizationPanel(BasePanel):
         self._native_render_bindings: dict[_SaliencyView, _NativeRenderBinding] = {}
 
         super().__init__(parent=parent, publication_port=publication_port)
-        self._publication_port = resolve_application_port(self, publication_port)
         self._query_port = resolve_application_port(self, query_port)
         self._action_port = resolve_application_port(self, action_port)
-        self._subscribe_to_publications(self._publication_port)
+        self._subscribe_to_publications(
+            resolve_application_port(self, publication_port),
+            desktop_dispatch=desktop_dispatch,
+        )
         self.init_ui()
 
     def _apply_publication_inline(
@@ -1559,11 +1559,7 @@ class VisualizationPanel(BasePanel):
         self._pending_saliency_generation = reviewed_generation
         self._saliency_settings_review_required = False
         self._saliency_compute_attempted.clear()
-        selected_method = self._saliency_compute_method_name()
-        self._show_saliency_action_bar(
-            selected_method,
-            self._current_saliency_coverage.get(selected_method),
-        )
+        self._show_saliency_action_bar(self._saliency_compute_method_name())
         return True
 
     @staticmethod
@@ -2383,7 +2379,6 @@ class VisualizationPanel(BasePanel):
         coverage: dict[str, SaliencyMethodCoverageSnapshot],
     ) -> SaliencyMethodCoverageSnapshot:
         """Project only computed methods that can reach the active renderer."""
-        self._current_saliency_coverage = coverage
         tab = self.tabs.currentIndex()
         current_method = self.method_combo.currentText()
         renderable_methods = [

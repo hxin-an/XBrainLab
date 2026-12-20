@@ -1735,6 +1735,21 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
             fail_compute.set()
         elif interruption == "cancel":
             qtbot.mouseClick(panel.cancel_saliency_btn, Qt.MouseButton.LeftButton)
+            # The worker can enter the barrier before its cancel monitor is bound.
+            qtbot.waitUntil(
+                lambda: get_status().phase is PostTrainingSaliencyPhase.CANCELLED,
+                timeout=10_000,
+            )
+            cancelled = get_status()
+            assert cancelled.phase is PostTrainingSaliencyPhase.CANCELLED
+            assert service.training_runtime.has_active_saliency_work()
+            retry = SaliencyCommand(
+                method="SmoothGrad", params=panel.pending_saliency_params
+            )
+            rejected = service.execute(retry)
+            assert rejected.error_type is ErrorType.PRECONDITION
+            assert rejected.diagnostics["application_busy"]
+            assert get_status() == cancelled
         elif interruption == "render_failure":
             _fail_next_saliency_render(monkeypatch, panel.tab_map)
         else:
@@ -1754,13 +1769,18 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
         panel.on_update()
         assert records == _saliency_records(study)
     elif interruption:
-        qtbot.waitUntil(lambda: not panel._saliency_compute_in_progress, timeout=10_000)
+        qtbot.waitUntil(
+            lambda: not panel._saliency_compute_in_progress
+            and not service.training_runtime.has_active_saliency_work(),
+            timeout=10_000,
+        )
         assert panel._pending_saliency_params["methods"] == ["SmoothGrad"]
         assert panel.saliency_action_bar.isVisible()
         assert _visible_methods(panel) == expected_results
         expected_phase = "failed" if interruption == "failure" else "cancelled"
         assert panel.compute_saliency_btn.property("operationPhase") == expected_phase
         assert get_status().phase.value == expected_phase
+        assert panel.compute_saliency_btn.isEnabled()
         fail_compute.clear()
         with running_job():
             assert set(get_status().methods) == {"SmoothGrad"}

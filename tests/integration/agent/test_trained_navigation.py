@@ -80,9 +80,7 @@ def _navigate(qtbot, harness, target, panel_index, view_mode=None):
     assert panel.isVisibleTo(harness.main_window)
     publication = harness.manager.application_service.get_view_publication()
     qtbot.waitUntil(
-        lambda: harness.main_window._panel_rendered_application_revision(
-            panel_index, publication.revision
-        ),
+        lambda: panel._last_application_revision >= publication.revision,
         timeout=_TIMEOUT_MS,
     )
     return panel
