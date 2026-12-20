@@ -69,7 +69,7 @@ Assistant 的停止與啟動錯誤只能清除所屬推論的逾時計時。以�
 目前為 **重審中**。表內引用本機的受審程式版本。各項保留可追溯的施工者和覆核者，
 未變更的準則沿用先前審查。整體行數及整合證據仍列在最後一項。
 
-覆核版本 ea1b9f862bf6ffb125038b392cc47090037dac0d
+覆核版本 2041d9f478447d404c70d462d8b5757078135f2d
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -83,7 +83,12 @@ Assistant 的停止與啟動錯誤只能清除所屬推論的逾時計時。以�
 | 7 | 評估與顯著圖 | 0 | XBrainLab/ui/panels/visualization/panel.py:782 核對 Fold 和 Run，保留單一與跨 Fold 結果身分 | tests/unit/ui/test_visualization_panel_coverage.py:1450 注入選單更新暫態後不能沿用舊 Run | core_work | 通過 boundary_check |
 | 8 | Assistant 與 Python | 0 | XBrainLab/scripting/projection.py:441 由同次訓練記錄產生重播與顯著圖設定，工具契約不變 | tests/integration/io/test_python_script_projection.py:174 使用 Validation 算顯著圖時仍由 Test 評分 | tools_work | 通過 boundary_check |
 | 9 | UI 生命週期 | 0 | XBrainLab/ui/main_window.py:1966 保留關閉時釋放失敗的重試 | tests/unit/ui/test_main_window_sync.py:1325 釋放成功後才恢復互動 | tools_work | 通過 closure_diff |
-| 10 | 整合 | 2 | XBrainLab/backend/study.py:68 重入不得越過外層的發布限制。合計淨減尚未達標 | tests/integration/ui/test_main_window_training_refresh_runtime.py:1650 同版全套、資料及原生驗證待核對 | root | 待核對 |
+| 10 | 整合 | 1 | XBrainLab/backend/study.py:68 重入不得越過外層的發布限制。合計淨減尚未達標 | tests/integration/ui/test_main_window_training_refresh_runtime.py:1650 檢查中斷後的已完成方法和重試。保留原始測試及資料證據的版本 | root | 待核對 |
+
+最後一批僅變動 Assistant 測試。接受設定時才寫入新模型，核對實際派送身分。重啟與
+停用要分別核對一次請求和畫面通知，避免第二次要求被拒絕而看不出誤呼叫。
+見 tests/unit/ui/components/test_agent_manager.py:389 和同檔第 2088 行。
+施工者 runtime_cleanup，覆核者 closure_diff。模型推論與資料集清單不因測試改寫而變更。
 
 ## 驗收範圍
 
