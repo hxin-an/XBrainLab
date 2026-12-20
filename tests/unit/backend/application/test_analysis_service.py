@@ -41,9 +41,6 @@ from XBrainLab.backend.application.resource_guard import (
     ResourceConfirmationRequiredError,
 )
 from XBrainLab.backend.application.resource_preflight import ResourcePreflightView
-from XBrainLab.backend.application.saliency_state import (
-    VisualizationStateService,
-)
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
     ActiveTrainingSnapshot,
@@ -57,13 +54,12 @@ from XBrainLab.backend.application.state import (
     VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.training_runtime import (
-    TrainingProjectionReadPort,
-    TrainingRuntimeContext,
+    StudyTrainingRuntime,
 )
 from XBrainLab.backend.saliency.policy import normalize_saliency_params
+from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
-    TrainingManager,
     post_training_saliency_target,
 )
 from XBrainLab.backend.training.model_holder import ModelHolder
@@ -82,26 +78,6 @@ from .analysis_data import (
     recommended_saliency_command,
     stale_schedule,
 )
-
-
-def _runtime(
-    plans=(),
-    *,
-    datasets=None,
-    training_option=None,
-    model_holder=None,
-    is_training=False,
-):
-    runtime = Mock(spec_set=TrainingProjectionReadPort)
-    runtime.training_plan_holders.side_effect = lambda: tuple(plans)
-    runtime.resource_context.return_value = TrainingRuntimeContext(
-        datasets=datasets or (analysis_dataset(),),
-        training_option=training_option or _valid_training_option(batch_size=2),
-        model_holder=model_holder
-        or ModelHolder(lambda **_: torch.nn.Linear(32, 32, bias=False), {}),
-    )
-    runtime.is_training.return_value = is_training
-    return runtime
 
 
 def _scheduled(params, target):
@@ -181,14 +157,41 @@ def _state(
 
 def _service(
     *,
-    plans: list[EvaluationPlan] | None = None,
-    training_runtime: TrainingProjectionReadPort | None = None,
-    manager: TrainingManager | None = None,
-) -> AnalysisCommandService:
-    return AnalysisCommandService(
-        training_runtime=training_runtime or _runtime(plans or []),
-        visualization=VisualizationStateService(manager or TrainingManager()),
+    plans=None,
+    study=None,
+    datasets=None,
+    training_option=None,
+    model_holder=None,
+    is_training=False,
+):
+    study = study or Study()
+    study.data_manager.datasets = (
+        list(datasets) if datasets is not None else [analysis_dataset()]
     )
+    manager = study.training_manager
+    manager.apply_configuration(
+        training_option=training_option or _valid_training_option(batch_size=2),
+        model_holder=model_holder
+        or ModelHolder(lambda **_: torch.nn.Linear(32, 32, bias=False), {}),
+    )
+    runtime = StudyTrainingRuntime(study)
+    if plans is not None:
+        # Detached saved evaluations can model incomplete and disappearing runs.
+        runtime.training_plan_holders = Mock(side_effect=lambda: tuple(plans))
+    if is_training:
+        runtime.is_training = Mock(return_value=True)
+    return AnalysisCommandService(
+        training_runtime=runtime, visualization=study.visualization_state_service
+    )
+
+
+def _published_settings(service):
+    changes = []
+    view = service.visualization
+    view.subscribe(
+        "saliency_changed", lambda: changes.append(view.get_saliency_params())
+    )
+    return changes
 
 
 def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
@@ -371,9 +374,10 @@ def test_analysis_service_reports_no_results_without_facade() -> None:
 
 @pytest.mark.parametrize("command", [EvaluateCommand(), VisualizeCommand()])
 def test_catalog_propagates_training_read_failure(command) -> None:
-    runtime = _runtime()
-    runtime.training_plan_holders.side_effect = RuntimeError("evaluation query failed")
-    service = _service(training_runtime=runtime)
+    service = _service()
+    service.training_runtime.training_plan_holders = Mock(
+        side_effect=RuntimeError("evaluation query failed")
+    )
     with pytest.raises(RuntimeError, match="evaluation query failed"):
         if isinstance(command, EvaluateCommand):
             service.handle_evaluate(command)
@@ -398,7 +402,7 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
     run = EvaluationRun(finished=finished)
     plan = EvaluationPlan([run], name="Selected")
     plans = [plan]
-    service = _service(training_runtime=_runtime(plans))
+    service = _service(plans=plans)
     plan_identity = EvaluationPlanIdentity(plan_index=0)
     command = EvaluateCommand(
         summary_identity=EvaluationSummaryIdentity(
@@ -431,7 +435,8 @@ def test_analysis_service_reports_training_active_without_facade() -> None:
     plan_a = EvaluationPlan([EvaluationRun()], name="Plan A")
     plan_b = EvaluationPlan([EvaluationRun()], name="Plan B")
     service = _service(
-        training_runtime=_runtime([plan_a, plan_b], is_training=True),
+        plans=[plan_a, plan_b],
+        is_training=True,
     )
 
     _message, diagnostics = _expect_payload(
@@ -521,9 +526,10 @@ def test_saliency_preflight_uses_requested_settings_over_artifact_defaults(
         saliency_available=True,
         saliency_coverage=coverage,
     )
-    manager = TrainingManager()
+    study = Study()
+    manager = study.training_manager
     monkeypatch.setattr(manager, "_schedule_post_training_saliency", _scheduled)
-    service = _service(plans=[EvaluationPlan(runs, name="Plan A")], manager=manager)
+    service = _service(plans=[EvaluationPlan(runs, name="Plan A")], study=study)
     stub_system_ram(monkeypatch)
     admitted = []
 
@@ -562,12 +568,10 @@ def test_analysis_service_rejects_oversized_saliency_before_evaluator(
     option = _valid_training_option(batch_size=32)
     option.use_cpu = False
     option.gpu_idx = 0
-    runtime = _runtime(
+    service = _service(
         datasets=(analysis_dataset((64, 128, 4096)),), training_option=option
     )
-    service = _service(training_runtime=runtime)
-    setter = Mock(side_effect=AssertionError("unexpected saliency evaluation"))
-    monkeypatch.setattr(service.visualization, "set_saliency_params", setter)
+    changes = _published_settings(service)
     state = _state(has_trainer=True, finished_runs=1)
     stub_system_ram(monkeypatch, available=2 * 1024**3, total=4 * 1024**3)
     monkeypatch.setattr(
@@ -595,7 +599,7 @@ def test_analysis_service_rejects_oversized_saliency_before_evaluator(
             state,
         )
 
-    setter.assert_not_called()
+    assert not changes and service.visualization.get_saliency_params() is None
 
 
 @pytest.mark.parametrize(
@@ -615,12 +619,14 @@ def test_analysis_service_rejects_oversized_saliency_before_evaluator(
 def test_saliency_rechecks_resources_and_consumes_receipt_once(
     monkeypatch, risk, command
 ):
-    manager = TrainingManager()
-    runtime = _runtime(model_holder=ModelHolder(lambda **_: torch.nn.Linear(32, 2), {}))
-    service = _service(training_runtime=runtime, manager=manager)
+    study = Study()
+    manager = study.training_manager
+    service = _service(
+        study=study, model_holder=ModelHolder(lambda **_: torch.nn.Linear(32, 2), {})
+    )
     state = _state(has_trainer=True, finished_runs=1)
     expected, _ = normalize_saliency_params(command.method, command.params)
-    context = runtime.resource_context()
+    context = service.training_runtime.resource_context()
     estimate = saliency_resource.estimate_saliency_resources(
         context.datasets, context.training_option, context.model_holder, expected
     )
@@ -633,19 +639,18 @@ def test_saliency_rechecks_resources_and_consumes_receipt_once(
     checker = saliency_resource.ResourceChecker
     probes = Mock(wraps=checker.get_system_ram_status)
     monkeypatch.setattr(checker, "get_system_ram_status", staticmethod(probes))
-    changed = Mock()
-    service.visualization.subscribe("saliency_changed", changed)
-    setter = Mock(wraps=manager.set_saliency_params)
-    monkeypatch.setattr(manager, "set_saliency_params", setter)
+    changes = _published_settings(service)
+    writes = Mock(wraps=manager.set_saliency_params)
+    monkeypatch.setattr(manager, "set_saliency_params", writes)
 
     with pytest.raises(ResourceConfirmationRequiredError) as raised:
         service.handle_saliency(command, state)
     challenge = _resource_challenge(raised.value)
     assert challenge.command_name == "saliency"
+    writes.assert_not_called()
     assert probes.call_count == 1
     assert manager.get_saliency_params() is None
-    changed.assert_not_called()
-    setter.assert_not_called()
+    assert not changes and service.visualization.get_saliency_params() is None
 
     approved = replace(
         command,
@@ -657,15 +662,15 @@ def test_saliency_rechecks_resources_and_consumes_receipt_once(
     assert diagnostics["resource_preflight"]["risk_level"] == risk
     assert diagnostics["resource_preflight"]["confirmation_receipt_reused"] is True
     assert manager.get_saliency_params() == expected
-    changed.assert_called_once_with()
+    assert changes == [expected]
 
     with pytest.raises(ResourceConfirmationRequiredError) as replayed:
         service.handle_saliency(replace(approved), state)
     assert _resource_challenge(replayed.value).challenge_id != challenge.challenge_id
+    writes.assert_called_once_with(expected)
     assert probes.call_count == 3
     assert manager.get_saliency_params() == expected
-    changed.assert_called_once_with()
-    setter.assert_called_once_with(expected)
+    assert changes == [expected]
 
 
 @pytest.mark.parametrize(
@@ -676,8 +681,7 @@ def test_analysis_service_rejects_invalid_saliency_confirmation(monkeypatch, cas
     if case == "expired":
         monkeypatch.setattr(saliency_resource.time, "monotonic", lambda: now[0])
     service = _service()
-    setter = Mock(wraps=service.visualization.set_saliency_params)
-    monkeypatch.setattr(service.visualization, "set_saliency_params", setter)
+    changes = _published_settings(service)
     state = _state(has_trainer=True, finished_runs=1)
     _warning_ram(monkeypatch)
     with pytest.raises(ResourceConfirmationRequiredError) as initial:
@@ -701,8 +705,7 @@ def test_analysis_service_rejects_invalid_saliency_confirmation(monkeypatch, cas
     assert (replacement.scope_fingerprint != first.scope_fingerprint) is (
         case in {"mismatched", "changed-warning"}
     )
-    assert service.visualization.get_saliency_params() is None
-    setter.assert_not_called()
+    assert not changes and service.visualization.get_saliency_params() is None
 
 
 def test_analysis_service_allows_safe_saliency_without_confirmation(
@@ -724,19 +727,19 @@ def test_analysis_service_allows_safe_saliency_without_confirmation(
 
 @pytest.mark.parametrize("context_failure", [False, True])
 def test_blocked_saliency_cannot_reach_evaluator(monkeypatch, context_failure):
-    runtime = _runtime()
+    service = _service()
     if context_failure:
-        runtime.resource_context.side_effect = RuntimeError("resource snapshot failed")
+        service.training_runtime.resource_context = Mock(
+            side_effect=RuntimeError("resource snapshot failed")
+        )
     else:
         stub_system_ram(monkeypatch, available=0)
-    service = _service(training_runtime=runtime)
-    setter = Mock(side_effect=AssertionError("unexpected saliency evaluation"))
-    monkeypatch.setattr(service.visualization, "set_saliency_params", setter)
+    changes = _published_settings(service)
     state = _state(has_trainer=True, finished_runs=1)
     with pytest.raises(PreconditionError) as raised:
         service.handle_saliency(SaliencyCommand(method="Gradient"), state)
 
-    setter.assert_not_called()
+    assert not changes and service.visualization.get_saliency_params() is None
     if context_failure:
         assert "current dataset, model, and training settings" in str(raised.value)
         assert raised.value.diagnostics["resource_preflight"] == {
@@ -754,8 +757,9 @@ def test_blocked_saliency_cannot_reach_evaluator(monkeypatch, context_failure):
 
 @pytest.mark.parametrize("samples", [5, 2.0], ids=["lossy", "coerced"])
 def test_analysis_service_rejects_unverified_saliency_readback(monkeypatch, samples):
-    manager = TrainingManager()
-    service = _service(manager=manager)
+    study = Study()
+    manager = study.training_manager
+    service = _service(study=study)
 
     def corrupt_readback():
         params = manager.get_saliency_params()
@@ -817,15 +821,14 @@ def test_analysis_service_settings_params_select_only_advanced_methods() -> None
     ]
 
 
-def test_analysis_service_reports_saliency_configuration_readiness(monkeypatch) -> None:
+def test_analysis_service_reports_saliency_configuration_readiness() -> None:
     state = _state(
         has_model=False,
         has_training_option=False,
         has_trainer=False,
     )
     service = _service()
-    setter = Mock(wraps=service.visualization.set_saliency_params)
-    monkeypatch.setattr(service.visualization, "set_saliency_params", setter)
+    changes = _published_settings(service)
 
     _message, saliency = _expect_payload(service.saliency_summary(state))
 
@@ -838,10 +841,10 @@ def test_analysis_service_reports_saliency_configuration_readiness(monkeypatch) 
     with pytest.raises(PreconditionError) as blocked:
         service.handle_saliency(command, state)
     assert str(blocked.value) == saliency["configure_reasons"][0]
-    setter.assert_not_called()
+    assert not changes and service.visualization.get_saliency_params() is None
 
     service.handle_saliency(command, _state())
-    setter.assert_called_once()
+    assert changes == [normalize_saliency_params(command.method, command.params)[0]]
 
 
 def test_analysis_service_reports_montage_setup_without_plot_views() -> None:
@@ -892,9 +895,11 @@ def test_analysis_service_returns_only_detached_visualization_summary(
     state = _state(saliency_available=True, saliency_configured=True, finished_runs=1)
     service = _service(plans=[EvaluationPlan([], name="Plan A")])
 
-    average = Mock()
+    def forbidden(*args, **kwargs):
+        pytest.fail("Summary tried to load an averaged record")
+
     monkeypatch.setattr(
-        service.visualization, "get_averaged_record", average, raising=False
+        service.visualization, "get_averaged_record", forbidden, raising=False
     )
     _message, diagnostics = _expect_payload(
         service.handle_visualize(VisualizeCommand(view="summary"), state),
@@ -903,7 +908,6 @@ def test_analysis_service_returns_only_detached_visualization_summary(
     assert diagnostics["trainer_count"] == 1
     assert "trainer_objects" not in diagnostics
     assert "averaged_records" not in diagnostics
-    average.assert_not_called()
 
 
 def test_analysis_service_does_not_define_live_object_projection_helpers() -> None:
