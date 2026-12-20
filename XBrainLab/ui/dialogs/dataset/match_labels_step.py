@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,15 @@ from .wizard_widgets import (
     label_source_selector,
     panel_header,
 )
+
+
+@dataclass(frozen=True)
+class MatchReview:
+    """Current placement checks shared by navigation, submission and summary."""
+
+    needs_review: bool
+    pairing: LabelPairingResult | None = None
+    needs_conversion: bool = False
 
 
 class MatchLabelsStep(QObject):
@@ -181,21 +191,19 @@ class MatchLabelsStep(QObject):
         return self.plans
 
     def _refresh_mode(self) -> None:
+        mode = self.mode()
+        external = mode == "loaded_label_files"
+        has_values = external and self.event_value_editor.has_rows()
         self.internal.refresh(
-            internal=self.mode() == "internal_events",
-            value_editor=self.mode() == "loaded_label_files"
-            and self.event_value_editor.has_rows(),
+            internal=mode == "internal_events", value_editor=has_values
         )
-        external = self.mode() == "loaded_label_files"
         bids = self.source.is_bids
         reason = self.placement.fallback_reason()
         fallback = external and bool(reason)
         show_values = external and not fallback
         self.pairing_card.setVisible(external and not bids)
         self.label_values_card.setVisible(show_values)
-        self.event_value_editor.setVisible(
-            show_values and self.event_value_editor.has_rows()
-        )
+        self.event_value_editor.setVisible(show_values and has_values)
         self.placement.placement_card.setVisible(show_values and not bids)
         if self.label_values_card_title is not None:
             self.label_values_card_title.setText(
@@ -237,11 +245,6 @@ class MatchLabelsStep(QObject):
         if visible:
             self.label_table_fallback_reason_label.setText(reason)
         self.pairing.refresh(reason)
-
-    def needs_conversion(self) -> bool:
-        return self.mode() == "loaded_label_files" and bool(
-            self.placement.fallback_reason()
-        )
 
     def _rule_changed(self) -> None:
         self._refresh_label_table_fallback(self.placement.fallback_reason())
@@ -346,38 +349,31 @@ class MatchLabelsStep(QObject):
             for warning in warnings:
                 yield warning if name in warning else f"{name}: {warning}"
 
-    def needs_review(
-        self,
-        pairing: LabelPairingResult | None = None,
-        selection: dict[str, Any] | None = None,
-    ) -> bool:
+    def review(self, selection: dict[str, Any] | None = None) -> MatchReview:
         if self.sources.skip_labels:
-            return False
+            return MatchReview(False)
         mode = self.mode()
         if mode == "internal_events":
-            return self.internal.needs_review(selection)
-        if mode == "loaded_label_files":
-            if (
-                not self.plans
-                or self.needs_conversion()
-                or self._incomplete_label_pairing(pairing) is not None
-            ):
-                return True
-            if not combo_current_data(self.placement.rule_label_field_combo):
-                return True
-            editor = self.event_value_editor
-            if editor.has_rows():
-                if not editor.is_complete():
-                    return True
-                if self.source.is_bids:
-                    return False
-        return self.placement.incomplete()
+            return MatchReview(self.internal.needs_review(selection))
+        if mode != "loaded_label_files":
+            return MatchReview(self.placement.incomplete())
+        if not self.plans:
+            return MatchReview(True)
 
-    def _incomplete_label_pairing(
-        self, pairing: LabelPairingResult | None
-    ) -> LabelPairingResult | None:
-        result = pairing or self.pairing_result()
-        return result if self.source.recordings and not result.complete else None
+        pairing = self.pairing_result()
+        if self.placement.fallback_reason():
+            return MatchReview(True, pairing, needs_conversion=True)
+        if self.source.recordings and not pairing.complete:
+            return MatchReview(True, pairing)
+        if not combo_current_data(self.placement.rule_label_field_combo):
+            return MatchReview(True, pairing)
+        editor = self.event_value_editor
+        if editor.has_rows():
+            if not editor.is_complete():
+                return MatchReview(True, pairing)
+            if self.source.is_bids:
+                return MatchReview(False, pairing)
+        return MatchReview(self.placement.incomplete(), pairing)
 
     def pairing_result(self) -> LabelPairingResult:
         # Automatic matches have already populated the selectors. Resolving
@@ -399,7 +395,7 @@ class MatchLabelsStep(QObject):
             has_extra_sources=bool(self.sources.extra_sources),
         )
 
-    def placement_text(self, pairing: LabelPairingResult | None = None) -> str:
+    def placement_text(self, review: MatchReview | None = None) -> str:
         if self.sources.skip_labels:
             return (
                 "Supervised epoching and training are unavailable "
@@ -412,9 +408,11 @@ class MatchLabelsStep(QObject):
             )
         if not self.plans:
             return "No external labels selected"
-        if self.needs_conversion():
+        review = review or self.review()
+        if review.needs_conversion:
             return "Label format needs conversion before matching labels to EEG"
-        if pairing := self._incomplete_label_pairing(pairing):
+        pairing = review.pairing
+        if self.source.recordings and pairing and not pairing.complete:
             total = len(self.source.recordings)
             return (
                 f"{pairing.matched_count}/{total} EEG files paired · "

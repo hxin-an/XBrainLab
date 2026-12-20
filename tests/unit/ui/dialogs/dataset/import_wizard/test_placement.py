@@ -22,6 +22,7 @@ from .controls import (
     _gdf_scan,
     _make_dialog,
     _mat_trials,
+    _select_data,
     _show_step,
     _source_scan,
     _visible_step_text,
@@ -93,8 +94,7 @@ def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
         },
     )
     dialog.resize(752, 720)
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     first_layer_text = _visible_step_text(dialog, "Match Labels")
     assert "Use as" in first_layer_text
@@ -192,9 +192,7 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
     assert dialog.match.placement.placement_method_buttons["interval"].isChecked()
     assert dialog.match.placement.interval_duration_combo.currentData() == "duration"
 
-    dialog.match.placement.interval_duration_combo.setCurrentIndex(
-        dialog.match.placement.interval_duration_combo.findData("end")
-    )
+    _select_data(dialog.match.placement.interval_duration_combo, "end")
     result = dialog.get_result()
 
     assert result["choices"]["label_carrier_choices"] == {
@@ -216,8 +214,7 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
 
 def test_match_labels_loaded_label_files_use_discussed_rule_wording(qtbot):
     dialog = _external_labels_dialog(qtbot, _classlabel_trials(target_file="A01T.gdf"))
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     visible_text = _visible_step_text(dialog, "Match Labels")
 
@@ -242,109 +239,85 @@ def _target_checkboxes(dialog):
     }
 
 
-def test_match_labels_eeg_event_order_shows_target_event_check(qtbot):
+@pytest.mark.parametrize(
+    ("targets", "label_counts", "event_count"),
+    [
+        pytest.param(
+            ["768"], {"1": 72, "2": 70, "3": 70, "4": 70}, 288, id="extra-trials"
+        ),
+        pytest.param(["769", "770"], {"1": 2, "2": 2}, 4, id="two-classes"),
+    ],
+)
+def test_eeg_event_order_checks_coverage_and_returns_selected_targets(
+    qtbot, targets, label_counts, event_count
+):
+    if targets == ["768"]:
+        candidates = [_event("769", 72, use_as="Class label")]
+        others = [
+            _event(
+                "768",
+                288,
+                use_as="Trial timing",
+                reason="Count matches candidate label group",
+            ),
+            _event("1023", 6, use_as="Artifact"),
+        ]
+        initial = {}
+    else:
+        candidates = [
+            _event(
+                code, 2, use_as="Class label", evidence="Balanced candidate label event"
+            )
+            for code in ("769", "770")
+        ]
+        others = [_event("768", 4, use_as="Trial timing")]
+        initial = {"selected_target_event_codes": []}
+    rows = sum(label_counts.values())
     dialog = _external_labels_dialog(
         qtbot,
         _classlabel_trials(
             target_file="A01T.gdf",
-            label_row_count=282,
-            label_value_counts={"1": 72, "2": 70, "3": 70, "4": 70},
+            label_row_count=rows,
+            label_value_counts=label_counts,
             placement_method="eeg_event",
+            **initial,
         ),
         internal_event_preview={
-            "candidate_label_events": [_event("769", 72, use_as="Class label")],
-            "not_used_events": [
-                _event(
-                    "768",
-                    288,
-                    use_as="Trial timing",
-                    reason="Count matches candidate label group",
-                ),
-                _event("1023", 6, use_as="Artifact"),
-            ],
+            "candidate_label_events": candidates,
+            "not_used_events": others,
         },
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     assert dialog.match.placement.placement_method_buttons["eeg_event"].isChecked()
-    target_checks = _target_checkboxes(dialog)
-    assert "768" in target_checks
+    checks = _target_checkboxes(dialog)
+    assert "768" in checks
+    assert set(targets) <= checks.keys()
     assert "checkmark.svg" in dialog.styleSheet()
-    for code, check in target_checks.items():
-        check.setChecked(code == "768")
+    for code, check in checks.items():
+        check.setChecked(code in targets)
     qtbot.wait(0)
 
-    visible_text = _visible_step_text(dialog, "Match Labels")
-    assert "EEG event order" in visible_text
-    assert "Target EEG events" in visible_text
-    assert "Target" in visible_text
-    assert "Event" in visible_text
-    assert "Source evidence" not in visible_text
-    assert "Use" in visible_text
-    assert "768" in visible_text
-    assert "288 selected EEG events" in visible_text
-    assert "282 label rows" in visible_text
-    assert "6 selected EEG events have no label" in visible_text
-    assert "Uncheck extra target events or choose another label field" in visible_text
-    assert "6 EEG events excluded" in visible_text
-    assert "Label file needs conversion" not in visible_text
-    assert visible_text.count("Check:") == 1
+    text = _visible_step_text(dialog, "Match Labels")
+    assert "EEG event order" in text
+    assert "Target EEG events" in text
+    assert "Target" in text
+    assert "Event" in text
+    assert "Source evidence" not in text
+    assert "Use" in text
+    assert "768" in text
+    assert f"{event_count} selected EEG events" in text
+    assert f"{rows} label rows" in text
+    if event_count > rows:
+        assert "6 selected EEG events have no label" in text
+        assert "Uncheck extra target events or choose another label field" in text
+        assert "6 EEG events excluded" in text
+    assert "Label file needs conversion" not in text
+    assert text.count("Check:") == 1
 
     choices = dialog.get_result()["choices"]["label_carrier_choices"][MAT_LABELS]
-    assert choices["anchor"] == "768"
-    assert choices["target_event_codes"] == ["768"]
-    assert choices["placement_method"] == "eeg_event"
-
-
-def test_match_labels_eeg_event_order_allows_multiple_target_events(qtbot):
-    dialog = _external_labels_dialog(
-        qtbot,
-        _classlabel_trials(
-            target_file="A01T.gdf",
-            selected_target_event_codes=[],
-            label_row_count=4,
-            label_value_counts={"1": 2, "2": 2},
-            placement_method="eeg_event",
-        ),
-        internal_event_preview={
-            "candidate_label_events": [
-                _event(
-                    "769",
-                    2,
-                    use_as="Class label",
-                    evidence="Balanced candidate label event",
-                ),
-                _event(
-                    "770",
-                    2,
-                    use_as="Class label",
-                    evidence="Balanced candidate label event",
-                ),
-            ],
-            "not_used_events": [
-                _event("768", 4, use_as="Trial timing"),
-            ],
-        },
-    )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
-
-    target_checks = _target_checkboxes(dialog)
-    assert set(target_checks) >= {"768", "769", "770"}
-
-    target_checks["768"].setChecked(False)
-    target_checks["769"].setChecked(True)
-    target_checks["770"].setChecked(True)
-    qtbot.wait(0)
-
-    visible_text = _visible_step_text(dialog, "Match Labels")
-    assert "4 selected EEG events" in visible_text
-    assert "4 label rows" in visible_text
-
-    choices = dialog.get_result()["choices"]["label_carrier_choices"][MAT_LABELS]
-    assert choices["target_event_codes"] == ["769", "770"]
-    assert choices["anchor"] == "769"
+    assert choices["anchor"] == targets[0]
+    assert choices["target_event_codes"] == targets
     assert choices["placement_method"] == "eeg_event"
 
 
@@ -412,8 +385,7 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
             "not_used_events": [_event("768", 12, use_as="Trial timing")]
         },
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     expectations = {
         "eeg_event": ("Target EEG events", "Time column"),
@@ -465,13 +437,9 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
                 dialog.match.placement.placement_status_label.text()
             )
 
-    dialog.match.placement.event_code_combo.setCurrentIndex(
-        dialog.match.placement.event_code_combo.findData("event_code")
-    )
+    _select_data(dialog.match.placement.event_code_combo, "event_code")
     dialog.match.placement.placement_method_buttons["interval"].click()
-    dialog.match.placement.interval_duration_combo.setCurrentIndex(
-        dialog.match.placement.interval_duration_combo.findData("end")
-    )
+    _select_data(dialog.match.placement.interval_duration_combo, "end")
     rule = dialog.get_result()["choices"]["label_carrier_choices"][TIMED_LABELS]
     assert (rule["placement_method"], rule["anchor"], rule["duration_field"]) == (
         "interval",
@@ -496,13 +464,10 @@ def test_match_labels_label_time_records_time_base_choice(qtbot):
     dialog = _external_labels_dialog(
         qtbot, carrier, recording="/tmp/source/sub-01_task-mi_raw.fif"
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     assert dialog.match.placement.rule_time_model_combo.currentData() == "seconds"
-    dialog.match.placement.rule_time_model_combo.setCurrentIndex(
-        dialog.match.placement.rule_time_model_combo.findData("sample_index")
-    )
+    _select_data(dialog.match.placement.rule_time_model_combo, "sample_index")
     qtbot.wait(0)
 
     choices = dialog.get_result()["choices"]["label_carrier_choices"][TIMED_LABELS]
@@ -536,8 +501,7 @@ def test_match_labels_shows_conversion_fallback_when_label_field_is_missing(
             "placement_method": "eeg_event",
         },
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "label format needs conversion" in visible_text
@@ -607,8 +571,7 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
             ],
         },
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     current = dialog.step_stack.currentWidget()
     assert current is not None
@@ -667,7 +630,7 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
             assert carrier["anchor"] == code
 
     field = dialog.match.placement.rule_label_field_combo
-    field.setCurrentIndex(field.findData("category"))
+    _select_data(field, "category")
     choices = dialog.get_result()["choices"]["label_carrier_choices"]
     for name, code in codes.items():
         carrier = choices[paths[name]]

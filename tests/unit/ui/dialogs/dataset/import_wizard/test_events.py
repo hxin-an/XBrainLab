@@ -29,6 +29,7 @@ from .controls import (
     _metadata_row,
     _pending_preview_dialog,
     _review_action,
+    _select_data,
     _show_step,
     _show_wizard,
     _single_issue,
@@ -82,8 +83,9 @@ def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
     )
     _show_step(dialog, "Match Labels")
 
-    internal_index = dialog.match.label_source_mode_combo.findData("internal_events")
-    dialog.match.label_source_mode_combo.setCurrentIndex(internal_index)
+    internal_index = _select_data(
+        dialog.match.label_source_mode_combo, "internal_events"
+    )
     editor = dialog.match.internal.event_tree.itemWidget(
         dialog.match.internal.event_tree.topLevelItem(0), 2
     )
@@ -133,9 +135,7 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
         else {},
     )
     _show_step(dialog, "Match Labels", show=True)
-    dialog.match.label_source_mode_combo.setCurrentIndex(
-        dialog.match.label_source_mode_combo.findData("internal_events")
-    )
+    _select_data(dialog.match.label_source_mode_combo, "internal_events")
     assert dialog.next_button.isEnabled() is (not preview_loaded)
     assert (dialog.next_button.text() == "Refresh label preview") is (
         not preview_loaded
@@ -143,13 +143,9 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
     assert not _visible_class_editors(dialog)
     if not preview_loaded:
         # Switching back before submitting must not retain an internal refresh action.
-        dialog.match.label_source_mode_combo.setCurrentIndex(
-            dialog.match.label_source_mode_combo.findData("loaded_label_files")
-        )
+        _select_data(dialog.match.label_source_mode_combo, "loaded_label_files")
         assert dialog.next_button.text() != "Refresh label preview"
-        dialog.match.label_source_mode_combo.setCurrentIndex(
-            dialog.match.label_source_mode_combo.findData("internal_events")
-        )
+        _select_data(dialog.match.label_source_mode_combo, "internal_events")
         dialog.next_button.click()
         assert dialog.get_result()["resume_step"] == "Match Labels"
         assert dialog.get_result()["choices"]["label_carrier"] == "embedded_events"
@@ -178,8 +174,9 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
 
     assert list(_visible_class_editors(dialog)) == ["1", "2", "3", "4"]
 
-    internal_index = dialog.match.label_source_mode_combo.findData("internal_events")
-    dialog.match.label_source_mode_combo.setCurrentIndex(internal_index)
+    internal_index = _select_data(
+        dialog.match.label_source_mode_combo, "internal_events"
+    )
     dialog.match.label_source_mode_combo.activated.emit(internal_index)
     result = dialog.get_result()
 
@@ -197,7 +194,7 @@ def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
 
     selector = dialog.match.label_source_mode_combo
     for mode in ("internal_events", "loaded_label_files", "internal_events"):
-        selector.setCurrentIndex(selector.findData(mode))
+        _select_data(selector, mode)
         qtbot.wait(0)
 
     assert not _visible_class_editors(dialog)
@@ -345,7 +342,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     _show_step(dialog, "Match Labels", qtbot, show=True)
     dialog._step_titles[dialog.step_stack.currentIndex()] = "Assign classes"
 
-    assert dialog.match.needs_review() is True
+    assert dialog.match.review().needs_review is True
     assert dialog.get_result()["confirmed"] is False
     assert not dialog.next_button.isEnabled()
 
@@ -355,7 +352,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     metadata_item.setText(1, "01")
     qtbot.wait(0)
 
-    assert dialog.match.needs_review() is True
+    assert dialog.match.review().needs_review is True
     assert dialog.get_result()["confirmed"] is False
     assert not dialog.next_button.isEnabled()
 
@@ -363,7 +360,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     second_selector.setCurrentText("Right hand")
     qtbot.wait(0)
 
-    assert dialog.match.needs_review() is False
+    assert dialog.match.review().needs_review is False
     assert dialog.next_button.isEnabled()
     with qtbot.waitSignal(dialog.accepted):
         dialog.next_button.click()
@@ -512,12 +509,12 @@ def test_switching_label_sources_keeps_internal_edits_private(qtbot):
     editors = _visible_class_editors(dialog)
     editors["769"].setCurrentText("Revised")
     editors["770"].setCurrentText("")
-    combo.setCurrentIndex(combo.findData("loaded_label_files"))
+    _select_data(combo, "loaded_label_files")
     external = dialog.get_result()["choices"]
     assert "internal_event_selection" not in external
     assert "Revised" not in external.get("class_map", {}).values()
 
-    combo.setCurrentIndex(combo.findData("internal_events"))
+    _select_data(combo, "internal_events")
     qtbot.waitUntil(lambda: _assert_internal_tables_fit(dialog))
     restored = _visible_class_editors(dialog)
     assert restored["769"].currentText() == "Revised"

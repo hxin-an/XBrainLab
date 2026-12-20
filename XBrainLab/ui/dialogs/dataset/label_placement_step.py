@@ -161,7 +161,7 @@ class LabelPlacementStep:
         placement_layout.addWidget(self.placement_detail_stack)
 
         self.placement_status_label = wizard_label(
-            "RuleStatus", self._placement_status_text(), wrap=True
+            "RuleStatus", self._placement_status_text(self._evidence()), wrap=True
         )
         placement_layout.addWidget(self.placement_status_label)
         self.placement_status_label.setVisible(bool(self.placement_status_label.text()))
@@ -291,7 +291,7 @@ class LabelPlacementStep:
             "should follow in order."
         )
 
-    def _placement_status_text(self) -> str:
+    def _placement_status_text(self, evidence: PlacementReview) -> str:
         if not self.options.plans:
             return "No loaded label files are available."
         placement_method = self._placement_method
@@ -307,7 +307,7 @@ class LabelPlacementStep:
             )
         if placement_method == "time_field":
             return ""
-        review_text = self._evidence().backend_placement_review_text(placement_method)
+        review_text = evidence.backend_placement_review_text(placement_method)
         if review_text:
             return review_text
         method = self.method_text()
@@ -344,8 +344,9 @@ class LabelPlacementStep:
     def refresh_status(self) -> None:
         self._refresh_label_values_status()
         self.target_event_status_label.setText(self._target_event_status_text())
-        self.panels.refresh_time(self._evidence())
-        status_text = self._placement_status_text()
+        evidence = self._evidence()
+        self.panels.refresh_time(evidence)
+        status_text = self._placement_status_text(evidence)
         self.placement_status_label.setText(status_text)
         self.placement_status_label.setVisible(bool(status_text))
         self._sync_placement_detail_stack()

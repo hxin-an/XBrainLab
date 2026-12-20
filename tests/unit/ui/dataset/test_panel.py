@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
 
 from tests.summary_data import detached_summary_row
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+from tests.unit.ui.panel_support import forbid_calls, table_item
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import (
@@ -88,13 +90,63 @@ def dataset_shell_with_assistant(
     return window, panel, assistant_dock
 
 
-def assert_widget_fits_panel(widget: QWidget, panel: DatasetPanel) -> None:
-    top_left = widget.mapTo(panel, widget.rect().topLeft())
-    bottom_right = widget.mapTo(panel, widget.rect().bottomRight())
-    assert top_left.x() >= panel.contentsRect().left()
-    assert top_left.y() >= panel.contentsRect().top()
-    assert bottom_right.x() <= panel.contentsRect().right()
-    assert bottom_right.y() <= panel.contentsRect().bottom()
+@contextmanager
+def _scaled_shell(qtbot, scale, *, letter_spacing=None, **dimensions):
+    """Construct every widget at the tested scale and restore Qt on failure."""
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    original = QFont(app.font())
+    font = QFont(original)
+    font.setPointSizeF(original.pointSizeF() * scale)
+    if letter_spacing is not None:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing)
+    app.setFont(font)
+    try:
+        window, panel, dock = dataset_shell_with_assistant(qtbot, **dimensions)
+        try:
+            yield window, panel, dock
+        finally:
+            runtime = application_ui_runtime(window)
+            window.close()
+            if runtime is not None:
+                runtime.close()
+    finally:
+        app.setFont(original)
+        app.processEvents()
+
+
+def _assert_fits(widget: QWidget, parent: QWidget, *, width_only=False):
+    bounds = parent.contentsRect()
+    top_left = widget.mapTo(parent, widget.rect().topLeft())
+    bottom_right = widget.mapTo(parent, widget.rect().bottomRight())
+    assert top_left.x() >= bounds.left()
+    assert bottom_right.x() <= bounds.right()
+    if not width_only:
+        assert top_left.y() >= bounds.top()
+        assert bottom_right.y() <= bounds.bottom()
+
+
+def _assert_sidebar_controls_fit(panel):
+    _assert_fits(panel.content_column, panel)
+    _assert_fits(panel.sidebar, panel)
+    sidebar = panel.sidebar
+    for button in (
+        sidebar.import_btn,
+        sidebar.reload_recipe_btn,
+        sidebar.chan_select_btn,
+    ):
+        assert button.isVisibleTo(panel)
+        _assert_fits(button, sidebar.scroll_area.viewport(), width_only=True)
+        assert (
+            button.fontMetrics().horizontalAdvance(button.text())
+            + _ACTION_TEXT_HORIZONTAL_PADDING
+            <= button.contentsRect().width()
+        )
+        full_label = button.property("datasetFullLabel")
+        assert isinstance(full_label, str)
+        if button.text() != full_label:
+            assert "…" in button.text()
+            assert full_label in button.toolTip()
 
 
 def assert_dataset_horizontal_scroll_is_absent(panel: DatasetPanel) -> None:
@@ -107,24 +159,6 @@ def assert_dataset_horizontal_scroll_is_absent(panel: DatasetPanel) -> None:
         scrollbar = area.horizontalScrollBar()
         assert scrollbar is not None
         assert scrollbar.maximum() == 0, name
-
-
-def assert_widget_fits_scroll_viewport(widget: QWidget, scroll_area) -> None:
-    viewport = scroll_area.viewport()
-    top_left = widget.mapTo(viewport, widget.rect().topLeft())
-    bottom_right = widget.mapTo(viewport, widget.rect().bottomRight())
-    assert top_left.x() >= viewport.contentsRect().left()
-    assert top_left.y() >= viewport.contentsRect().top()
-    assert bottom_right.x() <= viewport.contentsRect().right()
-    assert bottom_right.y() <= viewport.contentsRect().bottom()
-
-
-def assert_widget_fits_scroll_width(widget: QWidget, scroll_area) -> None:
-    viewport = scroll_area.viewport()
-    top_left = widget.mapTo(viewport, widget.rect().topLeft())
-    bottom_right = widget.mapTo(viewport, widget.rect().bottomRight())
-    assert top_left.x() >= viewport.contentsRect().left()
-    assert bottom_right.x() <= viewport.contentsRect().right()
 
 
 def assert_info_cells_fit(info_panel) -> None:
@@ -223,21 +257,14 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
         recording.set_session_name("session-01")
         study.set_loaded_data_list([recording], force_update=True)
 
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    original_font = QFont(app.font())
-    scaled_font = QFont(original_font)
-    scaled_font.setPointSizeF(original_font.pointSizeF() * logical_scale)
-    app.setFont(scaled_font)
-    window = runtime = None
-    try:
-        window, panel, assistant_dock = dataset_shell_with_assistant(
-            qtbot,
-            study=study,
-            shell_width=shell_width,
-            shell_height=shell_height,
-            assistant_width=assistant_width,
-        )
+    with _scaled_shell(
+        qtbot,
+        logical_scale,
+        study=study,
+        shell_width=shell_width,
+        shell_height=shell_height,
+        assistant_width=assistant_width,
+    ) as (window, panel, assistant_dock):
         runtime = application_ui_runtime(window)
         assert runtime is not None
         assert window.info_service.render_publication(runtime.get_view_publication())
@@ -249,8 +276,7 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
         scrollbar = chat.transcript_view.horizontalScrollBar()
         assert scrollbar is not None and scrollbar.maximum() == 0
         assert_fixed_summary_sidebar(panel)
-        assert_widget_fits_panel(panel.content_column, panel)
-        assert_widget_fits_panel(panel.sidebar, panel)
+        _assert_sidebar_controls_fit(panel)
         assert panel.content_column.geometry().right() < panel.sidebar.geometry().left()
         if loaded:
             assert panel.data_surface.currentWidget() is panel.table
@@ -280,75 +306,25 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
             assert_info_cells_fit(summary)
         else:
             assert panel.data_surface.currentWidget() is panel.empty_state
-            assert_widget_fits_panel(panel.empty_state_title, panel)
+            _assert_fits(panel.empty_state_title, panel)
             assert_wrapped_label_fits(panel.empty_state_title)
 
-        for button in (
-            panel.sidebar.import_btn,
-            panel.sidebar.reload_recipe_btn,
-            panel.sidebar.chan_select_btn,
-        ):
-            assert button.isVisibleTo(panel)
-            assert_widget_fits_scroll_width(button, panel.sidebar.scroll_area)
-            assert (
-                button.fontMetrics().horizontalAdvance(button.text())
-                + _ACTION_TEXT_HORIZONTAL_PADDING
-                <= button.contentsRect().width()
-            )
         vertical_scrollbar = panel.sidebar.scroll_area.verticalScrollBar()
         assert vertical_scrollbar is not None
         if vertical_scrollbar.maximum() > 0:
             vertical_scrollbar.setValue(vertical_scrollbar.maximum())
             qtbot.wait(0)
-            assert_widget_fits_scroll_viewport(
-                panel.sidebar.chan_select_btn, panel.sidebar.scroll_area
+            _assert_fits(
+                panel.sidebar.chan_select_btn, panel.sidebar.scroll_area.viewport()
             )
         assert_dataset_horizontal_scroll_is_absent(panel)
-    finally:
-        if window is not None:
-            window.close()
-        if runtime is not None:
-            runtime.close()
-        app.setFont(original_font)
-        app.processEvents()
 
 
 def test_dataset_fixed_sidebar_ignores_wide_native_font_minimum_hints(qtbot):
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    original_font = QFont(app.font())
-    wide_font = QFont(original_font)
-    wide_font.setPointSizeF(original_font.pointSizeF() * 1.5)
-    wide_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 7.0)
-    app.setFont(wide_font)
-    window = None
-    try:
-        window, panel, _assistant_dock = dataset_shell_with_assistant(qtbot)
+    with _scaled_shell(qtbot, 1.5, letter_spacing=7.0) as (_, panel, _dock):
         qtbot.wait(10)
-
-        assert_widget_fits_panel(panel.content_column, panel)
-        assert_widget_fits_panel(panel.sidebar, panel)
+        _assert_sidebar_controls_fit(panel)
         assert_dataset_horizontal_scroll_is_absent(panel)
-        for button in (
-            panel.sidebar.import_btn,
-            panel.sidebar.reload_recipe_btn,
-            panel.sidebar.chan_select_btn,
-        ):
-            full_label = button.property("datasetFullLabel")
-            assert isinstance(full_label, str)
-            assert (
-                button.fontMetrics().horizontalAdvance(button.text())
-                + _ACTION_TEXT_HORIZONTAL_PADDING
-                <= button.contentsRect().width()
-            )
-            if button.text() != full_label:
-                assert "…" in button.text()
-                assert full_label in button.toolTip()
-    finally:
-        if window is not None:
-            window.close()
-        app.setFont(original_font)
-        app.processEvents()
 
 
 @pytest.fixture
@@ -418,11 +394,10 @@ def test_deferred_runtime_uses_actionable_empty_state(dataset_panel):
             "XBrainLab.ui.panels.dataset.panel.is_application_runtime_deferred",
             return_value=True,
         ),
-        patch.object(panel.sidebar, "update_sidebar") as update_sidebar,
+        forbid_calls(panel.sidebar, "update_sidebar"),
     ):
         panel.update_panel()
 
-    update_sidebar.assert_not_called()
     assert panel.table.rowCount() == 0
     assert panel.data_surface.currentWidget() is panel.empty_state
     assert panel.empty_state_title.text() == "No EEG data loaded"
@@ -549,9 +524,8 @@ def test_dataset_panel_refits_table_after_loaded_rows_settle(
 
     panel.update_panel()
     assert panel.table.rowCount() == 2
-    events = panel.table.item(0, 6)
-    labels = panel.table.item(1, 6)
-    assert events is not None and labels is not None
+    events = table_item(panel.table, 0, 6)
+    labels = table_item(panel.table, 1, 6)
     assert events.text() == "Events (2)"
     assert events.toolTip() == "Events detected in the recording."
     assert labels.text() == "Labels (2)"
@@ -606,19 +580,7 @@ def test_dataset_panel_keeps_data_summary_at_sidebar_top_across_widths(
 def test_dataset_summary_uses_one_vertical_scroll_owner_at_short_high_dpi_shell(
     qtbot,
 ):
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    original_font = QFont(app.font())
-    scaled_font = QFont(original_font)
-    scaled_font.setPointSizeF(original_font.pointSizeF() * 1.5)
-    app.setFont(scaled_font)
-    window = None
-    try:
-        window, panel, _assistant_dock = dataset_shell_with_assistant(
-            qtbot,
-            shell_width=NARROW_FIXED_SIDEBAR_SHELL_WIDTH,
-            shell_height=520,
-        )
+    with _scaled_shell(qtbot, 1.5, shell_height=520) as (_, panel, _dock):
         panel.sidebar.info_panel.render_summary(
             summary_values([detached_summary_row()])
         )
@@ -638,10 +600,6 @@ def test_dataset_summary_uses_one_vertical_scroll_owner_at_short_high_dpi_shell(
         assert table_horizontal.maximum() == 0
         assert panel.sidebar.info_panel.isVisibleTo(panel)
         assert_info_cells_fit(panel.sidebar.info_panel)
-    finally:
-        if window is not None:
-            window.close()
-        app.setFont(original_font)
 
 
 def test_dataset_panel_has_no_post_import_interruption_bar(dataset_panel):
@@ -668,8 +626,7 @@ def test_dataset_panel_metadata_edit_commits_through_real_application(
     panel = DatasetPanel(parent=dataset_window, publication_port=runtime)
     qtbot.addWidget(panel)
     panel.update_panel()
-    subject_item = panel.table.item(0, 1)
-    assert subject_item is not None
+    subject_item = table_item(panel.table, 0, 1)
     assert subject_item.flags() & Qt.ItemFlag.ItemIsEditable
     _edit_subject(panel, subject_item)
     panel.on_item_changed(subject_item)
@@ -717,10 +674,8 @@ def test_dataset_panel_metadata_edit_refuses_real_study_controller_fallback(
 
 
 def _readonly_metadata_items(panel):
-    subject = panel.table.item(0, 1)
-    session = panel.table.item(0, 2)
-    assert subject is not None
-    assert session is not None
+    subject = table_item(panel.table, 0, 1)
+    session = table_item(panel.table, 0, 2)
     assert not subject.flags() & Qt.ItemFlag.ItemIsEditable
     assert not session.flags() & Qt.ItemFlag.ItemIsEditable
     return subject, session
@@ -754,13 +709,11 @@ def test_dataset_panel_clears_state_when_product_publication_is_missing(dataset_
     panel = dataset_panel
 
     with (
-        patch.object(panel.sidebar, "update_sidebar"),
         patch.object(panel, "_read_panel_publication", return_value=None),
-        patch.object(panel, "_query_loaded_data_list_for_render") as query_rows,
+        forbid_calls(panel, "_query_loaded_data_list_for_render"),
     ):
         panel.update_panel()
 
-    query_rows.assert_not_called()
     assert panel.table.rowCount() == 0
     assert panel.data_surface.currentWidget() is panel.empty_state
 
@@ -774,7 +727,9 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
     from dataclasses import replace
 
     from tests.unit.ui.publication_support import PublicationPort
+    from XBrainLab.backend.application import QueryStateCommand
     from XBrainLab.backend.application.capabilities import CapabilityPolicy
+    from XBrainLab.ui.panels.dataset import panel as panel_module
 
     study = dataset_window.study
     study.set_loaded_data_list(
@@ -801,19 +756,20 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
     _edit_subject(panel, subject_item)
 
     with (
+        forbid_calls(panel, "resolve_table_selection"),
         patch.object(
-            panel,
-            "resolve_table_selection",
-            lambda *a, **kw: pytest.fail("unexpected selection resolution"),
-        ),
-        patch(
-            "XBrainLab.ui.panels.dataset.panel.execute_application_command",
+            panel_module,
+            "execute_application_command",
+            wraps=panel_module.execute_application_command,
         ) as execute,
-        patch.object(panel, "update_panel"),
     ):
         panel.on_item_changed(subject_item)
 
-    execute.assert_not_called()
+    # A rejected edit refreshes the published row without submitting a change.
+    execute.assert_called_once()
+    assert execute.call_args.args[1] == QueryStateCommand(query="data_lists")
+    assert table_item(panel.table, 0, 1).text() != "S02"
+
     assert modal_alerts == [
         (
             panel,

@@ -48,7 +48,7 @@ from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
 )
 
 from . import review_presenter as presenter
-from .match_labels_step import MatchLabelsStep
+from .match_labels_step import MatchLabelsStep, MatchReview
 from .recording_metadata_table import RecordingMetadataTable
 from .wizard_state import WIZARD_STEPS
 
@@ -58,8 +58,7 @@ class _ReviewRender:
     """Inputs shared by the review controls during one synchronous update."""
 
     submission: SubmissionProjection
-    placement_needs_review: bool
-    pairing: LabelPairingResult | None
+    placement: MatchReview
     resolved_targets: set[str]
 
 
@@ -147,10 +146,10 @@ class ReviewImportStep(QObject):
         label_placement_status = (
             "Skipped" if self.match.sources.skip_labels else "Ready"
         )
-        label_placement_summary = self.match.placement_text(render.pairing)
-        if not self.match.sources.skip_labels and self.match.needs_conversion():
+        label_placement_summary = self.match.placement_text(render.placement)
+        if render.placement.needs_conversion:
             label_placement_status = "Action required"
-        elif render.placement_needs_review or (
+        elif render.placement.needs_review or (
             self._validation_review.requires_action_at("Match Labels")
             and render.submission.recheck_kind
             not in {"event_values", "interpretation_choices"}
@@ -256,7 +255,6 @@ class ReviewImportStep(QObject):
 
     def render(self, choices: dict[str, Any] | None = None) -> _ReviewRender:
         review = self._validation_review
-        pairing = self.match.pairing_result() if self.match.active_files else None
         edited: set[str] = set()
         blocked = review.is_valid and review.decision == "blocked"
         if blocked:
@@ -264,7 +262,7 @@ class ReviewImportStep(QObject):
                 choices = self.edited_choices()
             edited = self._edited_action_targets(choices)
         selection = choices.get("internal_event_selection") if choices else None
-        needs_review = self.match.needs_review(pairing, selection)
+        placement = self.match.review(selection)
         complete, resolved = self._remap_progress()
         blockers = review.blocking_action_targets if blocked else frozenset()
         facts = SubmissionFacts(
@@ -273,7 +271,7 @@ class ReviewImportStep(QObject):
                 self.source.preview.get("resource_preflight")
             )
             == "blocking",
-            has_unresolved_required_decisions=needs_review
+            has_unresolved_required_decisions=placement.needs_review
             or self._recordings_need_review(),
             has_complete_remap_choices=complete,
             event_values_ready_for_recheck=blocked
@@ -284,7 +282,7 @@ class ReviewImportStep(QObject):
         submission = project_submission(facts)
         if submission.recheck_kind:
             resolved.update(edited)
-        return _ReviewRender(submission, needs_review, pairing, resolved)
+        return _ReviewRender(submission, placement, resolved)
 
     def _remap_progress(self) -> tuple[bool, set[str]]:
         """Partial remaps suppress only their own review items."""
@@ -484,7 +482,7 @@ class ReviewImportStep(QObject):
         self, render: _ReviewRender, rows: list[ReviewRow]
     ) -> list[ReviewRow]:
         return [
-            self._current_review_row(row, render.pairing)
+            self._current_review_row(row, render.placement.pairing)
             for row in rows
             if row[0] not in render.resolved_targets
         ]

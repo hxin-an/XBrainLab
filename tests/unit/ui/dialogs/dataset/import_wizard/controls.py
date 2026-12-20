@@ -310,6 +310,14 @@ def _metadata_row(dialog: DataInterpretationPreviewDialog, index: int = 0):
     return item
 
 
+def _select_data(combo: QComboBox, value) -> int:
+    """Select a real option, failing here if the expected option disappeared."""
+    index = combo.findData(value)
+    assert index >= 0, f"Missing option {value!r} in {combo.objectName()}"
+    combo.setCurrentIndex(index)
+    return index
+
+
 def _show_step(dialog, title: str, qtbot=None, *, show=False) -> None:
     if show:
         dialog.show()
@@ -375,6 +383,12 @@ def _unlabelled_recording(qtbot):
 
 def _open_labels(qtbot, dialog):
     _show_step(dialog, "Load Labels", qtbot, show=True)
+
+
+def _choose_folder(monkeypatch, path="/tmp/external-labels"):
+    monkeypatch.setattr(
+        QFileDialog, "getExistingDirectory", lambda *_args, **_kwargs: path
+    )
 
 
 def _choose_file(monkeypatch, path):

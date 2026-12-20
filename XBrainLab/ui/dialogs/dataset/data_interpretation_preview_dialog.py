@@ -101,7 +101,7 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
             lambda: self._go_to_step(self._review_target_indices["Load Labels"])
         )
         self.match.resized.connect(self._sync_scroll_policy)
-        self.match.changed.connect(self._match_changed)
+        self.match.changed.connect(self._sync_apply_state)
         self.match.rule_changed.connect(self._sync_next_button_state)
         self.review = ReviewImportStep(
             self,
@@ -111,7 +111,9 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
         )
         self.review.navigate.connect(self._go_to_review_target)
         self.review.resized.connect(self._settle_review_step_layout)
-        self.review.remapped.connect(self._sync_edited_review)
+        self.review.remapped.connect(
+            lambda: self._sync_apply_state(refresh_review=True)
+        )
         self.labels.changed.connect(self.review.clear_label_remaps)
         self.labels.changed.connect(self.match.refresh_sources)
         builders = (
@@ -124,11 +126,11 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
         self._build_frame(
             builders,
             remap=self.review.remap_required,
-            previous=self._go_previous_step,
-            advance=self._go_next_step,
             fit_trees=self._fit_step_trees,
             fit_review=lambda: self.review.review_grid.fit_rows(),
         )
+        self.back_button.clicked.connect(self._go_previous_step)
+        self.next_button.clicked.connect(self._go_next_step)
         index = self._review_target_indices.get(self._initial_step)
         if index is not None:
             self.step_stack.setCurrentIndex(index)
@@ -208,7 +210,7 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
         # Populate the review only once all replacement selectors are mounted.
         # It also updates Next, Apply and Save from the same submission facts.
         if initial or final_step:
-            self._sync_edited_review()
+            self._sync_apply_state(refresh_review=True)
         else:
             self._sync_next_button_state()
         if not final_step:
@@ -276,28 +278,17 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
         self._fit_all_tree_columns_to_viewport()
         self.match.internal.fit_tree()
 
-    def _match_changed(self) -> None:
-        self._sync_apply_state(
-            refresh_review=self.step_stack.currentIndex() == self.step_stack.count() - 1
-        )
-
-    def _sync_edited_review(self) -> None:
-        self._sync_apply_state(refresh_review=True)
-
     def _sync_apply_state(self, *, refresh_review: bool = False) -> None:
         if not hasattr(self, "apply_button"):
             self._sync_next_button_state()
             return
+        final_step = self.step_stack.currentIndex() == self.step_stack.count() - 1
         render = self.review.render()
-        self._sync_next_button_state(render.placement_needs_review)
+        self._sync_next_button_state(render.placement.needs_review)
         can_submit = render.submission.can_submit_for_backend_review
         self.review.sync_save(can_submit)
-        if refresh_review:
-            self.review.refresh(
-                render,
-                final_step=self.step_stack.currentIndex()
-                == self.step_stack.count() - 1,
-            )
+        if refresh_review or final_step:
+            self.review.refresh(render, final_step=final_step)
 
         # EnabledChange can synchronously edit a mapping and refresh both buttons.
         self.apply_button.setEnabled(can_submit)
@@ -311,7 +302,7 @@ class DataInterpretationPreviewDialog(ImportWizardFrame):
         matching = current == self._review_target_indices["Match Labels"]
         refresh = matching and self.match.requires_refresh()
         if matching and not refresh and needs_review is None:
-            needs_review = self.match.needs_review()
+            needs_review = self.match.review().needs_review
         blocked = matching and not refresh and bool(needs_review)
         self.next_button.setEnabled(not blocked)
         tooltip = ""

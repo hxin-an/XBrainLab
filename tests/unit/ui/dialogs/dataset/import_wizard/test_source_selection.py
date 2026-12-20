@@ -6,7 +6,6 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog,
-    QFileDialog,
     QLabel,
     QPushButton,
 )
@@ -18,6 +17,7 @@ from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
 from .controls import (
     _bids_events,
     _choose_file,
+    _choose_folder,
     _click_source_row_button,
     _event,
     _gdf_scan,
@@ -30,6 +30,7 @@ from .controls import (
     _onset_table,
     _open_labels,
     _pairing_label_names,
+    _select_data,
     _show_step,
     _single_issue,
     _single_run_bids_scan,
@@ -190,11 +191,7 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
             }
         ],
     )
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        lambda *_args, **_kwargs: "/tmp/external-labels",
-    )
+    _choose_folder(monkeypatch)
 
     assert _visible_group_titles_after_show(qtbot, dialog) == ["Choose EEG Data"]
     dialog.next_button.click()
@@ -323,8 +320,9 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
     assert dialog.get_result()["choices"]["skip_labels"] is True
 
     _show_step(dialog, "Match Labels", qtbot)
-    internal_index = dialog.match.label_source_mode_combo.findData("internal_events")
-    dialog.match.label_source_mode_combo.setCurrentIndex(internal_index)
+    internal_index = _select_data(
+        dialog.match.label_source_mode_combo, "internal_events"
+    )
     dialog.match.label_source_mode_combo.activated.emit(internal_index)
     qtbot.wait(0)
 
@@ -538,7 +536,7 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
         "events.tsv",
     ]
 
-    visible_selector.setCurrentIndex(visible_selector.findData(generic_events))
+    _select_data(visible_selector, generic_events)
     assert "1/2 EEG files paired" in dialog.match.pairing.summary.text()
 
     _show_step(dialog, "Review and Import")

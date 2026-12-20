@@ -9,6 +9,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
 )
 
+from tests.unit.ui.panel_support import forbid_calls
+
 from .controls import (
     _bids_events,
     _bids_scan,
@@ -17,6 +19,7 @@ from .controls import (
     _make_dialog,
     _metadata,
     _metadata_row,
+    _select_data,
     _show_step,
     _show_wizard,
     _single_issue,
@@ -267,7 +270,7 @@ def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
     )
 
     combo = dialog.match.placement.rule_label_field_combo
-    combo.setCurrentIndex(combo.findData("trial_type"))
+    _select_data(combo, "trial_type")
     assert dialog.next_button.isEnabled()
     assert dialog.next_button.text() == "Refresh label preview"
     dialog.next_button.click()
@@ -321,74 +324,86 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
     )
 
 
-def test_bids_value_decisions_are_returned_to_backend_choices(qtbot, monkeypatch):
+@pytest.mark.parametrize(
+    "task", [("mi", "resolved"), ("", "blocked")], ids=["known-task", "optional-task"]
+)
+@pytest.mark.parametrize(
+    "with_response", [False, True], ids=["one-class", "class-and-response"]
+)
+def test_bids_value_edits_recheck_and_return_reviewed_choices(
+    qtbot, task, with_response
+):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _bids_value_dialog(
-        qtbot,
-        events_path,
-        {
-            "left": _unresolved_value("Left hand"),
-            "button_press": _unresolved_value("Button press"),
-        },
-        task=("mi", "resolved"),
-    )
-    _show_wizard(qtbot, dialog, 752, 752)
+    values = {"left": _unresolved_value("Left hand")}
+    if with_response:
+        values["button_press"] = _unresolved_value("Button press")
+    dialog = _bids_value_dialog(qtbot, events_path, values, task=task)
+    if with_response:
+        _show_wizard(qtbot, dialog, 752, 752)
+        use = dialog.match.placement.rule_use_as_combo
+        assert use.currentData() == "external labels"
+        for step in ("Review Metadata", "Match Labels", "Review and Import"):
+            _show_step(dialog, step, qtbot)
+            assert not use.isVisibleTo(dialog)
 
-    assert dialog.match.placement.rule_use_as_combo.currentData() == "external labels"
-    for step_title in ("Review Metadata", "Match Labels", "Review and Import"):
-        _show_step(dialog, step_title, qtbot)
-        assert not dialog.match.placement.rule_use_as_combo.isVisibleTo(dialog)
+    settle = qtbot if with_response else None
+    _show_step(dialog, "Match Labels", settle)
+    before = dialog.review.review_grid.cells["Label placement"].summary
+    assert not dialog.apply_button.isEnabled()
+    editor = dialog.match.event_value_editor
+    assert editor is not None
+    with forbid_calls(dialog.review, "refresh"):
+        editor.set_value_decision(
+            "left", role="stimulus", use="class", class_name="Left hand"
+        )
+        if with_response:
+            assert not dialog.apply_button.isEnabled()
+            editor.set_value_decision("button_press", role="response", use="ignore")
 
-    assert dialog.match.event_value_editor is not None
-    _show_step(dialog, "Match Labels", qtbot)
-    with monkeypatch.context() as hidden:
-        hidden.setattr(
-            dialog.review,
-            "refresh",
-            lambda *_, **_kwargs: pytest.fail(
-                "Rebuilt a hidden review while editing labels"
-            ),
-        )
-        dialog.match.event_value_editor.set_value_decision(
-            "left",
-            role="stimulus",
-            use="class",
-            class_name="Left hand",
-        )
-        dialog.match.event_value_editor.set_value_decision(
-            "button_press",
-            role="response",
-            use="ignore",
-        )
-
+    assert dialog.match.values_ready_for_recheck() is True
+    assert dialog.review.review_grid.cells["Label placement"].summary is before
     assert dialog.apply_button.isEnabled()
-
     result = dialog.get_result()
+    assert result["confirmed"] is True
     choices = result["choices"]["label_carrier_choices"][events_path]
     assert choices["role"] == "external labels"
     assert choices["value_decisions"]["left"]["use_as_class"] is True
-    assert choices["value_decisions"]["button_press"] == {
-        "role": "response",
-        "keep_event": True,
-        "use_as_class": False,
-        "suggested_name": "Button press",
-        "decision_source": "user_choice",
-        "provenance": "ui_event_value_editor",
-    }
-    assert result["confirmed"] is True
+    if with_response:
+        assert choices["value_decisions"]["button_press"] == {
+            "role": "response",
+            "keep_event": True,
+            "use_as_class": False,
+            "suggested_name": "Button press",
+            "decision_source": "user_choice",
+            "provenance": "ui_event_value_editor",
+        }
 
-    _show_step(dialog, "Review and Import", qtbot)
-    review_rows = {row["item"]: row for row in dialog.review.status_rows()}
-    assert review_rows["Label placement"]["status"] == "Ready"
-    assert review_rows["Label placement"]["action"] == ""
-    assert "2 event values reviewed" in review_rows["Label placement"]["summary"]
-    assert "Needs review" not in _visible_step_text(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", settle)
+    assert (
+        "reviewed" in dialog.review.review_grid.cells["Label placement"].summary.text()
+    )
+    assert not dialog.review.confirmation_label.text()
     assert dialog.apply_button.isEnabled() is True
+    assert dialog.get_result()["confirmed"] is True
+    rows = {row["item"]: row for row in dialog.review.status_rows()}
+    assert rows["Label placement"]["status"] == "Ready"
+    assert rows["Label placement"]["action"] == ""
+    if with_response:
+        assert "2 event values reviewed" in rows["Label placement"]["summary"]
+        assert "Needs review" not in _visible_step_text(dialog, "Review and Import")
 
 
 def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
     """A reopened BIDS review retains facts but returns its saved semantics."""
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
+    saved = {
+        "role": "stimulus",
+        "keep_event": True,
+        "use_as_class": True,
+        "class_name": "Left hand",
+        "decision_source": "user_choice",
+        "provenance": "ui_event_value_editor",
+    }
     dialog = _bids_value_dialog(
         qtbot,
         events_path,
@@ -408,16 +423,7 @@ def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
         choices={
             "label_carrier_choices": {
                 events_path: {
-                    "value_decisions": {
-                        "left": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "Left hand",
-                            "decision_source": "user_choice",
-                            "provenance": "ui_event_value_editor",
-                        }
-                    }
+                    "value_decisions": {"left": saved.copy()},
                 }
             }
         },
@@ -438,48 +444,7 @@ def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
     assert dialog.match.values_ready_for_recheck() is True
     assert dialog.get_result()["choices"].get("label_carrier_choices", {})[events_path][
         "value_decisions"
-    ]["left"] == {
-        "role": "stimulus",
-        "keep_event": True,
-        "use_as_class": True,
-        "class_name": "Left hand",
-        "suggested_name": "Left hand",
-        "decision_source": "user_choice",
-        "provenance": "ui_event_value_editor",
-    }
-
-
-def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(qtbot):
-    events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _bids_value_dialog(
-        qtbot,
-        events_path,
-        {"left": _unresolved_value("Left hand")},
-        task=("", "blocked"),
-    )
-
-    _show_step(dialog, "Match Labels")
-    before = dialog.review.review_grid.cells["Label placement"].summary
-    assert not dialog.apply_button.isEnabled()
-    assert dialog.match.event_value_editor is not None
-    dialog.match.event_value_editor.set_value_decision(
-        "left",
-        role="stimulus",
-        use="class",
-        class_name="Left hand",
-    )
-
-    assert dialog.match.values_ready_for_recheck() is True
-    assert dialog.get_result()["confirmed"] is True
-    assert dialog.review.review_grid.cells["Label placement"].summary is before
-    assert dialog.apply_button.isEnabled()
-    _show_step(dialog, "Review and Import")
-    assert (
-        "reviewed" in dialog.review.review_grid.cells["Label placement"].summary.text()
-    )
-    assert not dialog.review.confirmation_label.text()
-    assert dialog.apply_button.isEnabled() is True
-    assert dialog.get_result()["confirmed"] is True
+    ]["left"] == {**saved, "suggested_name": "Left hand"}
 
 
 def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):

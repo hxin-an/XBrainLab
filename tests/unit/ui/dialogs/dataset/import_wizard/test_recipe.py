@@ -23,6 +23,7 @@ from .controls import (
     _open_review,
     _pending_preview_dialog,
     _review_action,
+    _select_data,
     _show_step,
     _show_wizard,
     _single_issue,
@@ -350,7 +351,7 @@ def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, ta
         assert len(texts) == 2
         for path in current:
             assert Path(path).parent.name in selector.itemText(selector.findData(path))
-        selector.setCurrentIndex(selector.findData(new))
+        _select_data(selector, new)
     assert dialog.apply_button.isEnabled()
     assert dialog.get_result()["choices"][f"{kind}_remap"] == dict(
         zip(saved, reversed(current), strict=True)
@@ -430,7 +431,7 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
         assert dialog.review.review_actions_panel.isVisibleTo(dialog)
         assert not dialog.get_result()["confirmed"]
 
-    eeg_selector.setCurrentIndex(eeg_selector.findData(second_eeg))
+    _select_data(eeg_selector, second_eeg)
     qtbot.wait(20)
 
     review_rows = {row["item"]: row for row in dialog.review.status_rows()}

@@ -63,8 +63,6 @@ class ImportWizardFrame(BaseDialog):
         builders: Sequence[Callable[[str, QVBoxLayout], None]],
         *,
         remap: bool,
-        previous: Callable[[], None],
-        advance: Callable[[], None],
         fit_trees: Callable[[], None],
         fit_review: Callable[[], None],
     ) -> None:
@@ -105,7 +103,7 @@ class ImportWizardFrame(BaseDialog):
         self.scroll_area.setWidget(self.step_stack)
         root_layout.addWidget(self.scroll_area, stretch=1)
 
-        self._add_footer(root_layout, remap, previous, advance)
+        self._add_footer(root_layout, remap)
 
     def _make_stepper(self) -> QHBoxLayout:
         stepper_layout = QHBoxLayout()
@@ -128,8 +126,6 @@ class ImportWizardFrame(BaseDialog):
         self,
         root_layout: QVBoxLayout,
         remap: bool,
-        previous: Callable[[], None],
-        advance: Callable[[], None],
     ) -> None:
         separator = QFrame()
         separator.setObjectName("DataImportFooterSeparator")
@@ -141,11 +137,9 @@ class ImportWizardFrame(BaseDialog):
         self.back_button = QPushButton("Back")
         self.back_button.setObjectName("DataImportSecondaryButton")
         self.back_button.setStyleSheet(self._secondary_button_style())
-        self.back_button.clicked.connect(previous)
         self.next_button = QPushButton("Next")
         self.next_button.setObjectName("DataImportNextButton")
         self.next_button.setStyleSheet(self._primary_button_style())
-        self.next_button.clicked.connect(advance)
 
         self.apply_button = QPushButton(
             "Apply Remap" if remap else "Confirm and Import"

@@ -112,7 +112,7 @@ class LabelSourceState:
     def source_rows(self) -> tuple[list[str], list[dict[str, Any]], list[str]]:
         """Preserve selection order without rescanning carriers for each source."""
         carriers = self.visible_carriers()
-        covered = _carriers_by_source(carriers)
+        covered = {key for row in carriers for key in _carrier_sources(row)}
         folders: list[str] = []
         unmatched: list[str] = []
         for source in self.extra_sources:

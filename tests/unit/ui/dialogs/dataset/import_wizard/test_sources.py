@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 
 from .controls import (
     _choose_file,
+    _choose_folder,
     _click_source_row_button,
     _gdf_scan,
     _group_text,
@@ -21,6 +22,7 @@ from .controls import (
     _nearby_labels,
     _open_labels,
     _pairing_label_names,
+    _select_data,
     _show_step,
     _unlabelled_recording,
     _visible_source_rows,
@@ -109,11 +111,7 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
     monkeypatch,
 ):
     dialog = _unlabelled_recording(qtbot)
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        lambda *_args, **_kwargs: "/tmp/external-labels",
-    )
+    _choose_folder(monkeypatch)
 
     dialog.labels.add_label_folder_btn.click()
 
@@ -175,65 +173,68 @@ def test_remove_folder_scope_removes_all_its_visible_labels(qtbot, count):
     assert not _pairing_label_names(dialog)
 
 
-def test_removing_last_file_then_restoring_only_that_file(qtbot, monkeypatch):
-    dialog, [path] = _external_label_folder(qtbot, 1)
-    _click_source_row_button(dialog, "A01T.mat", "Remove file")
+@pytest.mark.parametrize("source", ["external-folder", "nearby", "auto-discovered"])
+def test_removed_file_can_be_reloaded_and_removed_again(qtbot, monkeypatch, source):
+    """Restoring a file also replaces the old removal button and refreshes pairing."""
+    external = source == "external-folder"
+    if external:
+        dialog, [path] = _external_label_folder(qtbot, 1)
+    else:
+        path = "/tmp/source/labels/A01T.mat"
+        fields = {}
+        if source == "auto-discovered":
+            fields = {
+                "source_kind": "auto_discovered",
+                "selected_label_field": "classlabel",
+                "selected_anchor": "768",
+                "placement_method": "eeg_event_order",
+            }
+        dialog = _nearby_labels(qtbot, **fields)
+        _open_labels(qtbot, dialog)
+
+    if source == "auto-discovered":
+        _remove_only_file(dialog)
+    else:
+        _click_source_row_button(dialog, "A01T.mat", "Remove file")
+    qtbot.wait(0)
     qtbot.waitUntil(lambda: not _source_row_titles(dialog))
+    assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
     assert not _source_row_titles(dialog, scope=True)
     result = dialog.get_result()
-    assert result["label_sources"] == []
-    assert result["label_sources_changed"]
     assert result["choices"]["excluded_label_carriers"] == [path]
+    assert dialog.labels.label_sources_label.text() == "Removed label file."
+    if external:
+        assert result["label_sources"] == []
+        assert result["label_sources_changed"]
+
+    if source == "auto-discovered":
+        _show_step(dialog, "Match Labels")
+        assert "A01T.mat" not in _pairing_label_names(dialog)
+        _show_step(dialog, "Load Labels")
     _choose_file(monkeypatch, path)
     dialog.labels.add_label_file_btn.click()
-    qtbot.waitUntil(lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"))
+    qtbot.waitUntil(
+        lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"), timeout=1000
+    )
     result = dialog.get_result()
-    assert result["label_sources"] == [path]
-    assert result["label_sources_changed"]
+    if external:
+        assert result["label_sources"] == [path]
+        assert result["label_sources_changed"]
+    else:
+        assert "label_sources_changed" not in result
     assert "excluded_label_carriers" not in result["choices"]
     assert _visible_step_text(dialog, "Load Labels").splitlines().count("A01T.mat") == 1
     assert not _source_row_titles(dialog, scope=True)
-    _show_step(dialog, "Match Labels")
-    assert "A01T.mat" in _pairing_label_names(dialog)
 
-
-def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
-    qtbot,
-    monkeypatch,
-):
-    auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = _nearby_labels(
-        qtbot,
-        source_kind="auto_discovered",
-        selected_label_field="classlabel",
-        selected_anchor="768",
-        placement_method="eeg_event_order",
-    )
-    _open_labels(qtbot, dialog)
-
-    _remove_only_file(dialog)
-    qtbot.wait(0)
-    assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
-
-    assert dialog.get_result()["choices"]["excluded_label_carriers"] == [auto_label]
-    assert dialog.labels.label_sources_label.text() == "Removed label file."
-    _show_step(dialog, "Match Labels")
-    assert "A01T.mat" not in _pairing_label_names(dialog)
-    _show_step(dialog, "Load Labels")
-
-    _choose_file(monkeypatch, auto_label)
-    dialog.labels.add_label_file_btn.click()
-    qtbot.waitUntil(
-        lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"),
-        timeout=1000,
-    )
-
-    assert "label_sources_changed" not in dialog.get_result()
-    assert "excluded_label_carriers" not in dialog.get_result()["choices"]
-    visible_lines = _visible_step_text(dialog, "Load Labels").splitlines()
-    assert visible_lines.count("A01T.mat") == 1
-    _show_step(dialog, "Match Labels")
-    assert "A01T.mat" in _pairing_label_names(dialog)
+    if source == "nearby":
+        _remove_only_file(dialog)
+        qtbot.waitUntil(
+            lambda: "A01T.mat" not in _visible_step_text(dialog, "Load Labels"),
+            timeout=1000,
+        )
+    else:
+        _show_step(dialog, "Match Labels")
+        assert "A01T.mat" in _pairing_label_names(dialog)
 
 
 def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
@@ -268,7 +269,7 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
     _show_step(dialog, "Match Labels")
     target = "A02T.gdf"
     selector = dialog.match.pairing.selectors[target]
-    selector.setCurrentIndex(selector.findData(label_files[0]))
+    _select_data(selector, label_files[0])
     _show_step(dialog, "Load Labels")
     assert _source_row_button_texts(dialog) == [
         "Remove file",
@@ -300,29 +301,6 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
     assert dialog.match.pairing.selectors[target].currentData() == label_files[0]
     persisted = dialog.get_result()["choices"]["label_carrier_choices"]
     assert persisted[label_files[0]]["target_file"] == target
-
-
-def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch):
-    label_file = "/tmp/source/labels/A01T.mat"
-    dialog = _nearby_labels(qtbot)
-    _open_labels(qtbot, dialog)
-
-    _click_source_row_button(dialog, "A01T.mat", "Remove file")
-    qtbot.wait(0)
-    assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
-
-    _choose_file(monkeypatch, label_file)
-    dialog.labels.add_label_file_btn.click()
-    qtbot.waitUntil(
-        lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"),
-        timeout=1000,
-    )
-
-    _remove_only_file(dialog)
-    qtbot.waitUntil(
-        lambda: "A01T.mat" not in _visible_step_text(dialog, "Load Labels"),
-        timeout=1000,
-    )
 
 
 @pytest.mark.parametrize("name", ["labels", "session.tsv"])
@@ -394,28 +372,23 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
     assert "label_sources_changed" not in reopened.get_result()
 
 
-def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
-    qtbot,
-    monkeypatch,
-):
-    auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = _nearby_labels(qtbot)
+@pytest.mark.parametrize("folder", [False, True], ids=["file", "folder"])
+def test_already_included_source_does_not_duplicate_rows(qtbot, monkeypatch, folder):
+    label = "/tmp/source/labels/A01T.mat"
+    if folder:
+        dialog = _make_dialog(qtbot, _gdf_scan(label), decision="safe")
+        _choose_folder(monkeypatch, "/tmp/source/labels")
+        add = dialog.labels.add_label_folder_btn
+    else:
+        dialog = _nearby_labels(qtbot)
+        _choose_file(monkeypatch, label)
+        add = dialog.labels.add_label_file_btn
     _show_step(dialog, "Load Labels")
-    _choose_file(monkeypatch, auto_label)
 
-    before_rows = len(
-        dialog.labels.label_source_rows_widget.findChildren(
-            QFrame, "DataImportSourceRow"
-        )
-    )
-    dialog.labels.add_label_file_btn.click()
-    after_rows = len(
-        dialog.labels.label_source_rows_widget.findChildren(
-            QFrame, "DataImportSourceRow"
-        )
-    )
-
-    assert before_rows == after_rows == 1
+    rows = dialog.labels.label_source_rows_widget
+    assert len(rows.findChildren(QFrame, "DataImportSourceRow")) == 1
+    add.click()
+    assert len(rows.findChildren(QFrame, "DataImportSourceRow")) == 1
     assert "label_sources" not in dialog.get_result()
     assert "Already included" in dialog.labels.label_sources_label.text()
 
@@ -473,26 +446,6 @@ def test_label_source_batch_drops_only_the_previous_exclusion():
     pair = [share + r"\A\x.mat", share + r"\a\x.mat"]
     assert state.add_sources(pair) == {"added"}
     assert state.extra_sources[-2:] == pair
-
-
-def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
-    qtbot,
-    monkeypatch,
-):
-    dialog = _make_dialog(
-        qtbot, _gdf_scan("/tmp/source/labels/A01T.mat"), decision="safe"
-    )
-    _show_step(dialog, "Load Labels")
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        lambda *_args, **_kwargs: "/tmp/source/labels",
-    )
-
-    dialog.labels.add_label_folder_btn.click()
-
-    assert "label_sources" not in dialog.get_result()
-    assert "Already included" in dialog.labels.label_sources_label.text()
 
 
 def _source_row_button_texts(dialog, *, scope=False) -> list[str]:

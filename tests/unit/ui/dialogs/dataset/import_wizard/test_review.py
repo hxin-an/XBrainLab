@@ -151,7 +151,7 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
     dialog._sync_apply_state()
 
     assert not dialog.file_tree.has_missing_subject()
-    assert not dialog.match.needs_review()
+    assert not dialog.match.review().needs_review
     assert dialog.review._validation_review.is_valid is False
     assert dialog.get_result()["confirmed"] is False
     assert dialog.apply_button.isEnabled() is False
