@@ -540,7 +540,6 @@ class ApplicationService(Observable):
         """Idempotently detach lifecycle observers and release runtime ownership."""
         from .runtime import release_application_service  # noqa: PLC0415
 
-        self.training_resource_preview.begin_close()
         if not self.training_resource_preview.close(timeout=2.0):
             logger.warning(
                 "Training resource preview did not quiesce within the close timeout."
