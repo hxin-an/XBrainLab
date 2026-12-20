@@ -2540,43 +2540,34 @@ class TestOnUserConfirmed:
     def test_stop_confirmation_is_bound_to_original_running_identity(
         self, ctrl, change
     ):
-        state = {
-            "state_reliable": True,
-            "training_liveness_reliable": True,
-            "training": {
-                "is_running": True,
-                "terminal_outcome": {
-                    "state": "running",
-                    "run": {"trainer_id": "trainer-a", "run_id": 1},
+        def snapshot(version):
+            run = {
+                "trainer_id": "trainer-b" if version == "trainer" else "trainer-a",
+                "run_id": {"run": 2, "malformed": True}.get(version, 1),
+            }
+            return {
+                "state_reliable": version != "unreliable",
+                "training_liveness_reliable": version != "unreliable_liveness",
+                "training": {
+                    "is_running": True,
+                    "terminal_outcome": {
+                        "state": {
+                            "terminal": "completed",
+                            "stopping": "stop_requested",
+                        }.get(version, "running"),
+                        "run": None if version == "missing" else run,
+                    },
                 },
-            },
-        }
+            }
+
         original = replace(
-            _enabled_tool_context("stop_training", generation=53), state=state
+            _enabled_tool_context("stop_training", generation=53),
+            state=snapshot("missing" if change == "missing_original" else "original"),
         )
-        current_state = json.loads(json.dumps(state))
-        if change == "run":
-            current_state["training"]["terminal_outcome"]["run"]["run_id"] = 2
-        elif change == "trainer":
-            current_state["training"]["terminal_outcome"]["run"]["trainer_id"] = (
-                "trainer-b"
-            )
-        elif change == "terminal":
-            current_state["training"]["terminal_outcome"]["state"] = "completed"
-        elif change == "stopping":
-            current_state["training"]["terminal_outcome"]["state"] = "stop_requested"
-        elif change == "unreliable":
-            current_state["state_reliable"] = False
-        elif change == "missing":
-            current_state["training"]["terminal_outcome"]["run"] = None
-        elif change == "missing_original":
-            state["training"]["terminal_outcome"]["run"] = None
-        elif change == "malformed":
-            current_state["training"]["terminal_outcome"]["run"]["run_id"] = True
-        elif change == "unreliable_liveness":
-            current_state["training_liveness_reliable"] = False
         current = replace(
-            original, generation=54 if change == "progress" else 53, state=current_state
+            original,
+            generation=54 if change == "progress" else 53,
+            state=snapshot(change),
         )
         pending = _pending_decision("stop_training", context=original)
         request = AgentConfirmationRequest.for_action(
@@ -2844,10 +2835,7 @@ class TestProcessToolCallsConfirmation:
 
         assert reads == ["start_training", "start_training"]
         execute_surface.assert_called_once()
-        assert execute_surface.call_args.kwargs["availability"] is (
-            current_context.availability
-        )
-        assert execute_surface.call_args.kwargs["state"] is current_context.state
+        assert execute_surface.call_args.kwargs["context"] is current_context
         result = ctrl.observed.application_command_completed[-1]
         assert isinstance(result, ToolCommandResult)
         assert result.ok is False

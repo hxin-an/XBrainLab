@@ -101,8 +101,9 @@ def test_application_command_builders_match_declared_owner(
     assert contract.capability_command is command_name
 
     command = _command_for_tool(tool_name, params)
-    if command is None:
-        pytest.fail(f"{tool_name} did not build its declared application command")
+    assert command is not None, (
+        f"{tool_name} did not build its declared application command"
+    )
     assert command.name is command_name
 
 
@@ -136,6 +137,27 @@ def test_application_command_without_runtime_fails_closed() -> None:
     assert result.ok is False
     assert result.error_type == "contract"
     assert result.error_code == "application_tool_runtime_required"
+
+
+def test_missing_input_uses_the_same_publication_for_policy_and_state() -> None:
+    publication = get_application_service(Study()).get_view_publication()
+
+    class SingleReadRuntime:
+        remaining = iter([publication])
+
+        def get_view_publication(self):
+            return next(self.remaining)
+
+        def execute(self, command):
+            raise AssertionError(command)
+
+    result = execute_application_tool_command(
+        object(), "resample_data", {}, runtime=SingleReadRuntime()
+    )
+    assert isinstance(result, ToolCommandResult)
+    assert not result.ok
+    assert result.state == publication.state.to_dict()
+    assert result.capability and not result.capability["enabled"]
 
 
 def test_direct_preprocess_uses_backend_precondition_on_empty_study() -> None:
@@ -238,8 +260,9 @@ def test_target_policy_is_derived_from_one_publication_generation() -> None:
     context = get_application_context(object(), "switch_panel", runtime=_Runtime())
 
     assert set(policy) == AGENT_ACTION_CONTRACTS.tool_names()
-    if context is None:
-        pytest.fail("switch_panel did not receive the supplied publication context")
+    assert context is not None, (
+        "switch_panel did not receive the supplied publication context"
+    )
     assert context.generation == newer.generation
     assert context.availability.tool_name == "switch_panel"
     assert context.availability.enabled is True
@@ -267,11 +290,7 @@ def test_normalization_preserves_complete_typed_result_without_rewriting_fields(
     )
 
     result = checked_application_result(
-        object(),
-        "resample_data",
-        raw,
-        ToolAvailabilityContext(availability, context_state, 7),
-        None,
+        "resample_data", raw, ToolAvailabilityContext(availability, context_state, 7)
     )
 
     assert result is raw
@@ -294,7 +313,7 @@ def test_normalization_rejects_unadapted_backend_command_result() -> None:
         state={"state_reliable": True},
         generation=7,
     )
-    result = checked_application_result(object(), "resample_data", raw, context, None)
+    result = checked_application_result("resample_data", raw, context)
 
     assert isinstance(result, ToolCommandResult)
     assert result.ok is False

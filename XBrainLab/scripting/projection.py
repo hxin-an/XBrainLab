@@ -52,12 +52,16 @@ if TYPE_CHECKING:
     from XBrainLab.backend.application.montage_preparation_lifecycle import (
         EffectiveMontage,
     )
-    from XBrainLab.backend.application.state import ApplicationStateSnapshot
+    from XBrainLab.backend.application.state import (
+        ApplicationStateSnapshot,
+        SaliencyRunCoverageSnapshot,
+    )
     from XBrainLab.backend.application.training_runtime import (
         TrainingProjectionReadPort,
     )
     from XBrainLab.backend.dataset.recording import Raw
     from XBrainLab.backend.training.model_holder import ModelHolder
+    from XBrainLab.backend.training.record import TrainRecord
     from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
@@ -266,6 +270,7 @@ def _project_preprocessing(
         return "The recordings contain additional preprocessing or epoching steps."
     for command in commands:
         if isinstance(command, CreateEpochCommand):
+            needs_epoch_command = False
             if command.confirmation_receipt:
                 calls.append(
                     "# Review BIDS event durations again when replaying this window."
@@ -279,9 +284,7 @@ def _project_preprocessing(
                 operation += " with notch filtering"
             return f"Python export does not support the applied {operation} operation."
         calls.append(call)
-    if needs_epoch_command and not any(
-        isinstance(command, CreateEpochCommand) for command in commands
-    ):
+    if needs_epoch_command:
         return "The epoch settings are unavailable for Python export."
     return ""
 
@@ -486,12 +489,37 @@ def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
+def _record_saliency(
+    run: SaliencyRunCoverageSnapshot, record: TrainRecord
+) -> dict[str, dict[str, Any]] | None:
+    """Return effective settings for available methods, rejecting partial results."""
+    # The primary metrics may stay on Test when Saliency needs Validation.
+    evaluation = record.get_saliency_eval_record()
+    params = {}
+    for method in run.methods:
+        if any(c.store_key is not None and not c.available for c in method.classes):
+            return None
+        if not method.available:
+            continue
+        if evaluation is None:
+            return None
+        effective = evaluation.saliency_method_parameters.get(method.method)
+        if not isinstance(effective, dict):
+            return None
+        params[method.method] = effective
+    return params
+
+
+# Each method is replayed at the last round covered by its saved settings.
+_SaliencyRounds = dict[str, tuple[int, dict[str, Any]]]
+
+
 def _saliency_rounds(
     state: ApplicationStateSnapshot,
     plans: tuple[TrainingPlanHolder, ...],
     width: int,
     completed: Sequence[str],
-) -> tuple[dict[str, int], dict[str, dict[str, Any]]] | None:
+) -> _SaliencyRounds | None:
     """Match each stored run once and find the last complete round per method."""
     coverage = state.visualization.saliency_coverage
     if len(coverage) != state.training.run_count:
@@ -501,48 +529,36 @@ def _saliency_rounds(
         for index, plan in enumerate(plans)
         for repeat, record in enumerate(plan.get_plans())
     )
-    boundary: dict[str, int] = {}
-    parameters: dict[str, dict[str, Any]] = {}
-    previous: dict[str, int] | None = None
+    rounds: _SaliencyRounds = {}
+    previous: set[str] | None = None
     previous_round = 0
     ordered = sorted(coverage, key=attrgetter("plan_index", "run_index"))
     for run, (index, repeat, plan, record) in zip(ordered, records, strict=True):
-        if (run.plan_index, run.run_index) != (index, repeat):
-            return None
         round_number = index // width + 1
-        current = {}
-        for method in run.methods:
-            if any(c.store_key is not None and not c.available for c in method.classes):
-                return None
-            if not method.available:
-                continue
-            if record.eval_record is None:
-                return None
-            name = method.method
-            effective = record.eval_record.saliency_method_parameters.get(name)
-            if (
-                not isinstance(effective, dict)
-                or parameters.setdefault(name, effective) != effective
-            ):
-                return None
-            current[name] = round_number
+        params = _record_saliency(run, record)
+        if params is None or (run.plan_index, run.run_index) != (index, repeat):
+            return None
+        current = set(params)
         if not current and plan.get_saliency_evaluation_split(record) is None:
             continue
         # A compute call covers all eligible runs to date. Later rounds may
         # drop a method, but a method cannot reappear after a gap.
         if previous is not None and (
-            not current.keys() <= previous.keys()
-            or (previous_round == round_number and current.keys() != previous.keys())
+            not current <= previous
+            or (previous_round == round_number and current != previous)
         ):
             return None
-        boundary.update(current)
+        for name, effective in params.items():
+            if name in rounds and rounds[name][1] != effective:
+                return None
+            rounds[name] = (round_number, effective)
         previous, previous_round = current, round_number
     # A successful computation can include trailing rounds without eligible splits.
     for method in completed:
         if not previous or method not in previous:
             return None
-        boundary[method] = len(plans) // width
-    return boundary, parameters
+        rounds[method] = (len(plans) // width, rounds[method][1])
+    return rounds
 
 
 def _project_saliency(
@@ -574,17 +590,13 @@ def _project_saliency(
     coverage = _saliency_rounds(
         state, plans, width, status.methods if completed else ()
     )
-    if coverage is None:
+    if coverage is None or (completed and not coverage):
         return blocker
-    boundary, parameters = coverage
-    last = max(boundary.values(), default=len(round_calls))
-    for plan in plans[: last * width]:
-        if plan.saliency_params != view.saliency_params:
-            return blocker
-    if not boundary:
+    last = max((index for index, _ in coverage.values()), default=len(round_calls))
+    if any(p.saliency_params != view.saliency_params for p in plans[: last * width]):
+        return blocker
+    if not coverage:
         # A pre-training configuration has no saliency artifacts or completion event.
-        if completed:
-            return blocker
         round_calls[:1] = [
             session_call("configure_training", first_training),
             session_call("configure_saliency", latest),
@@ -593,25 +605,30 @@ def _project_saliency(
         return ""
     selected = set(latest["methods"])
     if any(
-        boundary.get(method) != last
-        or parameters[method] != view.saliency_params.get(method, {})
+        coverage.get(method) != (last, view.saliency_params.get(method, {}))
         for method in selected
     ):
         return blocker
     if not completed and last == len(round_calls):
         return blocker
 
+    _append_saliency_calls(round_calls, latest, coverage, last)
+    return ""
+
+
+def _append_saliency_calls(
+    round_calls: list[str], latest: dict[str, Any], coverage: _SaliencyRounds, last: int
+) -> None:
     # Append retained methods to the last training round that covers them.
     # The most recent selection must remain active even when a round has both.
     retained: dict[int, dict[str, Any]] = {}
-    for method, index in boundary.items():
-        if method not in selected:
-            retained.setdefault(index, {})[method] = parameters[method]
+    for method, (index, effective) in coverage.items():
+        if method not in latest["methods"]:
+            retained.setdefault(index, {})[method] = effective
     for index, params in retained.items():
         args = _saliency_arguments({"methods": list(params), **params})
         round_calls[index - 1] += "\n" + session_call("compute_saliency", args)
     round_calls[last - 1] += "\n" + session_call("compute_saliency", latest)
-    return ""
 
 
 def _split_arguments(spec: DatasetSplitSpecification) -> dict[str, Any]:

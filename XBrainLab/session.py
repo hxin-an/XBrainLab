@@ -12,9 +12,7 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
 )
 from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
-from XBrainLab.backend.splitting.options import SplitByType
 from XBrainLab.backend.splitting.specification import (
-    DatasetSplitRule,
     DatasetSplitSpecification,
 )
 from XBrainLab.backend.training.state import (
@@ -52,7 +50,7 @@ from .backend.application.runtime import (
     get_initialized_application_service,
 )
 from .backend.study import Study
-from .scripting import SPLIT_AMOUNTS, TRAINING_MODES, default_saliency_profile
+from .scripting import TRAINING_MODE_VALUES, default_saliency_profile, split_rule
 
 if TYPE_CHECKING:
     from .backend.application.service import ApplicationService
@@ -338,37 +336,25 @@ class Session:
         Specify one test amount. Omit validation_by and its amount to disable
         validation. Counts refer to the grouping selected by the *_by argument.
         """
-        modes = {name: mode.value for mode, name in TRAINING_MODES.items()}
-        if training_mode not in modes:
+        if training_mode not in TRAINING_MODE_VALUES:
             raise ValueError("training_mode must be 'full_data' or 'individual'.")
-
-        def rule(by: str, **amounts: float | int | None) -> DatasetSplitRule:
-            strategies = {unit.name.lower(): unit.value for unit in SplitByType}
-            if by not in strategies:
-                raise ValueError("Split by 'trial', 'session', or 'subject'.")
-            selected = [
-                (unit, amounts[name])
-                for unit, name in SPLIT_AMOUNTS.items()
-                if amounts.get(name) is not None
-            ]
-            if len(selected) != 1:
-                raise ValueError("Supply exactly one split amount for each grouping.")
-            unit, amount = selected[0]
-            return DatasetSplitRule(strategies[by], unit.value, str(amount))
-
         has_validation_amount = (
             validation_ratio is not None or validation_count is not None
         )
         if has_validation_amount != (validation_by is not None):
             raise ValueError("Supply validation_by and its amount together.")
         specification = DatasetSplitSpecification(
-            train_type=modes[training_mode],
+            train_type=TRAINING_MODE_VALUES[training_mode],
             is_cross_validation=test_folds is not None,
             test_splitters=(
-                rule(test_by, ratio=test_ratio, count=test_count, folds=test_folds),
+                split_rule(
+                    test_by, ratio=test_ratio, count=test_count, folds=test_folds
+                ),
             ),
             val_splitters=(
-                rule(validation_by, ratio=validation_ratio, count=validation_count),
+                split_rule(
+                    validation_by, ratio=validation_ratio, count=validation_count
+                ),
             )
             if validation_by is not None
             else (),
