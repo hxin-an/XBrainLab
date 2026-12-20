@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
+
+from XBrainLab.backend.utils.logger import logger
 
 MontageCoordinateDimension = Literal[2, 3]
 MontagePosition = tuple[float, float, float]
@@ -130,6 +132,9 @@ class MontageGeometryProjection:
     """Normalized finite geometry and the views admitted by its spatial rank."""
 
     positions: tuple[MontagePosition, ...]
+    channels: tuple[str, ...]
+    source: str | None
+    positioned_count: int
     supports_topographic: bool
     supports_three_dimensional: bool
 
@@ -142,39 +147,94 @@ class MontageGeometryProjection:
         return False
 
 
-def project_montage_geometry(
-    positions: Iterable[Any],
-    *,
-    coordinate_dimension: MontageCoordinateDimension | None,
-) -> MontageGeometryProjection:
-    """Normalize geometry before applying the canonical montage rank policy."""
-    normalized: list[tuple[float, float, float]] = []
+def read_effective_montage(provider: Callable[[], Any] | None) -> Any | None:
+    """Read the active study layout once, independently of epoch projection."""
+    if provider is None:
+        return None
     try:
-        rows = tuple(positions)
-    except TypeError:
-        rows = ()
-    for row in rows:
-        coordinates = montage_position(row)
-        if coordinates is None:
-            return MontageGeometryProjection((), False, False)
-        normalized.append(coordinates)
+        return provider()
+    except Exception:
+        logger.debug("Effective montage lookup failed", exc_info=True)
+        return None
 
-    projected = tuple(normalized)
-    supports_topographic, supports_three_dimensional = montage_geometry_capabilities(
-        projected,
-        coordinate_dimension=coordinate_dimension,
-    )
+
+def _aligned_positions(
+    montage: Any, channels: tuple[str, ...]
+) -> dict[str, MontagePosition]:
+    """Keep partial named layouts, but never guess ambiguous source rows."""
+    names = tuple(str(name) for name in getattr(montage, "channel_names", ()))
+    rows = tuple(getattr(montage, "positions_m", ()))
+    if len(names) != len(rows) or len(set(names)) != len(names):
+        return {}
+    by_name = dict(zip(names, rows, strict=True))
+    return {
+        name: position
+        for name in channels
+        if (position := montage_position(by_name.get(name))) is not None
+    }
+
+
+def epoch_montage_rows(
+    positions: Any, names: tuple[str, ...]
+) -> tuple[MontagePosition, ...]:
+    """An ordered layout must cover the entire axis without shifting any rows."""
+    if isinstance(positions, dict):
+        positions = [positions.get(name) for name in names]
+    if not isinstance(positions, (list, tuple)) or len(positions) != len(names):
+        return ()
+    rows = []
+    for position in positions:
+        row = montage_position(position)
+        if row is None:
+            return ()
+        rows.append(row)
+    return tuple(rows)
+
+
+def project_montage_geometry(
+    channels: Iterable[str], epoch_positions: Any, effective: Any
+) -> MontageGeometryProjection:
+    """Select the same EEG axis and usable views for both state and rendering."""
+    names = tuple(str(name) for name in channels)
+    aligned = _aligned_positions(effective, names)
+    rows = tuple(aligned.values())
+    source = str(getattr(effective, "source", "bids")) if rows else None
+    dimension = getattr(effective, "coordinate_dimension", 3)
+
+    # Epochs may carry an exact copy of the active BIDS layout. Only distinct
+    # complete coordinates can override the source's restrictions.
+    manual = epoch_montage_rows(epoch_positions, names)
+    if manual and manual != rows:
+        rows = manual
+        source, dimension = "manual", 3
+
+    topo, spatial = False, False
+    complete = len(rows) == len(names) and len(set(names)) == len(names)
+    if complete and dimension in (2, 3):
+        topo, spatial = montage_geometry_capabilities(
+            rows, coordinate_dimension=dimension
+        )
+        if source == "bids":
+            topo = topo and bool(getattr(effective, "supports_topographic", True))
+            spatial = spatial and bool(
+                getattr(effective, "supports_three_dimensional", True)
+            )
     return MontageGeometryProjection(
-        positions=projected,
-        supports_topographic=supports_topographic,
-        supports_three_dimensional=supports_three_dimensional,
+        positions=rows,
+        channels=names if complete else tuple(aligned),
+        source=source,
+        positioned_count=len(aligned),
+        supports_topographic=topo,
+        supports_three_dimensional=spatial,
     )
 
 
 __all__ = [
     "MontageCoordinateDimension",
     "MontageGeometryProjection",
+    "epoch_montage_rows",
     "montage_geometry_capabilities",
     "project_montage_geometry",
+    "read_effective_montage",
     "review_montage_layout",
 ]

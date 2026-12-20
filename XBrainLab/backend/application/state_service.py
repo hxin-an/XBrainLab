@@ -24,12 +24,7 @@ from .epoch_context import (
 )
 from .epoch_hints import sampling_frequencies_hz, sampling_frequency_warning
 from .errors import PreconditionError
-from .montage_capability import (
-    MontageCoordinateDimension,
-    MontagePosition,
-    montage_geometry_capabilities,
-    montage_position,
-)
+from .montage_capability import project_montage_geometry, read_effective_montage
 from .pipeline_stage import pipeline_stage_from_snapshots
 from .saliency_coverage import SaliencyCoverageProjector
 from .serialization import serialize_json_value
@@ -327,41 +322,17 @@ class StateSnapshotService:
             for method in run.methods
         )
 
-        effective = self._effective_montage()
+        effective = read_effective_montage(self.effective_montage_provider)
         layout_names = epoch_channels or raw_channels
-        positioned, coordinates = self._positioned_channels(effective, layout_names)
-        montage_channels = list(epoch_channels)
-        montage_positions = self._epoch_montage_positions(epoch_data, montage_channels)
-        montage_source = None
-        coordinate_dimension: MontageCoordinateDimension = 3
-        # Automatic BIDS positions may already have been projected onto the
-        # epoch. Only a distinct epoch layout overrides the effective geometry.
-        if montage_positions and montage_positions != coordinates:
-            montage_source = "manual"
-        elif epoch_channels and coordinates:
-            montage_channels, montage_positions = positioned, coordinates
-            montage_source = str(getattr(effective, "source", "bids"))
-            if getattr(effective, "coordinate_dimension", 3) == 2:
-                coordinate_dimension = 2
-        supports_topographic, supports_three_dimensional = False, False
-        if epoch_channels and len(montage_positions) == len(epoch_channels):
-            supports_topographic, supports_three_dimensional = (
-                montage_geometry_capabilities(
-                    tuple(montage_positions), coordinate_dimension=coordinate_dimension
-                )
-            )
-        if montage_source == "bids":
-            supports_topographic = supports_topographic and bool(
-                getattr(effective, "supports_topographic", True)
-            )
-            supports_three_dimensional = supports_three_dimensional and bool(
-                getattr(effective, "supports_three_dimensional", True)
-            )
+        geometry = project_montage_geometry(
+            layout_names, getattr(epoch_data, "channel_position", None), effective
+        )
+        has_layout = bool(epoch_channels and geometry.positions)
         preparation_state, preparation_reason = self._montage_preparation_status()
         layout_source = str(getattr(effective, "source", "")) or None
         layout_status = (
             "ready"
-            if layout_source and len(positioned) == len(layout_names)
+            if layout_source and geometry.positioned_count == len(layout_names)
             else "limited"
             if layout_source or preparation_state == "ready"
             else preparation_state
@@ -373,7 +344,7 @@ class StateSnapshotService:
         electrode_layout = ElectrodeLayoutStateSnapshot(
             source=layout_source,
             status=layout_status,
-            positioned_channel_count=len(positioned),
+            positioned_channel_count=geometry.positioned_count,
             channel_count=len(layout_names),
             coordinate_summary=(str(coordinate_frame) if coordinate_frame else None),
             name=str(layout_name) if layout_name else None,
@@ -387,14 +358,17 @@ class StateSnapshotService:
         visualization = VisualizationStateSnapshot(
             saliency_configured=bool(saliency_params),
             saliency_available=saliency_output_available,
-            montage_available=bool(montage_positions),
-            channel_positions_available=supports_topographic,
-            three_dimensional_positions_available=supports_three_dimensional,
+            montage_available=has_layout,
+            channel_positions_available=has_layout and geometry.supports_topographic,
+            three_dimensional_positions_available=has_layout
+            and geometry.supports_three_dimensional,
             channel_count=len(epoch_channels),
             saliency_params=self._json_mapping(saliency_params),
-            montage_channels=(montage_channels if montage_positions else []),
-            montage_positions=[list(row) for row in montage_positions],
-            montage_source=montage_source,
+            montage_channels=list(geometry.channels) if has_layout else [],
+            montage_positions=[list(row) for row in geometry.positions]
+            if has_layout
+            else [],
+            montage_source=geometry.source if has_layout else None,
             montage_preparation_state=preparation_state,
             montage_preparation_reason=preparation_reason,
             saliency_coverage=saliency_coverage,
@@ -882,34 +856,6 @@ class StateSnapshotService:
         except Exception:
             return []
 
-    @staticmethod
-    def _epoch_montage_positions(
-        epoch_data: Any, names: list[str]
-    ) -> list[MontagePosition]:
-        """An ordered layout must cover the entire axis without shifting any rows."""
-        positions = getattr(epoch_data, "channel_position", None)
-        if isinstance(positions, dict):
-            positions = [positions.get(name) for name in names]
-        if not isinstance(positions, (list, tuple)) or len(positions) != len(names):
-            return []
-        rows = []
-        for position in positions:
-            row = montage_position(position)
-            if row is None:
-                return []
-            rows.append(row)
-        return rows
-
-    def _effective_montage(self) -> Any | None:
-        provider = self.effective_montage_provider
-        if provider is None:
-            return None
-        try:
-            return provider()
-        except Exception:
-            logger.debug("Automatic montage lookup failed", exc_info=True)
-            return None
-
     def _montage_preparation_status(self) -> tuple[str, str | None]:
         provider = self.montage_snapshot_provider
         if provider is None:
@@ -922,29 +868,6 @@ class StateSnapshotService:
         except Exception:
             logger.debug("Montage preparation status lookup failed", exc_info=True)
             return "failed", "Electrode-position preparation status is unavailable."
-
-    @staticmethod
-    def _positioned_channels(
-        montage: Any | None,
-        channel_names: Iterable[str],
-    ) -> tuple[list[str], list[MontagePosition]]:
-        if montage is None:
-            return [], []
-        names = tuple(str(name) for name in getattr(montage, "channel_names", ()))
-        positions = tuple(getattr(montage, "positions_m", ()))
-        if len(names) != len(positions) or len(set(names)) != len(names):
-            return [], []
-        by_name = dict(zip(names, positions, strict=True))
-        selected_names: list[str] = []
-        result: list[MontagePosition] = []
-        for channel_name in channel_names:
-            name = str(channel_name)
-            normalized = montage_position(by_name.get(name))
-            if normalized is None:
-                continue
-            selected_names.append(name)
-            result.append(normalized)
-        return selected_names, result
 
     @staticmethod
     def _json_mapping(value: Any) -> dict[str, Any]:

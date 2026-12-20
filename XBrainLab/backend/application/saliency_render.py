@@ -26,8 +26,9 @@ if TYPE_CHECKING:
     from XBrainLab.backend.saliency.provenance import SaliencyProducerIdentity
 from .errors import PreconditionError
 from .montage_capability import (
-    MontageCoordinateDimension,
+    epoch_montage_rows,
     project_montage_geometry,
+    read_effective_montage,
 )
 from .owned_work import owned_work_checkpoint
 from .render_arrays import immutable_blocks, readonly_array, readonly_concatenate
@@ -1083,39 +1084,21 @@ class SaliencyRenderPublisher:
             "Channel-name collection",
         )
         positions_getter = getattr(epoch_data, "get_montage_position", None)
-        positions = (
-            self._iterable_items(
-                positions_getter(),
-                "Channel-position collection",
-            )
-            if callable(positions_getter)
-            else []
-        )
-        if len(positions) != len(channel_names):
-            positions = []
-        elif any(position is None for position in positions) and (
-            request.view not in _POSITION_DEPENDENT_VIEWS
-        ):
-            # Partial layouts retain the complete EEG channel axis.  Their
-            # geometry is not used by channel-time rendering, so do not carry
-            # incomplete coordinates into the detached render DTO.
-            positions = []
-        if positions and request.view in _POSITION_DEPENDENT_VIEWS:
+        rows = positions_getter() if callable(positions_getter) else None
+        if not isinstance(rows, dict):
+            rows = self._iterable_items(rows, "Channel-position collection")
+        if request.view in _POSITION_DEPENDENT_VIEWS:
             geometry = project_montage_geometry(
-                positions,
-                coordinate_dimension=3,
+                channel_names,
+                rows,
+                read_effective_montage(self._effective_montage_provider),
             )
             if not geometry.supports_view(request.view):
                 raise self._position_precondition_error(request.view)
-            positions = list(geometry.positions)
-        if not positions and request.view in _POSITION_DEPENDENT_VIEWS:
-            projected = self._automatic_montage_projection(
-                channel_names,
-                view=request.view,
-            )
-            if not projected:
-                raise self._position_precondition_error(request.view)
-            positions = projected
+            positions = geometry.positions
+        else:
+            # Channel-time views keep the full axis without consulting BIDS.
+            positions = epoch_montage_rows(rows, tuple(channel_names))
         model_args = self._required_call(epoch_data, "get_model_args")
         sfreq = model_args.get("sfreq") if isinstance(model_args, dict) else None
         if sfreq is None:
@@ -1131,7 +1114,7 @@ class SaliencyRenderPublisher:
             class_map=class_map,
             event_ids=event_ids,
             channel_names=tuple(channel_names or ()),
-            channel_positions=tuple(tuple(position) for position in positions),
+            channel_positions=positions,
             sfreq=float(sfreq),
             tmin=float(getattr(epoch_data, "tmin", 0.0)),
             source_split=source_split,
@@ -1142,65 +1125,6 @@ class SaliencyRenderPublisher:
             subject_choices=subject_choices,
             selected_subject_id=request.subject_id,
         )
-
-    def _automatic_montage_projection(
-        self,
-        channel_names: list[Any],
-        *,
-        view: str,
-    ) -> list[tuple[float, float, float]] | None:
-        provider = self._effective_montage_provider
-        if provider is None:
-            return None
-        try:
-            montage = provider()
-        except Exception:
-            return None
-        if montage is None or getattr(montage, "source", None) != "bids":
-            return None
-        names = tuple(str(name) for name in getattr(montage, "channel_names", ()))
-        positions: tuple[object, ...] = tuple(getattr(montage, "positions_m", ()))
-        if len(names) != len(positions) or len(set(names)) != len(names):
-            return None
-        by_name = dict(zip(names, positions, strict=True))
-        ordered: list[object] = []
-        for channel_name in channel_names:
-            normalized_name = str(channel_name)
-            source_position = by_name.get(normalized_name)
-            if source_position is None:
-                return None
-            ordered.append(source_position)
-        raw_coordinate_dimension = getattr(montage, "coordinate_dimension", 3)
-        coordinate_dimension: MontageCoordinateDimension | None
-        if raw_coordinate_dimension == 2:
-            coordinate_dimension = 2
-        elif raw_coordinate_dimension == 3:
-            coordinate_dimension = 3
-        else:
-            coordinate_dimension = None
-        geometry = project_montage_geometry(
-            ordered,
-            coordinate_dimension=coordinate_dimension,
-        )
-        supports_topographic = geometry.supports_topographic and bool(
-            getattr(
-                montage,
-                "supports_topographic",
-                geometry.supports_topographic,
-            )
-        )
-        supports_three_dimensional = geometry.supports_three_dimensional and bool(
-            getattr(
-                montage,
-                "supports_three_dimensional",
-                geometry.supports_three_dimensional,
-            )
-        )
-        if view == "topographic_map" and not supports_topographic:
-            return None
-        if view == "three_dimensional" and not supports_three_dimensional:
-            return None
-        return list(geometry.positions)
 
     @staticmethod
     def _position_precondition_error(view: str) -> PreconditionError:

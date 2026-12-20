@@ -399,6 +399,40 @@ COLLINEAR = ((-0.04, 0.0, 0.0), (-0.01, 0.0, 0.0), (0.01, 0.0, 0.0), (0.04, 0.0,
 SPATIAL = ((0.0, 0.0, 0.0), (0.04, 0.0, 0.0), (0.0, 0.04, 0.0), (0.0, 0.0, 0.04))
 
 
+@pytest.mark.parametrize("projected", [True, False])
+def test_projected_bids_geometry_keeps_source_restrictions(projected):
+    names = ("C3", "C4", "Cz", "Pz")
+    epoch = _EpochData([0, 1], names, 4, SPATIAL if projected else ())
+    montage = SimpleNamespace(
+        source="bids",
+        channel_names=names[::-1],
+        positions_m=SPATIAL[::-1],
+        supports_three_dimensional=False,
+    )
+    publisher = saliency_publisher(
+        (_geometry_holder(epoch),), montage_provider=lambda: montage
+    )
+    request = SaliencyRenderRequest(
+        publication_generation=4,
+        run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
+        method="Gradient",
+        view="three_dimensional",
+    )
+    with pytest.raises(PreconditionError, match="compatible electrode positions"):
+        publisher.publish(request)
+    montage.supports_three_dimensional = True
+    assert publisher.publish(request).data.channel_positions == SPATIAL
+
+    # The active manual layout is valid before it has been copied to Epochs.
+    # Distinct epoch coordinates also supersede a restricted BIDS layout.
+    montage.supports_three_dimensional = False
+    if projected:
+        montage.positions_m = PLANAR[::-1]
+    else:
+        montage.source = "manual"
+    assert publisher.publish(request).data.channel_positions == SPATIAL
+
+
 @pytest.mark.parametrize(
     ("positions", "view", "accepted"),
     [
