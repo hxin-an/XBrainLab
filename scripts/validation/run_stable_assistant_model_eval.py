@@ -797,36 +797,43 @@ def _case_application_publication(
     stage = PipelineStage(case.workflow_stage)
     state = ApplicationStateSnapshot.empty()
 
-    if stage is not PipelineStage.EMPTY:
-        state = replace(
-            state,
-            pipeline_stage=stage.value,
-            raw=replace(state.raw, loaded=True, count=1),
-            active_dataset=replace(state.active_dataset, has_raw_data=True),
-        )
-    if stage in {
-        PipelineStage.PREPROCESSED,
-        PipelineStage.EPOCH_READY,
-        PipelineStage.DATASET_READY,
-        PipelineStage.TRAINING,
-        PipelineStage.TRAINED,
-    }:
-        state = replace(
-            state,
-            preprocessed=replace(
-                state.preprocessed,
-                available=True,
-                count=1,
-                operations=["bandpass_filter"],
-            ),
-            active_dataset=replace(state.active_dataset, has_preprocessed_data=True),
-        )
-    if stage in {
-        PipelineStage.EPOCH_READY,
-        PipelineStage.DATASET_READY,
-        PipelineStage.TRAINING,
-        PipelineStage.TRAINED,
-    }:
+    # Each later fixture includes the earlier data. Training and trained are
+    # alternative observations of the same prepared dataset.
+    running = stage is PipelineStage.TRAINING
+    finished = stage is PipelineStage.TRAINED
+    dataset = running or finished or stage is PipelineStage.DATASET_READY
+    epochs = dataset or stage is PipelineStage.EPOCH_READY
+    processed = epochs or stage is PipelineStage.PREPROCESSED
+    loaded = processed or stage is PipelineStage.DATA_LOADED
+
+    state = replace(
+        state,
+        pipeline_stage=stage.value,
+        raw=replace(state.raw, loaded=loaded, count=int(loaded)),
+        preprocessed=replace(
+            state.preprocessed,
+            available=processed,
+            count=int(processed),
+            operations=["bandpass_filter"] if processed else [],
+        ),
+        active_dataset=replace(
+            state.active_dataset,
+            has_raw_data=loaded,
+            has_preprocessed_data=processed,
+            has_epoch_data=epochs,
+            has_datasets=dataset,
+            has_saved_split=dataset,
+        ),
+        active_training=replace(
+            state.active_training,
+            has_model=dataset,
+            has_training_option=dataset,
+            has_trainer=running or finished,
+            is_running=running,
+            finished_run_count=int(finished),
+        ),
+    )
+    if epochs:
         state = replace(
             state,
             epoch=replace(
@@ -840,13 +847,27 @@ def _case_application_publication(
                 event_names=["rest", "task"],
                 event_ids={"rest": 1, "task": 2},
             ),
-            active_dataset=replace(state.active_dataset, has_epoch_data=True),
         )
-    if stage in {
-        PipelineStage.DATASET_READY,
-        PipelineStage.TRAINING,
-        PipelineStage.TRAINED,
-    }:
+    if dataset:
+        training = replace(
+            state.training,
+            has_model=True,
+            model_name="EEGNet",
+            has_training_option=True,
+            training_option={"epoch": 1},
+            has_trainer=running or finished,
+            is_running=running,
+            run_count=int(finished),
+            finished_run_count=int(finished),
+        )
+        if running:
+            training = replace(
+                training,
+                progress_message="Synthetic training run in progress.",
+                terminal_outcome=TrainingTerminalOutcome(
+                    TrainingOutcomeState.RUNNING, TrainingRunIdentity("eval-trainer", 1)
+                ),
+            )
         state = replace(
             state,
             dataset=replace(
@@ -857,51 +878,11 @@ def _case_application_publication(
                 split_lifecycle=DatasetSplitLifecycle.VERIFIED,
                 split_materialized=True,
             ),
-            training=replace(
-                state.training,
-                has_model=True,
-                model_name="EEGNet",
-                has_training_option=True,
-                training_option={"epoch": 1},
-            ),
-            active_dataset=replace(
-                state.active_dataset,
-                has_datasets=True,
-                has_saved_split=True,
-            ),
-            active_training=replace(
-                state.active_training,
-                has_model=True,
-                has_training_option=True,
-            ),
+            training=training,
         )
-    if stage is PipelineStage.TRAINING:
+    if finished:
         state = replace(
             state,
-            training=replace(
-                state.training,
-                has_trainer=True,
-                is_running=True,
-                progress_message="Synthetic training run in progress.",
-                terminal_outcome=TrainingTerminalOutcome(
-                    TrainingOutcomeState.RUNNING, TrainingRunIdentity("eval-trainer", 1)
-                ),
-            ),
-            active_training=replace(
-                state.active_training,
-                has_trainer=True,
-                is_running=True,
-            ),
-        )
-    if stage is PipelineStage.TRAINED:
-        state = replace(
-            state,
-            training=replace(
-                state.training,
-                has_trainer=True,
-                run_count=1,
-                finished_run_count=1,
-            ),
             evaluation=replace(
                 state.evaluation,
                 available=True,
@@ -909,11 +890,6 @@ def _case_application_publication(
                 total_runs=1,
                 finished_runs=1,
                 metrics_available=True,
-            ),
-            active_training=replace(
-                state.active_training,
-                has_trainer=True,
-                finished_run_count=1,
             ),
         )
     return ApplicationViewPublication(

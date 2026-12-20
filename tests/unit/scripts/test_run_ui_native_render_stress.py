@@ -63,14 +63,23 @@ def test_native_failure_and_close_probes_run_in_isolated_process(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _passing_stress_result(
-    *,
-    cycles: int = 1,
-    interactive_3d: bool = False,
-) -> dict[str, object]:
-    expected_2d = cycles * 3
-    expected_3d_updates = cycles
-    result: dict[str, object] = {
+def _passing_stress_result(*, cycles=1, interactive_3d=False, headless_macos=False):
+    """Describe one native lifecycle. Memory metrics have their own sampled inputs."""
+    views = (
+        ["map", "spectrogram"] if headless_macos else ["map", "spectrogram", "topomap"]
+    )
+    expected_2d = cycles * len(views)
+    updates = 0 if headless_macos else cycles
+    installed = cycles if interactive_3d else 0
+    closed = True if interactive_3d else None
+    blocked = (
+        "Headless macOS CI does not provide interactive OpenGL."
+        if headless_macos
+        else ""
+    )
+    status = "BLOCKED" if headless_macos else "PASS"
+    reason_3d = blocked or "Interactive OpenGL runtime is unavailable."
+    return {
         "qt_qpa_platform": checks.native_qt_platform(sys.platform),
         "core_dump_limit_supported": True,
         "core_dumps_disabled": True,
@@ -86,104 +95,45 @@ def _passing_stress_result(
         "child_finalizers_completed": True,
         "child_finalizers_exactly_once": True,
         "two_d_resources_released": True,
-        "active_3d_worker_status": "PASS",
-        "active_3d_worker_block_reason": "",
-        "active_3d_engine_close_safe": True,
-        "active_3d_probe_close_safe": True,
-        "active_3d_engine_late_callbacks": 0,
-        "active_3d_probe_late_callbacks": 0,
-        "active_3d_worker_gui_heartbeat_ticks": 2,
+        "active_3d_worker_status": status,
+        "active_3d_worker_block_reason": blocked,
+        "active_3d_engine_close_safe": None if headless_macos else True,
+        "active_3d_probe_close_safe": None if headless_macos else True,
+        "active_3d_engine_late_callbacks": None if headless_macos else 0,
+        "active_3d_probe_late_callbacks": None if headless_macos else 0,
+        "active_3d_worker_gui_heartbeat_ticks": None if headless_macos else 2,
         "resources_finalized": True,
-        "native_render_scope": "full_native_lifecycle",
-        "product_2d_view_names": ["map", "spectrogram", "topomap"],
+        "native_render_scope": "headless_macos_safe_2d"
+        if headless_macos
+        else "full_native_lifecycle",
+        "product_2d_view_names": views,
         "product_saliency_cycles": cycles,
         "product_saliency_warmup_cycles": 0,
         "product_saliency_measurement_cycles": cycles,
-        "product_memory_sample_count": cycles + 1,
-        "product_initialization_rss_growth_bytes": 16 * 1024 * 1024,
-        "product_warmup_rss_growth_bytes": 16 * 1024 * 1024,
-        "steady_rss_growth_bytes": 2 * 1024 * 1024,
-        "steady_rss_peak_growth_bytes": 2 * 1024 * 1024,
-        "steady_rss_slope_bytes_per_cycle": 2 * 1024 * 1024,
-        "steady_rss_cycle_deltas_bytes": [2 * 1024 * 1024] * cycles,
-        "product_memory_samples": [
-            {
-                "rss_bytes": 100,
-                "uss_bytes": 90,
-                "saliency_3d_scene_count": int(interactive_3d and index > 0),
-                "saliency_3d_engine_count": int(interactive_3d and index > 0),
-                "qt_interactor_wrapper_count": int(interactive_3d and index > 0),
-            }
-            for index in range(cycles + 1)
-        ],
         "product_saliency_operations_primed": 1,
-        "product_saliency_operations_served": (expected_2d + expected_3d_updates),
+        "product_saliency_operations_served": expected_2d + updates,
         "product_2d_renders_installed": expected_2d,
         "product_2d_loading_cleared": expected_2d,
         "product_2d_replaced_resources_released": expected_2d,
         "product_map_renders_installed": cycles,
         "product_spectrogram_renders_installed": cycles,
-        "product_topomap_renders_installed": cycles,
-        "product_topomap_status": "PASS",
-        "product_topomap_block_reason": "",
-        "product_3d_tab_updates": expected_3d_updates,
-        "product_3d_status": "SKIP",
-        "product_3d_renders_installed": 0,
-        "product_3d_replaced_interactors_closed": 0,
-        "product_3d_block_reason": "Interactive OpenGL runtime is unavailable.",
-        "three_d_interactor_closed": None,
-        "three_d_interactor_wrapper_released": None,
-        "three_d_interactor_close_verified": None,
-        "three_d_interactor_close_attempts": 0,
-        "three_d_interactor_close_successes": 0,
+        "product_topomap_renders_installed": 0 if headless_macos else cycles,
+        "product_topomap_status": status,
+        "product_topomap_block_reason": blocked,
+        "product_3d_tab_updates": updates,
+        "product_3d_status": "PASS"
+        if interactive_3d
+        else ("BLOCKED" if headless_macos else "SKIP"),
+        "product_3d_renders_installed": installed,
+        "product_3d_replaced_interactors_closed": max(installed - 1, 0),
+        "product_3d_block_reason": "" if interactive_3d else reason_3d,
+        "three_d_interactor_closed": closed,
+        "three_d_interactor_wrapper_released": closed,
+        "three_d_interactor_close_verified": closed,
+        "three_d_interactor_close_attempts": installed,
+        "three_d_interactor_close_successes": installed,
         "three_d_finalizer_count": 1,
     }
-    if interactive_3d:
-        result.update(
-            {
-                "product_3d_status": "PASS",
-                "product_3d_renders_installed": cycles,
-                "product_3d_replaced_interactors_closed": max(cycles - 1, 0),
-                "product_3d_block_reason": "",
-                "three_d_interactor_closed": True,
-                "three_d_interactor_wrapper_released": True,
-                "three_d_interactor_close_verified": True,
-                "three_d_interactor_close_attempts": cycles,
-                "three_d_interactor_close_successes": cycles,
-            }
-        )
-    return result
-
-
-def _passing_headless_macos_result(*, cycles: int = 1) -> dict[str, object]:
-    result = _passing_stress_result(cycles=cycles)
-    expected_2d = cycles * 2
-    block_reason = "Headless macOS CI does not provide interactive OpenGL."
-    result.update(
-        {
-            "native_render_scope": "headless_macos_safe_2d",
-            "product_2d_view_names": ["map", "spectrogram"],
-            "product_saliency_operations_primed": 1,
-            "product_saliency_operations_served": expected_2d,
-            "product_2d_renders_installed": expected_2d,
-            "product_2d_loading_cleared": expected_2d,
-            "product_2d_replaced_resources_released": expected_2d,
-            "product_topomap_renders_installed": 0,
-            "product_topomap_status": "BLOCKED",
-            "product_topomap_block_reason": block_reason,
-            "product_3d_tab_updates": 0,
-            "product_3d_status": "BLOCKED",
-            "product_3d_block_reason": block_reason,
-            "active_3d_worker_status": "BLOCKED",
-            "active_3d_worker_block_reason": block_reason,
-            "active_3d_engine_close_safe": None,
-            "active_3d_probe_close_safe": None,
-            "active_3d_engine_late_callbacks": None,
-            "active_3d_probe_late_callbacks": None,
-            "active_3d_worker_gui_heartbeat_ticks": None,
-        }
-    )
-    return result
 
 
 def test_native_stress_defaults_to_cocoa_on_darwin_and_offscreen_elsewhere(
@@ -276,41 +226,28 @@ def test_memory_series_rejects_incomplete_evidence(
 
 
 def _memory_samples(*, retained=False):
-    def owner_count(index):
-        return min(index, 2 if retained else 1)
-
-    result = _passing_stress_result(cycles=3, interactive_3d=True)
-    result["product_memory_sample_count"] = 6
-    result["product_memory_samples"] = [
-        {
-            "rss_bytes": 100,
-            "uss_bytes": 90,
-            "saliency_3d_scene_count": owner_count(index),
-            "saliency_3d_engine_count": owner_count(index),
-            "qt_interactor_wrapper_count": owner_count(index),
-        }
-        for index in range(6)
-    ]
-    return result
+    samples = []
+    # Baseline, two warmup cycles, then 4, 3 and 2 MiB steady growth.
+    for index, mib in enumerate((100, 420, 500, 504, 507, 509)):
+        owners = min(index, 2 if retained else 1)
+        samples.append(
+            {
+                "rss_bytes": mib * 1024**2,
+                "uss_bytes": 90,
+                "saliency_3d_scene_count": owners,
+                "saliency_3d_engine_count": owners,
+                "qt_interactor_wrapper_count": owners,
+            }
+        )
+    return {
+        "product_3d_status": "PASS",
+        "product_memory_samples": samples,
+        **checks.memory_series_metrics(samples, warmup_cycles=2, measurement_cycles=3),
+    }
 
 
 def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
     result = _memory_samples()
-    result.update(
-        {
-            "product_initialization_rss_growth_bytes": 320 * 1024 * 1024,
-            "product_warmup_rss_growth_bytes": 400 * 1024 * 1024,
-            "steady_rss_growth_bytes": 9 * 1024 * 1024,
-            "steady_rss_peak_growth_bytes": 9 * 1024 * 1024,
-            "steady_rss_slope_bytes_per_cycle": 3 * 1024 * 1024,
-            "steady_rss_cycle_deltas_bytes": [
-                4 * 1024 * 1024,
-                3 * 1024 * 1024,
-                2 * 1024 * 1024,
-            ],
-        }
-    )
-
     assert (
         checks.memory_contract_failures(result, warmup_cycles=2, measurement_cycles=3)
         == []
@@ -416,7 +353,7 @@ def test_stress_contract_requires_3d_render_for_every_interactive_cycle():
 
 
 def test_stress_contract_accepts_explicit_headless_macos_blocked_scope():
-    result = _passing_headless_macos_result(cycles=3)
+    result = _passing_stress_result(headless_macos=True, cycles=3)
 
     assert checks.stress_contract_failures(result, cycles=3) == []
 
@@ -430,14 +367,14 @@ def test_stress_contract_accepts_explicit_headless_macos_blocked_scope():
     ],
 )
 def test_headless_macos_contract_requires_a_reason_for_each_blocked_surface(metric):
-    result = _passing_headless_macos_result()
+    result = _passing_stress_result(headless_macos=True)
     result[metric] = ""
 
     assert metric in checks.stress_contract_failures(result, cycles=1)
 
 
 def test_headless_macos_contract_rejects_claimed_unexecuted_worker_metrics():
-    result = _passing_headless_macos_result()
+    result = _passing_stress_result(headless_macos=True)
     result["active_3d_engine_close_safe"] = True
 
     assert "active_3d_engine_close_safe" in checks.stress_contract_failures(

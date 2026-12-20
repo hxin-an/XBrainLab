@@ -66,18 +66,10 @@ from XBrainLab.ui.interaction_outcome import InteractionOutcome
 
 @pytest.mark.parametrize("unexpected", [False, True])
 def test_failed_training_preparation_releases_real_service_and_exception_hook(
-    qapp, tmp_path, monkeypatch, unexpected
+    qapp, tmp_path, monkeypatch, unexpected, observe_services
 ) -> None:
-    services = []
-    get_service = capture_script.get_application_service
-
-    def observe_service(study):
-        service = get_service(study)
-        services.append(service)
-        return service
-
+    services = observe_services(capture_script)
     original_hook = capture_script.sys.excepthook
-    monkeypatch.setattr(capture_script, "get_application_service", observe_service)
     monkeypatch.setattr(capture_script, "collect_source_identity", lambda *_a, **_k: {})
     if unexpected:
 
@@ -108,8 +100,6 @@ def test_failed_training_preparation_releases_real_service_and_exception_hook(
         assert services and all(service.is_closed for service in services)
         assert capture_script.sys.excepthook is original_hook
     finally:
-        for service in services:
-            service.close()
         capture_script.sys.excepthook = original_hook
 
 

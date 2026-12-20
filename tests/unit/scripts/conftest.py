@@ -129,3 +129,24 @@ def offscreen_capture():
             return output
 
         yield run
+
+
+@pytest.fixture
+def observe_services(monkeypatch):
+    """Track actual factory results, keeping cleanup independent of test success."""
+    services = []
+
+    def watch(module):
+        factory = module.get_application_service
+
+        def observe(*args, **kwargs):
+            service = factory(*args, **kwargs)
+            services.append(service)
+            return service
+
+        monkeypatch.setattr(module, "get_application_service", observe)
+        return services
+
+    yield watch
+    for service in services:
+        service.close()

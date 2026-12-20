@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import TypedDict
 
 import pytest
 from PIL import Image
@@ -15,84 +14,34 @@ from scripts.validation.moabb_ui_evidence.contract import (
     require_build_output_path,
     validate_capture_manifest,
 )
-from tests.unit.scripts.moabb_inputs import DATASET_IDS, capture_stages, file_sha256
+from tests.unit.scripts.moabb_inputs import (
+    DATASET_IDS,
+    attach_execution,
+    capture_dataset,
+    file_sha256,
+)
 
 
-def _write_png(
-    path: Path,
-    color: tuple[int, int, int],
-    *,
-    relative_to: Path,
-) -> dict[str, object]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (96, 64), color).save(path)
-    return {
-        "path": path.relative_to(relative_to).as_posix(),
-        "sha256": file_sha256(path),
-        "size_bytes": path.stat().st_size,
-        "dimensions": [96, 64],
-        "format": "PNG",
-    }
-
-
-def _source_file(path: Path, content: bytes) -> dict[str, object]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(content)
-    digest = file_sha256(path)
-    return {
-        "path": str(path.resolve()),
-        "size_bytes": len(content),
-        "sha256": digest,
-        "expected_checksum": {"algorithm": "sha256", "value": digest},
-        "url": "https://example.test/source",
-    }
-
-
-class _DatasetRecord(TypedDict):
-    dataset_id: str
-    dataset_revision: str
-    exact_source: dict[str, object]
-    execution: dict[str, object]
-    stages: dict[str, dict[str, object]]
-    limitations: list[str]
-
-
-def _dataset_record(root: Path, dataset_id: str) -> _DatasetRecord:
-    dataset_dir = root / dataset_id
-    source = _source_file(dataset_dir / "source.edf", dataset_id.encode())
-    evidence_path = dataset_dir / "journey-evidence.json"
-    evidence_path.write_text('{"status":"completed"}\n', encoding="utf-8")
-
-    def shot(filename: str, color: tuple[int, int, int]):
-        return _write_png(dataset_dir / filename, color, relative_to=root)
-
-    return {
-        "dataset_id": dataset_id,
-        "dataset_revision": hashlib.sha256(dataset_id.encode()).hexdigest(),
-        "exact_source": {
-            "status": "verified",
-            "plan_id": "plan-123",
-            "files": [source],
-        },
-        "execution": {
-            "profile": "smoke",
-            "status": "completed",
-            "evidence_path": evidence_path.relative_to(root).as_posix(),
-            "evidence_sha256": file_sha256(evidence_path),
-            "quality_evidence_status": "pending",
-        },
-        "stages": capture_stages(
-            shot("import-review.png", (24, 80, 120)),
-            shot("evaluation.png", (80, 120, 24)),
-            shot("saliency.png", (120, 24, 80)),
-            sample_count=8,
-        ),
-        "limitations": [],
-    }
-
-
-def _records(root: Path) -> list[_DatasetRecord]:
-    return [_dataset_record(root, dataset_id) for dataset_id in DATASET_IDS]
+def _records(root: Path):
+    records = []
+    for dataset_id in DATASET_IDS:
+        path = root / dataset_id / "source.edf"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(dataset_id.encode())
+        digest = file_sha256(path)
+        source = {
+            "path": str(path.resolve()),
+            "size_bytes": path.stat().st_size,
+            "sha256": digest,
+            "expected_checksum": {"algorithm": "sha256", "value": digest},
+            "url": "https://example.test/source",
+        }
+        record = capture_dataset(
+            root, {"id": dataset_id}, source, sample_count=8, profile="smoke"
+        )
+        attach_execution(root, record, {"status": "completed"})
+        records.append(record)
+    return records
 
 
 def _manifest(records, *, dirty=False, source_at_start=None):

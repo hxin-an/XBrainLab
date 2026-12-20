@@ -4,6 +4,9 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
+from scripts.validation.moabb_ui_evidence import capture
 from scripts.validation.moabb_user_journeys.registry import (
     REPO_ROOT,
     load_registry,
@@ -62,7 +65,43 @@ def synthetic_training_dataset(root: Path, dataset_id: str) -> dict[str, Any]:
     return dataset
 
 
-def capture_stages(import_shot, evaluation_shot, saliency_shot, *, sample_count: int):
+def capture_dataset(root, dataset, source, *, sample_count, profile):
+    """Measure real fixture PNGs and use the capture script's dataset schema."""
+    target = root / dataset["id"]
+    target.mkdir(parents=True, exist_ok=True)
+
+    def shot(name, color):
+        path = target / name
+        Image.new("RGB", (96, 64), color).save(path)
+        return capture._screenshot_record(path, output_root=root)
+
+    record = capture._empty_dataset_record(
+        dataset, source_artifacts=[source], plan_id="plan-123", profile=profile
+    )
+    record["stages"] = _capture_stages(
+        shot("import-review.png", "#184f78"),
+        shot("evaluation.png", "#507818"),
+        shot("saliency.png", "#781850"),
+        sample_count=sample_count,
+    )
+    return record
+
+
+def attach_execution(root, record, journey):
+    """Hash the journey after it has been written to the capture directory."""
+    import json
+
+    path = root / record["dataset_id"] / "journey-evidence.json"
+    path.write_text(json.dumps(journey), encoding="utf-8")
+    record["execution"] = capture._execution_record(
+        journey,
+        evidence_path=path,
+        output_root=root,
+        profile=record["execution"]["profile"],
+    )
+
+
+def _capture_stages(import_shot, evaluation_shot, saliency_shot, *, sample_count: int):
     return {
         "import_review": {
             "status": "observed",

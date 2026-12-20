@@ -928,84 +928,35 @@ def test_precision_messages_project_backend_unavailable_actions_without_schemas(
     assert '"name": "select_model"' not in model_system
 
 
-def test_precision_first_turn_messages_use_the_product_context_projection() -> None:
-    """Precision scoring must retain required backend facts in the final input."""
-    registry = tool_catalog()
-    case = _precision_case("missing_bandpass_en")
-
-    messages = build_case_messages(case, registry)
-
+@pytest.mark.parametrize(
+    ("lookup", "case_id", "recovery"),
+    [
+        (_precision_case, "missing_bandpass_en", False),
+        (_target_case, "apply_bandpass_filter_01", False),
+        (_challenge_case, "missing_bandpass_bounds_01", False),
+        (_target_case, "apply_bandpass_filter_01", True),
+    ],
+)
+def test_first_turn_keeps_product_state_and_runtime_boundary(lookup, case_id, recovery):
+    case = lookup(case_id)
+    messages = build_case_messages(case, tool_catalog(), format_recovery=recovery)
     assert [message["role"] for message in messages] == ["system", "user"]
-    assert json.loads(messages[-1]["content"])["application_state"] == {
+    user = json.loads(messages[1]["content"])
+    assert user["application_state"] == {
         "workflow_stage": "data_loaded",
         "backend_generation": 1,
         "state_reliable": True,
         "raw_count": 1,
     }
-    assert json.loads(messages[-1]["content"])["current_user"] == {
-        "text": case.user_input,
-    }
-
-
-def test_positive_and_challenge_first_turns_use_product_context_and_boundary() -> None:
-    """Every first-turn family must retain the runtime state and role boundary."""
-    registry = tool_catalog()
-    positive = _target_case("apply_bandpass_filter_01")
-    challenge = _challenge_case("missing_bandpass_bounds_01")
+    assert user["current_user"] == {"text": case.user_input}
+    if recovery:
+        assert '"type":"runtime_context"' not in messages[1]["content"]
+        assert "FORMAT CORRECTION REQUIRED" in messages[0]["content"]
+        assert "Return one exact JSON decision envelope." not in messages[0]["content"]
     backend = LocalBackend(LLMConfig())
-
-    for case in (positive, challenge):
-        raw_messages = build_case_messages(case, registry)
-        processed_messages = backend._process_messages_for_template(raw_messages)
-
-        assert [message["role"] for message in raw_messages] == [
-            "system",
-            "user",
-        ]
-        assert json.loads(raw_messages[-1]["content"])["application_state"] == {
-            "workflow_stage": "data_loaded",
-            "backend_generation": 1,
-            "state_reliable": True,
-            "raw_count": 1,
-        }
-        assert [message["role"] for message in processed_messages] == [
-            "system",
-            "user",
-        ]
-        assert processed_messages == raw_messages
-
-
-def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -> None:
-    registry = tool_catalog()
-    case = _target_case("apply_bandpass_filter_01")
-
-    messages = build_case_messages(
-        case,
-        registry,
-        format_recovery=True,
-    )
-
-    assert [message["role"] for message in messages] == ["system", "user"]
-    assert json.loads(messages[-1]["content"])["application_state"] == {
-        "workflow_stage": "data_loaded",
-        "backend_generation": 1,
-        "state_reliable": True,
-        "raw_count": 1,
-    }
-    assert '"type":"runtime_context"' not in messages[1]["content"]
-    assert "FORMAT CORRECTION REQUIRED" in messages[0]["content"]
-    assert "Return one exact JSON decision envelope." not in messages[0]["content"]
-    assert json.loads(messages[-1]["content"])["current_user"] == {
-        "text": case.user_input,
-    }
-    processed_messages = LocalBackend(LLMConfig())._process_messages_for_template(
-        messages
-    )
-    assert [message["role"] for message in processed_messages] == [
-        "system",
-        "user",
-    ]
-    assert processed_messages == messages
+    processed = backend._process_messages_for_template(messages)
+    assert [message["role"] for message in processed] == ["system", "user"]
+    assert processed == messages
 
 
 def test_positive_score_classifies_legal_reply_as_wrong_tool_selection() -> None:
