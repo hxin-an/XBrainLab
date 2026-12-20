@@ -231,7 +231,8 @@ def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
     old_revision = preprocess._last_application_revision
     previous = main_window.dataset_panel._application_render_ledger
 
-    main_window.study._application_service = None
+    original_service.close()
+    assert original_service.is_closed
     replacement_renderer = main_window._ensure_application_publication_renderer()
 
     assert replacement_renderer is not None

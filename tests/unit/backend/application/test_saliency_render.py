@@ -13,6 +13,7 @@ from tests.unit.backend.application.analysis_data import (
     saliency_publisher,
     saved_saliency_holder,
 )
+from tests.unit.backend.training.plan_fixtures import prediction_record
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.saliency_render import (
     SaliencyCrossFoldIdentity,
@@ -38,97 +39,60 @@ from XBrainLab.backend.training.training_plan import to_holder
 
 
 class _EpochData:
-    def __init__(self) -> None:
+    def __init__(self, labels, channels, samples, positions=()):
         self.label_map = {769: "Left", 770: "Right"}
         self.event_id = {"Left": 769, "Right": 770}
         self.tmin = -0.2
+        self.label = np.array(labels)
+        self.channels = channels
+        self.positions = positions
+        self.data = np.broadcast_to(
+            np.arange(1, len(labels) + 1, dtype=np.float32)[:, None, None],
+            (len(labels), len(channels), samples),
+        ).copy()
 
-    def get_channel_names(self) -> list[str]:
-        return ["C3", "C4"]
+    def get_channel_names(self):
+        return list(self.channels)
 
-    def get_montage_position(self) -> list[tuple[float, float, float]]:
-        return [(-0.04, 0.0, 0.08), (0.04, 0.0, 0.08)]
+    def get_montage_position(self):
+        return list(self.positions)
 
-    def get_model_args(self) -> dict[str, float]:
-        return {"sfreq": 128.0}
+    def get_model_args(self):
+        return {
+            "sfreq": 128.0,
+            "samples": self.data.shape[2],
+            "channels": len(self.channels),
+            "n_classes": 2,
+        }
 
-
-class _EpochDataWithPartialBidsGeometry(_EpochData):
-    def get_channel_names(self) -> list[str]:
-        return ["C3", "C4", "Cz", "EOG"]
-
-    def get_montage_position(self) -> list[tuple[float, float, float]]:
-        return []
-
-
-class _EpochDataWithManualGeometry(_EpochData):
-    def __init__(
-        self,
-        positions: tuple[tuple[float, float, float], ...],
-    ) -> None:
-        super().__init__()
-        self._positions = positions
-
-    def get_channel_names(self) -> list[str]:
-        return ["C3", "C4", "Cz", "Pz"]
-
-    def get_montage_position(self) -> list[tuple[float, float, float]]:
-        return list(self._positions)
+    def get_label_list(self):
+        return self.label
 
 
-class _Record:
-    def __init__(
-        self,
-        values: tuple[np.ndarray, np.ndarray],
-        *,
-        split: str = "test",
-        labels: tuple[int, ...] = (0, 1),
-    ) -> None:
-        self.evaluation_split = split
-        self.label = np.asarray(labels)
-        self.output = np.ones((len(labels), 2), dtype=np.float32)
-        self.gradient = {0: values[0], 1: values[1]}
-        self.gradient_input = {}
-        self.smoothgrad = {}
-        self.smoothgrad_sq = {}
-        self.vargrad = {}
-        self.saliency_method_parameters = {"Gradient": {}}
-        self.saliency_context = SimpleNamespace(epoch_data_fingerprint="epoch-data")
-        self._expected_producer: object | None = None
-        self.validation_calls = 0
+class _FoldRecord(EvalRecord):
+    validation_calls = 0
 
     def validate_sealed_saliency_render_snapshot(
-        self,
-        _epoch_data: object,
-        *,
-        producer_identity: object,
-    ) -> object:
+        self, epoch_data, *, producer_identity
+    ):
         self.validation_calls += 1
-        assert producer_identity == self._expected_producer
-        return SimpleNamespace(
-            class_map=((769, "Left"), (770, "Right")),
-            channel_names=("C3", "C4"),
-            sampling_frequency_hz=128.0,
-            epoch_start_seconds=-0.2,
-            epoch_end_seconds=0.8,
-            epoch_sample_count=3,
-            montage_fingerprint="montage",
-            epoch_data_fingerprint="epoch-data",
+        return super().validate_sealed_saliency_render_snapshot(
+            epoch_data, producer_identity=producer_identity
         )
 
 
 class _Run:
-    def __init__(self, record: _Record, *, repeat: int = 0) -> None:
+    def __init__(self, record: EvalRecord, *, repeat: int = 0) -> None:
         self.record = record
         self.repeat = repeat
         self.eval_record = record
         self.evaluation_records = {record.evaluation_split: record}
         self.dataset: object | None = None
 
-    def get_saliency_eval_record(self) -> _Record:
+    def get_saliency_eval_record(self) -> EvalRecord:
         return self.record
 
-    def get_evaluation_record_for_split(self, split: str) -> _Record | None:
+    def get_evaluation_record_for_split(self, split: str) -> EvalRecord | None:
         return self.record if self.record.evaluation_split == split else None
 
     def is_finished(self) -> bool:
@@ -144,21 +108,27 @@ class _Holder:
         *,
         plan_index: int,
         test_mask: tuple[bool, ...],
-        cross_validation_cohort_id: str = "cohort-1",
-        training_round_id: str | None = None,
     ) -> None:
         self.dataset = SimpleNamespace(
             epoch_data=epoch_data,
             config=config,
-            cross_validation_cohort_id=cross_validation_cohort_id,
+            cross_validation_cohort_id="cohort-1",
             get_epoch_data=lambda: epoch_data,
             test_mask=np.asarray(test_mask),
         )
         self._run = run
         run.dataset = self.dataset
         self._plan_index = plan_index
-        if training_round_id is not None:
-            self.training_round_id = training_round_id
+        split = run.record.evaluation_split
+        if split == "validation":
+            self.dataset.val_mask = self.dataset.test_mask
+            self.dataset.test_mask = np.zeros_like(self.dataset.val_mask)
+        producer = self.build_saliency_producer_identity(
+            run,
+            evaluation_split=split,
+            sealed_epoch_data_fingerprint=fingerprint_saliency_epoch_data(epoch_data),
+        )
+        run.record.bind_saliency_context(epoch_data, producer_identity=producer)
 
     def get_plans(self) -> list[_Run]:
         return [self._run]
@@ -172,70 +142,89 @@ class _Holder:
         *,
         evaluation_split: str,
         sealed_epoch_data_fingerprint: str | None = None,
-    ) -> tuple[int, int, str]:
-        assert sealed_epoch_data_fingerprint == "epoch-data"
-        producer = (self._plan_index, run.repeat, evaluation_split)
-        run.record._expected_producer = producer
-        return producer
+    ) -> SaliencyProducerIdentity:
+        mask = (
+            self.dataset.test_mask
+            if evaluation_split == "test"
+            else self.dataset.val_mask
+        )
+        return SaliencyProducerIdentity.from_components(
+            dataset={"epoch_data_fingerprint": sealed_epoch_data_fingerprint},
+            split={
+                "mask": fingerprint_saliency_split_mask(mask),
+                "evaluation_split": evaluation_split,
+            },
+            run={"repeat": run.repeat},
+            model={"fold": self._plan_index},
+        )
 
 
 def _fold_holders(
     *,
     second_split: str = "test",
     second_repeat: int = 0,
+    smoothgrad: bool = False,
+    subjects: tuple[int, ...] | None = None,
 ) -> tuple[_Holder, _Holder]:
-    epoch_data = _EpochData()
+    epoch_data = _EpochData([0, 0, 1, 0, 1], ["C3"], 3, [(-0.04, 0.0, 0.08)])
+    if subjects is not None:
+        epoch_data.get_subject_list = lambda: np.array(subjects)
+        epoch_data.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
     config = SimpleNamespace(is_cross_validation=True)
-    first = _Record(
-        (
-            np.array([[[1.0, 1.0, 1.0]], [[3.0, 3.0, 3.0]]]),
-            np.array([[[4.0, 4.0, 4.0]]]),
-        ),
-        labels=(0, 0, 1),
-    )
-    second = _Record(
-        (
-            np.array([[[10.0, 10.0, 10.0]]]),
-            np.array([[[20.0, 20.0, 20.0]]]),
-        ),
-        split=second_split,
-        labels=(0, 1),
-    )
-    return (
-        _Holder(
+    values = np.array([1.0, 3.0, 4.0, 10.0, 20.0])[:, None, None]
+    gradients = np.repeat(values, 3, axis=2)
+
+    def fold(index, split, repeat):
+        mask = np.array([0, 0, 0, 1, 1]) == index
+        labels = epoch_data.label[mask]
+        maps = {i: gradients[mask][labels == i] for i in (0, 1)}
+        parameters = {"Gradient": {}}
+        if smoothgrad:
+            parameters["SmoothGrad"] = {
+                "nt_samples": 2 + index,
+                "nt_samples_batch_size": None,
+                "stdevs": 0.1,
+            }
+        record = _FoldRecord(
+            label=labels,
+            output=np.eye(2)[labels],
+            gradient=maps,
+            gradient_input={},
+            smoothgrad=maps if smoothgrad else {},
+            smoothgrad_sq={},
+            vargrad={},
+            evaluation_split=split,
+            saliency_method_parameters=parameters,
+            saliency_noise_seeds={"SmoothGrad": 0} if smoothgrad else {},
+        )
+        return _Holder(
             epoch_data,
             config,
-            _Run(first),
-            plan_index=0,
-            test_mask=(True, True, True, False, False),
-        ),
-        _Holder(
-            epoch_data,
-            config,
-            _Run(second, repeat=second_repeat),
-            plan_index=1,
-            test_mask=(False, False, False, True, True),
-        ),
-    )
+            _Run(record, repeat=repeat),
+            plan_index=index,
+            test_mask=tuple(mask),
+        )
+
+    return fold(0, "test", 0), fold(1, second_split, second_repeat)
 
 
 def _geometry_holder(
     epoch_data: _EpochData, values: tuple[np.ndarray, np.ndarray] | None = None
 ) -> _Holder:
-    record = _Record(
-        values
-        if values is not None
-        else (
+    if values is None:
+        values = (
             np.ones((1, 4, 4), dtype=np.float32),
             np.full((1, 4, 4), 2.0, dtype=np.float32),
         )
-    )
+    record = prediction_record(epoch_data.label, np.eye(2), split="test")
+    record.gradient = dict(enumerate(values))
+    record.saliency_method_parameters = {"Gradient": {}}
     return _Holder(
         epoch_data,
         SimpleNamespace(is_cross_validation=False),
         _Run(record),
         plan_index=0,
-        test_mask=(True,),
+        test_mask=(True, True),
     )
 
 
@@ -244,7 +233,7 @@ def _manual_geometry_publisher(
     *,
     values: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[SaliencyRenderPublisher, SaliencyRunIdentity]:
-    epoch_data = _EpochDataWithManualGeometry(positions)
+    epoch_data = _EpochData([0, 1], ["C3", "C4", "Cz", "Pz"], 4, positions)
     holder = _geometry_holder(epoch_data, values)
     publisher = saliency_publisher((holder,))
     return publisher, SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
@@ -328,16 +317,7 @@ def test_cross_fold_choices_require_matching_verified_runs_and_split() -> None:
 def test_cross_fold_choices_exclude_only_retained_methods_with_differing_parameters() -> (
     None
 ):
-    holders = _fold_holders()
-    for holder, nt_samples in zip(holders, (2, 3), strict=True):
-        record = holder.get_plans()[0].record
-        record.smoothgrad = dict(record.gradient)
-        record.saliency_method_parameters["SmoothGrad"] = {
-            "nt_samples": nt_samples,
-            "nt_samples_batch_size": None,
-            "stdevs": 0.1,
-        }
-
+    holders = _fold_holders(smoothgrad=True)
     assert _only_saliency_choice(holders).methods == ("Gradient",)
 
 
@@ -372,7 +352,7 @@ def test_cross_fold_saliency_keeps_appended_training_rounds_separate() -> None:
 
 
 def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
-    holder = _geometry_holder(_EpochDataWithPartialBidsGeometry())
+    holder = _geometry_holder(_EpochData([0, 1], ["C3", "C4", "Cz", "EOG"], 4))
     montage = SimpleNamespace(
         source="bids",
         channel_names=("C3", "C4", "Cz"),
@@ -474,6 +454,7 @@ def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> N
     render = publisher.publish(request)
 
     left = render.data.saliency_by_class[0]
+    assert render.data.channel_names == ("C3",)
     assert left.shape == (3, 1, 3)
     np.testing.assert_allclose(left[:, 0, 0], [1.0, 3.0, 10.0])
     assert float(left.mean()) == pytest.approx(14.0 / 3.0)
@@ -504,6 +485,18 @@ def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> N
     assert float(holders[1]._run.record.gradient[1].max()) == 20.0
 
 
+def test_cross_fold_rejects_replaced_second_producer():
+    holders = _fold_holders()
+    choice = _only_saliency_choice(holders)
+    holders[1]._plan_index = 0
+    assert not any(choice for _, choice in visualization_cross_fold_choices(holders))
+    with pytest.raises(PreconditionError) as stale:
+        saliency_publisher(holders).publish(
+            SaliencyRenderRequest(4, choice.identity, "Gradient")
+        )
+    assert stale.value.diagnostics["saliency_render_stale"]
+
+
 def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     holders = _fold_holders()
     choice = _only_saliency_choice(holders)
@@ -519,6 +512,20 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     )
 
     assert [holder._run.record.validation_calls for holder in holders] == [1, 1]
+
+
+def _replacement_record(record):
+    return EvalRecord(
+        label=record.label,
+        output=record.output,
+        gradient={0: record.gradient[0] * 99, 1: record.gradient[1]},
+        gradient_input={},
+        smoothgrad={},
+        smoothgrad_sq={},
+        vargrad={},
+        evaluation_split="test",
+        saliency_context=record.saliency_context,
+    )
 
 
 @pytest.mark.parametrize(
@@ -553,8 +560,7 @@ def test_render_checks_only_selected_targets_at_same_generation(
             elif target == "unselected":
                 holders[1] = copy(holders[1])
             else:
-                run.record = deepcopy(original)
-                run.record.gradient[0] *= 99
+                run.record = _replacement_record(original)
         return TrainingReadBoundary.no_trainer()
 
     monkeypatch.setattr(publisher, "_capture_training_boundary", read_boundary)
@@ -576,11 +582,12 @@ def test_cross_fold_uses_admitted_test_sidecar_instead_of_primary(
     holders = _fold_holders()
     identity = _only_saliency_choice(holders).identity
     run = holders[0]._run
-    primary = deepcopy(run.record)
-    primary.gradient[0] *= 99
+    primary = _replacement_record(run.record)
     monkeypatch.setattr(run, "get_saliency_eval_record", lambda: primary)
     if not test_has_saliency:
-        run.record.gradient.clear()
+        run.record = prediction_record(
+            run.record.label, run.record.output, split="test"
+        )
     ((_, summary),) = visualization_cross_fold_choices(holders)
     publisher = saliency_publisher(holders)
     request = SaliencyRenderRequest(4, identity, "Gradient")
@@ -717,21 +724,10 @@ def test_normalized_render_publication_preserves_source_and_global_scale() -> No
 
 
 class _SubjectEpochData(_EpochData):
-    def __init__(self):
-        super().__init__()
-        self.label = np.array([0, 1, 1, 0, 0, 1, 1])
+    def __init__(self, channels=("C3", "C4"), samples=3):
+        super().__init__([0, 1, 1, 0, 0, 1, 1], channels, samples)
         self.subject = np.array([10, 20, 10, 20, 10, 20, 30])
         self.subject_map = {10: "Alice", 20: "Bob", 30: "Not evaluated"}
-        self.data = np.broadcast_to(
-            np.arange(1.0, 8.0, dtype=np.float32)[:, None, None], (7, 2, 3)
-        ).copy()
-        self.sfreq = 128.0
-
-    def get_model_args(self) -> dict[str, float]:
-        return {"sfreq": self.sfreq, "samples": 3, "channels": 2, "n_classes": 2}
-
-    def get_label_list(self):
-        return self.label
 
     def get_subject_list(self):
         return self.subject
@@ -744,25 +740,26 @@ _SUBJECT_MASK = (True, False, True, True, True, True, False)
 
 
 def _subject_publisher(*, split="test"):
-    record = _Record(
-        (
-            np.array([1.0, 30.0, 4.0])[:, None, None],
-            np.array([2.0, 50.0])[:, None, None],
-        ),
-        split=split,
-        labels=(0, 1, 0, 0, 1),
-    )
+    epoch = _SubjectEpochData(("C3",), 1)
+    labels = epoch.label[np.array(_SUBJECT_MASK)]
+    record = prediction_record(labels, np.eye(2)[labels], split=split)
+    record.gradient = {
+        0: np.array([1.0, 30.0, 4.0])[:, None, None],
+        1: np.array([2.0, 50.0])[:, None, None],
+    }
+    record.saliency_method_parameters = {"Gradient": {}}
     holder = _Holder(
-        _SubjectEpochData(),
+        epoch,
         SimpleNamespace(is_cross_validation=False),
         _Run(record),
         plan_index=0,
         test_mask=_SUBJECT_MASK,
     )
-    if split == "validation":
-        holder.dataset.val_mask = holder.dataset.test_mask
-        holder.dataset.test_mask = np.zeros(len(_SUBJECT_MASK), dtype=bool)
-    return saliency_publisher((holder,)), holder, record
+    # Keep the saved producer fixed to isolate subject mapping from live mask admission.
+    saved = saved_saliency_holder(
+        holder.dataset, record, record.saliency_context.producer_identity
+    )
+    return saliency_publisher((saved,)), holder, record
 
 
 def _subject_request(subject_id=None, **kwargs):
@@ -816,9 +813,10 @@ def test_subject_normalization_uses_filtered_values_and_preserves_metadata():
     "keys",
     [("0", "1"), ("769", "770"), (np.int64(769), np.int64(770)), ("Left", "Right")],
 )
-def test_subject_uses_saved_keys_in_model_order(keys):
+def test_subject_uses_saved_keys_in_model_order(keys, monkeypatch):
     publisher, _, record = _subject_publisher()
-    record.gradient = {keys[i]: record.gradient[i] for i in (1, 0)}
+    legacy = {keys[i]: record.gradient[i] for i in (1, 0)}
+    monkeypatch.setattr(EvalRecord, "gradient", property(lambda _: legacy))
     data = publisher.publish(_subject_request(10)).data
     np.testing.assert_array_equal(data.saliency_by_class[keys[0]][:, 0, 0], [1.0, 4.0])
     np.testing.assert_array_equal(data.saliency_by_class[keys[1]][:, 0, 0], [2.0])
@@ -835,7 +833,9 @@ def test_subject_outside_evaluated_split_is_rejected(subject_id):
     "corruption", ["labels", "length", "class_rows", "mask", "subject_map"]
 )
 @pytest.mark.parametrize("subject_id", [None, 10])
-def test_subject_render_rejects_inconsistent_mapping(corruption, subject_id):
+def test_subject_render_rejects_inconsistent_mapping(
+    corruption, subject_id, monkeypatch
+):
     publisher, holder, record = _subject_publisher()
     epoch = holder.dataset.epoch_data
     if corruption == "labels":
@@ -843,7 +843,8 @@ def test_subject_render_rejects_inconsistent_mapping(corruption, subject_id):
     elif corruption == "length":
         epoch.subject = epoch.subject[:-1]
     elif corruption == "class_rows":
-        record.gradient[0] = record.gradient[0][:-1]
+        incomplete = {**record.gradient, 0: record.gradient[0][:-1]}
+        monkeypatch.setattr(EvalRecord, "gradient", property(lambda _: incomplete))
     elif corruption == "mask":
         holder.dataset.test_mask = holder.dataset.test_mask.astype(int)
     else:
@@ -853,11 +854,7 @@ def test_subject_render_rejects_inconsistent_mapping(corruption, subject_id):
 
 
 def test_subject_cross_fold_pools_only_selected_trials_in_fold_order():
-    holders = _fold_holders()
-    epoch = holders[0].dataset.epoch_data
-    epoch.get_subject_list = lambda: np.array([10, 20, 10, 10, 20])
-    epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
-    epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
+    holders = _fold_holders(subjects=(10, 20, 10, 10, 20))
     publisher = saliency_publisher(holders)
     choice = _only_saliency_choice(holders)
     request = replace(_subject_request(10), run=choice.identity)
@@ -969,11 +966,7 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
 
 
 def test_subject_cross_fold_accepts_subject_missing_from_one_admitted_fold():
-    holders = _fold_holders()
-    epoch = holders[0].dataset.epoch_data
-    epoch.get_subject_list = lambda: np.array([10, 10, 10, 20, 20])
-    epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
-    epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
+    holders = _fold_holders(subjects=(10, 10, 10, 20, 20))
     publisher = saliency_publisher(holders)
     choice = _only_saliency_choice(holders)
     result = publisher.publish(replace(_subject_request(10), run=choice.identity)).data

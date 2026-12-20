@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from dataclasses import replace
+from unittest.mock import call, patch
 
 import numpy as np
-from PyQt6.QtWidgets import QApplication, QDoubleSpinBox, QLabel, QWidget
+from PyQt6.QtWidgets import QApplication, QDoubleSpinBox, QLabel
 
-from tests.unit.ui.visualization.render_view_spy import NativeInteractor
-from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
+from tests.unit.ui.visualization.render_view_spy import RecordingInteractor, scalp_data
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import Saliency3D
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
@@ -39,42 +37,42 @@ def test_initial_3d_prompt_uses_warning_color(qtbot, monkeypatch) -> None:
     assert "color: " + Theme.WARNING in prompt.styleSheet()
 
 
-def test_3d_scene_has_no_overlay_slider_and_accepts_epoch_time_seconds() -> None:
-    saliency = Saliency3D.__new__(Saliency3D)
-    saliency_any = cast(Any, saliency)
-    engine = _ready_time_scene(np.array([-0.2, -0.1, 0.0])).engine
-    engine.saliency = np.zeros((3, 3))
-    engine.saliency_cap = object()
-    engine.brain_scaled = object()
-    engine.scalar_bar_range = [0.0, 1.0]
-    plotter = MagicMock(renderer=None)
-    update = MagicMock()
-    saliency_any.engine = engine
-    saliency_any.plotter = plotter
-    saliency_any.show_electrodes = True
-    saliency_any.show_head = True
-    saliency_any.chs = []
-    saliency_any.cmap = "coolwarm"
-    saliency_any.param = {"sample_index": 0}
-    saliency_any.update = update
-    saliency.get_3d_head_plot()
+def _prepare(tmin, sfreq, samples):
+    data = replace(
+        scalp_data(),
+        tmin=tmin,
+        sfreq=sfreq,
+        saliency_by_class={0: np.tile(np.arange(1.0, samples + 1), (1, 3, 1))},
+    )
+    return Saliency3D.prepare_engine(data, 0)
 
-    plotter.add_camera_orientation_widget.assert_not_called()
-    plotter.add_slider_widget.assert_not_called()
-    plotter.add_scalar_bar.assert_called_once()
-    args, kwargs = plotter.add_scalar_bar.call_args
+
+def test_3d_scene_has_no_overlay_slider_and_accepts_epoch_time_seconds(
+    qtbot, local_saliency_meshes
+) -> None:
+    engine, channels = _prepare(-0.2, 10.0, 3)
+    plotter = RecordingInteractor(None)
+    qtbot.addWidget(plotter)
+    scene = Saliency3D(
+        plotter=plotter, prepared_engine=engine, prepared_channel_count=channels
+    )
+    with patch.object(plotter, "add_scalar_bar", wraps=plotter.add_scalar_bar) as bar:
+        scene.get_3d_head_plot()
+
+    assert scene._orientation_widget is None
+    bar.assert_called_once()
+    args, kwargs = bar.call_args
     assert args == ("saliency",)
     assert kwargs["position_x"] == 0.1
     assert kwargs["width"] == 0.8
     assert kwargs["position_x"] + kwargs["width"] / 2 == 0.5
 
-    with patch.object(
-        engine, "sample_index_for_time", wraps=engine.sample_index_for_time
-    ) as lookup:
-        saliency._set_time_seconds(-0.04)
-    lookup.assert_called_once_with(-0.04)
-    assert saliency.param["sample_index"] == 2
-    update.assert_called_once_with()
+    np.testing.assert_allclose(engine.saliency_cap["scalars"], 1.0)
+    with patch.object(engine, "update_scalars", wraps=engine.update_scalars) as update:
+        scene._set_time_seconds(-0.04)
+    update.assert_called_once_with(2)
+    assert scene.param["sample_index"] == 2
+    np.testing.assert_allclose(engine.saliency_cap["scalars"], 3.0)
 
 
 def test_epoch_time_controls_fill_available_width_at_wide_and_narrow_widths(
@@ -102,20 +100,26 @@ def test_epoch_time_controls_fill_available_width_at_wide_and_narrow_widths(
         assert widget.time_slider.width() >= width - 280
 
 
-def _ready_time_scene(time_axis):
-    engine = Saliency3DEngine.__new__(Saliency3DEngine)
-    engine.time_axis_seconds = time_axis
-    times = []
-    return SimpleNamespace(engine=engine, times=times, _set_time_seconds=times.append)
+def _install_scene(widget, *, tmin=-0.25, sfreq=8.0, samples=4):
+    engine, channels = _prepare(tmin, sfreq, samples)
+    if widget.plotter_widget is None:
+        widget.plotter_widget = RecordingInteractor(widget.plot_container)
+        widget.plot_layout.addWidget(widget.plotter_widget)
+    widget._do_3d_plot_if_alive(
+        widget.active_render_generation,
+        widget.plotter_widget,
+        prepared_engine=engine,
+        prepared_channel_count=channels,
+    )
+    assert widget._saliency_scene.engine is engine
+    return engine
 
 
-def test_epoch_time_spin_tracks_slider_and_nearest_sample(qtbot, monkeypatch) -> None:
+def test_epoch_time_spin_tracks_slider_and_nearest_sample(
+    qtbot, monkeypatch, local_saliency_meshes
+) -> None:
     widget = _new_widget(qtbot, monkeypatch)
-    scene = _ready_time_scene(np.array([-0.25, -0.125, 0.0, 0.125]))
-
-    widget._saliency_scene = scene
-    widget._configure_epoch_time_controls()
-    widget.scene_controls.show()
+    engine = _install_scene(widget)
     widget.resize(900, 600)
     widget.show()
     QApplication.processEvents()
@@ -130,31 +134,26 @@ def test_epoch_time_spin_tracks_slider_and_nearest_sample(qtbot, monkeypatch) ->
     assert spin.decimals() == 3
     assert spin.value() == -0.25
 
-    widget.time_slider.setValue(700)
+    with patch.object(engine, "update_scalars", wraps=engine.update_scalars) as update:
+        widget.time_slider.setValue(700)
+        np.testing.assert_allclose(engine.saliency_cap["scalars"], 3.0)
+        assert spin.value() == 0.0
+        spin.setValue(-0.13)
 
-    assert scene.times == [0.0]
-    assert spin.value() == 0.0
-
-    scene.times.clear()
-    spin.setValue(-0.13)
-
-    assert scene.times == [-0.125]
+    assert update.call_args_list == [call(2), call(1)]
+    np.testing.assert_allclose(engine.saliency_cap["scalars"], 2.0)
     assert spin.value() == -0.125
 
 
 def test_epoch_time_controls_reset_for_replaced_or_single_sample_scene(
     qtbot,
     monkeypatch,
+    local_saliency_meshes,
 ) -> None:
     widget = _new_widget(qtbot, monkeypatch)
-    first_scene = _ready_time_scene(np.array([-0.25, -0.125, 0.0, 0.125]))
-    single_sample_scene = _ready_time_scene(np.array([-0.75]))
-
-    widget._saliency_scene = first_scene
-    widget._configure_epoch_time_controls()
+    _install_scene(widget)
     widget.epoch_time_spin.setValue(0.125)
-    widget._saliency_scene = single_sample_scene
-    widget._configure_epoch_time_controls()
+    _install_scene(widget, tmin=-0.75, samples=1)
 
     assert widget.epoch_time_spin.minimum() == -0.75
     assert widget.epoch_time_spin.maximum() == -0.75
@@ -164,50 +163,30 @@ def test_epoch_time_controls_reset_for_replaced_or_single_sample_scene(
 
 
 def test_epoch_time_spin_changes_only_the_existing_scene_time(
-    qtbot, monkeypatch
+    qtbot, monkeypatch, local_saliency_meshes
 ) -> None:
     widget = _new_widget(qtbot, monkeypatch)
-    scene = _ready_time_scene(np.array([-0.25, -0.125, 0.0, 0.125]))
-    widget._saliency_scene = scene
-    widget._configure_epoch_time_controls()
-    plotter = NativeInteractor(widget)
-
-    widget.epoch_time_spin.setValue(0.125)
-
-    assert scene.times == [0.125]
+    engine = _install_scene(widget)
+    scene = widget._saliency_scene
+    with (
+        patch.object(widget.plotter_widget, "reset_camera", create=True) as reset,
+        patch.object(engine, "update_scalars", wraps=engine.update_scalars) as update,
+    ):
+        widget.epoch_time_spin.setValue(0.125)
+    update.assert_called_once_with(3)
+    reset.assert_not_called()
+    assert widget._saliency_scene is scene
+    np.testing.assert_allclose(engine.saliency_cap["scalars"], 4.0)
     assert widget._engine_worker is None
-    assert not plotter.camera_resets
 
 
 def test_completed_3d_scene_resets_time_controls_from_its_engine(
     qtbot,
     monkeypatch,
+    local_saliency_meshes,
 ) -> None:
     widget = _new_widget(qtbot, monkeypatch)
-    scene = _ready_time_scene(np.array([-0.75, -0.5, -0.25]))
-    widget.plotter_widget = QWidget()
-
-    class SceneWithTimedEngine:
-        def __init__(self, *_args, **_kwargs) -> None:
-            self.engine = scene.engine
-
-        def get_3d_head_plot(self) -> None:
-            pass
-
-        def _set_time_seconds(self, value: float) -> None:
-            scene._set_time_seconds(value)
-
-    with patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
-        SceneWithTimedEngine,
-    ):
-        widget._do_3d_plot_if_alive(
-            widget.active_render_generation,
-            widget.plotter_widget,
-            prepared_engine=scene.engine,
-            prepared_channel_count=2,
-        )
-
+    _install_scene(widget, tmin=-0.75, sfreq=4.0, samples=3)
     assert widget.scene_controls.isHidden() is False
     assert widget.epoch_time_spin.minimum() == -0.75
     assert widget.epoch_time_spin.maximum() == -0.25

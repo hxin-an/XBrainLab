@@ -623,7 +623,8 @@ def test_plan_publication_pools_strided_predictions_in_promoted_immutable_storag
 
 
 def test_cross_fold_publication_pools_predictions_and_recomputes_metrics() -> None:
-    epoch_data = _EpochData()
+    epoch_data = _EpochData(shape=(6, 2, 4))
+    epoch_data.get_label_list = lambda: np.array([0, 0, 0, 0, 1, 1])
     config = SimpleNamespace(is_cross_validation=True)
     first_dataset = _Dataset(
         epoch_data=epoch_data,
@@ -789,7 +790,7 @@ def test_cross_fold_publication_requires_the_split_in_every_finished_run() -> No
 
 
 def _single_sample_folds(held_out):
-    epoch_data = _EpochData()
+    epoch_data = _EpochData(shape=(len(held_out), 2, 4))
     config = SimpleNamespace(is_cross_validation=True)
     plans = []
     for index in held_out:

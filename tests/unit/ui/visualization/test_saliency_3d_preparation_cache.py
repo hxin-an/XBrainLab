@@ -12,7 +12,7 @@ import pyvistaqt
 from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtWidgets import QWidget
 
-from tests.unit.ui.visualization.render_view_spy import method_coverage
+from tests.unit.ui.visualization.render_view_spy import method_coverage, scalp_data
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -150,20 +150,23 @@ def test_prepared_engine_cache_reuses_exact_toggle_requests(
 
 
 def test_prepared_engine_cache_does_not_own_full_publication_payloads(
-    widget: Saliency3DPlotWidget, prepared, rendered
+    widget: Saliency3DPlotWidget, local_saliency_meshes, rendered
 ) -> None:
     publication_refs = []
     data_refs = []
     payload_refs = []
     for generation in range(1, widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES + 1):
-        publication = _publication(generation=generation)
+        publication = replace(_publication(generation=generation), data=scalp_data())
         publication_refs.append(weakref.ref(publication))
         data_refs.append(weakref.ref(publication.data))
         payload_refs.append(weakref.ref(publication.data.saliency_by_class[0]))
         widget.update_plot(publication, False)
 
     widget.update_plot(publication, False)
-    assert len(prepared) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
+    assert (
+        len(widget._prepared_engine_cache) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
+    )
+    assert len(rendered) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
     del publication
     # Qt defers disposal of disconnected Python signal proxies.
     gc.collect()

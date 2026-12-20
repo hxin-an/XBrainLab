@@ -247,6 +247,13 @@ def _service(
     )
 
 
+def _assert_split_restored(service: TrainingCommandService) -> None:
+    generation = cast(MagicMock, service._dataset_generation())
+    [commit] = generation.commit_prepared_split.call_args_list
+    [restore] = generation.restore_committed_candidate.call_args_list
+    assert restore.args[0] is commit.args[0]
+
+
 def _class_weighting_option(
     *,
     mode: ClassWeightMode,
@@ -573,6 +580,7 @@ def test_training_start_rechecks_fold_coverage_and_class_map_before_handoff(
     assert training.start_count == 0
     assert raised.value.error_type is ErrorType.PRECONDITION
     assert raised.value.diagnostics["split_rollback"] is True
+    _assert_split_restored(service)
 
 
 def test_training_service_forwards_only_typed_edited_recommendation_fields() -> None:
@@ -1118,6 +1126,7 @@ def test_training_service_rejects_missing_terminal_handoff_generation() -> None:
     with pytest.raises(ApplicationError, match="handoff generation") as raised:
         service.handle_train(TrainCommand())
     assert raised.value.diagnostics["split_rollback"] is True
+    _assert_split_restored(service)
 
 
 @pytest.mark.parametrize(
