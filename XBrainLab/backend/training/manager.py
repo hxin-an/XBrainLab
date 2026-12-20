@@ -363,27 +363,31 @@ class TrainingManager:
             generation = self._saliency_request_sequence + 1
             status = (
                 replace(replacement.saliency_status, generation=generation)
-                if replacement
+                if replacement is not None
                 else PostTrainingSaliencyStatus.idle(generation=generation)
             )
-            self._model_holder = replacement.model if replacement else None
-            self._training_option = replacement.option if replacement else None
-            self.trainer = replacement.trainer if replacement else None
-            self.saliency_params = replacement.saliency_params if replacement else None
-            self._post_training_saliency_status = status
+            self._install_study_training_locked(replacement, status)
             try:
                 yield previous
             except BaseException:
-                self._model_holder = previous.model
-                self._training_option = previous.option
-                self.trainer = previous.trainer
-                self.saliency_params = previous.saliency_params
-                self._post_training_saliency_status = previous.saliency_status
+                self._install_study_training_locked(previous, previous.saliency_status)
                 raise
             # Each service keeps its own observers and monotonic notification ledger.
             self._saliency_request_sequence = generation
             self._saliency_cancellation_epoch += 1
             self._saliency_job_owner = None
+
+    def _install_study_training_locked(
+        self,
+        training: CompletedStudyTraining | None,
+        status: PostTrainingSaliencyStatus,
+    ) -> None:
+        """Swap the same result references on adoption and rollback."""
+        self._model_holder = training.model if training else None
+        self._training_option = training.option if training else None
+        self.trainer = training.trainer if training else None
+        self.saliency_params = training.saliency_params if training else None
+        self._post_training_saliency_status = status
 
     def apply_configuration(
         self,
@@ -467,10 +471,7 @@ class TrainingManager:
                     lease.trainer.add_training_plan_holders(training_plan_holders)
                 logger.info("Appended %s training plans", len(training_plan_holders))
                 return
-            replacement = Trainer(training_plan_holders)
-            self._replace_trainer_with_lease(
-                replacement=replacement, lease=lease, force_update=force_update
-            )
+            self._replace_trainer_with_lease(lease, Trainer(training_plan_holders))
 
         logger.info("Generated training plan")
 
@@ -498,8 +499,9 @@ class TrainingManager:
             raise
         with self._training_pipeline_lock:
             try:
-                if not self._training_operation_is_current_locked(lease):
-                    raise RuntimeError("Trainer changed before training could start")
+                self._require_operation_current_locked(
+                    lease, RuntimeError("Trainer changed before training could start")
+                )
                 self._retire_post_training_saliency_status()
                 trainer.run(interact=True)
                 if not interact or admission.stop_requested:
@@ -587,30 +589,28 @@ class TrainingManager:
         expected_run: TrainingRunIdentity | None = None,
     ) -> bool:
         """Wait for one exact trainer without retaining mutable runtime access."""
+
+        def expected_trainer() -> bool:
+            return (
+                expected_trainer_identity is None
+                or self._capture_training_read_boundary_locked().trainer_identity
+                == expected_trainer_identity
+            )
+
         with self._training_pipeline_lock:
             trainer = self.trainer
-            boundary = self._capture_training_read_boundary_locked()
-        if trainer is None:
-            return False
-        if (
-            expected_trainer_identity is not None
-            and boundary.trainer_identity != expected_trainer_identity
-        ):
-            return False
+            if trainer is None or not expected_trainer():
+                return False
         if not trainer.wait_for_completion(timeout=timeout, expected_run=expected_run):
             return False
         with self._training_pipeline_lock:
-            if self.trainer is not trainer:
-                return False
-            if (
-                expected_run is not None
-                and read_training_terminal_outcome(trainer).run != expected_run
-            ):
-                return False
-            current = self._capture_training_read_boundary_locked()
             return (
-                expected_trainer_identity is None
-                or current.trainer_identity == expected_trainer_identity
+                self.trainer is trainer
+                and (
+                    expected_run is None
+                    or read_training_terminal_outcome(trainer).run == expected_run
+                )
+                and expected_trainer()
             )
 
     def is_training(self) -> bool:
@@ -717,39 +717,39 @@ class TrainingManager:
             return outcome
 
         self._cancel_post_training_saliency(wait=True)
-        lease: _TrainingPipelineOperationLease | None = None
-        try:
-            with self._training_pipeline_lock:
-                trainer = self.trainer
-                if trainer is None:
-                    self.saliency_params = params
-                    return None
-                lease = self._begin_training_operation_locked()
-                holders = tuple(trainer.get_training_plan_holders())
+        with self._training_pipeline_lock:
+            trainer = self.trainer
+            if trainer is None:
+                self.saliency_params = params
+                return None
+            lease = self._begin_training_operation_locked()
 
-            from . import saliency_update  # noqa: PLC0415
+        with self._operation_scope(lease):
+            try:
+                from . import saliency_update  # noqa: PLC0415
 
-            plans = [holder.prepare_saliency_update_plan(params) for holder in holders]
-            updates = saliency_update.compute_saliency_updates(trainer, plans)
-            with self._training_pipeline_lock:
-                self._require_operation_current_locked(lease, StaleSaliencyUpdateError)
-                saliency_update.publish_prepared_saliency_updates(
-                    updates,
-                    expected_plans=plans,
-                    manager_params=params,
-                    publish_manager_params=self._publish_saliency_params,
-                )
-        except Exception as exc:
-            if not is_cuda_oom_error(exc):
-                raise
-            import torch  # noqa: PLC0415
-
-            release_cuda_cache(torch)
-            raise SaliencyRecomputationResourceError from exc
-        finally:
-            if lease is not None:
+                plans = [
+                    holder.prepare_saliency_update_plan(params)
+                    for holder in trainer.get_training_plan_holders()
+                ]
+                updates = saliency_update.compute_saliency_updates(trainer, plans)
                 with self._training_pipeline_lock:
-                    self._finish_training_operation_locked(lease)
+                    self._require_operation_current_locked(
+                        lease, StaleSaliencyUpdateError()
+                    )
+                    saliency_update.publish_prepared_saliency_updates(
+                        updates,
+                        expected_plans=plans,
+                        manager_params=params,
+                        publish_manager_params=self._publish_saliency_params,
+                    )
+            except Exception as exc:
+                if not is_cuda_oom_error(exc):
+                    raise
+                import torch  # noqa: PLC0415
+
+                release_cuda_cache(torch)
+                raise SaliencyRecomputationResourceError from exc
         return None
 
     def _schedule_post_training_saliency(
@@ -1338,19 +1338,18 @@ class TrainingManager:
             with self._training_pipeline_lock:
                 self._finish_training_operation_locked(lease)
 
-    def _training_operation_is_current_locked(
-        self,
-        lease: _TrainingPipelineOperationLease,
-    ) -> bool:
-        return self._training_operation_owner is lease and self.trainer is lease.trainer
-
     def _require_operation_current_locked(
         self,
         lease: _TrainingPipelineOperationLease,
-        error: type[Exception] = StaleTrainingPipelineMutationError,
+        error: Exception | None = None,
     ) -> None:
-        if not self._training_operation_is_current_locked(lease):
-            raise error
+        if (
+            self._training_operation_owner is not lease
+            or self.trainer is not lease.trainer
+        ):
+            if error is not None:
+                raise error
+            raise StaleTrainingPipelineMutationError
 
     def _finish_training_operation_locked(
         self,
@@ -1433,9 +1432,7 @@ class TrainingManager:
                 self._finish_training_operation_locked(lease)
                 raise
         with self._operation_scope(lease):
-            self._replace_trainer_with_lease(
-                replacement=None, lease=lease, force_update=True
-            )
+            self._replace_trainer_with_lease(lease)
         return lease.trainer is not None
 
     def has_trainer(self) -> bool:
@@ -1456,9 +1453,7 @@ class TrainingManager:
             self._require_replacement_allowed_locked(force_update)
             lease = self._begin_training_operation_locked()
         with self._operation_scope(lease):
-            self._replace_trainer_with_lease(
-                replacement=None, lease=lease, force_update=force_update
-            )
+            self._replace_trainer_with_lease(lease)
 
     def _require_replacement_allowed_locked(self, force_update: bool) -> None:
         if not force_update and self.trainer is not None:
@@ -1469,18 +1464,13 @@ class TrainingManager:
             )
 
     def _replace_trainer_with_lease(
-        self,
-        *,
-        replacement: Trainer | None,
-        lease: _TrainingPipelineOperationLease,
-        force_update: bool,
+        self, lease: _TrainingPipelineOperationLease, replacement: Trainer | None = None
     ) -> None:
-        """Clean outside the manager lock, then compare-and-publish replacement."""
+        """Only a forced replacement may have an existing trainer at admission."""
         self._cancel_post_training_saliency(wait=True)
         trainer = lease.trainer
         if trainer is not None:
-            force_running_cleanup = force_update and trainer.is_running()
-            trainer.clean(force_update=force_running_cleanup)
+            trainer.clean(force_update=trainer.is_running())
         with self._training_pipeline_lock:
             self._require_operation_current_locked(lease)
             self.trainer = replacement

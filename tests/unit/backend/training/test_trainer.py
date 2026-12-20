@@ -1,7 +1,7 @@
 import threading
 import time
-from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+from contextlib import ExitStack, contextmanager
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -472,14 +472,19 @@ def test_snapshot_token_is_not_mutated_by_observing_dead_worker() -> None:
     assert trainer.is_running() is False
 
 
-def test_trainer_job(training_plan_holders, monkeypatch):
+def test_trainer_job(training_plan_holders):
     trainer = Trainer(training_plan_holders)
     progress = []
-    for holder in training_plan_holders:
-        monkeypatch.setattr(
-            holder, "train", lambda: progress.append(trainer.get_progress_text())
-        )
-    trainer.job()
+
+    def record_progress(optimizer, args, kwargs):
+        progress.append(trainer.get_progress_text())
+
+    with ExitStack() as hooks:
+        for holder in training_plan_holders:
+            optimizer = holder.get_plans()[0].optim
+            hooks.enter_context(optimizer.register_step_post_hook(record_progress))
+        trainer.job()
+    assert all(holder.is_finished() for holder in training_plan_holders)
     assert progress == ["Now training: first", "Now training: second"]
     assert trainer.get_progress_text() == "Pending"
     outcome = trainer.get_terminal_outcome()
@@ -494,16 +499,10 @@ def test_trainer_job_publishes_uncaught_plan_exception_and_stops_queue(
     trainer = Trainer(training_plan_holders)
     failed_holder, queued_holder = training_plan_holders
 
-    with (
-        patch.object(
-            failed_holder, "train", side_effect=RuntimeError("boom")
-        ) as failed,
-        patch.object(queued_holder, "train") as queued,
-    ):
+    with patch.object(failed_holder, "train", side_effect=RuntimeError("boom")):
         trainer.job()
 
-    failed.assert_called_once_with()
-    queued.assert_not_called()
+    assert queued_holder.get_plans()[0].start_timestamp is None
     assert trainer.get_progress_text() == "Error: boom"
     outcome = trainer.get_terminal_outcome()
     assert outcome.state is TrainingOutcomeState.FAILED
@@ -519,25 +518,20 @@ def test_trainer_preserves_plan_failure_and_stops_remaining_queue(
     trainer = Trainer(training_plan_holders)
     failed_holder, queued_holder = training_plan_holders
 
-    def fail_training() -> None:
-        failed_holder.error = "CUDA out of memory during training. Reduce batch size."
+    def fail_training(optimizer, args, kwargs):
         trainer.set_interrupt()
+        raise RuntimeError("failed during optimizer step")
 
-    with (
-        patch.object(failed_holder, "train", side_effect=fail_training) as failed,
-        patch.object(queued_holder, "train") as queued,
-    ):
+    with failed_holder.get_plans()[0].optim.register_step_pre_hook(fail_training):
         trainer.job()
 
-    failed.assert_called_once()
-    queued.assert_not_called()
-    assert trainer.get_progress_text() == (
-        "Error: CUDA out of memory during training. Reduce batch size."
-    )
+    assert failed_holder.error == "failed during optimizer step"
+    assert queued_holder.get_plans()[0].start_timestamp is None
+    assert trainer.get_progress_text() == "Error: failed during optimizer step"
     assert trainer.get_current_index() == len(training_plan_holders)
     outcome = trainer.get_terminal_outcome()
     assert outcome.state is TrainingOutcomeState.FAILED
-    assert outcome.detail == "CUDA out of memory during training. Reduce batch size."
+    assert outcome.detail == failed_holder.error
 
 
 def test_trainer_does_not_infer_failure_from_display_status(training_plan_holders):
@@ -545,12 +539,10 @@ def test_trainer_does_not_infer_failure_from_display_status(training_plan_holder
     holder = training_plan_holders[0]
     holder.status = "Failed: display-only stale text"
 
-    with (
-        patch.object(training_plan_holders[0], "train"),
-        patch.object(training_plan_holders[1], "train"),
-    ):
+    with patch.object(holder, "train"):
         trainer.run(interact=False)
 
+    assert training_plan_holders[1].is_finished()
     assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
 
 
@@ -565,10 +557,8 @@ def test_new_run_preserves_terminal_error_on_prior_history_holder(
 
     next_holder.set_interrupt()
     next_holder.error = "previous attempt"
-    with patch.object(next_holder, "train") as train:
-        trainer.run(interact=False)
-
-    train.assert_called_once_with()
+    trainer.run()
+    assert next_holder.is_finished()
     assert next_holder.interrupt is False
     assert next_holder.error is None
     assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
@@ -587,36 +577,24 @@ def test_trainer_interrupt(training_plan_holders):
     assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
 
 
-def test_stop_request_is_not_terminal_until_background_thread_exits(
-    training_plan_holders,
+@pytest.mark.parametrize("force_clean", [False, True], ids=["stop", "clean"])
+def test_interruption_timeout_preserves_the_worker_until_it_exits(
+    training_plan_holders, force_clean
 ):
-    trainer = Trainer(training_plan_holders)
-    entered = threading.Event()
-    release = threading.Event()
+    with _running_trainer(training_plan_holders) as trainer:
+        thread = trainer.job_thread
+        if force_clean:
+            with pytest.raises(RuntimeError, match="did not stop"):
+                trainer.clean(force_update=True, wait_timeout=0)
+        else:
+            assert trainer.stop(wait_timeout=0) is False
+        requested = trainer.get_terminal_outcome()
+        assert requested.state is TrainingOutcomeState.STOP_REQUESTED
+        assert requested.run is not None
+        assert trainer.is_running()
+        assert thread is not None and trainer.job_thread is thread
 
-    def blocking_train() -> None:
-        entered.set()
-        assert release.wait(timeout=2.0)
-
-    with patch.object(training_plan_holders[0], "train", side_effect=blocking_train):
-        trainer.run(interact=True)
-        assert entered.wait(timeout=2.0)
-
-        try:
-            stopped = trainer.stop(wait_timeout=0.01)
-
-            assert stopped is False
-            requested = trainer.get_terminal_outcome()
-            assert requested.state is TrainingOutcomeState.STOP_REQUESTED
-            assert requested.run is not None
-            assert trainer.is_running() is True
-        finally:
-            release.set()
-            thread = trainer.job_thread
-            if thread is not None:
-                thread.join(timeout=2.0)
-
-    assert trainer.is_running() is False
+    assert not trainer.is_running()
     cancelled = trainer.get_terminal_outcome()
     assert cancelled.state is TrainingOutcomeState.CANCELLED
     assert cancelled.run == requested.run
@@ -641,41 +619,44 @@ def test_each_training_run_has_a_distinct_typed_identity(
     assert second.run.run_id == first.run.run_id + 1
 
 
+@pytest.mark.parametrize("bound", [False, True], ids=["ordinary", "run-bound"])
 def test_stop_after_terminal_completion_preserves_completed_truth(
-    training_plan_holders,
+    training_plan_holders, bound
 ):
     trainer = Trainer(training_plan_holders)
-    for holder in training_plan_holders:
-        holder.train = MagicMock()
-    trainer.run(interact=False)
+    trainer.run()
     completed = trainer.get_terminal_outcome()
+    assert completed.state is TrainingOutcomeState.COMPLETED
 
-    stopped = trainer.stop()
+    stopped = trainer.stop(expected_run=completed.run if bound else None)
 
-    assert stopped is True
+    assert stopped is (None if bound else True)
     assert trainer.get_terminal_outcome() == completed
     assert trainer.get_progress_text() == "Pending"
+    assert not trainer.interrupt
+    assert all(holder.is_finished() for holder in training_plan_holders)
 
 
 @contextmanager
-def _running_trainer(training_plan_holders):
+def _running_trainer(training_plan_holders, *, release_on_stop=False):
     trainer = Trainer(training_plan_holders)
+    holder = training_plan_holders[0]
     started = threading.Event()
-    release = threading.Event()
+    release = holder._interrupt if release_on_stop else threading.Event()
 
-    def train():
+    def pause_batch(optimizer, args, kwargs):
         started.set()
         assert release.wait(timeout=5)
 
-    training_plan_holders[0].train = train
-    trainer.run(interact=True)
-    try:
-        assert started.wait(timeout=2)
-        yield trainer
-    finally:
-        trainer.stop()
-        release.set()
-        assert trainer.wait_for_completion(timeout=3)
+    with holder.get_plans()[0].optim.register_step_post_hook(pause_batch):
+        trainer.run(interact=True)
+        try:
+            assert started.wait(timeout=2)
+            yield trainer
+        finally:
+            trainer.stop()
+            release.set()
+            assert trainer.wait_for_completion(timeout=3)
 
 
 def test_run_bound_stop_accepts_progress_but_rejects_a_second_stop(
@@ -709,42 +690,68 @@ def test_run_bound_stop_cannot_interrupt_a_different_running_run(
         assert not training_plan_holders[0].interrupt
 
 
-def test_run_bound_stop_rejects_a_completed_run(training_plan_holders):
-    trainer = Trainer(training_plan_holders)
-    for holder in training_plan_holders:
-        holder.train = MagicMock()
-    trainer.run(interact=False)
-    completed = trainer.get_terminal_outcome()
-    assert trainer.stop(expected_run=completed.run) is None
-    assert trainer.get_terminal_outcome() == completed
-    assert not trainer.interrupt
+@pytest.mark.parametrize("force_clean", [False, True], ids=["stop", "clean"])
+def test_interruption_waits_for_the_active_batch_and_retires_worker(
+    training_plan_holders, force_clean
+):
+    with _running_trainer(training_plan_holders, release_on_stop=True) as trainer:
+        if force_clean:
+            trainer.clean(force_update=True, wait_timeout=2)
+        else:
+            assert trainer.stop(wait_timeout=2)
+        assert trainer.job_thread is None
+        assert trainer.interrupt
+        assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
+        assert training_plan_holders[0].get_plans()[0].epoch == 0
 
 
-def test_trainer_force_clean_joins_running_job(training_plan_holders):
-    trainer = Trainer(training_plan_holders)
-    thread = MagicMock()
-    thread.is_alive.side_effect = [True, False]
-    trainer.job_thread = thread
+@pytest.mark.parametrize("force_clean", [False, True], ids=["stop", "clean"])
+def test_late_join_does_not_retire_the_next_run(
+    training_plan_holders, monkeypatch, force_clean
+):
+    first, second = training_plan_holders
+    release = threading.Event()
+    next_worker = None
 
-    trainer.clean(force_update=True)
+    def pause_second_batch(optimizer, args, kwargs):
+        assert release.wait(timeout=5)
 
-    thread.join.assert_called_once()
-    assert trainer.job_thread is None
-    assert trainer.interrupt is True
+    with (
+        _running_trainer([first], release_on_stop=True) as trainer,
+        second.get_plans()[0].optim.register_step_post_hook(pause_second_batch),
+    ):
+        original = trainer.job_thread
+        assert original is not None
+        first_run = trainer.get_terminal_outcome().run
+        join = original.join
 
+        def restart_before_join_returns(timeout):
+            nonlocal next_worker
+            join(timeout)
+            assert not original.is_alive()
+            assert (
+                trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
+            )
+            trainer.add_training_plan_holders([second])
+            trainer.run(interact=True)
+            next_worker = trainer.job_thread
 
-def test_trainer_stop_sets_interrupt_and_waits(training_plan_holders):
-    trainer = Trainer(training_plan_holders)
-    thread = MagicMock()
-    thread.is_alive.side_effect = [True, False, False]
-    trainer.job_thread = thread
-
-    stopped = trainer.stop(wait_timeout=0.5)
-
-    assert stopped is True
-    thread.join.assert_called_once_with(timeout=0.5)
-    assert trainer.job_thread is None
-    assert trainer.interrupt is True
+        monkeypatch.setattr(original, "join", restart_before_join_returns)
+        try:
+            if force_clean:
+                trainer.clean(force_update=True, wait_timeout=2)
+            else:
+                assert trainer.stop(wait_timeout=2, expected_run=first_run)
+            assert next_worker is not None and next_worker.is_alive()
+            assert trainer.job_thread is next_worker
+            active = trainer.get_terminal_outcome()
+            assert active.run != first_run
+            assert active.state is TrainingOutcomeState.RUNNING
+        finally:
+            release.set()
+            if next_worker is not None:
+                next_worker.join(timeout=3)
+        assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
 
 
 def test_trainer_clear_history_resets_collection_and_terminal_state(
@@ -767,20 +774,15 @@ def test_trainer_clear_history_resets_collection_and_terminal_state(
 def test_trainer_clear_history_rejects_running_worker_without_mutation(
     training_plan_holders,
 ):
-    trainer = Trainer(training_plan_holders)
-    running_thread = MagicMock()
-    running_thread.is_alive.return_value = True
-    trainer.job_thread = running_thread
-    initial_holders = trainer.get_training_plan_holders()
-    initial_generation = trainer.get_state_generation()
-
-    with pytest.raises(RuntimeError, match=r"Cannot clear history while training"):
-        trainer.clear_history()
-
-    assert trainer.get_training_plan_holders() == initial_holders
-    assert trainer.get_current_index() == 0
-    assert trainer.get_terminal_outcome().state is TrainingOutcomeState.NOT_STARTED
-    assert trainer.get_state_generation() == initial_generation
+    with _running_trainer(training_plan_holders) as trainer:
+        initial_generation = trainer.get_state_generation()
+        outcome = trainer.get_terminal_outcome()
+        with pytest.raises(RuntimeError, match=r"Cannot clear history while training"):
+            trainer.clear_history()
+        assert trainer.get_training_plan_holders() == training_plan_holders
+        assert trainer.get_current_index() == 0
+        assert trainer.get_terminal_outcome() == outcome
+        assert trainer.get_state_generation() == initial_generation
 
 
 def test_trainer_clean_when_idle_preserves_quiescent_state(training_plan_holders):
@@ -796,18 +798,6 @@ def test_trainer_clean_when_idle_preserves_quiescent_state(training_plan_holders
     assert trainer.get_state_generation() == initial_generation
     assert trainer.is_running() is False
     assert trainer.job_thread is None
-
-
-def test_trainer_force_clean_raises_when_job_stays_running(training_plan_holders):
-    trainer = Trainer(training_plan_holders)
-    thread = MagicMock()
-    thread.is_alive.return_value = True
-    trainer.job_thread = thread
-
-    with pytest.raises(RuntimeError, match="did not stop"):
-        trainer.clean(force_update=True)
-
-    assert trainer.job_thread is thread
 
 
 def test_stop_after_thread_start_before_job_keeps_original_run(monkeypatch):

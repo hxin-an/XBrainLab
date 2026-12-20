@@ -611,12 +611,13 @@ class TestStopTraining:
         with pytest.raises(ValueError, match="No valid trainer"):
             tm.stop_training()
 
-    def test_sets_interrupt(self):
-        tm = TrainingManager()
-        tm.trainer = trainer = Trainer([])
-        with patch.object(trainer, "stop", wraps=trainer.stop) as stop:
-            assert tm.stop_training(wait_timeout=0.25) is True
-        stop.assert_called_once_with(wait_timeout=0.25)
+    def test_idle_stop_preserves_an_unstarted_trainer(self):
+        manager = TrainingManager()
+        manager.trainer = trainer = Trainer([])
+        before = trainer.get_terminal_outcome()
+        assert manager.stop_training(wait_timeout=0.25) is True
+        assert trainer.get_terminal_outcome() == before
+        assert not trainer.interrupt
 
 
 class TestSaliencyParams:
@@ -797,11 +798,11 @@ class TestCleanTrainer:
         assert tm.trainer is None
 
 
-def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
+def test_run_bound_stop_releases_manager_lock_before_waiting():
     manager = TrainingManager()
     assert not manager.has_trainer() and not manager.is_training()
 
-    class LockingPlan(_SlowCancellationPlan):
+    class LockingPlan(_RecoveryBlockingPlan):
         def train(self):
             super().train()
             with manager._training_pipeline_lock:
@@ -812,19 +813,11 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
     manager.trainer = trainer
     assert manager.has_trainer() and not manager.is_training()
     started, finish = plan.started, plan.release
-    original_stop = trainer.stop
-
-    def stop(**kwargs):
-        result = original_stop(**kwargs)
-        finish.set()
-        return result
-
     manager.train(interact=True)
     try:
         assert started.wait(timeout=2)
         assert manager.is_training()
         reviewed = trainer.get_terminal_outcome().run
-        monkeypatch.setattr(trainer, "stop", stop)
         assert (
             manager.stop_training_if_present(wait_timeout=2, expected_run=reviewed)
             is True
