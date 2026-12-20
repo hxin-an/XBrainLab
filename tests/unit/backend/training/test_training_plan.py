@@ -333,6 +333,14 @@ def test_training_plan_fails_if_epoch_data_becomes_nonfinite_after_configuration
     assert all(not record.is_finished() for record in base_holder.get_plans())
 
 
+def _assert_same_weights(first, second):
+    expected = first.model.state_dict()
+    actual = second.model.state_dict()
+    assert expected.keys() == actual.keys()
+    for name, tensor in expected.items():
+        assert tensor.equal(actual[name]), name
+
+
 @pytest.mark.parametrize("seed, repeats", [(8128, 3), (None, 2)])
 def test_seed_derives_repeat_seeds_before_model_creation(
     seed,
@@ -361,17 +369,11 @@ def test_seed_derives_repeat_seeds_before_model_creation(
         second.get_plans(),
         strict=True,
     ):
-        assert all(
-            first_weight.equal(second_weight)
-            for first_weight, second_weight in zip(
-                first_record.model.state_dict().values(),
-                second_record.model.state_dict().values(),
-                strict=True,
-            )
-        )
+        _assert_same_weights(first_record, second_record)
 
     training_option.seed = base + 1
     different = TrainingPlanHolder(model_holder, dataset, training_option, {})
+    _assert_same_weights(first.get_plans()[1], different.get_plans()[0])
     assert any(
         not first_weight.equal(different_weight)
         for first_weight, different_weight in zip(

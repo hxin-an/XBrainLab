@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from tests.unit.backend.training.plan_fixtures import binary_dataset
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.saliency_resource import (
@@ -61,14 +62,10 @@ def tiny_training(tmp_path):
     dataset.val_mask[4:8] = True
     dataset.test_mask[8:] = True
     dataset.remaining_mask[:] = False
-    option = TrainingOption(
-        output_dir=str(tmp_path),
+    args = cpu_option_args(str(tmp_path), bs=4)
+    args.update(
         optim=torch.optim.SGD,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
         epoch=8,
-        bs=4,
         lr=0.5,
         checkpoint_epoch=1,
         evaluation_option=TrainingEvaluation.VAL_LOSS,
@@ -79,7 +76,7 @@ def tiny_training(tmp_path):
         early_stopping_min_delta=0.0,
     )
     model_holder = ModelHolder(TinyLinear, {})
-    return dataset, option, model_holder
+    return dataset, TrainingOption(**args), model_holder
 
 
 @pytest.fixture

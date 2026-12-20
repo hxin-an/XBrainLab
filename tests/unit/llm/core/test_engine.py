@@ -37,6 +37,12 @@ def test_engine_lazily_loads_once_and_can_reload_after_release(materialization, 
         previous = backend
 
 
+def _assert_inactive(engine):
+    assert engine.active_backend is None
+    with pytest.raises(RuntimeError, match="No active backend"):
+        list(engine.generate_stream([], profile=GenerationProfile.STRUCTURED_DECISION))
+
+
 @pytest.mark.parametrize("first_cleanup", [False, OSError("cleanup failed")])
 @pytest.mark.parametrize("injected", [False, True])
 @pytest.mark.parametrize("partial", [True, False])
@@ -54,15 +60,14 @@ def test_cleanup_retains_exact_backend_until_success(
     if partial:
         with pytest.raises(RuntimeError, match="partial load failed"):
             engine.load_model()
+        _assert_inactive(engine)
     else:
         engine.load_model()
         assert engine.active_backend is backend
     assert backend.unload.call_count == int(partial)
     assert engine.close() is False
     assert backend.unload.call_count == 1 + int(partial)
-    assert engine.active_backend is None
-    with pytest.raises(RuntimeError, match="No active backend"):
-        list(engine.generate_stream([], profile=GenerationProfile.STRUCTURED_DECISION))
+    _assert_inactive(engine)
     with pytest.raises(RuntimeError, match="cleanup"):
         engine.load_model()
     engine.cancel_generation(wait_timeout=0.01)

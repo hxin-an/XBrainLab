@@ -1136,16 +1136,11 @@ def test_training_ram_preflight_blocks_retained_plan_history(
 
 
 def test_training_estimate_preserves_bytes_when_label_values_are_unavailable():
-    # Shape-only inputs have no class metadata and cannot be scanned.
-    data = SimpleNamespace(nbytes=40_000, shape=(10, 1000))
-    labels = SimpleNamespace(nbytes=80, shape=(10,))
-    epoch = SimpleNamespace(get_data=lambda: data, get_label_list=lambda: labels)
-    dataset = SimpleNamespace(
-        get_epoch_data=lambda: epoch,
-        train_mask=[True] * 20,
-        val_mask=[True] * 4,
-        test_mask=[True] * 4,
-    )
+    class ShapeOnlyLabels:
+        shape = (10,)
+        nbytes = 80
+
+    dataset = _dataset(_epoch(labels=ShapeOnlyLabels()))
     estimate = resource_guard.estimate_training_resources(
         [dataset],
         SimpleNamespace(bs=5, optim=object, repeat_num=1),
