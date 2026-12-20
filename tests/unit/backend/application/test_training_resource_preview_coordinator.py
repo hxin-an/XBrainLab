@@ -170,6 +170,43 @@ def test_worker_start_failure_terminalizes_owned_preview(
     _assert_idle(coordinator)
 
 
+@pytest.mark.parametrize("claimed", [False, True], ids=["pending", "running"])
+def test_interrupted_preview_admission_releases_operation_and_allows_retry(
+    monkeypatch: pytest.MonkeyPatch, claimed: bool
+) -> None:
+    registry = OwnedWorkRegistry()
+    coordinator = TrainingResourcePreviewCoordinator(
+        estimate=lambda request, _context: _result(request),
+        generation_is_current=lambda _generation: True,
+        registry=registry,
+    )
+    claim = registry.claim_start
+
+    def interrupt(operation_id, **kwargs):
+        if claimed:
+            claim(operation_id, **kwargs)
+        raise KeyboardInterrupt("preview admission interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "claim_start", interrupt)
+        ticket = coordinator.submit(_request(1), _context())
+        with pytest.raises(KeyboardInterrupt, match="preview admission interrupted"):
+            ticket.result(timeout=2.0)
+        assert ticket.done
+        assert coordinator.wait_for_idle(timeout=2.0)
+    failed = registry.snapshot(ticket.operation_id)
+    assert failed.phase is OwnedWorkPhase.FAILED
+    assert failed.message == "Training resource preview failed."
+    assert registry.wait_for_idle(timeout=0.0)
+
+    retry = coordinator.submit(_request(1), _context())
+    assert retry.operation_id != ticket.operation_id
+    assert retry.result(timeout=2.0).request_generation == 1
+    assert coordinator.close(timeout=2.0)
+    assert registry.snapshot(retry.operation_id).phase is OwnedWorkPhase.COMPLETED
+    assert registry.wait_for_idle(timeout=0.0)
+
+
 @pytest.fixture
 def active_preview():
     held = _HeldEstimate()

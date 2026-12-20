@@ -304,12 +304,12 @@ class TrainingResourcePreviewCoordinator:
 
     def _run_active_job(self, job: _PreviewJob) -> None:
         try:
-            self._registry.claim_start(
+            with self._registry.claim(
                 job.operation_id,
                 kind=OwnedWorkKind.TRAINING_RESOURCE_PREVIEW,
                 command_identity=_COMMAND_IDENTITY,
-            )
-            with self._registry.bind(job.operation_id):
+                failure_message="Training resource preview failed.",
+            ):
                 owned_work_checkpoint("Preparing training resource preview")
                 result = self._estimate_current_job(job)
                 owned_work_checkpoint("Verifying training resource preview")
@@ -331,36 +331,17 @@ class TrainingResourcePreviewCoordinator:
                     self._registry.complete(job.operation_id)
                     job.completed.set()
                     self._idle.notify_all()
-        except OwnedOperationCancelledError:
-            self._finish_active_job(
-                job,
-                error=PreconditionError(job.cancellation_message or _CANCELLED_MESSAGE),
-                cancelled=True,
-            )
         except BaseException as exc:
-            self._finish_active_job(job, error=exc, cancelled=False)
-
-    def _finish_active_job(
-        self,
-        job: _PreviewJob,
-        *,
-        error: BaseException,
-        cancelled: bool,
-    ) -> None:
-        snapshot = self._registry.snapshot(job.operation_id)
-        if not snapshot.phase.terminal:
-            if cancelled:
-                self._registry.finish_cancelled(job.operation_id)
-            else:
-                self._registry.fail(
-                    job.operation_id,
-                    message="Training resource preview failed.",
-                )
-        with self._idle:
-            self._fail_job(job, error)
-            if self._active is job:
-                self._active = None
-            self._idle.notify_all()
+            error = (
+                PreconditionError(job.cancellation_message or _CANCELLED_MESSAGE)
+                if isinstance(exc, OwnedOperationCancelledError)
+                else exc
+            )
+            with self._idle:
+                self._fail_job(job, error)
+                if self._active is job:
+                    self._active = None
+                self._idle.notify_all()
 
     def _estimate_current_job(
         self,

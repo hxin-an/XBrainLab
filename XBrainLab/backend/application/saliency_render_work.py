@@ -7,8 +7,6 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 
-from XBrainLab.backend.utils.public_diagnostics import public_exception_message
-
 from .owned_work import (
     OwnedOperationCancelledError,
     OwnedOperationSnapshot,
@@ -70,35 +68,28 @@ class SaliencyRenderWorkController:
     ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]:
         """Prepare raw and optional normalized data inside one owned operation."""
         normalized_id = str(operation_id or "").strip()
-        self._registry.claim_start(
+        with self._registry.claim(
             normalized_id,
             kind=OwnedWorkKind.RENDER,
             command_identity=_request_identity(request),
-        )
-        raw_request = replace(request, normalize=False)
-        try:
-            with self._registry.bind(normalized_id):
-                owned_work_checkpoint("Preparing saliency render data")
-                raw_publication = self._publish(raw_request)
-                self._validate_publication(raw_publication, raw_request)
-                raw_publication = replace(
-                    raw_publication,
-                    operation_id=normalized_id,
+        ):
+            raw_request = replace(request, normalize=False)
+            owned_work_checkpoint("Preparing saliency render data")
+            raw_publication = self._publish(raw_request)
+            self._validate_publication(raw_publication, raw_request)
+            raw_publication = replace(
+                raw_publication,
+                operation_id=normalized_id,
+            )
+            normalized_publication = None
+            if include_normalized:
+                owned_work_checkpoint("Normalizing saliency render data")
+                normalized_publication = normalized_saliency_render_publication(
+                    raw_publication
                 )
-                normalized_publication = None
-                if include_normalized:
-                    owned_work_checkpoint("Normalizing saliency render data")
-                    normalized_publication = normalized_saliency_render_publication(
-                        raw_publication
-                    )
-                    owned_work_checkpoint("Saliency normalization ready")
-                owned_work_checkpoint("Rendering saliency canvas")
-                return raw_publication, normalized_publication
-        except OwnedOperationCancelledError:
-            raise
-        except BaseException as exc:
-            self._registry.fail(normalized_id, message=public_exception_message(exc))
-            raise
+                owned_work_checkpoint("Saliency normalization ready")
+            owned_work_checkpoint("Rendering saliency canvas")
+            return raw_publication, normalized_publication
 
     def finish(self, operation_id: str, phase: str, *, message: str = "") -> None:
         """Publish the native generation's exact terminal outcome."""

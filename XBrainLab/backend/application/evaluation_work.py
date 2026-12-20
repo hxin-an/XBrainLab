@@ -7,11 +7,8 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 
-from XBrainLab.backend.utils.public_diagnostics import public_exception_message
-
 from .evaluation_render import EvaluationRenderPublication, EvaluationRenderRequest
 from .owned_work import (
-    OwnedOperationCancelledError,
     OwnedOperationSnapshot,
     OwnedWorkKind,
     OwnedWorkRegistry,
@@ -82,33 +79,22 @@ class EvaluationWorkController:
         normalized_operation_id = str(operation_id or "").strip()
         if not normalized_operation_id:
             raise ValueError("operation_id must be non-empty")
-        self._registry.claim_start(
+        with self._registry.claim(
             normalized_operation_id,
             kind=OwnedWorkKind.EVALUATION,
             command_identity=_request_command_identity(request),
-        )
-        try:
-            with self._registry.bind(normalized_operation_id):
-                owned_work_checkpoint("Preparing evaluation render")
-                publication = self._render(request)
-                owned_work_checkpoint("Verifying evaluation render")
-                self._validate_publication(publication, request)
-                owned_work_commit_boundary("Finalizing evaluation render")
-                publication = replace(
-                    publication,
-                    operation_id=normalized_operation_id,
-                )
-        except OwnedOperationCancelledError:
-            raise
-        except BaseException as exc:
-            self._registry.fail(
-                normalized_operation_id,
-                message=public_exception_message(exc),
+        ):
+            owned_work_checkpoint("Preparing evaluation render")
+            publication = self._render(request)
+            owned_work_checkpoint("Verifying evaluation render")
+            self._validate_publication(publication, request)
+            owned_work_commit_boundary("Finalizing evaluation render")
+            publication = replace(
+                publication,
+                operation_id=normalized_operation_id,
             )
-            raise
-        else:
             self._registry.complete(normalized_operation_id)
-            return publication
+        return publication
 
     @staticmethod
     def _validate_publication(

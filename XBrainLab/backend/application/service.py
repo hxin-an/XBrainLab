@@ -1321,17 +1321,31 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Execute one command inside the typed notification boundary."""
 
-        def run() -> CommandResult:
-            return self._execute_command(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-                operation_id=operation_id,
-            )
-
+        run = partial(
+            self._execute_command,
+            command,
+            expected_publication_generation=expected_publication_generation,
+            reviewed_preprocess_boundary=reviewed_preprocess_boundary,
+            operation_id=operation_id,
+        )
         if operation_id is None:
             return run()
-        return self._execute_owned_operation(command, operation_id, run)
+        kind, _ = self._owned_work_policy(command)
+        execution = self.owned_work.claim(
+            operation_id, kind=kind, command_identity=self._command_identity(command)
+        )
+        try:
+            with ExitStack() as work:
+                try:
+                    work.enter_context(execution)
+                except OwnedOperationClaimError as exc:
+                    return self._owned_operation_claim_rejected_result(command, exc)
+                owned_work_checkpoint("Waiting for product command admission")
+                result = run()
+                return self._finish_owned_command(command, operation_id, result)
+        except OwnedOperationCancelledError:
+            snapshot = self.owned_work.snapshot(operation_id)
+            return self._owned_operation_cancelled_result(command, snapshot)
 
     def review_and_apply_interpretation(
         self,
@@ -1371,34 +1385,6 @@ class ApplicationService(Observable):
             ],
         )
         return review, applied
-
-    def _execute_owned_operation(
-        self,
-        command: Command,
-        operation_id: str,
-        run: Callable[[], CommandResult],
-    ) -> CommandResult:
-        """Bind one scheduled operation to command execution and its receipt."""
-        try:
-            kind, _ = self._owned_work_policy(command)
-            self.owned_work.claim_start(
-                operation_id,
-                kind=kind,
-                command_identity=self._command_identity(command),
-            )
-        except OwnedOperationClaimError as exc:
-            return self._owned_operation_claim_rejected_result(command, exc)
-        try:
-            with self.owned_work.bind(operation_id):
-                owned_work_checkpoint("Waiting for product command admission")
-                result = run()
-                return self._finish_owned_command(command, operation_id, result)
-        except OwnedOperationCancelledError:
-            snapshot = self.owned_work.snapshot(operation_id)
-            return self._owned_operation_cancelled_result(command, snapshot)
-        except BaseException as exc:
-            self.owned_work.fail(operation_id, message=public_exception_message(exc))
-            raise
 
     def _finish_owned_command(
         self, command: Command, operation_id: str, result: CommandResult

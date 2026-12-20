@@ -12,7 +12,10 @@ from time import monotonic
 from uuid import uuid4
 
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.utils.public_diagnostics import public_diagnostic_text
+from XBrainLab.backend.utils.public_diagnostics import (
+    public_diagnostic_text,
+    public_exception_message,
+)
 
 _MAX_RETAINED_TERMINAL_OPERATIONS = 256
 
@@ -435,13 +438,40 @@ class OwnedWorkRegistry:
         return wait_for_work_idle(self._condition, idle, timeout)
 
     @contextmanager
+    def claim(
+        self,
+        operation_id: str,
+        *,
+        kind: OwnedWorkKind,
+        command_identity: str,
+        failure_message: str | None = None,
+    ) -> Iterator[None]:
+        """Protect startup and execution. Success belongs to the publisher."""
+        claimed = False
+        try:
+            self.claim_start(operation_id, kind=kind, command_identity=command_identity)
+            claimed = True
+            with self.bind(operation_id):
+                yield
+        except OwnedOperationCancelledError:
+            raise  # bind has already finalized cooperative cancellation
+        except BaseException as exc:
+            # A rejected second caller must never fail the first caller's work.
+            if claimed or not isinstance(exc, OwnedOperationClaimError):
+                self.fail(
+                    operation_id,
+                    message=failure_message or public_exception_message(exc),
+                )
+            raise
+
+    @contextmanager
     def bind(self, operation_id: str) -> Iterator[OwnedOperationSnapshot]:
-        snapshot = self.snapshot(operation_id)
+        """Scope an existing operation and finalize cooperative cancellation."""
         with bind_captured_owned_work(
             CapturedOwnedWork(registry=self, operation_id=operation_id)
         ):
             try:
-                yield snapshot
+                yield self.snapshot(operation_id)
             except OwnedOperationCancelledError:
                 self.finish_cancelled(operation_id)
                 raise
