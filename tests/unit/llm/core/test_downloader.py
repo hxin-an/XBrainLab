@@ -11,6 +11,11 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QThread, QTimer
 
+from tests.unit.llm.core.model_cache import (
+    PRIMARY_MODEL_ID,
+    PRIMARY_MODEL_REVISION,
+    write_model_cache,
+)
 from XBrainLab.llm.core import downloader, model_catalog
 from XBrainLab.llm.core.downloader import (
     DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC,
@@ -30,11 +35,7 @@ from XBrainLab.llm.core.downloader import (
 )
 from XBrainLab.llm.core.model_catalog import DownloadConsumptionResult
 
-PRIMARY_MODEL_ID = "ibm-granite/granite-4.0-micro"
-PRIMARY_MODEL_REVISION = (
-    "56111ae135df9c53a78c99028e7bc24035a9e979"  # pragma: allowlist secret
-)
-VALID_TEST_WEIGHT_BYTES = 300_000_000
+PRODUCT_SCALE_WEIGHT_BYTES = 300_000_000
 
 
 def _spawn_wait_for_parent_cleanup(started) -> None:
@@ -48,20 +49,10 @@ def _write_hf_snapshot(
     cache_dir: Path,
     *,
     revision: str = PRIMARY_MODEL_REVISION,
-    weight_bytes: int = VALID_TEST_WEIGHT_BYTES,
+    weight_bytes: int = PRODUCT_SCALE_WEIGHT_BYTES,
 ) -> Path:
-    snapshot = (
-        cache_dir
-        / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
-        / "snapshots"
-        / revision
-    )
-    snapshot.mkdir(parents=True, exist_ok=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    with (snapshot / "model.safetensors").open("wb") as stream:
-        stream.truncate(weight_bytes)
-    return snapshot
+    root = write_model_cache(cache_dir, revision=revision, weight_bytes=weight_bytes)
+    return root / "snapshots" / revision
 
 
 @pytest.mark.parametrize(
@@ -201,7 +192,7 @@ def test_model_downloader_publishes_failure_after_thread_terminal() -> None:
 
     assert downloader._thread is thread
     assert not failures and not terminals
-    downloader._on_thread_finished()
+    downloader._publish_terminal()
 
     assert downloader._thread is None
     assert downloader.worker is None
@@ -515,9 +506,9 @@ class TestRunDownloadTask:
     @pytest.mark.parametrize(
         "revision,weight_bytes,reason",
         [
-            (PRIMARY_MODEL_REVISION, VALID_TEST_WEIGHT_BYTES, None),
+            (PRIMARY_MODEL_REVISION, PRODUCT_SCALE_WEIGHT_BYTES, None),
             (PRIMARY_MODEL_REVISION, 1, "snapshot is incomplete"),
-            ("0" * 40, VALID_TEST_WEIGHT_BYTES, "pinned local runtime revision"),
+            ("0" * 40, PRODUCT_SCALE_WEIGHT_BYTES, "pinned local runtime revision"),
         ],
     )
     def test_pinned_snapshot_validation(
@@ -686,60 +677,39 @@ class TestDownloadWorker:
         ]
 
     @pytest.fixture
-    def stalled_snapshot(self, monkeypatch):
-        def install(valid):
-            size = 5_080_000_000 if valid else 4_000_000_000
-            observation = DownloadConsumptionResult(
-                ok=True,
-                public_message="",
-                diagnostic_message="",
-                model_cache_bytes=size,
-                total_cache_bytes=size,
-                available_disk_bytes=10_000_000_000,
-            )
-            snapshot = str(
-                Path("/cache")
-                / "models--ibm-granite--granite-4.0-micro"
-                / "snapshots"
-                / PRIMARY_MODEL_REVISION
-            )
-            validate = MagicMock(
-                return_value=model_catalog.ModelCacheValidationResult(
-                    ok=valid,
-                    model_id=PRIMARY_MODEL_ID,
-                    revision=PRIMARY_MODEL_REVISION,
-                    message="",
-                    snapshot_path=snapshot if valid else None,
-                    model_cache_bytes=size,
-                    total_cache_bytes=size,
-                    available_disk_bytes=observation.available_disk_bytes,
-                )
-            )
-            monkeypatch.setattr(
-                downloader,
-                "inspect_model_download_consumption",
-                lambda *args, **kwargs: observation,
-            )
-            monkeypatch.setattr(downloader, "validate_downloaded_model_cache", validate)
-            return validate, snapshot
-
-        return install
+    def stalled_snapshot(self, tmp_path, monkeypatch, small_weight_limit):
+        monkeypatch.setattr(
+            model_catalog, "available_disk_bytes", lambda _: 10_000_000_000
+        )
+        root = write_model_cache(tmp_path)
+        return DownloadWorker(
+            PRIMARY_MODEL_ID, str(tmp_path)
+        ), root / "snapshots" / PRIMARY_MODEL_REVISION
 
     @pytest.mark.parametrize("valid", [True, False])
     def test_stalled_download_requires_a_valid_pinned_snapshot(
         self, stalled_snapshot, valid
     ):
-        worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
+        worker, path = stalled_snapshot
+        snapshot = str(path)
+        if not valid:
+            (path / "tokenizer_config.json").unlink()
         finished, failed = [], []
         worker.download_finished.connect(finished.append)
         worker.download_failed.connect(failed.append)
-        validate, snapshot = stalled_snapshot(valid)
-        assert worker._check_consumption_if_due(now=100.0) is True
-        assert (
-            worker._check_consumption_if_due(now=100.0 + MODEL_DOWNLOAD_INACTIVITY_SEC)
-            is False
-        )
-        validate.assert_called_once_with(PRIMARY_MODEL_ID, "/cache", snapshot)
+        with patch.object(
+            downloader,
+            "validate_downloaded_model_cache",
+            wraps=model_catalog.validate_downloaded_model_cache,
+        ) as validate:
+            assert worker._check_consumption_if_due(now=100.0) is True
+            assert (
+                worker._check_consumption_if_due(
+                    now=100.0 + MODEL_DOWNLOAD_INACTIVITY_SEC
+                )
+                is False
+            )
+        validate.assert_called_once_with(PRIMARY_MODEL_ID, worker.cache_dir, snapshot)
         assert not finished and not failed
         worker.retry_cleanup()
         worker.retry_cleanup()
@@ -749,8 +719,8 @@ class TestDownloadWorker:
     def test_valid_stalled_snapshot_reaps_child_before_success_terminal(
         self, stalled_snapshot, download_context, monkeypatch
     ):
-        worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
-        _, snapshot = stalled_snapshot(True)
+        worker, path = stalled_snapshot
+        snapshot = str(path)
         process = download_context.Process.return_value
         process.is_alive.side_effect = lambda: not process.terminate.called
         monkeypatch.setattr(downloader, "DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC", 0.0)
@@ -892,6 +862,8 @@ class TestDownloadWorker:
             ([True, True, True], False),
             ([PermissionError("cannot inspect child")], False),
             ([False, False], True),
+            ([False, True], False),
+            ([False, PermissionError("late probe failed")], False),
         ],
     )
     def test_cleanup_only_releases_verified_child(self, probes, released):

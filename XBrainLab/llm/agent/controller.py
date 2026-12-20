@@ -323,7 +323,6 @@ class LLMController(QObject):
 
     def _initialize_shutdown_lifecycle(self) -> None:
         """Initialize the controller-owned, signal-driven shutdown state."""
-        self._closing = False
         self._shutdown_phase = _ControllerShutdownPhase.OPEN
         self._rag_shutdown_clean = True
         self._shutdown_timeout_timer = QTimer(self)
@@ -336,15 +335,15 @@ class LLMController(QObject):
     @property
     def accepts_commands(self) -> bool:
         """Return whether this controller may accept new product commands."""
-        return not self._closing
+        return self._shutdown_phase is _ControllerShutdownPhase.OPEN
 
     @property
     def shutdown_in_progress(self) -> bool:
         """Return whether asynchronous worker ownership is still being released."""
-        return (
-            self._closing
-            and self._shutdown_phase is not _ControllerShutdownPhase.CLOSED
-        )
+        return self._shutdown_phase in {
+            _ControllerShutdownPhase.WORKER_STOPPING,
+            _ControllerShutdownPhase.THREAD_STOPPING,
+        }
 
     @property
     def pending_interactions(self) -> PendingInteractionCoordinator:
@@ -614,12 +613,22 @@ class LLMController(QObject):
 
     def _invalidate_pending_rag_turn(self) -> None:
         """Invalidate any queued RAG result for stop/reset/close boundaries."""
-        active_turn_id = self._turn_orchestrator.active_rag_turn_id
-        if active_turn_id is not None:
+        active_turn_id = self._turn_orchestrator.invalidate_rag_turn()
+        if active_turn_id is None:
+            return
+        try:
             cancel = getattr(self._rag_lifecycle, "cancel_retrieval", None)
             if callable(cancel):
                 cancel(active_turn_id)
-        self._turn_orchestrator.invalidate_rag_turn()
+        except Exception as exc:
+            # A failed optional cancellation cannot restore the invalidated
+            # turn or strand worker shutdown. close() still owns RAG cleanup.
+            safe_unexpected_failure(
+                logger,
+                exc,
+                boundary="assistant_controller",
+                operation="cancel_retrieval",
+            )
 
     def _publish_rag_context_ready(
         self,
@@ -1075,10 +1084,6 @@ class LLMController(QObject):
         if resource_boundary is not None and (
             resource_boundary.action is not ToolAttemptAction.CONFIRMATION_REQUIRED
         ):
-            self._tool_attempt_session.record_summary(
-                summarize_tool_result(cmd, success, result),
-                tool_result_response_kind(success, result),
-            )
             self._present_tool_attempt_boundary(resource_boundary)
             return
         summary, trace = execution_feedback(cmd, success, result)
@@ -1171,34 +1176,24 @@ class LLMController(QObject):
         if self._reject_command_while_closing("confirm action"):
             return
         resolution = self.pending_interactions.resolve_confirmation(payload)
-        if resolution.decision is PendingConfirmationDecision.INVALID:
-            logger.error(
-                "Ignored untyped assistant confirmation: %s",
-                redact_public_text(payload),
-            )
-            return
-        typed_payload = resolution.resolution
-        if typed_payload is None:
-            logger.error("Confirmation coordinator returned no typed resolution")
-            return
-        if resolution.decision is PendingConfirmationDecision.NO_PENDING:
-            logger.warning("Ignored confirmation resolution with no pending action")
-            return
-        if resolution.decision in {
-            PendingConfirmationDecision.DUPLICATE,
-            PendingConfirmationDecision.STALE,
-        }:
-            logger.warning(
-                "Ignored %s assistant confirmation for %s (%s)",
-                resolution.decision.value,
-                typed_payload.command_name,
-                typed_payload.request_id,
-            )
-            return
         pending_pair = resolution.pending
         interaction_outcome = resolution.outcome
         if pending_pair is None or interaction_outcome is None:
-            logger.error("Confirmation session consumed no pending value")
+            typed = resolution.resolution
+            if typed is None:
+                logger.error(
+                    "Ignored untyped assistant confirmation: %s",
+                    redact_public_text(payload),
+                )
+            elif resolution.decision is PendingConfirmationDecision.NO_PENDING:
+                logger.warning("Ignored confirmation resolution with no pending action")
+            else:
+                logger.warning(
+                    "Ignored %s assistant confirmation for %s (%s)",
+                    resolution.decision.value,
+                    typed.command_name,
+                    typed.request_id,
+                )
             return
         pending = pending_pair.decision
         request = pending_pair.request
@@ -1294,41 +1289,30 @@ class LLMController(QObject):
                 redact_public_text(payload),
             )
         resolution = self.pending_interactions.resolve_workflow_handoff(payload)
-        typed_payload = resolution.resolution
-        if resolution.decision is WorkflowUiHandoffTransitionStatus.INVALID:
-            logger.warning("Ignored invalid workflow UI handoff transition")
-            return
-        if resolution.decision is WorkflowUiHandoffTransitionStatus.NO_PENDING:
-            logger.warning("Ignored workflow UI resolution with no pending request")
-            return
-        if typed_payload is None:
-            logger.error("Workflow handoff coordinator returned no typed resolution")
-            return
-        if resolution.decision in {
-            WorkflowUiHandoffTransitionStatus.DUPLICATE,
-            WorkflowUiHandoffTransitionStatus.STALE,
-        }:
-            logger.warning(
-                "Ignored %s workflow UI resolution for %s (%s)",
-                resolution.decision.value,
-                typed_payload.command_name,
-                typed_payload.request_id,
-            )
-            return
-        request = resolution.request
         outcome = resolution.outcome
-        if request is None or outcome is None:
-            logger.error("Workflow handoff resolution retained no interaction value")
+        if outcome is None:
+            typed = resolution.resolution
+            if typed is None:
+                logger.warning("Ignored invalid workflow UI handoff transition")
+            elif resolution.decision is WorkflowUiHandoffTransitionStatus.NO_PENDING:
+                logger.warning("Ignored workflow UI resolution with no pending request")
+            else:
+                logger.warning(
+                    "Ignored %s workflow UI resolution for %s (%s)",
+                    resolution.decision.value,
+                    typed.command_name,
+                    typed.request_id,
+                )
             return
-        progress = resolution.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
+        progress = outcome.status is AgentInteractionStatus.DEFERRED_TO_UI
         self._record_ui_handoff_outcome(outcome, progress=progress)
         self.interaction_resolved.emit(outcome)
         if progress:
             self._publish_activity(
                 AssistantTurnActivityPhase.RUNNING_COMMAND,
-                command_name=request.tool_name,
-                request_id=request.request_id,
-                message=typed_payload.message,
+                command_name=outcome.command_name,
+                request_id=outcome.request_id,
+                message=outcome.message,
             )
             return
         self._finish_interaction(outcome)
@@ -1555,31 +1539,21 @@ class LLMController(QObject):
                 self._rag_shutdown_clean = self._close_rag_lifecycle()
                 self._publish_shutdown_result()
             return self._rag_shutdown_clean
-        if self._shutdown_phase in {
-            _ControllerShutdownPhase.WORKER_STOPPING,
-            _ControllerShutdownPhase.THREAD_STOPPING,
-        }:
+        if self.shutdown_in_progress:
             return False
 
-        if not self._closing:
-            self._prepare_shutdown()
-        worker = self.worker
-        if worker is None or sip.isdeleted(worker):
-            self._request_worker_thread_exit()
-            return (
-                self._shutdown_phase is _ControllerShutdownPhase.CLOSED
-                and self._rag_shutdown_clean
-            )
-
+        # turn_finished may synchronously re-enter close(). Fence admission and
+        # duplicate shutdown attempts before publishing that terminal.
         self._shutdown_phase = _ControllerShutdownPhase.WORKER_STOPPING
-        if not self._shutdown_timeout_timer.isActive():
-            self._shutdown_timeout_timer.start(WORKER_SHUTDOWN_TIMEOUT_MS)
+        self._prepare_shutdown()
+        self._shutdown_timeout_timer.start(WORKER_SHUTDOWN_TIMEOUT_MS)
         self._request_worker_shutdown()
-        return self._shutdown_phase is _ControllerShutdownPhase.CLOSED
+        return (
+            self._shutdown_phase is _ControllerShutdownPhase.CLOSED
+            and self._rag_shutdown_clean
+        )
 
     def _prepare_shutdown(self) -> None:
-        """Fence new turns before any cancellation callback can re-enter close."""
-        self._closing = True
         correlation = self._turn_orchestrator.correlation
         self.is_processing = False
         self._turn_orchestrator.reset_for_shutdown()

@@ -10,6 +10,12 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.unit.llm.core.model_cache import (
+    PRIMARY_MODEL_ID,
+    PRIMARY_MODEL_REVISION,
+    VALID_TEST_WEIGHT_BYTES,
+    write_model_cache,
+)
 from XBrainLab.llm.core import model_catalog
 from XBrainLab.llm.core.model_catalog import (
     MAX_SINGLE_MODEL_DOWNLOAD_GB,
@@ -28,10 +34,6 @@ from XBrainLab.llm.core.model_catalog import (
     plan_model_download,
 )
 
-PRIMARY_MODEL_ID = "ibm-granite/granite-4.0-micro"
-PRIMARY_MODEL_REVISION = (
-    "56111ae135df9c53a78c99028e7bc24035a9e979"  # pragma: allowlist secret
-)
 LOWER_MEMORY_MODEL_ID = "ibm-granite/granite-3.3-2b-instruct"
 LOWER_MEMORY_MODEL_REVISION = (
     "707f574c62054322f6b5b04b6d075f0a8f05e0f0"  # pragma: allowlist secret
@@ -40,7 +42,6 @@ RETIRED_MODEL_IDS = (
     "microsoft/Phi-4-mini-instruct",
     "microsoft/Phi-3.5-mini-instruct",
 )
-VALID_TEST_WEIGHT_BYTES = 1024
 
 
 def test_pinned_embedding_is_downloadable_but_not_a_generation_model(
@@ -55,14 +56,6 @@ def test_pinned_embedding_is_downloadable_but_not_a_generation_model(
     plan = plan_model_download(model_id, str(tmp_path / "rag models"))
     assert plan.ok, plan.message
     assert plan.estimated_download_bytes == 100_000_000
-
-
-@pytest.fixture
-def small_weight_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scale only opted-in artifact tests, retaining the real completeness checks."""
-    monkeypatch.setattr(
-        model_catalog, "MIN_MODEL_WEIGHT_BYTES", VALID_TEST_WEIGHT_BYTES
-    )
 
 
 def test_cache_usage_scan_is_bounded_and_interruptible(tmp_path: Path) -> None:
@@ -113,31 +106,6 @@ def _write_complete_project_cache(model_root: Path) -> None:
     (model_root / "config.json").write_text("{}", encoding="utf-8")
     (model_root / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     (model_root / "model.safetensors").write_bytes(b"x" * VALID_TEST_WEIGHT_BYTES)
-
-
-def _write_complete_hf_cache(
-    cache_dir: Path,
-    repo_id: str,
-    *,
-    create_blobs: bool = False,
-    create_main_ref: bool = False,
-    weight_bytes: int = VALID_TEST_WEIGHT_BYTES,
-) -> Path:
-    model_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
-    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
-    snapshot.mkdir(parents=True)
-    if create_blobs:
-        blobs = model_root / "blobs"
-        blobs.mkdir()
-        (blobs / "config-blob").write_text("{}", encoding="utf-8")
-    if create_main_ref:
-        refs = model_root / "refs"
-        refs.mkdir()
-        (refs / "main").write_text(PRIMARY_MODEL_REVISION, encoding="utf-8")
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(b"x" * weight_bytes)
-    return model_root
 
 
 def test_catalog_excludes_chinese_model_providers():
@@ -319,7 +287,7 @@ def test_download_preflight_allows_already_cached_model_without_increment(
 ):
     cache_dir = tmp_path / "models"
     repo_id = PRIMARY_MODEL_ID
-    cached_model = _write_complete_hf_cache(cache_dir, repo_id)
+    cached_model = write_model_cache(cache_dir, repo_id)
 
     result = plan_model_download(
         repo_id,
@@ -341,7 +309,7 @@ def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
     from huggingface_hub import try_to_load_from_cache
 
     cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
+    model_root = write_model_cache(cache_dir, PRIMARY_MODEL_ID)
 
     assert not (model_root / "blobs").exists()
     assert model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID)
@@ -431,7 +399,7 @@ def test_project_local_dir_layout_is_not_reported_as_runtime_cache(
 
 def test_tiny_weight_file_is_not_reported_as_complete(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
-    _write_complete_hf_cache(
+    write_model_cache(
         cache_dir,
         PRIMARY_MODEL_ID,
         create_blobs=True,
@@ -445,7 +413,7 @@ def test_tiny_weight_file_is_not_reported_as_complete(tmp_path: Path) -> None:
 def test_production_minimum_rejects_scaled_fixture(tmp_path: Path) -> None:
     # Deliberately outside small_weight_limit: fixture scaling cannot lower policy.
     assert model_catalog.MIN_MODEL_WEIGHT_BYTES == 256_000_000
-    _write_complete_hf_cache(tmp_path, PRIMARY_MODEL_ID)
+    write_model_cache(tmp_path, PRIMARY_MODEL_ID)
 
     assert model_cache_complete(str(tmp_path), PRIMARY_MODEL_ID) is False
 
@@ -453,7 +421,7 @@ def test_production_minimum_rejects_scaled_fixture(tmp_path: Path) -> None:
 @pytest.mark.usefixtures("small_weight_limit")
 @pytest.mark.parametrize("offset, complete", [(-1, False), (0, True), (1, True)])
 def test_weight_size_boundary(tmp_path: Path, offset: int, complete: bool) -> None:
-    _write_complete_hf_cache(
+    write_model_cache(
         tmp_path, PRIMARY_MODEL_ID, weight_bytes=VALID_TEST_WEIGHT_BYTES + offset
     )
 
@@ -463,7 +431,7 @@ def test_weight_size_boundary(tmp_path: Path, offset: int, complete: bool) -> No
 @pytest.mark.usefixtures("small_weight_limit")
 def test_corrupt_model_metadata_is_not_reported_as_complete(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
+    model_root = write_model_cache(cache_dir, PRIMARY_MODEL_ID)
     snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
     (snapshot / "config.json").write_text("{not-json", encoding="utf-8")
 
@@ -475,7 +443,7 @@ def test_weight_symlink_outside_cache_is_not_reported_as_complete(
     tmp_path: Path,
 ) -> None:
     cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(
+    model_root = write_model_cache(
         cache_dir,
         PRIMARY_MODEL_ID,
         create_blobs=True,

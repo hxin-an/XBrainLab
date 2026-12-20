@@ -357,66 +357,52 @@ def _training_warning(
     )
 
 
-def _pending_training_resource_confirmation(
-    ctrl: Any, *, params: dict[str, Any] | None = None
-) -> ToolAttemptDecision:
-    context = _enabled_tool_context(
-        "start_training",
-        generation=91,
-        confirmation=True,
-    )
+@pytest.fixture
+def training_context(ctrl):
+    study = Study()
+    service = configured_trial_split(study, training_mode="group")
+    _use_execution_study(ctrl, study)
+    coordinator = ctrl._tool_attempt_coordinator
+    coordinator._context_source = ApplicationToolContextSource(study)
+    context = coordinator.context_for("start_training")
+    assert isinstance(context, ToolAvailabilityContext)
+    assert context.availability.tool_name == "start_training"
+    assert context.availability.command_name == CommandName.TRAIN.value
+    assert context.availability.enabled and context.state is not None
+    assert context.generation is not None
+    dataset = service.get_view_publication().state.dataset
+    assert dataset.split_spec_saved and not dataset.split_materialized
+    return context
+
+
+@pytest.fixture
+def training_confirmation(ctrl, training_context):
+    """Enter the second confirmation through the real backend warning handler."""
     initial = ToolAttemptDecision(
         action=ToolAttemptAction.EXECUTE,
         command_name="start_training",
-        params=dict(params or {}),
-        context=context,
+        params={"append": True},
+        context=training_context,
     )
-    resource_preflight = _training_resource_preflight()
-    warning = _training_warning(resource_preflight)
-    pending = ctrl._tool_attempt_coordinator.resource_confirmation(
-        initial,
-        warning,
-    )
-    assert isinstance(pending, ToolAttemptDecision)
+    warning = _training_warning(_training_resource_preflight())
+    ctrl._present_tool_execution_outcome(initial, ToolExecutionOutcome(False, warning))
+    pair = ctrl.pending_interactions.confirmation
+    assert isinstance(pair, PendingConfirmation)
+    pending = pair.decision
     assert pending.action is ToolAttemptAction.CONFIRMATION_REQUIRED
     assert pending.command_name == "start_training"
-    assert pending.params == dict(params or {})
-    assert pending.context == context
-    assert isinstance(pending.result, ToolCommandResult)
-    assert pending.result.ok is False
-    assert pending.result.tool_name == "start_training"
-    assert pending.result.command_name == "train"
-    assert pending.result.message == "Training may use most available memory."
-    assert pending.result.error_type == "confirmation_required"
-    assert pending.result.blocked_reason is None
-    assert pending.result.state is None
-    assert pending.result.capability is None
-    assert pending.result.diagnostics == {"resource_preflight": resource_preflight}
-    receipt = pending.resource_preflight_receipt
-    assert isinstance(receipt, ResourceConfirmationChallenge)
-    assert receipt.command_name == "start_training"
-    assert receipt.challenge_id == resource_preflight["confirmation_token"]
-    assert receipt.candidate_id is None
-    assert (
-        receipt.configuration_fingerprint
-        == resource_preflight["configuration_fingerprint"]
+    assert pending.params == {"append": True}
+    assert pending.context == training_context
+    assert pending.result == _training_warning(_training_resource_preflight())
+    assert pending.resource_preflight_receipt == ResourceConfirmationChallenge(
+        command_name="start_training",
+        challenge_id="training-receipt-1",
+        scope_fingerprint="scope-1",
+        configuration_fingerprint="configuration-1",
+        preflight_fingerprint="preflight-1",
+        ttl_seconds=120.0,
     )
-    assert receipt.preflight_fingerprint == resource_preflight["preflight_fingerprint"]
-    assert receipt.scope_fingerprint == resource_preflight["scope_fingerprint"]
-    assert receipt.ttl_seconds == 120.0
-    return pending
-
-
-def _assert_training_resource_context(context: object) -> ToolAvailabilityContext:
-    assert isinstance(context, ToolAvailabilityContext)
-    assert context.availability.tool_name == "start_training"
-    assert context.availability.enabled is True
-    assert context.availability.command_name is None
-    assert context.availability.reason_text == ""
-    assert context.state == {"pipeline_stage": "empty", "generation_marker": 91}
-    assert context.generation == 91
-    assert context.policy_error is None
-    return context
+    return pair
 
 
 def _use_rag_probe(ctrl: Any):
@@ -1996,12 +1982,10 @@ class TestOnUserConfirmed:
     @pytest.mark.parametrize(
         "changed", [False, True], ids=["execute-once", "refresh-receipt"]
     )
-    def test_training_receipt_rechecked_before_start(self, ctrl, changed):
-        params = {} if changed else {"append": True}
-        pending = _pending_training_resource_confirmation(ctrl, params=params.copy())
-        context = _assert_training_resource_context(pending.context)
-        _set_context_reader(ctrl, context)
-        _begin_confirmation(ctrl, pending)
+    def test_training_receipt_rechecked_before_start(
+        self, ctrl, training_context, training_confirmation, changed
+    ):
+        context = training_context
         if changed:
             preflight = _training_resource_preflight(batch_size=64, receipt_suffix="2")
             outcome = ToolExecutionOutcome(False, _training_warning(preflight))
@@ -2013,7 +1997,7 @@ class TestOnUserConfirmed:
             call(
                 "start_training",
                 {
-                    **params,
+                    "append": True,
                     "confirmed": True,
                     "resource_preflight_confirmed": True,
                     "resource_preflight_token": "training-receipt-1",
@@ -2032,22 +2016,20 @@ class TestOnUserConfirmed:
         assert not ctrl.observed.workflow_ui_handoff_requested
         assert not ctrl.observed.turn_finished
 
-    def test_rejected_training_resource_receipt_never_executes(self, ctrl):
-        pending = _pending_training_resource_confirmation(ctrl)
-        _begin_confirmation(ctrl, pending)
-
-        _answer_confirmation(ctrl, approved=False)
-
+    def test_rejected_training_resource_receipt_never_executes(
+        self, ctrl, training_confirmation
+    ):
+        _answer_confirmation(ctrl, training_confirmation.request, approved=False)
         _assert_no_execution(ctrl)
         assert ctrl.pending_interactions.confirmation is None
+        _assert_terminal(ctrl, "cancelled")
 
-    def test_training_resource_approval_rejects_changed_publication(self, ctrl):
-        pending = _pending_training_resource_confirmation(ctrl)
-        context = _assert_training_resource_context(pending.context)
-        assert context.generation is not None
-        _set_context_reader(ctrl, replace(context, generation=context.generation + 1))
-        pair = _begin_confirmation(ctrl, pending)
-        _assert_stale_confirmation(ctrl, pair.request, context.generation + 1)
+    def test_training_resource_approval_rejects_changed_publication(
+        self, ctrl, training_context, training_confirmation
+    ):
+        generation = training_context.generation + 1
+        _set_context_reader(ctrl, replace(training_context, generation=generation))
+        _assert_stale_confirmation(ctrl, training_confirmation.request, generation)
 
     def test_approved_action_pauses_for_backend_resource_confirmation_then_retries(
         self,
@@ -2113,29 +2095,11 @@ class TestOnUserConfirmed:
         _assert_terminal(ctrl, "completed")
 
     def test_resource_warning_without_receipt_fails_closed_before_second_confirmation(
-        self,
-        ctrl,
+        self, ctrl, training_context
     ):
-        study = Study()
-        service = configured_trial_split(study, training_mode="group")
-        _use_execution_study(ctrl, study)
-        prompt_context = application_surface.get_application_context(
-            study,
-            "start_training",
-        )
-        assert isinstance(prompt_context, ToolAvailabilityContext)
-        assert prompt_context.availability.tool_name == "start_training"
-        assert prompt_context.availability.command_name == CommandName.TRAIN.value
-        assert prompt_context.state is not None
-        assert prompt_context.availability.enabled is True
-        state = service.get_view_publication().state
-        assert state.dataset.split_spec_saved is True
-        assert state.dataset.split_materialized is False
         _begin_confirmation(
-            ctrl,
-            _pending_decision("start_training", context=prompt_context),
+            ctrl, _pending_decision("start_training", context=training_context)
         )
-        _set_context_reader(ctrl, prompt_context)
         resource_warning = _training_warning(
             message="Estimated VRAM needs confirmation."
         )
@@ -2319,10 +2283,10 @@ class TestOnUserConfirmed:
         _assert_terminal(ctrl, terminal)
         assert ctrl.pending_interactions.workflow_handoff is None
 
-    def test_ui_handoff_failure_cannot_consume_training_resource_receipt(self, ctrl):
-        pending = _pending_training_resource_confirmation(ctrl)
-        _begin_confirmation(ctrl, pending)
-
+    def test_ui_handoff_failure_cannot_consume_training_resource_receipt(
+        self, ctrl, training_confirmation
+    ):
+        pending = training_confirmation.decision
         resolution = WorkflowUiHandoffResolution.for_request(
             WorkflowUiHandoffRequest.for_decision("create_epoch"),
             status=WorkflowUiHandoffResolutionStatus.UNAVAILABLE,

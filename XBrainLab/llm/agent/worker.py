@@ -208,7 +208,6 @@ class AgentWorker(QObject):
         self.runtime_load_thread: RuntimeLoadThread | None = None
         self.timeout_timer: QTimer | None = None
         self._is_timed_out = False
-        self._timed_out_generation: GenerationThread | None = None
         self._pending_stop_request: AssistantGenerationStopRequest | None = None
         self._active_generation_id: int | None = None
         self._generation_thread_id: int | None = None
@@ -250,17 +249,17 @@ class AgentWorker(QObject):
         activation_id = launch_spec.activation_id
         if self.runtime_load_thread is not None:
             return
-        if self.engine is not None and self.engine.active_backend is None:
-            if not self._close_engine(
-                self.engine, wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS
-            ):
-                self._publish_runtime(
-                    AssistantRuntimePhase.FAILED,
-                    error=SAFE_UNEXPECTED_FAILURE_MESSAGE,
-                    activation_id=activation_id,
-                )
-                return
-            self.engine = None
+        if (
+            self.engine is not None
+            and self.engine.active_backend is None
+            and not self._release_engine(wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS)
+        ):
+            self._publish_runtime(
+                AssistantRuntimePhase.FAILED,
+                error=SAFE_UNEXPECTED_FAILURE_MESSAGE,
+                activation_id=activation_id,
+            )
+            return
         if self.engine:
             if activation_id > 0:
                 active = self._runtime_launch_spec
@@ -299,22 +298,19 @@ class AgentWorker(QObject):
             )
             self.log.emit(redact_public_text(launch_spec.selection_detail))
 
-        candidate_engine: LocalRuntimeProcessOwner | None = None
         try:
             logger.info("Initializing LLM Engine...")
             self.log.emit("Loading AI Model...")
 
-            candidate_engine = (
+            self.engine = (
                 LocalRuntimeProcessOwner(config, engine_factory=self._engine_factory)
                 if self._engine_factory is not None
                 else LocalRuntimeProcessOwner(config)
             )
-            self.engine = candidate_engine
-            self._start_runtime_load(candidate_engine)
+            self._start_runtime_load(self.engine)
         except Exception as exc:
             failure_message = _runtime_load_failure_message(exc)
-            if candidate_engine is not None and self._close_engine(candidate_engine):
-                self.engine = None
+            self._release_engine()
             self._publish_runtime(
                 AssistantRuntimePhase.FAILED,
                 error=failure_message,
@@ -339,8 +335,7 @@ class AgentWorker(QObject):
         if payload is not self.runtime_load_thread or payload.engine is not self.engine:
             return
         if self._shutdown_requested:
-            if self._close_engine(payload.engine):
-                self.engine = None
+            self._release_engine()
             return
         if payload.persist_selection:
             try:
@@ -378,8 +373,7 @@ class AgentWorker(QObject):
             or thread_payload.engine is not self.engine
         ):
             return
-        if self._close_engine(thread_payload.engine):
-            self.engine = None
+        self._release_engine()
         if self._shutdown_requested:
             return
         error = (
@@ -412,6 +406,15 @@ class AgentWorker(QObject):
                 operation="close_runtime",
             )
             return False
+
+    def _release_engine(self, *, wait_ms: int = 0) -> bool:
+        """Keep a failed process owner available for the next shutdown attempt."""
+        if self.engine is None:
+            return True
+        if not self._close_engine(self.engine, wait_ms=wait_ms):
+            return False
+        self.engine = None
+        return True
 
     def _cleanup_runtime_load(self, *, wait_ms: int) -> bool:
         """Stop an in-flight process load through the exact owned process."""
@@ -447,15 +450,14 @@ class AgentWorker(QObject):
         self._generation_thread_id = None
         if self._active_generation_id == generation_id:
             self._active_generation_id = None
+        timed_out = self._is_timed_out
+        self._is_timed_out = False
         request = self._pending_stop_request
         if request is not None:
             self._pending_stop_request = None
-            self._timed_out_generation = None
-            self._is_timed_out = False
             self._active_generation_id = None
             self._acknowledge_generation_stop(request, stopped=True)
-        elif self._timed_out_generation is thread:
-            self._timed_out_generation = None
+        elif timed_out and not self._shutdown_requested:
             message = "Error: Generation timed out (Local LLM is too slow)."
             if generation_id is not None and generation_id > 0:
                 self.generation_error.emit(generation_id, message)
@@ -510,11 +512,9 @@ class AgentWorker(QObject):
 
     def _retire_restart_required_engine(self) -> None:
         """Fence a terminated model process and publish retry-only readiness."""
-        engine = self.engine
-        if engine is None:
+        if self.engine is None:
             return
-        if self._close_engine(engine):
-            self.engine = None
+        self._release_engine()
         self._publish_runtime(
             AssistantRuntimePhase.FAILED,
             error=RUNTIME_RESTART_REQUIRED_MESSAGE,
@@ -587,7 +587,6 @@ class AgentWorker(QObject):
             self._acknowledge_generation_stop(payload, stopped=stopped)
             return
         self._pending_stop_request = payload
-        self._timed_out_generation = None
         stopped = self._cleanup_generation_thread(
             wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS,
         )
@@ -713,8 +712,6 @@ class AgentWorker(QObject):
             self._track_generation_thread(generation_thread)
 
             # Timeout timer (thread-safe UI timer) — reuse existing or create once
-            self._is_timed_out = False
-            self._timed_out_generation = None
 
             timeout_timer = self.timeout_timer
             if timeout_timer is None:
@@ -800,9 +797,7 @@ class AgentWorker(QObject):
         timed-out flag prevents stale callbacks from further processing.
         """
         if self.generation_thread and self.generation_thread.isRunning():
-            thread = self.generation_thread
             self._is_timed_out = True
-            self._timed_out_generation = thread
             if self.timeout_timer is not None:
                 self.timeout_timer.stop()
             logger.error("Agent generation timed out.")
@@ -864,9 +859,7 @@ class AgentWorker(QObject):
         )
         self.log.emit(f"Switching to {redact_public_text(launch_spec.model_id)}...")
 
-        if self.engine is not None and not self._close_engine(
-            self.engine, wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS
-        ):
+        if not self._release_engine(wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS):
             self._publish_runtime(
                 AssistantRuntimePhase.FAILED,
                 error=SAFE_UNEXPECTED_FAILURE_MESSAGE,
@@ -878,7 +871,6 @@ class AgentWorker(QObject):
 
         # Replacement uses the same asynchronous load as startup, so queued
         # shutdown remains available while the new process loads its model.
-        self.engine = None
         self.initialize_agent(launch_spec)
         if self.runtime_load_thread is not None:
             self.runtime_load_thread.persist_selection = True
@@ -888,19 +880,13 @@ class AgentWorker(QObject):
         self._shutdown_requested = True
         if self.timeout_timer is not None:
             self.timeout_timer.stop()
-        self._timed_out_generation = None
-        if not self._cleanup_runtime_load(wait_ms=wait_ms):
+        if not (
+            self._cleanup_runtime_load(wait_ms=wait_ms)
+            and self._cleanup_generation_thread(wait_ms=wait_ms)
+            and self._release_engine(wait_ms=wait_ms)
+        ):
             self.shutdown_finished.emit(False)
             return False
-        stopped = self._cleanup_generation_thread(wait_ms=wait_ms)
-        if not stopped:
-            self.shutdown_finished.emit(False)
-            return False
-        if self.engine is not None:
-            if not self._close_engine(self.engine, wait_ms=wait_ms):
-                self.shutdown_finished.emit(False)
-                return False
-            self.engine = None
         self._runtime_launch_spec = None
         self._publish_runtime(AssistantRuntimePhase.IDLE, activation_id=0)
         self.shutdown_finished.emit(True)

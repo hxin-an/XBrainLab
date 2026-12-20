@@ -6,7 +6,9 @@ import os
 
 import pytest
 
+from tests.unit.llm.core.model_cache import VALID_TEST_WEIGHT_BYTES
 from XBrainLab.backend.application.resource_guard import ResourceChecker
+from XBrainLab.llm.core import model_catalog
 
 
 @pytest.fixture(autouse=True)
@@ -72,4 +74,12 @@ def materialization(monkeypatch, safe_cpu_model_load_ram):
         tokenizer=tokenizer,
         probe=probe,
         quantization=quantization,
+    )
+
+
+@pytest.fixture
+def small_weight_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scale only opted-in artifact tests, retaining the real completeness checks."""
+    monkeypatch.setattr(
+        model_catalog, "MIN_MODEL_WEIGHT_BYTES", VALID_TEST_WEIGHT_BYTES
     )

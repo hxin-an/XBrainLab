@@ -16,7 +16,8 @@ def tool_contract_for_llm(
     """Return a compact, schema-constrained tool definition for the LLM."""
     # BaseTool.parameters returns a detached schema for each caller.
     parameters = tool.parameters
-    _normalize_object_schema(parameters)
+    if parameters.get("type") == "object":
+        _normalize_schema(parameters)
     return {
         "name": tool.name,
         "taxonomy": TOOL_TAXONOMY.get(tool.name, "Workflow"),
@@ -25,26 +26,16 @@ def tool_contract_for_llm(
     }
 
 
-def _normalize_object_schema(schema: dict[str, Any]) -> None:
-    if schema.get("type") != "object":
-        return
-
-    properties = schema.get("properties")
-    if isinstance(properties, dict):
+def _normalize_schema(schema: dict[str, Any]) -> None:
+    """Close object schemas, including nested properties and array members."""
+    if schema.get("type") == "object":
         schema.setdefault("additionalProperties", False)
-        for property_schema in properties.values():
-            if isinstance(property_schema, dict):
-                _normalize_object_schema(property_schema)
-                _normalize_array_schema(property_schema)
-    else:
-        schema.setdefault("properties", {})
-        schema.setdefault("additionalProperties", False)
-
-
-def _normalize_array_schema(schema: dict[str, Any]) -> None:
-    if schema.get("type") != "array":
-        return
-    items = schema.get("items")
-    if isinstance(items, dict):
-        _normalize_object_schema(items)
-        _normalize_array_schema(items)
+        properties = schema.setdefault("properties", {})
+        if isinstance(properties, dict):
+            for child in properties.values():
+                if isinstance(child, dict):
+                    _normalize_schema(child)
+    elif schema.get("type") == "array":
+        items = schema.get("items")
+        if isinstance(items, dict):
+            _normalize_schema(items)

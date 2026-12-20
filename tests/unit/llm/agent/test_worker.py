@@ -632,11 +632,10 @@ class TestOnTimeout:
         self, worker, running_thread
     ):
         worker._active_generation_id = 41
-        worker._is_timed_out = False
 
         worker._on_timeout()
 
-        assert worker._is_timed_out
+        assert running_thread.interrupts == 1
         assert not worker.observed.error
         assert not worker.observed.generation_error
         assert not worker.observed.generation_finished
@@ -656,9 +655,11 @@ class TestOnTimeout:
         worker.generation_thread = GenerationThread(
             _StreamingEngine(), generation_request()
         )
-        worker._is_timed_out = False
+        worker._active_generation_id = 41
         worker._on_timeout()
-        assert not worker._is_timed_out
+        worker._on_generation_finished(41)
+        assert worker.observed.generation_finished == [(41, [])]
+        assert not worker.observed.generation_error
 
 
 @pytest.mark.parametrize("generation,success", [(51, True), (61, False)])
@@ -666,7 +667,6 @@ def test_current_terminal_stops_timer_and_clears_generation(
     timed_worker, generation, success
 ):
     worker = timed_worker
-    worker._is_timed_out = False
     worker._active_generation_id = generation
     if success:
         worker._on_generation_finished(generation)
@@ -686,11 +686,12 @@ def test_current_terminal_stops_timer_and_clears_generation(
 @pytest.mark.parametrize("outcome", ["success", "error"])
 @pytest.mark.parametrize("timed_out", [True, False], ids=["timeout", "stale_id"])
 def test_late_generation_terminal_preserves_active_request(
-    timed_worker, outcome, timed_out
+    timed_worker, running_thread, outcome, timed_out
 ):
     worker = timed_worker
     worker._active_generation_id = 62
-    worker._is_timed_out = timed_out
+    if timed_out:
+        worker._on_timeout()
     terminal_id = 62 if timed_out else 61
 
     if outcome == "success":
@@ -699,7 +700,7 @@ def test_late_generation_terminal_preserves_active_request(
         worker._on_generation_error(terminal_id, "oops")
 
     assert worker._active_generation_id == 62
-    assert worker.timeout_timer.isActive()
+    assert worker.timeout_timer.isActive() is not timed_out
     assert not worker.observed.generation_finished
     assert not worker.observed.generation_error
     assert not worker.observed.error
