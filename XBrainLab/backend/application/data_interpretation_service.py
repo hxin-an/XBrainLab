@@ -38,7 +38,6 @@ from .commands import (
 )
 from .data_interpretation_apply_preparation import (
     InterpretationApplyPlan,
-    PipelineStateIdentity,
     PreparedInterpretationApply,
     apply_to_detached_recordings,
     assert_source_content_boundaries_match,
@@ -220,11 +219,7 @@ class DataInterpretationCommandService:
         if decision is None:
             raise PreconditionError("Validate an interpretation before applying it.")
         self._ensure_candidate_can_apply(command, candidate, decision)
-        training_boundary = self._pipeline_transaction.begin_raw_replacement()
-        training_startup_snapshot = (
-            self._pipeline_transaction.capture_training_startup_snapshot()
-        )
-        pipeline_snapshot = self._pipeline_transaction.capture()
+        replacement = self._pipeline_transaction.capture_replacement(replace_raw=True)
         return InterpretationApplyPlan(
             command=command,
             candidate_id=candidate.candidate_id,
@@ -232,10 +227,7 @@ class DataInterpretationCommandService:
                 candidate.content_identity.get("scope_sha256") or ""
             ),
             application=application_boundary,
-            training=training_boundary,
-            training_startup_snapshot=training_startup_snapshot,
-            pipeline_snapshot=pipeline_snapshot,
-            pipeline_identity=PipelineStateIdentity.from_snapshot(pipeline_snapshot),
+            replacement=replacement,
             interpretation_identity=self.state.session_identity(),
             staged_state=self.state.stage_command(command),
         )
@@ -342,8 +334,7 @@ class DataInterpretationCommandService:
             or current_scope_sha256 != plan.content_scope_sha256
             or current_scope_sha256 != prepared.verified_scope_sha256
             or not self.state.session_identity_is_current(plan.interpretation_identity)
-            or PipelineStateIdentity.from_snapshot(current_pipeline)
-            != plan.pipeline_identity
+            or not plan.replacement.pipeline.matches(current_pipeline)
         ):
             raise self._stale_apply_error()
         self._assert_reviewed_bids_index_is_current(candidate)
@@ -359,7 +350,7 @@ class DataInterpretationCommandService:
             nonlocal rollback_state
             self.dataset.commit_prepared_import(prepared.dataset)
             rollback_state = self.state.publish_command(
-                plan.command, prepared.take_staged_state()
+                plan.command, prepared.staged_state.take()
             )
 
         def restore_session() -> None:
@@ -367,10 +358,8 @@ class DataInterpretationCommandService:
                 self.state.publish_staged_session_state(rollback_state)
 
         trainer_retired = transaction.commit_pipeline_replacement(
-            plan.training,
+            plan.replacement,
             publish=publish,
-            training_snapshot=plan.training_startup_snapshot,
-            pipeline_snapshot=plan.pipeline_snapshot,
             restore_session=restore_session,
         )
         return prepared.message, {

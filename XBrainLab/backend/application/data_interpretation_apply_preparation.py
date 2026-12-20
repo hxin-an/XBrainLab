@@ -21,7 +21,6 @@ from XBrainLab.backend.load_data.label_resource_reader import (
     AdmittedLabelResourceReader,
 )
 from XBrainLab.backend.load_data.review import ValidationDecision
-from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 from XBrainLab.backend.utils.filesystem_identity import (
     FilesystemIdentityError,
     entry_version,
@@ -33,13 +32,12 @@ from .commands import ApplyInterpretationCommand
 from .data_interpretation_apply import DataInterpretationApplyService
 from .data_interpretation_state import (
     DataInterpretationSessionState,
-    InterpretationSessionCheckpoint,
     InterpretationSessionIdentity,
     StagedInterpretationSessionState,
 )
 from .errors import ApplicationError, PreconditionError
 from .owned_work import owned_work_checkpoint
-from .pipeline_transaction import PipelineStateIdentity, PipelineStateSnapshot
+from .pipeline_transaction import PipelineReplacement
 from .results import ErrorType
 from .state import PreparedCommandBoundary
 
@@ -99,10 +97,7 @@ class InterpretationApplyPlan:
     candidate_id: str
     content_scope_sha256: str
     application: PreparedCommandBoundary
-    training: TrainingPipelineMutationBoundary
-    training_startup_snapshot: Any
-    pipeline_snapshot: PipelineStateSnapshot
-    pipeline_identity: PipelineStateIdentity
+    replacement: PipelineReplacement
     interpretation_identity: InterpretationSessionIdentity
     staged_state: StagedInterpretationSessionState
 
@@ -120,10 +115,6 @@ class PreparedInterpretationApply:
     message: str
     diagnostics: dict[str, Any]
     verified_scope_sha256: str | None = None
-
-    def take_staged_state(self) -> InterpretationSessionCheckpoint:
-        """Transfer prepared interpretation dictionaries to the live session."""
-        return self.staged_state.take()
 
 
 def apply_to_detached_recordings(

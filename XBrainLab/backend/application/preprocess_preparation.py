@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 
 from XBrainLab.backend.dataset.state import PreparedChannelSelection
 from XBrainLab.backend.preprocessor.state import PreparedPreprocessData
-from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 
 from .capabilities import build_capability_policy
 from .commands import (
@@ -17,10 +16,7 @@ from .commands import (
     PreprocessCommand,
     PreprocessOperation,
 )
-from .pipeline_transaction import (
-    PipelineStateIdentity,
-    PipelineStateSnapshot,
-)
+from .pipeline_transaction import PipelineReplacement
 from .state import (
     PreparedCommandBoundary,
     only_montage_preparation_status_changed,
@@ -36,10 +32,7 @@ class PreprocessMutationPlan:
 
     command: PreprocessCommand | CreateEpochCommand
     application: PreparedCommandBoundary
-    training: TrainingPipelineMutationBoundary
-    training_startup_snapshot: Any
-    pipeline_snapshot: PipelineStateSnapshot
-    pipeline_identity: PipelineStateIdentity
+    replacement: PipelineReplacement
 
 
 @dataclass(frozen=True, slots=True)

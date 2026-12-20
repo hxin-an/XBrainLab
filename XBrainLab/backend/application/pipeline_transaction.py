@@ -64,38 +64,34 @@ class PipelineStateSnapshot:
     dataset_generator: Any | None
     dataset_locked: bool
 
+    def matches(self, other: PipelineStateSnapshot) -> bool:
+        """Compare holders in order without invoking EEG or array equality."""
+        return (
+            self.epoch_data is other.epoch_data
+            and self.dataset_generator is other.dataset_generator
+            and self.dataset_locked == other.dataset_locked
+            and _same_objects(self.loaded_data, other.loaded_data)
+            and _same_objects(self.backup_loaded_data, other.backup_loaded_data)
+            and _same_objects(self.preprocessed_data, other.preprocessed_data)
+            and _same_objects(self.datasets, other.datasets)
+        )
+
+
+def _same_objects(left: tuple[Any, ...] | None, right: tuple[Any, ...] | None) -> bool:
+    if left is None or right is None:
+        return left is right
+    return len(left) == len(right) and all(
+        a is b for a, b in zip(left, right, strict=True)
+    )
+
 
 @dataclass(frozen=True, slots=True)
-class PipelineStateIdentity:
-    """Object identity boundary for one captured EEG pipeline state."""
+class PipelineReplacement:
+    """Training lease and rollback inputs from the same admission."""
 
-    loaded_data: tuple[int, ...]
-    backup_loaded_data: tuple[int, ...] | None
-    preprocessed_data: tuple[int, ...]
-    epoch_data: int | None
-    datasets: tuple[int, ...]
-    dataset_generator: int | None
-    dataset_locked: bool
-
-    @classmethod
-    def from_snapshot(cls, snapshot: PipelineStateSnapshot) -> PipelineStateIdentity:
-        return cls(
-            loaded_data=tuple(id(item) for item in snapshot.loaded_data),
-            backup_loaded_data=(
-                None
-                if snapshot.backup_loaded_data is None
-                else tuple(id(item) for item in snapshot.backup_loaded_data)
-            ),
-            preprocessed_data=tuple(id(item) for item in snapshot.preprocessed_data),
-            epoch_data=None if snapshot.epoch_data is None else id(snapshot.epoch_data),
-            datasets=tuple(id(item) for item in snapshot.datasets),
-            dataset_generator=(
-                None
-                if snapshot.dataset_generator is None
-                else id(snapshot.dataset_generator)
-            ),
-            dataset_locked=snapshot.dataset_locked,
-        )
+    boundary: TrainingPipelineMutationBoundary
+    training_snapshot: Any
+    pipeline: PipelineStateSnapshot
 
 
 @dataclass(frozen=True)
@@ -248,29 +244,40 @@ class PipelineStateTransaction:
         """Compare-and-retire training truth after data mutation succeeds."""
         return self._training_runtime.commit_pipeline_invalidation(expected)
 
+    def capture_replacement(self, *, replace_raw: bool) -> PipelineReplacement:
+        boundary = (
+            self.begin_raw_replacement()
+            if replace_raw
+            else self.begin_downstream_replacement()
+        )
+        return PipelineReplacement(
+            boundary, self.capture_training_startup_snapshot(), self.capture()
+        )
+
     def commit_pipeline_replacement(
         self,
-        expected: TrainingPipelineMutationBoundary,
+        replacement: PipelineReplacement,
         *,
         publish: Callable[[], None],
-        training_snapshot: Any,
-        pipeline_snapshot: PipelineStateSnapshot,
         restore_session: Callable[[], None] | None = None,
     ) -> bool:
         """Publish a prepared replacement, restoring captured owners on failure."""
         try:
             return self._training_runtime.commit_pipeline_replacement(
-                expected,
+                replacement.boundary,
                 publish=publish,
             )
         except BaseException as exc:
             if is_stale_pipeline_boundary_error(exc):
                 raise  # The newer generation owns the state now.
             restores: list[Callable[[], None]] = [
-                partial(self.restore_training_startup_snapshot, training_snapshot)
+                partial(
+                    self.restore_training_startup_snapshot,
+                    replacement.training_snapshot,
+                )
             ]
             if restore_session is not None:
                 restores.append(restore_session)
-            restores.append(partial(self.restore, pipeline_snapshot))
+            restores.append(partial(self.restore, replacement.pipeline))
             restore_after_failure(exc, *restores)
             raise

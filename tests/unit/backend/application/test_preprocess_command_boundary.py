@@ -6,7 +6,6 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event, Thread
-from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -15,7 +14,6 @@ import pytest
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _paused_command,
-    assert_training_publication_restored,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _apply_reviewed_epoch_fixture,
@@ -42,13 +40,10 @@ from XBrainLab.backend.application.resource_guard import (
     ResourceChecker,
     ResourceCheckResult,
 )
-from XBrainLab.backend.dataset.recording import Raw
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.preprocessor.channel_selection import ChannelSelection
 from XBrainLab.backend.preprocessor.normalize import Normalize
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.trainer import Trainer
 
 
 def _loaded_study():
@@ -832,162 +827,41 @@ def test_channel_selection_reviewed_boundary_rejects_stale_review(
     assert study.is_locked() is False
 
 
+@pytest.mark.parametrize(
+    "command, setter",
+    [
+        (_normalize(), "set_preprocessed_data_list"),
+        (
+            PreprocessCommand(PreprocessOperation.CHANNEL_SELECTION, channels=["C3"]),
+            "set_loaded_data_list",
+        ),
+    ],
+)
 def test_preprocess_commit_failure_rolls_back_complete_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    study = _loaded_study()
-    service = ApplicationService(study)
-    snapshot = service.pipeline_transaction.capture()
-    original_set = study.set_preprocessed_data_list
+    monkeypatch, command, setter, channel_service
+):
+    study = channel_service.study
+    snapshot = channel_service.pipeline_transaction.capture()
+    original_set = getattr(study, setter)
 
-    def _mutate_then_fail(
-        rows: list[Raw],
-        force_update: bool = False,
-    ) -> None:
+    def mutate_then_fail(rows, force_update=False):
         original_set(rows, force_update=force_update)
-        raise RuntimeError("preprocess publication failed")
+        if setter == "set_loaded_data_list":
+            study.data_manager.backup_loaded_data_list = list(rows)
+        raise RuntimeError("publication failed")
 
-    monkeypatch.setattr(study, "set_preprocessed_data_list", _mutate_then_fail)
-
-    result = service.execute(_normalize())
-
+    monkeypatch.setattr(study, setter, mutate_then_fail)
+    result = channel_service.execute(command)
     assert result.failed
     assert result.error_type is ErrorType.INTERNAL
-    assert "preprocess publication failed" in result.message
-    restored = service.pipeline_transaction.capture()
-    assert restored.loaded_data == snapshot.loaded_data
-    assert restored.backup_loaded_data == snapshot.backup_loaded_data
-    assert restored.preprocessed_data == snapshot.preprocessed_data
+    assert "publication failed" in result.message
+    restored = channel_service.pipeline_transaction.capture()
+    assert restored == snapshot
     assert restored.epoch_data is snapshot.epoch_data
-    assert restored.datasets == snapshot.datasets
     assert restored.dataset_generator is snapshot.dataset_generator
     assert restored.dataset_locked is snapshot.dataset_locked
+    assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
     assert all(not row.get_preprocess_history() for row in study.preprocessed_data_list)
-
-
-def test_preprocess_retirement_failure_restores_pipeline_and_training_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    study = _loaded_study()
-    trainer = Trainer([])
-    history_holder = MagicMock(name="completed_training_history")
-    trainer.training_plan_holders = cast(Any, [history_holder])
-    study.training_manager.trainer = trainer
-    service = ApplicationService(study)
-    pipeline_before = service.pipeline_transaction.capture()
-    publication_before = service.get_view_publication()
-
-    def _mutate_training_then_fail(expected, *, publish) -> bool:
-        del expected
-        publish()
-        trainer.clear_history()
-        study.training_manager.trainer = None
-        raise RuntimeError("trainer retirement failed after cleanup")
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "commit_pipeline_replacement",
-        _mutate_training_then_fail,
-    )
-
-    result = service.execute(_normalize())
-
-    assert result.failed
-    assert result.error_type is ErrorType.INTERNAL
-    assert "trainer retirement failed after cleanup" in result.message
-    pipeline_after = service.pipeline_transaction.capture()
-    assert pipeline_after == pipeline_before
-    assert study.training_manager.trainer is trainer
-    assert trainer.get_training_plan_holders() == [history_holder]
-    assert_training_publication_restored(service, publication_before)
-
-
-def test_preprocess_stale_training_boundary_preserves_newer_training_truth(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    study = _loaded_study()
-    previous_trainer = Trainer([])
-    replacement_trainer = Trainer([])
-    study.training_manager.trainer = previous_trainer
-    service = ApplicationService(study)
-    pipeline_before = service.pipeline_transaction.capture()
-
-    def restore_training(*args, **kwargs):
-        pytest.fail("stale boundary attempted to restore old training")
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "restore_startup_rollback_snapshot",
-        restore_training,
-    )
-
-    def _replace_training_then_reject(expected, *, publish) -> bool:
-        del expected, publish
-        study.training_manager.trainer = replacement_trainer
-        raise StaleTrainingPipelineMutationError
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "commit_pipeline_replacement",
-        _replace_training_then_reject,
-    )
-
-    result = service.execute(_normalize())
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["code"] == "training_pipeline_boundary_changed"
-    assert service.pipeline_transaction.capture() == pipeline_before
-    assert study.training_manager.trainer is replacement_trainer
-    assert result.state.training.has_trainer is True
-
-
-def test_preprocess_base_exception_survives_best_effort_rollback_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _SentinelControlFlow(BaseException):
-        pass
-
-    study = _loaded_study()
-    study.training_manager.trainer = Trainer([])
-    service = ApplicationService(study)
-    pipeline_before = service.pipeline_transaction.capture()
-    sentinel = _SentinelControlFlow("stop command execution")
-
-    def _publish_then_abort(expected, *, publish) -> bool:
-        del expected
-        publish()
-        raise sentinel
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "commit_pipeline_replacement",
-        _publish_then_abort,
-    )
-    restored = []
-    original_restore = service.pipeline_transaction.restore
-
-    def fail_training_rollback(*args, **kwargs):
-        restored.append("training")
-        raise RuntimeError("training rollback failed")
-
-    def restore_pipeline(*args, **kwargs):
-        restored.append("pipeline")
-        return original_restore(*args, **kwargs)
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "restore_startup_rollback_snapshot",
-        fail_training_rollback,
-    )
-    monkeypatch.setattr(service.pipeline_transaction, "restore", restore_pipeline)
-
-    with pytest.raises(_SentinelControlFlow) as exc_info:
-        service.execute(_normalize())
-
-    assert exc_info.value is sentinel
-    assert sorted(restored) == ["pipeline", "training"]
-    assert service.pipeline_transaction.capture() == pipeline_before
 
 
 def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
@@ -1058,45 +932,6 @@ def test_concurrent_metadata_edit_invalidates_prepared_channels_or_epochs(
         service.get_owned_operation(operation.operation_id).phase
         is OwnedWorkPhase.FAILED
     )
-
-
-def test_channel_selection_commit_failure_restores_backup_and_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    study = _two_channel_study()
-    service = ApplicationService(study)
-    snapshot = service.pipeline_transaction.capture()
-    original_set = study.set_loaded_data_list
-
-    def _mutate_then_fail(
-        rows: list[Raw],
-        force_update: bool = False,
-    ) -> None:
-        original_set(rows, force_update=force_update)
-        study.data_manager.backup_loaded_data_list = list(rows)
-        raise RuntimeError("channel publication failed")
-
-    monkeypatch.setattr(study, "set_loaded_data_list", _mutate_then_fail)
-
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.CHANNEL_SELECTION,
-            channels=["C3"],
-        )
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.INTERNAL
-    assert "channel publication failed" in result.message
-    restored = service.pipeline_transaction.capture()
-    assert restored.loaded_data == snapshot.loaded_data
-    assert restored.backup_loaded_data == snapshot.backup_loaded_data
-    assert restored.preprocessed_data == snapshot.preprocessed_data
-    assert restored.epoch_data is snapshot.epoch_data
-    assert restored.datasets == snapshot.datasets
-    assert restored.dataset_generator is snapshot.dataset_generator
-    assert restored.dataset_locked is snapshot.dataset_locked
-    assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
 
 
 def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(

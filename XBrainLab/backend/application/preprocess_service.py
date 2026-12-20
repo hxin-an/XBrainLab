@@ -52,7 +52,6 @@ from .errors import (
     PreconditionError,
 )
 from .pipeline_transaction import (
-    PipelineStateIdentity,
     PipelineStateTransaction,
     restore_after_failure,
 )
@@ -134,18 +133,11 @@ class PreprocessCommandService:
         application_boundary: PreparedCommandBoundary,
     ) -> PreprocessMutationPlan:
         """Capture identities for a transform that will run outside the lock."""
-        training_boundary = self._pipeline_transaction.begin_downstream_replacement()
-        training_startup_snapshot = (
-            self._pipeline_transaction.capture_training_startup_snapshot()
-        )
-        pipeline_snapshot = self._pipeline_transaction.capture()
+        replacement = self._pipeline_transaction.capture_replacement(replace_raw=False)
         return PreprocessMutationPlan(
             command=deepcopy(command),
             application=application_boundary,
-            training=training_boundary,
-            training_startup_snapshot=training_startup_snapshot,
-            pipeline_snapshot=pipeline_snapshot,
-            pipeline_identity=PipelineStateIdentity.from_snapshot(pipeline_snapshot),
+            replacement=replacement,
         )
 
     def prepare_command(
@@ -154,7 +146,7 @@ class PreprocessCommandService:
     ) -> PreparedPreprocessCommand:
         """Transform captured EEG holders without touching the active Study."""
         command = plan.command
-        inputs = plan.pipeline_snapshot.preprocessed_data
+        inputs = plan.replacement.pipeline.preprocessed_data
         prepared_data: PreparedChannelSelection | PreparedPreprocessData
         handler_result: HandlerResult
         if isinstance(command, CreateEpochCommand):
@@ -167,7 +159,7 @@ class PreprocessCommandService:
             PreprocessOperation.SELECT_CHANNELS,
         ):
             channels = self._require(command.channels, "channels")
-            inputs = plan.pipeline_snapshot.loaded_data
+            inputs = plan.replacement.pipeline.loaded_data
             prepared_data = self.dataset.prepare_channel_selection(
                 channels, source_data=inputs
             )
@@ -197,16 +189,16 @@ class PreprocessCommandService:
         """Revalidate captured pipeline identity and publish one short commit."""
         plan = prepared.plan
         prepared_data = prepared.prepared_data
-        current = PipelineStateIdentity.from_snapshot(
-            self._pipeline_transaction.capture()
-        )
+        snapshot = plan.replacement.pipeline
         expected_source = (
-            plan.pipeline_identity.loaded_data
+            snapshot.loaded_data
             if isinstance(prepared_data, PreparedChannelSelection)
-            else plan.pipeline_identity.preprocessed_data
+            else snapshot.preprocessed_data
         )
-        pipeline_changed = current != plan.pipeline_identity
-        if pipeline_changed or prepared_data.source_identity != expected_source:
+        pipeline_changed = not snapshot.matches(self._pipeline_transaction.capture())
+        if pipeline_changed or prepared_data.source_identity != tuple(
+            map(id, expected_source)
+        ):
             raise PreconditionError(
                 "EEG pipeline state changed while preprocessing was prepared. "
                 "Review the current data and retry."
@@ -229,10 +221,8 @@ class PreprocessCommandService:
                     self._project_epoch()
 
         trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(
-            plan.training,
+            plan.replacement,
             publish=publish,
-            training_snapshot=plan.training_startup_snapshot,
-            pipeline_snapshot=plan.pipeline_snapshot,
         )
         return prepared.message, {
             **prepared.diagnostics,

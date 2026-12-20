@@ -28,6 +28,7 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     ErrorType,
+    PreprocessCommand,
     SaveInterpretationRecipeCommand,
 )
 from XBrainLab.backend.application.data_interpretation_apply import (
@@ -98,7 +99,10 @@ def _completed_history(tmp_path: Path) -> TrainingPlanHolder:
     return history_holder
 
 
-def test_apply_retirement_failure_restores_pipeline_and_training_history(
+@pytest.mark.parametrize("apply", [False, True], ids=["normalize", "import"])
+def test_retirement_failure_restores_pipeline_and_training_history(
+    apply,
+    request,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -107,6 +111,7 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     for path in (previous_path, eeg_path):
         _write_reviewed_epoch_fixture(path)
     service = ApplicationService()
+    request.addfinalizer(service.close)
     study = service.study
     _apply_reviewed_epoch_fixture(service, previous_path)
     applied = service.get_state()
@@ -129,32 +134,42 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     publication_before = service.get_view_publication()
     assert publication_before.training_history
     assert publication_before.training_history[0]["epoch"] == 7
-    # The command and training guards each prevent replacing a trainer. First
-    # prove the public command fails closed, then test rollback beyond both.
-    command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    blocked = service.execute(command)
-    assert blocked.error_type is ErrorType.PRECONDITION
-    assert "after trainer creation" in blocked.message
-    assert study.training_manager.trainer is trainer
-    assert service.pipeline_transaction.capture() == pipeline_before
+    if apply:
+        # The command and training guards each prevent replacing a trainer. First
+        # prove the public command fails closed, then test rollback beyond both.
+        command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
+        blocked = service.execute(command)
+        assert blocked.error_type is ErrorType.PRECONDITION
+        assert "after trainer creation" in blocked.message
+        assert study.training_manager.trainer is trainer
+        assert service.pipeline_transaction.capture() == pipeline_before
 
-    monkeypatch.setattr(service, "_ensure_command_allowed", lambda *_args: None)
-    monkeypatch.setattr(
-        service.pipeline_transaction,
-        "begin_raw_replacement",
-        service.pipeline_transaction.begin_downstream_replacement,
-    )
+        monkeypatch.setattr(service, "_ensure_command_allowed", lambda *_args: None)
+        monkeypatch.setattr(
+            service.pipeline_transaction,
+            "begin_raw_replacement",
+            service.pipeline_transaction.begin_downstream_replacement,
+        )
+
+    else:
+        command = PreprocessCommand("normalize", method="z-score")
 
     def _mutate_training_then_fail(expected, *, publish) -> bool:
         del expected
         publish()
-        assert (
-            interpretation.state.resolve_applied_interpretation().interpretation_id
-            != previous_interpretation_id
-        )
+        if apply:
+            assert (
+                interpretation.state.resolve_applied_interpretation().interpretation_id
+                != previous_interpretation_id
+            )
+        else:
+            assert (
+                study.preprocessed_data_list[0]
+                is not pipeline_before.preprocessed_data[0]
+            )
         trainer.clear_history()
         study.training_manager.trainer = None
-        raise RuntimeError("apply trainer retirement failed after cleanup")
+        raise RuntimeError("trainer retirement failed after cleanup")
 
     monkeypatch.setattr(
         study.training_manager,
@@ -166,7 +181,7 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
 
     assert result.failed
     assert result.error_type is ErrorType.INTERNAL
-    assert "apply trainer retirement failed after cleanup" in result.message
+    assert "trainer retirement failed after cleanup" in result.message
     assert service.pipeline_transaction.capture() == pipeline_before
     assert study.training_manager.trainer is trainer
     assert trainer.get_training_plan_holders() == [history_holder]
@@ -187,28 +202,36 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     assert_training_publication_restored(service, publication_before)
 
 
-@pytest.mark.parametrize("previously_applied", [False, True])
-def test_apply_stale_training_boundary_preserves_newer_training_truth(
+@pytest.mark.parametrize("case", ["import", "replace", "normalize"])
+def test_stale_training_boundary_preserves_newer_training_truth(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    previously_applied: bool,
+    case,
     request: pytest.FixtureRequest,
 ) -> None:
     service = ApplicationService()
     request.addfinalizer(service.close)
     study = service.study
-    if previously_applied:
+    if case == "replace":
         previous = tmp_path / "previous_raw.fif"
         _write_reviewed_epoch_fixture(previous)
         _apply_reviewed_epoch_fixture(service, previous)
-    eeg_path = tmp_path / "replacement_raw.fif"
-    _write_reviewed_epoch_fixture(eeg_path)
-    candidate_id = _review_replacement(service, eeg_path)
+    if case == "normalize":
+        study.set_loaded_data_list([_minimal_raw(tmp_path / "active.fif")])
+        study.training_manager.trainer = Trainer([])
+        service.get_state()
+        candidate_id = None
+        command = PreprocessCommand("normalize", method="z-score")
+    else:
+        eeg_path = tmp_path / "replacement_raw.fif"
+        _write_reviewed_epoch_fixture(eeg_path)
+        candidate_id = _review_replacement(service, eeg_path)
+        command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     pipeline_before = service.pipeline_transaction.capture()
     session = service.interpretation.state
     review = session.snapshot()
     replay = session.import_replay_source()
-    assert (replay is not None) == previously_applied
+    assert (replay is not None) == (case == "replace")
     replacement_trainer = Trainer([])
     owner = study.training_manager
     commit = owner.commit_pipeline_replacement
@@ -220,9 +243,12 @@ def test_apply_stale_training_boundary_preserves_newer_training_truth(
     monkeypatch.setattr(
         owner, "commit_pipeline_replacement", _replace_training_then_commit
     )
-    result = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
+
+    def restore_training(*args, **kwargs):
+        pytest.fail("stale boundary attempted to restore old training")
+
+    monkeypatch.setattr(owner, "restore_startup_rollback_snapshot", restore_training)
+    result = service.execute(command)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -237,23 +263,30 @@ def test_apply_stale_training_boundary_preserves_newer_training_truth(
     assert result.state.interpretation == review
 
 
-def test_apply_base_exception_survives_best_effort_rollback_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("apply", [False, True], ids=["normalize", "import"])
+def test_base_exception_survives_best_effort_rollback_failure(
+    tmp_path, monkeypatch, request, apply
+):
     class _ApplyCommitSentinel(BaseException):
         pass
 
-    eeg_path = tmp_path / "replacement_raw.fif"
-    _write_reviewed_epoch_fixture(eeg_path)
     service, previous_raw = _service_with_previous_recording(tmp_path)
+    request.addfinalizer(service.close)
     study = service.study
-    candidate_id = _review_replacement(service, eeg_path)
+    if apply:
+        eeg_path = tmp_path / "replacement_raw.fif"
+        _write_reviewed_epoch_fixture(eeg_path)
+        candidate_id = _review_replacement(service, eeg_path)
+        command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
+    else:
+        study.training_manager.trainer = Trainer([])
+        service.get_state()
+        command = PreprocessCommand("normalize", method="z-score")
     pipeline_before = service.pipeline_transaction.capture()
     restores = []
 
     def restore_training(snapshot):
-        restores.append(snapshot)
+        restores.append("training")
         raise RuntimeError("training rollback failed")
 
     monkeypatch.setattr(
@@ -274,13 +307,18 @@ def test_apply_base_exception_survives_best_effort_rollback_failure(
         _publish_then_interrupt,
     )
 
+    restore = service.pipeline_transaction.restore
+
+    def restore_pipeline(snapshot):
+        restores.append("pipeline")
+        restore(snapshot)
+
+    monkeypatch.setattr(service.pipeline_transaction, "restore", restore_pipeline)
     with pytest.raises(_ApplyCommitSentinel) as raised:
-        service.execute(
-            ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-        )
+        service.execute(command)
 
     assert raised.value is sentinel
-    assert len(restores) == 1
+    assert restores == ["training", "pipeline"]
     assert study.data_manager.loaded_data_list == [previous_raw]
     assert service.pipeline_transaction.capture() == pipeline_before
     assert service.get_state().interpretation.has_applied_interpretation is False
