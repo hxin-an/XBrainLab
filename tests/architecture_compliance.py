@@ -15,7 +15,7 @@ from packaging.utils import canonicalize_name
 APPLICATION = "XBrainLab.backend.application"
 RUNTIME = f"{APPLICATION}.runtime"
 STUDY = "XBrainLab.backend.study"
-PUBLIC_DIAGNOSTICS = "XBrainLab.backend.utils.public_diagnostics"
+DIAGNOSTIC_TEXT = "XBrainLab.backend.utils.diagnostic_text"
 DESKTOP_DEPENDENCIES = ("XBrainLab.ui", "XBrainLab.llm", "PyQt6", "PySide6")
 LABEL_READER = "XBrainLab.backend.load_data.label_resource_reader"
 REMOTE_RUNTIME_TOKENS = {
@@ -261,10 +261,15 @@ def _check_file(root: Path, path: Path) -> list[str]:
     except SyntaxError as exc:
         return [f"{relative.as_posix()}:{exc.lineno} {exc.msg}"]
 
+    # Only the redaction regex may name this key. Scan the rest of the same
+    # module too, including any actual environment lookup.
+    runtime_source = source
+    if module == DIAGNOSTIC_TEXT:
+        runtime_source = source.replace("|OPENAI_API_KEY)", ")", 1)
     violations = [
         f"{relative.as_posix()} contains local-only runtime violation {token}"
         for token in sorted(REMOTE_RUNTIME_TOKENS)
-        if token in source and (module, token) != (PUBLIC_DIAGNOSTICS, "OPENAI_API_KEY")
+        if token in runtime_source
     ]
     # Study declares empty storage. Only the runtime may populate or inspect it.
     declarations = {

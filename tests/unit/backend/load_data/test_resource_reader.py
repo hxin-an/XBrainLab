@@ -291,13 +291,17 @@ def admitted_table_and_replacement(tmp_path, monkeypatch):
     return reader, path, outside
 
 
-def test_reader_keeps_distinct_case_sensitive_siblings(tmp_path, monkeypatch):
+def test_reader_keeps_distinct_files_with_case_variant_names(tmp_path, monkeypatch):
     first = tmp_path / "Run.tsv"
     other = tmp_path / "run.tsv"
     first.write_bytes(b"label\nleft\n")
     if other.exists():
-        pytest.skip("Case-insensitive filesystem")
+        # Never overwrite the admitted file through a case-insensitive alias.
+        assert first.samefile(other)
+        other = tmp_path / "second" / other.name
+        other.parent.mkdir()
     other.write_bytes(b"label\nrest\n")
+    assert not first.samefile(other)
     paths = [str(first), str(other)]
     preflight = _preflight(paths[:1], monkeypatch)
     reader = AdmittedResourceReader.from_resource_preflight(paths[:1], preflight)
