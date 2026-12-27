@@ -236,6 +236,7 @@ class _TerminalHandoff:
     generation: int
     complete: threading.Event = field(default_factory=threading.Event)
     delivered: bool = False
+    start_rejected: bool = False
     run: TrainingRunIdentity | None = None
 
     def wait(self, timeout: float | None) -> bool:
@@ -278,6 +279,19 @@ class TrainingStateService(Observable):
             self._study.generate_plan(force_update=True, append=append)
             if interactive:
                 self._study.train(interact=True)
+        except BaseException:
+            # No terminal event is due for a rejected start. A waiter for
+            # this specific generation must still see failed delivery.
+            try:
+                rejected = not self.is_training()
+            except Exception:
+                # Preserve the original start error and fail closed on unknown state.
+                rejected = False
+            self._finish_handoff(handoff, delivered=False, start_rejected=rejected)
+            raise
+
+        try:
+            if interactive:
                 lifecycle = self._lifecycle_event()
                 if lifecycle is not None:
                     handoff.run = lifecycle.outcome.run
@@ -339,11 +353,14 @@ class TrainingStateService(Observable):
         with try_lock(self._terminal_handoff_lock, remaining()) as acquired:
             if not acquired:
                 return False
-            if generation is None:
-                generation = next(reversed(self._terminal_handoffs), 0)
             if generation == 0:
                 return True
-            handoff = self._terminal_handoffs.get(generation)
+            if generation is None:
+                handoff = next(reversed(self._terminal_handoffs.values()), None)
+                if handoff is None or handoff.start_rejected:
+                    return True
+            else:
+                handoff = self._terminal_handoffs.get(generation)
         return handoff is not None and handoff.wait(remaining())
 
     def try_pipeline_read(self, timeout: float | None) -> AbstractContextManager[bool]:
@@ -437,10 +454,17 @@ class TrainingStateService(Observable):
             self._terminal_handoffs.pop(handoff.generation - 33, None)
             return handoff
 
-    def _finish_handoff(self, handoff: _TerminalHandoff, *, delivered: bool) -> None:
+    def _finish_handoff(
+        self,
+        handoff: _TerminalHandoff,
+        *,
+        delivered: bool,
+        start_rejected: bool = False,
+    ) -> None:
         with self._terminal_handoff_lock:
             if self._pending_handoff_locked() is handoff:
                 handoff.delivered = delivered
+                handoff.start_rejected = start_rejected
                 handoff.complete.set()
 
     def clear_history(self) -> None:

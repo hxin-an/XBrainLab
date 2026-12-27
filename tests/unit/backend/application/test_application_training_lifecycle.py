@@ -73,6 +73,32 @@ def _run_with_reentrant_observer(service):
     assert len(results) == 1
 
 
+@pytest.mark.parametrize("failure_point", ["generate_plan", "train"])
+def test_rejected_training_start_releases_shutdown_wait(monkeypatch, failure_point):
+    service = _configured_training_service()
+    _ready_trainer(service)
+    attempts = []
+
+    def fail(**kwargs):
+        attempts.append(failure_point)
+        raise OSError("Training setup failed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(service.study, failure_point, fail)
+            result = _train_synchronously(service)
+        assert result.failed and attempts == [failure_point]
+        assert not service.training.is_training()
+        assert service.wait_for_background_tasks(timeout=0.0)
+        assert not service.training.wait_for_terminal_notification(1, timeout=0.0)
+        retry = _train_synchronously(service)
+        assert retry.ok and retry.diagnostics["training_handoff_generation"] > 1
+        assert not service.training.wait_for_terminal_notification(1, timeout=0.0)
+    finally:
+        service.close()
+    assert service.is_closed
+
+
 def test_peer_train_rejected_during_training_started_callback():
     service = _configured_training_service()
     peer = ApplicationService(service.study)

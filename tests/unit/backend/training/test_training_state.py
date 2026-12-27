@@ -72,6 +72,29 @@ def test_synchronous_training_preserves_command_and_event_order() -> None:
     assert service.wait_for_terminal_notification(generation, timeout=0.0)
 
 
+def test_unreadable_training_state_preserves_start_failure_and_allows_retry(
+    monkeypatch,
+):
+    study = _TrainingStudy([])
+    service = TrainingStateService(study)
+
+    def unavailable():
+        raise RuntimeError("Unknown training state")
+
+    def reject(*, interact):
+        patch.setattr(study, "is_training", unavailable)
+        raise OSError("Cannot start worker")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(study, "train", reject)
+        with pytest.raises(OSError, match="Cannot start worker"):
+            service.start_training()
+        assert not service.wait_for_terminal_notification(timeout=0)
+
+    generation = service.start_training(interactive=False)
+    assert service.wait_for_terminal_notification(generation, timeout=0)
+
+
 def test_async_stop_waits_for_terminal_publication_before_restart() -> None:
     trace: list[str] = []
     study = _TrainingStudy(trace)
