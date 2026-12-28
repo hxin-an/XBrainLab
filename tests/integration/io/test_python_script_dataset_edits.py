@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
     ApplySmartParseCommand,
+    CreateEpochCommand,
     PreprocessCommand,
     RemoveFilesCommand,
     ResetPreprocessCommand,
@@ -58,24 +60,70 @@ def test_edited_recordings_still_epoch_and_replay(tmp_path, edit):
                 )
 
 
-def test_non_bids_edits_do_not_schedule_a_late_montage_publication(tmp_path):
+def test_only_non_bids_progress_can_intervene_between_edits(tmp_path, monkeypatch):
     for i in range(3):
         write_training_ready_raw_fif(tmp_path / f"subject-{i}_raw.fif", seed=i)
     with scripts.analysis() as (session, service):
         session.import_data(
             tmp_path, choices=embedded_left_right_choices(), confirmed=True
         )
-        for command in (
-            RemoveFilesCommand([1, 1]),
-            RemoveFilesCommand([0]),
-            ResetPreprocessCommand(confirmed=True),
-        ):
-            result = scripts.execute(service, command)
+        montage = service.bids_montage_preparation
+        run = montage._run
+        release = Event()
+
+        def delayed(work):
+            assert release.wait(5)
+            return run(work)
+
+        monkeypatch.setattr(montage, "_run", delayed)
+
+        def capture_pending(command, generation):
+            release.clear()
+            try:
+                result = service.execute(
+                    command, expected_publication_generation=generation
+                )
+                assert result.ok, result.message
+                pending = service.get_view_publication()
+                assert (
+                    pending.state.visualization.montage_preparation_state == "pending"
+                )
+            finally:
+                release.set()
+            assert montage.wait_for_idle(timeout=5)
+            settled = service.get_view_publication()
+            assert settled.generation == pending.generation + 1
             assert (
-                result.diagnostics["montage_preparation"]["state"] == "not_applicable"
+                settled.state.visualization.montage_preparation_state
+                == "not_applicable"
             )
-        session.create_epochs(start_s=0, end_s=1)
+            return pending.generation
+
+        first = capture_pending(
+            RemoveFilesCommand([1, 1]), service.get_view_publication().generation
+        )
+        second = capture_pending(RemoveFilesCommand([0]), first)
+        reset = ResetPreprocessCommand(confirmed=True)
+        stale = service.execute(reset, expected_publication_generation=second)
+        assert stale.failed and stale.diagnostics["stale_publication"]
+        updated = service.execute(
+            UpdateMetadataCommand(index=0, subject="edited"),
+            expected_publication_generation=second,
+        )
+        assert updated.ok, updated.message
+        generation = capture_pending(reset, service.get_view_publication().generation)
+        settled = service.get_view_publication()
+        result = service.execute(
+            CreateEpochCommand(t_min=0, t_max=1),
+            expected_publication_generation=generation,
+        )
+        assert result.ok, result.message
         assert len(session.study.epoch_data.label) == 12
+        stale = service.execute(
+            RemoveFilesCommand([0]), expected_publication_generation=settled.generation
+        )
+        assert stale.failed and stale.diagnostics["stale_publication"]
+        assert len(session.study.loaded_data_list) == 1
 
 
 def test_bids_row_removal_scopes_epoch_defaults_even_during_new_review(tmp_path):

@@ -221,6 +221,12 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
         release_preparation.set()
         assert service.bids_montage_preparation.wait_for_idle(timeout=2.0)
         settled = service.get_view_publication()
+        stale_epoch = service.execute(
+            CreateEpochCommand(t_min=0, t_max=1),
+            expected_publication_generation=pending.generation,
+        )
+        assert stale_epoch.failed and stale_epoch.diagnostics["stale_publication"]
+        assert not service.get_state().active_dataset.has_epoch_data
         stale_save = service.execute(
             SaveInterpretationRecipeCommand(recipe_path=str(tmp_path / "stale.json")),
             expected_publication_generation=pending.generation,

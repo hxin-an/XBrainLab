@@ -67,6 +67,7 @@ from .commands import (
     PreprocessCommand,
     QueryStateCommand,
     ReloadInterpretationRecipeCommand,
+    RemoveFilesCommand,
     ResetPreprocessCommand,
     ResetSessionCommand,
     ReviewInterpretationCommand,
@@ -76,6 +77,7 @@ from .commands import (
     StopTrainingCommand,
     TableEdit,
     TrainCommand,
+    UpdateMetadataCommand,
     VisualizeCommand,
     command_name,
 )
@@ -2187,6 +2189,19 @@ class ApplicationService(Observable):
             )
         if publication.usable and publication.generation == expected_generation:
             return None
+        # A background check that found no BIDS geometry changed neither
+        # recording identity nor epoch inputs. Never rebind past a real edit.
+        if (
+            isinstance(
+                command, (RemoveFilesCommand, UpdateMetadataCommand, CreateEpochCommand)
+            )
+            and publication.usable
+            and publication.generation == expected_generation + 1
+            and publication.revision == self._session.montage_only_revision
+            and publication.state.visualization.montage_preparation_state
+            == "not_applicable"
+        ):
+            return None
         name = self._command_identity(command)
         message = (
             "Workflow state changed while this confirmed action was pending. "
@@ -2239,16 +2254,6 @@ class ApplicationService(Observable):
         review = self._session.interpretation
         return bool(review and review.invalidate_for_legacy_raw_mutation(edit))
 
-    def _montage_recordings(self) -> list[Any]:
-        """Reset geometry without a late BIDS publication for ordinary imports."""
-        review = self._session.interpretation
-        origin = review.state.import_replay_source() if review else None
-        # Edits retire the active review. Only the committed import identifies
-        # these rows; a new scan may already refer to an unrelated dataset.
-        if origin and origin.source_kind in {"file", "folder", "device_export"}:
-            return []
-        return self.dataset.get_loaded_data_list()
-
     def _run_admitted(
         self,
         command: Command,
@@ -2283,7 +2288,7 @@ class ApplicationService(Observable):
                     )
                     message, diagnostics = unpack_handler_result(result)
                     diagnostics = self.bids_montage_preparation.after_command(
-                        loaded_recordings=self._montage_recordings,
+                        loaded_recordings=self.dataset.get_loaded_data_list,
                         name=call.name,
                         diagnostics=diagnostics,
                     )
@@ -2368,6 +2373,8 @@ class ApplicationService(Observable):
             if (
                 before.usable
                 and publication.usable
+                and publication.generation == before.generation + 1
+                and publication.revision == before.revision + 1
                 and before.training_boundary == publication.training_boundary
                 and before.training_history == publication.training_history
                 and before.data_summary_rows == publication.data_summary_rows
