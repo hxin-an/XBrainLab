@@ -59,7 +59,8 @@ def _assert_review_invalidated(result):
     assert interpretation.latest_interpretation_id is None
     assert interpretation.latest_recipe_id is None
     assert interpretation.recipe_path is None
-    assert interpretation.epoch_handoff == {}
+    assert interpretation.epoch_handoff["ready"] is True
+    assert interpretation.epoch_handoff["default_epoch_events"] == ["left", "right"]
 
 
 def test_in_memory_recipe_does_not_claim_the_previous_saved_file(service):

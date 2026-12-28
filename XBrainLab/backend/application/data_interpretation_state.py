@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
+from XBrainLab.backend.dataset.state import retained_recordings
 from XBrainLab.backend.load_data.applied import (
     AppliedInterpretation,
     InterpretationDecision,
@@ -34,10 +35,15 @@ from .commands import (
     Command,
     LabelImportPlan,
     PreviewInterpretationCommand,
+    RemoveFilesCommand,
     TableEdit,
     ValidateInterpretationCommand,
 )
-from .epoch_handoff import build_epoch_handoff, copy_run_event_mappings
+from .epoch_handoff import (
+    build_epoch_handoff,
+    copy_run_event_mappings,
+    retained_epoch_handoff,
+)
 from .errors import PreconditionError
 from .state import InterpretationStateSnapshot
 
@@ -52,6 +58,14 @@ class ImportReplaySource:
     source_hint: str
     recipe_path: str | None
     table_edits: tuple[TableEdit, ...] = ()
+
+    def epoch_handoff(self) -> dict[str, Any]:
+        """Only row removal changes which reviewed labels remain in the study."""
+        files = self.applied.loaded_files
+        for edit in self.table_edits:
+            if isinstance(edit, RemoveFilesCommand):
+                files = retained_recordings(files, edit.indices)
+        return retained_epoch_handoff(self.applied, self.candidate, files)
 
 
 class InterpretationSessionIdentity:
@@ -456,7 +470,12 @@ class DataInterpretationSessionState:
         # Epoching operates on the data already loaded into the active pipeline.
         # A newly opened scan/recipe review is pending state and must not replace
         # the applied interpretation until the user explicitly applies it.
-        epoch_handoff = build_epoch_handoff(candidate_review, applied)
+        edited = self._session.edited_import
+        epoch_handoff = (
+            edited.epoch_handoff()
+            if edited is not None
+            else build_epoch_handoff(candidate_review, applied)
+        )
         return InterpretationStateSnapshot(
             has_scan_result=scan is not None,
             has_candidate=candidate is not None,

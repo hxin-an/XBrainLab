@@ -20,6 +20,11 @@ from tests.unit.backend.application.interpretation_state_fixtures import (
     _scanned_candidate,
     _state,
 )
+from tests.unit.backend.load_data.interpretation_fixtures import reviewed_decision
+from XBrainLab.backend.application.commands import (
+    RemoveFilesCommand,
+    UpdateMetadataCommand,
+)
 from XBrainLab.backend.application.data_interpretation_state import (
     StagedInterpretationSessionState,
 )
@@ -365,6 +370,77 @@ def test_internal_event_handoff_requires_two_usable_classes(classes, counts) -> 
     assert handoff["usable_class_labels"] == ["Left hand"]
     assert handoff["supervised_ready"] is False
     assert handoff["supervised_blocker_codes"] == ["insufficient_usable_classes"]
+
+
+@pytest.mark.parametrize("remove", [True, False])
+def test_edited_runs_cannot_supply_a_missing_class_through_an_alias(remove):
+    state = _state()
+    scan, candidate = _scanned_candidate(state)
+    files = ["a.fif", "b.fif"]
+    t2_counts = {"b.fif": 3}
+    if remove:
+        files.append("c.fif")
+        t2_counts["c.fif"] = 4
+    labels = {"T1": "left", "T2": "right"}
+    candidate = replace(
+        candidate,
+        selected_eeg_files=files,
+        label_carriers=[],
+        label_carrier_plan=[],
+        class_map=labels,
+        internal_event_selection={"label_event_codes": list(labels)},
+        internal_event_preview={
+            "candidate_label_events": [
+                {"event_code": "T1", "file_counts": {"a.fif": 2}},
+                {"event_code": "T2", "file_counts": t2_counts},
+            ]
+        },
+        run_event_mappings={"b.fif": {"T1": "right", "T2": "left"}},
+    )
+    _apply_review(state, scan, candidate)
+    if remove:
+        assert state.snapshot().epoch_handoff["ready"]
+        state.invalidate_for_legacy_raw_mutation(RemoveFilesCommand(indices=[2]))
+    else:
+        state.invalidate_for_legacy_raw_mutation(
+            UpdateMetadataCommand(index=0, subject="new")
+        )
+    handoff = state.snapshot().epoch_handoff
+    assert handoff["usable_class_labels"] == ["left"]
+    assert not handoff["ready"]
+    assert handoff["supervised_blocker_codes"] == ["insufficient_usable_classes"]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_shared_table_only_covers_its_remaining_recordings(complete):
+    state = _state()
+    scan, candidate = _scanned_candidate(state)
+    files = ["a.fif", "b.fif", "c.fif"]
+    plan = {
+        "path": "events.tsv",
+        "selected_target_files": files if complete else files[:2],
+        "value_decisions": {
+            "L": reviewed_decision("stimulus", True, "left"),
+            "R": reviewed_decision("stimulus", True, "right"),
+        },
+        "placement_method": "interval",
+    }
+    candidate = replace(candidate, selected_eeg_files=files, label_carrier_plan=[plan])
+    _record_review(state, scan, candidate)
+    state.record_applied(
+        replace(_applied(state, candidate), label_imports=[{"target_files": files}])
+    )
+    state.invalidate_for_legacy_raw_mutation(RemoveFilesCommand(indices=[1]))
+    handoff = state.snapshot().epoch_handoff
+    if not complete:
+        assert handoff == {}
+        return
+    assert handoff["ready"]
+    assert "label_imports" not in handoff
+    assert handoff["label_carrier_plan"][0]["selected_target_files"] == [
+        "a.fif",
+        "c.fif",
+    ]
 
 
 def test_epoch_handoff_compacts_bids_event_evidence() -> None:

@@ -6,6 +6,7 @@ import contextlib
 import math
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import replace
 from itertools import chain
 from typing import Any, NotRequired, TypedDict, cast
 
@@ -23,6 +24,7 @@ from XBrainLab.backend.load_data.event_values import (
     unresolved_values_for_plan,
 )
 from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
+from XBrainLab.backend.load_data.placement import event_counts_for_recordings
 from XBrainLab.backend.load_data.public_projection import project_bids_review
 from XBrainLab.backend.supervised_readiness import (
     has_minimum_usable_classes,
@@ -43,6 +45,95 @@ def copy_run_event_mappings(
     if source is None:
         return {}
     return {str(key): dict(value) for key, value in source.run_event_mappings.items()}
+
+
+def retained_epoch_handoff(
+    applied: AppliedInterpretation,
+    candidate: InterpretationCandidate,
+    files: list[str],
+) -> dict[str, Any]:
+    """Scope committed label evidence to the surviving rows, never a new draft."""
+    if not files or applied.skip_labels:
+        return {}
+    if files == applied.loaded_files and not applied.run_event_mappings:
+        return build_epoch_handoff(None, applied)
+    if not applied.label_carrier_plan:
+        return _retained_internal_handoff(applied, candidate, files)
+
+    # The committed plan already binds carriers to recordings. Never infer
+    # another pairing from a shorter list, even for shared event tables.
+    retained = set(files)
+    plans = []
+    covered: set[str] = set()
+    for plan in applied.label_carrier_plan:
+        rows = [p for p in plan.get("selected_target_files", ()) if p in retained]
+        if not rows:
+            continue
+        if len(set(rows)) != len(rows) or covered.intersection(rows):
+            return {}
+        covered.update(rows)
+        plans.append(
+            {
+                **plan,
+                "selected_target_file": rows[0] if len(rows) == 1 else "",
+                "selected_target_files": rows,
+            }
+        )
+    if covered != retained:
+        return {}
+    scoped = replace(
+        applied,
+        loaded_files=files,
+        bids={},
+        label_carrier_plan=plans,
+        run_event_mappings={},
+    )
+    handoff = build_epoch_handoff(None, scoped)
+    # Import receipts describe the original batch, not a fresh label import.
+    handoff.pop("label_imports", None)
+    return handoff
+
+
+def _retained_internal_handoff(
+    applied: AppliedInterpretation,
+    candidate: InterpretationCandidate,
+    files: list[str],
+) -> dict[str, Any]:
+    # Bind codes and aliases before narrowing the scope. A previously ambiguous
+    # basename or run number must not become a new match after a removal.
+    preview = candidate.internal_event_preview
+    selection = applied.internal_event_selection
+    observed = {
+        row["event_code"]: event_counts_for_recordings(row, files, applied.loaded_files)
+        for group in ("candidate_label_events", "not_used_events")
+        for row in preview.get(group, [])
+        if row["event_code"] in selection.get("label_event_codes", ())
+    }
+    counts = {code: sum(values.values()) for code, values in observed.items() if values}
+    mappings = resolve_run_event_mappings(
+        applied.loaded_files, applied.run_event_mappings, metadata=applied.metadata
+    )
+    # A code observed in one run is not evidence for a class in another.
+    run_classes = {
+        path: internal_event_aliases(
+            (code for code in counts if path in observed[code]),
+            {**applied.class_map, **mappings[path]},
+        )
+        for path in files
+    }
+    scoped = replace(
+        applied,
+        loaded_files=files,
+        bids={},
+        class_map={},
+        internal_event_selection={
+            **selection,
+            "label_event_codes": list(counts),
+            "label_event_counts": counts,
+        },
+        run_event_mappings=run_classes,
+    )
+    return build_epoch_handoff(None, scoped)
 
 
 def build_epoch_handoff(
@@ -215,10 +306,13 @@ def _epoch_carriers(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "value_decisions",
         "run_class_map",
     )
-    return [
-        {key: plan[key] for key in fields if plan.get(key) not in (None, "")}
-        for plan in plans
-    ]
+    result = []
+    for plan in plans:
+        row = {key: plan[key] for key in fields if plan.get(key) not in (None, "")}
+        if len(plan.get("selected_target_files") or []) > 1:
+            row["selected_target_files"] = list(plan["selected_target_files"])
+        result.append(row)
+    return result
 
 
 def _usable_epoch_classes(
