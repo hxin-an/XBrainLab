@@ -662,6 +662,13 @@ class TrainRecord:
         export remains a sequence of files, not a crash-atomic transaction.
         """
         with self._state_mutation():
+            # Each repeat completes once. Re-exporting that same checkpoint
+            # (e.g. after adding saliency) does not replace the prediction set.
+            path = self._artifact_io_path
+            if path:
+                with self._retain_artifact_identity(path) as identity:
+                    if identity.regular_file_exists(os.path.join(path, "eval")):
+                        raise ValueError("Evaluation already published for this repeat")
             previous_primary = self.eval_record
             previous_records = self.evaluation_records
             try:
@@ -683,21 +690,22 @@ class TrainRecord:
         target_path = self._artifact_io_path
         if not target_path:
             return
+        sidecars = {
+            split: record
+            for split, record in self.evaluation_records.items()
+            if record is not self.eval_record
+        }
         with self._retain_artifact_identity(target_path) as identity:
-            if self.eval_record:
-                self.eval_record.export(
-                    target_path,
-                    directory_identity=identity,
-                )
-            for split, eval_record in self.evaluation_records.items():
-                if eval_record is self.eval_record:
-                    continue
-                eval_record.export(
-                    target_path,
-                    artifact_basename=f"eval-{split}",
-                    directory_identity=identity,
-                )
-
+            # Publishing the primary would expose every surviving sidecar,
+            # including an earlier attempt's predictions for the new primary.
+            if self.eval_record is not None:
+                for split in EVALUATION_SPLITS:
+                    if split not in sidecars and identity.regular_file_exists(
+                        os.path.join(target_path, f"eval-{split}")
+                    ):
+                        raise ValueError(
+                            f"Retry would reuse unpublished {split} predictions"
+                        )
             for key in RecordKey():
                 full_key = f"best_val_{key}_model"
                 model = getattr(self, full_key)
@@ -743,6 +751,22 @@ class TrainRecord:
                 arrays=arrays,
                 directory_identity=identity,
             )
+
+            # A periodic checkpoint can already contain the final epoch.
+            # Publish its primary predictions last so a partial export cannot
+            # turn that checkpoint into a completed run on reload.
+            for split, eval_record in sidecars.items():
+                eval_record.export(
+                    target_path,
+                    artifact_basename=f"eval-{split}",
+                    requires_primary=True,
+                    directory_identity=identity,
+                )
+            if self.eval_record:
+                self.eval_record.export(
+                    target_path,
+                    directory_identity=identity,
+                )
 
     def load(self) -> None:
         """Load a previously saved training record from disk.
@@ -813,6 +837,10 @@ class TrainRecord:
         for split in (None, *EVALUATION_SPLITS):
             basename = "eval" if split is None else f"eval-{split}"
             if not identity.regular_file_exists(os.path.join(target_path, basename)):
+                if split is None:
+                    # A checkpoint without primary predictions still owns its
+                    # saved history. No split predictions are published yet.
+                    return None, {}
                 continue
             loaded = EvalRecord.load(
                 target_path, artifact_basename=basename, directory_identity=identity

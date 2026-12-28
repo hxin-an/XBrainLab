@@ -23,6 +23,7 @@ from XBrainLab.backend.training.option import (
     class_map_fingerprint,
     fold_class_weighting,
     normalize_class_weight_mode,
+    validate_auc_selection,
     validate_custom_class_weight_names,
 )
 from XBrainLab.backend.training.state import (
@@ -432,6 +433,12 @@ class TrainingCommandService:
             ready = has_validation_samples(datasets)
         else:
             ready = bool(datasets) and all(np.any(fold.val_mask) for fold in datasets)
+            if ready and option.evaluation_option is TrainingEvaluation.VAL_AUC:
+                try:
+                    for fold in datasets:
+                        validate_auc_selection(option, fold)
+                except ValueError as exc:
+                    raise PreconditionError(str(exc)) from exc
         if ready:
             return
         if option.early_stopping_enabled:

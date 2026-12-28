@@ -300,6 +300,7 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     assert record.target_path is not None
     artifact_dir = Path(record.target_path).resolve()
     assert artifact_dir.is_relative_to(output_root.resolve())
-    persisted_names = {path.name for path in artifact_dir.iterdir() if path.is_file()}
+    published = publication_io_path(artifact_dir)
+    persisted_names = {path.name for path in published.iterdir() if path.is_file()}
     assert {"eval", "eval.npz", "record", "record.npz"} <= persisted_names
     assert any(name.startswith("Epoch-1-model") for name in persisted_names)

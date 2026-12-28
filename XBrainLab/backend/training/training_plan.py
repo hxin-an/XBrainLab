@@ -38,6 +38,7 @@ from .option import (
     TrainingOption,
     _is_training_seed,
     fold_class_weighting,
+    validate_auc_selection,
 )
 from .record import EvalRecord, TrainRecord
 from .saliency_update import PreparedSaliencyUpdate, SaliencySource, SaliencyUpdatePlan
@@ -216,6 +217,7 @@ class TrainingPlanHolder:
         self.check_data()
         if self.option.early_stopping_enabled and not np.any(self.dataset.val_mask):
             raise ValueError("Early stopping requires a validation split")
+        validate_auc_selection(self.option, self.dataset)
         requested, weighting = fold_class_weighting(self.option, self.dataset)
 
         # Human-readable time plus random identity prevents concurrent collisions.

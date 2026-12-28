@@ -236,6 +236,20 @@ def resolve_class_weighting(
     }
 
 
+def validate_auc_selection(option: "TrainingOption", dataset: "Dataset") -> None:
+    """A fixed validation fold missing any model class can never select by AUC."""
+    if option.evaluation_option is not TrainingEvaluation.VAL_AUC:
+        return
+    epochs = dataset.get_epoch_data()
+    expected = epochs.get_label_map()
+    present = set(epochs.get_label_list_by_mask(dataset.val_mask))
+    if len(expected) < 2 or present != set(expected):
+        raise ValueError(
+            "Best validation AUC requires every class in each validation split. "
+            "Choose another evaluation metric or change the split."
+        )
+
+
 def fold_class_weighting(
     option: "TrainingOption",
     dataset: "Dataset",

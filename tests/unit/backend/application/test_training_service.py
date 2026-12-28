@@ -395,6 +395,27 @@ def test_start_requires_validation_in_every_fold_before_commit(
     cast(MagicMock, generation.commit_prepared_split).assert_not_called()
 
 
+def test_start_rejects_incomplete_validation_auc_before_split_commit():
+    service, training = _start_service()
+    option = _class_weighting_option(
+        mode=ClassWeightMode.OFF, custom_class_weights={}, fingerprint=None
+    )
+    option.evaluation_option = training_option_module.TrainingEvaluation.VAL_AUC
+    folds = [plan_fixtures.tiny_binary_split(name) for name in ("complete", "partial")]
+    for fold, stop in zip(folds, (4, 3), strict=True):
+        fold.val_mask[2:stop] = True
+        fold.test_mask[2:stop] = False
+    training.context = TrainingRuntimeContext(tuple(folds), option, None)
+    with pytest.raises(ApplicationError, match="validation AUC") as raised:
+        service.handle_train(TrainCommand(resource_preflight_confirmed=True))
+    assert training.start_count == 0
+    assert raised.value.error_type is ErrorType.PRECONDITION
+    assert raised.value.diagnostics["state_preserved"] is True
+    cast(
+        MagicMock, service._dataset_generation()
+    ).commit_prepared_split.assert_not_called()
+
+
 def test_configure_training_command_has_no_unvalidated_option_object_path() -> None:
     assert "training_option" not in {
         field.name for field in fields(ConfigureTrainingCommand)

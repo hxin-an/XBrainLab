@@ -249,11 +249,12 @@ def write_json_npz_artifact(
         arrays_temp = _temporary_path(arrays_path)
         manifest_temp = _temporary_path(target)
         backup_temp: Path | None = None
-        preserve_backup = False
+        temporary_files: list[Path] = []
         failure: BaseException | None = None
         try:
             identity.assert_matches(target.parent)
             with identity.create_exclusive_binary(arrays_temp) as stream:
+                temporary_files.append(arrays_temp)
                 _write_numeric_archive(stream, normalized_arrays)
             manifest = {
                 "artifact_store_schema_version": ARTIFACT_STORE_SCHEMA_VERSION,
@@ -276,6 +277,7 @@ def write_json_npz_artifact(
                 + "\n"
             )
             with identity.create_exclusive_binary(manifest_temp) as stream:
+                temporary_files.append(manifest_temp)
                 stream.write(encoded_manifest.encode("utf-8"))
 
             try:
@@ -286,19 +288,23 @@ def write_json_npz_artifact(
                 with previous_payload:
                     backup_temp = _temporary_path(arrays_path)
                     with identity.create_exclusive_binary(backup_temp) as backup:
+                        temporary_files.append(backup_temp)
                         shutil.copyfileobj(previous_payload, backup, length=1024 * 1024)
 
             identity.replace_entry(arrays_temp, arrays_path)
+            temporary_files.remove(arrays_temp)
             try:
                 identity.replace_entry(manifest_temp, target)
+                temporary_files.remove(manifest_temp)
             except OSError:
                 try:
                     if backup_temp is not None:
+                        # A failed restore must leave the backup available.
+                        temporary_files.remove(backup_temp)
                         identity.replace_entry(backup_temp, arrays_path)
                     else:
                         identity.unlink_entry(arrays_path, missing_ok=True)
                 except OSError as rollback_error:
-                    preserve_backup = True
                     recovery = (
                         f"Previous numeric payload retained at {backup_temp.name!r}."
                         if backup_temp is not None
@@ -313,9 +319,6 @@ def write_json_npz_artifact(
             raise
         finally:
             if not isinstance(failure, FilesystemIdentityError):
-                temporary_files = [arrays_temp, manifest_temp]
-                if backup_temp is not None and not preserve_backup:
-                    temporary_files.append(backup_temp)
                 _cleanup_artifact_files(temporary_files, identity, failure)
 
 
@@ -509,18 +512,19 @@ def save_model_state_dict(
         create=True,
     ) as identity:
         temporary = _temporary_path(target)
-        cleanup_allowed = True
+        created = False
         try:
             identity.assert_matches(target.parent)
             with identity.create_exclusive_binary(temporary) as stream:
+                created = True
                 torch.save(normalized, stream)
             identity.replace_entry(temporary, target)
         except FilesystemIdentityError:
-            cleanup_allowed = False
             raise
-        finally:
-            if cleanup_allowed:
-                _cleanup_temporary(temporary, identity)
+        except BaseException as exc:
+            if created:
+                _cleanup_artifact_files([temporary], identity, exc)
+            raise
 
 
 __all__ = [

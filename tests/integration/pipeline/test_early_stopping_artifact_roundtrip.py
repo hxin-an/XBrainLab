@@ -1,5 +1,6 @@
 """Real optimizer, selected weights, final metrics and safe artifact evidence."""
 
+import errno
 from contextlib import closing
 from copy import copy
 from functools import partial
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from scripts.validation.capture_artifacts import publication_io_path
 from tests.unit.backend.training.option_inputs import cpu_option_args
 from tests.unit.backend.training.plan_fixtures import binary_dataset
 from XBrainLab.backend.application.runtime import get_application_service
@@ -23,7 +25,7 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
-from XBrainLab.backend.training.record import RecordKey, TrainRecord
+from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecord
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
 from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.backend.training.trainer import Trainer
@@ -31,6 +33,7 @@ from XBrainLab.backend.training.training_plan import (
     SharedMemoryDataset,
     TrainingPlanHolder,
 )
+from XBrainLab.backend.utils.filesystem_identity import StableDirectoryIdentity
 
 
 class TinyLinear(torch.nn.Module):
@@ -79,6 +82,23 @@ def tiny_training(tmp_path):
     return dataset, TrainingOption(**args), model_holder
 
 
+def test_missing_validation_class_blocks_auc_only(tiny_training):
+    dataset, option, model = tiny_training
+    dataset.val_mask[[5, 7]] = False
+    dataset.train_mask[[5, 7]] = True
+    option.evaluation_option = TrainingEvaluation.VAL_AUC
+    with pytest.raises(ValueError, match="validation AUC"):
+        TrainingPlanHolder(model, dataset, option, {})
+    assert not list(Path(option.output_dir).glob("**/record"))
+
+    option.evaluation_option = TrainingEvaluation.VAL_LOSS
+    holder = TrainingPlanHolder(model, dataset, option, {})
+    holder.train()
+    assert holder.is_finished()
+    for record in holder.get_plans():
+        assert all(value is None for value in record.val[RecordKey.AUC])
+
+
 @pytest.fixture
 def holder(tiny_training) -> TrainingPlanHolder:
     dataset, option, model_holder = tiny_training
@@ -95,7 +115,7 @@ def _history(holder: TrainingPlanHolder):
 
 def _artifact_path(record: TrainRecord) -> Path:
     assert record.target_path is not None
-    return Path(record.target_path)
+    return publication_io_path(Path(record.target_path).absolute())
 
 
 def _assert_perfect(record: TrainRecord) -> None:
@@ -508,3 +528,43 @@ def test_saliency_resource_uses_trained_batch_and_device_not_future_settings(
     assert probed == [2, 3]
     assert admitted.blocking
     assert admitted.diagnostics["vram_risk_level"] == "blocking"
+
+
+@pytest.mark.parametrize("deep", [False, True], ids=["short", "long"])
+@pytest.mark.parametrize(
+    "target", ["record", "eval-training", "eval-validation", "eval"]
+)
+def test_failed_final_publication_cannot_reopen_as_completed(
+    tiny_training, monkeypatch, deep, target
+):
+    dataset, option, model_holder = tiny_training
+    option.epoch = option.repeat_num = 1
+    if deep:
+        root = Path(option.output_dir)
+        while len(str(root)) < 214:
+            root /= "nested-training-results"
+        option.output_dir = str(root)
+    plan = TrainingPlanHolder(model_holder, dataset, option, {})
+    (record,) = plan.get_plans()
+    replace = StableDirectoryIdentity.replace_entry
+
+    def fail_final_manifest(identity, source, destination):
+        if Path(destination).name == target and record.eval_record is not None:
+            raise OSError(errno.ENOSPC, "disk full at final publication")
+        return replace(identity, source, destination)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(StableDirectoryIdentity, "replace_entry", fail_final_manifest)
+        plan.train()
+
+    assert plan.error is not None
+    assert "disk full at final publication" in plan.error
+    assert record.epoch == 1
+    assert not record.is_finished()
+    record.load()
+    assert not record.is_finished()
+    assert record.get_available_evaluation_splits() == []
+    assert _history(plan)[0]["status"] == "Failed"
+    assert record.target_path is not None
+    for name in ("eval", "eval-training", "eval-validation"):
+        assert EvalRecord.load(record.target_path, artifact_basename=name) is None

@@ -12,6 +12,7 @@ import pytest
 import torch
 from torch import Generator, randperm  # pyright: ignore[reportPrivateImportUsage]
 
+from scripts.validation.capture_artifacts import publication_io_path
 from tests.unit.backend.training import plan_fixtures
 from tests.unit.backend.training.plan_fixtures import (
     BS,
@@ -84,6 +85,11 @@ def _observe_saliency(before_evaluation):
         yield results
 
 
+def _artifact_dir(target_path: str | None) -> Path:
+    assert target_path is not None
+    return publication_io_path(Path(target_path).absolute())
+
+
 def _finish_validation(holder, record):
     record.epoch = holder.option.epoch - 1
     record.update_validation({RecordKey.LOSS: 0.5})
@@ -98,6 +104,23 @@ def _pending_evaluation(holder):
     record.start_timestamp = 1.0
     record.end_timestamp = 2.0
     return record
+
+
+def test_auc_needs_all_four_validation_classes(model_holder, dataset, training_option):
+    training_option.evaluation_option = TrainingEvaluation.VAL_AUC
+    epochs = dataset.get_epoch_data()
+    validation = np.flatnonzero(dataset.val_mask)
+    labels = epochs.get_label_list_by_mask(dataset.val_mask)
+    assert set(labels) == set(range(CLASS_NUM))
+    missing = validation[labels == 3]
+    dataset.val_mask[missing] = False
+    dataset.train_mask[missing] = True
+    with pytest.raises(ValueError, match="validation AUC"):
+        TrainingPlanHolder(model_holder, dataset, training_option, {})
+
+    dataset.val_mask[missing] = True
+    dataset.train_mask[missing] = False
+    assert TrainingPlanHolder(model_holder, dataset, training_option, {}).get_plans()
 
 
 def test_training_manager_installs_each_fold_and_appends_without_losing_previous_runs(
@@ -639,8 +662,8 @@ def test_unavailable_final_evaluation_saves_progress_without_predictions(
     ):
         base_holder.train_one_repeat(record)
     assert record.eval_record is None
-    assert (Path(record.target_path) / "record").is_file()
-    assert not list(Path(record.target_path).glob("eval*"))
+    assert (_artifact_dir(record.target_path) / "record").is_file()
+    assert not list(_artifact_dir(record.target_path).glob("eval*"))
 
 
 def test_training_plan_records_unavailable_final_evaluation_as_failure(base_holder):
@@ -651,7 +674,7 @@ def test_training_plan_records_unavailable_final_evaluation_as_failure(base_hold
     base_holder.dataset.test_mask[:] = False
 
     base_holder.train()
-    assert (Path(record.target_path) / "record").is_file()
+    assert (_artifact_dir(record.target_path) / "record").is_file()
 
     assert base_holder.error == (
         "Final evaluation unavailable: no validation or test split is configured."
@@ -688,8 +711,8 @@ def test_training_plan_ids_do_not_collide_within_one_second(
     first_target = first.get_plans()[0].target_path
     second_target = second.get_plans()[0].target_path
     assert first_target is not None and second_target is not None
-    first_path = Path(first_target)
-    second_path = Path(second_target)
+    first_path = _artifact_dir(first_target)
+    second_path = _artifact_dir(second_target)
     assert first_path.is_dir()
     assert second_path.is_dir()
     assert first_path != second_path
@@ -722,7 +745,7 @@ def test_training_plan_holder_one_epoch(base_holder, one_epoch, interrupt):
     record, train_epoch = one_epoch
     model = record.model
     initial = model.fc.weight.detach().clone()
-    output = Path(record.target_path)
+    output = _artifact_dir(record.target_path)
     if interrupt:
         base_holder.set_interrupt()
     start = time.monotonic()
@@ -749,7 +772,7 @@ def test_training_plan_holder_one_epoch(base_holder, one_epoch, interrupt):
     assert len(record.val[RecordKey.LOSS]) == 2
     assert list(output.glob("Epoch-*-model")) == [output / "Epoch-2-model"]
     state = torch.load(
-        Path(record.target_path) / "Epoch-2-model",
+        output / "Epoch-2-model",
         weights_only=True,
         map_location="cpu",
     )
@@ -769,8 +792,8 @@ def test_interrupt_during_first_batch_exports_unfinished_repeat(base_holder):
         base_holder.train_one_repeat(record)
 
     assert steps == [0]
-    assert (Path(record.target_path) / "record").is_file()
-    assert (Path(record.target_path) / "Epoch-0-model").is_file()
+    assert (_artifact_dir(record.target_path) / "record").is_file()
+    assert (_artifact_dir(record.target_path) / "Epoch-0-model").is_file()
     assert record.get_epoch() == 0
     assert record.eval_record is None
 
@@ -928,13 +951,13 @@ def test_stop_does_not_start_or_export_later_repeats(
     assert first.start_timestamp is not None
     assert first.end_timestamp is not None
     assert first.target_path is not None
-    assert (Path(first.target_path) / "record").is_file()
+    assert (_artifact_dir(first.target_path) / "record").is_file()
     for record in pending:
         assert record.epoch == 0
         assert record.start_timestamp is None
         assert record.end_timestamp is None
         assert record.target_path is not None
-        assert list(Path(record.target_path).iterdir()) == []
+        assert list(_artifact_dir(record.target_path).iterdir()) == []
 
 
 @pytest.mark.parametrize("configured", [False, True], ids=["default", "configured"])
