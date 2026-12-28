@@ -1,5 +1,6 @@
 """Warnings, metadata edits and resource preflight at final review."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -719,11 +720,13 @@ def test_recording_file_is_read_only_while_subject_remains_editable(qtbot, tmp_p
     qtbot.addWidget(table)
     table.show()
     item = table.topLevelItem(0)
+    # QAbstractItemView uses Return for EditKeyPressed on macOS.
+    edit_key = Qt.Key.Key_Return if sys.platform == "darwin" else Qt.Key.Key_F2
     table.setCurrentItem(item, 0)
-    qtbot.keyClick(table, Qt.Key.Key_F2)
+    qtbot.keyClick(table, edit_key)
     assert table.findChild(QLineEdit) is None
     table.setCurrentItem(item, 1)
-    qtbot.keyClick(table, Qt.Key.Key_F2)
+    qtbot.keyClick(table, edit_key)
     editor = table.findChild(QLineEdit)
     assert editor is not None
     editor.setText("S01")
