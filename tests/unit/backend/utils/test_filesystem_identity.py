@@ -54,8 +54,7 @@ def test_directory_snapshot_rejects_same_path_replacement(tmp_path: Path) -> Non
 
 
 @pytest.mark.platform_contract
-@pytest.mark.skipif(os.name != "nt", reason="Windows native handle queries")
-def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> None:
+def test_repeated_artifact_reads_release_operation_resources(tmp_path: Path) -> None:
     artifact = tmp_path / "artifact.bin"
     artifact.write_bytes(b"data")
     snapshot = capture_directory_identity(tmp_path)
@@ -66,6 +65,8 @@ def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> 
             identity.open_existing_binary(artifact) as stream,
         ):
             assert stream.read() == b"data"
+        assert stream.closed
+        assert identity.closed
 
     def live_native_types() -> int:
         gc.collect()
@@ -78,24 +79,30 @@ def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> 
         )
 
     read_artifact()
-    initial = live_native_types()
+    initial = live_native_types() if os.name == "nt" else None
     for _ in range(4):
         read_artifact()
-    assert live_native_types() == initial
+    if initial is not None:
+        assert live_native_types() == initial
 
 
 @pytest.mark.platform_contract
-@pytest.mark.skipif(os.name != "nt", reason="Windows directory sharing contract")
-def test_windows_directory_can_be_renamed_after_lease_closes(tmp_path: Path) -> None:
+def test_directory_lease_rejects_or_detects_rename(tmp_path: Path) -> None:
     target = tmp_path / "original"
     moved = tmp_path / "moved"
     target.mkdir()
     snapshot = capture_directory_identity(target)
-    with retain_directory_identity(target, expected=snapshot):
-        with pytest.raises(PermissionError) as error:
+    with retain_directory_identity(target, expected=snapshot) as identity:
+        if os.name == "nt":
+            with pytest.raises(PermissionError) as error:
+                target.rename(moved)
+            assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
+        else:
             target.rename(moved)
-        assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
-    target.rename(moved)
+            with pytest.raises(FilesystemIdentityError, match="identity changed"):
+                identity.assert_matches(target)
+    if os.name == "nt":
+        target.rename(moved)
     assert moved.is_dir()
 
 
