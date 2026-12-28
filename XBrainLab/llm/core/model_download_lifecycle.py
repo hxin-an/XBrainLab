@@ -6,7 +6,6 @@ import contextlib
 import shutil
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from pathlib import Path
 from typing import Any, Protocol
 
 from PyQt6 import sip
@@ -20,7 +19,11 @@ from XBrainLab.llm.core.downloader import (
     ModelDownloadStatus,
     ModelDownloadTarget,
 )
-from XBrainLab.llm.core.model_catalog import model_snapshot_path, plan_model_download
+from XBrainLab.llm.core.model_catalog import (
+    cache_io_path,
+    model_snapshot_path,
+    plan_model_download,
+)
 
 MODEL_STATUS_PROBE_THREAD_NAME = "ModelStatusProbe"
 
@@ -231,13 +234,15 @@ class _ModelCacheCleanupThread(QThread):
         removed: list[str] = []
         errors: list[str] = []
         try:
-            cache_root = Path(self.request.target.cache_dir).resolve(strict=False)
+            cache_root = cache_io_path(self.request.target.cache_dir).resolve(
+                strict=False
+            )
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
         else:
             for raw_path in self.request.target.cache_candidates:
-                candidate = Path(raw_path)
                 try:
+                    candidate = cache_io_path(raw_path)
                     candidate_parent = candidate.parent.resolve(strict=False)
                     if candidate_parent != cache_root:
                         errors.append(
@@ -258,9 +263,9 @@ class _ModelCacheCleanupThread(QThread):
                             )
                             continue
                         shutil.rmtree(str(candidate))
-                    removed.append(str(candidate))
+                    removed.append(raw_path)
                 except Exception as exc:
-                    errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
+                    errors.append(f"{raw_path}: {type(exc).__name__}: {exc}")
 
         result = ModelCacheCleanupResult(
             request=self.request,

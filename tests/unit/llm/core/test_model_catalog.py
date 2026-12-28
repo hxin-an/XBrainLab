@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import threading
@@ -24,6 +25,7 @@ from XBrainLab.llm.core.model_catalog import (
     CacheInspectionError,
     LocalModelSpec,
     allowed_local_model_ids,
+    cache_io_path,
     cache_usage_bytes,
     default_local_model_id,
     disallowed_cache_candidates,
@@ -316,7 +318,7 @@ def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
     cached_config = try_to_load_from_cache(
         PRIMARY_MODEL_ID,
         "config.json",
-        cache_dir=cache_dir,
+        cache_dir=cache_io_path(cache_dir),
         revision=PRIMARY_MODEL_REVISION,
     )
 
@@ -328,7 +330,9 @@ def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
 @pytest.mark.usefixtures("small_weight_limit")
 def test_internal_hf_blob_symlinks_are_supported(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
-    model_root = cache_dir / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
+    model_root = (
+        cache_io_path(cache_dir) / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
+    )
     snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
     blobs = model_root / "blobs"
     snapshot.mkdir(parents=True)
@@ -354,7 +358,7 @@ def test_sharded_weights(tmp_path: Path) -> None:
     # Keep room for the pinned revision and shard names on Windows.
     cache_dir = tmp_path
     snapshot = (
-        cache_dir
+        cache_io_path(cache_dir)
         / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
         / "snapshots"
         / PRIMARY_MODEL_REVISION
@@ -481,7 +485,7 @@ def test_partial_cache_never_bypasses_download_estimate(
     repo_id = PRIMARY_MODEL_ID
     cache_dir = tmp_path / "models"
     project_root = cache_dir / repo_id.replace("/", "_")
-    hf_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
+    hf_root = cache_io_path(cache_dir) / f"models--{repo_id.replace('/', '--')}"
 
     if partial_layout == "empty":
         project_root.mkdir(parents=True)
@@ -597,3 +601,51 @@ def test_failed_target_scan_retains_estimate_without_projecting_a_download(
     assert result.estimated_download_bytes > 0
     assert result.projected_cache_bytes == result.current_cache_bytes == 123
     assert PRIMARY_MODEL_ID in result.message
+
+
+@pytest.mark.usefixtures("small_weight_limit")
+def test_deep_pinned_cache_is_verified_and_counted(tmp_path: Path) -> None:
+    cache = tmp_path / ("nested " * 12 + "models") / ("deep-" * 20 + "cache")
+    root = write_model_cache(cache)
+    snapshot = root / "snapshots" / PRIMARY_MODEL_REVISION
+    assert len(str(snapshot)) > 260
+
+    assert model_cache_complete(str(cache), PRIMARY_MODEL_ID)
+    assert cache_usage_bytes(str(cache)) == VALID_TEST_WEIGHT_BYTES + 4
+    check = model_catalog.validate_downloaded_model_cache(
+        PRIMARY_MODEL_ID, str(cache), str(snapshot)
+    )
+    assert check.ok, check.message
+    (snapshot / "partial.incomplete").write_bytes(b"unfinished")
+    assert not model_cache_complete(str(cache), PRIMARY_MODEL_ID)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+@pytest.mark.parametrize("location", ["external", "internal", "model_root"])
+def test_cache_rejects_junctions_before_scanning_their_contents(tmp_path, location):
+    cache = tmp_path / "models"
+    cache.mkdir()
+    model = cache / model_catalog.hf_model_cache_name(PRIMARY_MODEL_ID)
+    parent = cache if location == "internal" else tmp_path
+    target = parent / "target"
+    target.mkdir()
+    (target / "marker").write_bytes(b"other")
+    if location == "model_root":
+        link = model
+    else:
+        model.mkdir()
+        link = model / "redirect"
+    importlib.import_module("_winapi").CreateJunction(str(target), str(link))
+    try:
+        with patch.object(os, "scandir", wraps=os.scandir) as scan:
+            usage = inspect_model_download_consumption(PRIMARY_MODEL_ID, str(cache))
+            preflight = plan_model_download(PRIMARY_MODEL_ID, str(cache))
+        assert not any(
+            cache_io_path(call.args[0]).is_relative_to(cache_io_path(link))
+            for call in scan.call_args_list
+        )
+        assert not usage.ok
+        assert not preflight.ok
+    finally:
+        link.rmdir()

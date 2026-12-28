@@ -24,6 +24,7 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.llm.core.model_catalog import (
+    cache_io_path,
     format_bytes,
     inspect_model_download_consumption,
     model_cache_candidates,
@@ -208,7 +209,7 @@ def run_download_task(repo_id, cache_dir, result_queue: _DownloadMessages):
         # This BLOCKS until done.
         model_path = snapshot_download(
             repo_id=repo_id,
-            cache_dir=cache_dir,
+            cache_dir=str(cache_io_path(cache_dir)),
             revision=spec.revision,
             allow_patterns=spec.allow_patterns,
         )

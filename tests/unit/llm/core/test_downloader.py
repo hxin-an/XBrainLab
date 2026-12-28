@@ -72,7 +72,7 @@ def test_embedding_download_checks_real_artifacts_and_pins_only_required_files(
     cache = tmp_path_factory.mktemp("emb") / "RAG 模型 cache"
     monkeypatch.setattr(model_catalog, "MIN_EMBEDDING_WEIGHT_BYTES", 64)
     snapshot = (
-        cache
+        model_catalog.cache_io_path(cache)
         / model_catalog.hf_model_cache_name(spec.repo_id)
         / "snapshots"
         / ("0" * 40 if defect == "wrong_revision" else spec.revision)
@@ -102,7 +102,7 @@ def test_embedding_download_checks_real_artifacts_and_pins_only_required_files(
     assert observed == [
         {
             "repo_id": spec.repo_id,
-            "cache_dir": str(cache),
+            "cache_dir": str(model_catalog.cache_io_path(cache)),
             "revision": spec.revision,
             "allow_patterns": spec.allow_patterns,
         }
@@ -544,7 +544,8 @@ class TestRunDownloadTask:
                 "progress",
                 "finished",
             ]
-            assert messages[-1] == ("finished", str(snapshot))
+            expected = tmp_path / snapshot.parent.parent.name / "snapshots" / revision
+            assert messages[-1] == ("finished", str(expected))
 
     @pytest.mark.parametrize(
         "single_limit,other_bytes,reason",
@@ -684,7 +685,7 @@ class TestDownloadWorker:
         root = write_model_cache(tmp_path)
         return DownloadWorker(
             PRIMARY_MODEL_ID, str(tmp_path)
-        ), root / "snapshots" / PRIMARY_MODEL_REVISION
+        ), tmp_path / root.name / "snapshots" / PRIMARY_MODEL_REVISION
 
     @pytest.mark.parametrize("valid", [True, False])
     def test_stalled_download_requires_a_valid_pinned_snapshot(
@@ -693,7 +694,7 @@ class TestDownloadWorker:
         worker, path = stalled_snapshot
         snapshot = str(path)
         if not valid:
-            (path / "tokenizer_config.json").unlink()
+            (model_catalog.cache_io_path(path) / "tokenizer_config.json").unlink()
         finished, failed = [], []
         worker.download_finished.connect(finished.append)
         worker.download_failed.connect(failed.append)

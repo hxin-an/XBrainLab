@@ -229,7 +229,7 @@ def test_ensure_download_reuses_complete_pinned_cache_without_worker(
     tmp_path,
 ) -> None:
     model_root = write_model_cache(tmp_path)
-    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
+    snapshot = tmp_path / model_root.name / "snapshots" / PRIMARY_MODEL_REVISION
     downloader, lifecycle, terminal_events, finished_outcomes = _observe_download()
 
     assert lifecycle.ensure_download(PRIMARY_MODEL_ID, str(tmp_path)) is True
@@ -284,7 +284,7 @@ def test_recursive_cache_cleanup_is_background_owned_and_in_close_fence(
     heartbeat: list[bool] = []
 
     def slow_rmtree(path: str) -> None:
-        assert Path(path) == partial_path
+        assert Path(path).samefile(partial_path)
         entered_cleanup.set()
         if not release_cleanup.wait(timeout=BACKGROUND_WORK_WAIT_SECONDS):
             cleanup_timed_out.set()
@@ -367,7 +367,7 @@ def test_cache_root_resolve_failure_emits_exactly_once_and_thread_terminates(
         path: Path,
         strict: bool = False,
     ) -> Path:
-        if path == tmp_path:
+        if path == model_catalog.cache_io_path(tmp_path):
             raise RuntimeError(sensitive)
         return original_resolve(path, strict=strict)
 
@@ -605,3 +605,21 @@ def test_cleanup_failure_releases_target_before_reentrant_removal(qtbot, tmp_pat
         qtbot.waitUntil(lifecycle.is_idle, timeout=3000)
     assert deliveries == [(first, None), (second, None)]
     assert terminals == [(False, second), (True, None)]
+
+
+def test_cleanup_removes_only_selected_deep_snapshot(qtbot, tmp_path):
+    cache = tmp_path / ("nested-" * 15 + "models") / ("deep-" * 20 + "cache")
+    root = write_model_cache(cache)
+    sentinel = root.parent / "unrelated"
+    sentinel.write_bytes(b"keep")
+    lifecycle = ModelDownloadLifecycle()
+    results = []
+    lifecycle.cache_cleanup_finished.connect(results.append)
+    assert lifecycle.request_cache_removal(
+        PRIMARY_MODEL_ID, str(cache), reason=ModelCacheCleanupReason.USER_DELETE
+    )
+    qtbot.waitUntil(lifecycle.is_idle, timeout=2000)
+    (result,) = results
+    assert result.ok and result.removed_paths == (str(cache / root.name),)
+    assert not root.exists()
+    assert sentinel.read_bytes() == b"keep"

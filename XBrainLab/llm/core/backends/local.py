@@ -24,6 +24,7 @@ from XBrainLab.llm.core.generation import ResolvedGenerationOptions
 from XBrainLab.llm.core.model_catalog import (
     BYTES_PER_GB,
     LocalModelSpec,
+    cache_io_path,
     local_model_policy_error,
     local_model_spec,
 )
@@ -192,7 +193,7 @@ class LocalBackend:
 
         return AutoTokenizer.from_pretrained(
             self.config.model_name,
-            cache_dir=self.config.cache_dir,
+            cache_dir=str(cache_io_path(self.config.cache_dir)),
             revision=revision,
             trust_remote_code=False,
             local_files_only=True,
@@ -251,7 +252,7 @@ class LocalBackend:
 
             # Load model with optional quantization
             model_kwargs = {
-                "cache_dir": self.config.cache_dir,
+                "cache_dir": str(cache_io_path(self.config.cache_dir)),
                 "revision": spec.revision,
                 "trust_remote_code": False,
                 "local_files_only": True,
