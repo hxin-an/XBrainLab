@@ -15,6 +15,7 @@ from XBrainLab.backend.application.commands import (
     ApplySmartParseCommand,
     PreprocessCommand,
     RemoveFilesCommand,
+    ResetPreprocessCommand,
     ScanSourceCommand,
     UpdateMetadataCommand,
 )
@@ -55,6 +56,26 @@ def test_edited_recordings_still_epoch_and_replay(tmp_path, edit):
                 np.testing.assert_array_equal(
                     getattr(replay, name), getattr(epochs, name)
                 )
+
+
+def test_non_bids_edits_do_not_schedule_a_late_montage_publication(tmp_path):
+    for i in range(3):
+        write_training_ready_raw_fif(tmp_path / f"subject-{i}_raw.fif", seed=i)
+    with scripts.analysis() as (session, service):
+        session.import_data(
+            tmp_path, choices=embedded_left_right_choices(), confirmed=True
+        )
+        for command in (
+            RemoveFilesCommand([1, 1]),
+            RemoveFilesCommand([0]),
+            ResetPreprocessCommand(confirmed=True),
+        ):
+            result = scripts.execute(service, command)
+            assert (
+                result.diagnostics["montage_preparation"]["state"] == "not_applicable"
+            )
+        session.create_epochs(start_s=0, end_s=1)
+        assert len(session.study.epoch_data.label) == 12
 
 
 def test_bids_row_removal_scopes_epoch_defaults_even_during_new_review(tmp_path):

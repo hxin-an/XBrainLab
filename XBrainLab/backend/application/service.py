@@ -2239,6 +2239,16 @@ class ApplicationService(Observable):
         review = self._session.interpretation
         return bool(review and review.invalidate_for_legacy_raw_mutation(edit))
 
+    def _montage_recordings(self) -> list[Any]:
+        """Reset geometry without a late BIDS publication for ordinary imports."""
+        review = self._session.interpretation
+        origin = review.state.import_replay_source() if review else None
+        # Edits retire the active review. Only the committed import identifies
+        # these rows; a new scan may already refer to an unrelated dataset.
+        if origin and origin.source_kind in {"file", "folder", "device_export"}:
+            return []
+        return self.dataset.get_loaded_data_list()
+
     def _run_admitted(
         self,
         command: Command,
@@ -2273,7 +2283,7 @@ class ApplicationService(Observable):
                     )
                     message, diagnostics = unpack_handler_result(result)
                     diagnostics = self.bids_montage_preparation.after_command(
-                        loaded_recordings=self.dataset.get_loaded_data_list,
+                        loaded_recordings=self._montage_recordings,
                         name=call.name,
                         diagnostics=diagnostics,
                     )
