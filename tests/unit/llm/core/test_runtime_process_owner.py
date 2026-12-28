@@ -317,6 +317,7 @@ def _stop_stubborn_generation(stop):
     assert thread.is_alive() is False
     assert len(errors) == 1
     assert isinstance(errors[0], LocalRuntimeRestartRequiredError)
+    assert errors[0].forced_cancel
     return owner, chunks
 
 

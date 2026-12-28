@@ -339,6 +339,32 @@ class TestPreprocessSidebar:
             "Create EEG Epochs Blocked",
         )
 
+    def test_cancelled_filter_reports_status_without_modal_error(
+        self, sidebar, modal_alerts
+    ):
+        with _pending_actions(preprocess, sidebar) as actions:
+            sidebar._execute_preprocess_command(
+                PreprocessCommand(
+                    PreprocessOperation.BANDPASS, low_freq=2, high_freq=40
+                ),
+                blocked_title="Filtering Blocked",
+            )
+        [(_, callbacks)] = actions
+        cancelled = CommandResult.failure_result(
+            command_name=CommandName.PREPROCESS.value,
+            message="The operation was cancelled.",
+            state=None,
+            changed_state=ChangedState(),
+            error_type=ErrorType.CANCELLED,
+            recoverable=True,
+        )
+        outcome = callbacks["on_result"](cancelled)
+        assert not modal_alerts
+        assert outcome.status is InteractionStatus.CANCELLED
+        assert (
+            sidebar.panel.main_window.statusBar().currentMessage() == cancelled.message
+        )
+
     def test_preprocess_busy_surface_keeps_visible_cancel_enabled(self, sidebar):
         protected_controls = (
             sidebar.btn_filter,

@@ -55,6 +55,7 @@ from XBrainLab.backend.application.results import ChangedState, CommandResult, E
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
+    ErrorSnapshot,
     SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
 )
@@ -2090,6 +2091,77 @@ def test_saliency_resource_preflight_cancel_never_dispatches_confirmed_command(
     assert len(requests) == 1
     assert not panel._saliency_compute_in_progress
     assert panel.compute_saliency_btn.isEnabled()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize(
+    "phase", [PostTrainingSaliencyPhase.IDLE, PostTrainingSaliencyPhase.SUCCEEDED]
+)
+def test_refresh_before_saliency_refusal_preserves_alert_and_retry(
+    panel, monkeypatch, staged, phase
+):
+    commands = hold_command_queue(monkeypatch)
+    publication = _publish_gradient(panel, phase=phase)
+    if staged:
+        assert panel.stage_saliency_params(
+            _vargrad_settings(7), reviewed_generation=publication.generation
+        )
+    message = "Saliency exceeds the available memory limit."
+    panel.compute_saliency_btn.click()
+    [first] = commands
+    for attempt in range(2):
+        publication = replace(
+            publication,
+            generation=publication.generation + 1,
+            state=replace(publication.state, last_error=ErrorSnapshot(message=message)),
+        )
+        assert panel._accept_application_publication(publication)
+        with patch.object(panel_module, "show_alert") as alert:
+            commands[-1].on_result(
+                _saliency_resource_failure("blocking", message=message)
+            )
+        alert.assert_called_once_with(
+            panel,
+            severity=AlertSeverity.CRITICAL,
+            title="Saliency Resource Check",
+            message=message,
+        )
+        assert panel.saliency_action_detail.text() == message
+        assert panel.compute_saliency_btn.isEnabled()
+        panel.compute_saliency_btn.click()
+        assert len(commands) == attempt + 2
+        assert commands[-1].command == first.command
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_recompute_refusal_cannot_override_new_training_boundary(
+    panel, monkeypatch, staged
+):
+    commands = hold_command_queue(monkeypatch)
+    publication = _publish_gradient(panel, phase=PostTrainingSaliencyPhase.SUCCEEDED)
+    if staged:
+        assert panel.stage_saliency_params(_vargrad_settings(7))
+    panel.compute_saliency_btn.click()
+    [runner] = commands
+    changed = replace(
+        publication,
+        generation=publication.generation + 1,
+        training_boundary=replace(
+            publication.training_boundary, trainer_identity="new"
+        ),
+        state=replace(publication.state, last_error=ErrorSnapshot(message="New error")),
+    )
+    assert panel._accept_application_publication(changed)
+    with patch.object(panel_module, "show_alert") as alert:
+        runner.on_result(_saliency_resource_failure("blocking"))
+    alert.assert_not_called()
+    assert panel._active_saliency_operation_id is None
+    assert not panel._saliency_compute_in_progress
+    assert panel.pending_saliency_params is None
+    if staged:
+        assert panel.saliency_action_title.text() == "Review Saliency Settings Again"
+    else:
+        assert panel.saliency_action_bar.isHidden()
 
 
 def test_saliency_resource_preflight_blocking_does_not_dispatch_confirmation(

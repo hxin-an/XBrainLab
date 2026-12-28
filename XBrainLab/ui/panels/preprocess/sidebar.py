@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     CommandName,
     CreateEpochCommand,
+    ErrorType,
     PreconditionError,
     PreprocessCommand,
     PreprocessOperation,
@@ -378,6 +379,9 @@ class PreprocessSidebar(PanelSidebar):
                 )
                 return InteractionOutcome.blocked(result.message)
             if result.failed:
+                if result.error_type is ErrorType.CANCELLED:
+                    self._show_status(result.message)
+                    return InteractionOutcome.cancelled(result.message)
                 show_error(self, "Error", result.message)
                 if bool(getattr(result, "recoverable", False)):
                     return InteractionOutcome.blocked(result.message)

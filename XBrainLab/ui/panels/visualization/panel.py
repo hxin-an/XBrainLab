@@ -2450,6 +2450,18 @@ class VisualizationPanel(BasePanel):
         self._application_view_publication = publication
         explicit_status = publication.state.visualization.post_training_saliency
         owned_update = self._owns_saliency_update(explicit_status)
+        # A rejected preflight can republish unchanged training results
+        # before Qt delivers its command reply. Keep that reply addressable.
+        preflight_error_refresh = (
+            previous is not None
+            and publication.generation > previous.generation
+            and not explicit_status.phase.active
+            and self._active_saliency_operation_id is not None
+            and previous.training_boundary == publication.training_boundary
+            and publication.state.last_error is not None
+            and replace(previous.state, last_error=publication.state.last_error)
+            == publication.state
+        )
         if owned_update and explicit_status.phase.terminal:
             if explicit_status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
                 self.compute_saliency_btn.setProperty("operationPhase", "completed")
@@ -2480,8 +2492,21 @@ class VisualizationPanel(BasePanel):
                     message=message,
                 )
         elif (
+            explicit_status.phase.terminal
+            and self._active_saliency_operation_id is not None
+            and previous is not None
+            and previous.training_boundary != publication.training_boundary
+        ):
+            # The old command no longer owns the displayed training results.
+            self._settle_saliency_interaction(
+                InteractionOutcome.cancelled("Saliency computation was cancelled.")
+            )
+            self._release_saliency_attempt(None)
+            self._hide_saliency_action_bar()
+        elif (
             self._saliency_compute_in_progress
             and explicit_status.phase is PostTrainingSaliencyPhase.IDLE
+            and not preflight_error_refresh
             and (self._active_saliency_operation_id is None or generation_changed)
         ):
             self._settle_saliency_interaction(
@@ -2495,7 +2520,7 @@ class VisualizationPanel(BasePanel):
         )
         staged = self._staged_saliency
         if staged is not None and staged.generation != publication.generation:
-            if owned_update:
+            if owned_update or preflight_error_refresh:
                 self._staged_saliency = replace(
                     staged, generation=publication.generation
                 )

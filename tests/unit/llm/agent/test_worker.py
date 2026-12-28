@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -605,6 +606,60 @@ class TestGenerateFromMessages:
         ]
         assert not worker.observed.generation_finished
         assert worker.generation_thread is None and not engine.requests
+
+
+@pytest.mark.parametrize(
+    ("stop", "forced"),
+    [(True, True), (True, False), (False, False)],
+    ids=["forced-stop", "crash-during-stop", "process-loss"],
+)
+def test_only_forced_generation_stop_skips_incident(worker, qtbot, stop, forced):
+    from XBrainLab.backend.utils.logger import logger
+    from XBrainLab.llm.core.runtime_process import LocalRuntimeRestartRequiredError
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class ProcessLoss(_StreamingEngine):
+        def generate_stream(self, messages, *, profile):
+            entered.set()
+            assert release.wait(timeout=5)
+            self.restart_required = True
+            raise LocalRuntimeRestartRequiredError(
+                "process unavailable", forced_cancel=forced
+            )
+
+        def cancel_generation(self, *, wait_timeout):
+            release.set()
+            return True
+
+    capture = _MessageCaptureHandler()
+    worker.engine = ProcessLoss()
+    logger.addHandler(capture)
+    try:
+        worker.generate_from_messages(generation_request(generation_id=41))
+        qtbot.waitUntil(entered.is_set, timeout=3000)
+        if stop:
+            worker.cancel_generation(AssistantGenerationStopRequest(generation_id=41))
+        else:
+            release.set()
+        qtbot.waitUntil(lambda: worker.generation_thread is None, timeout=3000)
+    finally:
+        release.set()
+        logger.removeHandler(capture)
+
+    assert worker.engine is None
+    assert not worker.observed.generation_finished
+    assert any("Unexpected tool failure" in m for m in capture.messages) is not forced
+    if stop:
+        assert worker.observed.generation_stop_finished == [
+            (AssistantGenerationStopAcknowledgement(generation_id=41, stopped=True),)
+        ]
+        assert not worker.observed.generation_error
+    else:
+        assert worker.observed.generation_error == [
+            (41, SAFE_UNEXPECTED_FAILURE_MESSAGE)
+        ]
 
 
 @pytest.mark.parametrize("active", [42, None], ids=["stale", "unknown-owner"])

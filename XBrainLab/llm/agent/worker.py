@@ -18,6 +18,7 @@ from XBrainLab.llm.core.runtime_process import (
     EngineFactory,
     LocalRuntimeLoadError,
     LocalRuntimeProcessOwner,
+    LocalRuntimeRestartRequiredError,
 )
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
 from XBrainLab.llm.tools.result_contract import (
@@ -117,6 +118,10 @@ class GenerationThread(QThread):
                 self.chunk_received.emit(chunk)
             self.finished_generation.emit()
         except Exception as exc:
+            if isinstance(exc, LocalRuntimeRestartRequiredError) and exc.forced_cancel:
+                logger.info("Local model process stopped during generation cleanup.")
+                self.error_occurred.emit(RUNTIME_RESTART_REQUIRED_MESSAGE)
+                return
             if (
                 isinstance(exc, PreconditionError)
                 and exc.recoverable
