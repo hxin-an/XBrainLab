@@ -378,7 +378,7 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
         guard.assert_not_called()
 
 
-def _train_capability(*, n_times, sfreq, **dataset):
+def _train_capability(*, n_times, sfreq, model_name="EEGNet", **dataset):
     with closing(ApplicationService(Study())) as instance:
         state = instance.get_state()
     ready_for_train = replace(
@@ -395,7 +395,7 @@ def _train_capability(*, n_times, sfreq, **dataset):
         training=replace(
             state.training,
             has_model=True,
-            model_name="EEGNet",
+            model_name=model_name,
             model_params={},
             has_training_option=True,
         ),
@@ -422,6 +422,36 @@ def test_train_capability_blocks_short_epoch_for_selected_model():
     )
     assert train.available is False
     assert any("EEGNet needs at least" in reason for reason in train.reasons)
+
+
+@pytest.mark.parametrize("provider", ["Braindecode", "Local recovery"])
+def test_train_rechecks_model_selected_before_short_epochs(provider):
+    train = _train_capability(
+        n_times=167,
+        sfreq=128,
+        model_name=f"DeepSleepNet ({provider})",
+        active_split_summary={"audit": {"issues": []}},
+    )
+    assert not train.available
+    assert any("200 samples" in reason for reason in train.reasons)
+
+
+def test_custom_window_rejection_preserves_previous_model(service):
+    epoch = _positive_epoch_data()
+    epoch.get_model_args = lambda: {"samples": 167, "sfreq": 128.0, "channels": 4}
+    service.study.data_manager.epoch_data = epoch
+    service.get_state()
+    command = ConfigureTrainingCommand(
+        model_name="legacy.braindecode.fblightconvnet",
+        model_params={"win_len": 125},
+    )
+    accepted = service.execute(command)
+    assert accepted.ok, accepted.message
+    before = service.get_state().training
+    rejected = service.execute(replace(command, model_params={"win_len": 500}))
+    assert not rejected.ok
+    assert "500 samples" in rejected.message
+    assert service.get_state().training == before
 
 
 def test_train_capability_blocks_split_audit_errors():

@@ -583,7 +583,9 @@ class TrainingCommandService:
         signal_context: dict[str, Any] | None = None,
     ) -> ModelHolder:
         """Build a detached holder through the same catalog used by configure."""
-        model_spec = get_model_spec(model_name, signal_context=signal_context)
+        model_spec = get_model_spec(
+            model_name, signal_context=signal_context, model_params=model_params
+        )
         return ModelHolder.from_spec(
             model_spec, dict(model_params), pretrained_weight_path
         )

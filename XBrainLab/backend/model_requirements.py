@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,7 +31,7 @@ def minimum_samples_for_model(
         sfreq_value = float(sfreq)
     except (TypeError, ValueError):
         return None
-    if sfreq_value <= 0:
+    if not math.isfinite(sfreq_value) or sfreq_value <= 0:
         return None
 
     normalized = str(model_name).strip().lower()
@@ -72,13 +73,76 @@ def minimum_samples_for_model(
         min_samples = math.ceil(sfreq_value * 0.1) + pool_len
         display_name = "ShallowConvNet"
     else:
-        return None
+        display_name = model_name.partition(" (")[0]
+        try:
+            minimum = braindecode_minimum_samples(display_name, sfreq_value, params)
+        except (TypeError, ValueError, OverflowError):
+            # A script may have selected an invalid kernel before epochs existed.
+            return ModelSampleRequirement(
+                display_name, 0, 0.0, f"Invalid temporal parameters for {display_name}."
+            )
+        if minimum is None:
+            return None
+        min_samples = minimum
 
     return ModelSampleRequirement(
         model_name=display_name,
         min_samples=int(min_samples),
         min_duration_seconds=float(min_samples) / sfreq_value,
     )
+
+
+def braindecode_minimum_samples(
+    name: str, sfreq: float | None, params: Mapping[str, Any]
+) -> int | None:
+    """Minimum input for the pinned temporal kernels, including script overrides."""
+    if name == "SleepStagerBlanco2020":
+        return 450
+    if name == "CodeBrain":
+        return _positive_int(params.get("patch_size"), default=200)
+    if name == "FBLightConvNet":
+        return _positive_int(params.get("win_len"), default=250)
+    if name == "SSTDPN":
+        kernels = params.get("mvp_kernel_sizes") or (50, 100, 200)
+        minimum = max(int(k) for k in kernels)
+        if params.get("spt_attn_mode", "var") == "var":
+            context = _positive_int(
+                params.get("spt_attn_global_context_kernel"), default=250
+            )
+            minimum = max(minimum, context)
+        return minimum
+    if name == "SleepStagerChambon2018" and sfreq is not None:
+        # Invert two identical padded convolution + max-pooling stages.
+        pool = math.ceil(sfreq * params.get("max_pool_size_s", 0.125))
+        padding = math.ceil(sfreq * params.get("pad_size_s", 0.25))
+        kernel = math.ceil(sfreq * params.get("time_conv_size_s", 0.5))
+        growth = 2 * padding - kernel + 1
+        return max(1, max(1, pool - growth) * pool - growth)
+    if name == "DeepSleepNet":
+        # Each of the two paths must have at least one output at *every*
+        # stage, even if downstream padding would otherwise hide a zero.
+        return max(
+            _sleep_path_minimum("small", params, ((50, 6, 22), (8, 8, 2), (4, 4, 1))),
+            _sleep_path_minimum(
+                "large", params, ((400, 50, 175), (4, 4, 0), (2, 2, 1))
+            ),
+        )
+    return None
+
+
+def _sleep_path_minimum(
+    path: str, params: Mapping[str, Any], defaults: tuple[tuple[int, int, int], ...]
+) -> int:
+    required = 1
+    for stage, (k, s, p) in zip(
+        ("pool2", "pool1", "first"), reversed(defaults), strict=True
+    ):
+        prefix = f"{path}_{stage}"
+        kernel = params.get(f"{prefix}_kernel_size", k)
+        stride = params.get(f"{prefix}_stride", s)
+        padding = params.get(f"{prefix}_padding", p)
+        required = max(1, (required - 1) * stride + kernel - 2 * padding)
+    return required
 
 
 def require_model_samples(

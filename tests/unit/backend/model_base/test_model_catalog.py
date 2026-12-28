@@ -446,6 +446,39 @@ def test_dataset_context_keeps_compatible_specialized_models_available() -> None
         assert spec.available, (model_id, spec.unavailable_reason)
 
 
+@pytest.mark.parametrize(
+    ("architecture", "rate", "minimum"),
+    [
+        ("deepsleepnet", 128.0, 200),
+        ("codebrain", 128.0, 200),
+        ("fblightconvnet", 128.0, 250),
+        ("sstdpn", 128.0, 250),
+        ("sleepstagerchambon2018", 100.0, 155),
+        ("sleepstagerchambon2018", 128.0, 239),
+        ("sleepstagerchambon2018", 128.75, 253),
+        ("sleepstagerchambon2018", 256.0, 991),
+    ],
+)
+def test_short_epochs_are_blocked_before_training(
+    architecture: str, rate: float, minimum: int
+) -> None:
+    for provider in ("braindecode", "legacy.braindecode"):
+        model_id = f"{provider}.{architecture}"
+        short = get_model_spec(
+            model_id,
+            provider_status=_healthy_provider(),
+            signal_context=_signal_context(samples=minimum - 1, sfreq=rate),
+        )
+        assert not short.available
+        assert f"{minimum} samples" in short.unavailable_reason
+        valid = get_model_spec(
+            model_id,
+            provider_status=_healthy_provider(),
+            signal_context=_signal_context(samples=minimum, sfreq=rate),
+        )
+        assert valid.available, valid.unavailable_reason
+
+
 def test_legacy_recovery_uses_the_same_dataset_compatibility_projection() -> None:
     specs = {
         spec.model_id: spec
