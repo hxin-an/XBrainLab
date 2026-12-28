@@ -706,6 +706,37 @@ def test_late_generation_terminal_preserves_active_request(
     assert not worker.observed.error
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_only_first_cpu_progress_can_renew_generation_timeout(
+    worker, monkeypatch, device
+):
+    from XBrainLab.llm.agent.worker import GenerationThread
+
+    engine = _StreamingEngine()
+    engine.config.device = device
+    worker.engine = engine
+    # Hold at dispatch and deliver each callback on the worker's actual Qt timer.
+    monkeypatch.setattr(GenerationThread, "start", lambda self: None)
+    with patch.object(LLMConfig, "load_from_file", return_value=None):
+        worker.generate_from_messages(generation_request(generation_id=32))
+    timer = worker.timeout_timer
+    assert timer is not None and timer.isActive()
+    original = timer.timerId()
+    worker._on_generation_chunk(31, "stale")
+    worker._on_generation_chunk(32, "   ")
+    assert timer.timerId() == original
+
+    worker._on_generation_chunk(32, "hello")
+    renewed = timer.timerId()
+    assert (renewed != original) == (device == "cpu")
+    assert timer.interval() == engine.config.timeout * 1000
+    worker._on_generation_chunk(32, "world")
+    assert timer.timerId() == renewed
+    timer.stop()
+    worker._on_generation_chunk(32, "late")
+    assert not timer.isActive()
+
+
 class TestReinitializeAgent:
     def test_uninitialized_switch_starts_loading_without_saving_on_failure(
         self, worker, launches

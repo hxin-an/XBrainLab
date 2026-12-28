@@ -207,6 +207,7 @@ class AgentWorker(QObject):
         self.generation_thread: GenerationThread | None = None
         self.runtime_load_thread: RuntimeLoadThread | None = None
         self.timeout_timer: QTimer | None = None
+        self._awaiting_cpu_output = False
         self._is_timed_out = False
         self._pending_stop_request: AssistantGenerationStopRequest | None = None
         self._active_generation_id: int | None = None
@@ -720,7 +721,9 @@ class AgentWorker(QObject):
                 timeout_timer.setSingleShot(True)
                 timeout_timer.timeout.connect(self._on_timeout)
 
-            # Start with config timeout or default 60s
+            # On CPU, prompt processing can consume most of the generation budget.
+            # Allow one fresh interval when decoding starts, never one per token.
+            self._awaiting_cpu_output = getattr(engine.config, "device", None) == "cpu"
             timeout_ms = getattr(engine.config, "timeout", 60) * 1000
             timeout_timer.start(timeout_ms)
 
@@ -811,6 +814,13 @@ class AgentWorker(QObject):
         """Forward output only for the worker's still-active generation."""
         if generation_id != self._active_generation_id:
             return
+        if self._is_timed_out:
+            return
+        if self._awaiting_cpu_output and chunk.strip():
+            self._awaiting_cpu_output = False
+            timer = self.timeout_timer
+            if timer is not None and timer.isActive():
+                timer.start()
         self.generation_chunk_received.emit(generation_id, chunk)
 
     def _accept_generation_result(self, generation_id: int) -> bool:
