@@ -211,6 +211,58 @@ def primed_panel(port, qtbot):
     return panel
 
 
+@pytest.mark.parametrize("busy_reads", [1, 10])
+def test_catalog_contention_after_refresh_is_bounded(port, qtbot, busy_reads):
+    """A busy snapshot must not erase results or keep requesting forever."""
+    from XBrainLab.backend.application.results import rejected_precondition
+
+    execute = port.execute
+    calls = []
+
+    def read(command, **kwargs):
+        calls.append(command)
+        if 1 < len(calls) <= busy_reads + 1:
+            return rejected_precondition(
+                command_name=command.name.value,
+                message="Study is busy",
+                state=port.publication.state,
+                diagnostics={"application_busy": True, "state_preserved": True},
+            )
+        return execute(command, **kwargs)
+
+    port.execute = read
+    port.publication = _single_run(4)
+    panel = _panel(qtbot, port)
+    panel.update_panel()
+    qtbot.waitUntil(
+        lambda: panel.run_combo.count() == 1
+        and panel.last_application_query is not None
+    )
+    first = panel.last_application_query
+    panel.mark_refresh_dirty()
+    panel.update_panel()
+    qtbot.waitUntil(
+        lambda: panel.last_application_query is not None
+        and panel.last_application_query is not first
+        and len(calls) >= 2
+    )
+    assert all(isinstance(command, VisualizeCommand) for command in calls)
+    if busy_reads == 1:
+        assert panel.last_application_query.success
+        assert panel.run_combo.currentText() == "Run 1"
+        assert len(calls) == 3
+    else:
+        assert panel.last_application_query.failed
+        assert panel.tab_map.error_label.text() == "Study is busy"
+        qtbot.wait(100)
+        assert len(calls) == 4
+        busy_reads = 0
+        panel.update_panel()
+        qtbot.waitUntil(lambda: panel.last_application_query.success, timeout=1500)
+        assert panel.run_combo.currentText() == "Run 1"
+        assert len(calls) == 5
+
+
 def test_inline_failure_refreshes_the_new_catalog_before_committing(
     port, primed_panel, qtbot
 ):

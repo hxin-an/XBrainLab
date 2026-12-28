@@ -118,6 +118,25 @@ def _current_render(port):
     return render
 
 
+def test_reopening_evaluation_after_read_contention_recovers_same_revision(qtbot):
+    from XBrainLab.backend.application.results import rejected_precondition
+
+    port, panel = _empty_panel(qtbot, update=False)
+    port.query = lambda command: rejected_precondition(
+        command_name=command.name.value,
+        message="Study is busy",
+        state=port.publication.state,
+        diagnostics={"application_busy": True, "state_preserved": True},
+    )
+    panel.update_panel()
+    assert panel._evaluation_error == "Study is busy"
+    port.query = None
+    panel.update_panel()
+    assert panel._evaluation_error is None
+    assert panel._evaluation_summary is not None
+    assert port.commands == [EvaluateCommand(), EvaluateCommand()]
+
+
 def test_evaluation_renders_from_explicit_application_ports(qtbot) -> None:
     port, panel = _empty_panel(qtbot)
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal, cast
 
-from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThread
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThread, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -73,10 +73,13 @@ from XBrainLab.ui.application_capabilities import (
     execute_application_command_async,
     fail_application_operation,
     get_application_operation,
+    is_read_contention,
     is_stale_publication_result,
     resolve_application_port,
 )
 from XBrainLab.ui.application_publication_renderer import (
+    PANEL_PUBLICATION_RENDER_MAX_ATTEMPTS,
+    PANEL_PUBLICATION_RENDER_RETRY_INTERVAL_MS,
     is_valid_application_view_publication,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -202,7 +205,9 @@ class _SummaryRead:
     """Only a background catalog read can be claimed by one Compute action."""
 
     publication: ApplicationViewPublication
+    command: VisualizeCommand
     action: InteractionCommandCallbacks | None = None
+    attempts: int = 0
 
 
 @dataclass(slots=True)
@@ -2639,7 +2644,7 @@ class VisualizationPanel(BasePanel):
         # and only for the generation the user reviewed.
         command = VisualizeCommand(view=view)
         pending = self._active_application_summary_request
-        request = pending or _SummaryRead(publication)
+        request = pending or _SummaryRead(publication, command)
         if (
             request.publication.generation != publication.generation
             or request.action is not None
@@ -2661,25 +2666,40 @@ class VisualizationPanel(BasePanel):
             return True
 
         self._active_application_summary_request = request
-        # Navigation may itself run inside an Assistant interaction. Keep the
-        # catalog refresh independent so cancelling Compute never strands it.
-        accept = partial(self._finish_summary_read, request)
-        started = Context().run(
-            execute_application_command_async,
-            self,
-            command,
-            on_result=accept,
-            on_error=partial(accept, None),
-            busy_target=self.tabs,
-            expected_publication_generation=publication.generation,
-            runtime=action_port,
-        )
+        started = self._dispatch_summary_read(request)
         if request.action is not None:
             request.action.mark_started(started)
         if not started and self._active_application_summary_request is request:
             self._active_application_summary_request = None
             self._settle_application_query(publication)
         return started
+
+    def _dispatch_summary_read(self, request: _SummaryRead) -> bool:
+        request.attempts += 1
+        # Navigation may itself run inside an Assistant interaction. Keep the
+        # catalog refresh independent so cancelling Compute never strands it.
+        accept = partial(self._finish_summary_read, request)
+        return Context().run(
+            execute_application_command_async,
+            self,
+            request.command,
+            on_result=accept,
+            on_error=partial(accept, None),
+            busy_target=self.tabs,
+            expected_publication_generation=request.publication.generation,
+            runtime=self._action_port,
+        )
+
+    def _retry_summary_read(self, request: _SummaryRead) -> None:
+        if self._active_application_summary_request is not request:
+            return
+        current = self._application_view_publication
+        if (
+            current is None
+            or current.generation != request.publication.generation
+            or not self._dispatch_summary_read(request)
+        ):
+            self._finish_summary_read(request, None)
 
     def _finish_summary_read(
         self,
@@ -2689,12 +2709,24 @@ class VisualizationPanel(BasePanel):
     ) -> None:
         if self._active_application_summary_request is not request:
             return
+        # Another reader can briefly own the Study lock just as saliency
+        # completes. Keep this read pending without replaying the computation.
+        busy = is_read_contention(result)
+        if busy and request.attempts < PANEL_PUBLICATION_RENDER_MAX_ATTEMPTS:
+            QTimer.singleShot(
+                PANEL_PUBLICATION_RENDER_RETRY_INTERVAL_MS,
+                partial(self._retry_summary_read, request),
+            )
+            return
         self._active_application_summary_request = None
         action = request.action
         try:
             self._accept_application_query_result(result, request.publication)
             if not self._application_summary_dirty:
                 self.update_panel()
+                # Commit the error once. A later visit can read the same revision.
+                if busy and self.last_application_query is result:
+                    self._application_summary_dirty = True
             if action is None:
                 return
             if result is not None:

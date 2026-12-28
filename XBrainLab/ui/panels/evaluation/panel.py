@@ -53,6 +53,7 @@ from XBrainLab.ui.application_capabilities import (
     execute_application_command_async,
     fail_application_operation,
     get_application_view_publication,
+    is_read_contention,
     resolve_application_port,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
@@ -240,12 +241,7 @@ class EvaluationPanel(BasePanel):
         if self._application_summary_dirty or (
             self._evaluation_summary is None and self._evaluation_error is None
         ):
-            refreshed = self._refresh_application_query()
-            self._application_summary_dirty = (
-                not refreshed
-                and self._evaluation_error
-                == "Evaluation results are temporarily unavailable."
-            )
+            self._refresh_application_query()
 
         summary = self._evaluation_summary
         if (
@@ -306,7 +302,7 @@ class EvaluationPanel(BasePanel):
         self._model_summary_status = None
         self._invalidate_model_summary_request()
 
-    def _refresh_application_query(self) -> bool:
+    def _refresh_application_query(self) -> None:
         """Refresh the serializable Evaluation catalog."""
         if (
             self._query_port is None
@@ -314,21 +310,22 @@ class EvaluationPanel(BasePanel):
             or self._action_port is None
         ):
             self._fail_closed_application_query()
-            return False
+            return
         before_publication = self._read_application_publication()
         if before_publication is None or not before_publication.usable:
             self._fail_closed_application_query()
-            return False
+            return
         result = execute_application_command(
             self,
             EvaluateCommand(),
             expected_publication_generation=before_publication.generation,
             runtime=self._action_port,
         )
+        self._application_summary_dirty = False
         if not isinstance(result, CommandResult):
             self._evaluation_summary = None
             self._evaluation_error = "No evaluation results available yet."
-            return False
+            return
         accepted = self._accept_application_summary(result)
         after_publication = self._read_application_publication()
         catalog_generation = result.diagnostics.get("evaluation_publication_generation")
@@ -347,10 +344,9 @@ class EvaluationPanel(BasePanel):
             )
         ):
             self._fail_closed_application_query()
-            return False
+            return
         self._application_view_publication = after_publication
         self._application_generation = after_publication.generation
-        return accepted
 
     def _read_application_publication(
         self,
@@ -401,6 +397,7 @@ class EvaluationPanel(BasePanel):
         )
 
     def _fail_closed_application_query(self) -> None:
+        self._application_summary_dirty = True
         self._evaluation_summary = None
         self._evaluation_error = "Evaluation results are temporarily unavailable."
         self._application_generation = None
@@ -475,6 +472,7 @@ class EvaluationPanel(BasePanel):
 
     def _accept_application_summary(self, result: CommandResult) -> bool:
         if result.failed:
+            self._application_summary_dirty = is_read_contention(result)
             error = (
                 str(result.message).strip() or "No evaluation results available yet."
             )
@@ -485,7 +483,8 @@ class EvaluationPanel(BasePanel):
                 )
             except (TypeError, ValueError):
                 logger.error("Evaluation summary is invalid.", exc_info=True)
-                error = "Evaluation results are temporarily unavailable."
+                self._fail_closed_application_query()
+                return False
             else:
                 self._evaluation_error = None
                 self._evaluation_render = None

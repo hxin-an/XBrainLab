@@ -637,6 +637,18 @@ def blocked_reason(capability: CommandCapability | None, fallback: str) -> str:
     return fallback
 
 
+def is_read_contention(result: CommandResult | None) -> bool:
+    """A read missed the Study lock, not a policy block on active work."""
+    return (
+        result is not None
+        and result.failed
+        and result.recoverable
+        and result.diagnostics.get("application_busy") is True
+        and result.diagnostics.get("state_preserved") is True
+        and not result.diagnostics.get("code")
+    )
+
+
 def is_stale_publication_result(result: Any) -> bool:
     """Return whether a command was rejected before its handler for stale review."""
     diagnostics = getattr(result, "diagnostics", None)
