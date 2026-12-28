@@ -214,7 +214,7 @@ class PreprocessCommand(_NamedCommand):
     low_freq: float | None = None
     high_freq: float | None = None
     notch_freq: float | None = None
-    rate: int | None = None
+    rate: float | None = None
     method: str | None = None
     channels: list[str] | None = None
     montage_name: str | None = None

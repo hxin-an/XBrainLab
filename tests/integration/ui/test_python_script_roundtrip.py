@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
@@ -22,8 +23,9 @@ from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
 from XBrainLab.ui.main_window import MainWindow
 
 
+@pytest.mark.parametrize("rate", [100, 128.75])
 def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
-    qtbot, monkeypatch, tmp_path
+    qtbot, monkeypatch, tmp_path, rate
 ):
     session = Session()
     session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
@@ -31,7 +33,7 @@ def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
     script = tmp_path / "my_study.py"
 
     def choose_rate(dialog):
-        dialog.sfreq_spin.setValue(100)
+        dialog.sfreq_spin.setValue(rate)
         dialog.accept()
         return dialog.result()
 
@@ -72,6 +74,8 @@ def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
         raise errors[0]
 
     waveform = session.study.preprocessed_data_list[0]
+    assert waveform.get_mne().info["sfreq"] == rate
+    assert f"session.resample(rate={rate})" in script.read_text(encoding="utf-8")
     target = tmp_path / "replayed.npz"
     child = (
         "import runpy, sys, numpy as np\n"
@@ -101,7 +105,7 @@ def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
         np.testing.assert_allclose(
             saved["data"], waveform.get_mne().get_data(), rtol=1e-12, atol=1e-15
         )
-        assert saved["rate"] == 100
+        assert saved["rate"] == rate
         assert saved["history"].tolist() == waveform.get_preprocess_history()
         assert Path(str(saved["path"])) == EEG
         assert saved["channels"].tolist() == waveform.get_mne().ch_names

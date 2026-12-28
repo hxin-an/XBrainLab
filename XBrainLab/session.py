@@ -411,7 +411,7 @@ class Session:
         low_freq: float | None = None,
         high_freq: float | None = None,
         notch_freq: float | None = None,
-        rate: int | None = None,
+        rate: float | None = None,
         channels: list[str] | None = None,
         normalization: str | None = None,
     ) -> None:
@@ -428,7 +428,7 @@ class Session:
             )
         )
 
-    def resample(self, rate: int) -> None:
+    def resample(self, rate: float) -> None:
         """Resample the current signals to the requested frequency in Hz."""
         self._execute(PreprocessCommand(PreprocessOperation.RESAMPLE, rate=rate))
 

@@ -445,7 +445,10 @@ class PreprocessSidebar(PanelSidebar):
             dialog = ResampleDialog(self)
             if not dialog.exec() or not (rate := dialog.get_result()):
                 return None
-            return PreprocessCommand(PreprocessOperation.RESAMPLE, rate=int(rate))
+            return PreprocessCommand(
+                PreprocessOperation.RESAMPLE,
+                rate=int(rate) if rate.is_integer() else rate,
+            )
 
         self._review_preprocess(
             "Resampling", propose, success_message="Resampling applied."
