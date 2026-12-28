@@ -254,12 +254,22 @@ def test_catalog_contention_after_refresh_is_bounded(port, qtbot, busy_reads):
     else:
         assert panel.last_application_query.failed
         assert panel.tab_map.error_label.text() == "Study is busy"
+        assert panel.tab_spectro.error_label.text() == "Study is busy"
+        assert not panel.run_combo.isEnabled()
+        assert not panel.saliency_settings_btn.isEnabled()
+        assert panel.saliency_action_bar.isHidden()
+        assert not panel.compute_saliency_btn.isEnabled()
+        assert not panel.method_combo.isEnabled()
+        assert not panel.sidebar.btn_saliency.isEnabled()
         qtbot.wait(100)
         assert len(calls) == 4
         busy_reads = 0
         panel.update_panel()
         qtbot.waitUntil(lambda: panel.last_application_query.success, timeout=1500)
         assert panel.run_combo.currentText() == "Run 1"
+        assert panel.run_combo.isEnabled()
+        assert panel.sidebar.btn_saliency.isEnabled()
+        assert panel.saliency_settings_btn.isEnabled()
         assert len(calls) == 5
 
 

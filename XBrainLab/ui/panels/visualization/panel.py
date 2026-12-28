@@ -631,6 +631,7 @@ class VisualizationPanel(BasePanel):
             control.setEnabled(was_enabled)
         self.plan_combo.setEnabled(self.plan_combo.count() > 0)
         self.subject_combo.setEnabled(self.subject_combo.count() > 1)
+        self._refresh_selection_actions()
 
     def eventFilter(self, watched, event):  # noqa: N802
         """Reflow after the control bar receives its actual allocated width."""
@@ -813,7 +814,15 @@ class VisualizationPanel(BasePanel):
         """Keep Saliency settings bound to the exact selected result identity."""
         selection = self._selected_run()
         cross_fold = isinstance(selection, SaliencyCrossFoldIdentity)
-        selectable = selection is not None
+        contended = is_read_contention(self.last_application_query)
+        available = not contended and not self._saliency_busy()
+        selectable = selection is not None and available
+        self.run_combo.setEnabled(available)
+        self.saliency_settings_btn.setEnabled(selectable)
+        if contended:
+            self.method_combo.setEnabled(False)
+            self.compute_saliency_btn.setEnabled(False)
+            self.saliency_action_bar.hide()
         if hasattr(self, "sidebar") and hasattr(self.sidebar, "btn_saliency"):
             self.sidebar.btn_saliency.setEnabled(selectable)
             self.sidebar.btn_saliency.setToolTip(
@@ -2726,6 +2735,10 @@ class VisualizationPanel(BasePanel):
                 self.update_panel()
                 # Commit the error once. A later visit can read the same revision.
                 if busy and self.last_application_query is result:
+                    # Switching tabs during recovery must not reveal the old run.
+                    for view in self._saliency_views():
+                        if view is not self._current_saliency_view():
+                            view.show_message(self._application_query_message())
                     self._application_summary_dirty = True
             if action is None:
                 return

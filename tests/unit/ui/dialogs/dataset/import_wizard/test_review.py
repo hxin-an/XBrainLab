@@ -704,3 +704,31 @@ def test_data_interpretation_preview_dialog_blocks_apply(qtbot):
     empty_event_item = dialog.match.internal.event_tree.topLevelItem(0)
     assert empty_event_item is not None
     assert empty_event_item.text(0) == "No label/event carrier detected"
+
+
+def test_recording_file_is_read_only_while_subject_remains_editable(qtbot, tmp_path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QLineEdit
+
+    from XBrainLab.ui.dialogs.dataset.recording_metadata_table import (
+        RecordingMetadataTable,
+    )
+
+    source = tmp_path / "original_raw.fif"
+    table = RecordingMetadataTable([], [str(source)], {})
+    qtbot.addWidget(table)
+    table.show()
+    item = table.topLevelItem(0)
+    table.setCurrentItem(item, 0)
+    qtbot.keyClick(table, Qt.Key.Key_F2)
+    assert table.findChild(QLineEdit) is None
+    table.setCurrentItem(item, 1)
+    qtbot.keyClick(table, Qt.Key.Key_F2)
+    editor = table.findChild(QLineEdit)
+    assert editor is not None
+    editor.setText("S01")
+    qtbot.keyClick(editor, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: item.text(1) == "S01")
+    assert item.text(0) == source.name
+    assert table.recording_paths() == [str(source)]
+    assert list(table.edited_fields().values()) == [{"subject": "S01"}]

@@ -1687,7 +1687,7 @@ def test_startup_prewarm_does_not_start_during_shutdown(main_window):
     assert main_window._startup_prewarm_worker is None
 
 
-@pytest.mark.parametrize("failure_kind", ["constructor", "type"])
+@pytest.mark.parametrize("failure_kind", ["constructor", "type", "compact"])
 def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     lazy_window,
     qtbot,
@@ -1709,9 +1709,7 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
         wrong_type_objects.append(wrong_type)
         return wrong_type
 
-    bad_prepared_class = (
-        _ConstructorFailure if failure_kind == "constructor" else _wrong_type
-    )
+    bad_prepared_class = _wrong_type if failure_kind == "type" else _ConstructorFailure
     window._show_page(1)
 
     window._on_panel_prepare_result(1, bad_prepared_class)
@@ -1732,7 +1730,14 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     if wrong_type_objects:
         assert sip.isdeleted(wrong_type_objects[0])
 
-    assert not window.switch_page(1)
+    if failure_kind == "compact":
+        combo = window.compact_nav_combo
+        combo.show()
+        assert combo.currentIndex() == 1
+        combo.showPopup()
+        qtbot.keyClick(combo.view(), Qt.Key.Key_Return)
+    else:
+        assert not window.switch_page(1)
     retry_delivery = window._panel_preparation
     assert retry_delivery is not None and retry_delivery.index == 1
     assert queued_imports == [retry_delivery.worker]

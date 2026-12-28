@@ -1776,12 +1776,15 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
     )
 
 
-def test_summary_failure_releases_post_compute_action_from_on_update(qtbot):
+@pytest.mark.parametrize("contended", [False, True])
+def test_summary_failure_releases_post_compute_action_from_on_update(qtbot, contended):
     panel = _plain_panel(qtbot)
     publication = _publish_gradient(panel, phase=PostTrainingSaliencyPhase.SUCCEEDED)
     assert panel._application_view_publication is publication
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = None
+    panel.saliency_action_bar.show()
+    panel.method_combo.setEnabled(True)
     panel._set_saliency_action_busy(True)
     panel.last_application_query = CommandResult.failure_result(
         command_name="visualize",
@@ -1790,13 +1793,19 @@ def test_summary_failure_releases_post_compute_action_from_on_update(qtbot):
         changed_state=ChangedState(),
         error_type=ErrorType.PRECONDITION,
         recoverable=True,
+        diagnostics={"application_busy": True, "state_preserved": True}
+        if contended
+        else {},
     )
     panel._application_summary_dirty = False
 
     panel.on_update()
 
     assert panel._saliency_compute_in_progress is False
-    assert panel.compute_saliency_btn.isEnabled() is True
+    assert panel.compute_saliency_btn.isEnabled() is not contended
+    if contended:
+        assert panel.saliency_action_bar.isHidden()
+        assert not panel.method_combo.isEnabled()
 
 
 def test_terminal_saliency_success_settles_staged_settings_before_retraining(

@@ -274,8 +274,9 @@ def test_import_busy_tracks_new_publication_without_disabling_cancel(
     assert sidebar.import_cancel_btn.isEnabled()
 
 
+@pytest.mark.parametrize("save", [False, True], ids=["cancel", "save-reload"])
 def test_import_recipe_picker_preserves_actual_import(
-    qtbot, tmp_path, monkeypatch, allow_real_modals
+    qtbot, tmp_path, monkeypatch, allow_real_modals, save
 ):
     from scripts.validation.training_evidence_fixture import (
         write_training_ready_raw_fif,
@@ -294,7 +295,7 @@ def test_import_recipe_picker_preserves_actual_import(
 
     def choose_recipe(*_):
         picks.append(True)
-        return str(path), ""
+        return (str(path) if save else ""), ""
 
     monkeypatch.setattr(QFileDialog, "getSaveFileName", choose_recipe)
     host, panel, runtime = build_dataset_panel(qtbot)
@@ -328,10 +329,13 @@ def test_import_recipe_picker_preserves_actual_import(
             driver.stop()
         assert picks == [True]
         assert service.get_state().raw.count == 1
-        assert path.is_file()
-        assert service.get_state().interpretation.has_recipe
+        assert path.is_file() if save else not path.exists()
+        assert service.get_state().interpretation.has_recipe is save
         execute_ok(service, CreateEpochCommand(t_min=0, t_max=1))
         expected = host.study.epoch_data
+        assert expected is not None
+    if not save:
+        return
 
     def confirm(dialog):
         while dialog.step_stack.currentIndex() < dialog.step_stack.count() - 1:

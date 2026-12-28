@@ -482,9 +482,8 @@ class MainWindow(QMainWindow):
         self.compact_nav_combo.addItems(
             [spec.label for spec in _PANEL_SPECS],
         )
-        self.compact_nav_combo.currentIndexChanged.connect(
-            self.switch_page,
-        )
+        # Reactivating a failed page must retry even when its index is unchanged.
+        self.compact_nav_combo.activated.connect(self.switch_page)
         self.compact_nav_combo.hide()
         self.top_bar_layout.addWidget(self.compact_nav_combo)
 

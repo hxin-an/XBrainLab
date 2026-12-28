@@ -954,6 +954,65 @@ class TestLocalModelSection:
         ]
 
     @pytest.mark.parametrize("cancel", [False, True])
+    def test_retry_after_failed_install_discards_mid_download_inspection(
+        self, dialog, modal_alerts, cancel, monkeypatch
+    ):
+        lifecycle = dialog.download_lifecycle
+        _inspect_missing_model(dialog)
+        dialog.local_action_btn.click()
+        target = lifecycle.active_target
+        dialog.check_runtime_btn.click()
+        lifecycle.complete_inspection(installed=True)
+        if cancel:
+            dialog.local_action_btn.click()
+        lifecycle.active_target = None
+        lifecycle.idle = True
+        lifecycle.failed.emit(
+            ModelDownloadOutcome(
+                target=target, status=ModelDownloadStatus.FAILED, message="Failed"
+            )
+        )
+        assert dialog.local_action_btn.text() == "Retry"
+        assert dialog.local_action_btn.isEnabled()
+        before = len(lifecycle.inspection_requests)
+        monkeypatch.setattr(
+            dialog,
+            "_confirm_destructive_action",
+            lambda **kw: pytest.fail(
+                "Retry offered deletion instead of checking the cache"
+            ),
+        )
+        dialog.local_action_btn.click()
+        assert len(lifecycle.inspection_requests) == before + 1
+        assert not lifecycle.removal_requests
+        assert len(modal_alerts) == 1
+
+    @pytest.mark.parametrize("switch_model", [False, True])
+    def test_recheck_during_install_keeps_cancellation(self, dialog, switch_model):
+        lifecycle = dialog.download_lifecycle
+        _inspect_missing_model(dialog)
+        dialog.local_action_btn.click()
+        target = lifecycle.active_target
+        assert target is not None
+        if switch_model:
+            dialog.local_model_combo.setCurrentIndex(1)
+        else:
+            dialog.check_runtime_btn.click()
+        assert dialog.local_action_btn.isEnabled()
+        assert dialog.local_action_btn.text() == "Cancel"
+        lifecycle.complete_inspection()
+        assert lifecycle.active_target == target
+        assert dialog.local_action_btn.text() == "Cancel"
+        dialog.local_action_btn.click()
+        assert lifecycle.cancel_requests == 1
+        dialog.check_runtime_btn.click()
+        lifecycle.complete_inspection()
+        assert dialog.local_action_btn.text() == "Cancelling..."
+        assert not dialog.local_action_btn.isEnabled()
+        assert lifecycle.active_target == target
+        assert not lifecycle.removal_requests
+
+    @pytest.mark.parametrize("cancel", [False, True])
     def test_download_terminal_rechecks_the_selected_model(
         self, modal_alerts, dialog, cancel
     ):

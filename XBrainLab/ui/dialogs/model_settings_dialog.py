@@ -466,7 +466,8 @@ class ModelSettingsDialog(BaseDialog):
         )
         status_layout.addWidget(self.local_status_label, 1)
 
-        self.local_action_btn = QPushButton("Install Model")
+        self.local_action_btn = QPushButton("Checking...")
+        self.local_action_btn.setEnabled(False)
         self.local_action_btn.setObjectName("AssistantModelAction")
         self.local_action_btn.setMinimumWidth(110)
         self.local_action_btn.clicked.connect(self.on_local_action_clicked)
@@ -852,6 +853,10 @@ class ModelSettingsDialog(BaseDialog):
         self.local_runtime_label.setText("Environment check: Checking...")
         self._set_status_text_color(self.local_runtime_label, Theme.TEXT_SECONDARY)
         self.local_resource_label.setText("")
+        # The selected model may differ from the active install. Only the
+        # operation that owns Cancel or Cancelling may replace it.
+        if self.download_lifecycle.active_target is not None:
+            return
         self.local_action_btn.setText("Checking...")
         self._style_property(self.local_action_btn, "destructive", False)
         self.local_action_btn.setEnabled(False)
@@ -900,6 +905,8 @@ class ModelSettingsDialog(BaseDialog):
         state: ModelStatusInspectionResult,
     ) -> None:
         """Project download and runtime ownership onto the cache action."""
+        if self.download_lifecycle.active_target is not None:
+            return
         if state.installed and self._selected_model_is_loading():
             self.local_action_btn.setText("Loading…")
             self._style_property(self.local_action_btn, "destructive", False)
@@ -1224,6 +1231,14 @@ class ModelSettingsDialog(BaseDialog):
             outcome.diagnostic_message or outcome.message,
         )
         if selected_target:
+            # A check during installation may have seen a partial snapshot.
+            # Retry must inspect the cache again before offering an action.
+            self._pending_inspection_request_id = None
+            self._current_local_model_state = None
+            self.is_downloading = self.download_lifecycle.active_target is not None
+            self.local_action_btn.setEnabled(
+                not self.is_downloading and not self._assistant_is_restarting()
+            )
             self.local_status_label.setText(
                 "Install timed out"
                 if outcome.failure_code is ModelDownloadFailureCode.TIMEOUT

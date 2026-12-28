@@ -312,7 +312,9 @@ def save_recipe(
         "import_recipe.json",
         "JSON (*.json)",
     )
-    command = SaveInterpretationRecipeCommand(recipe_path=recipe_path or None)
+    if not recipe_path:
+        return
+    command = SaveInterpretationRecipeCommand(recipe_path=recipe_path)
 
     def dispatch(
         review: CommandReviewContext, *, allow_retry: bool
