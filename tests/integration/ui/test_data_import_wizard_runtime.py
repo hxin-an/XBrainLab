@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from pathlib import Path
 
@@ -30,6 +31,9 @@ from XBrainLab.backend.application import (
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
 )
+from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
+    merge_interpretation_choices,
+)
 
 
 def _show_step(dialog: DataInterpretationPreviewDialog, title: str) -> None:
@@ -54,6 +58,108 @@ def _start_dialog(qtbot, service, eeg_file, *, label_sources=None):
     )
     qtbot.wait(0)
     return dialog
+
+
+@pytest.mark.parametrize(
+    ("base", "origin", "start", "end", "model", "expected"),
+    [
+        ("zero_based", "recording_relative", 50, 150, "sample_index", [550, 650]),
+        ("one_based", "absolute", 551, 651, "sample_index", [550, 650]),
+        ("zero_based", "recording_relative", 1, 2, "seconds", [600, 700]),
+    ],
+)
+def test_sample_index_csv_requires_coordinates_and_replays_positions(
+    qtbot, tmp_path, base, origin, start, end, model, expected
+):
+    eeg = tmp_path / "sub-01_task-mi_raw.fif"
+    labels = tmp_path / "sub-01_task-mi_labels.csv"
+    raw = mne.io.RawArray(
+        np.zeros((2, 400)), mne.create_info(["C3", "C4"], 100, "eeg"), first_samp=500
+    )
+    raw.save(eeg, verbose=False)
+    labels.write_text(f"sample,label\n{start},left\n{end},right\n", encoding="utf-8")
+    with closing(ApplicationService()) as service:
+        dialog = _start_dialog(qtbot, service, eeg, label_sources=[str(labels)])
+        _show_step(dialog, "Match Labels")
+        dialog.resize(752, 680)
+        qtbot.wait(0)
+        placement = dialog.match.placement
+        select_combo_data(placement.rule_label_field_combo, "label")
+        placement.placement_method_buttons["time_field"].click()
+        select_combo_data(placement.rule_time_model_combo, "sample_index")
+        dialog.scroll_area.ensureWidgetVisible(placement.sample_index_origin_combo)
+        qtbot.wait(0)
+        viewport = dialog.scroll_area.viewport()
+        for combo in (
+            placement.sample_index_base_combo,
+            placement.sample_index_origin_combo,
+        ):
+            assert combo.isVisible() and not combo.currentData()
+            assert viewport.rect().contains(
+                combo.mapTo(viewport, combo.rect().center())
+            )
+        assert placement.incomplete()
+        select_combo_data(placement.sample_index_base_combo, base)
+        assert placement.incomplete()
+        select_combo_data(placement.sample_index_origin_combo, origin)
+        assert not placement.incomplete()
+
+        prior = dialog.get_result()["choices"]
+        refreshed = open_review_dialog(
+            qtbot,
+            service,
+            dialog.scan_result,
+            choices=prior,
+            initial_step="Match Labels",
+        )
+        placement = refreshed.match.placement
+        assert placement.sample_index_base_combo.currentData() == base
+        assert placement.sample_index_origin_combo.currentData() == origin
+        editor = refreshed.match.event_value_editor
+        for role, use in zip(
+            editor.findChildren(QComboBox, "EventValueRoleSelector"),
+            editor.findChildren(QComboBox, "EventValueUseSelector"),
+            strict=True,
+        ):
+            select_combo_data(role, "stimulus")
+            select_combo_data(use, "class")
+        assert refreshed.next_button.isEnabled()
+        select_combo_data(placement.sample_index_origin_combo, "")
+        assert not refreshed.next_button.isEnabled()
+        select_combo_data(placement.sample_index_origin_combo, origin)
+        assert refreshed.next_button.isEnabled()
+        if model == "seconds":
+            select_combo_data(placement.rule_time_model_combo, model)
+        choices = merge_interpretation_choices(prior, refreshed.get_result()["choices"])
+        recipe = tmp_path / "sample.json"
+        execute_ok(
+            service,
+            PreviewInterpretationCommand(choices=choices),
+            ValidateInterpretationCommand(),
+            ApplyInterpretationCommand(confirmed=True),
+            SaveInterpretationRecipeCommand(str(recipe)),
+        )
+        (plan,) = json.loads(recipe.read_text(encoding="utf-8"))["label_carrier_plan"]
+        assert plan["time_model"] == model
+        assert plan.get("sample_index_base", "") == (
+            base if model == "sample_index" else ""
+        )
+        assert plan.get("sample_index_origin", "") == (
+            origin if model == "sample_index" else ""
+        )
+        with closing(ApplicationService()) as replay:
+            execute_ok(
+                replay,
+                ReloadInterpretationRecipeCommand(str(recipe)),
+                ValidateInterpretationCommand(),
+                ApplyInterpretationCommand(confirmed=True),
+            )
+            for imported in (service, replay):
+                events, _ = imported.study.preprocessed_data_list[0].get_event_list()
+                np.testing.assert_array_equal(events[:, 0], expected)
+                execute_ok(imported, CreateEpochCommand(t_min=0.0, t_max=0.25))
+                epochs = imported.study.preprocessed_data_list[0].get_mne()
+                np.testing.assert_array_equal(epochs.events[:, 0], expected)
 
 
 def test_load_label_folder_rescan_selects_loaded_labels_for_matching(

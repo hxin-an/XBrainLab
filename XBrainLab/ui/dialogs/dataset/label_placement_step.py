@@ -248,9 +248,47 @@ class LabelPlacementStep:
         )
 
         layout.addLayout(field_controls(fields))
+        if method == "time_field":
+            self.sample_index_base_combo = self._sample_combo(
+                "sample_index_base",
+                [("Zero-based", "zero_based"), ("One-based", "one_based")],
+                "Choose whether sample numbering starts at 0 or 1.",
+            )
+            self.sample_index_origin_combo = self._sample_combo(
+                "sample_index_origin",
+                [
+                    ("Relative to EEG start", "recording_relative"),
+                    ("Absolute", "absolute"),
+                ],
+                "Absolute indexes include the recording's first sample offset.",
+            )
+            self._sample_controls = QWidget()
+            self._sample_controls.setLayout(
+                field_controls(
+                    [
+                        ("Sample index base", self.sample_index_base_combo),
+                        ("Sample origin", self.sample_index_origin_combo),
+                    ]
+                )
+            )
+            layout.addWidget(self._sample_controls)
         self.panels.add_to(layout, method, self._evidence())
         layout.addStretch(1)
         return page
+
+    def _sample_combo(
+        self, field: str, choices: list[tuple[str, str]], tooltip: str
+    ) -> QComboBox:
+        # A missing choice on even one recording requires explicit review.
+        values = {
+            str(draft.reviewed.get(field) or "").strip()
+            for draft in self.options.plans.values()
+        }
+        combo = rule_combo(self._parent, [("Choose…", ""), *choices], "", tooltip)
+        if len(values) == 1:
+            combo.setCurrentIndex(max(0, combo.findData(values.pop())))
+        combo.currentIndexChanged.connect(self._refresh_rule_preview)
+        return combo
 
     def _refresh_label_values_status(self) -> None:
         field = str(self.rule_label_field_combo.currentData() or "").strip()
@@ -370,6 +408,13 @@ class LabelPlacementStep:
         }
         if placement == "time_field":
             rule["time_model"] = combo_current_data(self.rule_time_model_combo)
+            if rule["time_model"] == "sample_index":
+                rule["sample_index_base"] = combo_current_data(
+                    self.sample_index_base_combo
+                )
+                rule["sample_index_origin"] = combo_current_data(
+                    self.sample_index_origin_combo
+                )
         if self._label_rule_controls_changed:
             rule.update(
                 label_field=combo_current_data(self.rule_label_field_combo),
@@ -412,7 +457,13 @@ class LabelPlacementStep:
         if placement_method == "interval":
             return not bool(combo_current_data(self.interval_duration_combo))
         if placement_method == "time_field":
-            return not bool(combo_current_data(self.rule_time_model_combo))
+            model = combo_current_data(self.rule_time_model_combo)
+            if model == "sample_index":
+                return not (
+                    combo_current_data(self.sample_index_base_combo)
+                    and combo_current_data(self.sample_index_origin_combo)
+                )
+            return not model
         return placement_method not in {"event_code"}
 
     def summary(self, field: str, method_text: str) -> str:
@@ -480,6 +531,9 @@ class LabelPlacementStep:
 
     def _sync_placement_detail_stack(self) -> None:
         method = self._placement_method
+        self._sample_controls.setVisible(
+            combo_current_data(self.rule_time_model_combo) == "sample_index"
+        )
         if method in METHODS:
             index = tuple(METHODS).index(method)
             self.placement_detail_stack.setCurrentIndex(index)
@@ -505,7 +559,7 @@ class LabelPlacementStep:
 
     def _handle_time_model_change(self) -> None:
         self._time_model_rule_touched = True
-        self._apply_label_rule_to_preview()
+        self._refresh_rule_preview()
 
     def _sync_time_model_from_current_alignment(self) -> None:
         value = self.options.inferred_time_model_for_anchor(self._placement_alignment())
@@ -525,6 +579,10 @@ class LabelPlacementStep:
 
     def _apply_label_rule_to_preview(self) -> None:
         self._label_rule_controls_changed = True
+        self._refresh_rule_preview()
+
+    def _refresh_rule_preview(self) -> None:
+        # Unit and coordinate edits leave per-file fields, anchors and roles intact.
         self.refresh_status()
         self._changed()
 

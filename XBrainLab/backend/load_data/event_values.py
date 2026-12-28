@@ -47,14 +47,15 @@ class EventValueRules:
     ) -> None:
         field_name = str(selected_field).strip()
         self.overrides = normalized_label_decisions(choices)
-        self.automatic = is_generic_simple_class_label_series(
+        self.default_class_use = _default_class_use(
             selected_field=selected_field,
             carrier_format=carrier_format,
             carrier_role=carrier_role,
         )
+        self.automatic = self.default_class_use is not None
         self.provenance = (
             f"generic_simple_class_label_series:{field_name}"
-            if self.automatic
+            if self.default_class_use
             else f"observed:{str(carrier_format).strip()}:{field_name}"
         )
 
@@ -89,14 +90,15 @@ class EventValueRules:
         name = str(saved_name or suggestion or value).strip()
         if explicit is not None:
             return _review_explicit_decision(explicit, suggested_name=name, count=count)
+        source = "format_domain_rule" if self.default_class_use else "carrier_role"
         return {
             "role": "unknown",
             "keep_event": True if self.automatic else None,
-            "use_as_class": True if self.automatic else None,
-            **({"class_name": name} if self.automatic else {}),
+            "use_as_class": self.default_class_use,
+            **({"class_name": name} if self.default_class_use else {}),
             "suggested_name": name,
             "decision": RESOLVED if self.automatic else UNRESOLVED,
-            "decision_source": "format_domain_rule" if self.automatic else "unresolved",
+            "decision_source": source if self.automatic else "unresolved",
             "provenance": self.provenance,
             "count": count,
         }
@@ -297,13 +299,17 @@ def _review_explicit_decision(
     return decision
 
 
-def is_generic_simple_class_label_series(
+def _default_class_use(
     *,
     selected_field: str,
     carrier_format: str,
     carrier_role: str,
-) -> bool:
+) -> bool | None:
+    """Retain inferred classes and annotations. Leave ambiguous values for review."""
     if str(carrier_format).strip().casefold() == "bids events":
+        return None
+    role = " ".join(str(carrier_role).casefold().replace("_", " ").split())
+    if role == "ignored markers":
         return False
     normalized_field = "".join(
         character for character in str(selected_field).casefold() if character.isalnum()
@@ -318,12 +324,15 @@ def is_generic_simple_class_label_series(
     }
     if normalized_field in strong_fields:
         return True
-    normalized_role = " ".join(str(carrier_role).casefold().replace("_", " ").split())
-    return normalized_field in {"condition", "label", "target"} and normalized_role in {
+    if normalized_field == "label" and role == "class cue labels":
+        return True
+    if normalized_field in {"condition", "label", "target"} and role in {
         "class label",
         "class labels",
         "classification target",
-    }
+    }:
+        return True
+    return None
 
 
 def _normalized_counts(payload: Mapping[Any, Any]) -> dict[str, int]:

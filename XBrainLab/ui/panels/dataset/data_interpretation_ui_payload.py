@@ -35,6 +35,11 @@ def _merge_file_edits(previous: Any, updates: dict[str, Any]) -> dict[str, Any]:
             merged[path] = edits
             continue
         fields = original | edits
+        if edits.get("placement_method") == "time_field" and edits.get(
+            "time_model"
+        ) in {"seconds", "relative_time"}:
+            fields.pop("sample_index_base", None)
+            fields.pop("sample_index_origin", None)
         # A manual pairing replaces all previous targets for this carrier.
         # Untouched shared BIDS carriers retain their multi-recording scope.
         if "target_file" in edits and "target_files" not in edits:

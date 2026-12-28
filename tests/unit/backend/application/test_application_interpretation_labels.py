@@ -30,8 +30,10 @@ from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
+    CreateEpochCommand,
     ErrorType,
     PreviewInterpretationCommand,
+    ReloadInterpretationRecipeCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
@@ -658,3 +660,66 @@ def test_apply_blocks_incomplete_sequence_label_pairing(sequence_recordings, man
     message = _assert_incomplete_pairing(source_dir, preview)
     if manual:
         assert eeg_2.name in message
+
+
+@pytest.mark.parametrize(
+    ("field", "role", "overrides", "expected"),
+    [
+        ("labels", "ignored markers", {}, {}),
+        ("label", "class cue labels", {}, {"left": 1, "right": 2}),
+        ("labels", "ignored markers", {"left": "Left hand"}, {"Left hand": 1}),
+    ],
+    ids=["ignore", "singular-label", "override-ignore"],
+)
+def test_csv_carrier_role_controls_default_classes(
+    tmp_path, field, role, overrides, expected
+):
+    eeg = tmp_path / "sub-01_task-mi_raw.fif"
+    _minimal_raw(eeg).get_mne().save(eeg, verbose=False)
+    path = tmp_path / "sub-01_task-mi_labels.csv"
+    path.write_text(
+        f"onset,trial_type,{field}\n0.5,,left\n1.5,,right\n", encoding="utf-8"
+    )
+    placement = {
+        "label_field": field,
+        "role": role,
+        "anchor": "onset",
+        "time_model": "seconds",
+        "granularity": "trial",
+    }
+    if overrides:
+        placement["value_decisions"] = class_value_decisions(overrides)
+    with closing(ApplicationService()) as service:
+        assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
+        assert service.execute(PreviewInterpretationCommand()).ok
+        refreshed = service.execute(
+            PreviewInterpretationCommand(
+                choices={"label_carrier_choices": {str(path): placement}}
+            )
+        )
+        assert refreshed.ok, refreshed.message
+        [carrier] = refreshed.diagnostics["preview"]["label_carrier_preview"]
+        assert carrier["label_value_counts"] == {"left": 1, "right": 1}
+        for value in ("left", "right"):
+            decision = carrier["value_decisions"][value]
+            assert decision["keep_event"] is True
+            assert decision["use_as_class"] is (overrides.get(value, value) in expected)
+        validated = service.execute(ValidateInterpretationCommand())
+        assert validated.ok, validated.message
+        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert applied.ok, applied.message
+        recipe = str(tmp_path / "reviewed.json")
+        assert service.execute(SaveInterpretationRecipeCommand(recipe)).ok
+        with closing(ApplicationService()) as replay:
+            assert replay.execute(ReloadInterpretationRecipeCommand(recipe)).ok
+            assert replay.execute(ValidateInterpretationCommand()).ok
+            assert replay.execute(ApplyInterpretationCommand(confirmed=True)).ok
+            for imported in (service, replay):
+                [raw] = imported.study.preprocessed_data_list
+                assert raw.get_event_list()[1] == expected
+                if not expected:
+                    _assert_annotations(
+                        raw, [0.5, 1.5], [0, 0], ["annotation/left", "annotation/right"]
+                    )
+                    assert not imported.execute(CreateEpochCommand(0, 0.2)).ok
+                    assert imported.study.epoch_data is None

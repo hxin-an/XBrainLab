@@ -474,6 +474,19 @@ def test_match_labels_label_time_records_time_base_choice(qtbot):
     assert choices["time_model"] == "sample_index"
     assert choices["placement_method"] == "time_field"
     assert choices["anchor"] == "onset"
+    placement = dialog.match.placement
+    assert placement.sample_index_origin_combo.isVisible()
+    _select_data(placement.sample_index_origin_combo, "absolute")
+    assert placement.incomplete()
+    _select_data(placement.sample_index_base_combo, "one_based")
+    _select_data(placement.rule_time_model_combo, "seconds")
+    assert not placement.sample_index_origin_combo.isVisible()
+    assert not placement.incomplete()
+    # Returning to the original seconds rule leaves no pending override.
+    assert "label_carrier_choices" not in dialog.get_result()["choices"]
+    _select_data(placement.rule_time_model_combo, "sample_index")
+    assert placement.sample_index_base_combo.currentData() == "one_based"
+    assert placement.sample_index_origin_combo.currentData() == "absolute"
 
 
 def test_match_labels_shows_conversion_fallback_when_label_field_is_missing(
@@ -727,3 +740,52 @@ def test_removing_carrier_updates_inferred_targets_and_label_row_count(qtbot):
     assert dialog.match.placement.target_event_buttons["769"].isChecked()
     assert not dialog.match.placement.target_event_buttons["770"].isChecked()
     assert len(dialog.get_result()["choices"]["excluded_label_carriers"]) == 1
+
+
+@pytest.mark.parametrize("model", ["seconds", "sample_index"])
+def test_editing_sample_coordinates_preserves_per_file_rules(qtbot, model):
+    paths = [TIMED_LABELS, TIMED_LABELS.replace("01", "02")]
+    recordings = [path.replace("_events.tsv", "_raw.fif") for path in paths]
+    carriers = [
+        _timed_labels(
+            2,
+            1,
+            fields=[field],
+            anchors=[anchor],
+            selected_label_field=field,
+            selected_anchor=anchor,
+            path=path,
+            target_file=recording,
+            role=role,
+            time_model=model,
+            sample_index_base=base,
+        )
+        for path, recording, field, anchor, role, base in zip(
+            paths,
+            recordings,
+            ["trial_type", "value"],
+            ["onset", "sample"],
+            ["external labels", "ignored markers"],
+            ["zero_based", ""],
+            strict=True,
+        )
+    ]
+    dialog = _make_dialog(
+        qtbot,
+        _source_scan(recordings, paths),
+        label_carrier_preview=carriers,
+    )
+    _show_step(dialog, "Match Labels", qtbot, show=True)
+    placement = dialog.match.placement
+    _select_data(placement.rule_time_model_combo, "sample_index")
+    assert not placement.sample_index_base_combo.currentData()
+    _select_data(placement.sample_index_base_combo, "one_based")
+    _select_data(placement.sample_index_origin_combo, "absolute")
+    choices = dialog.get_result()["choices"]["label_carrier_choices"]
+    for carrier in carriers:
+        rule = choices[carrier["path"]]
+        assert rule["role"] == carrier["role"]
+        assert rule["anchor"] == carrier["selected_anchor"]
+        assert rule["label_field"] == carrier["selected_label_field"]
+        assert rule["sample_index_base"] == "one_based"
+        assert rule["sample_index_origin"] == "absolute"
