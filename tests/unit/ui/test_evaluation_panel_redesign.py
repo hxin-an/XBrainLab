@@ -1167,6 +1167,44 @@ def test_evaluation_panel_reuses_application_query_until_marked_dirty(
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("repeated", [False, True])
+def test_evaluation_recovers_after_training_advances_during_catalog_read(
+    qtbot, repeated
+):
+    from XBrainLab.backend.application.results import rejected_precondition
+
+    def finish_job(command):
+        assert command == EvaluateCommand()
+        runtime.publication = evaluation_publication(
+            generation=runtime.publication.generation + 1
+        )
+        if not repeated:
+            runtime.query = None
+        return rejected_precondition(
+            command_name=command.name.value,
+            message="Workflow state changed",
+            state=runtime.publication.state,
+            diagnostics={"stale_publication": True},
+        )
+
+    runtime = EvaluationResults(query=finish_job)
+    panel = _open_evaluation(qtbot, runtime)
+    assert runtime.generations == [4, 5]
+    if repeated:
+        assert panel.model_combo.count() == panel.run_combo.count() == 0
+        assert not runtime.requests
+        runtime.query = None
+        panel.update_panel()
+        assert runtime.generations == [4, 5, 6]
+
+    qtbot.waitUntil(panel.evaluation_background_work_idle)
+    assert panel.run_combo.count() > 0
+    assert panel.metrics_table.rowCount() > 0
+    assert [r.publication_generation for r in runtime.requests] == [
+        runtime.publication.generation
+    ]
+
+
 def test_evaluation_panel_rejects_catalog_when_publication_generation_changes(
     qtbot,
 ):

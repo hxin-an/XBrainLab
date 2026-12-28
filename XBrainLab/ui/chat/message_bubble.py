@@ -386,6 +386,7 @@ class _MessageContentView(QWidget):
             | Qt.TextInteractionFlag.LinksAccessibleByMouse
             | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
         )
+        view.setOpenLinks(False)
         view.setOpenExternalLinks(False)
         view.anchorClicked.connect(self._link_handler)
         palette = view.palette()

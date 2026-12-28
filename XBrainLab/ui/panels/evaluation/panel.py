@@ -54,6 +54,7 @@ from XBrainLab.ui.application_capabilities import (
     fail_application_operation,
     get_application_view_publication,
     is_read_contention,
+    is_stale_publication_result,
     resolve_application_port,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
@@ -315,12 +316,28 @@ class EvaluationPanel(BasePanel):
         if before_publication is None or not before_publication.usable:
             self._fail_closed_application_query()
             return
-        result = execute_application_command(
-            self,
-            EvaluateCommand(),
-            expected_publication_generation=before_publication.generation,
-            runtime=self._action_port,
-        )
+        # Training can finish between viewing the publication and reading its
+        # catalog. Retry only a rejected read, never rebind a returned catalog.
+        for attempt in range(2):
+            result = execute_application_command(
+                self,
+                EvaluateCommand(),
+                expected_publication_generation=before_publication.generation,
+                runtime=self._action_port,
+            )
+            if not is_stale_publication_result(result):
+                break
+            latest = self._read_application_publication()
+            if (
+                attempt
+                or latest is None
+                or not latest.usable
+                or latest.revision < before_publication.revision
+                or latest.generation <= before_publication.generation
+            ):
+                self._fail_closed_application_query()
+                return
+            before_publication = latest
         self._application_summary_dirty = False
         if not isinstance(result, CommandResult):
             self._evaluation_summary = None
