@@ -272,3 +272,96 @@ def test_import_busy_tracks_new_publication_without_disabling_cancel(
     assert sidebar.import_btn.isEnabled()
     assert panel.table.isEnabled()
     assert sidebar.import_cancel_btn.isEnabled()
+
+
+def test_import_recipe_picker_preserves_actual_import(
+    qtbot, tmp_path, monkeypatch, allow_real_modals
+):
+    from scripts.validation.training_evidence_fixture import (
+        write_training_ready_raw_fif,
+    )
+    from tests.integration.ui.data_import_wizard_harness import (
+        SuggestedLabelWizardDriver,
+        install_file_chooser,
+    )
+    from tests.integration.ui.modal_helpers import answer_dialogs, visible_modal_dialog
+    from XBrainLab.ui.async_command_runner import application_command_registry
+
+    source = write_training_ready_raw_fif(tmp_path / "subject-1_raw.fif")
+    path = tmp_path / "實驗 1.json"
+    install_file_chooser(monkeypatch, source)
+    picks = []
+
+    def choose_recipe(*_):
+        picks.append(True)
+        return str(path), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose_recipe)
+    host, panel, runtime = build_dataset_panel(qtbot)
+    service = get_application_service(host.study)
+
+    def review():
+        modal = visible_modal_dialog()
+        if (
+            isinstance(modal, DataInterpretationPreviewDialog)
+            and modal.apply_button.isVisible()
+            and not modal.review.save_recipe_check.isChecked()
+        ):
+            modal.review.save_recipe_check.click()
+        return modal
+
+    with closing(runtime):
+        driver = SuggestedLabelWizardDriver(review)
+        driver.start()
+        try:
+            panel.sidebar.import_btn.click()
+            qtbot.waitUntil(
+                lambda: bool(driver.errors)
+                or (
+                    bool(picks)
+                    and application_command_registry().active_count(panel) == 0
+                ),
+                timeout=10000,
+            )
+            assert not driver.errors
+        finally:
+            driver.stop()
+        assert picks == [True]
+        assert service.get_state().raw.count == 1
+        assert path.is_file()
+        assert service.get_state().interpretation.has_recipe
+        execute_ok(service, CreateEpochCommand(t_min=0, t_max=1))
+        expected = host.study.epoch_data
+
+    def confirm(dialog):
+        while dialog.step_stack.currentIndex() < dialog.step_stack.count() - 1:
+            index = dialog.step_stack.currentIndex()
+            dialog.next_button.click()
+            assert dialog.step_stack.currentIndex() == index + 1
+        dialog.review.save_recipe_check.setChecked(False)
+        assert dialog.apply_button.isEnabled()
+        dialog.apply_button.click()
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+    restored, panel, runtime = build_dataset_panel(qtbot)
+    service = get_application_service(restored.study)
+    with closing(runtime):
+        # Reload opens the wizard, then shows the revalidated choices for approval.
+        with answer_dialogs(
+            (DataInterpretationPreviewDialog, confirm),
+            (DataInterpretationPreviewDialog, confirm),
+            expected_result=None,
+        ):
+            panel.sidebar.reload_recipe_btn.click()
+            qtbot.waitUntil(
+                lambda: service.get_state().raw.count == 1
+                and application_command_registry().active_count(panel) == 0,
+                timeout=10000,
+            )
+        execute_ok(service, CreateEpochCommand(t_min=0, t_max=1))
+        replay = restored.study.epoch_data
+        assert replay.label_map == expected.label_map
+        for field in ("data", "label", "subject", "session"):
+            np.testing.assert_array_equal(
+                getattr(replay, field), getattr(expected, field)
+            )

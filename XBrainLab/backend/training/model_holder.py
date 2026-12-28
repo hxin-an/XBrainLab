@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from copy import deepcopy
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
+
+from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 if TYPE_CHECKING:
     from XBrainLab.backend.model_base.model_catalog import ModelSpec
 
 ModelFactory = Callable[..., torch.nn.Module]
+
+
+def pretrained_weight_file(value: str) -> Path:
+    """Use the same native file for preflight and loading, retaining the script path."""
+    path = Path(value)
+    if os.name == "nt":
+        # MAX_PATH counts UTF-16 code units, including the trailing NUL.
+        absolute = os.path.abspath(path)
+        if len(absolute.encode("utf-16-le", "surrogatepass")) >= 260 * 2:
+            return Path(_windows_extended_path(absolute))
+    return path
 
 
 class ModelHolder:
@@ -117,6 +132,10 @@ class ModelHolder:
         model = self.target_model(**self._model_params_map, **model_args)
         if self.pretrained_weight_path:
             model.load_state_dict(
-                torch.load(self.pretrained_weight_path, weights_only=True),
+                torch.load(
+                    pretrained_weight_file(self.pretrained_weight_path),
+                    map_location="cpu",
+                    weights_only=True,
+                ),
             )
         return model

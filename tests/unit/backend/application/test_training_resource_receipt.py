@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
 from tests.unit.backend.training.option_inputs import receipt_training_option
 from XBrainLab.backend.application import training_resource_receipt as receipt_module
@@ -15,6 +16,8 @@ from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.record.artifact_store import save_model_state_dict
 
 
 class _ExplodingBytesArray:
@@ -212,3 +215,39 @@ def test_tokenless_training_confirmation_keeps_pending_challenge_but_cannot_run(
     assert (
         replayed.value.diagnostics["resource_preflight"]["confirmation_token"] != token
     )
+
+
+@pytest.mark.platform_contract
+@pytest.mark.parametrize("relative", [False, True])
+def test_deep_pretrained_weight_load_and_replacement(tmp_path, monkeypatch, relative):
+    directory = tmp_path / ("d" * max(1, 220 - len(str(tmp_path))))
+    directory.mkdir()
+    monkeypatch.chdir(tmp_path)
+    # The relative case crosses MAX_PATH in UTF-16 units only.
+    suffix = "🧠" * 22 if relative else "a" * 64
+    weight = directory / ("權重 " + suffix + ".pth")
+    assert len(str(weight).encode("utf-16-le")) > 260 * 2
+    path = (weight.relative_to(tmp_path) if relative else weight).as_posix()
+    original = torch.nn.Linear(2, 3)
+    save_model_state_dict(original.state_dict(), weight)
+    holder = ModelHolder(torch.nn.Linear, {"in_features": 2}, path)
+    context, _ = _context()
+    context = TrainingRuntimeContext(context.datasets, context.training_option, holder)
+    authority = receipt_module.TrainingResourceReceiptAuthority()
+    initial = authority.annotate(TrainCommand(), context, _warning_preflight())
+    with pytest.raises(ResourceConfirmationRequiredError) as issued:
+        authority.authorize(TrainCommand(), initial)
+    token = issued.value.diagnostics["resource_preflight"]["confirmation_token"]
+    loaded = holder.get_model({"out_features": 3})
+    torch.testing.assert_close(loaded.state_dict(), original.state_dict())
+    assert holder.pretrained_weight_path == path
+
+    save_model_state_dict(torch.nn.Linear(2, 5).state_dict(), weight)
+    confirmed = TrainCommand(
+        resource_preflight_confirmed=True, resource_preflight_token=token
+    )
+    changed = authority.annotate(confirmed, context, _warning_preflight())
+    with pytest.raises(ResourceConfirmationRequiredError):
+        authority.authorize(confirmed, changed)
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        holder.get_model({"out_features": 3})

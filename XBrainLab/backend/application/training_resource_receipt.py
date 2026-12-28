@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.training.model_holder import pretrained_weight_file
 from XBrainLab.backend.utils.check import bounded_sample_indices
 
 from .commands import TrainCommand
@@ -327,7 +327,7 @@ def _resource_fingerprint_revision(value: Any) -> Any:
 def _path_descriptor(value: Any) -> dict[str, Any] | None:
     if value is None or value == "":
         return None
-    path = Path(str(value)).expanduser()
+    path = pretrained_weight_file(str(value))
     descriptor: dict[str, Any] = {"path": str(path.resolve(strict=False))}
     try:
         stat = path.stat()
