@@ -25,7 +25,10 @@ from typing import Any, cast
 # Set process-local limits before importing NumPy, PyTorch or the product.
 if __name__ == "__main__":
     os.environ.update(
-        CUDA_VISIBLE_DEVICES="-1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"
+        CUDA_VISIBLE_DEVICES="-1",
+        PYTORCH_NVML_BASED_CUDA_CHECK="0",
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
     )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -164,6 +167,13 @@ def main(argv: list[str] | None = None) -> int:
         "its synthetic inputs in a sibling walkthrough-recipe-* bundle.",
     )
     args = parser.parse_args(argv)
+    if __name__ == "__main__":
+        import torch
+
+        # Check CPU isolation through the driver before sampling. On WSL its
+        # idle poller can otherwise first appear during CPU backward().
+        if torch.cuda.is_available():
+            raise RuntimeError("The standalone walkthrough requires CPU isolation.")
 
     with isolated_capture_config():
         output_dir = args.output_dir

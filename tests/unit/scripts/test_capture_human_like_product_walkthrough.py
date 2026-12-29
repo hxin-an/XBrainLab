@@ -2231,6 +2231,7 @@ def test_cpu_isolation_applies_only_to_the_walkthrough_command(monkeypatch):
     script = walkthrough_module.__file__
     inherited = {
         "CUDA_VISIBLE_DEVICES": "0",
+        "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
         "OMP_NUM_THREADS": "4",
         "MKL_NUM_THREADS": "3",
     }
@@ -2245,7 +2246,25 @@ def test_cpu_isolation_applies_only_to_the_walkthrough_command(monkeypatch):
         runpy.run_path(script, run_name="__main__")
     assert cli.value.code == 0
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "-1"
+    assert os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] == "0"
     assert os.environ["OMP_NUM_THREADS"] == os.environ["MKL_NUM_THREADS"] == "1"
+
+
+def test_walkthrough_stops_before_capture_if_cuda_is_still_visible(
+    monkeypatch, tmp_path
+):
+    import torch
+
+    script = walkthrough_module.__file__
+    output = tmp_path / "walkthrough"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [script, "--output-dir", str(output)])
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    with pytest.raises(RuntimeError, match="requires CPU isolation"):
+        runpy.run_path(script, run_name="__main__")
+    assert not output.exists()
 
 
 def test_walkthrough_claim_marks_deterministic_manager_signal_boundary() -> None:
@@ -2560,6 +2579,19 @@ def _cuda_sample(label, records, **observations):
         cuda_runtime_initialized=label == "after_close",
         **observations,
     )
+
+
+def test_cpu_walkthrough_rejects_new_native_cuda_worker() -> None:
+    main = _native_thread(10, "python", "0")
+    poller = _native_thread(22, "cuda00004c00014", "do_sys_poll")
+    start = _cuda_sample("start", [main], platform_name="linux")
+    end = _cuda_sample("after_close", [main, poller], platform_name="linux")
+    end["cuda_runtime_initialized"] = False
+
+    summary = build_resource_smoke_summary([start, end])
+
+    assert not summary["passed"]
+    assert summary["unexpected_extra_os_thread_ids"] == [22]
 
 
 def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> None:
