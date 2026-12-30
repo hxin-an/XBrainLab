@@ -65,7 +65,7 @@ class _StreamingEngine:
         self.close_calls += 1
         return True
 
-    def generate_stream(self, messages, *, profile):
+    def generate_stream(self, messages, *, profile, is_cancelled=None):
         self.requests.append((messages, profile))
         if self._error is not None:
             raise self._error
@@ -621,7 +621,7 @@ def test_only_forced_generation_stop_skips_incident(worker, qtbot, stop, forced)
     release = threading.Event()
 
     class ProcessLoss(_StreamingEngine):
-        def generate_stream(self, messages, *, profile):
+        def generate_stream(self, messages, *, profile, is_cancelled=None):
             entered.set()
             assert release.wait(timeout=5)
             self.restart_required = True

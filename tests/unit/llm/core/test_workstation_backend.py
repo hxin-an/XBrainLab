@@ -3,7 +3,9 @@
 import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from multiprocessing import Pipe
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -24,8 +26,13 @@ from XBrainLab.llm.core.backends.workstation import (
     validate_model_id,
 )
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.engine import LLMEngine
 from XBrainLab.llm.core.generation import GenerationProfile, ResolvedGenerationOptions
-from XBrainLab.llm.core.runtime_process import LocalRuntimeProcessOwner
+from XBrainLab.llm.core.runtime_process import (
+    LocalRuntimeProcessOwner,
+    _run_generation_command,
+    _RuntimeCommand,
+)
 
 _MODEL = "lab/granite:latest"
 _OPTIONS = ResolvedGenerationOptions(512, False)
@@ -452,6 +459,40 @@ def test_deadline_rejects_stalled_partial_reply(endpoint, backend, stalled_body)
     assert backend.unload()
 
 
+def test_queued_stop_prevents_post_and_does_not_cancel_next_turn(endpoint):
+    config = LLMConfig(device="cpu").for_workstation(endpoint.url, _MODEL)
+    endpoint.replies.extend([(200, _COMPLETE), (200, _COMPLETE)])
+    engine = LLMEngine(config)
+    with ExitStack() as stack:
+        events, publish = Pipe(duplex=False)
+        stops, stop = Pipe(duplex=False)
+        for connection in (events, publish, stops, stop):
+            stack.enter_context(connection)
+        stack.callback(engine.close)
+        engine.load_model()
+
+        def generate(turn):
+            command = _RuntimeCommand(
+                "generate",
+                turn,
+                (_SYSTEM, _USER),
+                GenerationProfile.STRUCTURED_DECISION,
+            )
+            _run_generation_command(engine, command, publish, stops)
+            result = []
+            while events.poll():
+                event = events.recv()
+                result.append((event.kind, event.generation_id))
+            return result
+
+        stop.send(1)
+        assert generate(1) == [("cancelled", 1)]
+        assert not any(body for _, _, body in endpoint.calls)
+        stop.send(1)
+        assert generate(2) == [("chunk", 2), ("finished", 2)]
+        assert sum(body is not None for _, _, body in endpoint.calls) == 1
+
+
 def test_process_propagates_partial_failure_then_stops_and_recovers(endpoint):
     config = LLMConfig(device="cpu", timeout=10).for_workstation(
         endpoint.url, _MODEL, "session-key"
@@ -462,6 +503,11 @@ def test_process_propagates_partial_failure_then_stops_and_recovers(endpoint):
     try:
         owner.load_model()
         pid = owner.pid
+        cancelled = owner.generate_stream(
+            [_SYSTEM, _USER], profile=profile, is_cancelled=lambda: True
+        )
+        assert list(cancelled) == []
+        assert len(endpoint.calls) == 1
         partial = owner.generate_stream([_SYSTEM, _USER], profile=profile)
         assert next(partial) == "答"
         with pytest.raises(RuntimeError):

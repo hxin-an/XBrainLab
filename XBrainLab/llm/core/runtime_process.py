@@ -160,6 +160,9 @@ def _run_generation_command(
         while cancel_connection.poll():
             if cancel_connection.recv() == generation_id:
                 cancel_requested.set()
+    if cancel_requested.is_set():
+        event_connection.send(_RuntimeEvent("cancelled", generation_id))
+        return
     monitor_finished = threading.Event()
     cancel_monitor = threading.Thread(
         target=_monitor_generation_cancel,
@@ -375,9 +378,13 @@ class LocalRuntimeProcessOwner:
         messages: list[dict[str, Any]],
         *,
         profile: GenerationProfile,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> Iterator[str]:
         generation_id = self._begin_generation()
         try:
+            # A stop before registration cannot target this ID on the pipe.
+            if is_cancelled is not None and is_cancelled():
+                return
             command = _RuntimeCommand(
                 kind="generate",
                 generation_id=generation_id,

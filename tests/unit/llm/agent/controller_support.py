@@ -130,7 +130,7 @@ def blocking_generation(timeout, *, release_timeout=2, allow_cancel=True):
             self.max_active = 0
             self.lock = Lock()
 
-        def generate_stream(self, _messages, *, profile):
+        def generate_stream(self, _messages, *, profile, is_cancelled=None):
             del profile
             with self.lock:
                 self.calls += 1

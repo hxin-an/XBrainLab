@@ -120,6 +120,7 @@ class _ControlledEngine:
         messages: list[dict[str, Any]],
         *,
         profile: GenerationProfile,
+        is_cancelled: Callable[[], bool] | None = None,
     ):
         with self._lock:
             self.generation_calls += 1

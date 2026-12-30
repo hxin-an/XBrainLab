@@ -115,6 +115,7 @@ class GenerationThread(QThread):
             for chunk in self.engine.generate_stream(
                 self.request.to_model_messages(),
                 profile=self.request.generation_profile,
+                is_cancelled=self.isInterruptionRequested,
             ):
                 if self.isInterruptionRequested():
                     logger.info("Generation interrupted by user request.")
@@ -560,8 +561,8 @@ class AgentWorker(QObject):
         wait_completed = False
         backend_stopped = True
         if running:
-            backend_stopped = self._cancel_backend_generation(wait_ms=wait_ms)
             thread.requestInterruption()
+            backend_stopped = self._cancel_backend_generation(wait_ms=wait_ms)
             if backend_stopped:
                 wait_completed = bool(thread.wait(GENERATION_THREAD_EXIT_WAIT_MS))
         if self._engine_requires_restart():
