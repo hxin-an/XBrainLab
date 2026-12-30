@@ -44,8 +44,13 @@ poetry sync -E cpu
 
 這是 source/developer bootstrap，**不是 signed installer**。若電腦沒有 CPython 3.12 x64，bootstrap 會先以
 WinGet 安裝該小型 prerequisite；其後顯示計畫並只詢問一次。回答 `Y` 才會下載 Poetry 2.3.4、建立 repository-root
-`.venv`、同步相依套件及下載 local model 和 RAG embedding。它不會更新 Git、覆寫 `settings.json`、安裝／更新 NVIDIA driver，或在
+`.venv`、同步相依套件及下載模型。預設會準備本機生成模型和 RAG embedding。它不會更新 Git、覆寫 `settings.json`、安裝／更新 NVIDIA driver，或在
 確認前建立／替換 project environment。
+
+若由工作站負責生成，請用 `.\setup-windows.cmd -Workstation`。這個選項仍安裝桌面相依套件，
+只下載或重用下方的 RAG embedding 並離線驗證，保留現有生成模型快取。可加上 `-PlanOnly`
+預覽計畫，當中 `model` 為 `null`。安裝器不會切換已儲存的模式或連線到伺服器，
+請在啟動後開啟 **Assistant Settings** 並選擇 **Workstation**。重跑安裝時請保留 `-Workstation`。
 
 Bootstrap 以 NVIDIA driver major version 判斷：R580 或更新版本選取 CUDA 13.0 的 `+cu130` PyTorch wheels；沒有
 相容 NVIDIA driver 則選 CPU `+cpu` wheels。它只選取其中一個 Windows extra。預設 Granite 4.0 Micro 3B 模型約
@@ -86,7 +91,7 @@ evidence，不能把 degraded／缺模型結果當成有效的 RAG 條件。
 ```
 
 清理只針對確定不再需要的 local state：關閉 XBrainLab 後可刪除 checkout 的 `.venv` 來重建環境；刪除
-`%LOCALAPPDATA%\XBrainLab\models` 會使下次 setup 重新下載模型；Poetry cache 與 `%LOCALAPPDATA%\XBrainLab\logs`
+`%LOCALAPPDATA%\XBrainLab\models` 會使下次預設安裝重新下載生成模型；Poetry cache 與 `%LOCALAPPDATA%\XBrainLab\logs`
 可依磁碟需求清理。不要從 WSL 刪除 Windows `.venv`，也不要刪除 dataset、training outputs 或使用者設定。
 RAG cache 的 `models` 移除後須重跑 setup；`vectors` 可由保留的 embedding 與 bundled corpus
 重建。先關閉使用中的 Assistant／驗證程序，確認實際 cache 路徑後再清理，不刪整個使用者目錄。

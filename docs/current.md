@@ -1,6 +1,6 @@
 # XBrainLab 目前狀態
 
-最後更新：`2026-10-07`
+最後更新：`2026-12-30`
 
 ## 一句話
 
@@ -9,6 +9,10 @@ import/review 經 Preprocess、Epoch、Split/Training、Evaluation 到 Saliency 
 local Granite透過18個核准action進入相同GUI與Command workflow。
 
 ## Current product truth
+
+開發版 Assistant 預設 Local，另可在 Settings 明確選擇 Workstation。工作站只負責文字推論。
+桌面保留 EEG、RAG、操作驗證與確認。傳送文字包含使用者輸入、工具、狀態與可能的檢索範例。
+啟動參數 `--model local` 可暫時強制本機，模型或連線失效不自動切換。詳見[架構](architecture/agent.md)。
 
 使用者匯入邊界集中於 `user_docs/import-support.md`：通用 EEG 檔案與 EEG-BIDS 是並列入口，
 內嵌／外部／混合／明確無 label 均經既有 wizard。無 label 可檢視與前處理，不代表監督式
@@ -47,9 +51,9 @@ DPI 或下游流程都經此次真人驗收。後續純文件收尾不改該產�
 | Model catalog | Pinned Braindecode 1.6.1提供61個可搜尋contracts，其中54個符合目前classification workflow而可選；provider失效時改列distinct `legacy.braindecode.*` recovery IDs。Model Selection使用catalog reviewed defaults。 | 不可選contracts會顯示license、task或resource reason；桌面UI不提供model constructor調參；upstream與legacy禁止silent fallback，catalog execution不代表科學品質。 |
 | Evaluation | Individual fold/run支援Train、Validation、Test；Evaluation／Visualization選單只列完成的run（含正常Early Stop），不列中途停止的run，保留原始編號與歷史；cross-fold Summary只pool同一training round的disjoint Test masks。已完成結果的讀取綁定所選結果與trainer／split來源，不因其他fold的訓練進度失效，也不計算saliency producer SHA。 | 真正的來源或所選結果替換仍拒絕過期讀取；完成訓練但未計算saliency的run仍可選取Compute；`All Folds`的Split只有Test是刻意的統計邊界。 |
 | Saliency | 桌面Compute／Recompute只執行Settings選定的方法，一次涵蓋目前訓練結果中所有subject的已完成fold／run，排除未完成者；Fold／Run／Method／Subject選單只控制顯示。Subject可選All subjects或該結果實際Test／Validation split包含的受試者，沿用已計算的逐trial attribution，不重訓或重算；四種圖共用此篩選；不另顯示圖表上方資訊列。All subjects維持逐trial等權；單人缺某class時不借用其他人的資料。未選的相容既有方法直接保留，不加入重算；所選方法僅保留最新成功結果，整批成功才發布。沿用exact Fold／Evaluation-admitted Fold Set publication；尚未計算者顯示Compute要求，舊結果可刻意回看；單一class selector可切all-class比較與single-class細看，3D控制使用epoch-relative time並在重複render維持單一orientation widget。 | 不代表attribution具科學有效性或腦內source localisation，不把epoch time冒充已審查event marker，也不保證所有模型梯度相容。 |
-| Assistant | Local catalog以Granite 4.0 Micro 3B作recommended primary、Granite 3.3 2B作lower-memory選項；per-user settings保留上次確認的supported model，已退役selection會靜默正規化為recommended model。18-action stage surface、parameter provenance、capability 及 GUI handoff 存在；[操作確認](target/agent.md#assistant-操作確認) 可選 Always、Standard（預設）、Never；Stop 綁定 prompt 時的同一個活躍 training run，正常進度更新不使它過期，完成或替換 run 仍拒絕；完整單輪兩欄契約見下節，不保存對話草稿。 | 模型仍可能漏執行、提錯工具或誤切panel；工程驗證與已知限制見下節，不宣稱Stable或安全零容忍。 |
+| Assistant | Local catalog以Granite 4.0 Micro 3B作recommended primary、Granite 3.3 2B作lower-memory選項；per-user settings保留上次確認的supported model，已退役selection會靜默正規化為recommended model。18-action stage surface、parameter provenance、capability 及 GUI handoff 存在；[操作確認](target/agent.md#assistant) 可選 Always、Standard（預設）、Never；Stop 綁定 prompt 時的同一個活躍 training run，正常進度更新不使它過期，完成或替換 run 仍拒絕；完整單輪兩欄契約見下節，不保存對話草稿。 | 模型仍可能漏執行、提錯工具或誤切panel；工程驗證與已知限制見下節，不宣稱Stable或安全零容忍。 |
 | MCP | Executable package、transport、CLI、capture、schema projection與tests已退役；provenance只留在Git history。 | 不是release能力；未來若要恢復，必須另開public contract、security與validation decision。 |
-| Packaging | Windows source bootstrap 經確認後準備生成模型與固定版本 RAG embedding，離線檢索驗證通過才完成／啟動；重跑重用完整 cache。入口與路徑見[本機環境](developer/local-setup.md)。 | 沒有 signed installer；流程回歸與既有 cache 離線驗證不代表全新 Windows 整機安裝已實測。 |
+| Packaging | Windows source bootstrap 經確認後準備生成模型與固定版本 RAG embedding（`-Workstation` 僅準備 embedding），離線檢索驗證通過才完成／啟動；重跑重用完整 cache。入口與路徑見[本機環境](developer/local-setup.md)。 | 沒有 signed installer；流程回歸與既有 cache 離線驗證不代表全新 Windows 整機安裝已實測。 |
 
 ## Evidence truth
 

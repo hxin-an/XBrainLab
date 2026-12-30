@@ -183,7 +183,7 @@ model／tokenizer／template／decoding設定與source身分；capture沿用受�
 
 ## 角色與邊界
 
-XBrainLab Assistant 是 app 內的 local-only EEG workflow operator。它負責理解本回合需求、從
+XBrainLab Assistant 是 app 內的 EEG workflow operator。它負責理解本回合需求、從
 backend 發布的候選動作中選一個、通過驗證後交給既有 ApplicationService 或 UI surface，並顯示
 一個可信 terminal result。
 
@@ -213,6 +213,13 @@ autonomous planner。
 這是批准目標，不代表目前 prompt／corpus／scorer 已全部對齊。遷移須同時處理範例與
 驗收預期，保留原題與歷史 raw／分數身分；不能把「只操作」評為已完成解釋＋操作，
 也不能把更正評分規則宣稱模型能力提升。
+
+## Workstation 推論契約
+
+桌面端持有工具、必要資訊與確認權限。工作站只提供模型清單與文字生成。模型必須產生同一套
+兩欄 JSON，伺服器不能要求直接執行工具。未收到完整的正常終止訊息時，不執行、不重播。
+只有伺服器在開始生成前明確拒絕超長輸入，才可移除檢索範例重送一次。使用者自管服務與 SSH。
+選擇其他相容模型不代表 XBrainLab 已驗證其正確率或模型來源。
 
 ## Local model selection contract
 
@@ -489,7 +496,7 @@ RAG／examples規則：
 Backend state 不可靠時，required `application_state` 固定為 `workflow_stage: "unavailable"`、
 `state_reliable: false`，只發布 `switch_panel` 操作；`respond_to_user`仍可回覆，不屬於工具 registry。
 不沿用 stale tool set。Granite
-runtime本身失敗時不做生成，ChatPanel顯示local runtime error。
+runtime本身失敗時不做生成，ChatPanel顯示對應推論位置的錯誤。
 
 ## Verification、execution與presentation
 

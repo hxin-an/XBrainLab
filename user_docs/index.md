@@ -17,7 +17,7 @@ machine; the optional Assistant uses the same workflow controls as the desktop U
   import in [Getting started](getting-started.md).
 - **Already have a dataset loaded?** Follow the stage-by-stage checks in
   [Run an EEG workflow](workflow.md).
-- **Want to use the local Assistant?** Read [Use the Assistant](assistant.md) before
+- **Want to use the Assistant?** Read [Use the Assistant](assistant.md) before
   enabling the model runtime.
 - **Something is blocked or unavailable?** Start with
   [Troubleshooting](troubleshooting.md).

@@ -1,6 +1,6 @@
 # Agent 目前架構
 
-最後更新：`2026-12-07`
+最後更新：`2026-12-30`
 
 ## 範圍
 
@@ -31,6 +31,8 @@ AgentManager (Qt composition / presentation adapter)
            +--> AssistantToolAttemptSession
            +--> ProcessRAGRetrieverLifecycle
            +--> AgentWorker / LocalRuntimeProcessOwner --> LLMEngine (child process)
+           |                                               +--> LocalBackend
+           |                                               +--> WorkstationBackend
            +--> Parser / VerificationLayer / ToolAttemptCoordinator
            +--> ToolExecutionCoordinator
   |
@@ -54,10 +56,10 @@ Study / managers / domain state
 
 | 區域 | 目前責任 |
 | --- | --- |
-| `XBrainLab/ui/chat/` | chat panel、使用者輸入與 local runtime setup／model UI。 |
+| `XBrainLab/ui/chat/` | chat panel、使用者輸入與 runtime setup／model UI。 |
 | `XBrainLab/ui/components/agent_manager.py` | UI 和 assistant 的 composition/presentation adapter；組合窄 lifecycle、dispatcher、publication 與既有 UI handoff owners。 |
 | `XBrainLab/ui/components/assistant_command_dispatcher.py` | assistant controller thread ownership、queued shutdown、timeout retry 與 lifecycle cleanup。 |
-| `XBrainLab/ui/components/assistant_runtime_lifecycle.py` | local runtime activation、terminal close、recoverable error 與 immutable runtime state。 |
+| `XBrainLab/ui/components/assistant_runtime_lifecycle.py` | runtime activation、terminal close、recoverable error 與 immutable runtime state。 |
 | `XBrainLab/ui/components/assistant_application_publication_coordinator.py` | 將 revisioned application publication 與 training terminal notice 投影到 Assistant。 |
 | `XBrainLab/llm/agent/controller.py` | 組合 agent turn：context、parser、verification、confirmation 與 bounded tool execution；不再保存 writable lifecycle aliases。 |
 | `XBrainLab/llm/agent/pending_interaction.py` | 管理 blocking confirmation／GUI handoff 的 correlation 與解決結果；不保存對話操作草稿。 |
@@ -66,7 +68,7 @@ Study / managers / domain state
 | `XBrainLab/llm/agent/rag_process_lifecycle.py` | RAG retriever subprocess 的啟動、timeout、終止與結果 ownership。 |
 | `XBrainLab/llm/agent/tool_execution_coordinator.py` | 執行單一已驗證 tool、套用 capability gate、正規化 command result、記錄 metrics 與發出 command lifecycle signal。 |
 | `XBrainLab/llm/agent/worker.py` | 背景 thread 中的 LLM 初始化、生成、timeout、model switch；只用 immutable runtime snapshot 對 UI 發布狀態。 |
-| `XBrainLab/llm/core/` | local-only backend selection、local backend、runtime config、local model catalog。 |
+| `XBrainLab/llm/core/` | Local / Workstation backend selection、HTTP 串流、runtime config、local model catalog。 |
 | `XBrainLab/llm/tools/` | 定義 18 個工具的名稱、參數及確認條件。前處理與訓練使用同一種工具描述；真正的資料變更經 ApplicationService 執行。GUI handoff 組成具型別的 UI 請求。 |
 | `XBrainLab/llm/rag/` | RAG retriever 與 prompt context 補充。 |
 
@@ -80,7 +82,7 @@ Study / managers / domain state
 
 - 發出使用者訊息。
 - 發出停止生成與模型設定等 signal。
-- 顯示 local runtime 狀態；model menu 不再提供 Gemini/API 產品選項。
+- 顯示 Local 或 Workstation 狀態；model menu 不再提供 Gemini/API 產品選項。
 - debug 模式下可觸發測試用 tool command。
 
 它不應該直接懂 backend workflow。
@@ -356,12 +358,17 @@ apply與recipe lifecycle仍由既有Data Interpretation/ApplicationService owner
 清理，但不允許生成；真正釋放後才回報 close 成功。子程序循序處理 generate／close，並行的取消監視器只送取消要求，
 不是另開一套可同時 load／generate／close 的 engine API。
 
-目前產品 runtime 是 local-only assistant：
+桌面預設 Local，Workstation 是使用者明確選擇的另一個文字推論後端。
 
-- local model backend。
-- 不依賴 API key。
-- 不把 Gemini/API 當成產品 execution mode。
-- 優先讓本地模型、模型 cache、GPU/CPU execution 可理解、可測、可交接。
+- Settings 以 `GET /v1/models` 取得模型，儲存模式、Server URL 和模型。金鑰只在本次工作階段使用。
+- Workstation 只接受 loopback HTTP 或 HTTPS。桌面送出 `POST /v1/chat/completions`，
+  僅處理單一文字串流，需正常停止及完整結尾。對話格式、RAG、工具、確認和 EEG 處理仍在桌面。
+- 斷線後由使用者重連。Stop 取消請求，Restart 重建桌面端連線，停用不操作伺服器程序。
+- 伺服器與 SSH 由使用者管理。隨附的 Linux 啟動腳本固定 vLLM 與兩個 IBM 模型版本，
+  其他相容伺服器提供的選項不等於本機模型目錄的官方支援項目。
+
+本機模型政策如下。
+
 - 模型選型不使用中國公司或中國來源模型。
 - Qwen、DeepSeek、Yi、GLM、Baichuan、InternLM、MiniCPM 等模型不列入 product / legacy 選型。
 - 優先考慮非中國來源、授權清楚、可本地部署的模型。
@@ -410,13 +417,10 @@ Runtime policy：
   每次 generation 都使用實際 HuggingFace stopping criterion 連到取消
   event；未結束的 generation lease 不因停止 streamer 或 UI turn 結束就釋放。
 - `LLMConfig` 會把舊 `INFERENCE_MODE=api` 或 settings 裡的 Gemini/API mode 讀成 `local`。
-- `LLMEngine` 只會 instantiate `LocalBackend`；product package 已移除 remote backend modules。
-- `AgentWorker.reinitialize_agent(...)` 只接受 lifecycle 已解析的 `AssistantRuntimeLaunchSpec`；
-  raw model name／generic alias 會 fail closed，不會改用 remote backend。
-- `ModelSettingsDialog` 只保留 local model install/delete/activate 和 generation parameters，不再有
-  remote key verification UI。
-- `tests/architecture_compliance.py` 會靜態掃描 product path，禁止 remote backend class / key env path
-  回到 `XBrainLab/`。
+- `LLMEngine` 依已解析的設定建立 LocalBackend 或 WorkstationBackend，不切換至其他後端。
+- `AgentWorker.reinitialize_agent(...)` 只接受 lifecycle 已解析的 `AssistantRuntimeLaunchSpec`。
+  Worker 不回寫 GUI 偏好。選擇 Workstation 時，即使模型 ID 相同，重新套用設定仍重新連線。
+- `tests/architecture_compliance.py` 繼續禁止已移除的供應商 SDK、舊金鑰和類別。
 
 目前仍要保留在架構判讀中的 runtime 行為包括：
 

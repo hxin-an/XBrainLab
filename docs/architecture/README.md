@@ -51,6 +51,6 @@ Evaluation 的模型摘要在命令鎖下取得選定的 plan／run，於鎖外�
 | --- | --- |
 | [backend.md](backend.md) | backend command spine、state/publication、data/result、artifact/privacy current boundary。 |
 | [ui.md](ui.md) | PyQt panels、refresh、observer boundary。 |
-| [agent.md](agent.md) | in-app assistant、local-only runtime、tool calls。 |
+| [agent.md](agent.md) | in-app assistant、Local / Workstation runtime、tool calls。 |
 | [data_pipeline.md](data_pipeline.md) | EEG import / preprocess / dataset / training pipeline。 |
 | [Validation](../validation/README.md) | 測試層級、artifact identity 與 evidence 邊界。 |

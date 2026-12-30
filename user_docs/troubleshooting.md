@@ -63,7 +63,12 @@ wait for the matching computation to finish.
 
 ## Assistant is unavailable or stays busy
 
-Check the status shown in the Assistant:
+In **Workstation** mode, check the server and SSH tunnel first. Confirm the local
+port matches the Server URL. Open Settings and use **Connect** to refresh the model
+list. After restoring a connection, resubmit your request. Never paste credentials
+into chat or diagnostic reports.
+
+In **Local** mode, check the status shown in the Assistant.
 
 - **Loading** — wait for the selected local model to finish loading.
 - **Unavailable/Failed** — review the model configuration, cache, and resource message.

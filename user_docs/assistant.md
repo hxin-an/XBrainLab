@@ -1,7 +1,7 @@
 # Use the Assistant
 
 The optional Assistant can answer questions and request supported XBrainLab actions. It
-uses a supported local Granite model and does not send the workflow to a cloud model.
+runs a local Granite model by default. You can also connect to a workstation you control.
 
 The Assistant is a second way to reach the same desktop workflow. It does not replace
 the Dataset, Preprocess, Training, Evaluation, or Visualization controls.
@@ -18,6 +18,41 @@ poetry run python run.py
 Open **AI Assistant**. On first use, review the model size, cache location, and available
 GPU/CPU resources before enabling or downloading the model. XBrainLab does not silently
 switch to another model when the selected runtime is unavailable.
+
+## Use a workstation
+
+Use Workstation when a trusted Linux machine runs the model. XBrainLab still
+handles EEG processing, retrieval, tool validation and confirmation on your desktop.
+The server receives the model prompt, including your text, available actions,
+workflow context and any retrieved examples. XBrainLab does not upload raw EEG
+files. Avoid entering identifiers or confidential details in your messages.
+
+1. On a new Windows desktop, run `.\setup-windows.cmd -Workstation` from the
+   project folder to prepare local retrieval without downloading a generation model.
+   An existing installation can switch modes in Settings.
+2. Start the server as described in `workstation/README.md` in the source package.
+   Wait for the server to finish loading. The desktop does not start it.
+3. In a separate desktop terminal, open the tunnel and leave it running.
+   Replace `user@workstation` with your SSH destination.
+
+    ```bash
+    ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:8000 user@workstation
+    ```
+
+4. Open **AI Assistant → Settings → Workstation**. Enter
+   `http://127.0.0.1:8000/v1`. Use **Connect**, select the advertised model,
+   then save or enable the Assistant. The optional API key lasts only for
+   this session. Re-enter it after disabling the Assistant or closing the app.
+
+**Stop** cancels the current request. **Restart Assistant** reconnects the
+desktop to the saved server. **Disable Assistant** disconnects the desktop.
+These controls leave the server running. If the connection fails, restore the
+tunnel, choose **Reconnect** and resubmit the request yourself. To use a local
+model again, select **Local** in Settings.
+
+Other servers must support model discovery and OpenAI-compatible streaming chat
+completions. Use HTTPS for a direct network connection. A model appearing in
+the list does not establish its accuracy or ability to follow the tool format.
 
 ## What one message can do
 
@@ -71,7 +106,7 @@ stopping.
 
 ## Know the boundary
 
-The local model can select the wrong action or misunderstand a long conversation.
+The model can select the wrong action or misunderstand a long conversation.
 Backend capability checks, parameter checks, confirmation, and GUI handoffs reduce the
 risk, but they do not make the Assistant an autonomous research decision maker.
 
