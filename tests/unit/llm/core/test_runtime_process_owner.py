@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -136,9 +138,13 @@ class _CloseErrorAfterRestartEngine(_FiniteEngine):
 
 class _StubbornLoadEngine(_FiniteEngine):
     def load_model(self) -> None:
+        from tqdm.auto import tqdm
+
         assert self.entered is not None
-        self.entered.set()
-        time.sleep(10)
+        with tqdm(total=2) as shards:
+            shards.update()
+            self.entered.set()
+            time.sleep(10)
 
 
 class _RecoverableLoadFailureEngine(_FiniteEngine):
@@ -541,6 +547,27 @@ def test_other_process_generation_errors_never_expose_private_details():
 
 
 def test_close_during_model_load_terminates_owned_process_within_bound() -> None:
+    # A POSIX resource tracker reports abandoned semaphores only at interpreter exit.
+    if os.name != "posix":
+        _close_during_load()
+        return
+    result = subprocess.run(  # noqa: S603 - fixed test helper, isolated tracker
+        [
+            sys.executable,
+            "-Walways",
+            "-c",
+            f"from {__name__} import _close_during_load; _close_during_load()",
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        capture_output=True,
+        check=False,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"leaked semaphore" not in result.stderr, result.stderr
+
+
+def _close_during_load() -> None:
     entered = multiprocessing.get_context("spawn").Event()
     owner = LocalRuntimeProcessOwner(
         _config(),

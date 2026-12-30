@@ -219,6 +219,11 @@ def _local_runtime_process_main(
     """Load and serve one local engine entirely inside the owned process."""
     engine: _LocalEngine | None = None
     try:
+        # Only threads in this worker share progress output. A multiprocessing
+        # lock would retain a named semaphore if a blocked load is terminated.
+        from tqdm import tqdm  # noqa: PLC0415
+
+        tqdm.set_lock(threading.RLock())
         engine = engine_factory(config)
         engine.load_model()
     except BaseException as exc:
