@@ -43,6 +43,8 @@ from .turn import (
 # Cooperative model cancellation gets this short grace before the owned process
 # is terminated and the runtime becomes restart-required.
 GENERATION_THREAD_SHUTDOWN_WAIT_MS = 750
+# Releasing idle model weights on Windows can outlast a turn's Stop grace.
+MODEL_SWITCH_RELEASE_WAIT_MS = 4_000
 GENERATION_THREAD_EXIT_WAIT_MS = 250
 RUNTIME_RESTART_REQUIRED_MESSAGE = (
     "The local model process stopped responding and was terminated. "
@@ -893,7 +895,7 @@ class AgentWorker(QObject):
         )
         self.log.emit(f"Switching to {redact_public_text(launch_spec.model_id)}...")
 
-        if not self._release_engine(wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS):
+        if not self._release_engine(wait_ms=MODEL_SWITCH_RELEASE_WAIT_MS):
             self._publish_runtime(
                 AssistantRuntimePhase.FAILED,
                 error=SAFE_UNEXPECTED_FAILURE_MESSAGE,

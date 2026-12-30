@@ -167,6 +167,45 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
     worker.deleteLater()
 
 
+@pytest.mark.parametrize("reap_seconds", [1.5, float("inf")])
+def test_switch_waits_for_old_model_exit_without_replacing_a_live_owner(
+    qtbot, monkeypatch, reap_seconds
+):
+    class ExitingOwner(_ReadyOwner):
+        def close(self, wait_timeout=0.25):
+            if wait_timeout < reap_seconds:
+                return False
+            return super().close(wait_timeout)
+
+    worker = AgentWorker()
+    spec = _launch_spec()
+    old = ExitingOwner(spec.build_config())
+    worker.engine = cast(Any, old)
+    worker._runtime_launch_spec = spec
+    replacement = _ReadyOwner(spec.build_config())
+    allocations = []
+
+    def allocate(config):
+        allocations.append(old.closed)
+        return replacement
+
+    monkeypatch.setattr(worker_module, "LocalRuntimeProcessOwner", allocate)
+    snapshots = []
+    worker.runtime_snapshot_changed.connect(snapshots.append)
+    worker.reinitialize_agent(spec)
+    qtbot.waitUntil(lambda: worker.runtime_load_thread is None, timeout=1_000)
+    if reap_seconds == float("inf"):
+        assert snapshots[-1].phase is AssistantRuntimePhase.FAILED
+        assert worker.engine is old
+        assert not allocations
+    else:
+        assert snapshots[-1].phase is AssistantRuntimePhase.READY
+        assert worker.engine is replacement
+        assert allocations == [True]
+    worker.shutdown()
+    worker.deleteLater()
+
+
 def test_replacement_cannot_overwrite_persisted_gui_preferences(
     qtbot, monkeypatch, tmp_path
 ):
