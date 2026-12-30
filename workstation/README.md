@@ -47,8 +47,17 @@ In the server folder, with the cache variable set in this shell, run one command
 ./start_server.sh --model granite-3.3-2b --gpu 0 --port 8000
 ```
 
-The server reads the pinned weights offline. Wait for `Application startup complete`.
-Opening the port can take several minutes on shared storage. The server targets
+The server reads the pinned weights offline. Wait for **Ready** and the API URL
+before connecting. Loading can take several minutes on shared storage. Keep the
+terminal open while using the Assistant. Press Ctrl+C to stop the server.
+
+The default view shows progress and a short error message if startup fails.
+Each launch creates a private diagnostic file under `logs/` in the server folder.
+Failures include the file path. Keep logs private and remove old files after
+troubleshooting. Add `--verbose` to print the original vLLM output directly
+instead of writing a log file.
+
+The server targets
 55% GPU memory, one sequence and 8192 context tokens. It does not reserve a GPU
 on a cluster scheduler. If the GPU is occupied, use an allocated one or wait.
 
