@@ -493,6 +493,41 @@ def test_queued_stop_prevents_post_and_does_not_cancel_next_turn(endpoint):
         assert sum(body is not None for _, _, body in endpoint.calls) == 1
 
 
+def test_stop_during_connect_never_sends_prompt(endpoint, monkeypatch):
+    engine = LLMEngine(LLMConfig(device="cpu").for_workstation(endpoint.url, _MODEL))
+    engine.load_model()
+    with ExitStack() as stack:
+        stack.callback(engine.close)
+        events, publish = Pipe(duplex=False)
+        stops, stop = Pipe(duplex=False)
+        for connection in (events, publish, stops, stop):
+            stack.enter_context(connection)
+        connect = workstation.HTTPConnection.connect
+
+        def stop_before_headers(connection):
+            connect(connection)
+            stop.send(1)
+            # Block only transport setup until the monitor signals the request.
+            assert cancel_seen.wait(2)
+
+        cancel_seen = Event()
+        cancel = engine.cancel_generation
+
+        def cancel_and_release(*, wait_timeout):
+            cancel(wait_timeout=0)
+            cancel_seen.set()
+
+        monkeypatch.setattr(workstation.HTTPConnection, "connect", stop_before_headers)
+        monkeypatch.setattr(engine, "cancel_generation", cancel_and_release)
+        command = _RuntimeCommand(
+            "generate", 1, (_SYSTEM, _USER), GenerationProfile.STRUCTURED_DECISION
+        )
+        _run_generation_command(engine, command, publish, stops)
+        assert events.poll() and events.recv().kind == "cancelled"
+        assert not events.poll()
+        assert not any(body for _, _, body in endpoint.calls)
+
+
 def test_process_propagates_partial_failure_then_stops_and_recovers(endpoint):
     config = LLMConfig(device="cpu", timeout=10).for_workstation(
         endpoint.url, _MODEL, "session-key"

@@ -53,6 +53,7 @@ class _StreamingEngine:
         error: Exception | None = None,
     ) -> None:
         self._chunks = chunks
+        self.reached_terminal = False
         self._error = error
         self.config = LLMConfig(timeout=1, device="cpu")
         self.active_backend = self
@@ -70,6 +71,7 @@ class _StreamingEngine:
         if self._error is not None:
             raise self._error
         yield from self._chunks
+        self.reached_terminal = True
 
 
 class _OwnedProcessEngine:
@@ -137,6 +139,7 @@ class TestGenerationThread:
         assert engine.requests == [
             (request.to_model_messages(), request.generation_profile)
         ]
+        assert engine.reached_terminal is (error is None)
         assert chunks == ([] if interrupted or error else ["first", "second"])
         assert finished == ([] if error else [True])
         assert errors == ([SAFE_UNEXPECTED_FAILURE_MESSAGE] if error else [])

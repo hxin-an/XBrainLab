@@ -117,10 +117,10 @@ class GenerationThread(QThread):
                 profile=self.request.generation_profile,
                 is_cancelled=self.isInterruptionRequested,
             ):
-                if self.isInterruptionRequested():
-                    logger.info("Generation interrupted by user request.")
-                    break
-                self.chunk_received.emit(chunk)
+                # Drain to the child terminal even after Stop. Closing the
+                # iterator here would release the ID before cancellation.
+                if not self.isInterruptionRequested():
+                    self.chunk_received.emit(chunk)
             self.finished_generation.emit()
         except Exception as exc:
             if isinstance(exc, LocalRuntimeRestartRequiredError) and exc.forced_cancel:
