@@ -60,6 +60,9 @@ instead of writing a log file.
 The server targets
 55% GPU memory, one sequence and 8192 context tokens. It does not reserve a GPU
 on a cluster scheduler. If the GPU is occupied, use an allocated one or wait.
+When `CUDA_VISIBLE_DEVICES` lists numeric device IDs, the launcher defaults to
+the first one. An explicit `--gpu` must belong to that list. An empty, disabled or
+non-numeric allocation prevents startup.
 
 In another terminal on the desktop, replace `user@workstation` with your SSH target.
 

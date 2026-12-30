@@ -36,6 +36,7 @@ def launcher(tmp_path):
         / version
     )
     env = dict(os.environ, XBRAINLAB_MODEL_CACHE_DIR=str(tmp_path / "shared models"))
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     args = [
         "bash",
         str(script),
@@ -152,3 +153,27 @@ exit 17
     assert result.returncode == 17
     assert "Port 8822" in result.stdout and "Details" in result.stdout
     assert "Stopped" not in result.stdout
+
+
+def test_gpu_selection_respects_existing_allocation(launcher):
+    _, args, env, _ = launcher
+    # Exercise the default independently of the explicit --gpu in the fixture.
+    index = args.index("--gpu")
+    default = args[:index] + args[index + 2 :] + ["--verbose"]
+    env["CUDA_VISIBLE_DEVICES"] = "3,2"
+    assert (
+        "3 1"
+        in subprocess.check_output(default, env=env, text=True, timeout=5).splitlines()
+    )
+    assert (
+        "2 1"
+        in subprocess.check_output(
+            [*args, "--verbose"], env=env, text=True, timeout=5
+        ).splitlines()
+    )
+    for mask in ("3", "", "-1", "-1,2", "3,,2"):
+        env["CUDA_VISIBLE_DEVICES"] = mask
+        result = subprocess.run(
+            [*args, "--verbose"], env=env, capture_output=True, timeout=5, check=False
+        )
+        assert result.returncode != 0 and b"serve" not in result.stdout

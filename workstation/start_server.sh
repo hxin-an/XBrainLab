@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 umask 077
 model=granite-4.0-micro
-gpu=0
+gpu=
 port=8000
 verbose=false
 usage() {
@@ -21,6 +21,16 @@ while (($#)); do
     esac
     shift 2
 done
+if [[ -v CUDA_VISIBLE_DEVICES ]]; then
+    # Never widen an allocation inherited from the workstation or scheduler.
+    gpu=${gpu:-${CUDA_VISIBLE_DEVICES%%,*}}
+    if [[ ! $CUDA_VISIBLE_DEVICES =~ ^[0-9]+(,[0-9]+)*$ || ,$CUDA_VISIBLE_DEVICES, != *",$gpu,"* ]]; then
+        echo "Choose a GPU allowed by CUDA_VISIBLE_DEVICES." >&2
+        exit 2
+    fi
+else
+    gpu=${gpu:-0}
+fi
 if [[ ! $gpu =~ ^[0-9]+$ || ! $port =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then
     usage >&2
     exit 2
