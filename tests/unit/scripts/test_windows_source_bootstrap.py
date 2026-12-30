@@ -215,11 +215,8 @@ def test_model_adapter_observes_terminal_and_restores_sigint(
     assert calls == actions
 
 
-def test_declining_plan_does_not_start_mutating_setup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+@pytest.fixture
+def bootstrap_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in ("pyproject.toml", "poetry.lock", "run.py"):
         (tmp_path / name).touch()
     for kind in ("DATA", "CACHE", "CONFIG", "LOG", "MODEL_CACHE", "RAG_CACHE"):
@@ -231,6 +228,15 @@ def test_declining_plan_does_not_start_mutating_setup(
     monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
     usage = windows_setup.shutil.disk_usage(tmp_path)._replace(free=32 * 1024**3)
     monkeypatch.setattr(windows_setup.shutil, "disk_usage", lambda _path: usage)
+    return tmp_path
+
+
+def test_declining_plan_does_not_start_mutating_setup(
+    bootstrap_source: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tmp_path = bootstrap_source
     monkeypatch.setattr("sys.stdin", io.StringIO("no\n"))
     monkeypatch.setattr(
         windows_setup,
@@ -247,6 +253,60 @@ def test_declining_plan_does_not_start_mutating_setup(
     assert windows_setup.RAG_EMBEDDING_SPEC.repo_id in output
     assert set(tmp_path.rglob("*")) == before.keys()
     assert all(path.read_bytes() == content for path, content in before.items())
+
+
+@pytest.mark.parametrize(
+    "rag_ready, no_launch", [(True, False), (True, True), (False, False)]
+)
+def test_workstation_prepares_only_rag_and_requires_verification_before_launch(
+    bootstrap_source, monkeypatch, capsys, rag_ready, no_launch
+):
+    # Enough for the environment and embedding, insufficient for either Granite.
+    usage = windows_setup.shutil.disk_usage(bootstrap_source)._replace(
+        free=7_000_000_000
+    )
+    monkeypatch.setattr(windows_setup.shutil, "disk_usage", lambda _path: usage)
+    assert windows_setup.main(["--workstation", "--plan-only"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["model"] is None
+    assert plan["rag"]["id"] == windows_setup.RAG_EMBEDDING_SPEC.repo_id
+    assert plan["rag"]["download_required"] is True
+    assert not any(p.is_dir() for p in bootstrap_source.iterdir())
+
+    commands = []
+
+    def record_run(argv, **_kwargs):
+        commands.append(argv)
+        if "--prepare-rag" in argv and not rag_ready:
+            raise SetupError("RAG verification failed")
+
+    environment = EnvironmentState(bootstrap_source / ".venv", "valid", "reuse")
+    monkeypatch.setattr(windows_setup, "_inspect_environment", lambda _: environment)
+    monkeypatch.setattr(windows_setup, "_resolve_poetry", lambda *_: Path("poetry.exe"))
+    monkeypatch.setattr(windows_setup, "_start_log", lambda path: path / "setup.log")
+    monkeypatch.setattr(
+        windows_setup,
+        "_runtime_probe",
+        lambda *_: {"torch": "2.11.0+cpu", "cuda_available": False},
+    )
+    monkeypatch.setattr(windows_setup, "_run", record_run)
+    args = ["--workstation", "--yes"]
+    if no_launch:
+        args.append("--no-launch")
+    assert windows_setup.main(args) == (0 if rag_ready else 1)
+    output = capsys.readouterr()
+    assert "Workstation" in output.out and PRIMARY_LOCAL_MODEL_ID not in output.out
+    assert ("setup is complete" in output.out) == rag_ready
+    if not rag_ready:
+        assert "setup-windows.cmd -Workstation" in output.err
+    assert not any("--download-model" in cmd for cmd in commands)
+    assert sum("--prepare-rag" in cmd for cmd in commands) == 1
+    launches = [cmd[1:] for cmd in commands if bootstrap_source / "run.py" in cmd]
+    expected = [[bootstrap_source / "run.py"]] if rag_ready and not no_launch else []
+    assert launches == expected
+    if no_launch:
+        assert "Launch later with:" in output.out and "--model" not in output.out
+    assert not (bootstrap_source / "CONFIG" / "settings.json").exists()
 
 
 def test_invalid_environment_is_preserved_by_rename(tmp_path: Path) -> None:

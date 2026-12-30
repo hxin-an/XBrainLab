@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Cpu,
+    [switch]$Workstation,
     [switch]$Yes,
     [switch]$NoLaunch,
     [switch]$PlanOnly
@@ -79,6 +80,7 @@ if ($null -eq $python) {
 
 $arguments = @($bootstrap)
 if ($Cpu) { $arguments += "--cpu" }
+if ($Workstation) { $arguments += "--workstation" }
 if ($Yes) { $arguments += "--yes" }
 if ($NoLaunch) { $arguments += "--no-launch" }
 if ($PlanOnly) { $arguments += "--plan-only" }
