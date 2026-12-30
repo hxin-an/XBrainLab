@@ -103,14 +103,15 @@ class _Reader(RawIOBase):
 class _Request:
     """One deadline and cancellation fence across a possible context retry."""
 
-    def __init__(self, timeout: float):
+    def __init__(self, timeout: float, cancel_requested: Event | None = None):
         self.deadline = monotonic() + min(timeout, 3600)
         self.done = Event()
-        self.cancelled = False
+        # Stop can reach the monitor before this request becomes active.
+        self.cancelled = cancel_requested or Event()
 
     def remaining(self) -> float:
         remaining = self.deadline - monotonic()
-        if self.cancelled or remaining <= 0:
+        if self.cancelled.is_set() or remaining <= 0:
             raise RuntimeError("Workstation request cancelled or timed out.")
         return remaining
 
@@ -332,7 +333,11 @@ class WorkstationBackend:
             self.is_loaded = True
 
     def generate_stream(
-        self, messages: list, *, options: ResolvedGenerationOptions
+        self,
+        messages: list,
+        *,
+        options: ResolvedGenerationOptions,
+        cancel_requested: Event | None = None,
     ) -> Iterator[str]:
         if type(options) is not ResolvedGenerationOptions:
             raise TypeError("options must be ResolvedGenerationOptions")
@@ -346,7 +351,7 @@ class WorkstationBackend:
         ):
             raise ValueError("Workstation requests require text-only messages.")
         messages = [message.copy() for message in messages]
-        request = _Request(self.config.timeout)
+        request = _Request(self.config.timeout, cancel_requested)
         with self._lock:
             if not self.is_loaded or self._active is not None:
                 raise RuntimeError("Workstation backend is not ready.")
@@ -354,7 +359,7 @@ class WorkstationBackend:
         try:
             yield from self._generate(request, messages, options)
         except RuntimeError:
-            if not request.cancelled:
+            if not request.cancelled.is_set():
                 raise
         finally:
             with self._lock:
@@ -398,7 +403,7 @@ class WorkstationBackend:
             request = self._active
             if request is None:
                 return True
-            request.cancelled = True
+            request.cancelled.set()
         return request.done.wait(max(0, wait_timeout))
 
     def unload(self) -> bool:

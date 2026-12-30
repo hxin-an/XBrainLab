@@ -6,6 +6,7 @@ model changes replace the surrounding runtime process, not an in-engine cache.
 
 import logging
 from collections.abc import Callable
+from threading import Event
 from typing import Any
 
 from XBrainLab.llm.tools.result_contract import safe_unexpected_failure
@@ -104,6 +105,7 @@ class LLMEngine:
         messages: list,
         *,
         profile: GenerationProfile,
+        cancel_requested: Event | None = None,
     ):
         """Generates a response in a streaming fashion.
 
@@ -111,6 +113,7 @@ class LLMEngine:
             messages: List of message dicts with ``role`` and ``content``
                 keys.
             profile: Decoding behavior selected by the response contract.
+            cancel_requested: Per-turn stop signal shared with the transport.
 
         Yields:
             Text chunks from the active backend.
@@ -128,7 +131,12 @@ class LLMEngine:
             temperature=self.config.temperature,
             top_p=self.config.top_p,
         )
-        yield from self.active_backend.generate_stream(messages, options=options)
+        if self.config.inference_mode == "workstation":
+            yield from self.active_backend.generate_stream(
+                messages, options=options, cancel_requested=cancel_requested
+            )
+        else:
+            yield from self.active_backend.generate_stream(messages, options=options)
 
     def cancel_generation(self, wait_timeout: float = 0.25) -> bool:
         """Cancel generation even when failed cleanup has retired readiness."""

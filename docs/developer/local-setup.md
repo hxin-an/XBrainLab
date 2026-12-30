@@ -131,8 +131,10 @@ root `settings.json`。缺少 Python 時顯示錯誤，必須自行決定是否�
 也可沿用已配置好的 Poetry 啟動：
 
 ```powershell
-poetry run python run.py --model local
+poetry run python run.py
 ```
+
+一般啟動沿用已儲存的推論模式。只有這次要強制使用本機模型時才加上 `--model local`。
 
 Windows CPU 同步使用 `-E cpu`，CUDA 同步使用 `-E cuda`；之後要保留 CUDA 環境時，仍使用
 `poetry sync --with llm -E cuda`。這兩個 extra 只適用 Windows，Linux/macOS 維持 PyPI 解析，CI 明確

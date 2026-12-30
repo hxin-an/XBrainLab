@@ -43,6 +43,7 @@ class _CooperativeEngine:
         messages: list[dict[str, str]],
         *,
         profile: GenerationProfile,
+        cancel_requested=None,
     ) -> Iterator[str]:
         del messages, profile
         self._cancelled.clear()
@@ -67,6 +68,7 @@ class _FiniteEngine(_CooperativeEngine):
         messages: list[dict[str, str]],
         *,
         profile: GenerationProfile,
+        cancel_requested=None,
     ) -> Iterator[str]:
         del messages, profile
         yield "one"
@@ -82,7 +84,7 @@ class _BoundaryTokenizer:
 class _OverflowEngine(_FiniteEngine):
     """Exercise the real backend input boundary, without loading any model."""
 
-    def generate_stream(self, messages, *, profile):
+    def generate_stream(self, messages, *, profile, cancel_requested=None):
         from XBrainLab.llm.core.backends.local import LocalBackend
 
         backend = LocalBackend(self.config)
@@ -95,7 +97,7 @@ class _OverflowEngine(_FiniteEngine):
 
 
 class _PrivateGenerationFailureEngine(_FiniteEngine):
-    def generate_stream(self, messages, *, profile):
+    def generate_stream(self, messages, *, profile, cancel_requested=None):
         if messages:
             error = (
                 PreconditionError
@@ -112,6 +114,7 @@ class _StubbornEngine(_CooperativeEngine):
         messages: list[dict[str, str]],
         *,
         profile: GenerationProfile,
+        cancel_requested=None,
     ) -> Iterator[str]:
         del messages, profile
         assert self.entered is not None

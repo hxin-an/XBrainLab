@@ -60,6 +60,7 @@ class _LocalEngine(Protocol):
         messages: list[dict[str, Any]],
         *,
         profile: GenerationProfile,
+        cancel_requested: threading.Event | None = None,
     ) -> Iterator[str]: ...
 
     def cancel_generation(self, wait_timeout: float = 0.25) -> bool: ...
@@ -178,6 +179,7 @@ def _run_generation_command(
         for chunk in engine.generate_stream(
             list(command.messages),
             profile=command.profile,
+            cancel_requested=cancel_requested,
         ):
             if cancel_requested.is_set():
                 break

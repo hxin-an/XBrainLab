@@ -493,7 +493,9 @@ def test_queued_stop_prevents_post_and_does_not_cancel_next_turn(endpoint):
         assert sum(body is not None for _, _, body in endpoint.calls) == 1
 
 
-def test_stop_during_connect_never_sends_prompt(endpoint, monkeypatch):
+@pytest.mark.parametrize("boundary", ["registration", "connect"])
+def test_stop_before_transmission_never_sends_prompt(endpoint, monkeypatch, boundary):
+    endpoint.replies.append((200, _COMPLETE))
     engine = LLMEngine(LLMConfig(device="cpu").for_workstation(endpoint.url, _MODEL))
     engine.load_model()
     with ExitStack() as stack:
@@ -502,12 +504,10 @@ def test_stop_during_connect_never_sends_prompt(endpoint, monkeypatch):
         stops, stop = Pipe(duplex=False)
         for connection in (events, publish, stops, stop):
             stack.enter_context(connection)
-        connect = workstation.HTTPConnection.connect
 
-        def stop_before_headers(connection):
-            connect(connection)
+        def stop_and_wait():
             stop.send(1)
-            # Block only transport setup until the monitor signals the request.
+            # The child monitor must observe Stop before setup resumes.
             assert cancel_seen.wait(2)
 
         cancel_seen = Event()
@@ -517,7 +517,26 @@ def test_stop_during_connect_never_sends_prompt(endpoint, monkeypatch):
             cancel(wait_timeout=0)
             cancel_seen.set()
 
-        monkeypatch.setattr(workstation.HTTPConnection, "connect", stop_before_headers)
+        if boundary == "registration":
+            stream = engine.active_backend.generate_stream
+
+            def stopped_stream(*args, **kwargs):
+                stop_and_wait()
+                yield from stream(*args, **kwargs)
+
+            monkeypatch.setattr(
+                engine.active_backend, "generate_stream", stopped_stream
+            )
+        else:
+            connect = workstation.HTTPConnection.connect
+
+            def stop_before_headers(connection):
+                connect(connection)
+                stop_and_wait()
+
+            monkeypatch.setattr(
+                workstation.HTTPConnection, "connect", stop_before_headers
+            )
         monkeypatch.setattr(engine, "cancel_generation", cancel_and_release)
         command = _RuntimeCommand(
             "generate", 1, (_SYSTEM, _USER), GenerationProfile.STRUCTURED_DECISION
