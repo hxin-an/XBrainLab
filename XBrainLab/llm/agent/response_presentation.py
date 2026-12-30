@@ -13,6 +13,8 @@ from XBrainLab.backend.utils.public_diagnostics import (
 from XBrainLab.chat_contract import (
     LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE,
     MAX_CHAT_MESSAGE_CONTENT_LENGTH,
+    WORKSTATION_INPUT_TOO_LONG_MESSAGE,
+    WORKSTATION_UNAVAILABLE_MESSAGE,
     bounded_chat_string,
 )
 from XBrainLab.llm.tools.result_contract import ToolCommandResult, UiRequest
@@ -154,6 +156,11 @@ def _command_identifier(command_identity: str | CommandName) -> str:
 
 def user_facing_generation_error(raw_error: object) -> str:
     """Return actionable generation failure copy without exposing internals."""
+    if type(raw_error) is str and raw_error in (
+        WORKSTATION_UNAVAILABLE_MESSAGE,
+        WORKSTATION_INPUT_TOO_LONG_MESSAGE,
+    ):
+        return raw_error
     if type(raw_error) is str and raw_error == LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE:
         return (
             "The current request is too long for the local model input limit. "

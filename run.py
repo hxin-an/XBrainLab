@@ -101,7 +101,7 @@ class _Splash(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAutoFillBackground(False)
 
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
         _ = event
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self._pixmap)
@@ -298,6 +298,7 @@ def main() -> None:
     _configure_startup_smoke_qsettings()
     app = QApplication(sys.argv)
     _configure_application_identity(app)
+    app.setProperty("assistant_startup_mode", args.model)
 
     # --- Splash Screen (shown while heavy imports load) ---
     settings = application_settings()
@@ -327,10 +328,6 @@ def main() -> None:
     if args.tool_debug:
         logger.info("Tool Debug Mode enabled. Script: %s", args.tool_debug)
         app.setProperty("tool_debug_script", args.tool_debug)
-
-    # ``local`` selects the local backend; model selection stays in persisted settings.
-    if args.model:
-        logger.info("CLI local backend compatibility mode requested")
 
     app.setStyle("Fusion")
     from XBrainLab.ui.dialog_button_policy import install_dialog_button_policy

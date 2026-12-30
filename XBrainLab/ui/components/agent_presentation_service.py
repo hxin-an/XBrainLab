@@ -6,6 +6,7 @@ from enum import Enum
 
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.chat_contract import WORKSTATION_UNAVAILABLE_MESSAGE
 from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
     running_training_identity,
@@ -32,6 +33,8 @@ class AgentPresentationService:
     @classmethod
     def runtime_status_message(cls, message: str) -> str:
         """Return a safe runtime reason for bubbles, status, and tooltips."""
+        if message == WORKSTATION_UNAVAILABLE_MESSAGE:
+            return message
         issue = cls._runtime_issue(message)
         if issue is _RuntimeIssue.MODEL_CACHE:
             return (

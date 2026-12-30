@@ -145,6 +145,7 @@ class ChatPanel(QWidget):
         self._runtime_recovery = False
         self._header_status_text = "Local · Setup"
         self._runtime_execution_device = ""
+        self._runtime_model_id = ""
         self._turn_presentation = ChatTurnPresentation.idle()
         self._chat_controller_ref: ReferenceType[ChatController] | None = None
         app = QApplication.instance()
@@ -722,7 +723,7 @@ class ChatPanel(QWidget):
                 "Stopping current request" if stopping else "Assistant is working"
             )
             self.send_btn.setToolTip(
-                "Waiting for the local assistant to stop."
+                "Waiting for the assistant to stop."
                 if stopping
                 else (
                     "This XBrainLab action has already started and cannot be "
@@ -904,8 +905,10 @@ class ChatPanel(QWidget):
         message: str = "",
         *,
         execution_device: str = "",
+        model_id: str = "",
     ) -> None:
         """Apply one worker-published runtime state to the visible composer."""
+        self._runtime_model_id = model_id
         previous_phase = self._runtime_phase
         self._runtime_execution_device = str(execution_device or "").strip().lower()
         try:
@@ -959,6 +962,9 @@ class ChatPanel(QWidget):
                 if self._runtime_recovery
                 else "Loading assistant..."
             )
+            if self._runtime_execution_device == "workstation":
+                title = "Connecting to workstation"
+                detail = "Checking the selected model on the server..."
             self.input_field.setPlaceholderText(placeholder)
             self.runtime_state_title.setText(title)
             self.runtime_state_detail.setText(detail)
@@ -970,7 +976,18 @@ class ChatPanel(QWidget):
         else:
             self._runtime_primary_action = "retry"
             title = "Assistant unavailable" if failed else "Assistant setup required"
+            remote = self._runtime_execution_device == "workstation"
+            retry = "Reconnect" if remote else "Retry local assistant"
+            self.retry_runtime_btn.setProperty("assistantFullLabel", retry)
+            self.retry_runtime_btn.setAccessibleName(retry)
+            self.retry_runtime_btn.setToolTip(
+                "Reconnect to the selected workstation."
+                if remote
+                else "Try to start the selected local model again."
+            )
             detail = self._plain_runtime_message(message)
+            if not detail and remote:
+                detail = "Check the server and selected model in Assistant Settings."
             if not detail:
                 detail = (
                     "The selected local model could not start. Review the assistant "
@@ -1017,20 +1034,26 @@ class ChatPanel(QWidget):
     def _publish_header_status(self) -> None:
         """Publish one compact header state derived from existing typed state."""
         if self._runtime_phase is AssistantRuntimePhase.LOADING:
-            status = "Local · Loading"
+            state = "Loading"
         elif self._runtime_phase is AssistantRuntimePhase.FAILED:
-            status = "Local · Error"
+            state = "Error"
         elif self._runtime_phase is AssistantRuntimePhase.READY:
             if self._turn_presentation.phase is ChatTurnPresentationPhase.WAITING:
-                status = "Local · Waiting"
+                state = "Waiting"
             elif self._turn_presentation.is_busy:
-                status = "Local · Working"
+                state = "Working"
             elif self._runtime_execution_device == "cpu":
-                status = "Local · CPU"
+                state = "CPU"
             else:
-                status = "Local · Ready"
+                state = "Ready"
         else:
-            status = "Local · Setup"
+            state = "Setup"
+        location = "Local"
+        if self._runtime_execution_device == "workstation":
+            location = "Workstation"
+            if self._runtime_model_id:
+                location += f" · {self._runtime_model_id}"
+        status = f"{location} · {state}"
         self._header_status_text = status
         self.header_status_changed.emit(status)
 

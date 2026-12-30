@@ -169,7 +169,7 @@ def inspect_model_status(
             config = LLMConfig.load_from_file() or LLMConfig(device="cpu")
             effective_request = replace(
                 request,
-                model_name=config.model_name,
+                model_name=config.local_model_name,
                 cache_dir=config.cache_dir,
                 device=str(config.device),
                 load_in_4bit=bool(config.load_in_4bit),

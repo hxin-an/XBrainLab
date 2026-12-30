@@ -11,7 +11,7 @@ from itertools import count
 from typing import Any
 
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtSignal, pyqtSlot
 
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.chat_contract import (
@@ -388,9 +388,21 @@ class AssistantRuntimeLifecycle(QObject):
             self._coordinator.clear_active_runtime(self._START_FAILURE_MESSAGE)
         self.cleanup_finished.emit(True, detail)
 
-    def load_config(self) -> LLMConfig:
-        """Load the persisted runtime configuration through one owner."""
-        return self._config_loader()
+    @staticmethod
+    def _local_startup_override(config: LLMConfig) -> bool:
+        app = QCoreApplication.instance()
+        return (
+            config.inference_mode == "workstation"
+            and app is not None
+            and app.property("assistant_startup_mode") == "local"
+        )
+
+    def load_config(self, *, for_launch: bool = True) -> LLMConfig:
+        """Keep a command-line launch override out of the stored profile."""
+        config = self._config_loader()
+        if for_launch and self._local_startup_override(config):
+            return config.for_local_model(config.local_model_name)
+        return config
 
     @staticmethod
     def needs_first_run(config: LLMConfig) -> bool:
@@ -419,6 +431,8 @@ class AssistantRuntimeLifecycle(QObject):
     def apply_first_run_choice(config: LLMConfig, choice: str) -> RuntimeSetupOutcome:
         """Persist a bounded inline setup choice through the lifecycle owner."""
         if str(choice or "").strip() in {"enable", "use_existing_cache"}:
+            if AssistantRuntimeLifecycle._local_startup_override(config):
+                return RuntimeSetupOutcome(RuntimeSetupAction.CONTINUE)
             previous_enabled = config.local_model_enabled
             previous_acknowledged = config.local_runtime_notice_acknowledged
             config.local_model_enabled = True
@@ -438,7 +452,6 @@ class AssistantRuntimeLifecycle(QObject):
         config: LLMConfig,
     ) -> RuntimeActivationResult:
         """Start or reconcile the active controller with persisted settings."""
-        self._action_confirmation = config.action_confirmation
         if self._diagnostic_only:
             return RuntimeActivationResult(
                 RuntimeActivationStatus.ALREADY_READY,
@@ -456,6 +469,18 @@ class AssistantRuntimeLifecycle(QObject):
                 RuntimeActivationStatus.BUSY, message=self._LOADING_MESSAGE
             )
         resolution = self.preview_launch(config)
+        launch_spec = resolution.launch_spec
+        # Only a local model has a stable identity without a URL and session key.
+        same_local = (
+            launch_spec is not None
+            and self.current.initialized
+            and launch_spec.backend_mode == "local"
+            and self.current.backend_mode == launch_spec.backend_mode
+            and self.current.model_id == launch_spec.model_id
+        )
+        if self.turn_in_flight and not same_local:
+            return self._busy_activation_result()
+        self._action_confirmation = config.action_confirmation
         if resolution.failure is not None:
             failure = resolution.failure
             self._activation_watchdog.stop()
@@ -470,18 +495,13 @@ class AssistantRuntimeLifecycle(QObject):
                 ),
             )
             return self._unavailable_result(failure)
-        launch_spec = resolution.launch_spec
         if launch_spec is None:  # pragma: no cover - resolution invariant
             raise RuntimeError("Assistant runtime resolution returned no outcome.")
 
         if not self._initialized or self._controller is None:
             return self._start_model(launch_spec)
 
-        if (
-            self.current.initialized
-            and self.current.backend_mode == launch_spec.backend_mode
-            and self.current.model_id == launch_spec.model_id
-        ):
+        if same_local:
             self._coordinator.restore_active_runtime()
             return RuntimeActivationResult(
                 RuntimeActivationStatus.ALREADY_READY,

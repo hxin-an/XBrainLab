@@ -24,6 +24,7 @@ from XBrainLab.llm.agent.turn import (
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
+    AssistantRuntimeLaunchResolver,
     AssistantRuntimeLaunchSpec,
 )
 from XBrainLab.ui.components.assistant_runtime_coordinator import (
@@ -166,8 +167,8 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
     worker.deleteLater()
 
 
-def test_replacement_save_failure_keeps_session_runtime_and_reports_warning(
-    qtbot, monkeypatch
+def test_replacement_cannot_overwrite_persisted_gui_preferences(
+    qtbot, monkeypatch, tmp_path
 ):
     worker = AgentWorker()
     spec = _launch_spec()
@@ -178,7 +179,16 @@ def test_replacement_save_failure_keeps_session_runtime_and_reports_warning(
     monkeypatch.setattr(
         worker_module, "LocalRuntimeProcessOwner", lambda _config: replacement
     )
-    monkeypatch.setattr(LLMConfig, "save_to_file", lambda _self: False)
+    from tests.model_cache import isolated_settings_paths
+
+    user, _ = isolated_settings_paths(tmp_path, monkeypatch)
+    saved = (
+        LLMConfig(local_runtime_notice_acknowledged=True)
+        .for_workstation("http://localhost:8000/v1", "example")
+        .for_local_model(spec.model_id)
+    )
+    assert saved.save_to_file()
+    before = user.read_bytes()
     errors = []
     snapshots = []
     worker.error.connect(errors.append)
@@ -187,9 +197,8 @@ def test_replacement_save_failure_keeps_session_runtime_and_reports_warning(
     worker.reinitialize_agent(spec)
     qtbot.waitUntil(lambda: worker.runtime_load_thread is None, timeout=1_000)
 
-    assert errors == [
-        "Model switched for this session, but the setting could not be saved."
-    ]
+    assert not errors
+    assert user.read_bytes() == before
     assert worker.engine is replacement
     assert snapshots[-1].phase is AssistantRuntimePhase.READY
     worker.shutdown()
@@ -407,7 +416,8 @@ def test_shutdown_of_owned_process_is_terminal_even_after_forced_cancel() -> Non
     assert worker.engine is None
 
 
-def test_timeout_escalation_is_correlated_and_requires_runtime_retry() -> None:
+@pytest.mark.parametrize("remote", [True, False])
+def test_timeout_is_correlated_and_requires_runtime_retry(remote) -> None:
     worker = AgentWorker()
     snapshots = []
     generation_errors = []
@@ -417,7 +427,14 @@ def test_timeout_escalation_is_correlated_and_requires_runtime_retry() -> None:
             (generation_id, message)
         )
     )
-    owner = _EscalatedOwner(_launch_spec().build_config())
+    if remote:
+        config = LLMConfig().for_workstation("http://localhost:8000/v1", "test/model")
+        worker._runtime_launch_spec = (
+            AssistantRuntimeLaunchResolver().resolve(config).launch_spec
+        )
+        owner = _ReadyOwner(config)
+    else:
+        owner = _EscalatedOwner(_launch_spec().build_config())
     running_thread = MagicMock()
     running_thread.isRunning.return_value = True
     running_thread.wait.return_value = True
@@ -428,14 +445,19 @@ def test_timeout_escalation_is_correlated_and_requires_runtime_retry() -> None:
 
     worker._on_timeout()
 
-    assert generation_errors == [
-        (57, "Error: Generation timed out (Local LLM is too slow).")
-    ]
+    expected = (
+        "Workstation unavailable. Check the server and connection, then reconnect."
+        if remote
+        else "Error: Generation timed out (Local LLM is too slow)."
+    )
+    assert generation_errors == [(57, expected)]
+    assert owner.closed
+    assert len(snapshots) == 1
     assert worker.generation_thread is None
     assert worker.engine is None
     assert snapshots[-1].phase is AssistantRuntimePhase.FAILED
     assert snapshots[-1].initialized is False
-    assert "retry" in snapshots[-1].error.lower()
+    assert ("reconnect" if remote else "retry") in snapshots[-1].error.lower()
 
 
 def test_owned_process_load_does_not_block_bounded_worker_shutdown(qtbot) -> None:
@@ -466,3 +488,27 @@ def test_owned_process_load_does_not_block_bounded_worker_shutdown(qtbot) -> Non
 
     assert worker.shutdown(wait_ms=100) is True
     assert shutdown_results == [False, True]
+
+
+def test_workstation_input_limit_keeps_connection_for_a_shorter_request():
+    from XBrainLab.chat_contract import LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
+    from XBrainLab.llm.agent.response_presentation import user_facing_generation_error
+
+    worker = AgentWorker()
+    config = LLMConfig().for_workstation("http://localhost:8000/v1", "test/model")
+    worker._runtime_launch_spec = (
+        AssistantRuntimeLaunchResolver().resolve(config).launch_spec
+    )
+    owner = _ReadyOwner(config)
+    worker.engine = cast(Any, owner)
+    worker._active_generation_id = 3
+    messages = []
+    worker.generation_error.connect(
+        lambda _id, message: messages.append(user_facing_generation_error(message))
+    )
+    worker._on_generation_error(3, LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE)
+    assert len(messages) == 1
+    assert "workstation" in messages[0] and "Shorten" in messages[0]
+    assert not owner.closed
+    worker.shutdown()
+    worker.deleteLater()

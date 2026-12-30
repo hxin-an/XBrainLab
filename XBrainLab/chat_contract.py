@@ -13,6 +13,13 @@ LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE = (
     "The current request is too long for the local model input limit. "
     "Shorten the request and try again."
 )
+WORKSTATION_INPUT_TOO_LONG_MESSAGE = (
+    "The request exceeds the workstation model's input limit. "
+    "Shorten the request and try again."
+)
+WORKSTATION_UNAVAILABLE_MESSAGE = (
+    "Workstation unavailable. Check the server and connection, then reconnect."
+)
 MAX_CHAT_MESSAGE_ID_LENGTH = 128
 
 

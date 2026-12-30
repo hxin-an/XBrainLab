@@ -1,4 +1,4 @@
-"""Local-only LLM configuration management.
+"""Assistant inference configuration.
 
 Defines the ``LLMConfig`` dataclass used by the product assistant runtime.
 Legacy remote selections from old settings are accepted only as migration
@@ -16,7 +16,7 @@ import warnings
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from XBrainLab.llm.core.model_catalog import (
     allowed_local_model_ids,
@@ -61,7 +61,7 @@ class LLMConfig:
     """Configuration for the LLM engine.
 
     Attributes:
-        model_name: HuggingFace model identifier for local inference.
+        model_name: Active model identifier for the selected provider.
         device: Compute device (``'cuda'`` or ``'cpu'``).
         max_new_tokens: Maximum number of tokens to generate.
         timeout: Generation timeout in seconds.
@@ -70,13 +70,14 @@ class LLMConfig:
         do_sample: Whether to use sampling (vs. greedy decoding).
         load_in_4bit: Enable 4-bit quantization for local models.
         cache_dir: Directory for caching downloaded model files.
-        inference_mode: Active backend mode. Product runtime normalizes every
-            value to ``'local'``.
-        active_mode: User-facing UI mode. Product runtime normalizes every
-            value to ``'local'``.
+        inference_mode: Local or workstation.
+        active_mode: Mirror of inference_mode for saved settings.
         local_model_enabled: Whether local model features are enabled.
 
     """
+
+    # Session credentials never follow a different settings file or URL.
+    _session_key: ClassVar[tuple[Path, str, str] | None] = None
 
     model_name: str = field(default_factory=default_local_model_id)
     # Powerful model for instruction following
@@ -98,15 +99,50 @@ class LLMConfig:
     local_model_enabled: bool = True  # Whether local model features are enabled
     local_runtime_notice_acknowledged: bool = False
     action_confirmation: ActionConfirmation = ActionConfirmation.STANDARD
+    workstation_url: str = "http://localhost:8000/v1"
+    workstation_api_key: str = field(default="", repr=False)
+    _local_selection: str = field(default_factory=default_local_model_id)
+    _remote_selection: str = ""
+
+    @property
+    def local_model_name(self) -> str:
+        return (
+            self._local_selection
+            if self.inference_mode == "workstation"
+            else self.model_name
+        )
+
+    @property
+    def workstation_model(self) -> str:
+        return (
+            self.model_name
+            if self.inference_mode == "workstation"
+            else self._remote_selection
+        )
+
+    def for_workstation(self, url: str, model_id: str, api_key: str = "") -> LLMConfig:
+        """Keep the last local selection separate from a validated server model."""
+        from .backends.workstation import normalize_url, validate_model_id
+
+        return replace(
+            self,
+            inference_mode="workstation",
+            model_name=validate_model_id(model_id),
+            _local_selection=self.local_model_name,
+            workstation_url=normalize_url(url),
+            workstation_api_key=api_key,
+        )
 
     def __post_init__(self) -> None:
-        """Migrate any remote runtime request to the local product runtime."""
+        """Migrate unsupported legacy providers to the local runtime."""
         self.normalize_local_runtime()
 
     def normalize_local_runtime(self) -> None:
-        """Normalize execution/UI modes to the only product runtime."""
-        self.inference_mode = "local"
-        self.active_mode = "local"
+        """Accept only the two product modes, never legacy cloud credentials."""
+        if self.inference_mode != "workstation":
+            self.inference_mode = "local"
+            self.workstation_api_key = ""
+        self.active_mode = self.inference_mode
         for legacy_attr in (
             "api_key",
             "base_url",
@@ -123,7 +159,13 @@ class LLMConfig:
         error = local_model_policy_error(model_id)
         if error is not None:
             raise ValueError(error)
-        return replace(self, model_name=model_id)
+        return replace(
+            self,
+            model_name=model_id,
+            inference_mode="local",
+            _remote_selection=self.workstation_model,
+            workstation_api_key="",
+        )
 
     def missing_local_runtime_packages(self) -> list[str]:
         """Return optional local-backend packages missing in this environment.
@@ -142,11 +184,13 @@ class LLMConfig:
 
     def local_cache_candidates(self, model_name: str | None = None) -> list[str]:
         """Return the supported cache layouts for a local Hugging Face model."""
-        return model_cache_candidates(self.cache_dir, model_name or self.model_name)
+        return model_cache_candidates(
+            self.cache_dir, model_name or self.local_model_name
+        )
 
     def has_local_model_cache(self, model_name: str | None = None) -> bool:
         """Return ``True`` only for a complete startup-usable model cache."""
-        repo_id = model_name or self.model_name
+        repo_id = model_name or self.local_model_name
         return model_cache_complete(self.cache_dir, repo_id)
 
     def local_backend_cpu_fallback_reason(self) -> str | None:
@@ -205,7 +249,9 @@ class LLMConfig:
         self, model_name: str | None = None, *, installed: bool | None = None
     ) -> _LocalBackendStatus:
         """Describe one inspection, reusing the cache observation if already made."""
-        problem = self._local_backend_problem(model_name or self.model_name, installed)
+        problem = self._local_backend_problem(
+            model_name or self.local_model_name, installed
+        )
         if problem is not None:
             return _LocalBackendStatus(False, problem)
 
@@ -226,13 +272,16 @@ class LLMConfig:
         Explicit-path and injected configs remain read-only. Product-default
         loads normalize retired selections before those configs reach callers.
         """
-        return local_model_policy_error(self.model_name)
+        return local_model_policy_error(self.local_model_name)
 
     def _normalize_unsupported_product_model(self) -> bool:
         """Select the product default when a persisted model was retired."""
-        if local_model_policy_error(self.model_name) is None:
+        if local_model_policy_error(self.local_model_name) is None:
             return False
-        self.model_name = self.default_local_model_id()
+        if self.inference_mode == "workstation":
+            self._local_selection = self.default_local_model_id()
+        else:
+            self.model_name = self.default_local_model_id()
         return True
 
     @staticmethod
@@ -273,21 +322,33 @@ class LLMConfig:
         if filepath is None:
             filepath = self._default_settings_path()
         target_path = Path(filepath)
-        data = {
+        mode = "workstation" if self.inference_mode == "workstation" else "local"
+        data: dict[str, object] = {
             "action_confirmation": self.action_confirmation.value,
             "local": {
-                "model_name": self.model_name,
+                "model_name": self.local_model_name,
                 "enabled": self.local_model_enabled,
                 "runtime_notice_acknowledged": (self.local_runtime_notice_acknowledged),
             },
-            "active_mode": "local",
-            "inference_mode": "local",
+            "active_mode": mode,
+            "inference_mode": mode,
             "generation": {
                 "temperature": self.temperature,
                 "top_p": self.top_p,
                 "max_new_tokens": self.max_new_tokens,
             },
         }
+        if self.workstation_model:
+            from .backends.workstation import normalize_url, validate_model_id
+
+            try:
+                data["workstation"] = {
+                    "url": normalize_url(self.workstation_url),
+                    "model": validate_model_id(self.workstation_model),
+                }
+            except ValueError:
+                if mode == "workstation":
+                    return False
         temporary_path: Path | None = None
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +365,13 @@ class LLMConfig:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary_path, target_path)
+            type(self)._session_key = (
+                (target_path, self.workstation_url, self.workstation_api_key)
+                if mode == "workstation"
+                and self.local_model_enabled
+                and self.workstation_api_key
+                else None
+            )
         except Exception as e:
             logging.getLogger(__name__).error("Error saving settings: %s", e)
             if temporary_path is not None:
@@ -340,7 +408,19 @@ class LLMConfig:
                     "runtime_notice_acknowledged",
                     False,
                 )
-            # Only local settings are copied. Remote modes and secrets are ignored.
+            # Only the per-user profile can authorize a network destination.
+            if filepath != Path(cls._legacy_settings_path()):
+                server = data.get("workstation")
+                if isinstance(server, dict):
+                    config.workstation_url = str(server.get("url") or "")
+                    config._remote_selection = str(server.get("model") or "")
+                if data.get("inference_mode") == "workstation":
+                    config._local_selection = config.model_name
+                    config.model_name = config._remote_selection
+                    config.active_mode = config.inference_mode = "workstation"
+                    key = cls._session_key
+                    if key and key[:2] == (filepath, config.workstation_url):
+                        config.workstation_api_key = key[2]
 
             if "generation" in data:
                 gen = data["generation"]

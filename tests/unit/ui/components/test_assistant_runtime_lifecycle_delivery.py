@@ -516,3 +516,25 @@ def test_same_model_uses_saved_confirmation_for_next_turn_only():
         )
     finally:
         lifecycle.close()
+
+
+def test_busy_switch_does_not_change_next_turn_confirmation():
+    dispatcher = RecordingDispatcher()
+    lifecycle, controller = _ready_lifecycle(dispatcher, resolver=_LaunchResolver())
+    try:
+        assert lifecycle.submit("Open settings.").accepted
+        [first] = dispatcher.turn_requests
+        other = LLMConfig(
+            model_name="test/other", action_confirmation=ActionConfirmation.NEVER
+        )
+        lifecycle.activate(other)
+        controller.turn_finished.emit(
+            AssistantTurnTerminal(first.correlation, "completed")
+        )
+        assert lifecycle.submit("Start training.").accepted
+        assert (
+            dispatcher.turn_requests[1].action_confirmation is first.action_confirmation
+        )
+        assert first.action_confirmation is not ActionConfirmation.NEVER
+    finally:
+        lifecycle.close()

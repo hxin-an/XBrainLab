@@ -1,8 +1,4 @@
-"""AI assistant settings dialog for the local-only runtime.
-
-Provides UI for managing approved local model downloads and generation
-parameters. Remote assistant runtimes are not part of the product path.
-"""
+"""Configure Assistant inference, local downloads and response preferences."""
 
 import weakref
 from itertools import count
@@ -15,6 +11,7 @@ from PyQt6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    pyqtSlot,
 )
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
@@ -24,6 +21,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -39,6 +37,7 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
 )
+from XBrainLab.llm.core.backends import workstation
 from XBrainLab.llm.core.config import ActionConfirmation, LLMConfig
 from XBrainLab.llm.core.downloader import (
     ModelDownloadFailureCode,
@@ -69,8 +68,10 @@ from XBrainLab.ui.components.modal_presentation import (
     show_alert,
 )
 from XBrainLab.ui.core.base_dialog import BaseDialog
+from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.styles.theme import Theme
 
+_DISCOVERY_TIMEOUT_MS = 8_000
 _RESPONSE_STYLE_PRESETS: dict[str, tuple[float, float]] = {
     "precise": (0.2, 0.8),
     "balanced": (0.7, 0.9),
@@ -113,6 +114,7 @@ _ASSISTANT_SETTINGS_STYLE = f"""
         border: none;
         font-size: 12px;
     }}
+    QLineEdit#AssistantConnectionField,
     QComboBox#AssistantModelCombo {{
         min-height: 34px;
         color: {Theme.TEXT_PRIMARY};
@@ -138,6 +140,7 @@ _ASSISTANT_SETTINGS_STYLE = f"""
         border: none;
         background: transparent;
     }}
+    QLineEdit#AssistantConnectionField:focus,
     QComboBox#AssistantModelCombo:focus,
     QDoubleSpinBox#AssistantExactValue:focus,
     QSpinBox#AssistantExactValue:focus {{
@@ -273,8 +276,16 @@ _ASSISTANT_SETTINGS_STYLE = f"""
 """
 
 
+def _discover_models(request: object, url: str, key: str) -> tuple[object, list[str]]:
+    """Keep server details and credentials out of worker diagnostics."""
+    try:
+        return request, workstation.list_models(url, key)
+    except Exception:
+        return request, []
+
+
 class ModelSettingsDialog(BaseDialog):
-    """Configure an approved local model and observe app-owned operations."""
+    """Configure the Assistant and observe app-owned operations."""
 
     def __init__(
         self,
@@ -313,6 +324,7 @@ class ModelSettingsDialog(BaseDialog):
         self._pending_inspection_request_id: int | None = None
         self._current_local_model_state: ModelStatusInspectionResult | None = None
         self._subscriptions: list[QMetaObject.Connection] = []
+        self._model_request: object | None = None
         self._assistant_runtime_snapshot: AssistantRuntimeSnapshot | None = None
 
         super().__init__(
@@ -325,6 +337,10 @@ class ModelSettingsDialog(BaseDialog):
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
         self._fit_timer.timeout.connect(self._fit_initial_content)
+        self._discovery_timer = QTimer(self)
+        self._discovery_timer.setSingleShot(True)
+        self._discovery_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._discovery_timer.timeout.connect(self._connection_timed_out)
 
         for signal, slot in (
             (download_lifecycle.progress, self.on_download_progress),
@@ -351,6 +367,10 @@ class ModelSettingsDialog(BaseDialog):
                 getattr(assistant_runtime, "runtime_snapshot_changed", None),
                 self._on_assistant_runtime_snapshot_changed,
             ),
+            (
+                getattr(assistant_runtime, "turn_finished", None),
+                self.update_validation_state,
+            ),
         ):
             if signal is not None:
                 self._subscriptions.append(signal.connect(slot))
@@ -361,7 +381,7 @@ class ModelSettingsDialog(BaseDialog):
         self._schedule_fit()
 
     def init_ui(self):
-        """Initialize the dialog UI with local model settings."""
+        """Keep response and lifecycle controls common to both modes."""
         self.setObjectName("AssistantSettingsDialog")
         self.setStyleSheet(f"{self.styleSheet()}\n{_ASSISTANT_SETTINGS_STYLE}")
         root_layout = QVBoxLayout(self)
@@ -392,9 +412,28 @@ class ModelSettingsDialog(BaseDialog):
 
         self.heading_label = QLabel("Assistant Settings")
         self.heading_label.setObjectName("AssistantSettingsHeading")
-        layout.addWidget(self.heading_label)
+        header = QHBoxLayout()
+        header.addWidget(self.heading_label)
+        header.addSpacing(24)
+        self.mode_control = AssistantSegmentedControl(
+            (("local", "Local"), ("workstation", "Workstation")),
+            descriptions={
+                "local": "Run the model on this device.",
+                "workstation": "Send Assistant prompts to your workstation.",
+            },
+        )
+        self.mode_control.setAccessibleName("Inference location")
+        self.mode_control.selection_changed.connect(self._on_mode_changed)
+        header.addWidget(self.mode_control, 1)
+        layout.addLayout(header)
 
-        self._add_model_controls(layout)
+        self.local_controls = QWidget()
+        local = QVBoxLayout(self.local_controls)
+        local.setContentsMargins(0, 0, 0, 0)
+        local.setSpacing(layout.spacing())
+        self._add_model_controls(local)
+        layout.addWidget(self.local_controls)
+        self._add_workstation_controls(layout)
         self._add_response_controls(layout)
         self._add_advanced_controls(layout)
         layout.addStretch()
@@ -481,6 +520,50 @@ class ModelSettingsDialog(BaseDialog):
         self.download_progress.setTextVisible(False)
         self.download_progress.setVisible(False)
         layout.addWidget(self.download_progress)
+
+    def _add_workstation_controls(self, layout: QVBoxLayout) -> None:
+        self.workstation_controls = QWidget()
+        form = QFormLayout(self.workstation_controls)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(18)
+        form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.workstation_url_input = QLineEdit()
+        self.workstation_key_input = QLineEdit()
+        self.workstation_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.workstation_key_input.setPlaceholderText("Optional · This session only")
+        self.workstation_model_combo = QComboBox()
+        self.workstation_model_combo.setObjectName("AssistantModelCombo")
+        self.workstation_model_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        for name, field in (
+            ("Server URL", self.workstation_url_input),
+            ("API Key", self.workstation_key_input),
+            ("Model", self.workstation_model_combo),
+        ):
+            if isinstance(field, QLineEdit):
+                field.setObjectName("AssistantConnectionField")
+            label = self._section_label(name)
+            label.setBuddy(field)
+            form.addRow(label, field)
+
+        status = self._action_row()
+        self.workstation_status_label = QLabel()
+        self.workstation_status_label.setWordWrap(True)
+        status.addWidget(self.workstation_status_label, 1)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setObjectName("AssistantModelAction")
+        self.connect_btn.setMinimumWidth(110)
+        self.connect_btn.clicked.connect(self._connect_workstation)
+        status.addWidget(self.connect_btn)
+        form.addRow(status)
+        layout.addWidget(self.workstation_controls)
+        self.workstation_url_input.textChanged.connect(self._forget_connection)
+        self.workstation_key_input.textChanged.connect(self._reset_connection)
+        self.workstation_model_combo.currentIndexChanged.connect(
+            self.update_validation_state
+        )
 
     def _add_response_controls(self, layout: QVBoxLayout) -> None:
         self.response_style_label = self._section_label("Response style")
@@ -815,10 +898,119 @@ class ModelSettingsDialog(BaseDialog):
 
     def _select_configured_model(self) -> None:
         with QSignalBlocker(self.local_model_combo):
-            index = self.local_model_combo.findData(self.config.model_name)
+            index = self.local_model_combo.findData(self.config.local_model_name)
             if index >= 0:
                 self.local_model_combo.setCurrentIndex(index)
         self._update_model_migration_notice()
+        self.mode_control.set_selected(self.config.inference_mode)
+        with (
+            QSignalBlocker(self.workstation_url_input),
+            QSignalBlocker(self.workstation_key_input),
+        ):
+            self.workstation_url_input.setText(self.config.workstation_url)
+            self.workstation_key_input.setText(self.config.workstation_api_key)
+        self._on_mode_changed()
+
+    def _using_workstation(self) -> bool:
+        return self.mode_control.selected_key() == "workstation"
+
+    def _on_mode_changed(self, selection: str | None = None) -> None:
+        remote = self._using_workstation()
+        # A second click on the active segment must preserve discovery results.
+        if selection and self.local_controls.isHidden() == remote:
+            return
+        self.workstation_controls.setVisible(remote)
+        for widget in (
+            self.local_controls,
+            self.runtime_group_label,
+            self.local_runtime_label,
+            self.check_runtime_btn,
+            self.local_resource_label,
+        ):
+            widget.setVisible(not remote)
+        self._reset_connection()
+        if selection and not remote:
+            self.check_local_model_status()
+
+    def _forget_connection(self) -> None:
+        # Reset edit history too. A key must never follow a URL edit.
+        with QSignalBlocker(self.workstation_key_input):
+            self.workstation_key_input.setText("")
+        self._reset_connection()
+
+    def _reset_connection(self) -> None:
+        self._discovery_timer.stop()
+        self._model_request = None
+        self.workstation_model_combo.clear()
+        saved = self.workstation_url_input.text() == self.config.workstation_url
+        previous = self.config.workstation_model if saved else ""
+        self.workstation_model_combo.setPlaceholderText(
+            previous or "Connect to list models"
+        )
+        self._connection_status("Not connected", Theme.TEXT_SECONDARY)
+
+    def _connection_status(self, message: str, color: str) -> None:
+        self.workstation_status_label.setText(message)
+        self._set_status_text_color(self.workstation_status_label, color)
+        self.update_validation_state()
+        self._schedule_fit()
+
+    def _connect_workstation(self) -> None:
+        self._reset_connection()
+        try:
+            url = workstation.normalize_url(self.workstation_url_input.text())
+        except ValueError:
+            self._connection_status(
+                "Check the server URL. Use HTTPS or a loopback HTTP address.",
+                Theme.LOG_ERROR,
+            )
+            return
+        self._model_request = object()
+        self._connection_status("Connecting…", Theme.TEXT_SECONDARY)
+        worker = PythonThreadWorker(
+            _discover_models,
+            self._model_request,
+            url,
+            self.workstation_key_input.text(),
+            name="Workstation model discovery",
+            daemon=True,
+        )
+        worker.signals.result.connect(self._on_models_received)
+        try:
+            self._discovery_timer.start(_DISCOVERY_TIMEOUT_MS)
+            worker.start()
+        except RuntimeError:
+            self._on_models_received((self._model_request, []))
+
+    def _connection_timed_out(self) -> None:
+        # DNS can outlive the HTTP deadline. Retire this request before retry.
+        self._model_request = None
+        self._connection_status("Connection timed out. Try again.", Theme.LOG_ERROR)
+
+    @pyqtSlot(object)
+    def _on_models_received(self, result: tuple[object, list[str]]) -> None:
+        request, models = result
+        if request is not self._model_request:
+            return
+        self._discovery_timer.stop()
+        self._model_request = None
+        if not models:
+            self._connection_status(
+                "Could not list models. Check the server URL and API key.",
+                Theme.LOG_ERROR,
+            )
+            return
+        combo = self.workstation_model_combo
+        combo.setPlaceholderText("Select a model")
+        combo.addItems(models)
+        index = 0 if len(models) == 1 else -1
+        if (
+            len(models) > 1
+            and self.workstation_url_input.text() == self.config.workstation_url
+        ):
+            index = combo.findText(self.config.workstation_model)
+        combo.setCurrentIndex(index)
+        self._connection_status("Connected", Theme.LOG_INFO)
 
     def load_state(self):
         """Load lightweight config state and defer cache/runtime inspection."""
@@ -937,6 +1129,7 @@ class ModelSettingsDialog(BaseDialog):
         if not isinstance(snapshot, AssistantRuntimeSnapshot):
             return
         self._assistant_runtime_snapshot = snapshot
+        self.update_validation_state()
         state = self._current_local_model_state
         if state is not None and state.request.model_name == self._selected_model_id():
             self._render_local_model_action(state)
@@ -947,6 +1140,9 @@ class ModelSettingsDialog(BaseDialog):
     def check_local_model_status(self, *_args):
         """Request one coherent status snapshot without blocking the GUI."""
         if not self._subscriptions or self._disabling:
+            return
+        if self._using_workstation():
+            self.update_validation_state()
             return
         request = ModelStatusInspectionRequest(
             request_id=next(self._inspection_ids),
@@ -981,8 +1177,8 @@ class ModelSettingsDialog(BaseDialog):
         if self._persisted_config_pending and result.resolved_config is not None:
             self.config = result.resolved_config
             self.config.normalize_local_runtime()
-            self._apply_config_to_controls()
             self._persisted_config_pending = False
+            self._apply_config_to_controls()
         if result.request.model_name != self._selected_model_id():
             return
         self._pending_inspection_request_id = None
@@ -1248,6 +1444,7 @@ class ModelSettingsDialog(BaseDialog):
             self._style_property(self.model_status_dot, "statusTone", "error")
             self.local_action_btn.setText("Retry")
             self.download_progress.setVisible(False)
+            self.update_validation_state()
             self._schedule_fit()
         else:
             self.check_local_model_status()
@@ -1281,8 +1478,24 @@ class ModelSettingsDialog(BaseDialog):
                 message=result.public_message,
             )
 
+    def _runtime_busy(self) -> bool:
+        """Recheck the owner even when a turn began after the last render."""
+        runtime = getattr(self.agent_manager, "assistant_runtime", None)
+        state = getattr(runtime, "state", AssistantRuntimeLifecycleState.OPEN)
+        snapshot = getattr(runtime, "current", None)
+        return (
+            self._assistant_is_restarting()
+            or state is not AssistantRuntimeLifecycleState.OPEN
+            or getattr(runtime, "turn_in_flight", False) is True
+            # A timed-out load retains ownership until a terminal worker reply.
+            or getattr(runtime, "expected_activation_id", None) is not None
+            or getattr(snapshot, "phase", None) is AssistantRuntimePhase.LOADING
+        )
+
     def update_validation_state(self):
-        """Require one ready local runtime for Save or Enable."""
+        """Require readiness for the selected mode before Save or Enable."""
+        if not self._subscriptions:
+            return
         model_name = self._selected_model_id()
         state = self._current_local_model_state
         runtime_ready = (
@@ -1307,7 +1520,17 @@ class ModelSettingsDialog(BaseDialog):
             or self._persisted_config_pending
         )
         enabled = available and bool(self.config.local_model_enabled)
-        self.btn_activate.setEnabled(available and runtime_ready)
+        self.mode_control.setEnabled(available)
+        self.workstation_controls.setEnabled(available)
+        self.connect_btn.setEnabled(self._model_request is None)
+        self.workstation_model_combo.setEnabled(
+            self.workstation_model_combo.count() > 0
+        )
+        if self._using_workstation():
+            runtime_ready = self.workstation_model_combo.currentIndex() >= 0
+        self.btn_activate.setEnabled(
+            available and runtime_ready and not self._runtime_busy()
+        )
         self.disable_assistant_btn.setEnabled(enabled)
         self.disable_assistant_btn.setText(
             "Disabling…" if self._disabling else "Disable"
@@ -1379,10 +1602,7 @@ class ModelSettingsDialog(BaseDialog):
             self._render_local_model_action(self._current_local_model_state)
         self._schedule_fit()
 
-    def on_activate_clicked(self):
-        """Save settings, persist configuration, and accept the dialog."""
-        if self._disabling or self._persisted_config_pending:
-            return
+    def _local_candidate(self) -> LLMConfig | None:
         model_id = self._selected_model_id()
         state = self._current_local_model_state
         if state is None or state.request.model_name != model_id:
@@ -1396,7 +1616,7 @@ class ModelSettingsDialog(BaseDialog):
                 ),
             )
             self.check_local_model_status()
-            return
+            return None
 
         if not state.installed or not state.runtime_ready:
             show_alert(
@@ -1405,11 +1625,33 @@ class ModelSettingsDialog(BaseDialog):
                 title="Local Runtime Unavailable",
                 message=state.runtime_message,
             )
-            return
+            return None
 
         candidate = self.config.for_local_model(model_id)
-        candidate.local_model_enabled = True
         candidate.local_runtime_notice_acknowledged = True
+        return candidate
+
+    def on_activate_clicked(self):
+        """Save settings, persist configuration, and accept the dialog."""
+        if not self._subscriptions or self._disabling or self._persisted_config_pending:
+            return
+        if self._runtime_busy() or self.is_downloading:
+            self.update_validation_state()
+            return
+        candidate: LLMConfig | None
+        if self._using_workstation():
+            if not self.btn_activate.isEnabled():
+                return
+            candidate = self.config.for_workstation(
+                self.workstation_url_input.text(),
+                self.workstation_model_combo.currentText(),
+                self.workstation_key_input.text(),
+            )
+        else:
+            candidate = self._local_candidate()
+            if candidate is None:
+                return
+        candidate.local_model_enabled = True
         candidate.action_confirmation = ActionConfirmation(
             self.action_confirmation_control.selected_key()
             or ActionConfirmation.STANDARD
@@ -1440,6 +1682,10 @@ class ModelSettingsDialog(BaseDialog):
             title="Disable Assistant",
             text=(
                 "Disable Assistant and unload the local model?\n\n"
+                if self.config.inference_mode == "local"
+                else "Disable Assistant and disconnect from the workstation?\n\n"
+            )
+            + (
                 "The model cache, response settings, and EEG workflow will be kept. "
                 "The current Assistant conversation will be cleared."
             ),
@@ -1497,6 +1743,8 @@ class ModelSettingsDialog(BaseDialog):
         self._disabling = False
         if ok:
             self.config.local_model_enabled = False
+            self.config.workstation_api_key = ""
+            self._forget_connection()
             self.save_error_label.clear()
             self.save_error_label.setVisible(False)
         else:
@@ -1528,6 +1776,10 @@ class ModelSettingsDialog(BaseDialog):
         """Disconnect exactly the signals this dialog subscribed to."""
         if not self._subscriptions:
             return
+        self._discovery_timer.stop()
+        self._model_request = None
+        with QSignalBlocker(self.workstation_key_input):
+            self.workstation_key_input.setText("")
         for connection in self._subscriptions:
             QObject.disconnect(connection)
         self._subscriptions.clear()
@@ -1536,5 +1788,5 @@ class ModelSettingsDialog(BaseDialog):
             self.download_lifecycle.request_cancel()
 
     def get_result(self):
-        """Return the configured local assistant settings."""
+        """Return the configured Assistant settings."""
         return self.config

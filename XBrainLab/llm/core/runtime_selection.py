@@ -1,10 +1,12 @@
-"""Single policy owner for local Assistant runtime launch selection."""
+"""Single policy owner for Assistant runtime launch selection."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
 
+from XBrainLab.chat_contract import WORKSTATION_UNAVAILABLE_MESSAGE
+from XBrainLab.llm.core.backends.workstation import normalize_url, validate_model_id
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import local_model_policy_error
 
@@ -13,6 +15,7 @@ class AssistantRuntimeBackend(str, Enum):
     """Backends supported by the product Assistant runtime."""
 
     LOCAL = "local"
+    WORKSTATION = "workstation"
 
 
 class AssistantRuntimeSelectionOutcome(str, Enum):
@@ -53,12 +56,16 @@ class AssistantRuntimeSettingsSnapshot:
     load_in_4bit: bool
     cache_dir: str
     local_model_enabled: bool
+    workstation_url: str = ""
+    workstation_api_key: str = field(default="", repr=False)
 
     @classmethod
     def from_config(cls, config: LLMConfig) -> AssistantRuntimeSettingsSnapshot:
         """Freeze settings needed to construct the selected runtime."""
         return cls(
-            device=str(config.device),
+            device="workstation"
+            if config.inference_mode == "workstation"
+            else str(config.device),
             max_new_tokens=int(config.max_new_tokens),
             timeout=int(config.timeout),
             temperature=float(config.temperature),
@@ -67,6 +74,12 @@ class AssistantRuntimeSettingsSnapshot:
             load_in_4bit=bool(config.load_in_4bit),
             cache_dir=str(config.cache_dir),
             local_model_enabled=bool(config.local_model_enabled),
+            workstation_url=config.workstation_url
+            if config.inference_mode == "workstation"
+            else "",
+            workstation_api_key=config.workstation_api_key
+            if config.inference_mode == "workstation"
+            else "",
         )
 
     def build_config(self, model_id: str) -> LLMConfig:
@@ -81,8 +94,9 @@ class AssistantRuntimeSettingsSnapshot:
             do_sample=self.do_sample,
             load_in_4bit=self.load_in_4bit,
             cache_dir=self.cache_dir,
-            inference_mode=AssistantRuntimeBackend.LOCAL.value,
-            active_mode=AssistantRuntimeBackend.LOCAL.value,
+            inference_mode="workstation" if self.workstation_url else "local",
+            workstation_url=self.workstation_url,
+            workstation_api_key=self.workstation_api_key,
             local_model_enabled=self.local_model_enabled,
         )
 
@@ -156,12 +170,45 @@ class AssistantRuntimeLaunchResolver:
             config.model_name if requested_model_id is None else requested_model_id
         ).strip()
 
-        if backend_id.lower() != AssistantRuntimeBackend.LOCAL.value:
+        if backend_id == "workstation" and config.inference_mode == "workstation":
+            try:
+                normalize_url(config.workstation_url)
+                validate_model_id(model_id)
+            except ValueError:
+                return self._failure(
+                    AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE,
+                    WORKSTATION_UNAVAILABLE_MESSAGE,
+                    backend_id=backend_id,
+                    model_id="",
+                )
+            if not config.local_model_enabled:
+                return self._failure(
+                    AssistantRuntimeSelectionFailureCode.RUNTIME_DISABLED,
+                    "Assistant is disabled. Enable it in Assistant Settings.",
+                    backend_id=backend_id,
+                    model_id=model_id,
+                )
+            return AssistantRuntimeLaunchResolution(
+                launch_spec=AssistantRuntimeLaunchSpec(
+                    backend=AssistantRuntimeBackend.WORKSTATION,
+                    requested_backend_id=backend_id,
+                    requested_model_id=model_id,
+                    model_id=model_id,
+                    outcome=AssistantRuntimeSelectionOutcome.EXACT,
+                    selection_detail="Workstation",
+                    settings=AssistantRuntimeSettingsSnapshot.from_config(config),
+                )
+            )
+
+        if (
+            backend_id.lower() != AssistantRuntimeBackend.LOCAL.value
+            or config.inference_mode == "workstation"
+        ):
             return self._failure(
                 AssistantRuntimeSelectionFailureCode.UNKNOWN_BACKEND,
                 (
                     f"Unknown assistant backend {backend_id!r}. "
-                    "The product runtime supports only 'local'."
+                    "Choose Local or Workstation in Assistant Settings."
                 ),
                 backend_id=backend_id,
                 model_id=model_id,
