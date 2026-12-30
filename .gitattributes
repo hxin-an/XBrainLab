@@ -7,3 +7,5 @@ XBrainLab/llm/rag/data/gold_set.json text eol=lf
 # These two files have byte budgets checked on the working tree.
 /AGENTS.md text eol=lf
 /.agents/README.md text eol=lf
+
+workstation/*.sh text eol=lf

@@ -1,11 +1,12 @@
-"""Local-only LLM engine facade.
+"""Assistant generation engine.
 
-Owns one local HuggingFace backend for loading and generating text. Product
+Owns one backend for loading and generating text. Product
 model changes replace the surrounding runtime process, not an in-engine cache.
 """
 
 import logging
 from collections.abc import Callable
+from threading import Event
 from typing import Any
 
 from XBrainLab.llm.tools.result_contract import safe_unexpected_failure
@@ -19,7 +20,7 @@ logger = logging.getLogger("XBrainLab.LLM")
 class LLMEngine:
     """Core engine for handling LLM loading and inference.
 
-    Lazily creates one ``LocalBackend``. Physical ownership survives failed
+    Lazily creates one backend. Physical ownership survives failed
     cleanup independently of readiness to generate.
 
     Attributes:
@@ -47,7 +48,7 @@ class LLMEngine:
         self.active_backend: Any | None = None
 
         logger.info(
-            "Initializing local-only LLMEngine with requested mode: %s",
+            "Initializing LLMEngine with requested mode: %s",
             self.config.inference_mode,
         )
 
@@ -56,13 +57,20 @@ class LLMEngine:
         if self.active_backend is not None:
             return
         if self._backend is not None:
-            raise RuntimeError(
-                "Local backend cleanup is incomplete; retry close first."
-            )
+            raise RuntimeError("Backend cleanup is incomplete; retry close first.")
 
-        from .backends.local import LocalBackend
+        if self._backend_factory is not None:
+            backend = self._backend_factory(self.config)
+        elif self.config.inference_mode == "workstation":
+            from .backends.workstation import WorkstationBackend
 
-        backend = (self._backend_factory or LocalBackend)(self.config)
+            backend = WorkstationBackend(self.config)
+        elif self.config.inference_mode in {"local", "api"}:
+            from .backends.local import LocalBackend
+
+            backend = LocalBackend(self.config)
+        else:
+            raise ValueError("Unknown inference mode.")
         self._backend = backend
         try:
             backend.load()
@@ -70,7 +78,7 @@ class LLMEngine:
             self.close()
             raise
         self.active_backend = backend
-        logger.info("Local backend loaded.")
+        logger.info("Assistant backend loaded.")
 
     def close(self) -> bool:
         """Retire readiness, retaining the exact backend until unload succeeds."""
@@ -97,6 +105,7 @@ class LLMEngine:
         messages: list,
         *,
         profile: GenerationProfile,
+        cancel_requested: Event | None = None,
     ):
         """Generates a response in a streaming fashion.
 
@@ -104,6 +113,7 @@ class LLMEngine:
             messages: List of message dicts with ``role`` and ``content``
                 keys.
             profile: Decoding behavior selected by the response contract.
+            cancel_requested: Per-turn stop signal shared with the transport.
 
         Yields:
             Text chunks from the active backend.
@@ -121,7 +131,12 @@ class LLMEngine:
             temperature=self.config.temperature,
             top_p=self.config.top_p,
         )
-        yield from self.active_backend.generate_stream(messages, options=options)
+        if self.config.inference_mode == "workstation":
+            yield from self.active_backend.generate_stream(
+                messages, options=options, cancel_requested=cancel_requested
+            )
+        else:
+            yield from self.active_backend.generate_stream(messages, options=options)
 
     def cancel_generation(self, wait_timeout: float = 0.25) -> bool:
         """Cancel generation even when failed cleanup has retired readiness."""

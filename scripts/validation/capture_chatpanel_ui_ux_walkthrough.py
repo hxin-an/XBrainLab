@@ -1859,6 +1859,8 @@ def _settings_checks(
 ) -> dict[str, bool]:
     advanced = state == "advanced"
     enabled = state != "disabled"
+    # A ready cache does not release an in-flight model activation.
+    can_apply = expected_status == "Ready" and state != "runtime-loading"
     primary_action = "Save Changes" if enabled else "Enable Assistant"
     exact_fields = (dialog.temperature_spin, dialog.top_p_spin, dialog.max_tokens_spin)
     body_viewport = dialog.settings_body_scroll.viewport()
@@ -1910,7 +1912,7 @@ def _settings_checks(
         ),
         "save_state_matches": (
             dialog.btn_activate.objectName() == "AssistantPrimaryButton"
-            and dialog.btn_activate.isEnabled() is (expected_status == "Ready")
+            and dialog.btn_activate.isEnabled() is can_apply
         ),
         "advanced_visibility_matches": (
             dialog.advanced_content.isVisibleTo(dialog) is advanced

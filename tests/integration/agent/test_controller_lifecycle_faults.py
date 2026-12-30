@@ -59,7 +59,9 @@ class _InMemoryEngine:
     def load_model(self) -> None:
         self.active_backend = self
 
-    def generate_stream(self, _messages: list[dict[str, Any]], *, profile: Any):
+    def generate_stream(
+        self, _messages: list[dict[str, Any]], *, profile: Any, is_cancelled=None
+    ):
         del profile
         yield (
             '{"tool_name":"respond_to_user","parameters":'
@@ -197,7 +199,7 @@ def test_preprocess_generation_keeps_gui_responsive_until_real_terminal(
         manager, "_open_assistant_panel_target", lambda _target, **_options: True
     )
 
-    def generate_bandpass(self, messages, *, profile):
+    def generate_bandpass(self, messages, *, profile, is_cancelled=None):
         del self, profile, messages
         yield json.dumps(
             {
@@ -283,7 +285,7 @@ def test_moved_controller_stop_and_late_generation_cannot_finish_next_turn(
     responses = []
     invocations = []
 
-    def controlled_generation(self, messages, *, profile):
+    def controlled_generation(self, messages, *, profile, is_cancelled=None):
         del self, messages, profile
         index = len(invocations)
         invocations.append(index)
@@ -809,12 +811,14 @@ def test_worker_dispatch_setup_and_model_faults_release_manager_turns(
     original_generate_stream = _InMemoryEngine.generate_stream
     model_invocations = 0
 
-    def _fail_first_model_invocation(self, messages, *, profile):
+    def _fail_first_model_invocation(self, messages, *, profile, is_cancelled=None):
         nonlocal model_invocations
         model_invocations += 1
         if model_invocations == 1:
             raise RuntimeError("fault injection: model invocation failed")
-        yield from original_generate_stream(self, messages, profile=profile)
+        yield from original_generate_stream(
+            self, messages, profile=profile, is_cancelled=is_cancelled
+        )
 
     monkeypatch.setattr(
         worker_module,

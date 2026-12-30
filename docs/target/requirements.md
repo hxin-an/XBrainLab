@@ -81,15 +81,11 @@ XBrainLab 本體應至少覆蓋以下 workflow 能力：
 - saliency / topomap / spectrogram 類結果要能標示前置條件，例如是否需要訓練結果、montage、channel info。
 - 視覺化失敗時要能說明缺哪個狀態或資料。
 
-### Local-first / local-only assistant
+### Assistant 推論位置
 
-- assistant product runtime 已 local-only，不以 Gemini / remote API 作為產品 execution path。
-- 本地模型、模型 cache、GPU / CPU fallback、timeout、stop generation 必須可驗證。
-- remote backend modules 已從 product package 移除；`api` / `gemini` legacy selection 必須
-  migrate local 或 fail closed，不可 instantiate remote backend。
-- `openai` / `google-genai` 已不再是專案 dependency；remote backend 的歷史只由 Git
-  history 保存，且 product code 不可 import。
-- 真 local LLM 長時間 ChatPanel walkthrough 仍未完成，不能用 standalone runtime smoke 取代。
+- 預設 Local。Workstation 僅將模型文字輸入送往明確選定的伺服器，操作能力與執行仍由桌面擁有。
+- 本機模型、工作站連線、停止、逾時與切換須可驗證。切換不成功不可沿用另一個目的地。
+- 舊 `api` / `gemini` 不授權遠端推論。維持不依賴 `openai` 或 `google-genai` SDK。
 
 ### 同一套 workflow 能力面
 
@@ -117,7 +113,7 @@ XBrainLab 本體應至少覆蓋以下 workflow 能力：
 - 評分工具應能跑固定 benchmark cases，輸出可重跑的 report / artifact。
 - tool-call 準確率至少要拆成 intent mapping、tool selection、parameter correctness、state transition、error recovery。
 - 每個 agent / EEG workflow claim 最後都應對到 command、test、artifact、experiment、score report 或明確限制。
-- 舊 Gemini/API benchmark 只能作歷史參考；新的 thesis evaluation 應對齊 local-only runtime 和新的 command surface。
+- 舊 Gemini/API benchmark 只能作歷史參考；新的 thesis evaluation 應記錄所用 runtime 和新的 command surface。
 
 ## 非目標
 

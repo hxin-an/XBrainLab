@@ -13,6 +13,7 @@ XBrainLab 是本機 EEG 分析桌面工具，涵蓋匯入、前處理、切分�
 ```
 
 這是原始碼安裝流程。安裝前請確認[空間、相依套件與本機模型需求](docs/developer/local-setup.md)。
+若 Assistant 改由工作站推論，請執行 `.\setup-windows.cmd -Workstation`，並依[工作站說明](workstation/README.md)啟動服務。
 完成後從同一目錄啟動
 
 ```powershell

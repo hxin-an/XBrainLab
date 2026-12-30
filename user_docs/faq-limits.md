@@ -14,8 +14,8 @@ general-purpose Windows installer.
 ### Does the Assistant need to be enabled?
 
 No. Import, preprocessing, epoching, training, evaluation, and visualization remain
-available through the desktop UI. The Assistant is optional and uses a local model when
-enabled.
+available through the desktop UI. The Assistant is optional and can run a local model or use a
+[workstation](assistant.md#use-a-workstation).
 
 ### Does local processing guarantee privacy?
 
@@ -70,7 +70,7 @@ channel order, montage, scaling, method stability, and display normalization.
 
 ### Can the Assistant make research decisions for me?
 
-No. It can answer questions and request supported actions, but the local model can
+No. It can answer questions and request supported actions, but the model can
 misunderstand an instruction. Labels, preprocessing, splits, settings, metrics, and
 saliency still require human review.
 

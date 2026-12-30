@@ -7,6 +7,7 @@ from weakref import ref
 
 from PyQt6 import sip
 from PyQt6.QtCore import (
+    QCoreApplication,
     QObject,
     QSignalBlocker,
     Qt,
@@ -389,7 +390,7 @@ class AgentManager(QObject):
         if action == "open_settings":
             self.open_settings_dialog()
             return
-        config = self._assistant_runtime.load_config()
+        config = self._assistant_runtime.load_config(for_launch=False)
         outcome = self._assistant_runtime.apply_first_run_choice(config, "enable")
         if outcome.action is RuntimeSetupAction.STOP:
             self._show_runtime_unavailable(outcome.message)
@@ -451,7 +452,7 @@ class AgentManager(QObject):
             self._show_runtime_unavailable(activation.message)
 
     def open_settings_dialog(self):
-        """Open settings and apply an accepted local runtime selection."""
+        """An explicit settings choice supersedes the command-line startup mode."""
         # Pass self to allow the dialog to request model unloading/switching
         dialog = ModelSettingsDialog(
             self.main_window,
@@ -461,6 +462,9 @@ class AgentManager(QObject):
         if not dialog.exec():
             return
 
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.setProperty("assistant_startup_mode", None)
         activation = self._assistant_runtime.activate_persisted()
         self._present_runtime_activation(activation)
         if (
@@ -1054,6 +1058,11 @@ class AgentManager(QObject):
                 if snapshot.execution_device
                 else {}
             )
+            if snapshot.backend_mode == "workstation":
+                runtime_kwargs = {
+                    "execution_device": "workstation",
+                    "model_id": snapshot.model_id,
+                }
             self.chat_panel.set_runtime_state(
                 snapshot.phase.value,
                 safe_error,

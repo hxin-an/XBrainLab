@@ -1,7 +1,7 @@
 # Getting started
 
 This guide takes you from a source checkout to a reviewed EEG import. You do not need
-the local Assistant to use the EEG workflow.
+the Assistant to use the EEG workflow.
 
 ## Before you begin
 
@@ -23,7 +23,8 @@ From the repository root:
 poetry install
 ```
 
-Install the optional local Assistant runtime only if you plan to use it:
+For [workstation inference](assistant.md#use-a-workstation), see the Windows setup option.
+For a manual installation with Assistant dependencies, run
 
 ```bash
 poetry install --with llm

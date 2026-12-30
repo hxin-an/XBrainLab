@@ -498,7 +498,7 @@ print(json.dumps({
         ):
             raise SetupError(
                 "CUDA 13.0 was installed but the GPU is unavailable. Update the "
-                "NVIDIA driver or rerun setup-windows.cmd -Cpu."
+                "NVIDIA driver or add -Cpu to your setup command."
             )
     elif payload.get("cuda_available") is not False:
         raise SetupError("The CPU environment unexpectedly exposed CUDA.")
@@ -534,24 +534,35 @@ def _build_plan(
     environment: EnvironmentState,
     poetry: Path | None,
     poetry_home: Path,
-    model_id: str,
+    model_id: str | None,
     model_cache: Path,
 ) -> dict[str, Any]:
-    spec = local_model_spec(model_id)
-    if spec is None:
-        raise SetupError(f"Unsupported local model selection: {model_id}.")
-    model_plan = plan_model_download(model_id, str(model_cache))
-    if not model_plan.ok:
-        raise SetupError(model_plan.message)
+    model = None
+    generation_bytes = 0
+    if model_id is not None:
+        spec = local_model_spec(model_id)
+        if spec is None:
+            raise SetupError(f"Unsupported local model selection: {model_id}.")
+        model_plan = plan_model_download(model_id, str(model_cache))
+        if not model_plan.ok:
+            raise SetupError(model_plan.message)
+        generation_bytes = model_plan.estimated_download_bytes
+        model = {
+            "id": model_id,
+            "revision": spec.revision,
+            "provider": spec.provider,
+            "license": spec.license,
+            "estimated_download_gb": spec.estimated_download_gb,
+            "download_required": generation_bytes > 0,
+            "cache": str(model_cache),
+        }
     rag_cache = UserPaths().rag / "models"
     rag_plan = plan_model_download(RAG_EMBEDDING_SPEC.repo_id, str(rag_cache))
     if not rag_plan.ok:
         raise SetupError(rag_plan.message)
     _check_combined_cache_budget(
         model_cache,
-        pending_download_bytes=(
-            model_plan.estimated_download_bytes + rag_plan.estimated_download_bytes
-        ),
+        pending_download_bytes=generation_bytes + rag_plan.estimated_download_bytes,
     )
     if environment.status != "valid":
         free_bytes = shutil.disk_usage(repo_root).free
@@ -575,15 +586,7 @@ def _build_plan(
             "status": environment.status,
             "action": environment.detail,
         },
-        "model": {
-            "id": model_id,
-            "revision": spec.revision,
-            "provider": spec.provider,
-            "license": spec.license,
-            "estimated_download_gb": spec.estimated_download_gb,
-            "download_required": model_plan.estimated_download_bytes > 0,
-            "cache": str(model_cache),
-        },
+        "model": model,
         "rag": {
             "id": RAG_EMBEDDING_SPEC.repo_id,
             "revision": RAG_EMBEDDING_SPEC.revision,
@@ -609,13 +612,17 @@ def _print_plan(plan: dict[str, Any]) -> None:
     print(f"  Poetry:      {poetry['action']} (version {poetry['version']})")
     print(f"  Environment: {environment['path']}")
     print(f"               {environment['action']}")
-    print(f"  Model:       {model['id']}")
-    print(f"               revision {model['revision']}")
-    print(
-        f"               {model['provider']} / {model['license']} / "
-        f"up to {model['estimated_download_gb']:.2f} GB"
-    )
-    print(f"  Model cache: {model['cache']}")
+    if model is None:
+        print("  Workstation: Skip the local generation model.")
+        print("               Select Workstation in Assistant Settings after launch.")
+    else:
+        print(f"  Model:       {model['id']}")
+        print(f"               revision {model['revision']}")
+        print(
+            f"               {model['provider']} / {model['license']} / "
+            f"up to {model['estimated_download_gb']:.2f} GB"
+        )
+        print(f"  Model cache: {model['cache']}")
     rag = plan["rag"]
     print(f"  RAG:         {rag['id']} (revision {rag['revision']})")
     print(f"  Source:      {rag['source']} / {rag['license']}")
@@ -630,6 +637,8 @@ def _print_plan(plan: dict[str, Any]) -> None:
     )
     print("Interrupted downloads are retained for retry; no existing cache is deleted.")
     print("\nDependency downloads and the .venv may require several additional GB.")
+    if model is None:
+        return
     if model["download_required"]:
         print("The selected model is not complete in the cache and will be downloaded.")
     else:
@@ -671,7 +680,7 @@ def _setup_environment(
     poetry: Path | None,
     poetry_home: Path,
     poetry_cache: Path,
-    model_id: str,
+    model_id: str | None,
     model_cache: Path,
     compute: ComputePlan,
     no_launch: bool,
@@ -692,7 +701,7 @@ def _setup_environment(
     setup_env["POETRY_INSTALLER_RE_RESOLVE"] = "true"
     setup_env["XBRAINLAB_MODEL_CACHE_DIR"] = str(model_cache)
 
-    steps = (
+    steps: tuple[tuple[str, Sequence[str | Path]], ...] = (
         (
             "Configure repository-local environment",
             [poetry, "config", "virtualenvs.in-project", "true", "--local"],
@@ -727,19 +736,20 @@ def _setup_environment(
         f"{runtime['torch']}, CUDA available={runtime['cuda_available']}"
     )
 
-    _run(
-        [
-            environment_python,
-            Path(__file__).resolve(),
-            "--download-model",
-            model_id,
-            "--cache-dir",
-            model_cache,
-        ],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Prepare local Assistant model",
-    )
+    if model_id is not None:
+        _run(
+            [
+                environment_python,
+                Path(__file__).resolve(),
+                "--download-model",
+                model_id,
+                "--cache-dir",
+                model_cache,
+            ],
+            cwd=repo_root,
+            env=setup_env,
+            stage="Prepare local Assistant model",
+        )
     rag_plan = plan_model_download(
         RAG_EMBEDDING_SPEC.repo_id, str(UserPaths().rag / "models")
     )
@@ -758,12 +768,13 @@ def _setup_environment(
 
     print("\nXBrainLab setup is complete.")
     LOGGER.info("setup complete")
+    launch_args = ["--model", "local"] if model_id is not None else []
     if no_launch:
-        print("Launch later with: .\\.venv\\Scripts\\python.exe run.py --model local")
+        print("Launch later with: .\\.venv\\Scripts\\python.exe run.py", *launch_args)
         return
 
     _run(
-        [environment_python, repo_root / "run.py", "--model", "local"],
+        [environment_python, repo_root / "run.py", *launch_args],
         cwd=repo_root,
         env=setup_env,
         stage="Launch XBrainLab",
@@ -778,6 +789,11 @@ def _argument_parser() -> argparse.ArgumentParser:
         "--cpu",
         action="store_true",
         help="Use official CPU PyTorch wheels even when a compatible GPU exists.",
+    )
+    parser.add_argument(
+        "--workstation",
+        action="store_true",
+        help="Prepare local RAG for Workstation without a local generation model.",
     )
     parser.add_argument(
         "--yes",
@@ -871,6 +887,9 @@ def _run_internal_model_download(model_id: str, cache_dir: str | None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _argument_parser().parse_args(argv)
+    retry = (
+        "setup-windows.cmd -Workstation" if args.workstation else "your setup command"
+    )
     try:
         _validate_bootstrap_python()
         _validate_checkout(REPO_ROOT)
@@ -893,7 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         poetry_home = paths.data / "tools" / f"poetry-{POETRY_VERSION}"
         poetry_cache = paths.cache / "poetry"
         model_cache = paths.models
-        model_id = select_model_id(paths.settings)
+        model_id = None if args.workstation else select_model_id(paths.settings)
         poetry = _resolve_poetry(poetry_home, REPO_ROOT)
         plan = _build_plan(
             repo_root=REPO_ROOT,
@@ -939,16 +958,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except SetupError as exc:
         print(f"\nSetup error: {exc}", file=sys.stderr)
-        print(
-            "Fix the reported issue, then run setup-windows.cmd again.", file=sys.stderr
-        )
+        print(f"Fix the reported issue, then run {retry} again.", file=sys.stderr)
         return 1
     except Exception as exc:
         expected = isinstance(exc, (OSError, subprocess.SubprocessError))
         title = "Setup error" if expected else "Unexpected setup error"
         print(f"\n{title}: {type(exc).__name__}: {exc}", file=sys.stderr)
         print(
-            "The existing downloads were kept; run setup-windows.cmd again.",
+            f"The existing downloads were kept; run {retry} again.",
             file=sys.stderr,
         )
         return 1

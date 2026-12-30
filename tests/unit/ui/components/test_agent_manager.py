@@ -2033,6 +2033,48 @@ class TestAgentManagerMethods:
         )
 
     @pytest.mark.parametrize("accepted", [False, True])
+    def test_cli_local_overrides_workstation_until_explicit_settings_acceptance(
+        self, qapp, idle_mgr, settings_path, settings_dialog, backend_check, accepted
+    ):
+        model_id = LLMConfig.allowed_local_model_ids()[1]
+        saved = LLMConfig(model_name=model_id).for_workstation(
+            "http://localhost:8000/v1", "example/model", "ephemeral"
+        )
+        assert saved.save_to_file()
+        before = settings_path.read_bytes()
+        runtime = idle_mgr.assistant_runtime
+        previous = qapp.property("assistant_startup_mode")
+        qapp.setProperty("assistant_startup_mode", "local")
+        try:
+            effective = runtime.load_config()
+            assert effective.inference_mode == "local"
+            assert effective.model_name == model_id
+            assert not effective.workstation_api_key
+            assert runtime.needs_first_run(effective)
+            idle_mgr._handle_inline_setup("enable")
+            (launch,) = runtime.dispatcher.launch_specs
+            assert launch.backend_mode == "local"
+            assert launch.model_id == model_id
+            assert not launch.settings.workstation_api_key
+            assert settings_path.read_bytes() == before
+            runtime.accept_runtime_snapshot(
+                ready_local_runtime(
+                    model_id, activation_id=runtime.expected_activation_id
+                )
+            )
+            settings_dialog.accepted = accepted
+            settings_dialog.selection = saved
+            idle_mgr.open_settings_dialog()
+            assert runtime.load_config().inference_mode == (
+                "workstation" if accepted else "local"
+            )
+            assert [spec.backend_mode for spec in runtime.dispatcher.models] == (
+                ["workstation"] if accepted else []
+            )
+        finally:
+            qapp.setProperty("assistant_startup_mode", previous)
+
+    @pytest.mark.parametrize("accepted", [False, True])
     def test_settings_activates_saved_selection_only_on_accept(
         self, agent_mgr, accepted, settings_dialog, backend_check
     ):

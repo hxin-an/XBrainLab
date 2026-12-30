@@ -31,6 +31,30 @@ def test_application_identity_never_exposes_run_py_as_window_owner(qapp):
     assert qapp.organizationName() == "XBrainLab"
 
 
+@pytest.mark.parametrize(
+    "args, expected", [([], None), (["--model", "local"], "local")]
+)
+def test_entrypoint_publishes_explicit_assistant_mode_at_startup(
+    qapp, monkeypatch, args, expected
+):
+    class StartupObserved(Exception):
+        pass
+
+    def observe_startup(app, _geometry):
+        assert app.property("assistant_startup_mode") == expected
+        raise StartupObserved
+
+    monkeypatch.setattr("sys.argv", ["run.py", *args])
+    monkeypatch.setattr(run_entrypoint, "QApplication", lambda _argv: qapp)
+    monkeypatch.setattr(run_entrypoint, "_create_centered_splash", observe_startup)
+    previous = qapp.property("assistant_startup_mode")
+    try:
+        with pytest.raises(StartupObserved):
+            main()
+    finally:
+        qapp.setProperty("assistant_startup_mode", previous)
+
+
 def test_qt_application_attributes_keep_file_dialogs_in_qt():
     _configure_qt_application_attributes()
 

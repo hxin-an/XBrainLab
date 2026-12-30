@@ -36,6 +36,11 @@ class AssistantDockTitleBar(QWidget):
         self.setToolTip(normalized)
         self.setAccessibleDescription(f"Assistant status: {normalized}")
         if self.title_label is not None:
+            self.title_label.setText(
+                "Workstation"
+                if normalized.startswith("Workstation ·")
+                else "XBrainLab Assistant"
+            )
             self.title_label.setToolTip(normalized)
             self.title_label.setAccessibleDescription(f"Assistant status: {normalized}")
 

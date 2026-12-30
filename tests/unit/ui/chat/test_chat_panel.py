@@ -245,6 +245,21 @@ class TestChatPanelInit:
 
         assert re.search(r"#[0-9A-Fa-f]{3,8}", style_source) is None
 
+    def test_workstation_status_and_retry_follow_mode(self, chat_panel):
+        panel = chat_panel
+        panel.set_runtime_state("loading", execution_device="workstation")
+        assert "workstation" in panel.runtime_state_title.text().lower()
+        panel.set_runtime_state(
+            "ready", execution_device="workstation", model_id="lab/server"
+        )
+        assert panel.header_status_text == "Workstation · lab/server · Ready"
+        panel.set_runtime_state("failed", execution_device="workstation")
+        assert panel.retry_runtime_btn.accessibleName() == "Reconnect"
+        assert "local" not in panel.runtime_state_detail.text().lower()
+        panel.set_runtime_state("failed", execution_device="cpu")
+        assert panel.retry_runtime_btn.accessibleName() == "Retry local assistant"
+        assert panel.header_status_text == "Local · Error"
+
     def test_ready_cpu_runtime_is_persistently_visible_in_header(
         self,
         chat_panel,

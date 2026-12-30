@@ -12,7 +12,11 @@ from PyQt6.QtCore import QCoreApplication, QEvent, QObject, QThread, QTimer, pyq
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.chat_contract import LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
+from XBrainLab.chat_contract import (
+    LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE,
+    WORKSTATION_INPUT_TOO_LONG_MESSAGE,
+    WORKSTATION_UNAVAILABLE_MESSAGE,
+)
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_process import (
     EngineFactory,
@@ -39,6 +43,8 @@ from .turn import (
 # Cooperative model cancellation gets this short grace before the owned process
 # is terminated and the runtime becomes restart-required.
 GENERATION_THREAD_SHUTDOWN_WAIT_MS = 750
+# Releasing idle model weights on Windows can outlast a turn's Stop grace.
+MODEL_SWITCH_RELEASE_WAIT_MS = 4_000
 GENERATION_THREAD_EXIT_WAIT_MS = 250
 RUNTIME_RESTART_REQUIRED_MESSAGE = (
     "The local model process stopped responding and was terminated. "
@@ -111,11 +117,12 @@ class GenerationThread(QThread):
             for chunk in self.engine.generate_stream(
                 self.request.to_model_messages(),
                 profile=self.request.generation_profile,
+                is_cancelled=self.isInterruptionRequested,
             ):
-                if self.isInterruptionRequested():
-                    logger.info("Generation interrupted by user request.")
-                    break
-                self.chunk_received.emit(chunk)
+                # Drain to the child terminal even after Stop. Closing the
+                # iterator here would release the ID before cancellation.
+                if not self.isInterruptionRequested():
+                    self.chunk_received.emit(chunk)
             self.finished_generation.emit()
         except Exception as exc:
             if isinstance(exc, LocalRuntimeRestartRequiredError) and exc.forced_cancel:
@@ -147,7 +154,6 @@ class RuntimeLoadThread(QThread):
     def __init__(self, engine: LocalRuntimeProcessOwner):
         super().__init__()
         self.engine = engine
-        self.persist_selection = False
 
     def run(self) -> None:
         try:
@@ -297,7 +303,10 @@ class AgentWorker(QObject):
             activation_id=activation_id,
         )
         config = launch_spec.build_config()
-        if launch_spec.selection_detail != "Local runtime ready.":
+        if (
+            launch_spec.backend_mode == "local"
+            and launch_spec.selection_detail != "Local runtime ready."
+        ):
             logger.warning(
                 "Local backend will continue with resolved runtime: %s",
                 redact_public_text(launch_spec.selection_detail),
@@ -343,29 +352,13 @@ class AgentWorker(QObject):
         if self._shutdown_requested:
             self._release_engine()
             return
-        if payload.persist_selection:
-            try:
-                saved = payload.engine.config.save_to_file()
-            except Exception as exc:
-                saved = False
-                safe_unexpected_failure(
-                    logger,
-                    exc,
-                    boundary="assistant_worker",
-                    operation="persist_switched_model",
-                )
-            if not saved:
-                self.error.emit(
-                    "Model switched for this session, "
-                    "but the setting could not be saved."
-                )
         self._publish_runtime(AssistantRuntimePhase.READY)
         launch_spec = self._runtime_launch_spec
         if launch_spec is not None:
             self.log.emit(
                 f"AI Model Loaded: {redact_public_text(launch_spec.model_id)}"
             )
-        logger.info("Local Agent initialized successfully")
+        logger.info("Assistant initialized successfully")
 
     def _on_runtime_load_failed(
         self,
@@ -387,7 +380,11 @@ class AgentWorker(QObject):
             if isinstance(error_payload, Exception)
             else RuntimeError("Local model process failed to load.")
         )
-        failure_message = _runtime_load_failure_message(error)
+        failure_message = (
+            WORKSTATION_UNAVAILABLE_MESSAGE
+            if self._is_workstation
+            else _runtime_load_failure_message(error)
+        )
         self._publish_runtime(
             AssistantRuntimePhase.FAILED,
             error=failure_message,
@@ -464,10 +461,16 @@ class AgentWorker(QObject):
             self._active_generation_id = None
             self._acknowledge_generation_stop(request, stopped=True)
         elif timed_out and not self._shutdown_requested:
-            message = "Error: Generation timed out (Local LLM is too slow)."
+            message = (
+                WORKSTATION_UNAVAILABLE_MESSAGE
+                if self._is_workstation
+                else "Error: Generation timed out (Local LLM is too slow)."
+            )
             if generation_id is not None and generation_id > 0:
                 self.generation_error.emit(generation_id, message)
             self._active_generation_id = None
+            if self._is_workstation:
+                self._retire_restart_required_engine()
         _retire_finished_thread(thread)
 
     def _generation_is_active(self) -> bool:
@@ -516,14 +519,23 @@ class AgentWorker(QObject):
     def _engine_requires_restart(self) -> bool:
         return self.engine is not None and self.engine.restart_required is True
 
+    @property
+    def _is_workstation(self) -> bool:
+        spec = self._runtime_launch_spec
+        return spec is not None and spec.backend_mode == "workstation"
+
     def _retire_restart_required_engine(self) -> None:
         """Fence a terminated model process and publish retry-only readiness."""
         if self.engine is None:
             return
-        self._release_engine()
+        self._release_engine(
+            wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS if self._is_workstation else 0
+        )
         self._publish_runtime(
             AssistantRuntimePhase.FAILED,
-            error=RUNTIME_RESTART_REQUIRED_MESSAGE,
+            error=WORKSTATION_UNAVAILABLE_MESSAGE
+            if self._is_workstation
+            else RUNTIME_RESTART_REQUIRED_MESSAGE,
             activation_id=0,
         )
 
@@ -551,8 +563,8 @@ class AgentWorker(QObject):
         wait_completed = False
         backend_stopped = True
         if running:
-            backend_stopped = self._cancel_backend_generation(wait_ms=wait_ms)
             thread.requestInterruption()
+            backend_stopped = self._cancel_backend_generation(wait_ms=wait_ms)
             if backend_stopped:
                 wait_completed = bool(thread.wait(GENERATION_THREAD_EXIT_WAIT_MS))
         if self._engine_requires_restart():
@@ -643,7 +655,7 @@ class AgentWorker(QObject):
         """Run one typed LLM generation request.
 
         Reloads configuration from the settings file to capture any
-        runtime changes (e.g. temperature, API key), then spawns a
+        runtime changes (e.g. temperature, generation length), then spawns a
         ``GenerationThread`` with a configurable timeout.
 
         Args:
@@ -844,9 +856,18 @@ class AgentWorker(QObject):
 
     def _on_generation_error(self, generation_id: int, err_msg: str) -> None:
         if self._accept_generation_result(generation_id):
+            disconnected = (
+                self._is_workstation and err_msg != LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
+            )
+            if self._is_workstation:
+                err_msg = (
+                    WORKSTATION_UNAVAILABLE_MESSAGE
+                    if disconnected
+                    else WORKSTATION_INPUT_TOO_LONG_MESSAGE
+                )
             self.generation_error.emit(generation_id, err_msg)
             self._active_generation_id = None
-            if self._engine_requires_restart():
+            if disconnected or self._engine_requires_restart():
                 self._retire_restart_required_engine()
 
     def reinitialize_agent(self, launch_spec: AssistantRuntimeLaunchSpec):
@@ -874,7 +895,7 @@ class AgentWorker(QObject):
         )
         self.log.emit(f"Switching to {redact_public_text(launch_spec.model_id)}...")
 
-        if not self._release_engine(wait_ms=GENERATION_THREAD_SHUTDOWN_WAIT_MS):
+        if not self._release_engine(wait_ms=MODEL_SWITCH_RELEASE_WAIT_MS):
             self._publish_runtime(
                 AssistantRuntimePhase.FAILED,
                 error=SAFE_UNEXPECTED_FAILURE_MESSAGE,
@@ -887,8 +908,6 @@ class AgentWorker(QObject):
         # Replacement uses the same asynchronous load as startup, so queued
         # shutdown remains available while the new process loads its model.
         self.initialize_agent(launch_spec)
-        if self.runtime_load_thread is not None:
-            self.runtime_load_thread.persist_selection = True
 
     def shutdown(self, wait_ms: int = GENERATION_THREAD_SHUTDOWN_WAIT_MS) -> bool:
         """Stop generation work and release the loaded local model backend."""

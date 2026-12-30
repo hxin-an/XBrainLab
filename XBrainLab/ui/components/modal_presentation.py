@@ -74,6 +74,7 @@ class ModalAlertDialog(BaseDialog):
         cancel_text: str = "Cancel",
         destructive: bool = False,
         confirm_on_right: bool = False,
+        compact_confirmation: bool = False,
         opt_out_text: str | None = None,
         parent: Any = None,
     ) -> None:
@@ -82,6 +83,7 @@ class ModalAlertDialog(BaseDialog):
         self._confirm_text = confirm_text
         self._cancel_text = cancel_text
         self._confirm_on_right = confirm_on_right
+        self._compact_confirmation = compact_confirmation and self.is_confirmation
         self._destructive = destructive
         self._opt_out_text = opt_out_text
         self.opt_out_checkbox: QCheckBox | None = None
@@ -100,7 +102,7 @@ class ModalAlertDialog(BaseDialog):
             else _MODAL_MINIMUM_WIDTH,
             maximum_width=_MODAL_MAXIMUM_WIDTH,
         )
-        if not self.is_confirmation:
+        if not self.is_confirmation or self._compact_confirmation:
             layout = self.layout()
             if layout is not None:
                 self.resize_preserving_center(
@@ -138,15 +140,15 @@ class ModalAlertDialog(BaseDialog):
             layout.setContentsMargins(20, 20, 20, 18)
         layout.setSpacing(8)
 
-        if self.is_confirmation and self._severity is not AlertSeverity.WARNING:
-            heading_row = QHBoxLayout()
-            self.severity_label = self._create_severity_label()
-            heading_row.addWidget(self.severity_label)
-            heading_row.addStretch(1)
-            layout.addLayout(heading_row)
         if self.is_confirmation:
-            if self._severity is AlertSeverity.WARNING:
-                self.severity_label = self._create_severity_label()
+            self.severity_label = self._create_severity_label()
+            if self._compact_confirmation:
+                self.severity_label.hide()
+                layout.setContentsMargins(20, 18, 20, 16)
+                layout.addWidget(self._create_title_label())
+                self._add_message(layout)
+                layout.addSpacing(10)
+            elif self._severity is AlertSeverity.WARNING:
                 self.severity_label.hide()
                 heading_row = QHBoxLayout()
                 heading_row.setSpacing(_HEADING_SPACING)
@@ -162,6 +164,10 @@ class ModalAlertDialog(BaseDialog):
                 heading_row.addLayout(copy_column, 1)
                 layout.addLayout(heading_row)
             else:
+                heading_row = QHBoxLayout()
+                heading_row.addWidget(self.severity_label)
+                heading_row.addStretch(1)
+                layout.addLayout(heading_row)
                 self._add_message(layout)
         else:
             self._add_acknowledgement_content(layout)
@@ -390,6 +396,7 @@ def ask_confirmation(
     cancel_text: str = "Cancel",
     destructive: bool = False,
     confirm_on_right: bool = False,
+    compact_confirmation: bool = False,
 ) -> bool:
     """Return true only after the explicit affirmative action."""
     dialog = ModalAlertDialog(
@@ -401,6 +408,7 @@ def ask_confirmation(
         cancel_text=cancel_text,
         destructive=destructive,
         confirm_on_right=confirm_on_right,
+        compact_confirmation=compact_confirmation,
     )
     return dialog.exec() == dialog.DialogCode.Accepted
 

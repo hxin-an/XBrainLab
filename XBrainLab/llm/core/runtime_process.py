@@ -60,6 +60,7 @@ class _LocalEngine(Protocol):
         messages: list[dict[str, Any]],
         *,
         profile: GenerationProfile,
+        cancel_requested: threading.Event | None = None,
     ) -> Iterator[str]: ...
 
     def cancel_generation(self, wait_timeout: float = 0.25) -> bool: ...
@@ -116,24 +117,18 @@ def _monitor_generation_cancel(
     monitor_finished: threading.Event,
 ) -> None:
     """Translate the process-shared stop flag to backend cooperative cancel."""
-    while not monitor_finished.wait(0.01):
-        if cancel_requested.is_set():
-            with contextlib.suppress(BaseException):
-                engine.cancel_generation(wait_timeout=0.05)
-            return
+    while not monitor_finished.is_set():
         try:
-            requested = cancel_connection.poll(0.01)
-        except (EOFError, OSError):
-            return
-        if not requested:
-            continue
-        try:
+            if not cancel_connection.poll(0.01):
+                continue
             requested_generation_id = cancel_connection.recv()
         except (EOFError, OSError):
             return
-        if requested_generation_id != generation_id:
-            continue
-        cancel_requested.set()
+        if requested_generation_id == generation_id:
+            cancel_requested.set()
+            with contextlib.suppress(BaseException):
+                engine.cancel_generation(wait_timeout=0.05)
+            return
 
 
 def _run_generation_command(
@@ -160,6 +155,9 @@ def _run_generation_command(
         while cancel_connection.poll():
             if cancel_connection.recv() == generation_id:
                 cancel_requested.set()
+    if cancel_requested.is_set():
+        event_connection.send(_RuntimeEvent("cancelled", generation_id))
+        return
     monitor_finished = threading.Event()
     cancel_monitor = threading.Thread(
         target=_monitor_generation_cancel,
@@ -175,9 +173,13 @@ def _run_generation_command(
     )
     cancel_monitor.start()
     try:
+        if cancel_requested.is_set():
+            event_connection.send(_RuntimeEvent("cancelled", generation_id))
+            return
         for chunk in engine.generate_stream(
             list(command.messages),
             profile=command.profile,
+            cancel_requested=cancel_requested,
         ):
             if cancel_requested.is_set():
                 break
@@ -375,9 +377,13 @@ class LocalRuntimeProcessOwner:
         messages: list[dict[str, Any]],
         *,
         profile: GenerationProfile,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> Iterator[str]:
         generation_id = self._begin_generation()
         try:
+            # A stop before registration cannot target this ID on the pipe.
+            if is_cancelled is not None and is_cancelled():
+                return
             command = _RuntimeCommand(
                 kind="generate",
                 generation_id=generation_id,
